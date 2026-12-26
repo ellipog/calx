@@ -1424,6 +1424,10 @@ fn lower_collect_sorted_map(lo: mut Lowerer, map_v: i32, kty: IrType, kes: Strin
 }
 
 fn lower_for_map(lo: mut Lowerer, sid: i32, list_v: i32) {
+    if is_java_map_val(lo, list_v) {
+        lower_jt_for_map(mut lo, sid, list_v)
+        return
+    }
     let s = lo.pool.stmts[usize.wrap(sid)].copy()
     let kty = lo.val_elem.get(list_v) ?? IrType.I64
     let kes = find_i32_str(lo.val_elem_struct, list_v) ?? String()
@@ -1808,6 +1812,1563 @@ fn ensure_rt_float_loaded(lo: mut Lowerer) {
     lo.val_tuple_tn = saved_vt; lo.val_type_name = saved_vtn; lo.fn_has_closure = saved_hc
     lo.tparam_subst = saved_sub; lo.cur_ret_tn = saved_rt
     __calxc_main_exit()
+}
+
+// --- Exact Java 25 JavaHashMap / JavaHashSet & UTF-16 java_hash runtime ---
+
+fn is_java_map_tn(tn: String) -> bool {
+    return tn == "JavaHashMap" or tn == "JavaHashSet" or tn.starts_with("JavaHashMap<") or tn.starts_with("JavaHashSet<")
+}
+
+fn is_java_map_val(lo: Lowerer, v: i32) -> bool {
+    let tn = find_i32_str(lo.val_type_name, v) ?? String()
+    return is_java_map_tn(tn)
+}
+
+fn rt_jtable_source() -> String {
+    var s = String()
+    s.push_str("struct CalxJTable \{\n")
+    s.push_str("    heads: List<i64>,\n")
+    s.push_str("    hashes: List<i64>,\n")
+    s.push_str("    nexts: List<i64>,\n")
+    s.push_str("    keys: List<i64>,\n")
+    s.push_str("    vals: List<i64>,\n")
+    s.push_str("    t_prev: List<i64>,\n")
+    s.push_str("    t_parent: List<i64>,\n")
+    s.push_str("    t_left: List<i64>,\n")
+    s.push_str("    t_right: List<i64>,\n")
+    s.push_str("    t_red: List<i64>,\n")
+    s.push_str("    order: List<i64>,\n")
+    s.push_str("    keep_ord: i64,\n")
+    s.push_str("    len: i64,\n")
+    s.push_str("    cap: i64,\n")
+    s.push_str("    thr: i64,\n")
+    s.push_str("    used: i64,\n")
+    s.push_str("    spare: i64,\n")
+    s.push_str("    kmode: i64,\n")
+    s.push_str("    eq_fn: i64,\n")
+    s.push_str("    ord_fn: i64,\n")
+    s.push_str("    has_tree: i64,\n")
+    s.push_str("\}\n")
+    s.push_str("fn __jt_size_for(n: i64) -> i64 \{\n")
+    s.push_str("    if n <= 1 \{ return 1 \}\n")
+    s.push_str("    if n >= 1073741824 \{ return 1073741824 \}\n")
+    s.push_str("    var p: i64 = 1\n")
+    s.push_str("    while p < n \{ p = p << 1 \}\n")
+    s.push_str("    return p\n")
+    s.push_str("\}\n")
+    s.push_str("fn __jt_threshold(bins: i64) -> i64 \{\n")
+    s.push_str("    if bins >= 1073741824 \{ return 2147483647 \}\n")
+    s.push_str("    return (bins * 3) >> 2\n")
+    s.push_str("\}\n")
+    s.push_str("fn __jt_first(head: i64) -> i64 \{\n")
+    s.push_str("    if head < 0 \{ return (0 - head) - 1 \}\n")
+    s.push_str("    return head - 1\n")
+    s.push_str("\}\n")
+    s.push_str("fn __jt_new(init_cap: i64, kmode: i64, eq_fn: i64, ord_fn: i64) -> CalxJTable \{\n")
+    s.push_str("    let thr: i64 = if init_cap >= 0 \{ __jt_size_for(init_cap) \} else \{ 0 \}\n")
+    s.push_str("    return CalxJTable \{ heads: [], hashes: [], nexts: [], keys: [], vals: [], t_prev: [], t_parent: [], t_left: [], t_right: [], t_red: [], order: [], keep_ord: 0, len: 0, cap: 0, thr: thr, used: 0, spare: 0, kmode: kmode, eq_fn: eq_fn, ord_fn: ord_fn, has_tree: 0 \}\n")
+    s.push_str("\}\n")
+    s.push_str("fn __jt_set_mode(m: mut CalxJTable, kmode: i64, eq_fn: i64, ord_fn: i64) \{\n")
+    s.push_str("    m.kmode = kmode\n")
+    s.push_str("    m.eq_fn = eq_fn\n")
+    s.push_str("    m.ord_fn = ord_fn\n")
+    s.push_str("\}\n")
+    s.push_str("fn __jt_str_java_hash(s: i64) -> i64 \{\n")
+    s.push_str("    let n = __jt_str_len(s)\n")
+    s.push_str("    var h: i64 = 0\n")
+    s.push_str("    var i: i64 = 0\n")
+    s.push_str("    while i < n \{\n")
+    s.push_str("        let b = __jt_str_byte(s, i)\n")
+    s.push_str("        if b < 128 \{\n")
+    s.push_str("            h = h * 31 + b\n")
+    s.push_str("            i += 1\n")
+    s.push_str("        \} else if b < 224 \{\n")
+    s.push_str("            let r = ((b & 31) << 6) | (__jt_str_byte(s, i + 1) & 63)\n")
+    s.push_str("            h = h * 31 + r\n")
+    s.push_str("            i += 2\n")
+    s.push_str("        \} else if b < 240 \{\n")
+    s.push_str("            let r = ((b & 15) << 12) | ((__jt_str_byte(s, i + 1) & 63) << 6) | (__jt_str_byte(s, i + 2) & 63)\n")
+    s.push_str("            h = h * 31 + r\n")
+    s.push_str("            i += 3\n")
+    s.push_str("        \} else \{\n")
+    s.push_str("            var r = ((b & 7) << 18) | ((__jt_str_byte(s, i + 1) & 63) << 12) | ((__jt_str_byte(s, i + 2) & 63) << 6) | (__jt_str_byte(s, i + 3) & 63)\n")
+    s.push_str("            r -= 65536\n")
+    s.push_str("            h = h * 31 + (55296 | (r >> 10))\n")
+    s.push_str("            h = h * 31 + (56320 | (r & 1023))\n")
+    s.push_str("            i += 4\n")
+    s.push_str("        \}\n")
+    s.push_str("    \}\n")
+    s.push_str("    return (h << 32) >> 32\n")
+    s.push_str("\}\n")
+    s.push_str("fn __jt_str_order(a: i64, b: i64) -> i64 \{\n")
+    s.push_str("    let la = __jt_str_len(a)\n")
+    s.push_str("    let lb = __jt_str_len(b)\n")
+    s.push_str("    let n = if la < lb \{ la \} else \{ lb \}\n")
+    s.push_str("    var d: i64 = 0\n")
+    s.push_str("    while d < n and __jt_str_byte(a, d) == __jt_str_byte(b, d) \{\n")
+    s.push_str("        d += 1\n")
+    s.push_str("    \}\n")
+    s.push_str("    if d == n \{\n")
+    s.push_str("        if la < lb \{ return -1 \}\n")
+    s.push_str("        if la > lb \{ return 1 \}\n")
+    s.push_str("        return 0\n")
+    s.push_str("    \}\n")
+    s.push_str("    var s = d\n")
+    s.push_str("    while s > 0 and (__jt_str_byte(a, s) & 192) == 128 \{\n")
+    s.push_str("        s -= 1\n")
+    s.push_str("    \}\n")
+    s.push_str("    let x = __jt_str_byte(a, s)\n")
+    s.push_str("    let y = __jt_str_byte(b, s)\n")
+    s.push_str("    if x >= 238 and x <= 239 and y >= 240 \{ return 1 \}\n")
+    s.push_str("    if y >= 238 and y <= 239 and x >= 240 \{ return -1 \}\n")
+    s.push_str("    if __jt_str_byte(a, d) < __jt_str_byte(b, d) \{ return -1 \}\n")
+    s.push_str("    return 1\n")
+    s.push_str("\}\n")
+    s.push_str("fn __jt_key_eq(m: CalxJTable, a: i64, b: i64) -> bool \{\n")
+    s.push_str("    if m.kmode == 1 \{ return __jt_str_eq(a, b) \}\n")
+    s.push_str("    if m.kmode == 3 and m.eq_fn != 0 \{ return __jt_call_eq(m.eq_fn, a, b) \}\n")
+    s.push_str("    return a == b\n")
+    s.push_str("\}\n")
+    s.push_str("fn __jt_key_ord(m: CalxJTable, a: i64, b: i64) -> i64 \{\n")
+    s.push_str("    if m.kmode == 1 \{ return __jt_str_order(a, b) \}\n")
+    s.push_str("    if m.kmode == 0 \{\n")
+    s.push_str("        if a < b \{ return -1 \}\n")
+    s.push_str("        if a > b \{ return 1 \}\n")
+    s.push_str("        return 0\n")
+    s.push_str("    \}\n")
+    s.push_str("    if m.kmode == 2 \{\n")
+    s.push_str("        let msb: i64 = -9223372036854775807 - 1\n")
+    s.push_str("        let ua = a ^ msb\n")
+    s.push_str("        let ub = b ^ msb\n")
+    s.push_str("        if ua < ub \{ return -1 \}\n")
+    s.push_str("        if ua > ub \{ return 1 \}\n")
+    s.push_str("        return 0\n")
+    s.push_str("    \}\n")
+    s.push_str("    if m.ord_fn != 0 \{ return __jt_call_cmp(m.ord_fn, a, b) \}\n")
+    s.push_str("    return 0\n")
+    s.push_str("\}\n")
+    s.push_str("fn __jt_alloc_node(m: mut CalxJTable) -> i64 \{\n")
+    s.push_str("    if m.spare > 0 \{\n")
+    s.push_str("        let i = m.spare - 1\n")
+    s.push_str("        m.spare = m.nexts[usize.wrap(i)] + 1\n")
+    s.push_str("        return i\n")
+    s.push_str("    \}\n")
+    s.push_str("    let i = m.used\n")
+    s.push_str("    m.used += 1\n")
+    s.push_str("    m.hashes.push(0)\n")
+    s.push_str("    m.nexts.push(-1)\n")
+    s.push_str("    m.keys.push(0)\n")
+    s.push_str("    m.vals.push(0)\n")
+    s.push_str("    if m.has_tree != 0 \{\n")
+    s.push_str("        m.t_prev.push(-1)\n")
+    s.push_str("        m.t_parent.push(-1)\n")
+    s.push_str("        m.t_left.push(-1)\n")
+    s.push_str("        m.t_right.push(-1)\n")
+    s.push_str("        m.t_red.push(0)\n")
+    s.push_str("    \}\n")
+    s.push_str("    return i\n")
+    s.push_str("\}\n")
+    s.push_str("fn __jt_release(m: mut CalxJTable, i: i64) \{\n")
+    s.push_str("    m.nexts[usize.wrap(i)] = m.spare - 1\n")
+    s.push_str("    m.spare = i + 1\n")
+    s.push_str("\}\n")
+    s.push_str("fn __jt_ensure_tree(m: mut CalxJTable) \{\n")
+    s.push_str("    if m.has_tree != 0 \{ return \}\n")
+    s.push_str("    m.has_tree = 1\n")
+    s.push_str("    let target = m.hashes.len()\n")
+    s.push_str("    while m.t_prev.len() < target \{\n")
+    s.push_str("        m.t_prev.push(-1)\n")
+    s.push_str("        m.t_parent.push(-1)\n")
+    s.push_str("        m.t_left.push(-1)\n")
+    s.push_str("        m.t_right.push(-1)\n")
+    s.push_str("        m.t_red.push(0)\n")
+    s.push_str("    \}\n")
+    s.push_str("\}\n")
+    s.push_str("fn __jt_red(m: CalxJTable, i: i64) -> bool \{\n")
+    s.push_str("    return i >= 0 and m.t_red[usize.wrap(i)] != 0\n")
+    s.push_str("\}\n")
+    s.push_str("fn __jt_rotate_left(m: mut CalxJTable, root_in: i64, x: i64) -> i64 \{\n")
+    s.push_str("    var root = root_in\n")
+    s.push_str("    let xu = usize.wrap(x)\n")
+    s.push_str("    let y = m.t_right[xu]\n")
+    s.push_str("    let yu = usize.wrap(y)\n")
+    s.push_str("    let yl = m.t_left[yu]\n")
+    s.push_str("    m.t_right[xu] = yl\n")
+    s.push_str("    if yl >= 0 \{ m.t_parent[usize.wrap(yl)] = x \}\n")
+    s.push_str("    let xp = m.t_parent[xu]\n")
+    s.push_str("    m.t_parent[yu] = xp\n")
+    s.push_str("    if xp < 0 \{ root = y \}\n")
+    s.push_str("    else if x == m.t_left[usize.wrap(xp)] \{ m.t_left[usize.wrap(xp)] = y \}\n")
+    s.push_str("    else \{ m.t_right[usize.wrap(xp)] = y \}\n")
+    s.push_str("    m.t_left[yu] = x\n")
+    s.push_str("    m.t_parent[xu] = y\n")
+    s.push_str("    return root\n")
+    s.push_str("\}\n")
+    s.push_str("fn __jt_rotate_right(m: mut CalxJTable, root_in: i64, x: i64) -> i64 \{\n")
+    s.push_str("    var root = root_in\n")
+    s.push_str("    let xu = usize.wrap(x)\n")
+    s.push_str("    let y = m.t_left[xu]\n")
+    s.push_str("    let yu = usize.wrap(y)\n")
+    s.push_str("    let yr = m.t_right[yu]\n")
+    s.push_str("    m.t_left[xu] = yr\n")
+    s.push_str("    if yr >= 0 \{ m.t_parent[usize.wrap(yr)] = x \}\n")
+    s.push_str("    let xp = m.t_parent[xu]\n")
+    s.push_str("    m.t_parent[yu] = xp\n")
+    s.push_str("    if xp < 0 \{ root = y \}\n")
+    s.push_str("    else if x == m.t_right[usize.wrap(xp)] \{ m.t_right[usize.wrap(xp)] = y \}\n")
+    s.push_str("    else \{ m.t_left[usize.wrap(xp)] = y \}\n")
+    s.push_str("    m.t_right[yu] = x\n")
+    s.push_str("    m.t_parent[xu] = y\n")
+    s.push_str("    return root\n")
+    s.push_str("\}\n")
+    s.push_str("fn __jt_insert_fixup(m: mut CalxJTable, root_in: i64, x_in: i64) -> i64 \{\n")
+    s.push_str("    var root = root_in\n")
+    s.push_str("    var x = x_in\n")
+    s.push_str("    m.t_red[usize.wrap(x)] = 1\n")
+    s.push_str("    while __jt_red(m, m.t_parent[usize.wrap(x)]) \{\n")
+    s.push_str("        var xp = m.t_parent[usize.wrap(x)]\n")
+    s.push_str("        var xpp = m.t_parent[usize.wrap(xp)]\n")
+    s.push_str("        if xp == m.t_left[usize.wrap(xpp)] \{\n")
+    s.push_str("            let uncle = m.t_right[usize.wrap(xpp)]\n")
+    s.push_str("            if __jt_red(m, uncle) \{\n")
+    s.push_str("                m.t_red[usize.wrap(xp)] = 0\n")
+    s.push_str("                m.t_red[usize.wrap(uncle)] = 0\n")
+    s.push_str("                m.t_red[usize.wrap(xpp)] = 1\n")
+    s.push_str("                x = xpp\n")
+    s.push_str("                continue\n")
+    s.push_str("            \}\n")
+    s.push_str("            if x == m.t_right[usize.wrap(xp)] \{\n")
+    s.push_str("                x = xp\n")
+    s.push_str("                root = __jt_rotate_left(mut m, root, x)\n")
+    s.push_str("                xp = m.t_parent[usize.wrap(x)]\n")
+    s.push_str("                xpp = m.t_parent[usize.wrap(xp)]\n")
+    s.push_str("            \}\n")
+    s.push_str("            m.t_red[usize.wrap(xp)] = 0\n")
+    s.push_str("            m.t_red[usize.wrap(xpp)] = 1\n")
+    s.push_str("            root = __jt_rotate_right(mut m, root, xpp)\n")
+    s.push_str("        \} else \{\n")
+    s.push_str("            let uncle = m.t_left[usize.wrap(xpp)]\n")
+    s.push_str("            if __jt_red(m, uncle) \{\n")
+    s.push_str("                m.t_red[usize.wrap(xp)] = 0\n")
+    s.push_str("                m.t_red[usize.wrap(uncle)] = 0\n")
+    s.push_str("                m.t_red[usize.wrap(xpp)] = 1\n")
+    s.push_str("                x = xpp\n")
+    s.push_str("                continue\n")
+    s.push_str("            \}\n")
+    s.push_str("            if x == m.t_left[usize.wrap(xp)] \{\n")
+    s.push_str("                x = xp\n")
+    s.push_str("                root = __jt_rotate_right(mut m, root, x)\n")
+    s.push_str("                xp = m.t_parent[usize.wrap(x)]\n")
+    s.push_str("                xpp = m.t_parent[usize.wrap(xp)]\n")
+    s.push_str("            \}\n")
+    s.push_str("            m.t_red[usize.wrap(xp)] = 0\n")
+    s.push_str("            m.t_red[usize.wrap(xpp)] = 1\n")
+    s.push_str("            root = __jt_rotate_left(mut m, root, xpp)\n")
+    s.push_str("        \}\n")
+    s.push_str("    \}\n")
+    s.push_str("    m.t_red[usize.wrap(root)] = 0\n")
+    s.push_str("    return root\n")
+    s.push_str("\}\n")
+    s.push_str("fn __jt_delete_fixup(m: mut CalxJTable, root_in: i64, x_in: i64) -> i64 \{\n")
+    s.push_str("    var root = root_in\n")
+    s.push_str("    var x = x_in\n")
+    s.push_str("    while x != root and m.t_red[usize.wrap(x)] == 0 \{\n")
+    s.push_str("        let xp = m.t_parent[usize.wrap(x)]\n")
+    s.push_str("        let xpu = usize.wrap(xp)\n")
+    s.push_str("        if x == m.t_left[xpu] \{\n")
+    s.push_str("            var w = m.t_right[xpu]\n")
+    s.push_str("            if m.t_red[usize.wrap(w)] != 0 \{\n")
+    s.push_str("                m.t_red[usize.wrap(w)] = 0\n")
+    s.push_str("                m.t_red[xpu] = 1\n")
+    s.push_str("                root = __jt_rotate_left(mut m, root, xp)\n")
+    s.push_str("                w = m.t_right[xpu]\n")
+    s.push_str("            \}\n")
+    s.push_str("            let wu = usize.wrap(w)\n")
+    s.push_str("            if not __jt_red(m, m.t_left[wu]) and not __jt_red(m, m.t_right[wu]) \{\n")
+    s.push_str("                m.t_red[wu] = 1\n")
+    s.push_str("                x = xp\n")
+    s.push_str("                continue\n")
+    s.push_str("            \}\n")
+    s.push_str("            if not __jt_red(m, m.t_right[wu]) \{\n")
+    s.push_str("                m.t_red[usize.wrap(m.t_left[wu])] = 0\n")
+    s.push_str("                m.t_red[wu] = 1\n")
+    s.push_str("                root = __jt_rotate_right(mut m, root, w)\n")
+    s.push_str("                w = m.t_right[xpu]\n")
+    s.push_str("            \}\n")
+    s.push_str("            let wu2 = usize.wrap(w)\n")
+    s.push_str("            m.t_red[wu2] = m.t_red[xpu]\n")
+    s.push_str("            m.t_red[xpu] = 0\n")
+    s.push_str("            m.t_red[usize.wrap(m.t_right[wu2])] = 0\n")
+    s.push_str("            root = __jt_rotate_left(mut m, root, xp)\n")
+    s.push_str("        \} else \{\n")
+    s.push_str("            var w = m.t_left[xpu]\n")
+    s.push_str("            if m.t_red[usize.wrap(w)] != 0 \{\n")
+    s.push_str("                m.t_red[usize.wrap(w)] = 0\n")
+    s.push_str("                m.t_red[xpu] = 1\n")
+    s.push_str("                root = __jt_rotate_right(mut m, root, xp)\n")
+    s.push_str("                w = m.t_left[xpu]\n")
+    s.push_str("            \}\n")
+    s.push_str("            let wu = usize.wrap(w)\n")
+    s.push_str("            if not __jt_red(m, m.t_left[wu]) and not __jt_red(m, m.t_right[wu]) \{\n")
+    s.push_str("                m.t_red[wu] = 1\n")
+    s.push_str("                x = xp\n")
+    s.push_str("                continue\n")
+    s.push_str("            \}\n")
+    s.push_str("            if not __jt_red(m, m.t_left[wu]) \{\n")
+    s.push_str("                m.t_red[usize.wrap(m.t_right[wu])] = 0\n")
+    s.push_str("                m.t_red[wu] = 1\n")
+    s.push_str("                root = __jt_rotate_left(mut m, root, w)\n")
+    s.push_str("                w = m.t_left[xpu]\n")
+    s.push_str("            \}\n")
+    s.push_str("            let wu2 = usize.wrap(w)\n")
+    s.push_str("            m.t_red[wu2] = m.t_red[xpu]\n")
+    s.push_str("            m.t_red[xpu] = 0\n")
+    s.push_str("            m.t_red[usize.wrap(m.t_left[wu2])] = 0\n")
+    s.push_str("            root = __jt_rotate_right(mut m, root, xp)\n")
+    s.push_str("        \}\n")
+    s.push_str("        x = root\n")
+    s.push_str("    \}\n")
+    s.push_str("    m.t_red[usize.wrap(x)] = 0\n")
+    s.push_str("    return root\n")
+    s.push_str("\}\n")
+    s.push_str("fn __jt_root_to_front(m: mut CalxJTable, b: i64, root: i64) \{\n")
+    s.push_str("    let bu = usize.wrap(b)\n")
+    s.push_str("    let first = __jt_first(m.heads[bu])\n")
+    s.push_str("    if root != first \{\n")
+    s.push_str("        let ru = usize.wrap(root)\n")
+    s.push_str("        let before = m.t_prev[ru]\n")
+    s.push_str("        let after = m.nexts[ru]\n")
+    s.push_str("        if after >= 0 \{ m.t_prev[usize.wrap(after)] = before \}\n")
+    s.push_str("        if before >= 0 \{ m.nexts[usize.wrap(before)] = after \}\n")
+    s.push_str("        m.t_prev[usize.wrap(first)] = root\n")
+    s.push_str("        m.nexts[ru] = first\n")
+    s.push_str("        m.t_prev[ru] = -1\n")
+    s.push_str("    \}\n")
+    s.push_str("    m.heads[bu] = 0 - (root + 1)\n")
+    s.push_str("\}\n")
+    s.push_str("fn __jt_direction(m: CalxJTable, x: i64, p: i64) -> i64 \{\n")
+    s.push_str("    let h = m.hashes[usize.wrap(x)]\n")
+    s.push_str("    let ph = m.hashes[usize.wrap(p)]\n")
+    s.push_str("    if ph > h \{ return -1 \}\n")
+    s.push_str("    if ph < h \{ return 1 \}\n")
+    s.push_str("    let d = __jt_key_ord(m, m.keys[usize.wrap(x)], m.keys[usize.wrap(p)])\n")
+    s.push_str("    if d > 0 \{ return 1 \}\n")
+    s.push_str("    return -1\n")
+    s.push_str("\}\n")
+    s.push_str("fn __jt_tree_link(m: mut CalxJTable, root: i64, x: i64) -> i64 \{\n")
+    s.push_str("    var p = root\n")
+    s.push_str("    var parent = root\n")
+    s.push_str("    var dir: i64 = -1\n")
+    s.push_str("    while p >= 0 \{\n")
+    s.push_str("        parent = p\n")
+    s.push_str("        dir = __jt_direction(m, x, p)\n")
+    s.push_str("        p = if dir < 0 \{ m.t_left[usize.wrap(p)] \} else \{ m.t_right[usize.wrap(p)] \}\n")
+    s.push_str("    \}\n")
+    s.push_str("    let xu = usize.wrap(x)\n")
+    s.push_str("    m.t_parent[xu] = parent\n")
+    s.push_str("    m.t_left[xu] = -1\n")
+    s.push_str("    m.t_right[xu] = -1\n")
+    s.push_str("    if dir < 0 \{ m.t_left[usize.wrap(parent)] = x \} else \{ m.t_right[usize.wrap(parent)] = x \}\n")
+    s.push_str("    return parent\n")
+    s.push_str("\}\n")
+    s.push_str("fn __jt_treeify(m: mut CalxJTable, b: i64) \{\n")
+    s.push_str("    __jt_ensure_tree(mut m)\n")
+    s.push_str("    var root: i64 = -1\n")
+    s.push_str("    var prev: i64 = -1\n")
+    s.push_str("    var x = __jt_first(m.heads[usize.wrap(b)])\n")
+    s.push_str("    while x >= 0 \{\n")
+    s.push_str("        let xu = usize.wrap(x)\n")
+    s.push_str("        m.t_prev[xu] = prev\n")
+    s.push_str("        let nxt = m.nexts[xu]\n")
+    s.push_str("        if root < 0 \{\n")
+    s.push_str("            m.t_parent[xu] = -1\n")
+    s.push_str("            m.t_left[xu] = -1\n")
+    s.push_str("            m.t_right[xu] = -1\n")
+    s.push_str("            m.t_red[xu] = 0\n")
+    s.push_str("            root = x\n")
+    s.push_str("        \} else \{\n")
+    s.push_str("            _ = __jt_tree_link(mut m, root, x)\n")
+    s.push_str("            root = __jt_insert_fixup(mut m, root, x)\n")
+    s.push_str("        \}\n")
+    s.push_str("        prev = x\n")
+    s.push_str("        x = nxt\n")
+    s.push_str("    \}\n")
+    s.push_str("    __jt_root_to_front(mut m, b, root)\n")
+    s.push_str("\}\n")
+    s.push_str("fn __jt_tree_put(m: mut CalxJTable, b: i64, x: i64) \{\n")
+    s.push_str("    let root = __jt_first(m.heads[usize.wrap(b)])\n")
+    s.push_str("    let parent = __jt_tree_link(mut m, root, x)\n")
+    s.push_str("    let pu = usize.wrap(parent)\n")
+    s.push_str("    let xu = usize.wrap(x)\n")
+    s.push_str("    let after = m.nexts[pu]\n")
+    s.push_str("    m.nexts[xu] = after\n")
+    s.push_str("    m.nexts[pu] = x\n")
+    s.push_str("    m.t_prev[xu] = parent\n")
+    s.push_str("    if after >= 0 \{ m.t_prev[usize.wrap(after)] = x \}\n")
+    s.push_str("    let nroot = __jt_insert_fixup(mut m, root, x)\n")
+    s.push_str("    __jt_root_to_front(mut m, b, nroot)\n")
+    s.push_str("\}\n")
+    s.push_str("fn __jt_tree_remove(m: mut CalxJTable, b: i64, z: i64) \{\n")
+    s.push_str("    let bu = usize.wrap(b)\n")
+    s.push_str("    let zu = usize.wrap(z)\n")
+    s.push_str("    var root = __jt_first(m.heads[bu])\n")
+    s.push_str("    let before = m.t_prev[zu]\n")
+    s.push_str("    let after = m.nexts[zu]\n")
+    s.push_str("    var first = root\n")
+    s.push_str("    if before < 0 \{\n")
+    s.push_str("        first = after\n")
+    s.push_str("        m.heads[bu] = if after >= 0 \{ 0 - (after + 1) \} else \{ 0 \}\n")
+    s.push_str("    \} else \{\n")
+    s.push_str("        m.nexts[usize.wrap(before)] = after\n")
+    s.push_str("    \}\n")
+    s.push_str("    if after >= 0 \{ m.t_prev[usize.wrap(after)] = before \}\n")
+    s.push_str("    if first < 0 \{ return \}\n")
+    s.push_str("    let ru = usize.wrap(root)\n")
+    s.push_str("    let rl = m.t_left[ru]\n")
+    s.push_str("    if m.t_right[ru] < 0 or rl < 0 or m.t_left[usize.wrap(rl)] < 0 \{\n")
+    s.push_str("        m.heads[bu] = first + 1\n")
+    s.push_str("        return\n")
+    s.push_str("    \}\n")
+    s.push_str("    if m.t_left[zu] >= 0 and m.t_right[zu] >= 0 \{\n")
+    s.push_str("        var s = m.t_right[zu]\n")
+    s.push_str("        while m.t_left[usize.wrap(s)] >= 0 \{ s = m.t_left[usize.wrap(s)] \}\n")
+    s.push_str("        let su = usize.wrap(s)\n")
+    s.push_str("        let c = m.t_red[su]\n")
+    s.push_str("        m.t_red[su] = m.t_red[zu]\n")
+    s.push_str("        m.t_red[zu] = c\n")
+    s.push_str("        let zp = m.t_parent[zu]\n")
+    s.push_str("        let zl = m.t_left[zu]\n")
+    s.push_str("        let zr = m.t_right[zu]\n")
+    s.push_str("        let sr = m.t_right[su]\n")
+    s.push_str("        if s == zr \{\n")
+    s.push_str("            m.t_right[su] = z\n")
+    s.push_str("            m.t_parent[zu] = s\n")
+    s.push_str("        \} else \{\n")
+    s.push_str("            let sp = m.t_parent[su]\n")
+    s.push_str("            let spu = usize.wrap(sp)\n")
+    s.push_str("            if s == m.t_left[spu] \{ m.t_left[spu] = z \} else \{ m.t_right[spu] = z \}\n")
+    s.push_str("            m.t_parent[zu] = sp\n")
+    s.push_str("            m.t_right[su] = zr\n")
+    s.push_str("            m.t_parent[usize.wrap(zr)] = s\n")
+    s.push_str("        \}\n")
+    s.push_str("        m.t_left[zu] = -1\n")
+    s.push_str("        m.t_right[zu] = sr\n")
+    s.push_str("        if sr >= 0 \{ m.t_parent[usize.wrap(sr)] = z \}\n")
+    s.push_str("        m.t_left[su] = zl\n")
+    s.push_str("        m.t_parent[usize.wrap(zl)] = s\n")
+    s.push_str("        m.t_parent[su] = zp\n")
+    s.push_str("        if zp < 0 \{ root = s \}\n")
+    s.push_str("        else if z == m.t_left[usize.wrap(zp)] \{ m.t_left[usize.wrap(zp)] = s \}\n")
+    s.push_str("        else \{ m.t_right[usize.wrap(zp)] = s \}\n")
+    s.push_str("    \}\n")
+    s.push_str("    let child = if m.t_left[zu] >= 0 \{ m.t_left[zu] \} else \{ m.t_right[zu] \}\n")
+    s.push_str("    if child >= 0 \{\n")
+    s.push_str("        let zp = m.t_parent[zu]\n")
+    s.push_str("        m.t_parent[usize.wrap(child)] = zp\n")
+    s.push_str("        if zp < 0 \{ root = child \}\n")
+    s.push_str("        else if z == m.t_left[usize.wrap(zp)] \{ m.t_left[usize.wrap(zp)] = child \}\n")
+    s.push_str("        else \{ m.t_right[usize.wrap(zp)] = child \}\n")
+    s.push_str("        if m.t_red[zu] == 0 \{ root = __jt_delete_fixup(mut m, root, child) \}\n")
+    s.push_str("    \} else \{\n")
+    s.push_str("        if m.t_red[zu] == 0 \{ root = __jt_delete_fixup(mut m, root, z) \}\n")
+    s.push_str("        let zp = m.t_parent[zu]\n")
+    s.push_str("        if zp >= 0 \{\n")
+    s.push_str("            if z == m.t_left[usize.wrap(zp)] \{ m.t_left[usize.wrap(zp)] = -1 \}\n")
+    s.push_str("            else \{ m.t_right[usize.wrap(zp)] = -1 \}\n")
+    s.push_str("        \}\n")
+    s.push_str("    \}\n")
+    s.push_str("    __jt_root_to_front(mut m, b, root)\n")
+    s.push_str("\}\n")
+    s.push_str("fn __jt_split(m: mut CalxJTable, to: mut List<i64>, j: i64, old: i64) \{\n")
+    s.push_str("    let head = m.heads[usize.wrap(j)]\n")
+    s.push_str("    var lo: i64 = -1\n")
+    s.push_str("    var lo_end: i64 = -1\n")
+    s.push_str("    var hi: i64 = -1\n")
+    s.push_str("    var hi_end: i64 = -1\n")
+    s.push_str("    var lo_n: i64 = 0\n")
+    s.push_str("    var hi_n: i64 = 0\n")
+    s.push_str("    var x = __jt_first(head)\n")
+    s.push_str("    while x >= 0 \{\n")
+    s.push_str("        let xu = usize.wrap(x)\n")
+    s.push_str("        let nxt = m.nexts[xu]\n")
+    s.push_str("        m.nexts[xu] = -1\n")
+    s.push_str("        if (m.hashes[xu] & old) != 0 \{\n")
+    s.push_str("            if head < 0 \{ m.t_prev[xu] = hi_end \}\n")
+    s.push_str("            if hi_end < 0 \{ hi = x \} else \{ m.nexts[usize.wrap(hi_end)] = x \}\n")
+    s.push_str("            hi_end = x\n")
+    s.push_str("            hi_n += 1\n")
+    s.push_str("        \} else \{\n")
+    s.push_str("            if head < 0 \{ m.t_prev[xu] = lo_end \}\n")
+    s.push_str("            if lo_end < 0 \{ lo = x \} else \{ m.nexts[usize.wrap(lo_end)] = x \}\n")
+    s.push_str("            lo_end = x\n")
+    s.push_str("            lo_n += 1\n")
+    s.push_str("        \}\n")
+    s.push_str("        x = nxt\n")
+    s.push_str("    \}\n")
+    s.push_str("    if lo >= 0 \{ to[usize.wrap(j)] = lo + 1 \}\n")
+    s.push_str("    if hi >= 0 \{ to[usize.wrap(j + old)] = hi + 1 \}\n")
+    s.push_str("    if head > 0 \{ return \}\n")
+    s.push_str("    let from = m.heads\n")
+    s.push_str("    m.heads = to\n")
+    s.push_str("    if lo >= 0 and lo_n > 6 \{\n")
+    s.push_str("        if hi < 0 \{ m.heads[usize.wrap(j)] = 0 - (lo + 1) \} else \{ __jt_treeify(mut m, j) \}\n")
+    s.push_str("    \}\n")
+    s.push_str("    if hi >= 0 and hi_n > 6 \{\n")
+    s.push_str("        if lo < 0 \{ m.heads[usize.wrap(j + old)] = 0 - (hi + 1) \} else \{ __jt_treeify(mut m, j + old) \}\n")
+    s.push_str("    \}\n")
+    s.push_str("    m.heads = from\n")
+    s.push_str("\}\n")
+    s.push_str("fn __jt_resize(m: mut CalxJTable) \{\n")
+    s.push_str("    let old = m.cap\n")
+    s.push_str("    if old >= 1073741824 \{ m.thr = 2147483647; return \}\n")
+    s.push_str("    let cap = if old != 0 \{ old * 2 \} else if m.thr != 0 \{ m.thr \} else \{ 16 \}\n")
+    s.push_str("    var heads: List<i64> = [0; usize.wrap(cap)]\n")
+    s.push_str("    var j: i64 = 0\n")
+    s.push_str("    while j < old \{\n")
+    s.push_str("        let head = m.heads[usize.wrap(j)]\n")
+    s.push_str("        if head != 0 \{\n")
+    s.push_str("            let x = __jt_first(head)\n")
+    s.push_str("            if head > 0 and m.nexts[usize.wrap(x)] < 0 \{\n")
+    s.push_str("                heads[usize.wrap(m.hashes[usize.wrap(x)] & (cap - 1))] = x + 1\n")
+    s.push_str("            \} else \{\n")
+    s.push_str("                __jt_split(mut m, mut heads, j, old)\n")
+    s.push_str("            \}\n")
+    s.push_str("        \}\n")
+    s.push_str("        j += 1\n")
+    s.push_str("    \}\n")
+    s.push_str("    m.heads = heads\n")
+    s.push_str("    m.cap = cap\n")
+    s.push_str("    m.thr = __jt_threshold(cap)\n")
+    s.push_str("\}\n")
+    s.push_str("fn __jt_treeify_bin(m: mut CalxJTable, h: i64) \{\n")
+    s.push_str("    if m.cap < 64 \{\n")
+    s.push_str("        __jt_resize(mut m)\n")
+    s.push_str("        return\n")
+    s.push_str("    \}\n")
+    s.push_str("    __jt_treeify(mut m, h & (m.cap - 1))\n")
+    s.push_str("\}\n")
+    s.push_str("fn __jt_reserve(m: mut CalxJTable, n: i64) \{\n")
+    s.push_str("    if n <= 0 \{ return \}\n")
+    s.push_str("    if m.cap == 0 \{\n")
+    s.push_str("        var want = if n > 1073741824 \{ 1073741824 \} else \{ (n * 4 + 2) / 3 \}\n")
+    s.push_str("        if want > 1073741824 \{ want = 1073741824 \}\n")
+    s.push_str("        if want > m.thr \{ m.thr = __jt_size_for(want) \}\n")
+    s.push_str("        return\n")
+    s.push_str("    \}\n")
+    s.push_str("    while n > m.thr and m.cap < 1073741824 \{ __jt_resize(mut m) \}\n")
+    s.push_str("\}\n")
+    s.push_str("fn __jt_tfind(m: CalxJTable, p_in: i64, h: i64, k: i64) -> i64 \{\n")
+    s.push_str("    var p = p_in\n")
+    s.push_str("    while p >= 0 \{\n")
+    s.push_str("        let pu = usize.wrap(p)\n")
+    s.push_str("        let ph = m.hashes[pu]\n")
+    s.push_str("        if ph > h \{ p = m.t_left[pu] \}\n")
+    s.push_str("        else if ph < h \{ p = m.t_right[pu] \}\n")
+    s.push_str("        else if __jt_key_eq(m, m.keys[pu], k) \{ return p \}\n")
+    s.push_str("        else \{\n")
+    s.push_str("            let d = __jt_key_ord(m, k, m.keys[pu])\n")
+    s.push_str("            if d != 0 \{\n")
+    s.push_str("                p = if d < 0 \{ m.t_left[pu] \} else \{ m.t_right[pu] \}\n")
+    s.push_str("            \} else \{\n")
+    s.push_str("                if m.t_right[pu] >= 0 \{\n")
+    s.push_str("                    let q = __jt_tfind(m, m.t_right[pu], h, k)\n")
+    s.push_str("                    if q >= 0 \{ return q \}\n")
+    s.push_str("                \}\n")
+    s.push_str("                p = m.t_left[pu]\n")
+    s.push_str("            \}\n")
+    s.push_str("        \}\n")
+    s.push_str("    \}\n")
+    s.push_str("    return -1\n")
+    s.push_str("\}\n")
+    s.push_str("fn __jt_find(m: CalxJTable, k: i64, h: i64) -> i64 \{\n")
+    s.push_str("    if m.cap == 0 \{ return -1 \}\n")
+    s.push_str("    let head = m.heads[usize.wrap(h & (m.cap - 1))]\n")
+    s.push_str("    if head == 0 \{ return -1 \}\n")
+    s.push_str("    if head > 0 \{\n")
+    s.push_str("        var i = head - 1\n")
+    s.push_str("        while i >= 0 \{\n")
+    s.push_str("            let iu = usize.wrap(i)\n")
+    s.push_str("            if m.hashes[iu] == h and __jt_key_eq(m, m.keys[iu], k) \{ return i \}\n")
+    s.push_str("            i = m.nexts[iu]\n")
+    s.push_str("        \}\n")
+    s.push_str("        return -1\n")
+    s.push_str("    \}\n")
+    s.push_str("    return __jt_tfind(m, (0 - head) - 1, h, k)\n")
+    s.push_str("\}\n")
+    s.push_str("fn __jt_put(m: mut CalxJTable, k: i64, v: i64, h: i64) \{\n")
+    s.push_str("    if m.cap == 0 \{ __jt_resize(mut m) \}\n")
+    s.push_str("    let b = h & (m.cap - 1)\n")
+    s.push_str("    let bu = usize.wrap(b)\n")
+    s.push_str("    let head = m.heads[bu]\n")
+    s.push_str("    var x: i64 = -1\n")
+    s.push_str("    if head == 0 \{\n")
+    s.push_str("        x = __jt_alloc_node(mut m)\n")
+    s.push_str("        let xu = usize.wrap(x)\n")
+    s.push_str("        m.hashes[xu] = h\n")
+    s.push_str("        m.nexts[xu] = -1\n")
+    s.push_str("        m.keys[xu] = k\n")
+    s.push_str("        m.vals[xu] = v\n")
+    s.push_str("        m.heads[bu] = x + 1\n")
+    s.push_str("    \} else if head > 0 \{\n")
+    s.push_str("        var j = head - 1\n")
+    s.push_str("        var n: i64 = 0\n")
+    s.push_str("        loop \{\n")
+    s.push_str("            let ju = usize.wrap(j)\n")
+    s.push_str("            if m.hashes[ju] == h and __jt_key_eq(m, m.keys[ju], k) \{\n")
+    s.push_str("                m.vals[ju] = v\n")
+    s.push_str("                return\n")
+    s.push_str("            \}\n")
+    s.push_str("            if m.nexts[ju] < 0 \{ break \}\n")
+    s.push_str("            j = m.nexts[ju]\n")
+    s.push_str("            n += 1\n")
+    s.push_str("        \}\n")
+    s.push_str("        x = __jt_alloc_node(mut m)\n")
+    s.push_str("        let xu = usize.wrap(x)\n")
+    s.push_str("        m.hashes[xu] = h\n")
+    s.push_str("        m.nexts[xu] = -1\n")
+    s.push_str("        m.keys[xu] = k\n")
+    s.push_str("        m.vals[xu] = v\n")
+    s.push_str("        m.nexts[usize.wrap(j)] = x\n")
+    s.push_str("        if n >= 7 \{ __jt_treeify_bin(mut m, h) \}\n")
+    s.push_str("    \} else \{\n")
+    s.push_str("        let j = __jt_tfind(m, (0 - head) - 1, h, k)\n")
+    s.push_str("        if j >= 0 \{\n")
+    s.push_str("            m.vals[usize.wrap(j)] = v\n")
+    s.push_str("            return\n")
+    s.push_str("        \}\n")
+    s.push_str("        x = __jt_alloc_node(mut m)\n")
+    s.push_str("        let xu = usize.wrap(x)\n")
+    s.push_str("        m.hashes[xu] = h\n")
+    s.push_str("        m.nexts[xu] = -1\n")
+    s.push_str("        m.keys[xu] = k\n")
+    s.push_str("        m.vals[xu] = v\n")
+    s.push_str("        __jt_tree_put(mut m, b, x)\n")
+    s.push_str("    \}\n")
+    s.push_str("    if m.keep_ord != 0 \{ m.order.push(x) \}\n")
+    s.push_str("    m.len += 1\n")
+    s.push_str("    if m.len > m.thr \{ __jt_resize(mut m) \}\n")
+    s.push_str("\}\n")
+    s.push_str("fn __jt_cia(m: mut CalxJTable, k: i64, v: i64, h: i64) -> bool \{\n")
+    s.push_str("    if m.len > m.thr or m.cap == 0 \{ __jt_resize(mut m) \}\n")
+    s.push_str("    let b = h & (m.cap - 1)\n")
+    s.push_str("    let bu = usize.wrap(b)\n")
+    s.push_str("    let head = m.heads[bu]\n")
+    s.push_str("    var x: i64 = -1\n")
+    s.push_str("    if head < 0 \{\n")
+    s.push_str("        if __jt_tfind(m, (0 - head) - 1, h, k) >= 0 \{ return false \}\n")
+    s.push_str("        x = __jt_alloc_node(mut m)\n")
+    s.push_str("        let xu = usize.wrap(x)\n")
+    s.push_str("        m.hashes[xu] = h\n")
+    s.push_str("        m.nexts[xu] = -1\n")
+    s.push_str("        m.keys[xu] = k\n")
+    s.push_str("        m.vals[xu] = v\n")
+    s.push_str("        __jt_tree_put(mut m, b, x)\n")
+    s.push_str("    \} else \{\n")
+    s.push_str("        var n: i64 = 0\n")
+    s.push_str("        var j = head - 1\n")
+    s.push_str("        while j >= 0 \{\n")
+    s.push_str("            let ju = usize.wrap(j)\n")
+    s.push_str("            if m.hashes[ju] == h and __jt_key_eq(m, m.keys[ju], k) \{ return false \}\n")
+    s.push_str("            j = m.nexts[ju]\n")
+    s.push_str("            n += 1\n")
+    s.push_str("        \}\n")
+    s.push_str("        x = __jt_alloc_node(mut m)\n")
+    s.push_str("        let xu = usize.wrap(x)\n")
+    s.push_str("        m.hashes[xu] = h\n")
+    s.push_str("        m.nexts[xu] = head - 1\n")
+    s.push_str("        m.keys[xu] = k\n")
+    s.push_str("        m.vals[xu] = v\n")
+    s.push_str("        m.heads[bu] = x + 1\n")
+    s.push_str("        if n >= 7 \{ __jt_treeify_bin(mut m, h) \}\n")
+    s.push_str("    \}\n")
+    s.push_str("    if m.keep_ord != 0 \{ m.order.push(x) \}\n")
+    s.push_str("    m.len += 1\n")
+    s.push_str("    return true\n")
+    s.push_str("\}\n")
+    s.push_str("fn __jt_order_drop(m: mut CalxJTable, x: i64) \{\n")
+    s.push_str("    let n = i64.wrap(m.order.len())\n")
+    s.push_str("    var k = n - 1\n")
+    s.push_str("    while k >= 0 \{\n")
+    s.push_str("        if m.order[usize.wrap(k)] == x \{\n")
+    s.push_str("            var j = k\n")
+    s.push_str("            while j + 1 < n \{\n")
+    s.push_str("                m.order[usize.wrap(j)] = m.order[usize.wrap(j + 1)]\n")
+    s.push_str("                j += 1\n")
+    s.push_str("            \}\n")
+    s.push_str("            _ = m.order.pop()\n")
+    s.push_str("            return\n")
+    s.push_str("        \}\n")
+    s.push_str("        k -= 1\n")
+    s.push_str("    \}\n")
+    s.push_str("\}\n")
+    s.push_str("fn __jt_remove(m: mut CalxJTable, k: i64, h: i64) -> i64 \{\n")
+    s.push_str("    if m.cap == 0 \{ return -1 \}\n")
+    s.push_str("    let b = h & (m.cap - 1)\n")
+    s.push_str("    let bu = usize.wrap(b)\n")
+    s.push_str("    let head = m.heads[bu]\n")
+    s.push_str("    if head < 0 \{\n")
+    s.push_str("        let z = __jt_tfind(m, (0 - head) - 1, h, k)\n")
+    s.push_str("        if z >= 0 \{\n")
+    s.push_str("            __jt_tree_remove(mut m, b, z)\n")
+    s.push_str("            if m.keep_ord != 0 \{ __jt_order_drop(mut m, z) \}\n")
+    s.push_str("            m.len -= 1\n")
+    s.push_str("            __jt_release(mut m, z)\n")
+    s.push_str("        \}\n")
+    s.push_str("        return z\n")
+    s.push_str("    \}\n")
+    s.push_str("    var i = head - 1\n")
+    s.push_str("    var before: i64 = -1\n")
+    s.push_str("    while i >= 0 \{\n")
+    s.push_str("        let iu = usize.wrap(i)\n")
+    s.push_str("        if m.hashes[iu] == h and __jt_key_eq(m, m.keys[iu], k) \{\n")
+    s.push_str("            if before < 0 \{ m.heads[bu] = m.nexts[iu] + 1 \}\n")
+    s.push_str("            else \{ m.nexts[usize.wrap(before)] = m.nexts[iu] \}\n")
+    s.push_str("            if m.keep_ord != 0 \{ __jt_order_drop(mut m, i) \}\n")
+    s.push_str("            m.len -= 1\n")
+    s.push_str("            __jt_release(mut m, i)\n")
+    s.push_str("            return i\n")
+    s.push_str("        \}\n")
+    s.push_str("        before = i\n")
+    s.push_str("        i = m.nexts[iu]\n")
+    s.push_str("    \}\n")
+    s.push_str("    return -1\n")
+    s.push_str("\}\n")
+    s.push_str("fn __jt_clear(m: mut CalxJTable) \{\n")
+    s.push_str("    var i: i64 = 0\n")
+    s.push_str("    while i < m.cap \{\n")
+    s.push_str("        m.heads[usize.wrap(i)] = 0\n")
+    s.push_str("        i += 1\n")
+    s.push_str("    \}\n")
+    s.push_str("    m.len = 0\n")
+    s.push_str("    m.used = 0\n")
+    s.push_str("    m.spare = 0\n")
+    s.push_str("    m.has_tree = 0\n")
+    s.push_str("    m.hashes.clear()\n")
+    s.push_str("    m.nexts.clear()\n")
+    s.push_str("    m.keys.clear()\n")
+    s.push_str("    m.vals.clear()\n")
+    s.push_str("    m.t_prev.clear()\n")
+    s.push_str("    m.t_parent.clear()\n")
+    s.push_str("    m.t_left.clear()\n")
+    s.push_str("    m.t_right.clear()\n")
+    s.push_str("    m.t_red.clear()\n")
+    s.push_str("    m.order.clear()\n")
+    s.push_str("\}\n")
+    s.push_str("fn __jt_copy(m: CalxJTable) -> CalxJTable \{\n")
+    s.push_str("    return CalxJTable \{ heads: m.heads.copy(), hashes: m.hashes.copy(), nexts: m.nexts.copy(), keys: m.keys.copy(), vals: m.vals.copy(), t_prev: m.t_prev.copy(), t_parent: m.t_parent.copy(), t_left: m.t_left.copy(), t_right: m.t_right.copy(), t_red: m.t_red.copy(), order: m.order.copy(), keep_ord: m.keep_ord, len: m.len, cap: m.cap, thr: m.thr, used: m.used, spare: m.spare, kmode: m.kmode, eq_fn: m.eq_fn, ord_fn: m.ord_fn, has_tree: m.has_tree \}\n")
+    s.push_str("\}\n")
+    s.push_str("fn __jt_keep_order(m: mut CalxJTable) \{\n")
+    s.push_str("    if m.keep_ord != 0 \{ return \}\n")
+    s.push_str("    m.keep_ord = 1\n")
+    s.push_str("    m.order.clear()\n")
+    s.push_str("    var b: i64 = 0\n")
+    s.push_str("    while b < m.cap \{\n")
+    s.push_str("        var i = __jt_first(m.heads[usize.wrap(b)])\n")
+    s.push_str("        while i >= 0 \{\n")
+    s.push_str("            m.order.push(i)\n")
+    s.push_str("            i = m.nexts[usize.wrap(i)]\n")
+    s.push_str("        \}\n")
+    s.push_str("        b += 1\n")
+    s.push_str("    \}\n")
+    s.push_str("\}\n")
+    s.push_str("fn __jt_forget_order(m: mut CalxJTable) \{\n")
+    s.push_str("    if m.keep_ord == 0 \{ return \}\n")
+    s.push_str("    m.keep_ord = 0\n")
+    s.push_str("    m.order.clear()\n")
+    s.push_str("\}\n")
+    s.push_str("fn __jt_keeps_order(m: CalxJTable) -> bool \{ return m.keep_ord != 0 \}\n")
+    s.push_str("fn __jt_len(m: CalxJTable) -> i64 \{ return m.len \}\n")
+    s.push_str("fn __jt_key_at(m: CalxJTable, idx: i64) -> i64 \{ return m.keys[usize.wrap(idx)] \}\n")
+    s.push_str("fn __jt_val_at(m: CalxJTable, idx: i64) -> i64 \{ return m.vals[usize.wrap(idx)] \}\n")
+    s.push_str("fn __jt_hash_at(m: CalxJTable, idx: i64) -> i64 \{ return m.hashes[usize.wrap(idx)] \}\n")
+    s.push_str("fn __jt_set_val(m: mut CalxJTable, idx: i64, v: i64) \{ m.vals[usize.wrap(idx)] = v \}\n")
+    s.push_str("fn __jt_val_ptr_at(m: CalxJTable, idx: i64) -> i64 \{ return __jt_list_elem_ptr(m.vals, idx) \}\n")
+    s.push_str("fn __jt_find_val_ptr(m: CalxJTable, k: i64, h: i64) -> i64 \{\n")
+    s.push_str("    let idx = __jt_find(m, k, h)\n")
+    s.push_str("    if idx < 0 \{ return 0 \}\n")
+    s.push_str("    return __jt_list_elem_ptr(m.vals, idx)\n")
+    s.push_str("\}\n")
+    s.push_str("fn __jt_collect_nodes(m: CalxJTable) -> List<i64> \{\n")
+    s.push_str("    if m.keep_ord != 0 \{ return m.order.copy() \}\n")
+    s.push_str("    var out: List<i64> = []\n")
+    s.push_str("    var b: i64 = 0\n")
+    s.push_str("    while b < m.cap \{\n")
+    s.push_str("        var i = __jt_first(m.heads[usize.wrap(b)])\n")
+    s.push_str("        while i >= 0 \{\n")
+    s.push_str("            out.push(i)\n")
+    s.push_str("            i = m.nexts[usize.wrap(i)]\n")
+    s.push_str("        \}\n")
+    s.push_str("        b += 1\n")
+    s.push_str("    \}\n")
+    s.push_str("    return out\n")
+    s.push_str("\}\n")
+    return s
+}
+
+fn ensure_rt_jtable_loaded(lo: mut Lowerer) {
+    if lo.fn_map.contains("__rt_jtable::__jt_new") { return }
+    __calxc_main_enter()
+    __calxc_ast_begin()
+    while lo.pool.fns.len() < lo.mod.fns.len() {
+        lo.pool.fns.push(FnDecl {
+            name: String("__pad"), owner_type: String(), trait_name: String(), mod_name: String("__pad"),
+            is_pub: false, is_unsafe: false, is_extern: false, type_params: [], lengths: [], params: [], ret_type: String(), body: [], attrs: [], doc: String(), line: 0,
+        })
+    }
+    let start_ast_st = lo.pool.structs.len()
+    let start_ast_fn = lo.pool.fns.len()
+    let sub = parse_source(String("<rt_jtable>"), rt_jtable_source())
+    merge_ast_sub(mut lo.pool, sub, String("__rt_jtable"))
+    __calxc_ast_pause()
+    for si in start_ast_st..lo.pool.structs.len() {
+        let sd = lo.pool.structs[si].copy()
+        lo.struct_map.insert("{sd.mod_name}::{sd.name}", i32.wrap(si))
+        lo.struct_map.insert(sd.name.copy(), i32.wrap(si))
+    }
+    let end_ast_fn = lo.pool.fns.len()
+    if end_ast_fn <= start_ast_fn { __calxc_main_exit(); return }
+
+    var added_fidxs: List<i32> = []
+    for fi in start_ast_fn..end_ast_fn {
+        let fd = lo.pool.fns[fi].copy()
+        let key = "{fd.mod_name}::{fd.name}"
+        var ptypes: List<IrType> = []
+        var mut_mask: i64 = 0
+        for pi in 0usize..fd.params.len() {
+            let ptn = fd.params[pi].type_name.copy()
+            let raw_ty = parse_ir_type(ptn.copy(), lo.struct_map)
+            let is_mr = is_mut_ref_param(lo, fd.params[pi].is_mut, fd.params[pi].name.copy(), ptn, raw_ty)
+            if is_mr and pi < 62 { mut_mask = mut_mask | (1i64 << i64.wrap(pi)) }
+            ptypes.push(if is_mr { IrType.Ptr } else { raw_ty })
+        }
+        let rty = parse_ir_type(fd.ret_type.copy(), lo.struct_map)
+        let fidx = i32.wrap(lo.mod.fns.len())
+        lo.fn_map.insert(key.copy(), fidx)
+        lo.fn_map.insert(fd.name.copy(), fidx)
+        lo.fn_ret_type_name.insert(key.copy(), fd.ret_type.copy())
+        lo.fn_ret_type_name.insert(fd.name.copy(), fd.ret_type.copy())
+        lo.fn_param_is_mut_ref.insert(fidx, mut_mask)
+        lo.mod.fns.push(new_fn(key, ptypes, rty))
+        added_fidxs.push(fidx)
+    }
+
+    let saved_mod = lo.cur_mod.copy()
+    let saved_fn = lo.cur_fn.copy()
+    let saved_blk = lo.cur_blk
+    let saved_locals = lo.locals.copy()
+    let saved_imm = lo.immutable_slots.copy()
+    let saved_iter = lo.active_iter_vars.copy()
+    let saved_depth = lo.scope_depth
+    let saved_loops = lo.loops.copy()
+    let saved_vs = lo.val_struct.copy()
+    let saved_ve = lo.val_enum.copy()
+    let saved_vel = lo.val_elem.copy()
+    let saved_vels = lo.val_elem_struct.copy()
+    let saved_vit = lo.val_inner_ty.copy()
+    let saved_vet = lo.val_err_ty.copy()
+    let saved_vm = lo.val_is_map.copy()
+    let saved_vu = lo.val_is_unsigned.copy()
+    let saved_vc = lo.val_is_char.copy()
+    let saved_vt = lo.val_tuple_tn.copy()
+    let saved_vtn = lo.val_type_name.copy()
+    let saved_hc = lo.fn_has_closure
+    let saved_sub = lo.tparam_subst.copy()
+    let saved_rt = lo.cur_ret_tn.copy()
+
+    for idx_i in 0usize..added_fidxs.len() {
+        let fd = lo.pool.fns[start_ast_fn + idx_i].copy()
+        let fidx = added_fidxs[idx_i]
+        let mut_mask = lo.fn_param_is_mut_ref.get(fidx) ?? 0
+        lo.cur_mod = fd.mod_name.copy()
+        lo.cur_fn = lo.mod.fns[usize.wrap(fidx)].copy()
+        lo.cur_blk = new_block(mut lo.cur_fn, String("entry"))
+        lo.cur_ret_tn = fd.ret_type.copy()
+        lo.tparam_subst = Map<String, String>()
+        lo.locals = []; lo.scope_depth = 0; lo.loops = []
+        lo.immutable_slots = Set<i32>(); lo.active_iter_vars = []
+        lo.val_struct = Map<i32, String>(); lo.val_enum = Map<i32, String>()
+        lo.val_elem = Map<i32, IrType>(); lo.val_elem_struct = Map<i32, String>()
+        lo.val_inner_ty = Map<i32, String>(); lo.val_err_ty = Map<i32, String>()
+        lo.val_is_map = Set<i32>(); lo.val_is_unsigned = Set<i32>()
+        lo.val_is_char = Set<i32>(); lo.val_tuple_tn = Map<i32, String>()
+        lo.val_type_name = Map<i32, String>(); lo.fn_has_closure = false
+        for pi in 0usize..fd.params.len() {
+            let pd = fd.params[pi].copy()
+            let ptn = pd.type_name.copy()
+            let raw_ty = parse_ir_type(ptn.copy(), lo.struct_map)
+            let is_mr = pi < 62 and ((mut_mask >> i64.wrap(pi)) & 1) != 0
+            let pv = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.Param, if is_mr { IrType.Ptr } else { raw_ty }, -1, -1, -1, i64.wrap(pi), 0, 0.0, [])
+            if is_mr {
+                bind_mut_ref_local(mut lo, pd.name.copy(), pv, ptn)
+            } else {
+                bind_local_from_type_name(mut lo, pd.name.copy(), pv, ptn)
+            }
+        }
+        for si in 0usize..fd.body.len() {
+            if block_terminated(lo.cur_fn, lo.cur_blk) { break }
+            lower_stmt(mut lo, fd.body[si])
+        }
+        if not block_terminated(lo.cur_fn, lo.cur_blk) {
+            emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.Ret, -1, -1, -1, 0, 0, [])
+        }
+        lo.mod.fns[usize.wrap(fidx)] = lo.cur_fn.copy()
+    }
+
+    lo.cur_mod = saved_mod; lo.cur_fn = saved_fn; lo.cur_blk = saved_blk
+    lo.locals = saved_locals; lo.scope_depth = saved_depth; lo.loops = saved_loops
+    lo.immutable_slots = saved_imm; lo.active_iter_vars = saved_iter
+    lo.val_struct = saved_vs; lo.val_enum = saved_ve; lo.val_elem = saved_vel
+    lo.val_elem_struct = saved_vels; lo.val_inner_ty = saved_vit; lo.val_err_ty = saved_vet
+    lo.val_is_map = saved_vm; lo.val_is_unsigned = saved_vu; lo.val_is_char = saved_vc
+    lo.val_tuple_tn = saved_vt; lo.val_type_name = saved_vtn; lo.fn_has_closure = saved_hc
+    lo.tparam_subst = saved_sub; lo.cur_ret_tn = saved_rt
+    __calxc_main_exit()
+}
+
+fn jt_call(lo: mut Lowerer, fname: String, rty: IrType, args: List<i32>) -> i32 {
+    ensure_rt_jtable_loaded(mut lo)
+    let fi = lo.fn_map.get("__rt_jtable::{fname}") ?? -1
+    return emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.Call, rty, -1, -1, -1, i64(fi), 0, 0.0, args.copy())
+}
+
+fn jt_call_void(lo: mut Lowerer, fname: String, args: List<i32>) {
+    ensure_rt_jtable_loaded(mut lo)
+    let fi = lo.fn_map.get("__rt_jtable::{fname}") ?? -1
+    emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.Call, -1, -1, -1, i64(fi), 0, args.copy())
+}
+
+fn jt_pack_i64(lo: mut Lowerer, v: i32) -> i32 {
+    if is_f64_ty(val_type(lo, v)) {
+        return emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.F64ToBits, IrType.I64, v, -1, -1, 0, 0, 0.0, [])
+    }
+    return v
+}
+
+fn jt_unpack_val(lo: mut Lowerer, v: i32, ty: IrType) -> i32 {
+    if is_f64_ty(ty) {
+        return emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.F64FromBits, IrType.F64, v, -1, -1, 0, 0, 0.0, [])
+    }
+    return emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.Copy, ty, v, -1, -1, 0, 0, 0.0, [])
+}
+
+fn lower_java_hash_value(lo: mut Lowerer, v: i32, raw_tn: String) -> i32 {
+    let tn = resolve_alias(lo, if not raw_tn.is_empty() { raw_tn.copy() } else { find_i32_str(lo.val_type_name, v) ?? String() })
+    let vt = val_type(lo, v)
+    let s32 = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.ConstInt, IrType.I64, -1, -1, -1, 32, 0, 0.0, [])
+    let own_ty = if not tn.is_empty() and not tn.starts_with("List<") and not tn.starts_with("[") and not tn.ends_with("?") {
+        let base = strip_generic_args(tn.copy())
+        if lo.struct_map.contains(base) or lo.enum_map.contains(base) { tn.copy() } else { String() }
+    } else { find_i32_str(lo.val_struct, v) ?? (find_i32_str(lo.val_enum, v) ?? String()) }
+    if not own_ty.is_empty() and not own_ty.starts_with("__") {
+        let uf = find_user_method_for_type(mut lo, own_ty, String("java_hash"))
+        if uf >= 0 {
+            let h = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.Call, IrType.I64, -1, -1, -1, i64(uf), 0, 0.0, [v])
+            let sh = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.Shl, IrType.I64, h, s32, -1, 0, 0, 0.0, [])
+            return emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.Shr, IrType.I64, sh, s32, -1, 0, 0, 0.0, [])
+        }
+    }
+    if tn == "bool" or match vt { Bool => true, _ => false } {
+        let c1231 = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.ConstInt, IrType.I64, -1, -1, -1, 1231, 0, 0.0, [])
+        let c1237 = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.ConstInt, IrType.I64, -1, -1, -1, 1237, 0, 0.0, [])
+        let slot = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.Alloca, IrType.Ptr, -1, -1, -1, 8, 0, 0.0, [])
+        emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.Store, slot, c1237, -1, 0, 0, [])
+        let tb = new_block(mut lo.cur_fn, String("jh.t"))
+        let eb = new_block(mut lo.cur_fn, String("jh.e"))
+        emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.CondBr, v, -1, -1, i64(tb), i64(eb), [])
+        lo.cur_blk = tb
+        emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.Store, slot, c1231, -1, 0, 0, [])
+        emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.Br, -1, -1, -1, i64(eb), 0, [])
+        lo.cur_blk = eb
+        return emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.Load, IrType.I64, slot, -1, -1, 0, 0, 0.0, [])
+    }
+    if tn == "f32" or is_f64_ty(vt) {
+        let is_f32 = tn == "f32"
+        let eq_self = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.FCmpEq, IrType.Bool, v, v, -1, 0, 0, 0.0, [])
+        let slot = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.Alloca, IrType.Ptr, -1, -1, -1, 8, 0, 0.0, [])
+        let nan_h = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.ConstInt, IrType.I64, -1, -1, -1, if is_f32 { 2143289344 } else { 2146959360 }, 0, 0.0, [])
+        emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.Store, slot, nan_h, -1, 0, 0, [])
+        let nb = new_block(mut lo.cur_fn, String("jhf.ok"))
+        let eb = new_block(mut lo.cur_fn, String("jhf.e"))
+        emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.CondBr, eq_self, -1, -1, i64(nb), i64(eb), [])
+        lo.cur_blk = nb
+        let raw_h = if is_f32 {
+            emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.F32ToBits, IrType.I64, v, -1, -1, 0, 0, 0.0, [])
+        } else {
+            let bits = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.F64ToBits, IrType.I64, v, -1, -1, 0, 0, 0.0, [])
+            let hi = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.UShr, IrType.I64, bits, s32, -1, 0, 0, 0.0, [])
+            emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.Xor, IrType.I64, bits, hi, -1, 0, 0, 0.0, [])
+        }
+        let sh = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.Shl, IrType.I64, raw_h, s32, -1, 0, 0, 0.0, [])
+        let fh = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.Shr, IrType.I64, sh, s32, -1, 0, 0, 0.0, [])
+        emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.Store, slot, fh, -1, 0, 0, [])
+        emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.Br, -1, -1, -1, i64(eb), 0, [])
+        lo.cur_blk = eb
+        return emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.Load, IrType.I64, slot, -1, -1, 0, 0, 0.0, [])
+    }
+    if tn == "String" or tn == "str" or is_str_ty(vt) {
+        return jt_call(mut lo, String("__jt_str_java_hash"), IrType.I64, [v])
+    }
+    if (tn.starts_with("List<") or tn.starts_with("[") or match vt { List => true, _ => false }) and not lo.val_is_map.contains(v) {
+        let inn = if tn.starts_with("List<") or tn.starts_with("[") { resolve_alias(lo, parse_list_inner(tn.copy())) } else { list_elem_type_name(lo, v) }
+        let ety = if not inn.is_empty() { parse_ir_type(inn.copy(), lo.struct_map) } else { lo.val_elem.get(v) ?? IrType.I64 }
+        let ec = if not inn.is_empty() { elem_type_code(inn.copy()) } else { list_elem_code(lo, v) }
+        let ln = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.ListLen, IrType.I64, v, -1, -1, 0, 0, 0.0, [])
+        let z = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.ConstInt, IrType.I64, -1, -1, -1, 0, 0, 0.0, [])
+        let one = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.ConstInt, IrType.I64, -1, -1, -1, 1, 0, 0.0, [])
+        let c31 = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.ConstInt, IrType.I64, -1, -1, -1, 31, 0, 0.0, [])
+        let isl = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.Alloca, IrType.Ptr, -1, -1, -1, 8, 0, 0.0, [])
+        let hsl = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.Alloca, IrType.Ptr, -1, -1, -1, 8, 0, 0.0, [])
+        emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.Store, isl, z, -1, 0, 0, [])
+        emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.Store, hsl, one, -1, 0, 0, [])
+        let cb = new_block(mut lo.cur_fn, String("jhl.c"))
+        let bb = new_block(mut lo.cur_fn, String("jhl.b"))
+        let eb = new_block(mut lo.cur_fn, String("jhl.e"))
+        emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.Br, -1, -1, -1, i64(cb), 0, [])
+        lo.cur_blk = cb
+        let iv = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.Load, IrType.I64, isl, -1, -1, 0, 0, 0.0, [])
+        let lt = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.CmpLt, IrType.Bool, iv, ln, -1, 0, 0, 0.0, [])
+        emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.CondBr, lt, -1, -1, i64(bb), i64(eb), [])
+        lo.cur_blk = bb
+        let el = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.ListGetUnchecked, ety, v, iv, -1, ec, 0, 0.0, [])
+        if not inn.is_empty() { tag_val_from_type_name(mut lo, el, inn.copy()) }
+        let eh = lower_java_hash_value(mut lo, el, inn.copy())
+        let hv = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.Load, IrType.I64, hsl, -1, -1, 0, 0, 0.0, [])
+        let hm = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.Mul, IrType.I64, hv, c31, -1, 0, 0, 0.0, [])
+        let ha = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.Add, IrType.I64, hm, eh, -1, 0, 0, 0.0, [])
+        emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.Store, hsl, ha, -1, 0, 0, [])
+        let ni = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.Add, IrType.I64, iv, one, -1, 0, 0, 0.0, [])
+        emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.Store, isl, ni, -1, 0, 0, [])
+        emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.Br, -1, -1, -1, i64(cb), 0, [])
+        lo.cur_blk = eb
+        let fh = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.Load, IrType.I64, hsl, -1, -1, 0, 0, 0.0, [])
+        let sh = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.Shl, IrType.I64, fh, s32, -1, 0, 0, 0.0, [])
+        return emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.Shr, IrType.I64, sh, s32, -1, 0, 0, 0.0, [])
+    }
+    if tn == "i64" or tn == "u64" or tn == "usize" or tn == "isize" {
+        let hi = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.UShr, IrType.I64, v, s32, -1, 0, 0, 0.0, [])
+        let xr = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.Xor, IrType.I64, v, hi, -1, 0, 0, 0.0, [])
+        let sh = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.Shl, IrType.I64, xr, s32, -1, 0, 0, 0.0, [])
+        return emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.Shr, IrType.I64, sh, s32, -1, 0, 0, 0.0, [])
+    }
+    let sh = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.Shl, IrType.I64, v, s32, -1, 0, 0, 0.0, [])
+    return emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.Shr, IrType.I64, sh, s32, -1, 0, 0, 0.0, [])
+}
+
+fn lower_jt_spread_hash(lo: mut Lowerer, k: i32, ktn: String) -> i32 {
+    let h = lower_java_hash_value(mut lo, k, ktn)
+    let m32 = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.ConstInt, IrType.I64, -1, -1, -1, 0xFFFFFFFF, 0, 0.0, [])
+    let c16 = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.ConstInt, IrType.I64, -1, -1, -1, 16, 0, 0.0, [])
+    let c32 = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.ConstInt, IrType.I64, -1, -1, -1, 32, 0, 0.0, [])
+    let u32h = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.And, IrType.I64, h, m32, -1, 0, 0, 0.0, [])
+    let hi16 = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.UShr, IrType.I64, u32h, c16, -1, 0, 0, 0.0, [])
+    let sp = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.Xor, IrType.I64, h, hi16, -1, 0, 0, 0.0, [])
+    let sh = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.Shl, IrType.I64, sp, c32, -1, 0, 0, 0.0, [])
+    return emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.Shr, IrType.I64, sh, c32, -1, 0, 0, 0.0, [])
+}
+
+fn jt_resolve_ktn(lo: Lowerer, map_v: i32, kv: i32) -> String {
+    if let mtn = find_i32_str(lo.val_type_name, map_v) {
+        if mtn.starts_with("JavaHashMap<") or mtn.starts_with("JavaHashSet<") {
+            let pk = resolve_alias(lo, parse_map_key_type(mtn))
+            if not pk.is_empty() { return pk }
+        }
+    }
+    if let kes = find_i32_str(lo.val_elem_struct, map_v) {
+        if not kes.is_empty() { return resolve_alias(lo, kes) }
+    }
+    if kv >= 0 {
+        if let ktn = find_i32_str(lo.val_type_name, kv) {
+            if not ktn.is_empty() { return resolve_alias(lo, ktn) }
+        }
+        if let sn = find_i32_str(lo.val_struct, kv) {
+            if not sn.starts_with("__") { return sn }
+        }
+        if let en = find_i32_str(lo.val_enum, kv) { return en }
+        let kt = val_type(lo, kv)
+        if is_str_ty(kt) { return String("String") }
+        if is_f64_ty(kt) { return String("f64") }
+        if match kt { Bool => true, _ => false } { return String("bool") }
+    }
+    if let ket = lo.val_elem.get(map_v) {
+        if is_str_ty(ket) { return String("String") }
+        if is_f64_ty(ket) { return String("f64") }
+        if match ket { Bool => true, _ => false } { return String("bool") }
+    }
+    return String("i32")
+}
+
+fn jt_key_mode_info(lo: mut Lowerer, ktn: String) -> (i64, i32, i32) {
+    let z = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.ConstInt, IrType.I64, -1, -1, -1, 0, 0, 0.0, [])
+    if ktn == "String" or ktn == "str" {
+        return (1, z, z)
+    }
+    if ktn == "u64" or ktn == "usize" or ktn == "u32" or ktn == "u16" or ktn == "u8" {
+        return (2, z, z)
+    }
+    if ktn.is_empty() or ktn == "i8" or ktn == "i16" or ktn == "i32" or ktn == "i64" or ktn == "isize" or ktn == "bool" or ktn == "char" or ktn == "rune" or ktn == "f32" or ktn == "f64" {
+        return (0, z, z)
+    }
+    let e_fi = get_or_emit_derived_eq(mut lo, ktn.copy())
+    let ef = if e_fi >= 0 { emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.FnAddr, IrType.I64, -1, -1, -1, i64(e_fi), 0, 0.0, []) } else { z }
+    let c_fi = find_user_method_for_type(mut lo, ktn.copy(), String("cmp"))
+    let cf = if c_fi >= 0 { emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.FnAddr, IrType.I64, -1, -1, -1, i64(c_fi), 0, 0.0, []) } else { z }
+    return (3, ef, cf)
+}
+
+fn lower_jt_new(lo: mut Lowerer, init_cap_v: i32, raw_tn: String, is_set: bool) -> i32 {
+    let full_tn = resolve_alias(lo, raw_tn)
+    var ktn = String()
+    if full_tn.starts_with("JavaHashMap<") or full_tn.starts_with("JavaHashSet<") {
+        ktn = resolve_alias(lo, parse_map_key_type(full_tn.copy()))
+    }
+    let (kmode, ef, cf) = jt_key_mode_info(mut lo, ktn.copy())
+    let km_v = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.ConstInt, IrType.I64, -1, -1, -1, kmode, 0, 0.0, [])
+    let m = jt_call(mut lo, String("__jt_new"), IrType.Ptr, [init_cap_v, km_v, ef, cf])
+    lo.val_is_map.insert(m)
+    if full_tn.starts_with("JavaHashMap<") or full_tn.starts_with("JavaHashSet<") {
+        tag_val_from_type_name(mut lo, m, full_tn)
+    } else {
+        lo.val_type_name.insert(m, if is_set { String("JavaHashSet") } else { String("JavaHashMap") })
+    }
+    return m
+}
+
+fn ensure_jt_key_mode(lo: mut Lowerer, map_v: i32, kv: i32) -> String {
+    let ktn = jt_resolve_ktn(lo, map_v, kv)
+    let cur_tn = find_i32_str(lo.val_type_name, map_v) ?? String()
+    if cur_tn == "JavaHashMap" or cur_tn == "JavaHashSet" {
+        let (kmode, ef, cf) = jt_key_mode_info(mut lo, ktn.copy())
+        let km_v = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.ConstInt, IrType.I64, -1, -1, -1, kmode, 0, 0.0, [])
+        jt_call_void(mut lo, String("__jt_set_mode"), [map_v, km_v, ef, cf])
+    }
+    return ktn
+}
+
+fn lower_jt_method(lo: mut Lowerer, recv: i32, e: Expr) -> i32 {
+    let vtn = find_i32_str(lo.val_inner_ty, recv) ?? String()
+    let vty = if not vtn.is_empty() { parse_ir_type(vtn.copy(), lo.struct_map) } else { IrType.I64 }
+    if e.text == "insert" or e.text == "insert_first" or e.text == "insert_last" {
+        var kv = lower_expr(mut lo, e.args[0])
+        if (find_i32_str(lo.val_struct, kv) ?? String()) == "__Box" {
+            let kinn = find_i32_str(lo.val_inner_ty, kv) ?? String()
+            let kbt = if not kinn.is_empty() { parse_ir_type(kinn.copy(), lo.struct_map) } else { IrType.I64 }
+            kv = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.Load, kbt, kv, -1, -1, 0, 0, 0.0, [])
+            if not kinn.is_empty() { tag_val_from_type_name(mut lo, kv, kinn) }
+        }
+        let vv = if e.args.len() >= 2 { lower_expr(mut lo, e.args[1]) } else { emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.ConstInt, IrType.I64, -1, -1, -1, 1, 0, 0.0, []) }
+        let ktn = ensure_jt_key_mode(mut lo, recv, kv)
+        let h = lower_jt_spread_hash(mut lo, kv, ktn)
+        let kp = jt_pack_i64(mut lo, kv)
+        let vp = jt_pack_i64(mut lo, vv)
+        jt_call_void(mut lo, String("__jt_put"), [recv, kp, vp, h])
+        return emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.ConstInt, IrType.Void, -1, -1, -1, 0, 0, 0.0, [])
+    }
+    if e.text == "compute_if_absent" and e.args.len() == 2 {
+        let kv = lower_expr(mut lo, e.args[0])
+        let vv = lower_expr(mut lo, e.args[1])
+        let ktn = ensure_jt_key_mode(mut lo, recv, kv)
+        let h = lower_jt_spread_hash(mut lo, kv, ktn)
+        let kp = jt_pack_i64(mut lo, kv)
+        let vp = jt_pack_i64(mut lo, vv)
+        return jt_call(mut lo, String("__jt_cia"), IrType.Bool, [recv, kp, vp, h])
+    }
+    if (e.text == "get" or e.text == "find") and e.args.len() == 1 {
+        var kv = lower_expr(mut lo, e.args[0])
+        if (find_i32_str(lo.val_struct, kv) ?? String()) == "__Box" {
+            let kinn = find_i32_str(lo.val_inner_ty, kv) ?? String()
+            let kbt = if not kinn.is_empty() { parse_ir_type(kinn.copy(), lo.struct_map) } else { IrType.I64 }
+            kv = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.Load, kbt, kv, -1, -1, 0, 0, 0.0, [])
+            if not kinn.is_empty() { tag_val_from_type_name(mut lo, kv, kinn) }
+        }
+        let ktn = ensure_jt_key_mode(mut lo, recv, kv)
+        let h = lower_jt_spread_hash(mut lo, kv, ktn)
+        let kp = jt_pack_i64(mut lo, kv)
+        let idx = jt_call(mut lo, String("__jt_find"), IrType.I64, [recv, kp, h])
+        let z = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.ConstInt, IrType.I64, -1, -1, -1, 0, 0, 0.0, [])
+        let one = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.ConstInt, IrType.I64, -1, -1, -1, 1, 0, 0.0, [])
+        let found = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.CmpGe, IrType.Bool, idx, z, -1, 0, 0, 0.0, [])
+        let rslot = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.Alloca, IrType.Ptr, -1, -1, -1, 8, 0, 0.0, [])
+        let none_p = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.PairNew, IrType.Ptr, z, z, -1, 0, 0, 0.0, [])
+        emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.Store, rslot, none_p, -1, 0, 0, [])
+        let tb = new_block(mut lo.cur_fn, String("jtg.h"))
+        let eb = new_block(mut lo.cur_fn, String("jtg.e"))
+        emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.CondBr, found, -1, -1, i64(tb), i64(eb), [])
+        lo.cur_blk = tb
+        let raw_v = jt_call(mut lo, String("__jt_val_at"), IrType.I64, [recv, idx])
+        let some_p = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.PairNew, IrType.Ptr, one, raw_v, -1, 0, 0, 0.0, [])
+        emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.Store, rslot, some_p, -1, 0, 0, [])
+        emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.Br, -1, -1, -1, i64(eb), 0, [])
+        lo.cur_blk = eb
+        let r = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.Load, IrType.Ptr, rslot, -1, -1, 0, 0, 0.0, [])
+        if not vtn.is_empty() { lo.val_inner_ty.insert(r, vtn) }
+        return r
+    }
+    if e.text == "contains" and e.args.len() == 1 {
+        var kv = lower_expr(mut lo, e.args[0])
+        if (find_i32_str(lo.val_struct, kv) ?? String()) == "__Box" {
+            let kinn = find_i32_str(lo.val_inner_ty, kv) ?? String()
+            let kbt = if not kinn.is_empty() { parse_ir_type(kinn.copy(), lo.struct_map) } else { IrType.I64 }
+            kv = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.Load, kbt, kv, -1, -1, 0, 0, 0.0, [])
+            if not kinn.is_empty() { tag_val_from_type_name(mut lo, kv, kinn) }
+        }
+        let ktn = ensure_jt_key_mode(mut lo, recv, kv)
+        let h = lower_jt_spread_hash(mut lo, kv, ktn)
+        let kp = jt_pack_i64(mut lo, kv)
+        let idx = jt_call(mut lo, String("__jt_find"), IrType.I64, [recv, kp, h])
+        let z = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.ConstInt, IrType.I64, -1, -1, -1, 0, 0, 0.0, [])
+        return emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.CmpGe, IrType.Bool, idx, z, -1, 0, 0, 0.0, [])
+    }
+    if (e.text == "remove" or e.text == "remove_marked") and e.args.len() == 1 {
+        var kv = lower_expr(mut lo, e.args[0])
+        if (find_i32_str(lo.val_struct, kv) ?? String()) == "__Box" {
+            let kinn = find_i32_str(lo.val_inner_ty, kv) ?? String()
+            let kbt = if not kinn.is_empty() { parse_ir_type(kinn.copy(), lo.struct_map) } else { IrType.I64 }
+            kv = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.Load, kbt, kv, -1, -1, 0, 0, 0.0, [])
+            if not kinn.is_empty() { tag_val_from_type_name(mut lo, kv, kinn) }
+        }
+        let ktn = ensure_jt_key_mode(mut lo, recv, kv)
+        let h = lower_jt_spread_hash(mut lo, kv, ktn)
+        let kp = jt_pack_i64(mut lo, kv)
+        let idx = jt_call(mut lo, String("__jt_remove"), IrType.I64, [recv, kp, h])
+        let z = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.ConstInt, IrType.I64, -1, -1, -1, 0, 0, 0.0, [])
+        let one = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.ConstInt, IrType.I64, -1, -1, -1, 1, 0, 0.0, [])
+        let found = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.CmpGe, IrType.Bool, idx, z, -1, 0, 0, 0.0, [])
+        let rslot = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.Alloca, IrType.Ptr, -1, -1, -1, 8, 0, 0.0, [])
+        let none_p = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.PairNew, IrType.Ptr, z, z, -1, 0, 0, 0.0, [])
+        emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.Store, rslot, none_p, -1, 0, 0, [])
+        let tb = new_block(mut lo.cur_fn, String("jtr.h"))
+        let eb = new_block(mut lo.cur_fn, String("jtr.e"))
+        emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.CondBr, found, -1, -1, i64(tb), i64(eb), [])
+        lo.cur_blk = tb
+        let raw_v = jt_call(mut lo, String("__jt_val_at"), IrType.I64, [recv, idx])
+        let some_p = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.PairNew, IrType.Ptr, one, raw_v, -1, 0, 0, 0.0, [])
+        emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.Store, rslot, some_p, -1, 0, 0, [])
+        emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.Br, -1, -1, -1, i64(eb), 0, [])
+        lo.cur_blk = eb
+        let r = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.Load, IrType.Ptr, rslot, -1, -1, 0, 0, 0.0, [])
+        if not vtn.is_empty() { lo.val_inner_ty.insert(r, vtn) }
+        return r
+    }
+    if e.text == "len" {
+        return jt_call(mut lo, String("__jt_len"), IrType.I64, [recv])
+    }
+    if e.text == "is_empty" {
+        let l = jt_call(mut lo, String("__jt_len"), IrType.I64, [recv])
+        let z = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.ConstInt, IrType.I64, -1, -1, -1, 0, 0, 0.0, [])
+        return emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.CmpEq, IrType.Bool, l, z, -1, 0, 0, 0.0, [])
+    }
+    if e.text == "clear" {
+        jt_call_void(mut lo, String("__jt_clear"), [recv])
+        return emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.ConstInt, IrType.Void, -1, -1, -1, 0, 0, 0.0, [])
+    }
+    if e.text == "reserve" and e.args.len() == 1 {
+        let nv = lower_expr(mut lo, e.args[0])
+        jt_call_void(mut lo, String("__jt_reserve"), [recv, nv])
+        return emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.ConstInt, IrType.Void, -1, -1, -1, 0, 0, 0.0, [])
+    }
+    if e.text == "keep_order" and e.args.len() == 0 {
+        jt_call_void(mut lo, String("__jt_keep_order"), [recv])
+        return emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.ConstInt, IrType.Void, -1, -1, -1, 0, 0, 0.0, [])
+    }
+    if e.text == "forget_order" and e.args.len() == 0 {
+        jt_call_void(mut lo, String("__jt_forget_order"), [recv])
+        return emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.ConstInt, IrType.Void, -1, -1, -1, 0, 0, 0.0, [])
+    }
+    if e.text == "keeps_order" and e.args.len() == 0 {
+        return jt_call(mut lo, String("__jt_keeps_order"), IrType.Bool, [recv])
+    }
+    if e.text == "trim" and e.args.len() == 0 {
+        return emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.ConstInt, IrType.Void, -1, -1, -1, 0, 0, 0.0, [])
+    }
+    if e.text == "copy" {
+        let c = jt_call(mut lo, String("__jt_copy"), IrType.Ptr, [recv])
+        lo.val_is_map.insert(c)
+        if let it = find_i32_str(lo.val_inner_ty, recv) { lo.val_inner_ty.insert(c, it) }
+        if let kt = lo.val_elem.get(recv) { lo.val_elem.insert(c, kt) }
+        if let kes = find_i32_str(lo.val_elem_struct, recv) { lo.val_elem_struct.insert(c, kes) }
+        if let mtn = find_i32_str(lo.val_type_name, recv) { lo.val_type_name.insert(c, mtn) }
+        return c
+    }
+    if (e.text == "values" or e.text == "keys") and e.args.len() == 0 {
+        let is_vals = e.text == "values"
+        let ktn = jt_resolve_ktn(lo, recv, -1)
+        let kty = parse_ir_type(ktn.copy(), lo.struct_map)
+        let ety = if is_vals { vty } else { kty }
+        let out_etn = if is_vals { resolve_alias(lo, vtn.copy()) } else { ktn.copy() }
+        let out_ec = elem_type_code(out_etn.copy())
+        let out = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.ListNew, IrType.List, -1, -1, -1, 8, out_ec, 0.0, [])
+        let nodes = jt_call(mut lo, String("__jt_collect_nodes"), IrType.List, [recv])
+        let n = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.ListLen, IrType.I64, nodes, -1, -1, 0, 0, 0.0, [])
+        let z = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.ConstInt, IrType.I64, -1, -1, -1, 0, 0, 0.0, [])
+        let one = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.ConstInt, IrType.I64, -1, -1, -1, 1, 0, 0.0, [])
+        let islot = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.Alloca, IrType.Ptr, -1, -1, -1, 8, 0, 0.0, [])
+        emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.Store, islot, z, -1, 0, 0, [])
+        let cb = new_block(mut lo.cur_fn, String("jtkv.c"))
+        let bb = new_block(mut lo.cur_fn, String("jtkv.b"))
+        let eb = new_block(mut lo.cur_fn, String("jtkv.e"))
+        emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.Br, -1, -1, -1, i64(cb), 0, [])
+        lo.cur_blk = cb
+        let iv = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.Load, IrType.I64, islot, -1, -1, 0, 0, 0.0, [])
+        let lt = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.CmpLt, IrType.Bool, iv, n, -1, 0, 0, 0.0, [])
+        emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.CondBr, lt, -1, -1, i64(bb), i64(eb), [])
+        lo.cur_blk = bb
+        let ni = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.ListGetUnchecked, IrType.I64, nodes, iv, -1, 0, 0, 0.0, [])
+        let raw_el = jt_call(mut lo, if is_vals { String("__jt_val_at") } else { String("__jt_key_at") }, IrType.I64, [recv, ni])
+        let el = jt_unpack_val(mut lo, raw_el, ety)
+        emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.ListPush, out, el, -1, out_ec, 0, [])
+        let nx = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.Add, IrType.I64, iv, one, -1, 0, 0, 0.0, [])
+        emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.Store, islot, nx, -1, 0, 0, [])
+        emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.Br, -1, -1, -1, i64(cb), 0, [])
+        lo.cur_blk = eb
+        lo.val_elem.insert(out, ety)
+        if not out_etn.is_empty() { lo.val_type_name.insert(out, "List<{out_etn}>") }
+        if is_vals and not vtn.is_empty() { lo.val_elem_struct.insert(out, vtn) }
+        else if not is_vals { if let kes = find_i32_str(lo.val_elem_struct, recv) { lo.val_elem_struct.insert(out, kes) } }
+        return out
+    }
+    return -1
+}
+
+fn lower_jt_to_str(lo: mut Lowerer, v: i32) -> i32 {
+    let ktn = jt_resolve_ktn(lo, v, -1)
+    let kty = parse_ir_type(ktn.copy(), lo.struct_map)
+    let vtn = find_i32_str(lo.val_inner_ty, v) ?? String()
+    let is_set = vtn.is_empty()
+    let vty = if not is_set { parse_ir_type(vtn.copy(), lo.struct_map) } else { IrType.I64 }
+    let s_open = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.ConstStr, IrType.Str, -1, -1, -1, i64(intern_str(mut lo.mod, String("\{"))), 0, 0.0, [])
+    let sb = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.StrCopy, IrType.Str, s_open, -1, -1, 0, 0, 0.0, [])
+    let nodes = jt_call(mut lo, String("__jt_collect_nodes"), IrType.List, [v])
+    let n = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.ListLen, IrType.I64, nodes, -1, -1, 0, 0, 0.0, [])
+    let isl = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.Alloca, IrType.Ptr, -1, -1, -1, 8, 0, 0.0, [])
+    let z = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.ConstInt, IrType.I64, -1, -1, -1, 0, 0, 0.0, [])
+    let one = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.ConstInt, IrType.I64, -1, -1, -1, 1, 0, 0.0, [])
+    emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.Store, isl, z, -1, 0, 0, [])
+    let cb = new_block(mut lo.cur_fn, String("jts.c"))
+    let bb = new_block(mut lo.cur_fn, String("jts.b"))
+    let spb = new_block(mut lo.cur_fn, String("jts.sp"))
+    let itb = new_block(mut lo.cur_fn, String("jts.it"))
+    let eb = new_block(mut lo.cur_fn, String("jts.e"))
+    emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.Br, -1, -1, -1, i64(cb), 0, [])
+    lo.cur_blk = cb
+    let iv = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.Load, IrType.I64, isl, -1, -1, 0, 0, 0.0, [])
+    let cm = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.CmpLt, IrType.Bool, iv, n, -1, 0, 0, 0.0, [])
+    emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.CondBr, cm, -1, -1, i64(bb), i64(eb), [])
+    lo.cur_blk = bb
+    let gt0 = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.CmpGt, IrType.Bool, iv, z, -1, 0, 0, 0.0, [])
+    emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.CondBr, gt0, -1, -1, i64(spb), i64(itb), [])
+    lo.cur_blk = spb
+    let s_sep = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.ConstStr, IrType.Str, -1, -1, -1, i64(intern_str(mut lo.mod, String(", "))), 0, 0.0, [])
+    emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.StrPushStr, sb, s_sep, -1, 0, 0, [])
+    emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.Br, -1, -1, -1, i64(itb), 0, [])
+    lo.cur_blk = itb
+    let ni = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.ListGetUnchecked, IrType.I64, nodes, iv, -1, 0, 0, 0.0, [])
+    let raw_k = jt_call(mut lo, String("__jt_key_at"), IrType.I64, [v, ni])
+    let kv = jt_unpack_val(mut lo, raw_k, kty)
+    tag_val_from_type_name(mut lo, kv, ktn.copy())
+    let ks = lower_to_str(mut lo, kv)
+    emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.StrPushStr, sb, ks, -1, 0, 0, [])
+    if not is_set {
+        let s_col = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.ConstStr, IrType.Str, -1, -1, -1, i64(intern_str(mut lo.mod, String(": "))), 0, 0.0, [])
+        emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.StrPushStr, sb, s_col, -1, 0, 0, [])
+        let raw_v = jt_call(mut lo, String("__jt_val_at"), IrType.I64, [v, ni])
+        let vv = jt_unpack_val(mut lo, raw_v, vty)
+        tag_val_from_type_name(mut lo, vv, vtn.copy())
+        let vs = lower_to_str(mut lo, vv)
+        emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.StrPushStr, sb, vs, -1, 0, 0, [])
+    }
+    let nx = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.Add, IrType.I64, iv, one, -1, 0, 0, 0.0, [])
+    emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.Store, isl, nx, -1, 0, 0, [])
+    emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.Br, -1, -1, -1, i64(cb), 0, [])
+    lo.cur_blk = eb
+    let s_close = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.ConstStr, IrType.Str, -1, -1, -1, i64(intern_str(mut lo.mod, String("\}"))), 0, 0.0, [])
+    emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.StrPushStr, sb, s_close, -1, 0, 0, [])
+    return sb
+}
+
+fn lower_jt_eq(lo: mut Lowerer, lv: i32, rv: i32) -> i32 {
+    let vtn = find_i32_str(lo.val_inner_ty, lv) ?? (find_i32_str(lo.val_inner_ty, rv) ?? String())
+    let is_set = vtn.is_empty()
+    let vty = if not is_set { parse_ir_type(vtn.copy(), lo.struct_map) } else { IrType.I64 }
+    let slot = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.Alloca, IrType.Ptr, -1, -1, -1, 8, 0, 0.0, [])
+    let z = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.ConstInt, IrType.I64, -1, -1, -1, 0, 0, 0.0, [])
+    let one = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.ConstInt, IrType.I64, -1, -1, -1, 1, 0, 0.0, [])
+    emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.Store, slot, z, -1, 0, 0, [])
+    let l1 = jt_call(mut lo, String("__jt_len"), IrType.I64, [lv])
+    let l2 = jt_call(mut lo, String("__jt_len"), IrType.I64, [rv])
+    let leq = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.CmpEq, IrType.Bool, l1, l2, -1, 0, 0, 0.0, [])
+    let b_go = new_block(mut lo.cur_fn, String("jteq.g"))
+    let b_c = new_block(mut lo.cur_fn, String("jteq.c"))
+    let b_b = new_block(mut lo.cur_fn, String("jteq.b"))
+    let b_v = new_block(mut lo.cur_fn, String("jteq.v"))
+    let b_s = new_block(mut lo.cur_fn, String("jteq.s"))
+    let b_ok = new_block(mut lo.cur_fn, String("jteq.ok"))
+    let b_e = new_block(mut lo.cur_fn, String("jteq.e"))
+    emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.CondBr, leq, -1, -1, i64(b_go), i64(b_e), [])
+    lo.cur_blk = b_go
+    let nodes = jt_call(mut lo, String("__jt_collect_nodes"), IrType.List, [lv])
+    let n = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.ListLen, IrType.I64, nodes, -1, -1, 0, 0, 0.0, [])
+    let isl = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.Alloca, IrType.Ptr, -1, -1, -1, 8, 0, 0.0, [])
+    emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.Store, isl, z, -1, 0, 0, [])
+    emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.Br, -1, -1, -1, i64(b_c), 0, [])
+    lo.cur_blk = b_c
+    let iv = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.Load, IrType.I64, isl, -1, -1, 0, 0, 0.0, [])
+    let cm = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.CmpLt, IrType.Bool, iv, n, -1, 0, 0, 0.0, [])
+    emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.CondBr, cm, -1, -1, i64(b_b), i64(b_ok), [])
+    lo.cur_blk = b_b
+    let ni = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.ListGetUnchecked, IrType.I64, nodes, iv, -1, 0, 0, 0.0, [])
+    let kv = jt_call(mut lo, String("__jt_key_at"), IrType.I64, [lv, ni])
+    let hv = jt_call(mut lo, String("__jt_hash_at"), IrType.I64, [lv, ni])
+    let idx2 = jt_call(mut lo, String("__jt_find"), IrType.I64, [rv, kv, hv])
+    let has2 = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.CmpGe, IrType.Bool, idx2, z, -1, 0, 0, 0.0, [])
+    emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.CondBr, has2, -1, -1, i64(if is_set { b_s } else { b_v }), i64(b_e), [])
+    lo.cur_blk = b_v
+    if not is_set {
+        let rv1 = jt_call(mut lo, String("__jt_val_at"), IrType.I64, [lv, ni])
+        let rv2 = jt_call(mut lo, String("__jt_val_at"), IrType.I64, [rv, idx2])
+        let v1 = jt_unpack_val(mut lo, rv1, vty)
+        let v2 = jt_unpack_val(mut lo, rv2, vty)
+        tag_val_from_type_name(mut lo, v1, vtn.copy())
+        tag_val_from_type_name(mut lo, v2, vtn.copy())
+        let veq = lower_eq_values(mut lo, v1, v2)
+        emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.CondBr, veq, -1, -1, i64(b_s), i64(b_e), [])
+    } else {
+        emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.Br, -1, -1, -1, i64(b_s), 0, [])
+    }
+    lo.cur_blk = b_s
+    let nx = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.Add, IrType.I64, iv, one, -1, 0, 0, 0.0, [])
+    emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.Store, isl, nx, -1, 0, 0, [])
+    emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.Br, -1, -1, -1, i64(b_c), 0, [])
+    lo.cur_blk = b_ok
+    emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.Store, slot, one, -1, 0, 0, [])
+    emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.Br, -1, -1, -1, i64(b_e), 0, [])
+    lo.cur_blk = b_e
+    return emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.Load, IrType.Bool, slot, -1, -1, 0, 0, 0.0, [])
+}
+
+fn lower_jt_for_map(lo: mut Lowerer, sid: i32, list_v: i32) {
+    let s = lo.pool.stmts[usize.wrap(sid)].copy()
+    let ktn = jt_resolve_ktn(lo, list_v, -1)
+    let kty = parse_ir_type(ktn.copy(), lo.struct_map)
+    let vtn = find_i32_str(lo.val_inner_ty, list_v) ?? String()
+    let vty = if not vtn.is_empty() { parse_ir_type(vtn.copy(), lo.struct_map) } else { IrType.I64 }
+    let nodes = jt_call(mut lo, String("__jt_collect_nodes"), IrType.List, [list_v])
+    let n = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.ListLen, IrType.I64, nodes, -1, -1, 0, 0, 0.0, [])
+    let idx_slot = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.Alloca, IrType.Ptr, -1, -1, -1, 8, 0, 0.0, [])
+    let z = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.ConstInt, IrType.I64, -1, -1, -1, 0, 0, 0.0, [])
+    let one = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.ConstInt, IrType.I64, -1, -1, -1, 1, 0, 0.0, [])
+    emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.Store, idx_slot, z, -1, 0, 0, [])
+    let cond_b = new_block(mut lo.cur_fn, String("jtf.c"))
+    let body_b = new_block(mut lo.cur_fn, String("jtf.b"))
+    let step_b = new_block(mut lo.cur_fn, String("jtf.s"))
+    let end_b = new_block(mut lo.cur_fn, String("jtf.e"))
+    emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.Br, -1, -1, -1, i64(cond_b), 0, [])
+    lo.cur_blk = cond_b
+    let iv = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.Load, IrType.I64, idx_slot, -1, -1, 0, 0, 0.0, [])
+    let cmp = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.CmpLt, IrType.Bool, iv, n, -1, 0, 0, 0.0, [])
+    emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.CondBr, cmp, -1, -1, i64(body_b), i64(end_b), [])
+    lo.cur_blk = body_b
+    let ni = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.ListGetUnchecked, IrType.I64, nodes, iv, -1, 0, 0, 0.0, [])
+    let raw_k = jt_call(mut lo, String("__jt_key_at"), IrType.I64, [list_v, ni])
+    let kv = jt_unpack_val(mut lo, raw_k, kty)
+    tag_val_from_type_name(mut lo, kv, ktn.copy())
+    let raw_v = jt_call(mut lo, String("__jt_val_at"), IrType.I64, [list_v, ni])
+    let vv = jt_unpack_val(mut lo, raw_v, vty)
+    if not vtn.is_empty() { tag_val_from_type_name(mut lo, vv, vtn.copy()) }
+    lo.scope_depth += 1
+    if s.names.len() > 0 {
+        if vtn.is_empty() {
+            bind_tuple_paths(mut lo, kv, ktn.copy(), s.names.copy())
+        } else {
+            var k_paths: List<String> = []
+            var v_paths: List<String> = []
+            for ni2 in 0usize..s.names.len() {
+                let nm = s.names[ni2].copy()
+                if nm.starts_with("0.") { k_paths.push(nm[2..nm.len()].copy()) }
+                else if nm.starts_with("1.") { v_paths.push(nm[2..nm.len()].copy()) }
+                else if ni2 == 0 and nm != "_" { bind_local_from_type_name(mut lo, nm, kv, ktn.copy()) }
+                else if ni2 == 1 and nm != "_" { bind_local_from_type_name(mut lo, nm, vv, vtn.copy()) }
+            }
+            if k_paths.len() == 1 and not k_paths[0].contains(".") {
+                if k_paths[0] != "_" { bind_local_from_type_name(mut lo, k_paths[0].copy(), kv, ktn.copy()) }
+            } else if k_paths.len() > 0 { bind_tuple_paths(mut lo, kv, ktn.copy(), k_paths) }
+            if v_paths.len() == 1 and not v_paths[0].contains(".") {
+                if v_paths[0] != "_" { bind_local_from_type_name(mut lo, v_paths[0].copy(), vv, vtn.copy()) }
+            } else if v_paths.len() > 0 { bind_tuple_paths(mut lo, vv, vtn.copy(), v_paths) }
+        }
+    } else if s.name != "_" and not s.name.is_empty() {
+        if not vtn.is_empty() {
+            let me = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.ListNew, IrType.Ptr, -1, -1, -1, 2, 0, 0.0, [])
+            emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.ListPush, me, kv, -1, 0, 0, [])
+            emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.ListPush, me, vv, -1, 0, 0, [])
+            lo.val_struct.insert(me, String("__MapEntry"))
+            lo.val_elem.insert(me, kty)
+            lo.val_elem_struct.insert(me, ktn)
+            lo.val_inner_ty.insert(me, vtn.copy())
+            bind_local_from_type_name(mut lo, s.name.copy(), me, String())
+        } else {
+            bind_local_from_type_name(mut lo, s.name.copy(), kv, ktn)
+        }
+    }
+    lo.loops.push(LoopCtx { break_blk: end_b, cont_blk: step_b, break_slot: -1, scope_depth: lo.scope_depth })
+    for i in 0usize..s.body.len() {
+        if block_terminated(lo.cur_fn, lo.cur_blk) { break }
+        lower_stmt(mut lo, s.body[i])
+    }
+    _ = lo.loops.pop()
+    pop_scope(mut lo)
+    if not block_terminated(lo.cur_fn, lo.cur_blk) {
+        emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.Br, -1, -1, -1, i64(step_b), 0, [])
+    }
+    lo.cur_blk = step_b
+    let iv2 = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.Load, IrType.I64, idx_slot, -1, -1, 0, 0, 0.0, [])
+    let nxt = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.Add, IrType.I64, iv2, one, -1, 0, 0, 0.0, [])
+    emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.Store, idx_slot, nxt, -1, 0, 0, [])
+    emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.Br, -1, -1, -1, i64(cond_b), 0, [])
+    lo.cur_blk = end_b
+}
+
+fn lower_jt_for_mut_values(lo: mut Lowerer, sid: i32, map_v: i32) {
+    let s = lo.pool.stmts[usize.wrap(sid)].copy()
+    let vtn = find_i32_str(lo.val_inner_ty, map_v) ?? String()
+    let nodes = jt_call(mut lo, String("__jt_collect_nodes"), IrType.List, [map_v])
+    let n = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.ListLen, IrType.I64, nodes, -1, -1, 0, 0, 0.0, [])
+    let idx_slot = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.Alloca, IrType.Ptr, -1, -1, -1, 8, 0, 0.0, [])
+    let z = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.ConstInt, IrType.I64, -1, -1, -1, 0, 0, 0.0, [])
+    let one = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.ConstInt, IrType.I64, -1, -1, -1, 1, 0, 0.0, [])
+    emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.Store, idx_slot, z, -1, 0, 0, [])
+    let cond_b = new_block(mut lo.cur_fn, String("jtmv.c"))
+    let body_b = new_block(mut lo.cur_fn, String("jtmv.b"))
+    let step_b = new_block(mut lo.cur_fn, String("jtmv.s"))
+    let end_b = new_block(mut lo.cur_fn, String("jtmv.e"))
+    emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.Br, -1, -1, -1, i64(cond_b), 0, [])
+    lo.cur_blk = cond_b
+    let iv = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.Load, IrType.I64, idx_slot, -1, -1, 0, 0, 0.0, [])
+    let cmp = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.CmpLt, IrType.Bool, iv, n, -1, 0, 0, 0.0, [])
+    emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.CondBr, cmp, -1, -1, i64(body_b), i64(end_b), [])
+    lo.cur_blk = body_b
+    let ni = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.ListGetUnchecked, IrType.I64, nodes, iv, -1, 0, 0, 0.0, [])
+    let vptr = jt_call(mut lo, String("__jt_val_ptr_at"), IrType.Ptr, [map_v, ni])
+    lo.scope_depth += 1
+    if s.name != "_" and not s.name.is_empty() {
+        bind_mut_ref_local(mut lo, s.name.copy(), vptr, vtn.copy())
+    }
+    lo.loops.push(LoopCtx { break_blk: end_b, cont_blk: step_b, break_slot: -1, scope_depth: lo.scope_depth })
+    for i in 0usize..s.body.len() {
+        if block_terminated(lo.cur_fn, lo.cur_blk) { break }
+        lower_stmt(mut lo, s.body[i])
+    }
+    _ = lo.loops.pop()
+    pop_scope(mut lo)
+    if not block_terminated(lo.cur_fn, lo.cur_blk) {
+        emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.Br, -1, -1, -1, i64(step_b), 0, [])
+    }
+    lo.cur_blk = step_b
+    let iv2 = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.Load, IrType.I64, idx_slot, -1, -1, 0, 0, 0.0, [])
+    let nxt = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.Add, IrType.I64, iv2, one, -1, 0, 0, 0.0, [])
+    emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.Store, idx_slot, nxt, -1, 0, 0, [])
+    emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.Br, -1, -1, -1, i64(cond_b), 0, [])
+    lo.cur_blk = end_b
 }
 
 fn parse_int_prefix_val(tok: String) -> (bool, i64) {
@@ -3608,6 +5169,15 @@ fn lower_deep_copy(lo: mut Lowerer, v: i32, raw_tn: String) -> i32 {
         return emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.StrCopy, IrType.Str, v, -1, -1, 0, 0, 0.0, [])
     }
     if lo.val_is_map.contains(v) {
+        if is_java_map_val(lo, v) {
+            let c = jt_call(mut lo, String("__jt_copy"), IrType.Ptr, [v])
+            lo.val_is_map.insert(c)
+            if let it = find_i32_str(lo.val_inner_ty, v) { lo.val_inner_ty.insert(c, it) }
+            if let kt = lo.val_elem.get(v) { lo.val_elem.insert(c, kt) }
+            if let kes = find_i32_str(lo.val_elem_struct, v) { lo.val_elem_struct.insert(c, kes) }
+            if let mtn = find_i32_str(lo.val_type_name, v) { lo.val_type_name.insert(c, mtn) }
+            return c
+        }
         let c = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.MapCopy, IrType.Ptr, v, -1, -1, 0, 0, 0.0, [])
         lo.val_is_map.insert(c)
         if let it = find_i32_str(lo.val_inner_ty, v) { lo.val_inner_ty.insert(c, it) }
@@ -3745,6 +5315,10 @@ fn lower_eq_values(lo: mut Lowerer, lv: i32, rv: i32) -> i32 {
     }
     let lt = val_type(lo, lv)
     let rt = val_type(lo, rv)
+    // JavaHashMap / JavaHashSet equality
+    if is_java_map_val(lo, lv) or is_java_map_val(lo, rv) {
+        return lower_jt_eq(mut lo, lv, rv)
+    }
     // Optional equality
     if (lo.val_inner_ty.contains(lv) or lo.val_inner_ty.contains(rv)) and not lo.val_is_map.contains(lv) and not lo.val_is_map.contains(rv) and not lo.val_struct.contains(lv) and not lo.val_struct.contains(rv) and not match lt { List => true, _ => false } {
         let slot = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.Alloca, IrType.Ptr, -1, -1, -1, 8, 0, 0.0, [])
@@ -4670,6 +6244,9 @@ fn lower_to_str(lo: mut Lowerer, v: i32) -> i32 {
     }
     // Map<K, V> / Set<K> formatting: `{k: v, ...}` or `{k, ...}`
     if lo.val_is_map.contains(v) {
+        if is_java_map_val(lo, v) {
+            return lower_jt_to_str(mut lo, v)
+        }
         let kty = lo.val_elem.get(v) ?? IrType.I64
         let vtn = find_i32_str(lo.val_inner_ty, v) ?? String()
         let is_set = vtn.is_empty()
@@ -5954,8 +7531,15 @@ fn lower_ordered_call_args(lo: mut Lowerer, ast_fidx: i32, ir_fidx: i32, arg_exp
                 let lv = lower_expr(mut lo, ae.lhs)
                 let iv = lower_expr(mut lo, ae.rhs)
                 if lo.val_is_map.contains(lv) {
-                    let kis = ensure_map_key_mode(mut lo, lv, iv)
-                    let vptr = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.MapFindPtr, IrType.Ptr, lv, iv, -1, kis, 0, 0.0, [])
+                    let vptr = if is_java_map_val(lo, lv) {
+                        let ktn = ensure_jt_key_mode(mut lo, lv, iv)
+                        let h = lower_jt_spread_hash(mut lo, iv, ktn)
+                        let kp = jt_pack_i64(mut lo, iv)
+                        jt_call(mut lo, String("__jt_find_val_ptr"), IrType.Ptr, [lv, kp, h])
+                    } else {
+                        let kis = ensure_map_key_mode(mut lo, lv, iv)
+                        emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.MapFindPtr, IrType.Ptr, lv, iv, -1, kis, 0, 0.0, [])
+                    }
                     let vtn = find_i32_str(lo.val_inner_ty, lv) ?? String()
                     if not vtn.is_empty() { lo.val_type_name.insert(vptr, vtn) }
                     if is_def_arg { lo.cur_mod = saved_cm_da }
@@ -7453,8 +9037,15 @@ fn lower_opt_method(lo: mut Lowerer, recv: i32, lhs_eid: i32, mname: String, arg
             let base = lower_expr(mut lo, le.lhs)
             let idx = lower_expr(mut lo, le.rhs)
             if lo.val_is_map.contains(base) {
-                let kis = ensure_map_key_mode(mut lo, base, idx)
-                emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.MapInsert, base, idx, nv, kis, 0, [])
+                if is_java_map_val(lo, base) {
+                    let ktn = ensure_jt_key_mode(mut lo, base, idx)
+                    let h = lower_jt_spread_hash(mut lo, idx, ktn)
+                    let kp = jt_pack_i64(mut lo, idx)
+                    jt_call_void(mut lo, String("__jt_put"), [base, kp, nv, h])
+                } else {
+                    let kis = ensure_map_key_mode(mut lo, base, idx)
+                    emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.MapInsert, base, idx, nv, kis, 0, [])
+                }
             } else {
                 emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.ListSet, base, idx, nv, 0, 0, [])
             }
@@ -7473,8 +9064,15 @@ fn lower_opt_method(lo: mut Lowerer, recv: i32, lhs_eid: i32, mname: String, arg
             let base = lower_expr(mut lo, le.lhs)
             let idx = lower_expr(mut lo, le.rhs)
             if lo.val_is_map.contains(base) {
-                let kis = ensure_map_key_mode(mut lo, base, idx)
-                emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.MapInsert, base, idx, sv, kis, 0, [])
+                if is_java_map_val(lo, base) {
+                    let ktn = ensure_jt_key_mode(mut lo, base, idx)
+                    let h = lower_jt_spread_hash(mut lo, idx, ktn)
+                    let kp = jt_pack_i64(mut lo, idx)
+                    jt_call_void(mut lo, String("__jt_put"), [base, kp, sv, h])
+                } else {
+                    let kis = ensure_map_key_mode(mut lo, base, idx)
+                    emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.MapInsert, base, idx, sv, kis, 0, [])
+                }
             } else {
                 emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.ListSet, base, idx, sv, 0, 0, [])
             }
@@ -9384,6 +10982,10 @@ fn lower_expr_method_call(lo: mut Lowerer, e: Expr) -> i32 {
 
     // Map / Set methods
     if lo.val_is_map.contains(recv) {
+        if is_java_map_val(lo, recv) {
+            let jtr = lower_jt_method(mut lo, recv, e.copy())
+            if jtr >= 0 { return jtr }
+        }
         if e.text == "insert" or e.text == "insert_first" or e.text == "insert_last" {
             var kv = lower_expr(mut lo, e.args[0])
             if (find_i32_str(lo.val_struct, kv) ?? String()) == "__Box" {
@@ -10976,68 +12578,7 @@ fn lower_expr_method_call(lo: mut Lowerer, e: Expr) -> i32 {
     }
     if e.text == "java_hash" and e.args.len() == 0 {
         let r_tn = find_i32_str(lo.val_type_name, recv) ?? String()
-        let s32 = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.ConstInt, IrType.I64, -1, -1, -1, 32, 0, 0.0, [])
-        if match rt { Bool => true, _ => false } {
-            let c1231 = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.ConstInt, IrType.I64, -1, -1, -1, 1231, 0, 0.0, [])
-            let c1237 = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.ConstInt, IrType.I64, -1, -1, -1, 1237, 0, 0.0, [])
-            let slot = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.Alloca, IrType.Ptr, -1, -1, -1, 8, 0, 0.0, [])
-            emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.Store, slot, c1237, -1, 0, 0, [])
-            let tb = new_block(mut lo.cur_fn, String("jh.t"))
-            let eb = new_block(mut lo.cur_fn, String("jh.e"))
-            emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.CondBr, recv, -1, -1, i64(tb), i64(eb), [])
-            lo.cur_blk = tb
-            emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.Store, slot, c1231, -1, 0, 0, [])
-            emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.Br, -1, -1, -1, i64(eb), 0, [])
-            lo.cur_blk = eb
-            return emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.Load, IrType.I64, slot, -1, -1, 0, 0, 0.0, [])
-        }
-        if is_f64_ty(rt) {
-            let bits = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.F64ToBits, IrType.I64, recv, -1, -1, 0, 0, 0.0, [])
-            let hi = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.UShr, IrType.I64, bits, s32, -1, 0, 0, 0.0, [])
-            let xr = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.Xor, IrType.I64, bits, hi, -1, 0, 0, 0.0, [])
-            let sh = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.Shl, IrType.I64, xr, s32, -1, 0, 0, 0.0, [])
-            return emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.Shr, IrType.I64, sh, s32, -1, 0, 0, 0.0, [])
-        }
-        if is_str_ty(rt) {
-            // Java String.hashCode(): h = 31 * h + byte (UTF-8 / ASCII)
-            let ln = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.StrLen, IrType.I64, recv, -1, -1, 0, 0, 0.0, [])
-            let z = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.ConstInt, IrType.I64, -1, -1, -1, 0, 0, 0.0, [])
-            let one = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.ConstInt, IrType.I64, -1, -1, -1, 1, 0, 0.0, [])
-            let c31 = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.ConstInt, IrType.I64, -1, -1, -1, 31, 0, 0.0, [])
-            let isl = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.Alloca, IrType.Ptr, -1, -1, -1, 8, 0, 0.0, [])
-            let hsl = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.Alloca, IrType.Ptr, -1, -1, -1, 8, 0, 0.0, [])
-            emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.Store, isl, z, -1, 0, 0, [])
-            emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.Store, hsl, z, -1, 0, 0, [])
-            let cb = new_block(mut lo.cur_fn, String("jhs.c"))
-            let bb = new_block(mut lo.cur_fn, String("jhs.b"))
-            let eb = new_block(mut lo.cur_fn, String("jhs.e"))
-            emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.Br, -1, -1, -1, i64(cb), 0, [])
-            lo.cur_blk = cb
-            let iv = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.Load, IrType.I64, isl, -1, -1, 0, 0, 0.0, [])
-            let lt = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.CmpLt, IrType.Bool, iv, ln, -1, 0, 0, 0.0, [])
-            emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.CondBr, lt, -1, -1, i64(bb), i64(eb), [])
-            lo.cur_blk = bb
-            let ch = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.StrByteAt, IrType.I64, recv, iv, -1, 0, 0, 0.0, [])
-            let hv = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.Load, IrType.I64, hsl, -1, -1, 0, 0, 0.0, [])
-            let hm = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.Mul, IrType.I64, hv, c31, -1, 0, 0, 0.0, [])
-            let ha = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.Add, IrType.I64, hm, ch, -1, 0, 0, 0.0, [])
-            emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.Store, hsl, ha, -1, 0, 0, [])
-            let ni = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.Add, IrType.I64, iv, one, -1, 0, 0, 0.0, [])
-            emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.Store, isl, ni, -1, 0, 0, [])
-            emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.Br, -1, -1, -1, i64(cb), 0, [])
-            lo.cur_blk = eb
-            let fh = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.Load, IrType.I64, hsl, -1, -1, 0, 0, 0.0, [])
-            let sh = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.Shl, IrType.I64, fh, s32, -1, 0, 0, 0.0, [])
-            return emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.Shr, IrType.I64, sh, s32, -1, 0, 0, 0.0, [])
-        }
-        if r_tn == "i64" or r_tn == "u64" or r_tn == "usize" or r_tn == "isize" {
-            let hi = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.UShr, IrType.I64, recv, s32, -1, 0, 0, 0.0, [])
-            let xr = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.Xor, IrType.I64, recv, hi, -1, 0, 0, 0.0, [])
-            let sh = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.Shl, IrType.I64, xr, s32, -1, 0, 0, 0.0, [])
-            return emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.Shr, IrType.I64, sh, s32, -1, 0, 0, 0.0, [])
-        }
-        let sh = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.Shl, IrType.I64, recv, s32, -1, 0, 0, 0.0, [])
-        return emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.Shr, IrType.I64, sh, s32, -1, 0, 0, 0.0, [])
+        return lower_java_hash_value(mut lo, recv, r_tn)
     }
     if e.text == "to_string" and e.args.len() == 0 {
         return lower_to_str(mut lo, recv)
@@ -11117,6 +12658,40 @@ fn lower_expr_call(lo: mut Lowerer, e: Expr) -> i32 {
     if cname == "__calxc_main_exit" and e.args.len() == 0 {
         emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.ScratchCtrl, -1, -1, -1, 8, 0, [])
         return emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.ConstInt, IrType.Void, -1, -1, -1, 0, 0, 0.0, [])
+    }
+    if cname == "__jt_str_eq" and e.args.len() == 2 {
+        let a = lower_expr(mut lo, e.args[0])
+        let b = lower_expr(mut lo, e.args[1])
+        return emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.StrEq, IrType.Bool, a, b, -1, 0, 0, 0.0, [])
+    }
+    if cname == "__jt_str_len" and e.args.len() == 1 {
+        let a = lower_expr(mut lo, e.args[0])
+        return emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.StrLen, IrType.I64, a, -1, -1, 0, 0, 0.0, [])
+    }
+    if cname == "__jt_str_byte" and e.args.len() == 2 {
+        let a = lower_expr(mut lo, e.args[0])
+        let b = lower_expr(mut lo, e.args[1])
+        return emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.StrByteAt, IrType.I64, a, b, -1, 0, 0, 0.0, [])
+    }
+    if cname == "__jt_call_eq" and e.args.len() == 3 {
+        let fp = lower_expr(mut lo, e.args[0])
+        let a = lower_expr(mut lo, e.args[1])
+        let b = lower_expr(mut lo, e.args[2])
+        return emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.CallIndirect, IrType.Bool, fp, -1, -1, 0, 0, 0.0, [a, b])
+    }
+    if cname == "__jt_call_cmp" and e.args.len() == 3 {
+        let fp = lower_expr(mut lo, e.args[0])
+        let a = lower_expr(mut lo, e.args[1])
+        let b = lower_expr(mut lo, e.args[2])
+        return emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.CallIndirect, IrType.I64, fp, -1, -1, 0, 0, 0.0, [a, b])
+    }
+    if cname == "__jt_list_elem_ptr" and e.args.len() == 2 {
+        let xs = lower_expr(mut lo, e.args[0])
+        let idx = lower_expr(mut lo, e.args[1])
+        let dp = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.Load, IrType.Ptr, xs, -1, -1, 0, 0, 0.0, [])
+        let c8 = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.ConstInt, IrType.I64, -1, -1, -1, 8, 0, 0.0, [])
+        let off = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.Mul, IrType.I64, idx, c8, -1, 0, 0, 0.0, [])
+        return emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.Add, IrType.Ptr, dp, off, -1, 0, 0, 0.0, [])
     }
     if cname == "__calxc_empty_str" and e.args.len() == 0 {
         return emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.StaticEmpty, IrType.Str, -1, -1, -1, 1, 0, 0.0, [])
@@ -11491,14 +13066,36 @@ fn lower_expr_call(lo: mut Lowerer, e: Expr) -> i32 {
         return emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.ConstStr, IrType.Str, -1, -1, -1, i64(sid), 0, 0.0, [])
     }
     if cname == "List" or cname == "Deque" or cname == "SlotMap" or cname == "PriorityQueue" or cname == "ArenaList" {
+        let exp_lc = resolve_alias(lo, lo.expected_type.copy())
+        lo.expected_type = String()
         var ta_lc = String()
         if e.lhs >= 0 { ta_lc = lo.pool.exprs[usize.wrap(e.lhs)].type_arg.copy() }
+        if ta_lc.is_empty() and is_packed_list_type_name(exp_lc.copy()) {
+            ta_lc = resolve_alias(lo, parse_list_inner(exp_lc))
+        }
         let ec_lc = if cname != "SlotMap" and not ta_lc.is_empty() { elem_type_code(resolve_alias(lo, ta_lc.copy())) } else { 0 }
         let l = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.ListNew, IrType.List, -1, -1, -1, 0, ec_lc, 0.0, [])
         if not ta_lc.is_empty() { tag_val_from_type_name(mut lo, l, "{cname}<{ta_lc}>") }
         return l
     }
-    if cname == "Map" or cname == "Set" or cname == "LinkedMap" or cname == "LinkedSet" or cname == "SortedMap" or cname == "SortedSet" or cname == "JavaHashMap" or cname == "JavaHashSet" or cname == "OpenHashMap" or cname == "OpenHashSet" {
+    if cname == "JavaHashMap" or cname == "JavaHashSet" {
+        let exp_jm = resolve_alias(lo, lo.expected_type.copy())
+        lo.expected_type = String()
+        let is_set_jm = cname == "JavaHashSet"
+        let init_cap_v = if e.args.len() >= 1 {
+            lower_expr(mut lo, e.args[0])
+        } else {
+            emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.ConstInt, IrType.I64, -1, -1, -1, -1, 0, 0.0, [])
+        }
+        var full_jm = String()
+        if e.lhs >= 0 {
+            let ta = lo.pool.exprs[usize.wrap(e.lhs)].type_arg.copy()
+            if not ta.is_empty() { full_jm = "{cname}<{ta}>" }
+        }
+        if full_jm.is_empty() and is_java_map_tn(exp_jm.copy()) { full_jm = exp_jm }
+        return lower_jt_new(mut lo, init_cap_v, full_jm, is_set_jm)
+    }
+    if cname == "Map" or cname == "Set" or cname == "LinkedMap" or cname == "LinkedSet" or cname == "SortedMap" or cname == "SortedSet" or cname == "OpenHashMap" or cname == "OpenHashSet" {
         if (cname == "OpenHashMap" or cname == "OpenHashSet") and e.args.len() >= 2 {
             _ = lower_expr(mut lo, e.args[0])
             let lfv = lower_expr(mut lo, e.args[1])
@@ -12476,12 +14073,26 @@ fn lower_expr(lo: mut Lowerer, eid: i32) -> i32 {
             return p
         },
         MapNew | SetNew => {
+            let exp_mn = resolve_alias(lo, lo.expected_type.copy())
+            lo.expected_type = String()
             let is_set_ctor = match e.kind { SetNew => true, _ => false }
             let ctor = if e.pat_kind == 1 { if is_set_ctor { String("LinkedSet") } else { String("LinkedMap") } }
                 else if e.pat_kind == 2 { if is_set_ctor { String("SortedSet") } else { String("SortedMap") } }
                 else if e.pat_kind == 3 { if is_set_ctor { String("JavaHashSet") } else { String("JavaHashMap") } }
                 else if e.pat_kind == 4 { if is_set_ctor { String("OpenHashSet") } else { String("OpenHashMap") } }
                 else { if is_set_ctor { String("Set") } else { String("Map") } }
+            if e.pat_kind == 3 {
+                let init_cap_v = if e.args.len() >= 1 {
+                    lower_expr(mut lo, e.args[0])
+                } else {
+                    emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.ConstInt, IrType.I64, -1, -1, -1, -1, 0, 0.0, [])
+                }
+                var full_jm = String()
+                if is_set_ctor and not e.text.is_empty() { full_jm = "JavaHashSet<{e.text}>" }
+                else if not is_set_ctor and not e.text.is_empty() and e.field_names.len() > 0 { full_jm = "JavaHashMap<{e.text}, {e.field_names[0]}>" }
+                if full_jm.is_empty() and is_java_map_tn(exp_mn.copy()) { full_jm = exp_mn }
+                return lower_jt_new(mut lo, init_cap_v, full_jm, is_set_ctor)
+            }
             if (ctor == "OpenHashMap" or ctor == "OpenHashSet") and e.args.len() >= 2 {
                 _ = lower_expr(mut lo, e.args[0])
                 let lfv = lower_expr(mut lo, e.args[1])
@@ -12510,12 +14121,16 @@ fn lower_expr(lo: mut Lowerer, eid: i32) -> i32 {
             return m
         },
         TupleLit => {
+            let exp_tn = resolve_alias(lo, lo.expected_type.copy())
+            lo.expected_type = String()
+            let exp_parts = if exp_tn.starts_with("(") and exp_tn.ends_with(")") { parse_tuple_parts(exp_tn) } else { List<String>() }
             let cap: i64 = if e.args.len() > 4 { i64.wrap(e.args.len()) } else { 4 }
             let tup = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.ListNew, IrType.Ptr, -1, -1, -1, cap, 0, 0.0, [])
             var tdesc = String("(")
             for i in 0usize..e.args.len() {
                 if i > 0 { tdesc.push_str(", ") }
-                let av = lower_expr(mut lo, e.args[i])
+                let exp_i = if i < exp_parts.len() { resolve_alias(lo, exp_parts[i].copy()) } else { String() }
+                let av = lower_expr_with_expected(mut lo, e.args[i], exp_i)
                 emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.ListPush, tup, av, -1, 0, 0, [])
                 if let tn = find_i32_str(lo.val_type_name, av) {
                     tdesc.push_str(tn)
@@ -12789,8 +14404,9 @@ fn lower_expr(lo: mut Lowerer, eid: i32) -> i32 {
             let rv = lower_expr(mut lo, e.rhs)
             let lt = val_type(lo, lv)
             let rt = val_type(lo, rv)
-            // Optional / Tuple / List / Box / Shared equality (`==` / `!=`)
+            // Optional / Tuple / List / Box / Shared / JavaHashMap equality (`==` / `!=`)
             if match e.bin_op { Eq | Ne => true, _ => false } and (
+                is_java_map_val(lo, lv) or is_java_map_val(lo, rv) or
                 (find_i32_str(lo.val_struct, lv) ?? String()) == "__Box" or (find_i32_str(lo.val_struct, rv) ?? String()) == "__Box" or
                 ((lo.val_inner_ty.contains(lv) or lo.val_inner_ty.contains(rv)) and not lo.val_is_map.contains(lv) and not lo.val_is_map.contains(rv) and not lo.val_struct.contains(lv) and not lo.val_struct.contains(rv) and not match lt { List => true, _ => false }) or
                 lo.val_tuple_tn.contains(lv) or lo.val_tuple_tn.contains(rv) or
@@ -13596,6 +15212,22 @@ fn lower_expr(lo: mut Lowerer, eid: i32) -> i32 {
             let base = lower_expr(mut lo, e.lhs)
             let idx = lower_expr(mut lo, e.rhs)
             if lo.val_is_map.contains(base) {
+                if is_java_map_val(lo, base) {
+                    let ktn = ensure_jt_key_mode(mut lo, base, idx)
+                    let h = lower_jt_spread_hash(mut lo, idx, ktn)
+                    let kp = jt_pack_i64(mut lo, idx)
+                    let jidx = jt_call(mut lo, String("__jt_find"), IrType.I64, [base, kp, h])
+                    let z = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.ConstInt, IrType.I64, -1, -1, -1, 0, 0, 0.0, [])
+                    let jfound = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.CmpGe, IrType.Bool, jidx, z, -1, 0, 0, 0.0, [])
+                    let msg_id = intern_str(mut lo.mod, String("panic: the key isn't in the map; add it with `insert`"))
+                    emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.Assert, jfound, -1, -1, i64(msg_id), 0, [])
+                    let inn = find_i32_str(lo.val_inner_ty, base) ?? String()
+                    let ety = if not inn.is_empty() { parse_ir_type(inn.copy(), lo.struct_map) } else { IrType.I64 }
+                    let raw_v = jt_call(mut lo, String("__jt_val_at"), IrType.I64, [base, jidx])
+                    let pv = jt_unpack_val(mut lo, raw_v, ety)
+                    if not inn.is_empty() { tag_val_from_type_name(mut lo, pv, inn) }
+                    return pv
+                }
                 let kis = ensure_map_key_mode(mut lo, base, idx)
                 let opt = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.MapGet, IrType.Ptr, base, idx, -1, kis, 0, 0.0, [])
                 let tg = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.PairTag, IrType.I64, opt, -1, -1, 0, 0, 0.0, [])
@@ -15295,6 +16927,29 @@ fn lower_stmt(lo: mut Lowerer, sid: i32) {
                     let idx = lower_expr(mut lo, tgt.rhs)
                     let rv = lower_expr(mut lo, s.value)
                     if lo.val_is_map.contains(base) {
+                        if is_java_map_val(lo, base) {
+                            let ktn = ensure_jt_key_mode(mut lo, base, idx)
+                            let h = lower_jt_spread_hash(mut lo, idx, ktn)
+                            let kp = jt_pack_i64(mut lo, idx)
+                            if s.assign_op != 0 {
+                                let jidx = jt_call(mut lo, String("__jt_find"), IrType.I64, [base, kp, h])
+                                let z = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.ConstInt, IrType.I64, -1, -1, -1, 0, 0, 0.0, [])
+                                let jfound = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.CmpGe, IrType.Bool, jidx, z, -1, 0, 0, 0.0, [])
+                                let msg_id = intern_str(mut lo.mod, String("panic: the key isn't in the map; add it with `insert`"))
+                                emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.Assert, jfound, -1, -1, i64(msg_id), 0, [])
+                                let inn = find_i32_str(lo.val_inner_ty, base) ?? String()
+                                let ety = if not inn.is_empty() { parse_ir_type(inn.copy(), lo.struct_map) } else { IrType.I64 }
+                                let raw_v = jt_call(mut lo, String("__jt_val_at"), IrType.I64, [base, jidx])
+                                let cur_v = jt_unpack_val(mut lo, raw_v, ety)
+                                let nv = lower_compound(mut lo, s.assign_op, cur_v, rv)
+                                let nvp = jt_pack_i64(mut lo, nv)
+                                jt_call_void(mut lo, String("__jt_set_val"), [base, jidx, nvp])
+                            } else {
+                                let rvp = jt_pack_i64(mut lo, rv)
+                                jt_call_void(mut lo, String("__jt_put"), [base, kp, rvp, h])
+                            }
+                            return
+                        }
                         var nv = rv
                         if s.assign_op != 0 {
                             let kis_g = ensure_map_key_mode(mut lo, base, idx)
@@ -15510,8 +17165,15 @@ fn lower_stmt(lo: mut Lowerer, sid: i32) {
                 let m_v = lower_expr(mut lo, ce.lhs)
                 if lo.val_is_map.contains(m_v) {
                     let k_v = lower_expr(mut lo, ce.args[0])
-                    let kis = ensure_map_key_mode(mut lo, m_v, k_v)
-                    let vptr = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.MapFindPtr, IrType.Ptr, m_v, k_v, -1, kis, 0, 0.0, [])
+                    let vptr = if is_java_map_val(lo, m_v) {
+                        let ktn = ensure_jt_key_mode(mut lo, m_v, k_v)
+                        let h = lower_jt_spread_hash(mut lo, k_v, ktn)
+                        let kp = jt_pack_i64(mut lo, k_v)
+                        jt_call(mut lo, String("__jt_find_val_ptr"), IrType.Ptr, [m_v, kp, h])
+                    } else {
+                        let kis = ensure_map_key_mode(mut lo, m_v, k_v)
+                        emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.MapFindPtr, IrType.Ptr, m_v, k_v, -1, kis, 0, 0.0, [])
+                    }
                     let z = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.ConstInt, IrType.I64, -1, -1, -1, 0, 0, 0.0, [])
                     let found = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.CmpNe, IrType.Bool, vptr, z, -1, 0, 0, 0.0, [])
                     let tb = new_block(mut lo.cur_fn, String("ifl.t"))
@@ -15851,6 +17513,16 @@ fn lower_stmt(lo: mut Lowerer, sid: i32) {
             }
         },
         ForEach => {
+            if s.inclusive and s.names.len() == 0 {
+                let fve = lo.pool.exprs[usize.wrap(s.value)].copy()
+                if match fve.kind { MethodCall => fve.text == "values" and fve.args.len() == 0, _ => false } {
+                    let mv = lower_expr(mut lo, fve.lhs)
+                    if is_java_map_val(lo, mv) {
+                        lower_jt_for_mut_values(mut lo, sid, mv)
+                        return
+                    }
+                }
+            }
             let list_v = lower_expr(mut lo, s.value)
             if lo.val_is_map.contains(list_v) {
                 lower_for_map(mut lo, sid, list_v)
