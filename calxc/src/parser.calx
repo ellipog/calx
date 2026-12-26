@@ -859,24 +859,38 @@ fn parse_primary(p: mut Parser, allow_struct: bool) -> i32 {
         if eat(mut p, TokKind.KwLet) {
             var pat_k: i32 = 0
             var bname = String()
-            let pt = expect(mut p, TokKind.Ident, String("binding name"))
-            var ptxt = tok_text(p.src, pt)
-            while eat(mut p, TokKind.Dot) {
-                let vt = expect(mut p, TokKind.Ident, String("variant name"))
-                ptxt = tok_text(p.src, vt)
-            }
+            var bnames: List<String> = []
             if eat(mut p, TokKind.LParen) {
-                if ptxt == "some" or ptxt == "ok" or ptxt == "err" {
-                    pat_k = if ptxt == "ok" { 1 } else if ptxt == "err" { 2 } else { 0 }
-                } else {
-                    pat_k = 4
+                pat_k = 3
+                while not at(p, TokKind.RParen) and not at(p, TokKind.Eof) {
+                    let pb = p.pos
+                    let sub = parse_match_pat(mut p)
+                    let sn = if match sub.kind { IdentPat => sub.bind_names.len() == 0, _ => false } { sub.text.copy() } else { pat_simple_bind(sub) }
+                    bnames.push(sn)
+                    if not eat(mut p, TokKind.Comma) { break }
+                    if p.pos == pb { skip(mut p) }
                 }
-                let sub = parse_match_pat(mut p)
-                bname = if match sub.kind { IdentPat => sub.bind_names.len() == 0, _ => false } { sub.text.copy() } else { pat_simple_bind(sub) }
-                while eat(mut p, TokKind.Comma) { _ = parse_match_pat(mut p) }
                 expect_tok(mut p, TokKind.RParen, String("`)`"))
             } else {
-                bname = ptxt
+                let pt = expect(mut p, TokKind.Ident, String("binding name"))
+                var ptxt = tok_text(p.src, pt)
+                while eat(mut p, TokKind.Dot) {
+                    let vt = expect(mut p, TokKind.Ident, String("variant name"))
+                    ptxt = tok_text(p.src, vt)
+                }
+                if eat(mut p, TokKind.LParen) {
+                    if ptxt == "some" or ptxt == "ok" or ptxt == "err" {
+                        pat_k = if ptxt == "ok" { 1 } else if ptxt == "err" { 2 } else { 0 }
+                    } else {
+                        pat_k = 4
+                    }
+                    let sub = parse_match_pat(mut p)
+                    bname = if match sub.kind { IdentPat => sub.bind_names.len() == 0, _ => false } { sub.text.copy() } else { pat_simple_bind(sub) }
+                    while eat(mut p, TokKind.Comma) { _ = parse_match_pat(mut p) }
+                    expect_tok(mut p, TokKind.RParen, String("`)`"))
+                } else {
+                    bname = ptxt
+                }
             }
             expect_tok(mut p, TokKind.Eq, String("`=`"))
             eat_opt(mut p, TokKind.KwMut)
@@ -898,6 +912,7 @@ fn parse_primary(p: mut Parser, allow_struct: bool) -> i32 {
             }
             var ie = make_expr(ExprKind.IfLetExpr, t.line, t.col)
             ie.text = bname
+            ie.field_names = bnames
             ie.pat_kind = pat_k
             ie.lhs = c
             ie.rhs = then_id
@@ -1053,13 +1068,15 @@ fn parse_primary(p: mut Parser, allow_struct: bool) -> i32 {
             skip(mut p) // `<`
             var targs_ok = true
             var first_ta = true
+            var first_ta_str = String()
             while not at_type_gt(p) and not at(p, TokKind.Eof) {
                 let pb = p.pos
                 if not first_ta {
                     if not eat(mut p, TokKind.Comma) { targs_ok = false; break }
                 }
+                let ta_tn = parse_type_name(mut p)
+                if first_ta { first_ta_str = ta_tn }
                 first_ta = false
-                _ = parse_type_name(mut p)
                 if p.pool.diags.len() > saved_diags { targs_ok = false; break }
                 if p.pos == pb { targs_ok = false; break }
             }
@@ -1069,6 +1086,7 @@ fn parse_primary(p: mut Parser, allow_struct: bool) -> i32 {
                     skip(mut p)
                     var se = make_expr(ExprKind.StructLit, t.line, t.col)
                     se.text = name
+                    se.type_arg = first_ta_str
                     while not at(p, TokKind.RBrace) and not at(p, TokKind.Eof) {
                         let before = p.pos
                         let ft = expect(mut p, TokKind.Ident, String("field name"))
@@ -1091,6 +1109,7 @@ fn parse_primary(p: mut Parser, allow_struct: bool) -> i32 {
                 }
                 var e = make_expr(ExprKind.Ident, t.line, t.col)
                 e.text = name
+                e.type_arg = first_ta_str
                 return add_expr(mut p.pool, e)
             }
             // Backtrack — it was a `<` comparison, not generic type args!
@@ -1247,6 +1266,7 @@ fn parse_postfix(p: mut Parser, allow_struct: bool) -> i32 {
             let mt = expect(mut p, TokKind.Ident, String("field or method name"))
             let mname = tok_text(p.src, mt)
             // Optional generic turbofish on method or qualified type: `x.cast<U>()`, `shapes.first<str>(...)`, `shapes.Pair<i32> { ... }`
+            var meth_ta = String()
             if at(p, TokKind.Lt) {
                 let saved_pos = p.pos
                 let saved_gt = p.gt_pending
@@ -1259,14 +1279,16 @@ fn parse_postfix(p: mut Parser, allow_struct: bool) -> i32 {
                     if not first_ta {
                         if not eat(mut p, TokKind.Comma) { targs_ok = false; break }
                     }
+                    let ta_tn = parse_type_name(mut p)
+                    if first_ta { meth_ta = ta_tn }
                     first_ta = false
-                    _ = parse_type_name(mut p)
                     if p.pool.diags.len() > saved_diags { targs_ok = false; break }
                     if p.pos == pb { targs_ok = false; break }
                 }
                 if not (targs_ok and eat_type_gt(mut p) and (at(p, TokKind.LParen) or at(p, TokKind.Dot) or (allow_struct and at(p, TokKind.LBrace)))) {
                     p.pos = saved_pos
                     p.gt_pending = saved_gt
+                    meth_ta = String()
                     while p.pool.diags.len() > saved_diags { _ = p.pool.diags.pop() }
                 }
             }
@@ -1275,6 +1297,7 @@ fn parse_postfix(p: mut Parser, allow_struct: bool) -> i32 {
                 var mc = make_expr(ExprKind.MethodCall, t.line, t.col)
                 mc.lhs = lhs
                 mc.text = mname
+                mc.type_arg = meth_ta
                 mc.args = args
                 mc.field_names = arg_names
                 lhs = add_expr(mut p.pool, mc)
@@ -1958,9 +1981,25 @@ fn parse_stmt(p: mut Parser) -> i32 {
         s.body = parse_block_stmts(mut p)
         return add_stmt(mut p.pool, s)
     }
-    // `parallel for ...`
-    let is_par_for = at(p, TokKind.Ident) and tok_text(p.src, t) == "parallel" and p.pos + 1 < p.toks.len() and kind_eq(p.toks[p.pos + 1].kind, TokKind.KwFor)
-    if is_par_for { skip(mut p) }
+    // `parallel for ...` or `parallel(pool) for ...`
+    if at(p, TokKind.Ident) and tok_text(p.src, t) == "parallel" {
+        if p.pos + 1 < p.toks.len() and kind_eq(p.toks[p.pos + 1].kind, TokKind.KwFor) {
+            skip(mut p)
+        } else if p.pos + 1 < p.toks.len() and kind_eq(p.toks[p.pos + 1].kind, TokKind.LParen) {
+            let saved_p = p.pos
+            skip(mut p) // `parallel`
+            skip(mut p) // `(`
+            var pd: i32 = 1
+            while pd > 0 and not at(p, TokKind.Eof) {
+                if at(p, TokKind.LParen) { pd += 1 }
+                else if at(p, TokKind.RParen) { pd -= 1 }
+                skip(mut p)
+            }
+            if not at(p, TokKind.KwFor) {
+                p.pos = saved_p
+            }
+        }
+    }
     if eat(mut p, TokKind.KwFor) {
         var vname = String()
         var vpaths: List<String> = []

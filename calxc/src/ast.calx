@@ -109,6 +109,7 @@ pub struct Expr {
     pub float_val: f64
     pub bool_val: bool
     pub text: String
+    pub type_arg: String
     pub un_op: UnOp
     pub bin_op: BinOp
     pub lhs: i32
@@ -283,6 +284,7 @@ pub fn make_expr(kind: ExprKind, line: i64, col: i64) -> Expr {
         float_val: 0.0,
         bool_val: false,
         text: String(),
+        type_arg: String(),
         un_op: UnOp.Neg,
         bin_op: BinOp.Add,
         lhs: -1,
