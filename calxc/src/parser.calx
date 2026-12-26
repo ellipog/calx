@@ -1383,18 +1383,19 @@ fn parse_primary(p: mut Parser, allow_struct: bool) -> i32 {
         var ce = make_expr(ExprKind.Closure, t.line, t.col)
         while not at(p, TokKind.Pipe) and not at(p, TokKind.Eof) {
             let before = p.pos
-            eat_opt(mut p, TokKind.KwMut)
+            var is_cmut = eat(mut p, TokKind.KwMut)
             eat_opt(mut p, TokKind.KwOwn)
             let pt = expect(mut p, TokKind.Ident, String("closure parameter"))
             var pentry = tok_text(p.src, pt)
             if eat(mut p, TokKind.Colon) {
-                eat_opt(mut p, TokKind.KwMut)
+                if eat(mut p, TokKind.KwMut) { is_cmut = true }
                 eat_opt(mut p, TokKind.KwOwn)
                 let pty = parse_type_name(mut p)
                 pentry.push_str(":")
                 pentry.push_str(pty)
             }
             ce.field_names.push(pentry)
+            ce.arg_is_mut.push(is_cmut)
             if not eat(mut p, TokKind.Comma) { break }
             if p.pos == before { skip(mut p) }
         }
@@ -1475,40 +1476,30 @@ fn parse_primary(p: mut Parser, allow_struct: bool) -> i32 {
             var pat_k: i32 = 0
             var bname = String()
             var bnames: List<String> = []
-            if eat(mut p, TokKind.LParen) {
-                pat_k = 3
-                while not at(p, TokKind.RParen) and not at(p, TokKind.Eof) {
-                    let pb = p.pos
-                    let sub = parse_match_pat(mut p)
-                    let sn = if match sub.kind { IdentPat => sub.bind_names.len() == 0, _ => false } { sub.text.copy() } else { pat_simple_bind(sub) }
-                    bnames.push(sn)
-                    if not eat(mut p, TokKind.Comma) { break }
-                    if p.pos == pb { skip(mut p) }
-                }
-                expect_tok(mut p, TokKind.RParen, String("`)`"))
+            var pat_id_plus1: i64 = 0
+            var if_let_mut = eat(mut p, TokKind.KwMut)
+            if at(p, TokKind.Ident) and p.pos + 1 < p.toks.len() and kind_eq(p.toks[p.pos + 1].kind, TokKind.Eq) {
+                let pt = bump(mut p)
+                bname = tok_text(p.src, pt)
             } else {
-                let pt = expect(mut p, TokKind.Ident, String("binding name"))
-                var ptxt = tok_text(p.src, pt)
-                while eat(mut p, TokKind.Dot) {
-                    let vt = expect(mut p, TokKind.Ident, String("variant name"))
-                    ptxt = tok_text(p.src, vt)
+                let mp = parse_match_pat(mut p)
+                pat_id_plus1 = i64(add_pat(mut p.pool, mp.copy())) + 1
+                pat_k = match mp.kind {
+                    OkPat | OkSomePat | OkNonePat | OkUnit => 1,
+                    ErrPat => 2,
+                    Tuple2Pat => 3,
+                    SomePat => 0,
+                    _ => 4,
                 }
-                if eat(mut p, TokKind.LParen) {
-                    if ptxt == "some" or ptxt == "ok" or ptxt == "err" {
-                        pat_k = if ptxt == "ok" { 1 } else if ptxt == "err" { 2 } else { 0 }
-                    } else {
-                        pat_k = 4
-                    }
-                    let sub = parse_match_pat(mut p)
-                    bname = if match sub.kind { IdentPat => sub.bind_names.len() == 0, _ => false } { sub.text.copy() } else { pat_simple_bind(sub) }
-                    while eat(mut p, TokKind.Comma) { _ = parse_match_pat(mut p) }
-                    expect_tok(mut p, TokKind.RParen, String("`)`"))
-                } else {
-                    bname = ptxt
+                var all_bn: List<String> = []
+                collect_pat_bind_names(p.pool, mp, mut all_bn)
+                if all_bn.len() > 0 {
+                    bname = all_bn[0].copy()
+                    for bi in 1usize..all_bn.len() { bnames.push(all_bn[bi].copy()) }
                 }
             }
             expect_tok(mut p, TokKind.Eq, String("`=`"))
-            eat_opt(mut p, TokKind.KwMut)
+            if eat(mut p, TokKind.KwMut) { if_let_mut = true }
             let c = parse_expr(mut p, false)
             let then_s = parse_block_stmts(mut p)
             var then_b = make_expr(ExprKind.BlockExpr, t.line, t.col)
@@ -1529,9 +1520,11 @@ fn parse_primary(p: mut Parser, allow_struct: bool) -> i32 {
             ie.text = bname
             ie.field_names = bnames
             ie.pat_kind = pat_k
+            ie.int_val = pat_id_plus1
             ie.lhs = c
             ie.rhs = then_id
             ie.third = else_id
+            ie.arg_is_mut.push(if_let_mut)
             return add_expr(mut p.pool, ie)
         }
         let c = parse_expr(mut p, false)
@@ -1618,13 +1611,6 @@ fn parse_primary(p: mut Parser, allow_struct: bool) -> i32 {
         be.is_unsafe = true
         be.stmts = bs
         return add_expr(mut p.pool, be)
-    }
-    if at(p, TokKind.KwTry) {
-        skip(mut p)
-        let inner = parse_expr(mut p, allow_struct)
-        var te = make_expr(ExprKind.TryExpr, t.line, t.col)
-        te.lhs = inner
-        return add_expr(mut p.pool, te)
     }
     if at(p, TokKind.Ident) {
         skip(mut p)
@@ -1855,7 +1841,20 @@ fn parse_postfix(p: mut Parser, allow_struct: bool) -> i32 {
     var lhs = parse_primary(mut p, allow_struct)
     loop {
         let t = cur(p)
-        if eat(mut p, TokKind.LParen) {
+        if at(p, TokKind.LParen) {
+            var allow_call = true
+            if p.pos > 0 {
+                let prev_t = p.toks[p.pos - 1]
+                if t.line > prev_t.line {
+                    allow_call = false
+                } else if t.start > prev_t.start + prev_t.len {
+                    let lidx_chk = usize.wrap(lhs)
+                    let is_nf = match p.pool.exprs[lidx_chk].kind { Ident | Field => true, _ => false }
+                    if not is_nf { allow_call = false }
+                }
+            }
+            if not allow_call { break }
+            skip(mut p)
             let (args, arg_names, arg_muts) = parse_call_args(mut p)
             var call = make_expr(ExprKind.Call, t.line, t.col)
             call.lhs = lhs
@@ -1875,6 +1874,14 @@ fn parse_postfix(p: mut Parser, allow_struct: bool) -> i32 {
             var oe = make_expr(ExprKind.OptField, t.line, t.col)
             oe.lhs = lhs
             oe.text = tok_text(p.src, mt)
+            if at(p, TokKind.LParen) and cur(p).line == mt.line {
+                skip(mut p)
+                let (args, arg_names, arg_muts) = parse_call_args(mut p)
+                oe.args = args
+                oe.field_names = arg_names
+                oe.arg_is_mut = arg_muts
+                oe.bool_val = true
+            }
             lhs = add_expr(mut p.pool, oe)
             continue
         }
@@ -1962,7 +1969,8 @@ fn parse_postfix(p: mut Parser, allow_struct: bool) -> i32 {
                     while p.pool.diags.len() > saved_diags { _ = p.pool.diags.pop() }
                 }
             }
-            if eat(mut p, TokKind.LParen) {
+            if at(p, TokKind.LParen) and (not meth_ta.is_empty() or cur(p).line == mt.line) {
+                skip(mut p)
                 let (args, arg_names, arg_muts) = parse_call_args(mut p)
                 var mc = make_expr(ExprKind.MethodCall, t.line, t.col)
                 mc.lhs = lhs
@@ -2065,6 +2073,12 @@ fn parse_unary(p: mut Parser, allow_struct: bool) -> i32 {
         e.lhs = sub
         return add_expr(mut p.pool, e)
     }
+    if eat(mut p, TokKind.KwTry) {
+        let inner = parse_unary(mut p, allow_struct)
+        var te = make_expr(ExprKind.TryExpr, t.line, t.col)
+        te.lhs = inner
+        return add_expr(mut p.pool, te)
+    }
     return parse_postfix(mut p, allow_struct)
 }
 
@@ -2152,6 +2166,51 @@ fn pat_simple_bind(sub: MatchPat) -> String {
     }
     if match sub.kind { Wild => true, _ => false } { return String("_") }
     return String("_")
+}
+
+fn collect_pat_bind_names(pool: AstPool, pat: MatchPat, out: mut List<String>) {
+    match pat.kind {
+        IdentPat => {
+            if pat.sub_pats.len() == 0 and pat.bind_names.len() == 0 {
+                if not pat.text.is_empty() and pat.text != "_" and pat.text2.is_empty() {
+                    out.push(pat.text.copy())
+                }
+            } else {
+                for i in 0usize..pat.sub_pats.len() {
+                    collect_pat_bind_names(pool, pool.match_pats[usize.wrap(pat.sub_pats[i])].copy(), mut out)
+                }
+            }
+        },
+        SomePat | OkPat | ErrPat | OkSomePat | Tuple2Pat => {
+            if pat.sub_pats.len() > 0 {
+                for i in 0usize..pat.sub_pats.len() {
+                    collect_pat_bind_names(pool, pool.match_pats[usize.wrap(pat.sub_pats[i])].copy(), mut out)
+                }
+            } else if not pat.bind_name.is_empty() and pat.bind_name != "_" {
+                out.push(pat.bind_name.copy())
+            }
+        },
+        _ => {},
+    }
+}
+
+fn tuple_pat_has_complex(p: Parser) -> bool {
+    if not at(p, TokKind.LParen) { return false }
+    var i = p.pos + 1
+    var depth: i32 = 1
+    while i < p.toks.len() and depth > 0 {
+        let k = p.toks[i].kind
+        if kind_eq(k, TokKind.LParen) {
+            if i > p.pos + 1 and kind_eq(p.toks[i - 1].kind, TokKind.Ident) { return true }
+            depth += 1
+        } else if kind_eq(k, TokKind.RParen) {
+            depth -= 1
+        } else if kind_eq(k, TokKind.Dot) or kind_eq(k, TokKind.LBrace) or kind_eq(k, TokKind.KwNone) or kind_eq(k, TokKind.KwTrue) or kind_eq(k, TokKind.KwFalse) or kind_eq(k, TokKind.IntLit) or kind_eq(k, TokKind.StrLit) or kind_eq(k, TokKind.CharLit) or kind_eq(k, TokKind.ByteLit) {
+            return true
+        }
+        i += 1
+    }
+    return false
 }
 
 fn parse_match_pat(p: mut Parser) -> MatchPat {
@@ -2335,6 +2394,7 @@ fn parse_match_pat(p: mut Parser) -> MatchPat {
     var mp = make_pat(MatchPatKind.IdentPat)
     mp.bool_val = is_struct_pat
     mp.text = name
+    if had_dot { mp.text2 = prev_name }
     mp.bind_names = bnames
     mp.sub_pats = subs
     return mp
@@ -2433,9 +2493,15 @@ fn parse_stmt(p: mut Parser) -> i32 {
         let is_var = kind_eq(t.kind, TokKind.KwVar)
         if at(p, TokKind.LParen) {
             var s = make_stmt(StmtKind.LetTuple, t.line, t.col)
-            var paths: List<String> = []
-            parse_tuple_pat_paths(mut p, String(), mut paths)
-            s.names = paths
+            if tuple_pat_has_complex(p) {
+                let mp = parse_match_pat(mut p)
+                s.range_lo = add_pat(mut p.pool, mp.copy())
+                collect_pat_bind_names(p.pool, mp, mut s.names)
+            } else {
+                var paths: List<String> = []
+                parse_tuple_pat_paths(mut p, String(), mut paths)
+                s.names = paths
+            }
             if eat(mut p, TokKind.Colon) {
                 s.type_name = parse_type_name(mut p)
             }
@@ -2449,16 +2515,19 @@ fn parse_stmt(p: mut Parser) -> i32 {
         }
         let nt = expect(mut p, TokKind.Ident, String("variable name"))
         var vname = tok_text(p.src, nt)
+        var qual_name = vname.copy()
         var is_qualified = false
         while eat(mut p, TokKind.Dot) {
             let vt = expect(mut p, TokKind.Ident, String("variant name"))
             vname = tok_text(p.src, vt)
+            qual_name.push('.')
+            qual_name.push_str(vname)
             is_qualified = true
         }
-        // Struct destructuring `let House { door: d, name } = h` or `let Gen { env: Env { facts: f, .. }, .. } = g`
+        // Struct destructuring `let House { door: d, name } = h` or `let Placement.RandomSpread { common, .. } = p else continue`
         if (not is_var or is_qualified) and vname.len() > 0 and vname.byte_at(0) >= b'A' and vname.byte_at(0) <= b'Z' and eat(mut p, TokKind.LBrace) {
             var s = make_stmt(StmtKind.LetStruct, t.line, t.col)
-            s.type_name = vname
+            s.type_name = if is_qualified { qual_name } else { vname }
             parse_struct_pat_fields(mut p, String(), mut s.names)
             expect_tok(mut p, TokKind.RBrace, String("`\}`"))
             expect_tok(mut p, TokKind.Eq, String("`=`"))
@@ -2470,31 +2539,56 @@ fn parse_stmt(p: mut Parser) -> i32 {
             }
             return add_stmt(mut p.pool, s)
         }
-        // `let some(x) = ... else ...` / `let ok(x) = ... else ...` / `let Thing.Mob(b, _) = ... else ...`
+        // `let some(x) = ... else ...` / `let ok(x) = ... else ...` / `let ok(some((k, v))) = ... else ...` / `let Thing.Mob(b, _) = ... else ...`
         var pat_k: i32 = 0
         var pat_t = String()
         var pat_extra: List<String> = []
+        var pat_node_id: i32 = -1
         if eat(mut p, TokKind.LParen) {
             if vname == "some" { pat_k = 0 }
             else if vname == "ok" { pat_k = 1 }
             else if vname == "err" { pat_k = 2 }
-            else { pat_k = 4; pat_t = vname.copy() }
-            var first_b = true
+            else { pat_k = 4; pat_t = if is_qualified { qual_name.copy() } else { vname.copy() } }
+            var sub_ids: List<i32> = []
+            var sub_bnames: List<String> = []
             while not at(p, TokKind.RParen) and not at(p, TokKind.Eof) {
                 let pb = p.pos
                 let sub = parse_match_pat(mut p)
-                let bnm = if match sub.kind { IdentPat => sub.bind_names.len() == 0, _ => false } { sub.text.copy() } else if sub.bind_names.len() > 0 { sub.bind_names[0].copy() } else { pat_simple_bind(sub) }
-                if first_b { vname = bnm; first_b = false }
-                else { pat_extra.push(bnm) }
+                sub_bnames.push(pat_simple_bind(sub))
+                sub_ids.push(add_pat(mut p.pool, sub))
                 if not eat(mut p, TokKind.Comma) { break }
                 if p.pos == pb { skip(mut p) }
             }
             expect_tok(mut p, TokKind.RParen, String("`)`"))
+            var mp = make_pat(if pat_k == 1 { MatchPatKind.OkPat } else if pat_k == 2 { MatchPatKind.ErrPat } else if pat_k == 0 { MatchPatKind.SomePat } else { MatchPatKind.IdentPat })
+            if pat_k == 4 {
+                mp.text = vname.copy()
+                if is_qualified {
+                    var ld: usize = qual_name.len()
+                    for ci in 0usize..qual_name.len() { if qual_name.byte_at(ci) == b'.' { ld = ci } }
+                    if ld < qual_name.len() { mp.text2 = qual_name[0..ld].copy() }
+                }
+            }
+            mp.bind_names = sub_bnames
+            mp.sub_pats = sub_ids
+            if mp.sub_pats.len() == 1 {
+                mp.bind_name = pat_simple_bind(p.pool.match_pats[usize.wrap(mp.sub_pats[0])].copy())
+            }
+            pat_node_id = add_pat(mut p.pool, mp.copy())
+            var all_bn: List<String> = []
+            collect_pat_bind_names(p.pool, mp, mut all_bn)
+            if all_bn.len() > 0 {
+                vname = all_bn[0].copy()
+                for bi in 1usize..all_bn.len() { pat_extra.push(all_bn[bi].copy()) }
+            } else {
+                vname = String("_")
+            }
         }
         var s = make_stmt(if is_var { StmtKind.Var } else { StmtKind.Let }, t.line, t.col)
         s.name = vname
         s.names = pat_extra
         s.pat_kind = pat_k
+        s.range_lo = pat_node_id
         if not pat_t.is_empty() { s.type_name = pat_t }
         if eat(mut p, TokKind.Colon) {
             s.type_name = parse_type_name(mut p)
@@ -2545,82 +2639,31 @@ fn parse_stmt(p: mut Parser) -> i32 {
     if eat(mut p, TokKind.KwIf) {
         if eat(mut p, TokKind.KwLet) {
             var s = make_stmt(StmtKind.IfLet, t.line, t.col)
-            if at(p, TokKind.LParen) {
+            if eat(mut p, TokKind.KwMut) { s.is_mut = true }
+            if at(p, TokKind.Ident) and p.pos + 1 < p.toks.len() and kind_eq(p.toks[p.pos + 1].kind, TokKind.Eq) {
+                let pt = bump(mut p)
+                s.pat_kind = 0
+                s.name = tok_text(p.src, pt)
+            } else if at(p, TokKind.LParen) and not tuple_pat_has_complex(p) {
                 var paths: List<String> = []
                 parse_tuple_pat_paths(mut p, String(), mut paths)
                 s.names = paths
                 s.pat_kind = 0
             } else {
-                let pt = expect(mut p, TokKind.Ident, String("binding name"))
-                var ptxt = tok_text(p.src, pt)
-                var had_dot = false
-                while eat(mut p, TokKind.Dot) {
-                    let vt = expect(mut p, TokKind.Ident, String("variant name"))
-                    ptxt = tok_text(p.src, vt)
-                    had_dot = true
+                let mp = parse_match_pat(mut p)
+                s.range_lo = add_pat(mut p.pool, mp.copy())
+                s.pat_kind = match mp.kind {
+                    OkPat | OkNonePat | OkUnit => 1,
+                    OkSomePat => 3,
+                    ErrPat => 2,
+                    SomePat => 0,
+                    _ => 4,
                 }
-                if eat(mut p, TokKind.LParen) {
-                    if ptxt == "some" or ptxt == "ok" or ptxt == "err" {
-                        s.pat_kind = if ptxt == "ok" { 1 } else if ptxt == "err" { 2 } else { 0 }
-                        if at(p, TokKind.LParen) {
-                            var paths: List<String> = []
-                            parse_tuple_pat_paths(mut p, String(), mut paths)
-                            s.names = paths
-                        } else {
-                            let sub = parse_match_pat(mut p)
-                            if ptxt == "ok" and match sub.kind { SomePat => true, _ => false } {
-                                s.pat_kind = 3
-                                s.name = sub.bind_name.copy()
-                            } else if match sub.kind { IdentPat => sub.bind_names.len() == 0, _ => false } {
-                                s.name = sub.text.copy()
-                            } else if sub.bind_names.len() > 0 {
-                                s.name = sub.bind_names[0].copy()
-                                for bi in 1usize..sub.bind_names.len() { s.names.push(sub.bind_names[bi].copy()) }
-                            } else {
-                                s.name = pat_simple_bind(sub)
-                            }
-                        }
-                    } else {
-                        s.pat_kind = 4
-                        s.type_name = ptxt
-                        var first_b = true
-                        while not at(p, TokKind.RParen) and not at(p, TokKind.Eof) {
-                            let pb = p.pos
-                            let sub = parse_match_pat(mut p)
-                            let bnm = if match sub.kind { IdentPat => sub.bind_names.len() == 0, _ => false } { sub.text.copy() } else { pat_simple_bind(sub) }
-                            if first_b { s.name = bnm; first_b = false }
-                            else { s.names.push(bnm) }
-                            if not eat(mut p, TokKind.Comma) { break }
-                            if p.pos == pb { skip(mut p) }
-                        }
-                    }
-                    expect_tok(mut p, TokKind.RParen, String("`)`"))
-                } else if eat(mut p, TokKind.LBrace) {
-                    s.pat_kind = 5
-                    s.type_name = ptxt
-                    while not at(p, TokKind.RBrace) and not at(p, TokKind.Eof) {
-                        let pb = p.pos
-                        if eat(mut p, TokKind.DotDot) { break }
-                        let ft = expect(mut p, TokKind.Ident, String("field name"))
-                        let fnm = tok_text(p.src, ft)
-                        if eat(mut p, TokKind.Colon) {
-                            let sub = parse_match_pat(mut p)
-                            let bnm = if match sub.kind { IdentPat => sub.bind_names.len() == 0, _ => false } { sub.text.copy() } else { pat_simple_bind(sub) }
-                            if not bnm.is_empty() and bnm != "_" { s.names.push("{fnm}:{bnm}") }
-                        } else {
-                            s.names.push("{fnm}:{fnm}")
-                        }
-                        if not eat(mut p, TokKind.Comma) { break }
-                        if p.pos == pb { skip(mut p) }
-                    }
-                    expect_tok(mut p, TokKind.RBrace, String("`\}`"))
-                } else if had_dot {
-                    s.pat_kind = 4
-                    s.type_name = ptxt
-                    s.name = String("_")
-                } else {
-                    s.pat_kind = 0
-                    s.name = ptxt
+                var all_bn: List<String> = []
+                collect_pat_bind_names(p.pool, mp, mut all_bn)
+                if all_bn.len() > 0 {
+                    s.name = all_bn[0].copy()
+                    for bi in 1usize..all_bn.len() { s.names.push(all_bn[bi].copy()) }
                 }
             }
             expect_tok(mut p, TokKind.Eq, String("`=`"))
@@ -3389,6 +3432,16 @@ pub fn parse_source(file_path: own String, src: own String) -> AstPool {
                         mfd.type_bounds = merged_b
                     }
                     p.pool.fns.push(mfd)
+                } else if eat(mut p, TokKind.KwConst) {
+                    let cnt = expect(mut p, TokKind.Ident, String("associated const name"))
+                    var ctn = String("i64")
+                    if eat(mut p, TokKind.Colon) {
+                        ctn = parse_type_name(mut p)
+                    }
+                    if eat(mut p, TokKind.Eq) {
+                        let cval = parse_expr(mut p, true)
+                        p.pool.consts.push(ConstDecl { name: "{base_owner}.{tok_text(p.src, cnt)}", mod_path: String(), type_name: ctn, value: cval, line: cnt.line })
+                    }
                 } else {
                     skip(mut p)
                 }

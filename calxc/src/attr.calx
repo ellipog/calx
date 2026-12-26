@@ -507,60 +507,89 @@ pub fn expand_attributes(pool: AstPool, file_path: String, base_dir: String) -> 
     }
 
     // 3. Generate a batched native runner `.calx` file
-    // Only import modules that define the actually-used `@attribute` functions and enum parameter types
-    // (avoids re-parsing huge projects like Calcite!).
-    var enum_mod_map = Map<String, String>()
-    for ei in 0usize..pool.enums.len() {
-        let ed = pool.enums[ei].copy()
-        enum_mod_map.insert(ed.name.copy(), ed.mod_name.copy())
-    }
-    var needed_mods = Set<String>()
-    var needed_fns = Set<String>()
-    var needed_enums = Set<String>()
+    // Only import modules that define the actually-used `@attribute` functions and enum/arg types
+    // referenced by those attribute functions or attribute uses (exact dotted `mod_path`, zero collisions!).
+    var used_attr_mods = Set<String>()
+    var used_decl_mods = Set<String>()
+    var needed_types = Set<String>()
+    var needed_arg_texts = List<String>()
+    var src = String()
+    src.push_str("import std.meta.\{TypeKind, TypeRef, AttributeUse, Field, StructDecl, Variant, EnumDecl, Decl, Mode, Param, FnDecl, Generated, answer, refuse\}\n")
+    var seen_imp = Set<String>()
+    var has_local_import = false
     for ui in 0usize..uses.len() {
         let afd = pool.fns[uses[ui].fn_idx].copy()
-        if not afd.mod_name.is_empty() { needed_mods.insert(afd.mod_name.copy()) }
-        needed_fns.insert(afd.name.copy())
+        if not afd.mod_name.is_empty() {
+            used_attr_mods.insert(afd.mod_name.copy())
+            if not afd.mod_name.starts_with("std.") and afd.mod_name != "std" {
+                has_local_import = true
+            }
+            let imp_line = "import {afd.mod_name}.\{ {afd.name} \}"
+            if not seen_imp.contains(imp_line) {
+                seen_imp.insert(imp_line.copy())
+                src.push_str(imp_line)
+                src.push('\n')
+            }
+        }
+        if not uses[ui].mod_name.is_empty() {
+            used_decl_mods.insert(uses[ui].mod_name.copy())
+        }
+        for ai in 0usize..uses[ui].attr.args.len() {
+            needed_arg_texts.push(uses[ui].attr.args[ai].copy())
+        }
         for pi in 0usize..afd.params.len() {
             var ptn = trim_s(afd.params[pi].type_name.copy())
             if ptn.ends_with("?") and ptn.len() > 1 {
                 ptn = ptn[0..ptn.len() - 1].copy()
             }
             let pshort = attr_short_name(ptn.copy())
-            if let emod = enum_mod_map.find(pshort.copy()) {
-                needed_enums.insert(pshort)
-                if not emod.is_empty() { needed_mods.insert(emod.copy()) }
+            if pshort != "StructDecl" and pshort != "EnumDecl" and pshort != "FnDecl" and pshort != "Decl" and pshort != "String" and pshort != "str" and pshort != "bool" and pshort != "i32" and pshort != "i64" and pshort != "u32" and pshort != "u64" and pshort != "usize" and not pshort.is_empty() {
+                needed_types.insert(pshort)
             }
-            // If qualified like `state.State`, also mark module prefix as needed
             for ci in 0usize..ptn.len() {
                 if ptn.byte_at(ci) == b'.' {
                     let qual = ptn[0..ci].copy()
-                    if not qual.is_empty() { needed_mods.insert(qual) }
+                    if not qual.is_empty() { needed_types.insert(qual) }
                     break
                 }
             }
         }
     }
-    var src = String()
-    src.push_str("import std.meta.\{TypeKind, TypeRef, AttributeUse, Field, StructDecl, Variant, EnumDecl, Decl, Mode, Param, FnDecl, Generated, answer, refuse\}\n")
-    var seen_imp = Set<String>()
-    var has_local_import = false
     for ii in 0usize..pool.imports.len() {
         let imp = pool.imports[ii].copy()
         if imp.path.len() == 0 { continue }
         if imp.path.len() >= 2 and imp.path[0] == "std" and imp.path[1] == "meta" { continue }
+        let from_attr_mod = used_attr_mods.contains(imp.mod_path)
+        let from_decl_mod = used_decl_mods.contains(imp.mod_path)
+        if not from_attr_mod and not from_decl_mod { continue }
         let mstem = imp.path[imp.path.len() - 1].copy()
-        var keep = needed_mods.contains(mstem)
-        if not keep and not imp.alias.is_empty() and needed_mods.contains(imp.alias) {
+        var keep = false
+        if needed_types.contains(mstem) or (not imp.alias.is_empty() and needed_types.contains(imp.alias)) {
             keep = true
         }
         if not keep {
             for k in 0usize..imp.items.len() {
-                if needed_fns.contains(imp.items[k]) or needed_enums.contains(imp.items[k]) {
+                let it = imp.items[k].copy()
+                let loc = if k < imp.item_aliases.len() and not imp.item_aliases[k].is_empty() { imp.item_aliases[k].copy() } else { it.copy() }
+                if needed_types.contains(it) or needed_types.contains(loc) {
                     keep = true
                     break
                 }
-                if k < imp.item_aliases.len() and (needed_fns.contains(imp.item_aliases[k]) or needed_enums.contains(imp.item_aliases[k])) {
+                if from_decl_mod {
+                    for ai in 0usize..needed_arg_texts.len() {
+                        if text_mentions_ident(needed_arg_texts[ai].copy(), loc.copy()) {
+                            keep = true
+                            break
+                        }
+                    }
+                    if keep { break }
+                }
+            }
+        }
+        if not keep and from_decl_mod and imp.items.len() == 0 {
+            let mkey = if not imp.alias.is_empty() { imp.alias.copy() } else { mstem.copy() }
+            for ai in 0usize..needed_arg_texts.len() {
+                if text_mentions_ident(needed_arg_texts[ai].copy(), mkey.copy()) {
                     keep = true
                     break
                 }
