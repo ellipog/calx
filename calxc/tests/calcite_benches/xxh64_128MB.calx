@@ -1,0 +1,71 @@
+// Calcite Real-World Benchmark 2: XXH64 64-bit xxHash (128 MiB hashed: 64 KiB x 2,000 iters).
+// Exact algorithm from calcite/src/hash/xxh64.calx (4-lane stripe loop + avalanche).
+
+const PRIME64_1: u64 = 0x9E3779B185EBCA87
+const PRIME64_2: u64 = 0xC2B2AE3D27D4EB4F
+const PRIME64_3: u64 = 0x165667B19E3779F9
+const PRIME64_4: u64 = 0x85EBCA77C2B2AE63
+const PRIME64_5: u64 = 0x27D4EB2F165667C5
+
+fn rotl64(x: u64, r: u64) -> u64 {
+    return (x << r) | (x >> (64 - r))
+}
+
+fn round64(acc: u64, input: u64) -> u64 {
+    return rotl64(acc.wrapping_add(input.wrapping_mul(PRIME64_2)), 31).wrapping_mul(PRIME64_1)
+}
+
+fn merge_round64(acc: u64, val: u64) -> u64 {
+    return (acc ^ round64(0, val)).wrapping_mul(PRIME64_1).wrapping_add(PRIME64_4)
+}
+
+fn xxh64_words(words: List<u64>, seed: u64 = 0) -> u64 {
+    let n = words.len()
+    let byte_len = u64(n) * 8
+    var h64: u64 = 0
+    var i: usize = 0
+    if n >= 4 {
+        var v1 = seed.wrapping_add(PRIME64_1).wrapping_add(PRIME64_2)
+        var v2 = seed.wrapping_add(PRIME64_2)
+        var v3 = seed
+        var v4 = seed.wrapping_sub(PRIME64_1)
+        let limit = n - 4
+        while i <= limit {
+            v1 = round64(v1, words[i])
+            v2 = round64(v2, words[i + 1])
+            v3 = round64(v3, words[i + 2])
+            v4 = round64(v4, words[i + 3])
+            i += 4
+        }
+        h64 = rotl64(v1, 1).wrapping_add(rotl64(v2, 7)).wrapping_add(rotl64(v3, 12)).wrapping_add(rotl64(v4, 18))
+        h64 = merge_round64(h64, v1)
+        h64 = merge_round64(h64, v2)
+        h64 = merge_round64(h64, v3)
+        h64 = merge_round64(h64, v4)
+    } else {
+        h64 = seed.wrapping_add(PRIME64_5)
+    }
+    h64 = h64.wrapping_add(byte_len)
+    while i < n {
+        h64 = rotl64(h64 ^ round64(0, words[i]), 27).wrapping_mul(PRIME64_1).wrapping_add(PRIME64_4)
+        i += 1
+    }
+    h64 = (h64 ^ (h64 >> 33)).wrapping_mul(PRIME64_2)
+    h64 = (h64 ^ (h64 >> 29)).wrapping_mul(PRIME64_3)
+    h64 = h64 ^ (h64 >> 32)
+    return h64
+}
+
+fn main() {
+    var words: List<u64> = []
+    var s: u64 = 0x123456789ABCDEF0
+    for i in 0..8192 {
+        s = s.wrapping_mul(PRIME64_1).wrapping_add(u64.wrap(i))
+        words.push(s)
+    }
+    var acc: u64 = 0
+    for iter in 0..2000 {
+        acc ^= xxh64_words(words, u64.wrap(iter))
+    }
+    println("{i64.wrap(acc)}")
+}

@@ -985,6 +985,10 @@ fn lower_expr(lo: mut Lowerer, eid: i32) -> i32 {
                         lo.val_inner_ty.insert(r, String("f64"))
                         return r
                     }
+                    if e.text == "from_bits" and e.args.len() == 1 {
+                        let bv = lower_expr(mut lo, e.args[0])
+                        return emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.F64FromBits, IrType.F64, bv, -1, -1, 0, 0, 0.0, [])
+                    }
                     if e.text == "nearest" or e.text == "exact" {
                         let av = lower_expr(mut lo, e.args[0])
                         return if is_f64_ty(val_type(lo, av)) { av } else {
@@ -995,9 +999,13 @@ fn lower_expr(lo: mut Lowerer, eid: i32) -> i32 {
                 if rname == "i64" or rname == "i32" or rname == "u64" or rname == "u32" or rname == "u8" or rname == "usize" or rname == "isize" {
                     if e.text == "wrap" or e.text == "saturate" or e.text == "exact" {
                         let av = lower_expr(mut lo, e.args[0])
-                        return if is_f64_ty(val_type(lo, av)) {
+                        let r = if is_f64_ty(val_type(lo, av)) {
                             emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.F2I, IrType.I64, av, -1, -1, 0, 0, 0.0, [])
                         } else { av }
+                        if rname == "u64" or rname == "u32" or rname == "u8" or rname == "usize" {
+                            lo.val_is_unsigned.insert(r)
+                        }
+                        return r
                     }
                 }
                 let static_name = "{rname}__{e.text}"
@@ -1005,6 +1013,12 @@ fn lower_expr(lo: mut Lowerer, eid: i32) -> i32 {
                 if fidx >= 0 {
                     var cargs: List<i32> = []
                     for i in 0usize..e.args.len() { cargs.push(lower_expr(mut lo, e.args[i])) }
+                    let fd = lo.pool.fns[usize.wrap(fidx)].copy()
+                    while cargs.len() < fd.params.len() {
+                        let de = fd.params[cargs.len()].default_expr
+                        if de >= 0 { cargs.push(lower_expr(mut lo, de)) }
+                        else { break }
+                    }
                     let rty = lo.mod.fns[usize.wrap(fidx)].ret_ty
                     let res = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.Call, rty, -1, -1, -1, i64(fidx), 0, 0.0, cargs)
                     if let rtn = find_str_str(lo.fn_ret_type_name, fkey) { tag_val_from_type_name(mut lo, res, rtn) }
@@ -1143,9 +1157,12 @@ fn lower_expr(lo: mut Lowerer, eid: i32) -> i32 {
                 }
             }
 
-            // f64.to_bits(), f64.sqrt(), integer rotate_left/rotate_right, wrapping_*, min/max!
+            // f64.to_bits(), f64.is_nan(), f64.sqrt(), integer rotate_left/rotate_right, wrapping_*, min/max!
             if e.text == "to_bits" and e.args.len() == 0 {
                 return emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.F64ToBits, IrType.I64, recv, -1, -1, 0, 0, 0.0, [])
+            }
+            if e.text == "is_nan" and e.args.len() == 0 {
+                return emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.FCmpNe, IrType.Bool, recv, recv, -1, 0, 0, 0.0, [])
             }
             if e.text == "sqrt" and e.args.len() == 0 {
                 return emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.FSqrt, IrType.F64, recv, -1, -1, 0, 0, 0.0, [])
@@ -1565,15 +1582,7 @@ fn lower_expr(lo: mut Lowerer, eid: i32) -> i32 {
                 if arm.body_expr >= 0 {
                     arm_val = lower_expr(mut lo, arm.body_expr)
                 } else {
-                    for si in 0usize..arm.body_stmts.len() {
-                        if block_terminated(lo.cur_fn, lo.cur_blk) { break }
-                        let st = lo.pool.stmts[usize.wrap(arm.body_stmts[si])].copy()
-                        if si + 1 == arm.body_stmts.len() and match st.kind { ExprStmt => true, _ => false } {
-                            arm_val = lower_expr(mut lo, st.value)
-                        } else {
-                            lower_stmt(mut lo, arm.body_stmts[si])
-                        }
-                    }
+                    arm_val = lower_tail_stmts(mut lo, arm.body_stmts.copy())
                 }
                 pop_scope(mut lo)
                 if not block_terminated(lo.cur_fn, lo.cur_blk) {
@@ -1620,22 +1629,83 @@ fn lower_expr(lo: mut Lowerer, eid: i32) -> i32 {
         },
         BlockExpr => {
             lo.scope_depth += 1
-            var last_v: i32 = -1
-            for i in 0usize..e.stmts.len() {
-                if block_terminated(lo.cur_fn, lo.cur_blk) { break }
-                let st = lo.pool.stmts[usize.wrap(e.stmts[i])].copy()
-                if i + 1 == e.stmts.len() and match st.kind { ExprStmt => true, _ => false } {
-                    last_v = lower_expr(mut lo, st.value)
-                } else {
-                    lower_stmt(mut lo, e.stmts[i])
-                }
-            }
+            let last_v = lower_tail_stmts(mut lo, e.stmts.copy())
             pop_scope(mut lo)
             if last_v >= 0 { return last_v }
             return emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.ConstInt, IrType.Void, -1, -1, -1, 0, 0, 0.0, [])
         },
         _ => return emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.ConstInt, IrType.I64, -1, -1, -1, 0, 0, 0.0, []),
     }
+}
+
+fn lower_tail_stmts(lo: mut Lowerer, stmts: List<i32>) -> i32 {
+    var last_v: i32 = -1
+    for i in 0usize..stmts.len() {
+        if block_terminated(lo.cur_fn, lo.cur_blk) { break }
+        let st = lo.pool.stmts[usize.wrap(stmts[i])].copy()
+        if i + 1 == stmts.len() {
+            if match st.kind { ExprStmt => true, _ => false } {
+                last_v = lower_expr(mut lo, st.value)
+                continue
+            }
+            if match st.kind { IfStmt => st.else_body.len() > 0, _ => false } {
+                let slot = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.Alloca, IrType.Ptr, -1, -1, -1, 8, 0, 0.0, [])
+                let cv = lower_expr(mut lo, st.cond)
+                let tb = new_block(mut lo.cur_fn, String("tife.t"))
+                let eb = new_block(mut lo.cur_fn, String("tife.e"))
+                let mb = new_block(mut lo.cur_fn, String("tife.end"))
+                emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.CondBr, cv, -1, -1, i64(tb), i64(eb), [])
+                lo.cur_blk = tb
+                lo.scope_depth += 1
+                let tv = lower_tail_stmts(mut lo, st.body.copy())
+                pop_scope(mut lo)
+                var rty = IrType.Void
+                var rsn = String()
+                var ren = String()
+                var rtn = String()
+                var has_v = false
+                if not block_terminated(lo.cur_fn, lo.cur_blk) {
+                    if tv >= 0 and not match val_type(lo, tv) { Void => true, _ => false } {
+                        rty = val_type(lo, tv)
+                        rsn = find_i32_str(lo.val_struct, tv) ?? String()
+                        ren = find_i32_str(lo.val_enum, tv) ?? String()
+                        rtn = find_i32_str(lo.val_tuple_tn, tv) ?? (find_i32_str(lo.val_type_name, tv) ?? String())
+                        has_v = true
+                        emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.Store, slot, tv, -1, 0, 0, [])
+                    }
+                    emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.Br, -1, -1, -1, i64(mb), 0, [])
+                }
+                lo.cur_blk = eb
+                lo.scope_depth += 1
+                let ev = lower_tail_stmts(mut lo, st.else_body.copy())
+                pop_scope(mut lo)
+                if not block_terminated(lo.cur_fn, lo.cur_blk) {
+                    if ev >= 0 and not match val_type(lo, ev) { Void => true, _ => false } {
+                        if not has_v {
+                            rty = val_type(lo, ev)
+                            rsn = find_i32_str(lo.val_struct, ev) ?? String()
+                            ren = find_i32_str(lo.val_enum, ev) ?? String()
+                            rtn = find_i32_str(lo.val_tuple_tn, ev) ?? (find_i32_str(lo.val_type_name, ev) ?? String())
+                            has_v = true
+                        }
+                        emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.Store, slot, ev, -1, 0, 0, [])
+                    }
+                    emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.Br, -1, -1, -1, i64(mb), 0, [])
+                }
+                lo.cur_blk = mb
+                if has_v {
+                    let rv = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.Load, rty, slot, -1, -1, 0, 0, 0.0, [])
+                    if not rsn.is_empty() { lo.val_struct.insert(rv, rsn) }
+                    if not ren.is_empty() { lo.val_enum.insert(rv, ren) }
+                    if not rtn.is_empty() { tag_val_from_type_name(mut lo, rv, rtn) }
+                    last_v = rv
+                }
+                continue
+            }
+        }
+        lower_stmt(mut lo, stmts[i])
+    }
+    return last_v
 }
 
 fn lower_block(lo: mut Lowerer, stmts: List<i32>) {

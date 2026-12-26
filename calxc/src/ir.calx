@@ -66,8 +66,10 @@ pub enum IrOp {
     ListPush   // a = list, b = val
     ListPop    // a = list
     ListLen    // a = list
+    ListData   // a = list -> data ptr ([list + 0])
     ListGet    // a = list, b = index (bounds-checked)
     ListGetUnchecked // a = list, b = index (BCE-proven safe)
+    PtrLoadIdx8 // a = data_ptr, b = index -> [data_ptr + index*8] (LICM-hoisted!)
     ListSet    // a = list, b = index, c = val (bounds-checked)
     ListSetUnchecked // a = list, b = index, c = val (BCE-proven safe)
     ListCopy         // a = list -> deep-copied 1-level List<T>
@@ -96,6 +98,7 @@ pub enum IrOp {
     BoolToStr        // a = bool -> str
     F64Parse         // a = str -> Option<f64>
     F64ToBits        // a = f64 -> i64
+    F64FromBits      // a = i64 -> f64
     // Hash Tables: Map<K, V> & Set<K>
     MapNew           // imm = key_is_str (0 or 1) -> ptr
     MapInsert        // a = map, b = key, c = val -> void
@@ -302,8 +305,10 @@ fn op_name(op: IrOp) -> String {
         ListPush => String("list.push"),
         ListPop => String("list.pop"),
         ListLen => String("list.len"),
+        ListData => String("list.data"),
         ListGet => String("list.get"),
         ListGetUnchecked => String("list.get.unchecked"),
+        PtrLoadIdx8 => String("ptr.load.idx8"),
         ListSet => String("list.set"),
         ListSetUnchecked => String("list.set.unchecked"),
         ListCopy => String("list.copy"),
@@ -329,6 +334,7 @@ fn op_name(op: IrOp) -> String {
         BoolToStr => String("bool.to_str"),
         F64Parse => String("f64.parse"),
         F64ToBits => String("f64.to_bits"),
+        F64FromBits => String("f64.from_bits"),
         MapNew => String("map.new"),
         MapInsert => String("map.insert"),
         MapGet => String("map.get"),
