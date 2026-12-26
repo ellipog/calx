@@ -1,0 +1,96 @@
+// What an arm's `if` does before it says no: anything but changing or moving what's matched. The
+// arms after it see what it did.
+
+struct Reader {
+    text: String?
+    looked: i32
+    log: List<String>
+}
+
+enum Shape {
+    Named(String)
+    Sized(i32)
+}
+
+fn run(f: FnMut()) -> bool {
+    f()
+    return false
+}
+
+@noinline
+fn eat(s: own String) -> bool {
+    return s.len() > 100
+}
+
+fn note(log: mut List<String>, what: String) -> bool {
+    log.push(what.copy())
+    return false
+}
+
+fn kept(r: mut Reader) -> usize {
+    return match r.text {
+        some(_) if note(mut r.log, "looked") => 0
+        some(s) if run(|| { r.looked += i32.wrap(s.len()) }) => 1
+        some(_) if { r.looked += 1; false } => 2
+        some(s) => s.len()
+        none => 0
+    }
+}
+
+// A number is matched as it was, and so is a tuple of them.
+fn numbers() {
+    var n = 5
+    match n {
+        5 if { n = 6; false } => println("no")
+        6 => println("no")
+        k => println("{k} {n}")    // out: 5 6
+    }
+    var p = (1, 2)
+    match p {
+        (a, _) if { p = (3, 4); a > 1 } => println("no")
+        (a, b) => println("{a} {b} {p}")    // out: 1 2 (3, 4)
+    }
+}
+
+// New text is the `match`'s own, whatever becomes of what it was made from.
+fn made(names: mut List<String>) {
+    match "{names[0]}, and more" {
+        _ if { names.clear(); false } => println("no")
+        s => println("{s} {names.len()}")    // out: first 1, and more 0
+    }
+    var s = "  a line {2} "
+    match s.trim() {
+        "" => println("no")
+        _ if { s = String("gone"); false } => println("no")
+        line => println("{line}|{s}")    // out: a line 2|gone
+    }
+}
+
+// Moved in a guard on some way through, so it's freed once.
+fn moved(n: i32) {
+    let s = "a name on the heap {n}"
+    match n {
+        1 if eat(s) => println("no")
+        1 => println("one")
+        _ => println("{n}")
+    }
+}
+
+fn main() {
+    numbers()
+    var names = ["first {1}"].to_list()
+    made(mut names)
+    moved(1)    // out: one
+    moved(2)    // out: 2
+    var r = Reader { text: some("the text {3}"), looked: 0, log: [] }
+    println("{kept(mut r)} {r.looked} {r.log}")    // out: 10 11 [looked]
+    let shapes = [Shape.Named("a"), Shape.Sized(4)].to_list()
+    var seen = 0
+    for shape in shapes {
+        match shape {
+            Named(s) if { seen += 1; s == "b" } => println("no")
+            Named(s) => println("{s} {seen}")    // out: a 1
+            Sized(k) => println("{k} {seen}")    // out: 4 1
+        }
+    }
+}

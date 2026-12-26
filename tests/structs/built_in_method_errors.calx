@@ -1,0 +1,79 @@
+// A type's own method can't have the name of one that every value has, whose call always means the
+// built-in one: it could never be called. One that's `pub` is let be, as nothing here says it isn't used. An interface's `cmp` is what `a.cmp(b)` runs, so it's fine.
+struct Texture {
+    id: i32,
+}
+
+impl Texture {
+    fn copy(self, to: i32) -> i32 {    // error: `x.copy()` always gives a copy of `x`, so this method could never be called; give it another name
+        return self.id + to
+    }
+
+    fn cmp(self, other: i32) -> bool {    // error: `a.cmp(b)` always compares by `Order`, so this method could never be called; implement `Order`, or give it another name
+        return self.id == other
+    }
+
+    fn java_hash(self) -> i32 {    // error: `x.java_hash()` always gives Java's hash, so this method could never be called; give it another name
+        return self.id
+    }
+
+    fn copy_to(self, to: i32) -> i32 {
+        return self.id + to
+    }
+}
+
+enum Kind {
+    One
+    Two(i32)
+}
+
+impl Kind {
+    fn copy(self) -> i32 {    // error: `x.copy()` always gives a copy of `x`
+        return match self {
+            One => 1,
+            Two(n) => n,
+        }
+    }
+}
+
+struct Pair<T> {
+    a: T,
+}
+
+impl<T: Copy> Pair<T> {
+    fn copy(self) -> T {    // error: `x.copy()` always gives a copy of `x`
+        return self.a
+    }
+}
+
+struct Open {
+    n: i32,
+}
+
+impl Open {
+    pub fn copy(self) -> i32 {
+        return self.n
+    }
+}
+
+struct Ranked {
+    rank: i32,
+}
+
+impl Equal for Ranked {
+    fn eq(self, other: Self) -> bool {
+        return self.rank == other.rank
+    }
+}
+
+impl Order for Ranked {
+    fn cmp(self, other: Self) -> Ordering {
+        return other.rank.cmp(self.rank)
+    }
+}
+
+fn main() {
+    println("{Texture { id: 1 }.copy_to(2)} {Kind.Two(1) == Kind.One} {Pair { a: 1 }.a}")
+    println("{Open { n: 1 }.n}")
+    println("{Ranked { rank: 1 }.cmp(Ranked { rank: 2 })}")
+}

@@ -1,0 +1,22 @@
+// A view of bytes, which is what a parameter of type `List<u8>` is, can't be made longer or changed,
+// and the bytes can't be passed to look at and to change in one call. So nothing moves them while
+// it looks.
+
+fn grow(view: List<u8>) {
+    view.push(1)    // error: parameter `view` can't be changed
+}
+
+fn change(view: List<u8>) {
+    view[0] = 1    // error: parameter `view` can't be changed
+}
+
+fn append(view: List<u8>, to: mut List<u8>) {
+    to.extend(view)
+}
+
+fn main() {
+    var bytes: List<u8> = [1, 2, 3]
+    grow(bytes)
+    change(bytes)
+    append(bytes, mut bytes)    // error: `bytes` is passed as `mut`, so it can't be used again
+}

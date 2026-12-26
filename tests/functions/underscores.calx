@@ -1,0 +1,83 @@
+// Any number of parameters can be `_`, whose values nobody reads: in functions, methods, closures and
+// ones C calls. One that has to be dropped still is.
+@handle
+struct Loud {
+    n: i32,
+}
+
+impl Loud {
+    fn drop(mut self) {
+        println("drop {self.n}")
+    }
+}
+
+struct Sum {
+    n: i32,
+}
+
+impl Sum {
+    fn add(mut self, _: i32, n: i32, _: String, _: List<i32>) {
+        self.n += n
+    }
+
+    fn of(_: i32, _: i32) -> Sum {
+        return Sum { n: 0 }
+    }
+}
+
+interface Shape {
+    fn area(self, _: i32, _: i32) -> i32
+}
+
+impl Shape for Sum {
+    fn area(self, _: i32, _: i32) -> i32 {
+        return self.n
+    }
+}
+
+fn first(a: i32, _: i32, _: String, _: f64) -> i32 {
+    return a
+}
+
+fn takes(_: own Loud, _: own Loud, _: own List<String>, last: own Loud) -> i32 {
+    println("takes")
+    return last.n
+}
+
+fn generic<T, U>(_: T, _: U, _: T) -> i32 {
+    return 5
+}
+
+fn apply<F: Fn(i32, String, i32) -> i32>(f: F) -> i32 {
+    return f(1, "x", 2)
+}
+
+@export_c
+fn compare(_: *const u8, _: *const u8) -> i32 {
+    return 0
+}
+
+extern "C" fn qsort(base: *u8, n: usize, size: usize, compare: extern "C" fn(*const u8, *const u8) -> i32)
+
+fn main() {
+    println("{first(1, 2, "x", 3.0)} {generic(1, "a", 2)}")    // out: 1 5
+    println("{takes(Loud { n: 1 }, Loud { n: 2 }, ["x"], Loud { n: 3 })}")
+    // out: takes
+    // out: drop 3
+    // out: drop 2
+    // out: drop 1
+    // out: 3
+    var s = Sum.of(1, 2)
+    s.add(1, 2, "x", [1])
+    println("{s.n} {s.area(1, 2)}")    // out: 2 2
+    let shape: Box<dyn Shape> = Box(Sum { n: 9 })
+    println("{shape.value.area(1, 2)}")    // out: 9
+    println("{apply(|_, _, _| 7)} {apply(|a, _, _| a)} {apply(|_, _, c| c)}")    // out: 7 1 2
+    let f: fn(i32, i32) -> i32 = |_, _| 8
+    println("{f(1, 2)}")    // out: 8
+    var xs: List<i32> = [3, 1, 2]
+    unsafe {
+        qsort(xs.as_mut_ptr().cast<u8>(), xs.len(), 4, compare)
+    }
+    println("{xs.len()}")    // out: 3
+}

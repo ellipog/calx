@@ -1,0 +1,73 @@
+// A generic `@handle` struct whose `drop` is in one module and whose values are dropped in others,
+// some with the same types. The `drop` calls a private function and makes a handle of another kind.
+// file: main.calx
+import owned.{Own}
+import left.{left}
+import right.{right}
+
+fn main() {
+    left()
+    // out: left
+    // out: free 1
+    // out: free a
+    right()
+    // out: right
+    // out: free 2
+    // out: free b
+    let o = Own.new(3)
+    println("{o.value}")
+    // out: 3
+    _ = o
+    // out: free 3
+}
+
+// file: owned.calx
+@handle
+struct Note<T: Display> {
+    of: T
+}
+
+impl<T: Display> Note<T> {
+    fn drop(mut self) {
+        println("free {self.of}")
+    }
+}
+
+@handle
+pub struct Own<T: Display + Copy> {
+    pub value: T
+}
+
+impl<T: Display + Copy> Own<T> {
+    pub fn new(value: T) -> Own<T> {
+        return Own { value: value }
+    }
+
+    fn drop(mut self) {
+        note(self.value)
+    }
+}
+
+fn note<T: Display + Copy>(value: T) {
+    _ = Note { of: value }
+}
+
+// file: left.calx
+import owned.{Own}
+
+pub fn left() {
+    let b = Own.new('a')
+    let a = Own.new(1)
+    println("left")
+    _ = (a, b)
+}
+
+// file: right.calx
+import owned.{Own}
+
+pub fn right() {
+    let b = Own.new('b')
+    let a = Own.new(2)
+    println("right")
+    _ = (a, b)
+}

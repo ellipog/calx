@@ -1,0 +1,205 @@
+// What an expression looks at stays what it was, or is reached once everything after it is worked
+// out, whatever a later part of the expression changes: parts of text, a list that another takes the
+// elements of, the key of a map, and what a function is given to look at.
+
+struct Lexer {
+    text: String
+    at: i32
+}
+
+impl Lexer {
+    @noinline
+    fn next(mut self) -> String {
+        self.at += 1
+        self.text = "{self.at} is what the text is from here on, all of it"
+        return "x"
+    }
+
+    fn expected(mut self) -> String {
+        return "'{self.text[..8]}' then {self.next()}"
+    }
+}
+
+struct Wide {
+    n: i64
+    all: [i64; 9]
+}
+
+struct Holder {
+    wide: Wide
+}
+
+struct Node {
+    value: i32
+    names: List<String>
+}
+
+interface Total {
+    fn total(self) -> i64
+}
+
+impl Total for Wide {
+    fn total(self) -> i64 {
+        return self.n + self.all[0]
+    }
+}
+
+// Forty new names in place of what was there.
+@noinline
+fn renew(names: mut List<String>) -> usize {
+    names = []
+    for i in 0..40 { names.push("  new name {i}, which is on the heap  ") }
+    return 9
+}
+
+@noinline
+fn other(s: mut String, gives: String) -> String {
+    s = "another text that is on the heap, {s.len()}"
+    return gives.copy()
+}
+
+@noinline
+fn cut(s: mut String) -> usize {
+    s = "another text that is on the heap, {s.len()}"
+    return 9
+}
+
+@noinline
+fn rows(ys: mut List<List<i64>>) -> usize {
+    ys = []
+    for i in 0..40i64 { ys.push([i, i + 1, i + 2, i + 3]) }
+    return 2
+}
+
+// Text shown in a string, and a part of it, is what it was before the parts after it.
+fn shown() {
+    var x = Lexer { text: "some text that is on the heap, number {1}", at: 0 }
+    println(x.expected())    // out: 'some tex' then x
+    var names = ["  first name that is on the heap {1}  "].to_list()
+    println("{names[0].trim()}|{renew(mut names)}|{names[0].trim()}")
+    // out: first name that is on the heap 1|9|new name 0, which is on the heap
+    println("{names[1][2..12]:>12}|{renew(mut names)}")    // out:   new name 1|9
+    let made = "{names[2].trim_start()[..8]}, {renew(mut names)}, {names.len()}"
+    println(made)    // out: new name, 9, 40
+}
+
+// So is a part a variable is given, before the text changes: it has bytes of its own.
+fn cut_short() {
+    var s = "  some words that are on the heap {1}  "
+    let part = s.trim()[..cut(mut s)]
+    let after = "{s}{s}"
+    println("{part} {after.len()}")    // out: some word 72
+}
+
+fn parts() {
+    var filled: List<String> = []
+    var s = "a=b=c, which is on the heap {1}"
+    let split = s[..].split(other(mut s, "="))
+    for i in 0..40 { filled.push("{i} takes any room that is free") }
+    println("{split}|{s}")    // out: [a, b, c, which is on the heap 1]|another text that is on the heap, 29
+    s = "  .a text that is on the heap {1} "
+    let bare = s.trim().trim_prefix(other(mut s, "."))
+    for i in 0..40 { filled.push("{i} takes any room that is free") }
+    println("{bare}|{s}")    // out: a text that is on the heap 1|another text that is on the heap, 32
+    var v = "  two words on the heap {2}"
+    v = v.trim()[..cut(mut v)]
+    println("{v} {filled.len()}")    // out: two words 80
+}
+
+// A list is where it is once the ends of its slice, or the text between, are worked out.
+fn lists() {
+    var ys: List<List<i64>> = [[7, 7, 7, 7]]
+    var out: List<i64> = []
+    out.extend(ys[0][0..rows(mut ys)])
+    println("{out}")    // out: [0, 1]
+    out.extend(ys[rows(mut ys)][rows(mut ys)..])
+    println("{out}")    // out: [0, 1, 4, 5]
+    var bytes: List<u8> = []
+    var names = ["ab on the heap {1}"].to_list()
+    bytes.extend(names[0][renew(mut names) - 7..renew(mut names) - 5].to_bytes())
+    println("{bytes}")    // out: [110, 101]
+    names = ["some words that are on the heap {1}"].to_list()
+    println(names[0].split(" ").join(other(mut names[0], "-")))
+    // out: some-words-that-are-on-the-heap-1
+}
+
+// Another key, and another map with the first one in it.
+@noinline
+fn remap(name: mut String, m: mut Map<String, Node>) -> i32 {
+    name = "another key that is on the heap {1}"
+    m = Map<String, Node>()
+    for i in 0..100 { m.insert("key number {i} on the heap", Node { value: i, names: [] }) }
+    m.insert("the first key that is on the heap 7", Node { value: 1000, names: ["kept"] })
+    return 5
+}
+
+// A key is worked out in its turn, and what's beside it in the map is there when it's reached.
+fn keys() {
+    var name = "the first key that is on the heap {7}"
+    var m = Map<String, Node>()
+    m.insert(name.copy(), Node { value: 1, names: [] })
+    m[name].value += remap(mut name, mut m)
+    println("{m["the first key that is on the heap 7"].value} {name}")
+    // out: 6 another key that is on the heap 1
+    name = "the first key that is on the heap {7}"
+    m[name].names.push("pushed {remap(mut name, mut m)}")
+    println("{m["the first key that is on the heap 7"].names} {name}")
+    // out: [kept, pushed 5] another key that is on the heap 1
+}
+
+@noinline
+fn see(w: Wide, k: i64) -> i64 {
+    return w.n * 1000 + k
+}
+
+@noinline
+fn see_total(t: dyn Total, k: i64) -> i64 {
+    return t.total() * 1000 + k
+}
+
+@noinline
+fn change(w: mut Wide) -> i64 {
+    w.n += 1
+    return w.n
+}
+
+// A Copy argument keeps its earlier value even when the ABI passes its address.
+fn given() {
+    var w = Wide { n: 1, all: [2; 9] }
+    var h = Holder { wide: w }
+    var l: List<Wide> = [w]
+    println("{see(w, change(mut w))} {see(h.wide, change(mut h.wide))} {see(l[0], change(mut l[0]))}")
+    // out: 1002 1002 1002
+    println("{see_total(w, change(mut w))} {see_total(h.wide, change(mut h.wide))} {see_total(l[0], change(mut l[0]))}")
+    // out: 4003 4003 4003
+    let f = see
+    println("{f(w, change(mut w))} {f(h.wide, change(mut h.wide))} {f(l[0], change(mut l[0]))}")
+    // out: 3004 3004 3004
+    println("{see(l[0], { l = [Wide { n: 70, all: [0; 9] }]; 5 })}")    // out: 4005
+}
+
+fn said(ran: mut List<String>, what: String) -> String {
+    ran.push(what.copy())
+    return "ff"
+}
+
+// The arguments go in the order they're written in.
+fn order() {
+    var ran: List<String> = []
+    let n = i32.parse_radix(said(mut ran, "text"), u32.wrap(said(mut ran, "base").len()) * 8)
+    println("{n} {ran}")    // out: some(255) [text, base]
+    ran.clear()
+    var opts: List<usize?> = [some(1), none]
+    let was = opts[said(mut ran, "index").len() - 2].replace(said(mut ran, "value").len())
+    println("{was} {opts} {ran}")    // out: some(1) [some(2), none] [index, value]
+}
+
+fn main() {
+    shown()
+    cut_short()
+    parts()
+    lists()
+    keys()
+    given()
+    order()
+}

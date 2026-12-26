@@ -238,6 +238,7 @@ struct ClosureCtx {
     std::vector<Local*> captures;
     bool may_change = false;
     std::vector<Local*> changed;
+    std::vector<Expr*> writes;
     std::uint8_t isolate = 0;  // given to std.panic's `isolate` (1) or `isolate_unsafe` (3) (CLX-535)
 };
 
@@ -1017,6 +1018,7 @@ public:
             instance_mode_ = true;
         };
         instance_mode_ = true;
+        make_drops(type_less);
         std::size_t wave_start = 0;
         while (wave_start < pending_fns_.size()) {
             std::size_t wave_end = pending_fns_.size();
@@ -1047,6 +1049,7 @@ public:
                     check_fn(f);
                 }
             }
+            make_drops(type_less);
             wave_start = wave_end;
         }
         instance_mode_ = false;
@@ -1100,7 +1103,7 @@ public:
         double t_moves = since(tc5);
         if (detail) {
             std::fprintf(stderr, "  [check] collect: %.1f ms, decls: %.1f ms, fns: %.1f ms (%zu), inst: %.1f ms (%zu), post: %.1f ms, moves: %.1f ms\n",
-                         t_collect, t_decls, t_fns, all_fns_.size(), t_inst, pending_fns_.size(), t_post, t_moves);
+                         t_collect, t_decls, t_fns, fns_to_check.size(), t_inst, pending_fns_.size(), t_post, t_moves);
         }
         prog_.uses_unsafe = S_.uses_unsafe.load(std::memory_order_relaxed);
         bool wasm = is_wasm(S_.target);
@@ -1208,6 +1211,14 @@ private:
     std::unordered_set<Name> bound_here_;
     bool gathering_bound_ = false;
 
+    // A generic parameter in scope: its name, the type it stands for, which is itself in a definition,
+    // and the parameter.
+    struct Given {
+        Name first;
+        Type* second;
+        Type* param;
+    };
+
     // Work on an item happens among its own module's names. Asked for from another module, say
     // to resolve an imported struct's fields in the middle of a function, it also sets aside that
     // function's locals and generic parameters, which mean nothing where the item is.
@@ -1253,7 +1264,7 @@ private:
         Checker& c_;
         bool switched_ = false;
         Scope* scope_ = nullptr;
-        std::vector<std::pair<Name, Type*>> env_;
+        std::vector<Given> env_;
         std::vector<Local*> visible_;
         std::vector<std::size_t> marks_;
         std::vector<LoopCtx> loops_;
@@ -2825,6 +2836,31 @@ private:
         return true;
     }
 
+    // The parameters of the generic struct `s` as an `impl` of it writes them, with the bounds the
+    // struct has, and with `Send` too for `send`.
+    std::string params_text(const Item* s, bool send) const {
+        std::string out;
+        for (const Type* p : s->type_params) {
+            if (!out.empty()) out += ", ";
+            if (p->length_param) {
+                out += "const " + std::string(p->name) + ": usize";
+                continue;
+            }
+            std::string bounds;
+            auto add = [&](std::string b) { bounds += (bounds.empty() ? "" : " + ") + b; };
+            if (send || p->send_bound) add("Send");
+            if (p->copy_bound) add("Copy");
+            if (p->equal_bound) add("Equal");
+            if (p->display_bound) add("Display");
+            if (p->hash_bound) add("Hash");
+            if (p->order_bound) add("Order");
+            if (p->java_hash_bound) add("JavaHash");
+            for (const Item* b : p->bounds) add(iface_text(b));
+            out += std::string(p->name) + (bounds.empty() ? "" : ": " + bounds);
+        }
+        return out;
+    }
+
     ImplInfo* collect_impl(Item* impl) {
         InModule in(*this, impl);
         if (send_impl(impl)) return nullptr;
@@ -2996,6 +3032,20 @@ private:
                                         q(iface ? iface_text(iface) : std::string(t->name)) +
                                         " can't have one; give the interface's another name");
                 info->used = true;  // so it isn't "never used" on top of this
+                continue;
+            }
+            // Every value has these, and theirs are what a call finds, so the type's own would never run. One
+            // that's private is an error as it's never used, and this says why; a `pub` one has always been let be.
+            if (!iface && !m->is_pub && m->kind == ItemKind::fn && !m->params.empty() && m->params[0].name == n_self_ &&
+                (m->name == n_copy_ || m->name == n_cmp_ || m->name == n_java_hash_)) {
+                error(m->name_span, m->name == n_copy_ ? "`x.copy()` always gives a copy of `x`, so this method could never be "
+                                                         "called; give it another name"
+                                    : m->name == n_cmp_ ? "`a.cmp(b)` always compares by `Order`, so this method could never be "
+                                                          "called; implement `Order`, or give it another name"
+                                                        : "`x.java_hash()` always gives Java's hash, so this method could never "
+                                                          "be called; give it another name");
+                m->used = true;
+                info->used = true;
                 continue;
             }
             // An interface's members carry its name in C, so a profile or a stack trace says which
@@ -3571,12 +3621,23 @@ private:
         const Item* o = it->origin ? it->origin : it;
         for (std::size_t i = 0; i < o->type_params.size(); i++) {
             Type* p = o->type_params[i];
-            env_.push_back({param_names_[p], it->origin ? it->type_args[i] : p});
+            env_.push_back({param_names_[p], it->origin ? it->type_args[i] : p, p});
         }
         return mark;
     }
 
     void pop_env(std::size_t mark) { env_.resize(mark); }
+
+    // A bound's interface, such as `From<E>`, for the types the instance being checked is made for, or
+    // null when it isn't a generic one or its types aren't known here.
+    Item* bound_with_types(Item* bound) {
+        if (!bound || bound->type_args.empty()) return nullptr;
+        Subst s;
+        for (std::size_t i = env_.size(); i-- > 0;) s.emplace(env_[i].param, env_[i].second);
+        Item* here = subst_iface(bound, s);
+        for (Type* a : here->type_args) if (a->open || is_bad(a)) return nullptr;
+        return here;
+    }
 
     Type* env_type(Name n) {
         for (std::size_t i = env_.size(); i-- > 0;) {
@@ -4122,6 +4183,8 @@ private:
             take(f->second, std::move(s), nullptr);
         }
         if (m.fn || m.konst || identity) return m;
+        // Of several impls of one generic interface, a bound's types say which.
+        Item* want = bound_with_types(only);
         for (ImplInfo* info : found->second) {
             if (!info->iface || (only && iface_root(info->iface) != iface_root(only)) || !visible(iface_root(info->iface))) continue;
             // Check whether this impl or interface even defines `n` before unifying and checking bounds.
@@ -4138,6 +4201,7 @@ private:
             if (!(info->impl->type_params.empty() && info->self == t)) {
                 if (!unify(info->self, t, s, info->impl->type_params) || !bounds_hold(info->impl->type_params, s)) continue;
             }
+            if (Subst w; want && !impl_matches(info, t, want, w)) continue;
             if (is_default) s = iface_subst(subst_iface(info->iface, s), t);
             mark_used(info->used);
             take(x, std::move(s), info->iface);
@@ -4598,6 +4662,8 @@ private:
         it->type_args = alloc.copy(args);
         it->type_params = {};
         it->declared = t;
+        it->drop_fn = nullptr;  // `make_drops` gives it its own
+        it->instance_depth = fn_ ? fn_->instance_depth : 0;
         it->resolved = it->resolving = false;
         t->item = it;
         t->generic = g;
@@ -5665,7 +5731,7 @@ private:
         a->resolving = true;
         // Nothing of the code that asked for it means anything in it: not a function's generic
         // parameters, nor an impl's `Self`.
-        std::vector<std::pair<Name, Type*>> outer;
+        std::vector<Given> outer;
         outer.swap(env_);
         Item* saved_item = current_item_;
         Type* saved_impl = current_impl_type_;
@@ -6003,6 +6069,7 @@ private:
                         error(t->inner->span, "a function that can fail can't return `never`");
                         return T.error;
                     }
+                    if (holds_pointer(result, t->inner) || holds_pointer(e, t->error)) return T.error;
                     result = result_of(result, e);
                 }
                 if (bad) return T.error;
@@ -6348,6 +6415,15 @@ private:
         current_item_ = saved_item;
     }
 
+    // Whether `t`, which `T ! E` would hold, is or holds a pointer: a pointer is only ever a value of
+    // its own (D23), so no call of such a function could be used.
+    bool holds_pointer(const Type* t, const TypeExpr* at) {
+        if (!t->has_pointer) return false;
+        error(at->span, "a function that can fail can't give a pointer, since a pointer can't be inside another type yet; "
+                        "return a null pointer when it fails, or a struct with the pointer in a field");
+        return true;
+    }
+
     // `-> T ! E`: the function returns a `T` or fails with an `E`.
     Type* fails_with(Item* f, Type* ok) {
         Type* e = resolve_type(f->error);
@@ -6364,6 +6440,7 @@ private:
             error(f->result->span, "a function that can fail can't return `never`");
             return T.error;
         }
+        if (holds_pointer(ok, f->result) || holds_pointer(e, f->error)) return T.error;
         if (exported(f)) public_type(e, f->error->span, "a `pub` function can't fail with it");
         return result_of(ok, e);
     }
@@ -6603,7 +6680,7 @@ private:
             // a parameter is fine.
             if (fn_ && fn_->interface_item) return;
             // So is a `@handle` struct's `fn drop(mut self)` (CLX-332).
-            if (fn_ && fn_->impl_type && fn_->impl_type->kind == TypeKind::struct_ && fn_->impl_type->item->drop_fn == fn_) return;
+            if (fn_ && fn_->impl_type && fn_->impl_type->kind == TypeKind::struct_ && drop_of(fn_->impl_type) == fn_) return;
             // One whose type is an error has an error already, such as a closure's parameter that
             // isn't wanted.
             if (!l->used && !l->mutated && !starts_with_underscore(n) && !is_bad(l->type)) {
@@ -7189,7 +7266,7 @@ private:
     // Checks that the place rooted at `l` can be changed, and records that it was.
     void require_writable(Expr* place, Local* l, bool whole) {
         // It's changed where it is, so the rest is checked as for the code around the closures.
-        if (captured(l) && !change_capture(l)) {
+        if (captured(l) && !change_capture(l, place)) {
             if (isolate_captures(l)) {
                 error(place->span, "a closure given to `isolate` can't change " + q(text(l->name)) + ", which is outside it: a panic "
                                    "could leave it half changed; build the value in the closure and give it back, or move it in "
@@ -8009,7 +8086,7 @@ private:
             c.found.push_back({l->is_param ? Kind::parameter : Kind::local, std::string(text(l->name)),
                                l->type ? std::string(l->type->name) : std::string(), nullptr, {}});
         }
-        for (const auto& [n, t] : env_) c.found.push_back({Kind::type_parameter, std::string(text(n)), {}, nullptr, {}});
+        for (const Given& g : env_) c.found.push_back({Kind::type_parameter, std::string(text(g.first)), {}, nullptr, {}});
         for (const auto& [n, it] : scope_->items) c.found.push_back(item_candidate(n, it));
         for (const auto& [n, imp] : scope_->imports) {
             // `fs.read` is there too, once it's written somewhere.
@@ -8199,6 +8276,33 @@ private:
         return q(span_source(w->span)) + ", which is " + name_of(want);
     }
 
+    // What tells apart two types that are written the same, or nothing if they aren't: which modules
+    // the structs or enums that differ in them come from.
+    std::string namesakes(const Type* a, const Type* b) const {
+        if (a->name != b->name) return "";
+        for (;;) {
+            if (!a || !b || a == b || a->kind != b->kind) return "";
+            if (a->kind == TypeKind::struct_ || a->kind == TypeKind::enum_) {
+                const Item *x = a->generic ? a->generic : a->item, *y = b->generic ? b->generic : b->item;
+                if (x != y) {
+                    if (!x->module || !y->module || x->module == y->module) return "";
+                    return "; there are two called " + q(text(x->name)) + ", and this is " + q(module_name(y->module)) + "'s, not " +
+                           q(module_name(x->module)) + "'s";
+                }
+            }
+            const Type *next = nullptr, *other = nullptr;
+            auto differ = [&](const Type* m, const Type* n) {
+                if (!next && m && n && m != n) next = m, other = n;
+            };
+            differ(a->key, b->key);
+            differ(a->elem, b->elem);
+            for (std::size_t i = 0; i < a->elems.size() && i < b->elems.size(); i++) differ(a->elems[i], b->elems[i]);
+            for (std::size_t i = 0; i < a->args.size() && i < b->args.size(); i++) differ(a->args[i], b->args[i]);
+            a = next;
+            b = other;
+        }
+    }
+
     // `e`, where it may be a `T ! E`: the operand of `try` or `!`, or what `match`, `if let` or
     // `let ... else` matches.
     Type* handled(Expr* e, Type* expected = nullptr) {
@@ -8377,7 +8481,7 @@ private:
             error(r->span, msg);
             return;
         }
-        std::string msg = "expected " + spelled(want, written) + ", found " + name_of(got);
+        std::string msg = "expected " + spelled(want, written) + ", found " + name_of(got) + namesakes(want, got);
         if (is_numeric(want) && (is_numeric(got) || is_integral(got))) {
             if (exact_conversion(got, want)) {
                 msg += "; convert it with " + q(std::string(want->name) + "(...)");
@@ -9242,7 +9346,7 @@ private:
                     if (!par_.empty()) {
                         error(e->span, q(text(n)) + " can change what it captures, so it's called one call at a time, and a "
                                        "`parallel for` runs its iterations at once; use it outside the loop, or take it as `Fn`");
-                    } else if (captured(r.local) && !change_capture(r.local)) {
+                    } else if (captured(r.local) && !change_capture(r.local, e)) {
                         error(e->span, q(text(n)) + " can change what it captures, so a closure that uses it changes it too, "
                                        "and can only be passed to a parameter with an `FnMut` bound");
                     }
@@ -11154,7 +11258,7 @@ private:
                 return false;
             }
             // CLX-332: taking it apart would leave nothing for its `drop` to run on.
-            if (t->item->drop_fn) {
+            if (drop_of(t)) {
                 error(p->span, name_of(t) + " has a `drop`, which runs on the whole value, so a pattern can't take it apart; "
                                             "read its fields instead");
                 bind_names(p);
@@ -11717,12 +11821,13 @@ private:
     // closure can change what it captures, which the call then takes as a `mut` argument
     // (CLX-161), so each closure that captures it must be one: false if one isn't. Otherwise each
     // records that it changes it.
-    bool change_capture(Local* l) {
+    bool change_capture(Local* l, Expr* place) {
         std::size_t at = visible_index(l);
         for (std::size_t k = closures_.size(); k-- > 0 && at < closures_[k].mark;) {
             if (!closures_[k].may_change) return false;
         }
         for (std::size_t k = closures_.size(); k-- > 0 && at < closures_[k].mark;) {
+            closures_[k].writes.push_back(place);
             std::vector<Local*>& ch = closures_[k].changed;
             if (std::find(ch.begin(), ch.end(), l) == ch.end()) ch.push_back(l);
         }
@@ -11778,7 +11883,7 @@ private:
         // `continue`, `try` and `fail` don't leave it.
         std::uint8_t isolate = isolate_next_;
         isolate_next_ = 0;
-        closures_.push_back({it, visible_.size(), {}, may_change, {}, isolate});
+        closures_.push_back({it, visible_.size(), {}, may_change, {}, {}, isolate});
         std::vector<LoopCtx> outer_loops;
         outer_loops.swap(loops_);
         // Given to `isolate`, it can't use `unsafe`, so an `unsafe` around the call doesn't reach
@@ -11802,6 +11907,7 @@ private:
         loops_.swap(outer_loops);
         std::vector<Local*> caps = std::move(closures_.back().captures);
         std::vector<Local*> changed = std::move(closures_.back().changed);
+        it->capture_writes = ctx_.arena.copy(closures_.back().writes);
         closures_.pop_back();
         // Given to a plugin's call, it can't read a `Shared`, a `dyn`, an `Arena`, an `ArenaList`
         // or an end of a queue (CLX-74). A plain `fn(...)` that captures is refused below, which is
@@ -12524,7 +12630,7 @@ private:
         e->call = receiver ? CallKind::method : CallKind::fn;
         e->item = f;
         // CLX-332: a `@handle` struct's `drop` runs once, when the value is dropped.
-        if (f->impl_type && f->impl_type->kind == TypeKind::struct_ && f->impl_type->item && f->impl_type->item->drop_fn == f) {
+        if (f->impl_type && f->impl_type->kind == TypeKind::struct_ && f->impl_type->item && drop_of(f->impl_type) == f) {
             error(e->callee->span, "`drop` runs by itself when " + a_type(f->impl_type) + " is dropped, so it isn't called; to "
                                    "drop one now, pass it to a function that takes it with `own`");
         }
@@ -16669,37 +16775,90 @@ private:
             if (it->origin) continue;
             Type* t = it->declared;
             if (!t) continue;
-            std::vector<Item*> drops;
+            std::vector<std::pair<Item*, ImplInfo*>> drops;
             auto found = impls_by_head_.find(head(t));
             if (found != impls_by_head_.end()) {
                 for (ImplInfo* info : found->second) {
                     if (info->iface) continue;
                     for (Item* m : info->impl->members) {
-                        if (m->kind == ItemKind::fn && text(m->name) == "drop") drops.push_back(m);
+                        if (m->kind == ItemKind::fn && text(m->name) == "drop") drops.emplace_back(m, info);
                     }
                 }
             }
-            for (Item* f : drops) {
+            for (auto [f, info] : drops) {
                 f->used = true;  // it's meant to run whenever a value is dropped
+                if (it->drop_fn) continue;  // a second one, which has its error as any function there twice does
                 if (!it->is_handle) {
                     error(f->name_span, "only a `@handle` struct has a `drop` that runs by itself; mark " + q(text(it->name)) +
                                             " `@handle`, which also keeps it from being copied, or name the method otherwise");
                     continue;
                 }
                 bool shape = f->params.size() == 1 && f->params[0].is_self && f->params[0].mode == ParamMode::mut &&
-                             !f->result && !f->error && f->type_params.empty() && !f->is_unsafe;
+                             !f->result && !f->error && f->generics.empty() && !f->is_unsafe;
                 if (!shape) {
                     error(f->name_span, "a `@handle` struct's `drop` is `fn drop(mut self)`, which takes nothing else and "
                                         "returns nothing");
                     continue;
                 }
-                if (!it->type_params.empty()) {
-                    error(f->name_span, "a generic struct can't have a `drop` yet");
-                    continue;
-                }
-
+                // Every value of the struct is dropped the same way, so its `drop` is there for all the
+                // types the struct takes, not for one, or for those with a bound the struct doesn't ask for.
                 it->drop_fn = f;
+                if (!it->type_params.empty()) {
+                    Subst s;
+                    std::unordered_set<const Type*> seen;
+                    bool all = unify(info->self, t, s, info->impl->type_params);
+                    for (const Type* a : info->self->args) all = all && a->kind == TypeKind::param && seen.insert(a).second;
+                    if (!all) {
+                        error(f->name_span, "a generic struct's `drop` runs for every type it takes, so it goes in an `impl<" + params_text(it, false) +
+                                                "> " + std::string(t->name) + "`, not in one for " + name_of(info->self));
+                        continue;
+                    }
+                    if (!bounds_hold(info->impl->type_params, s)) {
+                        error(f->name_span, "`drop` runs for every " + name_of(t) + ", so its `impl` can't have a bound " +
+                                                q(text(it->name)) + " doesn't; give " + q(text(it->name)) + " the bound too");
+                        continue;
+                    }
+                    drop_impls_.emplace(it, info);
+                }
             }
+        }
+    }
+
+    // The `drop` of a `@handle` struct, as it's written: for a generic one, not an instance's.
+    static const Item* drop_of(const Type* t) { return (t->generic ? t->generic : t->item)->drop_fn; }
+
+    // Gives each instance made since the last time of a generic struct that has a `drop` a copy of
+    // it for its types, which nothing calls by name, so nothing else would make it. It's called when
+    // no thread is checking, until checking those copies makes no more types. `less` is an order that
+    // doesn't depend on which thread made a type first.
+    template <typename Less>
+    void make_drops(Less&& less) {
+        if (drop_impls_.empty()) return;
+        std::vector<Type*> made;
+        for (; drops_made_ < instances_.size(); drops_made_++) {
+            Type* t = instances_[drops_made_];
+            if (t->kind == TypeKind::struct_ && !t->open && drop_impls_.count(t->generic)) made.push_back(t);
+        }
+        std::sort(made.begin(), made.end(), less);
+        for (Type* t : made) {
+            Item* f = t->generic->drop_fn;
+            const ImplInfo* info = drop_impls_.at(t->generic);
+            // A `drop` that makes a value of a bigger type of its own struct needs another, and so on.
+            if (t->item->instance_depth >= 64) {
+                if (deep_reported_.insert(t->generic).second) {
+                    ctx_.diags.error(f->name_span, "the instances of " + q(text(t->generic->name)) + "'s `drop` never end: each one "
+                                                   "needs another, with bigger types");
+                }
+                continue;
+            }
+            Subst s;
+            unify(info->self, t, s, info->impl->type_params);
+            std::vector<Type*> args;
+            for (Type* p : f->type_params) args.push_back(s.at(p));
+            Item* d = instance_fn(f, args, f->name_span);
+            if (!d) continue;
+            d->instance_depth = t->item->instance_depth + 1;
+            t->item->drop_fn = d;
         }
     }
 
@@ -17017,10 +17176,12 @@ private:
     std::unordered_map<Type*, Span>& param_spans_;
     std::unordered_map<Type*, Item*>& param_owner_;
     std::unordered_map<Type*, std::uint8_t>& param_used_;
-    std::vector<std::pair<Name, Type*>> env_;
+    std::vector<Given> env_;
     std::unordered_map<std::pair<Item*, std::vector<Type*>>, Type*, ItemTypesHash>& type_instances_;
     std::unordered_map<std::pair<Item*, std::vector<Type*>>, Item*, ItemTypesHash>& fn_instances_;
     std::vector<Type*>& instances_;
+    std::unordered_map<const Item*, const ImplInfo*> drop_impls_;  // by generic `@handle` struct, the `impl` its `drop` is in
+    std::size_t drops_made_ = 0;  // how many of `instances_` `make_drops` has been through
     std::unordered_map<Item*, std::vector<Type*>>& unfilled_;
     std::vector<Item*>& pending_fns_;
     std::vector<DeferredBounds>& deferred_bounds_;

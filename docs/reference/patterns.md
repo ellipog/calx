@@ -34,7 +34,7 @@ fn main() {
 
 `match value { pattern => body, ... }` runs `value` once, then tries the arms from the top. Arms are separated by commas or new lines.
 
-- **A guard**, `pattern if cond => body`, also needs `cond` to be true. `cond` can use the names the pattern bound.
+- **A guard**, `pattern if cond => body`, also needs `cond` to be true. `cond` can use the names the pattern bound, but not change or move them or `value`, which the arms after it look at when `cond` is false.
 - **A body** is an expression, a block, or a statement that makes sense alone: `return`, `break`, `continue` or an assignment such as `total += n`.
 - **As a value**, every arm gives the same type, or leaves. As a statement, each arm's body is `()`.
 

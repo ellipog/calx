@@ -1,0 +1,26 @@
+// The second argument moves the map's entries. The third changes which entry the
+// first argument's key would name. Keep that key, then look it up in the new map.
+fn grow(m: mut Map<String, String>) -> i32 {
+    for i in 0..200 {
+        m.insert("another key {i}", "value {i}")
+    }
+    return 2
+}
+
+fn rename(name: mut String) -> i32 {
+    name = "the second key on the heap {2}"
+    return 3
+}
+
+fn show(value: String, a: i32, b: i32) {
+    println("{value} {a} {b}")
+}
+
+fn main() {
+    var name = "the first key on the heap {1}"
+    var m = Map<String, String>()
+    m.insert(name.copy(), "first")
+    m.insert("the second key on the heap {2}", "second")
+    show(m[name], grow(mut m), rename(mut name))    // out: first 2 3
+    println(m[name])    // out: second
+}

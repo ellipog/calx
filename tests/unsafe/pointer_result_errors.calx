@@ -1,0 +1,44 @@
+// A function that can fail can't give a pointer: nothing could take it out of the `T ! E`, so the
+// function's own line says so, called or not. A struct that holds the pointer is fine.
+extern "C" {
+    fn malloc(n: usize) -> *u8
+    fn free(p: *u8)
+}
+
+struct Block {
+    at: *u8,
+}
+
+pub unsafe fn block(n: usize) -> *u8 ! String {    // error: a function that can fail can't give a pointer, since a pointer can't be inside another type yet; return a null pointer when it fails, or a struct with the pointer in a field
+    unsafe {
+        return malloc(n)
+    }
+}
+
+pub unsafe fn of<T>(n: usize) -> *const T ! String {    // error: a function that can fail can't give a pointer
+    unsafe {
+        return malloc(n * 8).cast<T>()
+    }
+}
+
+pub unsafe fn takes(f: unsafe fn(usize) -> *u8 ! String) {    // error: a function that can fail can't give a pointer
+    println("called")
+}
+
+unsafe fn kept(n: usize) -> Block ! String {
+    unsafe {
+        let p = malloc(n)
+        if p.is_null() {
+            fail "no memory"
+        }
+        return Block { at: p }
+    }
+}
+
+fn main() {
+    unsafe {
+        let b = kept(4)!
+        println("{b.at.is_null()}")
+        free(b.at)
+    }
+}

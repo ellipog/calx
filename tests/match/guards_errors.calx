@@ -1,0 +1,73 @@
+// While a `match` tries its arms it still looks at the value, so an arm's `if` can't change it or
+// move it away; and what it moves is gone for the arms after it.
+
+enum Shape {
+    Named(String)
+    Sized(i32)
+}
+
+fn run(f: FnMut()) -> bool {
+    f()
+    return false
+}
+
+fn eat(s: own String) -> bool {
+    return s.len() > 100
+}
+
+fn emptied(xs: mut List<String>) -> bool {
+    xs = []
+    return false
+}
+
+fn elements(names: mut List<String>, shapes: mut List<Shape>) {
+    match names[0] {
+        _ if emptied(mut names) => println("empty")    // error: `names` can't be changed in a guard: the `match` still looks at `names[...]` for the arms after it
+        s => println(s)
+    }
+    match shapes[0] {
+        Sized(n) if n > 3 => println("{n}")
+        Sized(_) if run(|| { shapes.clear() }) => println("empty")    // error: `shapes` can't be changed in a guard: the `match` still looks at `shapes[...]` for the arms after it
+        Named(s) => println(s)
+        _ => {}
+    }
+}
+
+fn locals() {
+    var s = "a name {1}"
+    match s {
+        _ if { s = "another {2}"; false } => println("no")    // error: `s` can't be changed in a guard: the `match` still looks at it for the arms after it
+        "a name 1" => println("yes")
+        _ => {}
+    }
+    match s {
+        _ if eat(s) => println("long")    // error: can't move `s` in a guard: the `match` still looks at it for the arms after it
+        _ => println("short")
+    }
+}
+
+// A name the arm gives a part is a view of it until an arm is chosen.
+fn parts(o: own String?) {
+    match o {
+        some(s) if eat(s) => println("long")    // error: `s` is part of `o`, which can't be taken apart here, so `s` can't be moved; move a copy with `s.copy()`
+        some(s) => println(s)
+        none => {}
+    }
+}
+
+fn moved_before(n: i32) {
+    let s = "a name {n}"
+    match n {
+        1 if eat(s) => println("long")
+        _ => println(s)    // error: `s` might have been moved, so it can't be used here
+    }
+}
+
+fn main() {
+    var names = [String("a")].to_list()
+    var shapes = [Shape.Sized(1)].to_list()
+    elements(mut names, mut shapes)
+    locals()
+    parts(some("b"))
+    moved_before(1)
+}

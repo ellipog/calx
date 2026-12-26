@@ -236,6 +236,32 @@ void Diagnostics::print(std::FILE* out, bool color) const {
     std::fputs(s.c_str(), out);
 }
 
+std::size_t utf8_error(std::string_view s) {
+    const auto* p = reinterpret_cast<const unsigned char*>(s.data());
+    std::size_t i = 0, n = s.size();
+    while (i < n) {
+        if (p[i] < 0x80) {
+            // Eight at a time, as nearly all of a source is ASCII.
+            std::uint64_t word;
+            while (n - i >= 8 && (std::memcpy(&word, p + i, 8), (word & 0x8080808080808080u) == 0)) i += 8;
+            while (i < n && p[i] < 0x80) i++;
+            continue;
+        }
+        std::size_t len = p[i] >= 0xF0 ? 4 : p[i] >= 0xE0 ? 3 : 2;
+        if (p[i] < 0xC2 || p[i] > 0xF4 || n - i < len) return i;
+        for (std::size_t k = 1; k < len; k++) {
+            if ((p[i + k] & 0xC0) != 0x80) return i;
+        }
+        unsigned char next = p[i + 1];
+        if ((p[i] == 0xE0 && next < 0xA0) || (p[i] == 0xED && next > 0x9F) || (p[i] == 0xF0 && next < 0x90) ||
+            (p[i] == 0xF4 && next > 0x8F)) {
+            return i;
+        }
+        i += len;
+    }
+    return std::string_view::npos;
+}
+
 static std::string json_string(std::string_view s) {
     std::string out = "\"";
     for (unsigned char c : s) {

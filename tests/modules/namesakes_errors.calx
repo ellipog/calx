@@ -1,0 +1,40 @@
+// Two types with one name, from two modules: a message that would say it expected a `Texture` and
+// found a `Texture` says whose each is, however deep in the type they are.
+// file: main.calx
+import gpu
+import images.{all, mixed, show, twice}
+
+fn main() {
+    let t = gpu.Texture { id: 1 }
+    println("{show(t)}")            // error: expected `Texture`, found `Texture`; there are two called `Texture`, and this is `gpu`'s, not `images`'s
+    println("{all([some((1, gpu.Texture { id: 1 }))])}")    // error: expected `Texture`, found `Texture`; there are two called `Texture`, and this is `gpu`'s, not `images`'s
+    let xs: List<gpu.Texture> = [t]
+    println("{mixed(xs)}")          // error: expected `List<Texture>`, found `List<Texture>`; there are two called `Texture`, and this is `gpu`'s, not `images`'s
+    println("{twice(1)}")           // error: expected `Texture`, found `i32`
+}
+
+// file: gpu.calx
+pub struct Texture {
+    pub id: i32,
+}
+
+// file: images.calx
+pub struct Texture {
+    pub id: i32,
+}
+
+pub fn show(t: Texture) -> i32 {
+    return t.id
+}
+
+pub fn all(ts: List<(i32, Texture)?>) -> usize {
+    return ts.len()
+}
+
+pub fn mixed(ts: List<Texture>) -> usize {
+    return ts.len()
+}
+
+pub fn twice(t: Texture) -> i32 {
+    return t.id * 2
+}

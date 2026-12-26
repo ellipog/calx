@@ -1,0 +1,314 @@
+// Whole numbers of every width do what the exact numbers say, in debug and in release: every pair of `i8`
+// and of `u8`, and pairs at the edges and at random of the other widths, for each operator and method
+// that can overflow, divide or round, and every count of a shift. The exact numbers are `i64`s for a
+// narrow type and `BigInt`s for a wide one. CALX_TEST_INPUTS changes how many random pairs there are.
+// mode: once
+import std.env.{variable}
+import std.fs.{remove_dir_all, temp_dir, write_text}
+import std.process.{Command, output_all}
+
+// The module of one type. T is the type and W what the exact numbers are.
+const MODULE: str = #"
+fn bottom() -> W {
+    return wide(T.MIN)
+}
+
+fn top() -> W {
+    return wide(T.MAX)
+}
+
+fn size() -> W {
+    return top() - bottom() + num(1)
+}
+
+// The right value of a wrapped result, which is the one in range a multiple of the size away.
+fn wraps(got: T, exact: W, what: String) {
+    if (wide(got) - exact) % size() != num(0) {
+        panic("{what} as T gave {got}, for {exact}")
+    }
+}
+
+// All that a result can be: wrapped, checked and saturating.
+fn all(got: T, wrapping: T, checked: T?, clamped: T, exact: W, what: String) {
+    wraps(got, exact, what)
+    wraps(wrapping, exact, "wrapping {what}")
+    let inside = exact >= bottom() and exact <= top()
+    let right = if let c = checked { inside and wide(c) == exact } else { not inside }
+    if not right {
+        panic("checked {what} as T gave {checked}, for {exact}")
+    }
+    let limit = if exact < bottom() { bottom() } else if exact > top() { top() } else { exact + num(0) }
+    if wide(clamped) != limit {
+        panic("saturating {what} as T gave {clamped}, for {exact}")
+    }
+}
+
+fn size_of(x: W) -> W {
+    return if x < num(0) { num(0) - x } else { x + num(0) }
+}
+
+pub fn pair(a: T, b: T) {
+    let x = wide(a)
+    let y = wide(b)
+    all(a + b, a.wrapping_add(b), a.checked_add(b), a.saturating_add(b), x + y, "{a} + {b}")
+    all(a - b, a.wrapping_sub(b), a.checked_sub(b), a.saturating_sub(b), x - y, "{a} - {b}")
+    all(a * b, a.wrapping_mul(b), a.checked_mul(b), a.saturating_mul(b), x * y, "{a} * {b}")
+    assert((a < b) == (x < y) and (a <= b) == (x <= y) and (a == b) == (x == y), "{a} and {b} in order as T")
+    let less = if x < y { a } else { b }
+    let more = if x < y { b } else { a }
+    assert(a.min(b) == less and a.max(b) == more, "the smaller of {a} and {b} as T")
+    // The bits of `&`, `|` and `^` add up as numbers do: each bit is in both, in one or in neither.
+    assert((a & b) + (a | b) == a + b and (a ^ b) + (a & b) == (a | b) and ~a == T.MAX - a + T.MIN, "bits of {a} and {b} as T")
+    if b == 0 {
+        assert(a.checked_div(b) == none and a.checked_rem(b) == none)
+        return
+    }
+    let q = a / b
+    let r = a % b
+    // What MIN / -1 has no room for, so it gives MIN.
+    if y == num(0) - num(1) and x == bottom() {
+        assert(q == a and r == 0 and a.checked_div(b) == none, "{a} / {b} as T gave {q} and {r}")
+        least(a, b)
+        return
+    }
+    assert(a.checked_div(b) == some(q) and a.checked_rem(b) == some(r), "checked {a} / {b} as T")
+    // The remainder is smaller than what it's divided by, and has the sign of what's divided.
+    let left = wide(r)
+    let signs = left == num(0) or (left < num(0)) == (x < num(0))
+    if wide(q) * y + left != x or size_of(left) >= size_of(y) or not signs {
+        panic("{a} / {b} as T gave {q} and {r}")
+    }
+    signed(a, b)
+}
+"#
+
+const SIGNED: str = #"
+fn least(a: T, b: T) {
+    assert(a.floor_div(b) == a and a.floor_mod(b) == 0 and a.abs() == a and -a == a, "the least T")
+}
+
+fn signed(a: T, b: T) {
+    let x = wide(a)
+    let y = wide(b)
+    let q = a.floor_div(b)
+    let left = wide(a.floor_mod(b))
+    let signs = left == num(0) or (left < num(0)) == (y < num(0))
+    if wide(q) * y + left != x or size_of(left) >= size_of(y) or not signs {
+        panic("{a} floor_div {b} as T gave {q} and {left}")
+    }
+    wraps(-a, num(0) - x, "-{a}")
+    wraps(a.abs(), size_of(x), "abs of {a}")
+}
+"#
+
+const UNSIGNED: str = #"
+fn least(_a: T, _b: T) {}
+
+fn signed(_a: T, _b: T) {}
+"#
+
+const WHOLE: str = #"
+// The product twice as wide, and dividing it again.
+pub fn whole(a: T, b: T, left: T) {
+    let (low, high) = a.widening_mul(b)
+    assert(wide(low) + wide(high) * size() == wide(a) * wide(b), "{a} times {b} as T gave {high} and {low}")
+    if b > left {
+        let (q, r) = T.div_wide(left, a, b)
+        assert(wide(q) * wide(b) + wide(r) == wide(left) * size() + wide(a) and r < b, "{left} and {a} divided by {b} as T gave {q} and {r}")
+    }
+}
+"#
+
+const SHIFTS: str = #"
+// Every count there can be, and those that are masked to one.
+pub fn shifts(a: T) {
+    let x = wide(a)
+    for n in -1i64..66 {
+        var power = num(1)
+        for _ in 0..n.floor_mod(BITS) {
+            power = power * num(2)
+        }
+        wraps(a << n, x * power, "{a} << {n}")
+        assert(wide(a >> n) == down(x, power), "{a} >> {n} as T gave {a >> n}")
+        logical(a, n, power)
+        assert(a << i8.wrap(n) == a << n and a << u64.wrap(n) == a << n and a >> u32.wrap(n) == a >> n)
+    }
+}
+
+// Rounded down, which is towards zero only for a number that isn't below it.
+fn down(x: W, power: W) -> W {
+    let q = x / power
+    return if q * power > x { q - num(1) } else { q }
+}
+"#
+
+const LOGICAL: str = #"
+fn logical(a: T, n: i64, power: W) {
+    let x = wide(a)
+    let above = if x < num(0) { x + size() } else { x }
+    wraps(a >>> n, down(above, power), "{a} >>> {n}")
+}
+"#
+
+const NOT_LOGICAL: str = #"
+fn logical(_a: T, _n: i64, _power: W) {}
+"#
+
+const BITS: str = #"
+fn digits(a: T) -> List<bool> {
+    let x = wide(a)
+    var rest = if x < num(0) { x + size() } else { x }
+    var out = List<bool>()
+    for _ in 0..BITS {
+        out.push(rest % num(2) == num(1))
+        rest = rest / num(2)
+    }
+    return out
+}
+
+// Counts of bits and turns, against the digits of the exact number.
+pub fn bits(a: T) {
+    let ds = digits(a)
+    var ones = 0
+    var low = BITS
+    var high = BITS
+    for i in 0..BITS {
+        if ds[usize.wrap(i)] {
+            ones += 1
+            low = low.min(i)
+            high = BITS - 1 - i
+        }
+    }
+    assert(a.count_ones() == ones and a.trailing_zeros() == low and a.leading_zeros() == high, "bits of {a} as T")
+    for n in -1..BITS + 2 {
+        let turned = digits(a.rotate_left(n))
+        assert(a.rotate_right(-n) == a.rotate_left(n), "{a} turned {n} as T")
+        for i in 0..BITS {
+            let from = (i - n).floor_mod(BITS)
+            assert(turned[usize.wrap(i)] == ds[usize.wrap(from)], "{a} turned {n} as T, at {i}")
+        }
+    }
+}
+"#
+
+const NARROW: str = #"
+type W = i64
+
+fn num(n: i64) -> i64 {
+    return n
+}
+
+fn wide(x: T) -> i64 {
+    return i64(x)
+}
+"#
+
+const WIDE: str = #"
+import std.bigint.{BigInt}
+
+type W = BigInt
+
+fn num(n: i64) -> BigInt {
+    return BigInt.from(n)
+}
+
+fn wide(x: T) -> BigInt {
+    return BigInt.from(x)
+}
+"#
+
+const NUMBER: str = #"
+// Numbers near the ends, near powers of two and at random, which can be few bits long.
+fn number_T(r: mut Random) -> T {
+    return match r.below(4) {
+        0 => T.MIN + T.wrap(r.below(4)),
+        1 => T.MAX - T.wrap(r.below(4)),
+        2 => T.wrap((1u64 << r.below(64)) + r.below(3) - 1),
+        _ => T.wrap(r.next_u64() >> r.below(64)),
+    }
+}
+"#
+
+struct Type {
+    name: str
+    bits: i32
+    signed: bool
+}
+
+const TYPES: [Type; 8] = [
+    Type { name: "i8", bits: 8, signed: true },
+    Type { name: "u8", bits: 8, signed: false },
+    Type { name: "i16", bits: 16, signed: true },
+    Type { name: "u16", bits: 16, signed: false },
+    Type { name: "i32", bits: 32, signed: true },
+    Type { name: "u32", bits: 32, signed: false },
+    Type { name: "i64", bits: 64, signed: true },
+    Type { name: "u64", bits: 64, signed: false },
+]
+
+fn text_of(t: Type) -> String {
+    var out = "module of_{t.name}\n{if t.bits < 32 { NARROW } else { WIDE }}{MODULE}{if t.signed { SIGNED } else { UNSIGNED }}{BITS}"
+    if not t.signed {
+        out.push_str(WHOLE)
+    }
+    if t.bits >= 32 {
+        out.push_str("{SHIFTS}{if t.signed { LOGICAL } else { NOT_LOGICAL }}")
+    }
+    // `BigInt.from` takes a u32 as the i64 it fits in.
+    if t.name == "u32" {
+        out = out.replace("BigInt.from(x)", "BigInt.from(i64(x))")
+    }
+    return out.replace("BITS", "{t.bits}").replace("T.", "{t.name}.").replace(": T", ": {t.name}").replace(" T", " {t.name}").replace("T?", "{t.name}?")
+}
+
+fn main_of(random: u64) -> String {
+    var out = String()
+    var body = String()
+    for t in TYPES {
+        out.push_str("import of_{t.name}\n")
+        let m = "of_{t.name}"
+        if t.bits == 8 {
+            body.push_str("    for a in {t.name}.MIN..={t.name}.MAX \{\n        for b in {t.name}.MIN..={t.name}.MAX \{\n            {m}.pair(a, b)\n            pairs += 1\n")
+            if not t.signed {
+                body.push_str("            {m}.whole(a, b, a ^ b)\n")
+            }
+            body.push_str("        \}\n        {m}.bits(a)\n    \}\n")
+            continue
+        }
+        body.push_str("    for _ in 0..{random} \{\n        let a = number_{t.name}(mut r)\n        let b = number_{t.name}(mut r)\n        {m}.pair(a, b)\n        pairs += 1\n")
+        if not t.signed {
+            body.push_str("        {m}.whole(a, b, number_{t.name}(mut r))\n")
+        }
+        body.push_str("    \}\n    for _ in 0..{random / 50 + 1} \{\n        {m}.bits(number_{t.name}(mut r))\n")
+        if t.bits >= 32 {
+            body.push_str("        {m}.shifts(number_{t.name}(mut r))\n")
+        }
+        body.push_str("    \}\n")
+    }
+    for t in TYPES {
+        if t.bits > 8 {
+            out.push_str(NUMBER.replace("_T", "_{t.name}").replace(" T", " {t.name}").replace("T.", "{t.name}.").replace("u64.wrap(", "("))
+        }
+    }
+    return "import std.random.\{Random\}\n{out}\nfn main() \{\n    var r = Random.new(7)\n    var pairs = 0\n{body}    println(\"\{pairs\} pairs\")\n\}\n"
+}
+
+fn main() {
+    let dir = temp_dir()!
+    let random = u64.parse(variable("CALX_TEST_INPUTS") ?? String("2000"))!
+    write_text("{dir}/main.calx", main_of(random))!
+    for t in TYPES {
+        write_text("{dir}/of_{t.name}.calx", text_of(t))!
+    }
+    let calx = variable("CALX") ?? String("calx")
+    let got = output_all([
+        Command.new(calx.copy()).args(["run", "{dir}/main.calx"]),
+        Command.new(calx).args(["run", "--release", "{dir}/main.calx"]),
+    ], 2)!
+    for g in got {
+        println("{g.text().trim_end()}{g.error_text()}")
+    }
+    remove_dir_all(dir)!
+    // out: 143072 pairs
+    // out: 143072 pairs
+}

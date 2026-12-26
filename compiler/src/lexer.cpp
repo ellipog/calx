@@ -164,6 +164,11 @@ public:
         // A UTF-8 byte order mark, which some Windows editors and PowerShell 5's `-Encoding utf8`
         // write, says nothing a source file needs (CLX-206).
         if (begin == 0 && end >= 3 && has_bom(src_)) pos_ = 3;
+        // What PowerShell 5's `>` writes, and Notepad as "Unicode". Nothing in it reads as Calx.
+        if (begin == 0 && end >= 2 && (src_.substr(0, 2) == "\xFF\xFE" || src_.substr(0, 2) == "\xFE\xFF")) {
+            diags_.error(span(0, 2), "this file is UTF-16; save it as UTF-8");
+            pos_ = end_;
+        }
         // A `#!` line, such as `#!/usr/bin/env calx`, which runs the file as a script, is the
         // system's, not Calx's. Its line end stays, so the lines after it keep their numbers.
         if (pos_ == 0 && end >= 2 && src_[0] == '#' && src_[1] == '!') {
@@ -172,6 +177,7 @@ public:
     }
 
     std::vector<Token> run() {
+        const std::uint32_t from = pos_;
         // Room for a token every two bytes, which even a table of numbers rarely passes, so a big
         // file's tokens aren't copied as the list grows. Pages that go unused cost nothing.
         out_.reserve(skip_ != BodySkip::none ? (end_ - pos_) / 16 + 64 : (end_ - pos_) / 2 + 8);
@@ -307,6 +313,7 @@ public:
             diags_.error(Span{file_, open_at_.back(), open_at_.back() + 1},
                          std::string("unclosed `") + brackets_.back() + "`");
         }
+        check_text(from);
         Token eof;
         eof.kind = Tok::eof;
         eof.span = Span{file_, end_, end_};
@@ -323,6 +330,38 @@ private:
         t.span = span(a, b);
         out_.push_back(t);
         return out_.back();
+    }
+
+    static std::string shown_byte(char c) {
+        char hex[8];
+        std::snprintf(hex, sizeof hex, "0x%02X", static_cast<unsigned char>(c));
+        return hex;
+    }
+
+    // Everything that reads text counts on it being UTF-8, so a literal that isn't can't be let through.
+    // A comment may hold anything.
+    void check_text(std::uint32_t from) {
+        if (from >= end_ || utf8_error(src_.substr(from, end_ - from)) == std::string_view::npos) return;
+        for (const Token& t : out_) {
+            if (t.kind != Tok::string_lit && t.kind != Tok::char_lit) continue;
+            for (std::uint32_t at = t.span.begin; at < t.span.end;) {
+                std::size_t bad = utf8_error(src_.substr(at, t.span.end - at));
+                if (bad == std::string_view::npos) break;
+                at += static_cast<std::uint32_t>(bad);
+                // An expression in `{...}` is read on its own, later.
+                const StringPart* in = nullptr;
+                for (const StringPart& p : t.parts) {
+                    if (p.is_expr && p.span.begin <= at && at < p.span.end) in = &p;
+                }
+                if (in) {
+                    at = in->span.end;
+                    continue;
+                }
+                diags_.error(span(at, at + 1), "the byte " + shown_byte(src_[at]) + " here isn't UTF-8, which a source file is; save the file "
+                                               "as UTF-8, or keep bytes in an array, such as `[0xFFu8]`");
+                break;
+            }
+        }
     }
 
     char peek(std::uint32_t ahead = 0) const { return pos_ + ahead < end_ ? src_[pos_ + ahead] : '\0'; }
@@ -494,6 +533,13 @@ private:
         else if (b >= 0xE0) len = 3;
         else if (b >= 0xC0) len = 2;
         pos_ = std::min(pos_ + len, end_);
+        if (len > 1 || b >= 0x80) {
+            if (utf8_error(src_.substr(start, pos_ - start)) != std::string_view::npos) {
+                pos_ = start + 1;
+                diags_.error(span(start, pos_), "unexpected byte " + shown_byte(c) + ", which isn't UTF-8, as a source file is");
+                return;
+            }
+        }
         std::string what = "unexpected character `" + std::string(src_.substr(start, pos_ - start)) + "`";
         // Outside ASCII, its code point too, since some are blank, and others look like ASCII.
         if (len > 1 && pos_ - start == len) {

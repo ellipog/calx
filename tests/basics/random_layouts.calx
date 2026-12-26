@@ -1,0 +1,394 @@
+// Types written at random, structs, enums, tuples, arrays, optionals and lists in each other, whose fields the
+// compiler puts in the order that wastes the least room. Values of them, the ends of every integer among them,
+// go through lists, copies, moves and changes of one field, and are compared, ordered, sorted and hashed as
+// keys: each part keeps its own value, and `==`, `<`, `sort` and a map's keys agree with this program's own
+// reckoning, in debug and release.
+// CALX_TEST_INPUTS makes it more programs, and CALX_TEST_SEED others.
+// mode: once
+import std.check.{Source, check}
+import std.env.{variable}
+import std.fs.{remove_dir_all, temp_dir, write_text}
+import std.process.{Command}
+
+/// A value as code, as it's shown, and as numbers that compare, first to last, as the value does.
+struct Value {
+    code: String
+    shown: String
+    key: List<i64>
+    /// Its fields, if it's a struct or a tuple.
+    fields: List<Value> = []
+}
+
+enum Shape {
+    Base
+    Struct
+    /// Its variants, each with how many of the type's parts it holds, and whether they have names.
+    Enum(List<(usize, bool)>)
+    Tuple
+    Array(usize)
+    Optional
+    List
+}
+
+struct Type {
+    name: String
+    shape: Shape
+    /// The types of what it holds, as places in the program's list of them.
+    parts: List<usize>
+}
+
+const BASE: [str; 12] = ["i8", "u8", "i16", "u16", "i32", "u32", "i64", "u64", "bool", "char", "String", "Way"]
+
+struct Writer {
+    s: Source
+    types: List<Type>
+    text: String
+    out: String
+}
+
+impl Writer {
+    fn base(mut self, i: usize) -> Value {
+        let n = self.s.pick(4)
+        if i < 8 {
+            let bits = [8u32, 16, 32, 64][i / 2]
+            let signed = i % 2 == 0
+            let top = if bits == 64 { u64.MAX } else { (1u64 << bits) - 1 }
+            // The lowest and highest, next to 0, and any.
+            let how = self.s.pick(6)
+            let any = self.s.uint(0, top)
+            let v = [0u64, top, top >> 1, (top >> 1) + 1, 1, any][how]
+            let as_signed = i64.wrap(v << (64 - bits)) >> (64 - bits)
+            let text = if signed { "{as_signed}" } else { "{v}" }
+            let key: List<i64> = if signed { [as_signed] } else { [i64.wrap(v >> 32), i64.wrap(v & 0xffffffff)] }
+            return Value { code: text.copy(), shown: text, key: key }
+        }
+        if i == 8 {
+            return Value { code: "{n < 2}", shown: "{n < 2}", key: [if n < 2 { 1 } else { 0 }] }
+        }
+        if i == 9 {
+            let c = ["a", "z", "~", " "][n]
+            return Value { code: "'{c}'", shown: String(c), key: [[97i64, 122, 126, 32][n]] }
+        }
+        if i == 11 {
+            let v = ["Up", "Down", "Left", "Right"][n]
+            return Value { code: "Way.{v}", shown: String(v), key: [i64.wrap(n)] }
+        }
+        let text = String(["", "a", "ab", "a text long enough to need memory"][n])
+        var key: List<i64> = []
+        for b in text.to_bytes() {
+            key.push(i64(b) + 1)
+        }
+        key.push(0)
+        let made = self.s.pick(2) == 0
+        return Value { code: if made { "make(\"{text}\")" } else { "\"{text}\"" }, shown: text, key: key }
+    }
+
+    fn value(mut self, i: usize) -> Value {
+        if i < BASE.len() {
+            return self.base(i)
+        }
+        let t = self.types[i].copy()
+        var key: List<i64> = []
+        var fields: List<Value> = []
+        var codes: List<String> = []
+        var shown: List<String> = []
+        var from = 0usize
+        var count = t.parts.len()
+        var variant = 0usize
+        var named = false
+        match t.shape {
+            Enum(variants) => {
+                variant = self.s.pick(variants.len())
+                for v in variants[0..variant] {
+                    from += v.0
+                }
+                count = variants[variant].0
+                named = variants[variant].1
+                key.push(i64.wrap(variant))
+            },
+            Array(n) => count = n,
+            Optional | List => count = self.s.pick(if t.shape == Shape.List { 4 } else { 2 }),
+            _ => {},
+        }
+        for k in 0..count {
+            // An array's and a list's are all of one type.
+            let one = t.parts[if t.parts.len() == 1 { 0 } else { from + k }]
+            let v = self.value(one)
+            if t.shape == Shape.Optional or t.shape == Shape.List {
+                key.push(1)
+            }
+            key.extend(v.key)
+            fields.push(v.copy())
+            let field = if t.shape == Shape.Struct or named { "f{k}: " } else { "" }
+            codes.push("{field}{v.code}")
+            shown.push("{field}{v.shown}")
+        }
+        if t.shape == Shape.List or (t.shape == Shape.Optional and count == 0) {
+            key.push(0)
+        }
+        let (code, show) = (codes.join(", "), shown.join(", "))
+        return match t.shape {
+            Struct => Value { code: "{t.name} \{ {code} \}", shown: "{t.name} \{ {show} \}", key: key, fields: fields },
+            Enum(_) => {
+                let v = "V{variant}"
+                if count == 0 {
+                    Value { code: "{t.name}.{v}", shown: v, key: key }
+                } else if named {
+                    Value { code: "{t.name}.{v} \{ {code} \}", shown: "{v} \{ {show} \}", key: key }
+                } else {
+                    Value { code: "{t.name}.{v}({code})", shown: "{v}({show})", key: key }
+                }
+            },
+            Tuple => Value { code: "({code})", shown: "({show})", key: key, fields: fields },
+            Optional => if count == 0 {
+                Value { code: "none", shown: "none", key: key }
+            } else {
+                Value { code: "some({code})", shown: "some({show})", key: key }
+            },
+            _ => Value { code: "[{code}]", shown: "[{show}]", key: key },
+        }
+    }
+
+    /// `was` with another value in one field, if it has fields, so that the two differ in it alone.
+    fn near(mut self, t: Type, was: Value) -> Value {
+        if was.fields.is_empty() {
+            return was.copy()
+        }
+        let at = self.s.pick(was.fields.len())
+        let other = self.value(t.parts[at])
+        var key: List<i64> = []
+        var codes: List<String> = []
+        var shown: List<String> = []
+        var fields = was.fields.copy()
+        fields[at] = other
+        for (k, f) in fields.enumerate() {
+            let name = if t.shape == Shape.Struct { "f{k}: " } else { "" }
+            key.extend(f.key)
+            codes.push("{name}{f.code}")
+            shown.push("{name}{f.shown}")
+        }
+        let (code, show) = (codes.join(", "), shown.join(", "))
+        return if t.shape == Shape.Struct {
+            Value { code: "{t.name} \{ {code} \}", shown: "{t.name} \{ {show} \}", key: key, fields: fields }
+        } else {
+            Value { code: "({code})", shown: "({show})", key: key, fields: fields }
+        }
+    }
+
+    /// One more type, of those there are.
+    fn declare(mut self) {
+        let id = self.types.len()
+        let what = self.s.pick(10)
+        var parts: List<usize> = []
+        for _ in 0..1 + self.s.pick(7) {
+            // The newest half the time, so that they nest.
+            parts.push(if self.s.pick(4) == 0 { id - 1 - self.s.pick(id.min(3)) } else { self.s.pick(id) })
+        }
+        if what < 3 {
+            self.text.push_str("\npub struct T{id} \{\n")
+            for (k, p) in parts.enumerate() {
+                let ty = self.types[p].name.copy()
+                self.text.push_str("    f{k}: {ty}\n")
+            }
+            self.text.push_str("\}\n")
+            self.types.push(Type { name: "T{id}", shape: Shape.Struct, parts: parts })
+        } else if what < 6 {
+            var variants: List<(usize, bool)> = []
+            var all: List<usize> = []
+            self.text.push_str("\npub enum T{id} \{\n")
+            for v in 0..2 + self.s.pick(3) {
+                let n = self.s.pick(4)
+                let named = self.s.pick(3) == 0
+                var held: List<String> = []
+                for k in 0..n {
+                    let p = parts[self.s.pick(parts.len())]
+                    held.push("{if named { "f{k}: " } else { "" }}{self.types[p].name}")
+                    all.push(p)
+                }
+                let inside = held.join(", ")
+                self.text.push_str(if n == 0 { "    V{v}\n" } else if named { "    V{v} \{ {inside} \}\n" } else { "    V{v}({inside})\n" })
+                variants.push((n, named))
+            }
+            self.text.push_str("\}\n")
+            self.types.push(Type { name: "T{id}", shape: Shape.Enum(variants), parts: all })
+        } else {
+            let first = self.types[parts[0]].copy()
+            if (what == 6 or what == 9) and parts.len() > 1 {
+                let names = parts.map(|p| self.types[p].name.copy())
+                self.types.push(Type { name: "({names.join(", ")})", shape: Shape.Tuple, parts: parts })
+            } else if what == 7 and first.shape != Shape.Optional {
+                self.types.push(Type { name: "{first.name}?", shape: Shape.Optional, parts: [parts[0]] })
+            } else if what == 8 {
+                self.types.push(Type { name: "List<{first.name}>", shape: Shape.List, parts: [parts[0]] })
+            } else {
+                let n = 1 + self.s.pick(4)
+                self.types.push(Type { name: "[{first.name}; {n}]", shape: Shape.Array(n), parts: [parts[0]] })
+            }
+        }
+    }
+
+    fn line(mut self, text: String) {
+        self.text.push_str("    {text}\n")
+    }
+
+    fn function(mut self, id: usize) {
+        let t = BASE.len() + self.s.pick(self.types.len() - BASE.len())
+        let ty = self.types[t].copy()
+        var values: List<Value> = []
+        self.text.push_str("\nfn go{id}() \{\n")
+        self.line("var xs: List<{ty.name}> = []")
+        for _ in 0..1 + self.s.pick(6) {
+            // One like another half the time, made on its own, and the same but for one field at times.
+            let v = if not values.is_empty() and self.s.pick(2) == 0 {
+                let was = values[self.s.pick(values.len())].copy()
+                if self.s.pick(3) == 0 { was } else { self.near(ty, was) }
+            } else {
+                self.value(t)
+            }
+            self.line("xs.push({v.code})")
+            values.push(v)
+        }
+        self.line(String("check(xs, xs.copy(), xs.copy())"))
+        self.compare(values)
+        if ty.shape == Shape.Struct {
+            // A change of one field leaves the others as they were, in the value and in what it's a copy of.
+            let k = self.s.pick(ty.parts.len())
+            let part = self.value(ty.parts[k])
+            let was = values[0].copy()
+            self.line(String("let before = xs.copy()"))
+            self.line("xs[0].f{k} = {part.code}")
+            self.line("println(\"\{xs[0].f{k}\} \{xs[0] == before[0]\} \{before[0]\}\")")
+            // Changed back, it's the same again.
+            self.line("xs[0].f{k} = {was.fields[k].code}")
+            self.line("println(\"\{xs == before\} \{xs[0]\}\")")
+            let same = was.fields[k].key == part.key
+            self.out.push_str("{part.shown} {same} {was.shown}\ntrue {was.shown}\n")
+        }
+        self.text.push_str("\}\n")
+    }
+
+    fn compare(mut self, values: List<Value>) {
+        var order = String()
+        for a in values {
+            for b in values {
+                order.push_str(match a.key.cmp(b.key) {
+                    Less => "<",
+                    Equal => "=",
+                    Greater => ">",
+                })
+            }
+            order.push(' ')
+        }
+        let shown = values.map(|v| v.shown.copy()).join(", ")
+        var keys: List<String> = []
+        for a in values {
+            var last = 0
+            for (i, b) in values.enumerate() {
+                if a.key == b.key {
+                    last = i32.wrap(i)
+                }
+            }
+            keys.push("{last}")
+        }
+        var sorted = values.copy()
+        sorted.sort_by(|a, b| a.key.cmp(b.key))
+        self.out.push_str("[{shown}]\n{order}\n[{keys.join(", ")}]\n[{sorted.map(|v| v.shown.copy()).join(", ")}]\n")
+    }
+}
+
+struct Program {
+    text: String
+    out: String
+}
+
+impl Display for Program {
+    fn show(self) {
+        println(self.text)
+    }
+}
+
+const HEAD: str = #"
+pub enum Way {
+    Up
+    Down
+    Left
+    Right
+}
+
+pub fn make(s: String) -> String {
+    var out = String()
+    out.push_str(s)
+    return out
+}
+
+/// What `xs` holds, how each compares with each, the last place of each as a map's key, and its order.
+fn check<T: Display + Order + Hash>(xs: List<T>, two: own List<T>, three: own List<T>) {
+    var there = two
+    var moved: List<T> = []
+    while not there.is_empty() {
+        moved.push(there.remove(0))
+    }
+    println("{moved}")
+    var order = String()
+    for a in xs {
+        for b in moved {
+            let c = a.cmp(b)
+            assert((a == b) == (c == Ordering.Equal) and (a < b) == (c == Ordering.Less) and (a > b) == (c == Ordering.Greater))
+            order.push_str(if a == b { "=" } else if a < b { "<" } else { ">" })
+        }
+        order.push(' ')
+    }
+    println(order)
+    var m = Map<T, i32>()
+    var rest = three
+    while not rest.is_empty() {
+        m.insert(rest.remove(0), i32.wrap(xs.len() - rest.len()) - 1)
+    }
+    println("{xs.map(|x| m[x])}")
+    moved.sort()
+    println("{moved}")
+}
+"#
+
+fn program(s: mut Source) -> Program {
+    var w = Writer { s: s.copy(), types: [], text: String(HEAD), out: String() }
+    for b in BASE {
+        w.types.push(Type { name: String(b), shape: Shape.Base, parts: [] })
+    }
+    for _ in 0..1 + w.s.pick(16) {
+        w.declare()
+    }
+    let fns = 1 + w.s.pick(24)
+    for i in 0..fns {
+        w.function(i)
+    }
+    w.text.push_str("\nfn main() \{\n")
+    for i in 0..fns {
+        w.text.push_str("    go{i}()\n")
+    }
+    w.text.push_str("\}\n")
+    s = w.s
+    return Program { text: w.text, out: w.out }
+}
+
+/// What calx says of `text`, given `words`.
+fn said(text: String, words: List<String>) -> String {
+    let dir = temp_dir()!
+    write_text("{dir}/p.calx", text)!
+    let out = Command.new(variable("CALX") ?? String("calx")).args(words).arg("{dir}/p.calx").output()!
+    remove_dir_all(dir)!
+    return "{out.text()}{out.error_text()}{if out.status.success() { String() } else { "[{out.status}]\n" }}".replace("\r", "")
+}
+
+fn runs(p: Program) {
+    for mode in ["--debug", "--release"] {
+        let words: List<String> = if mode == "--debug" { ["run"] } else { ["run", String(mode)] }
+        let got = said(p.text, words)
+        assert(got == p.out, "{mode}: expected\n{p.out}and got\n{got}")
+    }
+}
+
+fn main() {
+    check(program, runs, inputs: 8)
+    println("run")    // out: run
+}
