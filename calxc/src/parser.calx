@@ -1114,10 +1114,11 @@ fn parse_string_expr(p: mut Parser, t: Token) -> i32 {
                 }
                 si += 1
             }
+            var fmt_spec = String()
             if fmt_pos < sub_src.len() {
-                let fmt_spec = sub_src[fmt_pos + 1..sub_src.len()].copy()
+                fmt_spec = sub_src[fmt_pos + 1..sub_src.len()].copy()
                 if not bad_braces_interp {
-                    validate_format_spec(mut p, t, fmt_spec)
+                    validate_format_spec(mut p, t, fmt_spec.copy())
                 }
                 sub_src = sub_src[0..fmt_pos].copy()
             }
@@ -1142,7 +1143,17 @@ fn parse_string_expr(p: mut Parser, t: Token) -> i32 {
             while p.toks.len() > saved_tok_len { _ = p.toks.pop() }
             p.pos = saved_pos
             p.gt_pending = saved_gt
-            parts.push(sub_id)
+            var part_id = sub_id
+            if not fmt_spec.is_empty() {
+                var se = make_expr(ExprKind.StrLit, t.line, t.col)
+                se.text = fmt_spec
+                let se_id = add_expr(mut p.pool, se)
+                var fc = make_expr(ExprKind.Call, t.line, t.col)
+                fc.text = String("__fmt")
+                fc.args = [sub_id, se_id]
+                part_id = add_expr(mut p.pool, fc)
+            }
+            parts.push(part_id)
             continue
         }
         if c == b'}' and i + 1 < end_i and raw.byte_at(i + 1) == b'}' {

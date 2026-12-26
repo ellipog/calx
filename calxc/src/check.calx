@@ -3228,37 +3228,134 @@ fn is_nan_expr(pool: AstPool, eid: i32) -> bool {
     return false
 }
 
+fn fmt_utf8_len(s: String, idx: usize) -> usize {
+    if idx >= s.len() { return 0 }
+    let b = s.byte_at(idx)
+    if b < 0x80 { return 1 }
+    if b < 0xE0 { return if idx + 2 <= s.len() { 2 } else { s.len() - idx } }
+    if b < 0xF0 { return if idx + 3 <= s.len() { 3 } else { s.len() - idx } }
+    return if idx + 4 <= s.len() { 4 } else { s.len() - idx }
+}
+
 fn check_format_spec_type(c: mut Checker, line: i64, col: i64, val_ty: String, spec: String) {
     if val_ty.is_empty() or val_ty == "__any" or spec.is_empty() { return }
-    let is_i = is_int_type(val_ty.copy())
-    let is_f = is_float_type(val_ty.copy())
+    let is_i = is_int_type(val_ty.copy()) or val_ty == "__int" or val_ty == "__uint"
+    let is_f = is_float_type(val_ty.copy()) or val_ty == "__float"
+    let is_num = is_i or is_f
     let is_s = val_ty == "String" or val_ty == "str"
-    let is_b = val_ty == "bool"
-    let last = spec.byte_at(spec.len() - 1)
-    let is_hex_bin_oct = last == b'x' or last == b'X' or last == b'b' or last == b'o'
-    let is_sci_pct = last == b'e' or last == b'E' or last == b'%'
-    let has_prec = spec.contains(".")
-    let has_plus = spec.contains("+")
-    let has_alt = spec.contains("#")
+
+    // Parse format spec grammar: [fill]align? sign? #? 0? width? [,_]? (.prec)? type?
+    let n = spec.len()
+    var idx: usize = 0
+    var has_align = false
+    let c0_len = fmt_utf8_len(spec.copy(), idx)
+    if idx + c0_len < n {
+        let nx = spec.byte_at(idx + c0_len)
+        if nx == b'<' or nx == b'>' or nx == b'^' {
+            has_align = true
+            idx += c0_len + 1
+        }
+    }
+    if not has_align and idx < n {
+        let ch = spec.byte_at(idx)
+        if ch == b'<' or ch == b'>' or ch == b'^' {
+            has_align = true
+            idx += 1
+        }
+    }
+    var has_plus = false
+    if idx < n and spec.byte_at(idx) == b'+' {
+        has_plus = true
+        idx += 1
+    }
+    var has_alt = false
+    if idx < n and spec.byte_at(idx) == b'#' {
+        has_alt = true
+        idx += 1
+    }
+    var has_zero = false
+    if idx < n and spec.byte_at(idx) == b'0' {
+        has_zero = true
+        idx += 1
+    }
+    while idx < n and spec.byte_at(idx) >= b'0' and spec.byte_at(idx) <= b'9' {
+        idx += 1
+    }
+    var group_ch: u8 = 0
+    if idx < n and (spec.byte_at(idx) == b',' or spec.byte_at(idx) == b'_') {
+        group_ch = spec.byte_at(idx)
+        idx += 1
+    }
+    var has_prec = false
+    if idx < n and spec.byte_at(idx) == b'.' {
+        has_prec = true
+        idx += 1
+        while idx < n and spec.byte_at(idx) >= b'0' and spec.byte_at(idx) <= b'9' {
+            idx += 1
+        }
+    }
+    var ty_ch: u8 = 0
+    if idx < n {
+        ty_ch = spec.byte_at(idx)
+    }
+
+    let is_hex_bin_oct = ty_ch == b'x' or ty_ch == b'X' or ty_ch == b'b' or ty_ch == b'o'
+    let is_sci = ty_ch == b'e' or ty_ch == b'E'
+    let is_pct = ty_ch == b'%'
 
     if is_hex_bin_oct {
         if is_f {
             emit(mut c, line, col, "a float isn't written in hex, octal or binary")
-        } else if is_s or is_b {
-            emit(mut c, line, col, "format `{spec}` is for integers, not `{val_ty}`")
+        } else if not is_i {
+            let ts = spec[idx..idx + 1].copy()
+            emit(mut c, line, col, "`{ts}` is for numbers, not `{val_ty}`")
         }
     }
-    if is_sci_pct and (is_i or is_s or is_b) {
-        emit(mut c, line, col, "format `{spec}` is for floats, not `{val_ty}`")
+    if is_sci {
+        let ts = spec[idx..idx + 1].copy()
+        if is_i {
+            emit(mut c, line, col, "`{ts}` is for floats; convert the integer first")
+        } else if not is_f {
+            emit(mut c, line, col, "`{ts}` is for floats, not `{val_ty}`")
+        }
     }
-    if has_prec and (is_i or is_b) {
-        emit(mut c, line, col, "precision `.N` is for floats or strings, not `{val_ty}`")
+    if is_pct {
+        if not is_f {
+            emit(mut c, line, col, "`%` is for floats, not `{val_ty}`")
+        }
     }
-    if has_plus and (is_s or is_b) {
-        emit(mut c, line, col, "`+` format flag is for numbers, not `{val_ty}`")
+    if has_plus {
+        if not is_num {
+            emit(mut c, line, col, "`+` is for numbers, not `{val_ty}`")
+        } else if is_hex_bin_oct {
+            emit(mut c, line, col, "`+` is for decimal numbers")
+        }
     }
-    if has_alt and (is_f or is_s or is_b) {
-        emit(mut c, line, col, "`#` format flag is for integers in hex, octal or binary")
+    if has_alt {
+        if not is_i {
+            emit(mut c, line, col, "`#` is for integers in hex, octal or binary")
+        } else if not is_hex_bin_oct {
+            emit(mut c, line, col, "`#` puts `0x`, `0o` or `0b` before hex, octal or binary digits")
+        }
+    }
+    if has_zero and not is_num {
+        emit(mut c, line, col, "`0` is for numbers, not `{val_ty}`")
+    }
+    if group_ch != 0 {
+        if not is_num {
+            emit(mut c, line, col, "digit grouping is for numbers, not `{val_ty}`")
+        } else if group_ch == b',' and is_hex_bin_oct {
+            emit(mut c, line, col, "`,` groups decimal digits; group hex, octal and binary digits with `_`")
+        } else if is_sci {
+            emit(mut c, line, col, "the digits of scientific notation aren't grouped")
+        }
+    }
+    if has_prec {
+        if is_i {
+            emit(mut c, line, col, "an integer has no digits after the point")
+        } else if not is_f and not is_s {
+            emit(mut c, line, col, "`.N` is the most runes of text, or the digits after a float's point")
+        }
     }
 }
 
@@ -4118,10 +4215,13 @@ fn check_expr_call(pool: AstPool, c: mut Checker, e: Expr, handles_result: bool)
         return String("String")
     }
     if cname == "__fmt" and e.args.len() == 2 {
-        let vty = check_expr(pool, mut c, e.args[0], false)
+        let vty_raw = check_expr(pool, mut c, e.args[0], false)
+        let vty = resolve_alias(pool, c, vty_raw, 0)
         let se = pool.exprs[usize.wrap(e.args[1])].copy()
         if match se.kind { StrLit => true, _ => false } {
-            check_format_spec_type(mut c, e.line, e.col, vty, se.text)
+            if not c.cur_type_params.contains(vty.copy()) {
+                check_format_spec_type(mut c, e.line, e.col, vty, se.text)
+            }
         }
         return String("String")
     }

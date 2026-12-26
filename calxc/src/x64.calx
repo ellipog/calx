@@ -109,6 +109,7 @@ const DATA_LIB_INIT: i64 = 376
 const DATA_FREELISTS: i64 = 384 // 12 * 8 = 96 bytes (offsets 384..479)
 const DATA_RT_DLL: i64 = 480    // cached HMODULE for calx_rt.dll
 const DATA_PAR_DEPTH: i64 = 488 // active `parallel for` nesting depth
+const DATA_C_DLL: i64 = 496     // cached HMODULE for companion [c] sources DLL (-1 = not found)
 const DATA_TOTAL_SIZE: i64 = 512
 
 // Built-in native micro-runtime helper indices
@@ -217,6 +218,8 @@ struct Asm {
     str_linux: i32
     str_io_err: i32
     str_rt_dll: i32
+    str_c_dll_name: i32
+    str_c_dll_path: i32
 }
 
 fn emit8(a: mut Asm, b: i64) {
@@ -8726,6 +8729,10 @@ fn emit_function(a: mut Asm, f: IrFn, cur_fn_idx: i64) {
                         store_data64(mut a, DATA_RT_DLL, RAX)
                         bind_label(mut a, l_have)
                         store_val(mut a, fa, ins.id, RAX)
+                    } else if ins.imm < 0 {
+                        load_val(mut a, f, fa, RCX, ins.a)
+                        call_rt(mut a, RT_DL_OPEN_CSTR)
+                        store_val(mut a, fa, ins.id, RAX)
                     } else {
                         load_val(mut a, f, fa, RCX, ins.a)
                         call_rt(mut a, RT_DL_OPEN)
@@ -8733,12 +8740,59 @@ fn emit_function(a: mut Asm, f: IrFn, cur_fn_idx: i64) {
                     }
                 },
                 DlSym => {
-                    load_val(mut a, f, fa, RCX, ins.a)
                     if ins.imm > 0 {
-                        lea_str(mut a, RDX, i32.wrap(ins.imm - 1))
-                        add_ri32(mut a, RDX, 8)
+                        if a.str_c_dll_name >= 0 {
+                            let l_have_c = new_label(mut a)
+                            let l_save_c = new_label(mut a)
+                            let l_try_rt = new_label(mut a)
+                            let l_done_sym = new_label(mut a)
+                            load_data64(mut a, RAX, DATA_C_DLL)
+                            test_rr(mut a, RAX, RAX)
+                            jcc_label(mut a, 0x85, l_have_c)
+                            let c_name_sid = a.str_c_dll_name
+                            let c_path_sid = a.str_c_dll_path
+                            lea_str(mut a, RCX, c_name_sid)
+                            add_ri32(mut a, RCX, 8)
+                            call_rt(mut a, RT_DL_OPEN_CSTR)
+                            test_rr(mut a, RAX, RAX)
+                            jcc_label(mut a, 0x85, l_save_c)
+                            if c_path_sid >= 0 {
+                                lea_str(mut a, RCX, c_path_sid)
+                                add_ri32(mut a, RCX, 8)
+                                call_rt(mut a, RT_DL_OPEN_CSTR)
+                                test_rr(mut a, RAX, RAX)
+                                jcc_label(mut a, 0x85, l_save_c)
+                            }
+                            mov_ri64(mut a, RAX, -1)
+                            bind_label(mut a, l_save_c)
+                            store_data64(mut a, DATA_C_DLL, RAX)
+                            bind_label(mut a, l_have_c)
+                            cmp_ri32(mut a, RAX, -1)
+                            jcc_label(mut a, 0x84, l_try_rt)
+                            mov_rr(mut a, RCX, RAX)
+                            lea_str(mut a, RDX, i32.wrap(ins.imm - 1))
+                            add_ri32(mut a, RDX, 8)
+                            call_rt(mut a, RT_DL_SYM_CSTR)
+                            test_rr(mut a, RAX, RAX)
+                            jcc_label(mut a, 0x85, l_done_sym)
+                            bind_label(mut a, l_try_rt)
+                            load_val(mut a, f, fa, RCX, ins.a)
+                            lea_str(mut a, RDX, i32.wrap(ins.imm - 1))
+                            add_ri32(mut a, RDX, 8)
+                            call_rt(mut a, RT_DL_SYM_CSTR)
+                            bind_label(mut a, l_done_sym)
+                        } else {
+                            load_val(mut a, f, fa, RCX, ins.a)
+                            lea_str(mut a, RDX, i32.wrap(ins.imm - 1))
+                            add_ri32(mut a, RDX, 8)
+                            call_rt(mut a, RT_DL_SYM_CSTR)
+                        }
+                    } else if ins.imm < 0 {
+                        load_val(mut a, f, fa, RCX, ins.a)
+                        load_val(mut a, f, fa, RDX, ins.b)
                         call_rt(mut a, RT_DL_SYM_CSTR)
                     } else {
+                        load_val(mut a, f, fa, RCX, ins.a)
                         load_val(mut a, f, fa, RDX, ins.b)
                         call_rt(mut a, RT_DL_SYM)
                     }
@@ -9131,6 +9185,10 @@ fn emit_function(a: mut Asm, f: IrFn, cur_fn_idx: i64) {
 }
 
 pub fn compile_x64(m: mut IrModule, os: TargetOs) -> CodeImage {
+    return compile_x64_with_cdll(mut m, os, String(), String())
+}
+
+pub fn compile_x64_with_cdll(m: mut IrModule, os: TargetOs, c_dll_name: String, c_dll_path: String) -> CodeImage {
     let str_true = intern_str(mut m, String("true"))
     let str_false = intern_str(mut m, String("false"))
     let str_nl = intern_str(mut m, String("\n"))
@@ -9143,6 +9201,8 @@ pub fn compile_x64(m: mut IrModule, os: TargetOs) -> CodeImage {
     let str_linux = intern_str(mut m, String("linux"))
     let str_io_err = intern_str(mut m, String("io error"))
     let str_rt_dll = intern_str(mut m, String("calx_rt.dll"))
+    let str_c_dll_name: i32 = if not c_dll_name.is_empty() { intern_str(mut m, c_dll_name.copy()) } else { -1 }
+    let str_c_dll_path: i32 = if not c_dll_path.is_empty() { intern_str(mut m, c_dll_path.copy()) } else { -1 }
 
     var a = Asm {
         os: os,
@@ -9162,6 +9222,8 @@ pub fn compile_x64(m: mut IrModule, os: TargetOs) -> CodeImage {
         str_linux: str_linux,
         str_io_err: str_io_err,
         str_rt_dll: str_rt_dll,
+        str_c_dll_name: str_c_dll_name,
+        str_c_dll_path: str_c_dll_path,
     }
 
     let (entry_off, rt_offs) = emit_micro_runtime(mut a, m.main_fn)
@@ -9250,6 +9312,8 @@ pub fn compile_x64_lib(m: mut IrModule, os: TargetOs, exports: List<ExportEntry>
         str_linux: str_linux,
         str_io_err: str_io_err,
         str_rt_dll: str_rt_dll,
+        str_c_dll_name: -1,
+        str_c_dll_path: -1,
     }
 
     let is_win = match os { Windows => true, Linux => false }

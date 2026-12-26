@@ -11,7 +11,7 @@ import check.{CheckOpts, default_check_opts}
 import ir.{IrModule, dump_ir}
 import lower.{lower_program_opts}
 import opt.{optimize_module}
-import x64.{ExportEntry, TargetOs, compile_x64, compile_x64_lib}
+import x64.{ExportEntry, TargetOs, compile_x64, compile_x64_lib, compile_x64_with_cdll}
 import pe.{PeExport, emit_coff_import_lib, emit_coff_staticlib, emit_pe64, emit_pe64_dll}
 import elf.{ElfExport, emit_elf64, emit_elf64_so, emit_elf64_staticlib}
 import cheader.{CExportSig, emit_c_header}
@@ -148,6 +148,155 @@ fn header_stem_and_path(out_path: String) -> (String, String) {
         }
     }
     return (stem, hdr_path)
+}
+
+fn find_c_sources(input: String) -> List<String> {
+    var out: List<String> = []
+    var probe = path.parent_dir(input.copy()) ?? String(".")
+    for _ in 0..8 {
+        let toml_p = path.join(probe.copy(), String("calx.toml"))
+        if is_file(toml_p.copy()) {
+            if let ok(some(txt)) = read_text(toml_p) {
+                var in_c = false
+                var in_arr = false
+                var ls: usize = 0
+                while ls < txt.len() {
+                    var le = ls
+                    while le < txt.len() and txt.byte_at(le) != b'\n' { le += 1 }
+                    var line = txt[ls..le].copy()
+                    if line.ends_with("\r") { line = line[0..line.len() - 1].copy() }
+                    while line.starts_with(" ") or line.starts_with("\t") { line = line[1..line.len()].copy() }
+                    if line.starts_with("[") and not in_arr {
+                        in_c = line.starts_with("[c]")
+                    } else if in_c and not line.is_empty() and not line.starts_with("#") {
+                        var scan_s: usize = 0
+                        var do_scan = in_arr
+                        if not in_arr and line.starts_with("sources") {
+                            for ci in 0usize..line.len() {
+                                if line.byte_at(ci) == b'[' {
+                                    scan_s = ci + 1
+                                    do_scan = true
+                                    in_arr = true
+                                    break
+                                }
+                            }
+                        }
+                        if do_scan {
+                            var ci = scan_s
+                            while ci < line.len() {
+                                let cb = line.byte_at(ci)
+                                if cb == b']' { in_arr = false; break }
+                                if cb == b'#' { break }
+                                if cb == b'"' {
+                                    let q1 = ci + 1
+                                    ci += 1
+                                    while ci < line.len() and line.byte_at(ci) != b'"' { ci += 1 }
+                                    if ci < line.len() and ci > q1 {
+                                        let rel = line[q1..ci].copy()
+                                        out.push(path.join(probe.copy(), rel))
+                                    }
+                                }
+                                ci += 1
+                            }
+                        }
+                    }
+                    ls = le + 1
+                }
+            }
+            break
+        }
+        if let par = path.parent_dir(probe.copy()) {
+            if par == probe { break }
+            probe = par
+        } else { break }
+    }
+    return out
+}
+
+fn find_clang_for_c(target: TargetOs) -> String {
+    if let v = variable("CALX_CC") {
+        if not v.is_empty() { return v }
+    }
+    if match target { Windows => true, Linux => false } {
+        let bundled = String("C:\\Users\\janni\\.calx\\toolchain\\bin\\clang.exe")
+        if is_file(bundled.copy()) { return bundled }
+        return String("clang.exe")
+    }
+    return String("clang")
+}
+
+fn c_clock_shim_source() -> String {
+    var s = String()
+    s.push_str("#include <stdint.h>\n")
+    s.push_str("#ifdef _WIN32\n")
+    s.push_str("#include <windows.h>\n")
+    s.push_str("static uint64_t __cx_qpf(void) \{\n")
+    s.push_str("    static uint64_t hz = 0;\n")
+    s.push_str("    if (!hz) \{ LARGE_INTEGER f; QueryPerformanceFrequency(&f); hz = f.QuadPart ? (uint64_t)f.QuadPart : 1; \}\n")
+    s.push_str("    return hz;\n")
+    s.push_str("\}\n")
+    s.push_str("__attribute__((weak)) uint64_t cx_clock_ns(void) \{\n")
+    s.push_str("    LARGE_INTEGER now; QueryPerformanceCounter(&now);\n")
+    s.push_str("    uint64_t c = (uint64_t)now.QuadPart, hz = __cx_qpf();\n")
+    s.push_str("    return c / hz * 1000000000ULL + (c % hz) * 1000000000ULL / hz;\n")
+    s.push_str("\}\n")
+    s.push_str("__attribute__((weak)) uint64_t cx_clock_thread_cpu_ns(void) \{\n")
+    s.push_str("    FILETIME m, e, k, u;\n")
+    s.push_str("    if (!GetThreadTimes(GetCurrentThread(), &m, &e, &k, &u)) return 0;\n")
+    s.push_str("    uint64_t kv = ((uint64_t)k.dwHighDateTime << 32) | k.dwLowDateTime;\n")
+    s.push_str("    uint64_t uv = ((uint64_t)u.dwHighDateTime << 32) | u.dwLowDateTime;\n")
+    s.push_str("    return (kv + uv) * 100ULL;\n")
+    s.push_str("\}\n")
+    s.push_str("#else\n")
+    s.push_str("#include <time.h>\n")
+    s.push_str("__attribute__((weak)) uint64_t cx_clock_ns(void) \{\n")
+    s.push_str("    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);\n")
+    s.push_str("    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;\n")
+    s.push_str("\}\n")
+    s.push_str("__attribute__((weak)) uint64_t cx_clock_thread_cpu_ns(void) \{\n")
+    s.push_str("    struct timespec ts; clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);\n")
+    s.push_str("    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;\n")
+    s.push_str("\}\n")
+    s.push_str("#endif\n")
+    return s
+}
+
+fn compile_c_sources_dll(c_sources: List<String>, dll_path: String, target: TargetOs) -> bool {
+    let cc = find_clang_for_c(target)
+    let shim_path = "{dll_path}.shim.c"
+    if let err(e) = write(shim_path.copy(), str_to_bytes(c_clock_shim_source())) {
+        eprintln("calxc: writing C clock shim `{shim_path}`: {e}")
+        return false
+    }
+    var cmd = Command.new(cc.copy())
+    match target {
+        Windows => {
+            cmd = cmd.arg("--target=x86_64-w64-windows-gnu").arg("-shared").arg("-O2").arg("-Wl,--export-all-symbols")
+        },
+        Linux => {
+            cmd = cmd.arg("-shared").arg("-fPIC").arg("-O2")
+        },
+    }
+    for ci in 0usize..c_sources.len() {
+        cmd = cmd.arg(c_sources[ci].copy())
+    }
+    cmd = cmd.arg(shim_path.copy()).arg("-o").arg(dll_path.copy())
+    var ok_build = false
+    match cmd.output() {
+        ok(out) => {
+            if out.status.success() {
+                ok_build = true
+            } else {
+                eprintln("calxc: compiling [c] sources into `{dll_path}` failed:")
+                eprintln(out.text())
+            }
+        },
+        err(e) => {
+            eprintln("calxc: launching `{cc}` for [c] sources failed: {e}")
+        },
+    }
+    match remove_file(shim_path) { ok => {}, err(_) => {} }
+    return ok_build
 }
 
 fn compile_file(input: String, output: String, target: TargetOs, opt_level: i32, show_ir: bool, do_write: bool) -> CompileStats {
@@ -321,7 +470,29 @@ fn compile_file_opts(input: String, output: String, target: TargetOs, opt_level:
         }
     }
 
-    let img = compile_x64(mut mod, target)
+    let c_sources = find_c_sources(input.copy())
+    var c_dll_name = String()
+    var c_dll_path = String()
+    if c_sources.len() > 0 {
+        let stem = path_basename(strip_file_ext(output.copy()))
+        c_dll_name = match target {
+            Windows => "{stem}_c.dll",
+            Linux => "lib{stem}_c.so",
+        }
+        c_dll_path = if let out_dir = path.parent_dir(output.copy()) {
+            path.join(out_dir, c_dll_name.copy())
+        } else {
+            c_dll_name.copy()
+        }
+        if not compile_c_sources_dll(c_sources, c_dll_path.copy(), target) {
+            return CompileStats { ok: false, front_ms: 0.0, opt_ms: 0.0, codegen_ms: 0.0, emit_ms: 0.0, total_ms: 0.0, out_bytes: 0 }
+        }
+    }
+    let img = if not c_dll_name.is_empty() {
+        compile_x64_with_cdll(mut mod, target, c_dll_name, c_dll_path)
+    } else {
+        compile_x64(mut mod, target)
+    }
     let t3 = unsafe { Instant.now() }
     let bytes = match target {
         Windows => emit_pe64(img),
