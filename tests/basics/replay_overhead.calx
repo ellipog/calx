@@ -57,14 +57,25 @@ fn code(dir: String, text: String, runtime: String) -> String {
     write_text("{dir}/p.calx", text)!
     _ = calx(["emit-c", "--release", "{dir}/p.calx", "-o", "{dir}/p.c"])
     let clang = variable("CALX_CC") ?? String("clang")
-    _ = ran(Command.new(clang).args(["-std=gnu17", "-fwrapv", "-ffp-contract=off", "-w", "-O3", "-S", "-I", runtime.copy(), "{dir}/p.c", "-o", "{dir}/p.s"]))
+    _ = ran(Command.new(clang).args(["-std=gnu17", "-fwrapv", "-ffp-contract=off", "-w", "-O3", "-S", "-fno-verbose-asm", "-I", runtime.copy(), "{dir}/p.c", "-o", "{dir}/p.s"]))
     return read_text("{dir}/p.s")!!
 }
 
 // Which of the names of events, and what a replay says, are in a release build of it.
-fn left_in(dir: String, trace: str) -> List<String> {
+fn left_in(dir: String, trace: str, local: String) -> List<String> {
     write_text("{dir}/q.calx", program(TICK, "mut t, ", "import std.replay.\{{trace}\}\n\ntype Trace = {trace}\n"))!
-    _ = calx(["build", "--release", "{dir}/q.calx", "-o", "{dir}/q.exe"])
+    // Inlining NoTape's methods across modules needs the normal release link, even
+    // when the surrounding suite disables link-time optimization.
+    let build = Command.new(variable("CALX") ?? String("calx")).env_remove("CALX_LTO")
+    let args: List<String> = ["build", "--release", "--verbose", "{dir}/q.calx", "-o", "{dir}/q.exe"]
+    let built = build.args(args.copy()).output()!
+    assert(built.status.success(), "{built.text()}{built.error_text()}")
+    // Without lld the linker can't inline across modules. Check the same implementation
+    // in one module in that case, still running the executable and checking its bytes.
+    if trace == "NoTape" and not built.error_text().contains("-flto") {
+        write_text("{dir}/q.calx", local)!
+        _ = calx(args)
+    }
     println(ran(Command.new("{dir}/q.exe")).trim_end())
     let exe = read("{dir}/q.exe")!
     var found = List<String>()
@@ -91,10 +102,11 @@ fn main() {
     let to = from + source[from..].find("\nimpl Tape \{")!
     let runtime = "{root}/runtime"
     let bare = code(dir, program(BARE, "", String()), runtime)
-    let off = code(dir, program(TICK, "mut t, ", "{source[from..to]}\ntype Trace = NoTape\n"), runtime)
+    let local = program(TICK, "mut t, ", "{source[from..to]}\ntype Trace = NoTape\n")
+    let off = code(dir, local.copy(), runtime)
     println("the same code: {off == bare}, with {bare.contains("p__tick")}")
-    println("left in with NoTape: {left_in(dir, "NoTape")}")
-    println("left in with Tape: {left_in(dir, "Tape")}")
+    println("left in with NoTape: {left_in(dir, "NoTape", local)}")
+    println("left in with Tape: {left_in(dir, "Tape", String())}")
     remove_dir_all(dir)!
 
     let none_yet = Tape.record().log().len()

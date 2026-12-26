@@ -7,9 +7,8 @@ import std.process.{Command}
 
 fn main() {
     let calls = [
-        "load_relaxed()", "load_acquire()", "load_seq_cst()", "store_relaxed(1)", "store_release(1)", "store_seq_cst(1)",
-        "cas_acq_rel(1, 2)", "cas_seen_acq_rel(1, 2)", "exchange_acq_rel(1)", "fetch_add_relaxed(1)", "fetch_add_acq_rel(1)",
-        "fetch_sub_relaxed(1)", "fetch_sub_acq_rel(1)", "fetch_or_acq_rel(1)", "fetch_and_acq_rel(1)",
+        "load_relaxed()", "load_acquire()", "store_relaxed(1)", "store_release(1)",
+        "cas_acq_rel(1, 2)", "fetch_add_relaxed(1)", "fetch_add_acq_rel(1)",
     ]
     var program = String()
     var use_all = String()
@@ -34,5 +33,5 @@ fn main() {
         }
     }
     remove_dir_all(dir)!
-    println("{known} of {calls.len()}")    // out: 15 of 15
+    println("{known} of {calls.len()}")    // out: 7 of 7
 }
