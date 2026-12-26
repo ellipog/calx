@@ -49,7 +49,12 @@ impl Task for Waiter {
                 What.OnEventFor(e) => _ = e.wait(MINUTE),
                 What.OnSet(e) => _ = WaitSet.new([Event.manual(), Event.auto(), e]).wait(),
                 What.OnStop(s) => _ = s.wait(),
-                What.OnWord(at) => _ = wait_word(at.to_ptr<u32>(), 0),
+                What.OnWord(at) => {
+                    let word = at.to_ptr<u32>()
+                    while word.atomic_load_acquire() == 0 {
+                        _ = wait_word(word, 0)
+                    }
+                },
                 What.OnLock(l) => l.take().give(),
                 What.OnStage(o) => _ = o.take(),
                 What.OnRoom(i) => _ = i.send_within(2, FOREVER),
