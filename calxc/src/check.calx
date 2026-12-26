@@ -14,6 +14,7 @@ pub struct CheckOpts {
     pub safe_only: bool
     pub target_wasm: bool
     pub allow_unsafe: bool
+    pub test_filters: List<String>
 }
 
 pub fn default_check_opts() -> CheckOpts {
@@ -25,6 +26,7 @@ pub fn default_check_opts() -> CheckOpts {
         safe_only: false,
         target_wasm: false,
         allow_unsafe: false,
+        test_filters: [],
     }
 }
 
@@ -3481,6 +3483,7 @@ fn fmt_utf8_len(s: String, idx: usize) -> usize {
 
 fn check_format_spec_type(c: mut Checker, line: i64, col: i64, val_ty: String, spec: String) {
     if val_ty.is_empty() or val_ty == "__any" or spec.is_empty() { return }
+    if val_ty == "Self" or (val_ty.len() == 1 and val_ty.byte_at(0) >= b'A' and val_ty.byte_at(0) <= b'Z') { return }
     let is_i = is_int_type(val_ty.copy()) or val_ty == "__int" or val_ty == "__uint"
     let is_f = is_float_type(val_ty.copy()) or val_ty == "__float"
     let is_num = is_i or is_f
@@ -5653,7 +5656,7 @@ pub fn check_ast(pool: AstPool, opts: CheckOpts) -> List<Diag> {
         root_enum_end: 0,
         root_fn_end: 0,
         root_const_end: 0,
-        opts: opts,
+        opts: opts.copy(),
         diags: [],
         struct_map: Map<String, usize>(),
         struct_unqual_map: Map<String, i32>(),
