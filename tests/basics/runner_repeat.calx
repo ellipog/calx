@@ -1,0 +1,39 @@
+// A test built once and run twice can find its files through script() both times. What the
+// first run writes beside the source must not change what the second one sees.
+// mode: once
+import std.env.{variable}
+import std.fs.{read_text, remove_dir_all, temp_dir, write_text}
+import std.process.{Command}
+
+const CASE: str = #"
+FILE main.calx
+import std.env.{script, variable}
+import std.fs.{read_text, write_text}
+import std.path.{join, parent_dir}
+
+fn main() {
+    let file = join(parent_dir(script()!)!, "data/value.txt")
+    assert((read_text(file.copy())! ?? String()).trim() == "first")
+    write_text(file, "changed")!
+    let calls = variable("CALX_REPEAT_CALLS")!
+    let previous = read_text(calls.copy())! ?? String()
+    write_text(calls, "{previous}x")!
+}
+
+FILE data/value.txt
+first
+"#
+
+fn main() {
+    let dir = temp_dir()!
+    let test = "{dir}/repeat.calx"
+    write_text(test.copy(), CASE.replace("FILE ", "// file: "))!
+    let args: List<String> = ["run", "tests/run.calx", "--", "--repeat", "2", "--modes", "debug", "-j", "1", test]
+    let calls = "{dir}/calls"
+    write_text(calls.copy(), "")!
+    let result = Command.new(variable("CALX") ?? String("calx")).args(args).env("CALX_REPEAT_CALLS", calls.copy()).output()!
+    let seen = read_text(calls)! ?? String()
+    remove_dir_all(dir)!
+    assert(result.status.success() and result.text().contains("1 passed, 0 failed"), "{result.text()}{result.error_text()}")
+    assert(seen == "xx", "expected two calls, saw {seen.len()}")
+}
