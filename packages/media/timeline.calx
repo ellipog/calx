@@ -1,0 +1,262 @@
+/// What puts the times of real streams right: stamps that are missing or jump, clocks that drift
+/// apart, the decode times of B-frames, and things that are finished in another order than they were
+/// started in.
+///
+/// Times are in ticks, as in `media.time`.
+import time.{Rate, Round, rescale}
+
+/// A frame's time, once it's been looked at.
+pub struct Stamp {
+    pub time: i64
+    /// The frame came without a time, or with one that can't be used, and this is where it belongs.
+    pub guessed: bool
+    /// How far the clock jumped right before it, and 0 when it didn't. Nothing from before a jump
+    /// plays together with what comes after.
+    pub jump: i64
+    /// How many jumps there have been.
+    pub part: u32
+}
+
+/// Gives every frame of a stream a time that's after the one before it, or says that the clock jumped.
+pub struct Timeline {
+    rate: Rate
+    most: i64
+    /// The last time it gave. It's after `known` while it's ahead of the stamps by its own guesses.
+    last: i64? = none
+    /// The last time that came with a frame, and how many have come without one since.
+    known: i64 = 0
+    without: i64 = 0
+    part: u32 = 0
+}
+
+impl Timeline {
+    /// `rate` is what frames without a time are taken to come at. `most` is the longest from one frame
+    /// to the next that isn't a jump, which for a variable cadence is the longest wait there is.
+    pub fn new(rate: Rate, most: i64) -> Timeline {
+        assert(rate.is_valid() and most > 0)
+        return Timeline { rate: rate, most: most }
+    }
+
+    /// The time of the next frame, which came with `stamp`, or without one.
+    pub fn next(mut self, stamp: i64?) -> Stamp {
+        let last = self.last else {
+            self.known = stamp ?? 0
+            self.last = some(self.known)
+            return Stamp { time: self.known, guessed: stamp == none, jump: 0, part: 0 }
+        }
+        let s = stamp else {
+            // From the last time that's known, so that what's rounded doesn't add up.
+            self.without += 1
+            let time = self.known.saturating_add(self.rate.time_of(self.without) ?? 0).max(last + 1)
+            self.last = some(time)
+            return Stamp { time: time, guessed: true, jump: 0, part: self.part }
+        }
+        let after_guesses = s > self.known and s <= last
+        self.known = s
+        self.without = 0
+        if after_guesses {
+            // Frames came faster than was guessed. This one is put right after the last.
+            self.last = some(last + 1)
+            return Stamp { time: last + 1, guessed: true, jump: 0, part: self.part }
+        }
+        self.last = some(s)
+        let step = s.saturating_sub(last)
+        if step > 0 and step <= self.most {
+            return Stamp { time: s, guessed: false, jump: 0, part: self.part }
+        }
+        self.part += 1
+        // Even one that stands still has jumped, as 0 says that nothing did.
+        return Stamp { time: s, guessed: false, jump: if step == 0 { -1 } else { step }, part: self.part }
+    }
+}
+
+/// Brings the times of one clock onto another's that runs a little slower or faster, as a sound
+/// card's does next to the computer's. The times never go back, and are stretched by no more than a
+/// set part.
+pub struct Follow {
+    most: i64
+    jump: i64
+    offset: i64? = none
+    /// Its time when the two were last read together.
+    at: i64 = 0
+    first: i64 = 0
+}
+
+impl Follow {
+    /// `most` is how many millionths the times may be stretched or squeezed by, below a million.
+    /// Clocks that are further apart than `jump` ticks haven't drifted: one of them was set.
+    pub fn new(most: i64, jump: i64) -> Follow {
+        assert(most > 0 and most < 1000000 and jump > 0)
+        return Follow { most: most, jump: jump }
+    }
+
+    /// Takes in what both clocks showed at one moment. Gives how far the times jump because of it,
+    /// which is 0 for drift.
+    pub fn read(mut self, own_time: i64, other: i64) -> i64 {
+        let apart = other - own_time
+        let offset = self.offset else {
+            self.offset = some(apart)
+            self.at = own_time
+            self.first = apart
+            return 0
+        }
+        let off = apart - offset
+        let since = own_time - self.at
+        if off.abs() > self.jump or since < 0 {
+            self.offset = some(apart)
+            self.at = own_time
+            return off
+        }
+        // What's too little to steer by yet isn't lost: `at` stays, and more time adds up.
+        let step = rescale(since, self.most, 1000000, Round.Down) ?? i64.MAX
+        if step > 0 or off == 0 {
+            self.offset = some(offset + off.max(-step).min(step))
+            self.at = own_time
+        }
+        return 0
+    }
+
+    /// A time of the first clock as one of the other's.
+    pub fn time(self, own_time: i64) -> i64 {
+        return own_time + (self.offset ?? 0)
+    }
+
+    /// How far the clocks have come apart since they were first read, as far as it has been followed.
+    pub fn drifted(self) -> i64 {
+        return (self.offset ?? self.first) - self.first
+    }
+}
+
+/// Works out when frames are decoded, for an encoder that takes them in the order they're shown and
+/// gives them in the order to decode them.
+///
+/// The times rise from each packet to the next, and none is after the frame is shown. With B-frames
+/// the first ones are before the first frame's time, and may be below 0.
+pub struct DecodeTimes {
+    depth: usize
+    /// The frames whose packets haven't been given a time, and as many before them as `depth`.
+    shown: Deque<i64>
+    first: i64 = 0
+    came: usize = 0
+    given: usize = 0
+    /// How far before the first frame decoding starts.
+    ahead: i64? = none
+    ended: bool = false
+}
+
+impl DecodeTimes {
+    /// `depth` is how many frames can be decoded ahead of one shown before them: 0 without B-frames, 1
+    /// when B-frames aren't used by others, and 2 when some of them are.
+    pub fn new(depth: usize) -> DecodeTimes {
+        return DecodeTimes { depth: depth, shown: Deque() }
+    }
+
+    /// A frame went in, shown at `pts`, which is after the one before.
+    pub fn add(mut self, pts: i64) {
+        if self.came == 0 {
+            self.first = pts
+        }
+        if self.came == self.depth {
+            self.ahead = some(pts - self.first)
+        }
+        self.came += 1
+        self.shown.push_last(pts)
+    }
+
+    /// No more frames follow.
+    pub fn end(mut self) {
+        self.ended = true
+        if self.ahead == none and self.came > 0 {
+            self.ahead = some(self.shown[self.shown.len() - 1] - self.first)
+        }
+    }
+
+    /// The time of the next packet. `none` until as many frames went in as decide it.
+    pub fn next(mut self) -> i64? {
+        let ahead = self.ahead else return none
+        if self.given == self.came {
+            return none
+        }
+        if self.given < self.depth {
+            // All of the first `depth` are still there.
+            let time = self.shown[self.given] - ahead
+            self.given += 1
+            return some(time)
+        }
+        self.given += 1
+        return self.shown.pop_first()
+    }
+}
+
+/// Why `InOrder` didn't take something.
+pub enum Misplaced {
+    /// It was there already, or its turn is over.
+    Twice
+    /// It's more than the room ahead of the one that's waited for.
+    TooFar
+}
+
+/// Puts what's finished in any order back in the order it was started in. It holds a set number of
+/// things and never more.
+pub struct InOrder<T> {
+    places: List<T?>
+    next: u64 = 0
+    held: usize = 0
+}
+
+impl<T> InOrder<T> {
+    /// One with room for `room` things, the one that's waited for among them, which is number `first`.
+    pub fn new(room: usize, first: u64 = 0) -> InOrder<T> {
+        assert(room > 0)
+        var places = List<T?>()
+        for _ in 0..room {
+            places.push(none)
+        }
+        return InOrder { places: places, next: first }
+    }
+
+    fn place(self, number: u64) -> usize {
+        return usize.wrap(number % u64(self.places.len()))
+    }
+
+    /// Takes the one with `number`, counted in the order they were started.
+    pub fn put(mut self, number: u64, value: own T) ! Misplaced {
+        if number < self.next {
+            fail Misplaced.Twice
+        }
+        if number - self.next >= u64(self.places.len()) {
+            fail Misplaced.TooFar
+        }
+        let i = self.place(number)
+        if self.places[i] != none {
+            fail Misplaced.Twice
+        }
+        self.places[i] = some(value)
+        self.held += 1
+    }
+
+    /// The next in order, or `none` while it isn't finished.
+    pub fn take(mut self) -> T? {
+        let i = self.place(self.next)
+        let value = self.places[i].take() else return none
+        self.next += 1
+        self.held -= 1
+        return some(value)
+    }
+
+    /// The number of the one that's waited for while others are finished, or `none`.
+    pub fn missing(self) -> u64? {
+        return if self.held > 0 and self.places[self.place(self.next)] == none { some(self.next) } else { none }
+    }
+
+    /// Goes on without the one that's waited for, which was lost.
+    pub fn skip(mut self) {
+        if self.places[self.place(self.next)] == none {
+            self.next += 1
+        }
+    }
+
+    pub fn len(self) -> usize {
+        return self.held
+    }
+}

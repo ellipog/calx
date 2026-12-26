@@ -1,0 +1,164 @@
+/// Where sound comes from, a device or a made-up one alike, and the loop that keeps a track going
+/// while devices come and go.
+import audio_track.{SoundPacket, Track, TrackCounts, TrackOptions, Block, Placed}
+
+/// What an input was opened as.
+pub struct SoundOpened {
+    /// The device's frames a second.
+    pub rate: u32
+    /// The channels it gives: the track's, or 1.
+    pub channels: u32
+    /// The most frames a packet has.
+    pub most: usize
+}
+
+/// What waiting for sound came to.
+pub enum Heard {
+    /// A packet, whose samples were written.
+    Packet(SoundPacket)
+    /// The time ran out. Some devices give nothing while nothing plays.
+    Nothing
+    /// Another device should be heard now, since it became the default one. This one still works.
+    Changed
+    /// The device is gone, or the system started its sound again. It has to be opened again.
+    Lost
+}
+
+/// Sound to be recorded. It's used by one thread at a time. Times are in ticks, and the same clock is
+/// behind `now` and the packets' times.
+pub interface SoundInput {
+    /// Opens the device that should be heard now and starts it. Fails with what the system said, as
+    /// when there's none, and can be tried again.
+    fn open(mut self) -> SoundOpened ! String
+
+    /// Waits for up to `wait` ticks and writes a packet's samples to the start of `samples`, their
+    /// channels side by side. While nothing is open it only waits.
+    fn next(mut self, samples: mut List<f32>, wait: i64) -> Heard ! String
+
+    /// Stops and gives back what it held. Closing twice does nothing.
+    fn close(mut self)
+
+    fn now(self) -> i64
+}
+
+/// What one step of a `Listener` came to.
+pub enum Step {
+    /// A packet went into the track.
+    Sound(Placed)
+    /// Nothing came. So many of the device's frames of silence went into the track.
+    Quiet(u64)
+    /// A device was opened: the first, or another after a change or a loss.
+    Opened(SoundOpened)
+    /// The device is gone or isn't the one to be heard any more, and another will be opened.
+    Closed
+    /// There's no device now, as the text says. The track goes on with silence, and the next step
+    /// tries again.
+    Missing(String)
+    /// There's something to pull from the track first.
+    Full
+}
+
+/// Keeps one track going from one input: opens it, opens it again when the device changes or goes,
+/// and has silence in the track in between.
+///
+/// Call `step` in a loop, and after each one `pull` until it gives 0 frames.
+pub struct Listener<I: SoundInput> {
+    pub input: I
+    options: TrackOptions
+    track: Track
+    samples: List<f32>
+    is_open: bool = false
+    /// The last try to open it failed, so the next one waits first.
+    failed: bool = false
+}
+
+impl<I: SoundInput> Listener<I> {
+    /// A track of `options` from `input`, which is opened by the first `step`. Every buffer is made
+    /// here, for packets of up to `options.most` frames.
+    pub fn new(input: own I, options: TrackOptions) -> Listener<I> ! String {
+        return Listener {
+            input: input,
+            options: options,
+            track: try Track.new(options, options.rate, options.channels),
+            samples: [0.0; options.most * usize(options.channels)],
+        }
+    }
+
+    /// Waits for up to `wait` ticks for something to happen, and does what it asks for.
+    pub fn step(mut self, wait: i64) -> Step ! String {
+        if not self.track.is_ready() {
+            return Step.Full
+        }
+        if not self.is_open {
+            if self.failed {
+                _ = try self.input.next(mut self.samples, wait)
+            }
+            return try self.open()
+        }
+        match try self.input.next(mut self.samples, wait) {
+            Packet(p) => {
+                let placed = self.track.push(p, self.samples) else return Step.Full
+                return Step.Sound(placed)
+            },
+            Nothing => return Step.Quiet(self.track.advance(self.input.now())),
+            Changed | Lost => {
+                self.close()
+                return Step.Closed
+            },
+        }
+    }
+
+    fn open(mut self) -> Step ! String {
+        match self.input.open() {
+            ok(o) => {
+                if o.most > self.options.most {
+                    self.input.close()
+                    fail "the device's packets have up to {o.most} frames, and there's room for {self.options.most}"
+                }
+                _ = try self.track.restart(o.rate, o.channels)
+                self.is_open = true
+                self.failed = false
+                return Step.Opened(o)
+            },
+            err(why) => {
+                self.failed = true
+                _ = self.track.advance(self.input.now())
+                return Step.Missing(why)
+            },
+        }
+    }
+
+    /// The track's next frames, as `Track.pull` gives them.
+    @track_caller
+    pub fn pull(mut self, out: mut List<f32>, from: usize, most: usize) -> Block {
+        return self.track.pull(mut out, from, most)
+    }
+
+    /// Closes the input, if it's open. The next step opens it again.
+    pub fn close(mut self) {
+        if self.is_open {
+            self.input.close()
+            self.is_open = false
+        }
+    }
+
+    /// Closes the input and ends the track, whose last frames can be pulled then.
+    pub fn finish(mut self) {
+        self.close()
+        self.track.finish()
+    }
+
+    /// Whether the track has nothing more to give until the next step.
+    pub fn is_drained(self) -> bool {
+        return self.track.is_ready()
+    }
+
+    pub fn counts(self) -> TrackCounts {
+        return self.track.counts()
+    }
+
+    /// How much faster than its rate the device's clock is taken to be, in parts in a billion.
+    pub fn clock_off(self) -> i64 {
+        return self.track.clock_off()
+    }
+}

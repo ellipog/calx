@@ -1,0 +1,54 @@
+// The package media's sound: its tests, which are programs with lines that say what they print, in debug
+// and release, and the examples of packages/media/audio.md. Everything in them is made up, and no device is
+// opened.
+// Shows 05-AUD-SYNTH, DEVICE, SILENCE, DISCONT, MIX, TRACKS, RESAMPLE and DRIFT, and 08-SIMD-MIX and
+// 08-SIMD-PCM without the vectors.
+// mode: once
+import std.env.{variable}
+import std.fs.{current_dir, read_text, remove_dir_all, temp_dir, write_text}
+import std.process.{Command}
+
+fn calx(args: List<String>) -> String {
+    match Command.new(variable("CALX") ?? String("calx")).args(args).output() {
+        ok(o) => return "{o.text()}{o.error_text()}",
+        err(e) => return "{e}",
+    }
+}
+
+const TESTS: [str; 6] = ["audio_pcm.calx", "audio_mix.calx", "audio_resample.calx", "audio_track.calx", "audio_tracks.calx", "audio_memory"]
+
+fn main() {
+    var args: List<String> = ["run", "tests/run.calx", "--", "-j", "2", "--modes", "debug,release"]
+    for t in TESTS {
+        args.push("packages/media/tests/{t}")
+    }
+    let said = calx(args)
+    let all = said.trim_end()
+    let last = all[(all.find_last("\n") ?? 0)..].trim()
+    println(if last.contains(", 0 failed") { last[..last.find(" (") ?? last.len()].copy() } else { said })
+    // out: 11 passed, 0 failed
+
+    let dir = temp_dir()!.replace("\\", "/")
+    let package = "{current_dir()!}/packages/media".replace("\\", "/")
+    write_text("{dir}/calx.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\nmedia = \{ path = \"{package}\" \}\n")!
+    let page = (read_text("packages/media/audio.md")!!).replace("\r", "")
+    var n = 0
+    let parts = page.split("```calx\n")
+    for part in parts[1..] {
+        let example = part[..part.find("```")!]
+        var want = String()
+        for line in example.lines() {
+            // Without its first slash, so that the runner doesn't take this line for one.
+            if let at = line.find("/ out: ") {
+                want.push_str("{line[at + 7..]}\n")
+            }
+        }
+        write_text("{dir}/app.calx", example.copy())!
+        let got = calx(["run", "{dir}/app.calx"])
+        n += 1
+        println(if got == want { "example {n} prints what it says" } else { "example {n} printed\n{got}" })
+    }
+    // out: example 1 prints what it says
+    // out: example 2 prints what it says
+    remove_dir_all(dir)!
+}

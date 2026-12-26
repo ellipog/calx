@@ -1,0 +1,91 @@
+// The files that packets are kept in: whatever was cut off, changed, left out or put in another place
+// is noticed, and what's before it is still read.
+module tests.record
+
+import std.fs.{Kind}
+
+import fake.files.{FakeFiles}
+import packet.{Packet}
+import record.{Contents, Ending, Holds, read_all, Writer}
+
+fn packet(n: u64) -> Packet {
+    let at = i64.wrap(n) * 1000
+    return Packet { id: n, track: u8.wrap(n % 2), key: n == 0, pts: at, dts: at - 5, duration: 1000, data: [u8.wrap(n); 9] }
+}
+
+/// What's read from a file that has these parts.
+fn read(parts: List<List<u8>>) -> Contents? {
+    var bytes = List<u8>()
+    for p in parts {
+        bytes.extend(p)
+    }
+    var f = FakeFiles.new(1 << 16, 0)
+    f.put("clip", Kind.File, bytes)
+    return read_all(mut f, "clip", Holds.Clip)!
+}
+
+fn said(c: Contents?) -> String {
+    let there = c else return "not one"
+    for i in 0..there.packets.len() {
+        assert(there.packets[i] == packet(there.packets[i].id))
+    }
+    return "{there.packets.map(|p| p.id)} {there.ending}"
+}
+
+fn main() {
+    var w = Writer.new(Holds.Clip)
+    var parts: List<List<u8>> = [w.start("about it")]
+    for n in 0..4u64 {
+        parts.push(w.packet(packet(n)))
+    }
+    println(said(read(parts)))    // out: [0, 1, 2, 3] Cut
+    parts.push(w.end())
+    println("{said(read(parts))} {read(parts)!.about}")    // out: [0, 1, 2, 3] Whole about it
+
+    // One part left out, and one there twice. Each record is right by itself.
+    for i in 0..parts.len() {
+        var fewer = parts.copy()
+        let one = fewer.remove(i)
+        var more = parts.copy()
+        more.insert(i, one)
+        println("{said(read(fewer))}, {said(read(more))}")
+    }
+    // out: not one, [] Damaged
+    // out: [1, 2, 3] Damaged, [0, 0, 1, 2, 3] Damaged
+    // out: [0, 2, 3] Damaged, [0, 1, 1, 2, 3] Damaged
+    // out: [0, 1, 3] Damaged, [0, 1, 2, 2, 3] Damaged
+    // out: [0, 1, 2] Damaged, [0, 1, 2, 3, 3] Damaged
+    // out: [0, 1, 2, 3] Cut, [0, 1, 2, 3] Damaged
+    var other = parts.copy()
+    other.swap(2, 3)
+    println(said(read(other)))    // out: [0, 2, 1, 3] Damaged
+
+    // Cut off anywhere it's never whole, and what's read is what was there.
+    var all = List<u8>()
+    for p in parts {
+        all.extend(p)
+    }
+    var most: usize = 0
+    for n in 0..all.len() {
+        if let c = read([all[..n]]) {
+            assert(c.ending != Ending.Whole and c.packets.len() >= most)
+            most = c.packets.len()
+            _ = said(some(c))
+        }
+    }
+    println("{most}")    // out: 4
+
+    // Neither is it with any byte changed.
+    var noticed: usize = 0
+    for at in 0..all.len() {
+        var bad = all.copy()
+        bad[at] ^= 64
+        if let c = read([bad]) {
+            noticed += if c.ending == Ending.Whole { 0 } else { 1 }
+            _ = said(some(c))
+        } else {
+            noticed += 1
+        }
+    }
+    println("{noticed == all.len()}")    // out: true
+}

@@ -1,0 +1,409 @@
+/// Makes one even stretch of sound out of what a device gives: packets that come late, that have gaps
+/// between them, whose device's clock isn't the computer's, and that stop coming when nothing plays.
+///
+/// Frame `n` of a track is what was heard `n / rate` seconds after its start, by the clock the packets
+/// are stamped with. So tracks with one start and one rate can be put side by side, frame by frame, and
+/// beside video.
+///
+/// - **Gaps.** Where nothing came, the track has silence of that length. The device's own count of its
+///   frames says how long it is when that agrees with the times, and the times do otherwise.
+/// - **Overlaps.** What comes for a time that's over is left out.
+/// - **Drift.** A device's clock is a little off the computer's. How far the packets' times are from
+///   where they should be steers the resampler, by at most 0.1%, which can't be heard.
+///   `Placed.off` says how far that is each time.
+/// - **Long gaps**, as when the computer slept, aren't filled. The track goes on at the frame the next
+///   packet belongs at, and `Block.at` jumps.
+///
+/// Everything is made in `new`, but for a new resampler when `restart` starts on another device.
+import audio_resample.{Resampler}
+import time.{rescale, Round, TICKS}
+
+/// What came with a stretch of sound.
+pub struct SoundPacket {
+    /// How many frames it has.
+    pub frames: usize
+    /// The device's count of the frames before it, lost ones included.
+    pub position: u64
+    /// When its first frame was heard, in ticks.
+    pub time: i64
+    /// The time and the position can't be trusted.
+    pub untimed: bool = false
+    /// It's silence, whatever the samples are.
+    pub silent: bool = false
+    /// The device lost some frames before it.
+    pub broken: bool = false
+}
+
+pub struct TrackOptions {
+    /// Frames a second.
+    pub rate: u32 = 48000
+    pub channels: u32 = 2
+    /// The most frames a packet can have.
+    pub most: usize
+    /// The time of the track's first frame, in ticks.
+    pub start: i64
+    /// How far from its place a packet may be, in ticks, and still be put right by steering. Further
+    /// than that is a gap or an overlap.
+    pub jump: i64 = TICKS / 100
+    /// How long after its time a packet may come, before `advance` puts silence in its place.
+    pub late: i64 = TICKS / 5
+    /// The longest gap that's filled.
+    pub longest: i64 = 10 * TICKS
+}
+
+/// What was done to put a packet in its place. The counts are in the device's frames.
+pub struct Placed {
+    /// The frame of the track it starts at.
+    pub at: i64
+    /// Silence put before it.
+    pub filled: u64 = 0
+    /// How many of its first frames were left out, as their time was over.
+    pub dropped: usize = 0
+    /// Frames of the track before it that aren't there at all, as the gap was too long.
+    pub skipped: i64 = 0
+    /// The device lost frames before it, by its flag or by its count.
+    pub broken: bool = false
+    /// How much later than its place it was, in ticks, before anything was done about it. Less than 0
+    /// is earlier.
+    pub off: i64 = 0
+}
+
+/// Frames that were pulled.
+pub struct Block {
+    /// The first one's number in the track.
+    pub at: i64
+    pub frames: usize
+}
+
+/// What has been done to a track so far, in the device's frames where it's frames.
+pub struct TrackCounts {
+    pub packets: u64 = 0
+    pub filled: u64 = 0
+    pub dropped: u64 = 0
+    pub broken: u64 = 0
+    pub skips: u64 = 0
+}
+
+pub struct Track {
+    options: TrackOptions
+    resampler: Resampler
+    /// The device's rate and channels.
+    rate: u32
+    channels: u32
+    /// The track's number of the first frame out of the resampler.
+    base: i64 = 0
+    /// Silence, then samples, that the resampler still has to take.
+    owed: u64 = 0
+    held: List<f32>
+    held_from: usize = 0
+    held_len: usize = 0
+    /// The resampler is to end once it has taken `owed`, and what comes after it.
+    is_ending: bool = false
+    jump_to: i64? = none
+    other: Resampler? = none
+    /// The track itself is to end after that.
+    is_finished: bool = false
+    steer: Steer = Steer {}
+    /// The device's sound has a place in the track. Until then a packet is put there to the frame,
+    /// however little it's off.
+    is_placed: bool = false
+    /// The position after the last packet.
+    position: u64? = none
+    done: TrackCounts = TrackCounts {}
+}
+
+impl Track {
+    /// A track for a device of `rate` frames a second of `channels` samples. Fails if the resampler
+    /// can't do that, or if the channels aren't one or as many as the track's.
+    pub fn new(options: TrackOptions, rate: u32, channels: u32) -> Track ! String {
+        let resampler = try make(options, rate, channels)
+        return Track {
+            options,
+            resampler,
+            rate,
+            channels,
+            held: [0.0; options.most * usize(options.channels)],
+        }
+    }
+
+    /// Whether a packet can be pushed. If not, there's something to pull first.
+    pub fn is_ready(self) -> bool {
+        return self.held_len == 0 and not self.is_ending and not self.is_finished
+    }
+
+    /// Goes on with another device, from where the last one ended. Gives false, and does nothing, if
+    /// the track isn't ready.
+    pub fn restart(mut self, rate: u32, channels: u32) -> bool ! String {
+        if not self.is_ready() {
+            return false
+        }
+        self.other = some(try make(self.options, rate, channels))
+        self.rate = rate
+        self.channels = channels
+        self.is_ending = true
+        self.is_placed = false
+        self.position = none
+        self.steer = Steer {}
+        return true
+    }
+
+    // How much later than its place, in seconds, sound is that was heard at `time` and comes next.
+    fn lateness(self, time: i64) -> f64 {
+        let next = self.base + i64.wrap(self.resampler.pulled_frames())
+        let since = time - self.options.start - self.time_of(next)
+        let ahead = (self.resampler.ahead() + f64.nearest(self.owed)) / self.true_rate()
+        return f64.nearest(since) / f64.nearest(TICKS) - ahead
+    }
+
+    // The device's frames a second by the computer's clock, as far as it's known.
+    fn true_rate(self) -> f64 {
+        return f64(self.rate) * (1.0 + f64.nearest(self.steer.ppb) / 1.0e9)
+    }
+
+    /// When frame `n` is heard, from the track's start, in ticks.
+    fn time_of(self, n: i64) -> i64 {
+        return rescale(n, TICKS, i64(self.options.rate), Round.Near)!
+    }
+
+    /// Puts a packet in its place, with its samples in `samples`, their channels side by side. Gives
+    /// `none`, and does nothing, if the track isn't ready. Panics if the packet has more frames than
+    /// the track was made for, or than there are samples for.
+    @track_caller
+    pub fn push(mut self, packet: SoundPacket, samples: List<f32>) -> Placed? {
+        if not self.is_ready() {
+            return none
+        }
+        let channels = usize(self.channels)
+        if packet.frames > self.options.most {
+            panic("a track made for packets of {self.options.most} frames can't take {packet.frames}")
+        }
+        if not packet.silent and samples.len() / channels < packet.frames {
+            panic("{packet.frames} frames of {channels} channels aren't all in {samples.len()} samples")
+        }
+        self.done.packets += 1
+        let late = if packet.untimed { 0.0 } else { self.lateness(packet.time) }
+        let off = i64.round(late * f64.nearest(TICKS))
+        let lost = self.lost_before(packet)
+        var placed = Placed { at: 0, off: off, broken: packet.broken or lost > 0 }
+        // What the device said it lost is a gap however short, but for what's within the times' noise.
+        let most_off: i64 = if not self.is_placed {
+            0
+        } else if placed.broken {
+            TICKS / 1000
+        } else {
+            self.options.jump
+        }
+        var gap: i64 = 0
+        if packet.untimed {
+            gap = lost
+        } else if off > self.options.longest {
+            self.skip_to(packet.time, mut placed)
+        } else if lost > 0 and (late - f64.nearest(lost) / f64(self.rate)).abs() * f64.nearest(TICKS) <= f64.nearest(self.options.jump) {
+            gap = lost
+        } else if off.abs() > most_off {
+            gap = i64.round(late * self.true_rate())
+        } else {
+            let seconds = f64.nearest(packet.frames) / f64(self.rate)
+            self.steer.take(late, seconds)
+            self.resampler.set_off(self.steer.ppb)
+        }
+        if gap > 0 {
+            placed.filled = u64.wrap(gap)
+            self.owed += placed.filled
+        } else if gap < 0 {
+            placed.dropped = packet.frames.min(usize.wrap(-gap))
+        }
+        if not packet.untimed {
+            // After one that was all over, the next is put in its place to the frame too.
+            self.is_placed = placed.dropped == 0 or placed.dropped < packet.frames
+        }
+        placed.at = self.jump_to ?? self.end_frame()
+        self.done.filled += placed.filled
+        self.done.dropped += u64(placed.dropped)
+        self.done.broken += if placed.broken { 1 } else { 0 }
+        let left = packet.frames - placed.dropped
+        // The position goes on from the packet's end, whatever became of it.
+        self.position = if packet.untimed { none } else { some(packet.position + u64(packet.frames)) }
+        if packet.silent and not self.is_ending {
+            self.owed += u64(left)
+            return some(placed)
+        }
+        for i in 0usize..left * channels {
+            self.held[i] = if packet.silent { 0.0 } else { samples[placed.dropped * channels + i] }
+        }
+        self.held_from = 0
+        self.held_len = left
+        return some(placed)
+    }
+
+    // How many frames the device's count says are missing before `packet`.
+    fn lost_before(self, packet: SoundPacket) -> i64 {
+        let expected = self.position else return 0
+        if packet.untimed or packet.position <= expected {
+            return 0
+        }
+        return i64.try_from(packet.position - expected) ?? 0
+    }
+
+    // The frame of the track that's next after all that was pushed.
+    fn end_frame(self) -> i64 {
+        let ahead = (self.resampler.ahead() + f64.nearest(self.owed)) * f64(self.options.rate) / self.true_rate()
+        return self.base + i64.wrap(self.resampler.pulled_frames()) + i64.saturate(ahead.ceil())
+    }
+
+    fn skip_to(mut self, time: i64, placed: mut Placed) {
+        let to = rescale(time - self.options.start, i64(self.options.rate), TICKS, Round.Near)!
+        placed.skipped = to - self.end_frame()
+        self.jump_to = some(to)
+        self.is_ending = true
+        self.done.skips += 1
+    }
+
+    /// Says that it's `now` and nothing came. What's `late` ticks before that is silence, so the track
+    /// goes on while nothing plays. Gives how many of the device's frames of it there were.
+    pub fn advance(mut self, now: i64) -> u64 {
+        if not self.is_ready() {
+            return 0
+        }
+        let until = now - self.options.late
+        let late = self.lateness(until)
+        if late * f64.nearest(TICKS) > f64.nearest(self.options.longest) {
+            var placed = Placed { at: 0 }
+            self.skip_to(until, mut placed)
+            self.position = none
+            return 0
+        }
+        let n = u64.wrap(i64.saturate(late * self.true_rate()).max(0))
+        self.owed += n
+        self.done.filled += n
+        return n
+    }
+
+    /// Says that nothing follows. The rest can be pulled then.
+    pub fn finish(mut self) {
+        self.is_finished = true
+    }
+
+    // Gives the resampler what it has room for, and says whether it took any.
+    fn feed(mut self) -> bool {
+        var any = false
+        if self.owed > 0 {
+            let n = self.resampler.space().min(usize.wrap(self.owed.min(1 << 30)))
+            self.resampler.push_silence(n)
+            self.owed -= u64(n)
+            any = n > 0
+        }
+        if self.owed > 0 {
+            return any
+        }
+        if self.is_ending {
+            self.resampler.finish()
+            return any
+        }
+        let n = self.resampler.space().min(self.held_len)
+        if n > 0 {
+            if self.channels == self.options.channels {
+                self.resampler.push(self.held, self.held_from, n)
+            } else {
+                self.resampler.push_mono(self.held, self.held_from, n)
+            }
+            self.held_from += n
+            self.held_len -= n
+            any = true
+        }
+        if self.held_len == 0 and self.is_finished {
+            self.resampler.finish()
+        }
+        return any
+    }
+
+    // Goes on after a gap that wasn't filled, or with another device, once the resampler is empty.
+    fn move_on(mut self) -> bool {
+        if not self.is_ending {
+            return false
+        }
+        self.base = self.jump_to ?? (self.base + i64.wrap(self.resampler.pulled_frames()))
+        self.jump_to = none
+        if let next = self.other.take() {
+            self.resampler = next
+        } else {
+            self.resampler.clear()
+        }
+        self.resampler.set_off(self.steer.ppb)
+        self.is_ending = false
+        return true
+    }
+
+    /// Writes up to `most` frames to `out` from frame `from`, and says which they are. They follow one
+    /// another, so there are fewer when the track skips a gap. 0 frames say that a packet can be
+    /// pushed, or that the track is over.
+    @track_caller
+    pub fn pull(mut self, out: mut List<f32>, from: usize, most: usize) -> Block {
+        var n: usize = 0
+        var at = self.base + i64.wrap(self.resampler.pulled_frames())
+        while n < most {
+            let fed = self.feed()
+            let got = self.resampler.pull(mut out, from + n, most - n)
+            n += got
+            if got > 0 or fed {
+                continue
+            }
+            if n > 0 or not self.move_on() {
+                break
+            }
+            at = self.base
+        }
+        return Block { at: at, frames: n }
+    }
+
+    /// How much faster than its rate the device's clock is taken to be, in parts in a billion.
+    pub fn clock_off(self) -> i64 {
+        return self.steer.ppb
+    }
+
+    pub fn counts(self) -> TrackCounts {
+        return self.done
+    }
+}
+
+fn make(o: TrackOptions, rate: u32, channels: u32) -> Resampler ! String {
+    if channels != 1 and channels != o.channels {
+        fail "a device of {channels} channels doesn't go in a track of {o.channels}"
+    }
+    if o.jump <= 0 or o.late < 0 or o.longest < o.jump {
+        fail "a track's `jump` is over 0, its `late` isn't below it, and `longest` isn't below `jump`"
+    }
+    return try Resampler.new(rate, o.rate, o.channels, o.most)
+}
+
+/// The most the resampler is steered by, in parts of 1.
+const MOST: f64 = 0.001
+/// How fast it's steered, as the frequency of a loop that settles without swinging over, in radians a
+/// second. A clock that's `e` off is at most `e / (SPEED * 2.718)` behind while it's being found: 1.8
+/// ms for 500 millionths.
+const SPEED: f64 = 0.1
+/// The times' noise is smoothed over about this many seconds first.
+const SMOOTH: f64 = 1.0
+
+/// Finds how far a device's clock is off from how late its packets are.
+struct Steer {
+    /// How late they are, smoothed, in seconds.
+    late: f64 = 0.0
+    /// What the clock is off by, faster above 0, in parts of 1.
+    found: f64 = 0.0
+    ppb: i64 = 0
+}
+
+impl Steer {
+    /// Takes in that a packet was `late` seconds late, `seconds` after the last one.
+    fn take(mut self, late: f64, seconds: f64) {
+        let dt = seconds.min(0.1)
+        self.late += (late - self.late) * (dt / SMOOTH)
+        // Later than they should be means that the clock is slower than was thought.
+        let found = self.found - SPEED * SPEED * self.late * dt
+        self.found = found.max(-MOST).min(MOST)
+        let by = (self.found - 2.0 * SPEED * self.late).max(-MOST).min(MOST)
+        // To the nearest millionth, so a clock that's right leaves the samples as they are.
+        self.ppb = i64.saturate((by * 1.0e6).rint()) * 1000
+    }
+}

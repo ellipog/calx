@@ -1,0 +1,47 @@
+// 06-E2E-CLEANSCOPE and 06-E2E-NOCLR: what the example and the packages under it are made of. All they
+// import is themselves, each other and std, nothing in them starts a process, a runtime or a device, and
+// they have no code in another language.
+module tests.scope
+
+import std.fs.{exists, read_text, walk}
+
+fn main() {
+    assert(exists("examples/pipeline/calx.toml"))
+    var files = 0
+    var others = List<String>()
+    for top in ["examples/pipeline", "examples/replay", "packages/media"] {
+        for e in walk(top)! {
+            let path = e.path.replace("\\", "/")
+            // The tests start processes, as someone who controls a recorder does.
+            if path.contains("/tests/") or path.contains("/hosts/") or path.contains("/traces/") {
+                continue
+            }
+            if path.ends_with(".c") or path.ends_with(".cs") or path.ends_with(".cpp") {
+                others.push(path.copy())
+            }
+            if not path.ends_with(".calx") {
+                continue
+            }
+            files += 1
+            for line in read_text(e.path)!!.lines() {
+                if line.starts_with("extern ") and not path.starts_with("examples/replay/") {
+                    others.push("{path}: {line}")
+                }
+                if not line.starts_with("import ") {
+                    continue
+                }
+                let words = line[7..].replace(" ", ".").split(".")
+                let name = words[0].copy()
+                if name == "std" {
+                    // Ending this one isn't starting another.
+                    if words[1] == "process" and not line.ends_with("std.process.\{exit\}") {
+                        others.push("{path}: {line}")
+                    }
+                } else if name != "media" and name != "replay" and not exists("{top}/{name}.calx") and not exists("{top}/{name}") {
+                    others.push("{path}: {line}")
+                }
+            }
+        }
+    }
+    println("{files > 30} {others}")    // out: true []
+}

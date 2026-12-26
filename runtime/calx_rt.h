@@ -2093,7 +2093,7 @@ CX_FN(cx_i32, cx_fs_read_link, (const cx_u8* path, cx_usize len));
 CX_FN(cx_i32, cx_fs_real_path, (const cx_u8* path, cx_usize len));
 CX_FN(cx_i32, cx_fs_remove_dir, (const cx_u8* path, cx_usize len));
 CX_FN(cx_i32, cx_fs_remove_file, (const cx_u8* path, cx_usize len));
-CX_FN(cx_i32, cx_fs_rename, (const cx_u8* from, cx_usize from_len, const cx_u8* to, cx_usize to_len, cx_u32 sync));
+CX_FN(cx_i32, cx_fs_rename, (const cx_u8* from, cx_usize from_len, const cx_u8* to, cx_usize to_len, cx_u32 how));
 CX_FN(void, cx_fs_result_copy, (cx_u8* to));
 CX_FN(cx_usize, cx_fs_result_len, (void));
 CX_FN(cx_i32, cx_fs_seek, (cx_i64 h, cx_u64 at));

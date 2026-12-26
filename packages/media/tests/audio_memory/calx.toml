@@ -1,0 +1,9 @@
+[package]
+name = "audio_memory"
+version = "0.1.0"
+
+[dependencies]
+media = { path = "../.." }
+
+[c]
+sources = ["count.c"]

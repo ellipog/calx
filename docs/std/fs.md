@@ -45,6 +45,7 @@ fn main() {
 | `set_mode(path: String, mode: u32) ! FsError` | Sets the permission bits of what's at the path, following links, as `chmod` does: `0o755` for a program anyone may run, `0o644` for a file only its owner may change. On Windows only the owner's write bit, `0o200`, counts: without it the file is read-only |
 | `rename(from: String, to: String) ! FsError` | Moves what's at `from` to `to`, replacing a file there. Atomic on one volume |
 | `rename_synced(from: String, to: String) ! FsError` | Moves what's at `from` to `to` as `rename` does, and returns once the system says the move is on the disk. If it fails after the move, the move may not be on the disk yet |
+| `rename_new(from: String, to: String) ! FsError` | Moves the file at `from` to `to` as `rename_synced` does, but only if nothing is there, in one step: anything already there is `Exists`, and stays |
 | `remove_file(path: String) ! FsError` | Removes a file, or a link but not what it leads to |
 | `make_dir(path: String) ! FsError` | Makes a directory. `Exists` if something's there |
 | `make_dir_all(path: String) ! FsError` | Makes a directory and each one missing on the way to it. Fine if it's there already |

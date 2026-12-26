@@ -1,0 +1,16 @@
+// The example examples/pipeline, a recorder with everything around it made up: its tests, in debug and
+// release.
+// mode: once
+import std.env.{variable}
+import std.process.{Command}
+
+fn main() {
+    let args: List<String> = [
+        "run", "tests/run.calx", "--", "-j", "2", "--modes", "debug,release", "examples/pipeline/tests",
+    ]
+    let o = Command.new(variable("CALX") ?? String("calx")).args(args).output()!
+    let said = "{o.text()}{o.error_text()}".trim_end()
+    let last = said[(said.find_last("\n") ?? 0)..].trim()
+    println(if last.contains(", 0 failed") { last[..last.find(" (") ?? last.len()].copy() } else { said })
+    // out: 14 passed, 0 failed
+}

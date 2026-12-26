@@ -1,0 +1,334 @@
+// What a session that was cut off leaves behind: segments that the next one reports, saves and
+// removes, and nothing removed that isn't the store's, on a made-up disk and on the real one.
+module tests.recover
+
+import replay.packet.{Config, KEY, Packet, Selection, Status}
+import replay.trace.{payload}
+import std.env
+import std.fs
+import std.fs.{FsError, Kind}
+import std.process.{Command}
+
+import fake.files.{FakeFiles}
+import files.{Disk, Files}
+import packet.{from_window}
+import record.{Ending, Holds, read_all, Scanner, Writer}
+import save.{discard, discard_session, recover, rescue, rescue_session, SaveError, SaveId, SaveJob}
+import store.{claim, DiskConfig, DiskWindow, segment_name, StoreError}
+import time.{TICKS}
+
+const FRAME: i64 = TICKS / 60
+
+fn frame(n: u64) -> Packet {
+    let at = i64.wrap(n) * FRAME
+    return Packet {
+        id: n, pts: at, dts: at, duration: FRAME, size: 100 + u32.wrap(n % 7), track: 0, flags: if n % 10 == 0 { KEY } else { 0 }, reserved: 0,
+    }
+}
+
+fn window(sync: bool) -> DiskConfig {
+    return DiskConfig {
+        window: Config { packets: 1000, bytes: 1 << 20, keep: 2 * TICKS, tolerance: 0, tracks: 1 }, segment: 4000, buffer: 700, sync: sync,
+    }
+}
+
+/// The frames in a clip, each byte compared, or why it isn't one.
+fn clip<F: Files>(f: mut F, path: String) -> String {
+    let c = read_all(mut f, path, Holds.Clip)! else return "no clip"
+    if c.ending != Ending.Whole {
+        return "{c.ending}"
+    }
+    var next = c.packets[0].id
+    for p in c.packets {
+        let q = frame(next)
+        assert(p == from_window(q, payload(q)))
+        next += 1
+    }
+    return "{c.packets[0].id} to {next - 1}"
+}
+
+fn segment_collisions() {
+    let path = "s/{segment_name(1, 0)}"
+    for flush in [false, true] {
+        var d = FakeFiles.new(1 << 20, 1)
+        d.put("s", Kind.Dir, [])
+        d.put(path, Kind.File, [7, 8, 9])
+        var w = DiskWindow.new(d, "s", 1, window(false))
+        let p = frame(0)
+        assert(w.push(p, payload(p)) == Status.Ok)
+        if flush {
+            match w.flush() {
+                err(FsError.Exists) => {}
+                _ => panic("created an existing segment"),
+            }
+        }
+        w.remove_all()!
+        assert(w.usage().bytes == 0 and w.usage().removed == 0)
+        assert(w.files.read(path, 0, 8)! == [7, 8, 9])
+    }
+
+    var writer = Writer.new(Holds.Segment)
+    let wrong = writer.start("session 1\nsegment 2\nepoch 0\nfirst 0\nfrom 0\n")
+    for data in [List<u8>(), wrong] {
+        var d = FakeFiles.new(1 << 20, 1)
+        d.put("s", Kind.Dir, [])
+        d.put(path, Kind.File, data.copy())
+        let found = recover(mut d, "s", 2)!
+        assert(found.leftovers.is_empty() and found.strange == [path.copy()])
+        assert(discard_session(mut d, "s", 1)! == 0 and d.read(path, 0, 1000)! == data)
+    }
+}
+
+fn main() {
+    segment_collisions()
+    // 06-RET-CRASH: the power goes at any call while a store records. All that was whole on the disk is
+    // reported and can be saved, from a keyframe on, with every byte as it was.
+    var least = u64.MAX
+    var most: u64 = 0
+    var none_left = 0
+    var tried = 0
+    for n in 0..400u64 {
+        var d = FakeFiles.new(1 << 20, n)
+        d.put("s", Kind.Dir, [])
+        d.crash_at(n)
+        var w = DiskWindow.new(d, "s", 1, window(true))
+        var given: u64 = 0
+        while given < 400 and not w.files.down() {
+            let p = frame(given)
+            if w.push(p, payload(p)) == Status.Ok {
+                given += 1
+            }
+        }
+        if not w.files.down() {
+            break
+        }
+        tried += 1
+        w.files.restart()
+        d = w.files
+        // A segment cut before its first record has no session identity on disk.
+        var unknown = List<String>()
+        for name in d.names("s") {
+            if Scanner.open(mut d, "s/{name}", Holds.Segment)!!.about.is_empty() {
+                unknown.push(name.copy())
+            }
+        }
+        d.put("s/holiday.segment", Kind.File, [1, 2])
+        d.put("s/{segment_name(9, 1)}", Kind.Link, [])
+        d.put("s/{segment_name(9, 2)}", Kind.File, [1, 2, 3])
+        d.put("clips", Kind.Dir, [])
+        let found = recover(mut d, "s", 2)!
+        assert(found.strange.len() == 3 + unknown.len() and found.unfinished.is_empty() and found.finished.is_empty() and found.failed.is_empty())
+        for name in unknown {
+            assert(found.strange.contains("s/{name}"))
+        }
+        if found.leftovers.is_empty() {
+            assert(discard_session(mut d, "s", 1)! == 0)
+            assert(d.names("s").len() == 3 + unknown.len())
+            if unknown.is_empty() {
+                none_left += 1
+            }
+            continue
+        }
+        let l = found.leftovers[0]
+        match rescue_session(mut d, "s", l, SaveId { session: 2, id: 1 }, "clips", "x", 100 * TICKS) {
+            ok(s) => {
+                assert(l.left == some(s.selection))
+                let packets = u64(s.selection.packets)
+                assert(clip(mut d, "clips/x") == "{s.selection.start / FRAME} to {s.selection.start / FRAME + i64.wrap(packets) - 1}")
+                least = least.min(packets)
+                most = most.max(packets)
+                // Segments of 30 frames are waited for at their end, so no more than the last is gone.
+                assert(s.selection.end / FRAME + 30 >= i64.wrap(given))
+            }
+            err(e) => assert(e == SaveError.Nothing and is_none(l.left)),
+        }
+        assert(discard_session(mut d, "s", 1)! == l.segments)
+        // 06-RET-OWNED: only the store's own files went.
+        unknown.extend([segment_name(9, 1), segment_name(9, 2), "holiday.segment"])
+        unknown.sort()
+        assert(d.names("s") == unknown)
+    }
+    println("{tried} crashes, {none_left} before anything was there, {least} to {most} frames saved")    // out: 129 crashes, 1 before anything was there, 6 to 148 frames saved
+
+    // A segment that was damaged ends there, and nothing plays across the gap.
+    var d = FakeFiles.new(1 << 20, 1)
+    d.put("s", Kind.Dir, [])
+    d.put("clips", Kind.Dir, [])
+    var w = DiskWindow.new(d, "s", 1, window(false))
+    for n in 0..200u64 {
+        let p = frame(n)
+        assert(w.push(p, payload(p)) == Status.Ok)
+    }
+    w.flush()!
+    d = w.files
+    let names = d.names("s")
+    d.damage("s/{names[1]}", 700)
+    let left = recover(mut d, "s", 2)!
+    let before = left.leftovers[0]
+    println("{names.len()} segments, {before.segments}, {before.left!.start / FRAME} to {before.left!.end / FRAME}")    // out: 5 segments, 5, 120 to 200
+    println("{rescue_session(mut d, "s", before, SaveId { session: 2, id: 1 }, "clips", "x", TICKS)!.selection.packets} {clip(mut d, "clips/x")}")    // out: 60 140 to 199
+
+    // A packet in a segment that can't follow the one before it, as its time stands still. It was never
+    // taken, and those made from it aren't either.
+    var writer = Writer.new(Holds.Segment)
+    var bytes = writer.start("session 1\nsegment 1\nepoch 0\nfirst 0\nfrom 0\n")
+    for n in 0..20u64 {
+        var p = frame(n)
+        if n == 12 {
+            p.pts -= FRAME
+            p.dts -= FRAME
+        }
+        bytes.extend(writer.packet(from_window(p, payload(p))))
+    }
+    bytes.extend(writer.end())
+    d = FakeFiles.new(1 << 20, 1)
+    d.put("s", Kind.Dir, [])
+    d.put("clips", Kind.Dir, [])
+    d.put("s/{segment_name(1, 1)}", Kind.File, bytes)
+    let odd = recover(mut d, "s", 2)!.leftovers[0]
+    println("{rescue_session(mut d, "s", odd, SaveId { session: 2, id: 1 }, "clips", "x", TICKS)!.selection.packets} {clip(mut d, "clips/x")}")    // out: 12 0 to 11
+
+    real()
+}
+
+fn is_none(s: Selection?) -> bool {
+    return match s {
+        none => true,
+        some(_) => false,
+    }
+}
+
+/// A session that records, saves one clip, and is cut off while it writes another. Gives how many
+/// segments it left.
+fn cut_off(state: String, clips: String, keep: String) -> usize {
+    var d = Disk.new()
+    claim(mut d, state)!
+    var second = Disk.new()
+    match claim(mut second, state) {
+        err(StoreError.InUse) => println("in use"),
+        _ => println("two stores had it"),
+    }
+    var w = DiskWindow.new(d, state, 1, window(true))
+    for n in 0..200u64 {
+        let p = frame(n)
+        assert(w.push(p, payload(p)) == Status.Ok)
+    }
+    var files = Disk.new()
+    var job = SaveJob.begin(mut files, mut w, state, SaveId { session: 1, id: 1 }, clips, "a", TICKS)!
+    loop {
+        if let s = job.step(mut files, mut w, 1000)! {
+            println("{clip(mut files, s.path)} {fs.list(clips)!}")
+            // What has a name keeps it, whether it's asked for at the start or at the end.
+            match files.commit(keep, s.path) {
+                err(e) => println("{e} {clip(mut files, s.path)}"),
+                ok => println("it was replaced"),
+            }
+            break
+        }
+    }
+    match SaveJob.begin(mut files, mut w, state, SaveId { session: 1, id: 2 }, clips, "a", TICKS) {
+        err(e) => println("{e}"),
+        ok(_) => println("it was replaced"),
+    }
+    var cut = SaveJob.begin(mut files, mut w, state, SaveId { session: 1, id: 3 }, clips, "b", TICKS)!
+    assert(cut.step(mut files, mut w, 4000)! == none)
+    w.flush()!
+    // As when the program ends here: its files are closed as they are, and the lock is given up.
+    w.files.end()!
+    files.end()!
+    return fs.list(state)!.count(|n| n.ends_with(".segment"))
+}
+
+/// Gives the names of the links it made in the store's folder.
+fn on_disk(top: String) -> List<String> {
+    let (state, clips, mine) = ("{top}/state", "{top}/clips", "{top}/mine")
+    fs.make_dir(clips)!
+    fs.make_dir(mine)!
+    let keep = "{mine}/keep.txt"
+    fs.write_text(keep, "mine")!
+    let segments = cut_off(state, clips, keep)
+    // out: in use
+    // out: 140 to 199 [a]
+    // out: already exists 140 to 199
+    // out: Taken
+
+    // 06-RET-JUNCTION: folders and links with the store's own names, that lead to files of the user's.
+    let links: List<String> = [
+        segment_name(1, 90000000), segment_name(4, 1), "{SaveId { session: 4, id: 1 }.text()}.save", "{SaveId { session: 4, id: 2 }.text()}.save.new",
+    ]
+    for name in links {
+        link(mine, "{state}/{name}")
+    }
+    fs.write_text("{state}/{SaveId { session: 5, id: 1 }.text()}.save", "media save 1\nfolder {mine}\nname keep.txt\n")!
+    var files = Disk.new()
+    claim(mut files, state)!
+    let found = recover(mut files, state, 2)!
+    println("{found.strange.len()} strange, {found.finished.len()} finished, {found.unfinished.len()} unfinished, {found.failed.len()} failed")    // out: 4 strange, 0 finished, 2 unfinished, 0 failed
+    println("{found.leftovers.len()} {found.leftovers[0].segments == segments} {found.leftovers[0].left!.end / FRAME}")    // out: 1 true 200
+    for u in found.unfinished {
+        println("{u.name} {is_none(u.left)}")
+    }
+    // out: b false
+    // out: keep.txt true
+    println("{discard_session(mut files, state, 1)! == segments} {discard_session(mut files, state, 4)!}")    // out: true 0
+    for u in found.unfinished {
+        if is_none(u.left) {
+            discard(mut files, state, u)!
+        } else {
+            let s = rescue(mut files, state, u, SaveId { session: 2, id: 1 })!
+            println("{s.rescued} {clip(mut files, "{clips}/b")}")    // out: true 140 to 178
+        }
+    }
+    println("{fs.list(mine)!} {fs.read_text(keep)!!} {fs.list(clips)!}")    // out: [keep.txt] mine [a, b]
+    println("{fs.list(state)!.len()} {fs.list(state)!.count(|n| fs.kind("{state}/{n}")! == some(Kind.Link))}")    // out: 5 4
+
+    // The folder itself can't be a link.
+    link(mine, "{top}/linked")
+    var third = Disk.new()
+    match claim(mut third, "{top}/linked") {
+        err(StoreError.NotAFolder) => println("{fs.list(mine)!}"),
+        _ => println("it was followed"),
+    }
+    // out: [keep.txt]
+    files.end()!
+    return links
+}
+
+/// The same with real files, in a new folder that `temp_dir` makes. What the test made is removed by
+/// name, and its folders only if nothing else is in them.
+fn real() {
+    let top = fs.temp_dir()!
+    let made = on_disk(top)
+    for name in made {
+        unlink("{top}/state/{name}")
+    }
+    unlink("{top}/linked")
+    for name in ["state/store.lock", "clips/a", "clips/b", "mine/keep.txt"] {
+        fs.remove_file("{top}/{name}")!
+    }
+    for name in ["state", "clips", "mine"] {
+        fs.remove_dir("{top}/{name}")!
+    }
+    fs.remove_dir(top)!
+    println("{fs.exists(top)}")    // out: false
+}
+
+/// Removes a link that this test made, and not what it leads to.
+fn unlink(path: String) {
+    assert(fs.kind(path)! == some(Kind.Link))
+    if env.os() == "windows" {
+        fs.remove_dir(path)!
+    } else {
+        fs.remove_file(path)!
+    }
+}
+
+/// Makes a junction, or a symbolic link where there are none.
+fn link(target: String, path: String) {
+    if env.os() != "windows" {
+        fs.make_link(target, path)!
+        return
+    }
+    let (from, to) = (path.replace("/", "\\"), target.replace("/", "\\"))
+    assert(Command.new("cmd").args([String("/d"), "/c", "mklink", "/J", from, to]).output()!.status.success())
+}
