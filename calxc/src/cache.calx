@@ -12,7 +12,8 @@
 //          Keys `[c]` companion DLL/SO by content hashes of C sources + target so clang is only
 //          invoked when a C file actually changes.
 
-import std.env.{started_as, variable}
+import std.c.{CLibrary}
+import std.env.{os, started_as, variable}
 import std.fs.{is_file, make_dir_all, read, read_text, temp_dir, write, write_text}
 import std.path
 import ast.{AstPool, AttrUse, ConstDecl, Diag, EnumDecl, Expr, ExprKind, FnDecl, ImportDecl, InterfaceDecl, MatchArm, MatchPat, MatchPatKind, ParamDecl, Stmt, StmtKind, StructDecl, StructField, TypeAliasDecl, new_pool}
@@ -58,12 +59,84 @@ fn __calxc_bytes_append(dst: mut List<u8>, src: List<u8>) {
 struct DepCheckJob {
     pub paths: List<String>
     pub hashes: List<u64>
+    pub sizes: List<i64>
+    pub mtimes: List<i64>
+    pub use_stat_fast: bool
     pub ok: bool
 }
 
+fn decode_win32_fad_size_mtime(buf: List<u8>) -> (i64, i64) {
+    let mt_lo = u64(buf[20]) | (u64(buf[21]) << 8) | (u64(buf[22]) << 16) | (u64(buf[23]) << 24)
+    let mt_hi = u64(buf[24]) | (u64(buf[25]) << 8) | (u64(buf[26]) << 16) | (u64(buf[27]) << 24)
+    let sz_hi = u64(buf[28]) | (u64(buf[29]) << 8) | (u64(buf[30]) << 16) | (u64(buf[31]) << 24)
+    let sz_lo = u64(buf[32]) | (u64(buf[33]) << 8) | (u64(buf[34]) << 16) | (u64(buf[35]) << 24)
+    return (i64.wrap((sz_hi << 32) | sz_lo), i64.wrap((mt_hi << 32) | mt_lo))
+}
+
+pub fn fast_stat_size_mtime(p_in: String) -> (bool, i64, i64) {
+    if p_in.is_empty() { return (false, 0, 0) }
+    let p = win_long_path(p_in)
+    if os() == "windows" {
+        if let ok(k32) = unsafe { CLibrary.open(String("kernel32.dll")) } {
+            let gfa = unsafe { k32.symbol(String("GetFileAttributesExA")).to_fn<extern "C" fn(*const u8, i32, *u8) -> i32>() }
+            var buf: List<u8> = [0u8; 40]
+            let r = unsafe { gfa(p.as_ptr(), 0, buf.as_mut_ptr()) }
+            unsafe { k32.close() }
+            if r != 0 {
+                let (sz, mt) = decode_win32_fad_size_mtime(buf)
+                return (true, sz, mt)
+            }
+        }
+    }
+    if unsafe { cx_fs_stat(p.as_ptr(), p.len()) } != 0 {
+        return (true, unsafe { cx_fs_stat_size() }, unsafe { cx_fs_stat_modified() })
+    }
+    return (false, 0, 0)
+}
+
 fn dep_check_worker(job: mut DepCheckJob) {
+    let is_win = os() == "windows"
+    var has_k32 = false
+    var buf: List<u8> = [0u8; 40]
+    if job.use_stat_fast and is_win {
+        if let ok(k32) = unsafe { CLibrary.open(String("kernel32.dll")) } {
+            has_k32 = true
+            let gfa = unsafe { k32.symbol(String("GetFileAttributesExA")).to_fn<extern "C" fn(*const u8, i32, *u8) -> i32>() }
+            for i in 0usize..job.paths.len() {
+                let p = win_long_path(__calxc_borrow_str(job.paths, i))
+                if i < job.sizes.len() and i < job.mtimes.len() and job.sizes[i] >= 0 and job.mtimes[i] != 0 {
+                    let r = unsafe { gfa(p.as_ptr(), 0, buf.as_mut_ptr()) }
+                    if r != 0 {
+                        let (sz, mt) = decode_win32_fad_size_mtime(buf)
+                        if sz == job.sizes[i] and mt == job.mtimes[i] {
+                            continue
+                        }
+                    }
+                }
+                let (is_ok, h) = hash_file_64(p)
+                if not is_ok or h != job.hashes[i] {
+                    unsafe { k32.close() }
+                    job.ok = false
+                    return
+                }
+            }
+            unsafe { k32.close() }
+            job.ok = true
+            return
+        }
+    }
+    if false and has_k32 {}
     for i in 0usize..job.paths.len() {
-        let (is_ok, h) = hash_file_64(__calxc_borrow_str(job.paths, i))
+        let p = __calxc_borrow_str(job.paths, i)
+        if job.use_stat_fast and i < job.sizes.len() and i < job.mtimes.len() and job.sizes[i] >= 0 and job.mtimes[i] != 0 {
+            let lp = win_long_path(p.copy())
+            if unsafe { cx_fs_stat(lp.as_ptr(), lp.len()) } != 0 {
+                if unsafe { cx_fs_stat_size() } == job.sizes[i] and unsafe { cx_fs_stat_modified() } == job.mtimes[i] {
+                    continue
+                }
+            }
+        }
+        let (is_ok, h) = hash_file_64(p)
         if not is_ok or h != job.hashes[i] {
             job.ok = false
             return
@@ -139,6 +212,24 @@ fn resolve_cache_dir_raw() -> String {
     if let env_dir = variable("CALX_CACHE") {
         if not env_dir.is_empty() {
             return win_long_path(env_dir)
+        }
+    }
+    if os() == "windows" {
+        if let lad = variable("LOCALAPPDATA") {
+            if not lad.is_empty() {
+                return win_long_path(path.join(lad, String("calxc\\cache")))
+            }
+        }
+    } else {
+        if let xdg = variable("XDG_CACHE_HOME") {
+            if not xdg.is_empty() {
+                return win_long_path(path.join(xdg, String("calxc")))
+            }
+        }
+        if let home = variable("HOME") {
+            if not home.is_empty() {
+                return win_long_path(path.join(home, String(".cache/calxc")))
+            }
         }
     }
     return match temp_dir() {
@@ -259,6 +350,26 @@ pub fn parse_hex64(s: String) -> (bool, u64) {
         v = (v << 4) | d
     }
     return (true, v)
+}
+
+fn parse_i64_str(s: String) -> (bool, i64) {
+    if s.is_empty() { return (false, 0) }
+    var neg = false
+    var i: usize = 0
+    if s.byte_at(0) == b'-' {
+        neg = true
+        i = 1
+        if s.len() == 1 { return (false, 0) }
+    }
+    var acc: i64 = 0
+    while i < s.len() {
+        let b = s.byte_at(i)
+        if b < b'0' or b > b'9' { return (false, 0) }
+        acc = acc * 10 + i64(b - b'0')
+        i += 1
+    }
+    if neg { acc = 0 - acc }
+    return (true, acc)
 }
 
 fn parse_i32_str(s: String) -> (bool, i32) {
@@ -452,26 +563,14 @@ fn read_file_bytes(p_in: String) -> (bool, List<u8>) {
     }
 }
 
-fn file_mtime_ms(p: String) -> i64 {
-    if p.is_empty() { return 0 }
-    if unsafe { cx_fs_stat(p.as_ptr(), p.len()) } != 0 {
-        return unsafe { cx_fs_stat_modified() }
-    }
-    return 0
-}
-
 pub fn default_compiler_sig() -> String {
     let exe = started_as()
     if not exe.is_empty() {
-        if unsafe { cx_fs_stat(exe.as_ptr(), exe.len()) } != 0 {
-            let sz = unsafe { cx_fs_stat_size() }
-            let mt = unsafe { cx_fs_stat_modified() }
-            if sz > 0 and mt != 0 {
-                return "{normalize_path_key(exe)}|{sz}|{mt}"
-            }
+        let (ok_st, sz, mt) = fast_stat_size_mtime(exe.copy())
+        if ok_st and sz > 0 and mt != 0 {
+            return "{normalize_path_key(exe)}|{sz}|{mt}"
         }
         let ep = win_long_path(exe.copy())
-        let mt = file_mtime_ms(exe.copy())
         match read(ep) {
             ok(bytes) => return "{normalize_path_key(exe)}|{hex64(hash_bytes_64_sampled(bytes))}|{mt}",
             err(_) => {},
@@ -505,7 +604,7 @@ pub fn artifact_key_hex(key: CacheKeyInput) -> String {
     return hex64(hash_str_64(raw))
 }
 
-fn verify_deps_parallel(dep_paths: List<String>, dep_hashes: List<u64>) -> bool {
+fn verify_deps_parallel(dep_paths: List<String>, dep_hashes: List<u64>, dep_sizes: List<i64>, dep_mtimes: List<i64>) -> bool {
     let n = dep_paths.len()
     if n != dep_hashes.len() { return false }
     if n < 32 {
@@ -516,7 +615,7 @@ fn verify_deps_parallel(dep_paths: List<String>, dep_hashes: List<u64>) -> bool 
         return true
     }
 
-    // 12-way parallel verification across multi-core CPUs
+    // 12-way parallel verification across multi-core CPUs (stat mtime+size fast-path before hashing!)
     let n_shards: usize = if n >= 128 { 12 } else { 4 }
     var jobs: List<DepCheckJob> = []
     for s in 0usize..n_shards {
@@ -524,13 +623,19 @@ fn verify_deps_parallel(dep_paths: List<String>, dep_hashes: List<u64>) -> bool 
         let hi = (n * (s + 1)) / n_shards
         var ps: List<String> = []
         var hs: List<u64> = []
+        var szs: List<i64> = []
+        var mts: List<i64> = []
         ps.reserve(hi - lo)
         hs.reserve(hi - lo)
+        szs.reserve(hi - lo)
+        mts.reserve(hi - lo)
         for i in lo..hi {
             ps.push(__calxc_borrow_str(dep_paths, i))
             hs.push(dep_hashes[i])
+            szs.push(if i < dep_sizes.len() { dep_sizes[i] } else { -1 })
+            mts.push(if i < dep_mtimes.len() { dep_mtimes[i] } else { 0 })
         }
-        jobs.push(DepCheckJob { paths: ps, hashes: hs, ok: false })
+        jobs.push(DepCheckJob { paths: ps, hashes: hs, sizes: szs, mtimes: mts, use_stat_fast: true, ok: false })
     }
     var handles: List<i64> = []
     for s in 1usize..n_shards {
@@ -550,13 +655,11 @@ fn fast_copy_cached_file(src_path_in: String, dst_path_in: String) -> (bool, usi
     let src_path = win_long_path(src_path_in)
     let dst_path = win_long_path(dst_path_in)
     // Zero-read fast path for large (>1 MiB) already-up-to-date output binaries (e.g. 38 MiB Calcite)
-    if not dst_path.is_empty() and unsafe { cx_fs_stat(src_path.as_ptr(), src_path.len()) } != 0 {
-        let src_sz = unsafe { cx_fs_stat_size() }
-        let src_mt = unsafe { cx_fs_stat_modified() }
-        if src_sz > 1048576 and unsafe { cx_fs_stat(dst_path.as_ptr(), dst_path.len()) } != 0 {
-            let dst_sz = unsafe { cx_fs_stat_size() }
-            let dst_mt = unsafe { cx_fs_stat_modified() }
-            if dst_sz == src_sz and dst_mt + 5000 >= src_mt {
+    if not dst_path.is_empty() {
+        let (ok_src, src_sz, src_mt) = fast_stat_size_mtime(src_path.copy())
+        if ok_src and src_sz > 1048576 {
+            let (ok_dst, dst_sz, dst_mt) = fast_stat_size_mtime(dst_path.copy())
+            if ok_dst and dst_sz == src_sz and dst_mt + 50000000 >= src_mt {
                 return (true, usize.wrap(src_sz))
             }
         }
@@ -759,6 +862,8 @@ fn verify_manifest_and_deps(key: CacheKeyInput) -> (bool, String, String, String
     var expected_deps: i32 = -1
     var dep_paths: List<String> = []
     var dep_hashes: List<u64> = []
+    var dep_sizes: List<i64> = []
+    var dep_mtimes: List<i64> = []
 
     var ls: usize = 0
     while ls < txt.len() {
@@ -795,21 +900,39 @@ fn verify_manifest_and_deps(key: CacheKeyInput) -> (bool, String, String, String
             expected_deps = cv
             dep_paths.reserve(usize.wrap(cv))
             dep_hashes.reserve(usize.wrap(cv))
+            dep_sizes.reserve(usize.wrap(cv))
+            dep_mtimes.reserve(usize.wrap(cv))
         } else if line.starts_with("dep=") {
             let rest = line[4..line.len()].copy()
-            var tab_idx: i64 = -1
+            var t1: i64 = -1
+            var t2: i64 = -1
+            var t3: i64 = -1
             for ci in 0usize..rest.len() {
                 if rest.byte_at(ci) == b'\t' {
-                    tab_idx = i64.wrap(ci)
-                    break
+                    if t1 < 0 { t1 = i64.wrap(ci) }
+                    else if t2 < 0 { t2 = i64.wrap(ci) }
+                    else if t3 < 0 { t3 = i64.wrap(ci); break }
                 }
             }
-            if tab_idx <= 0 { return (false, __calxc_empty_str(), __calxc_empty_str(), __calxc_empty_str()) }
-            let h_str = rest[0..usize.wrap(tab_idx)].copy()
-            let p_str = rest[usize.wrap(tab_idx + 1)..rest.len()].copy()
+            if t1 <= 0 { return (false, __calxc_empty_str(), __calxc_empty_str(), __calxc_empty_str()) }
+            let h_str = rest[0..usize.wrap(t1)].copy()
             let (ok_h, hv) = parse_hex64(h_str)
-            if not ok_h or p_str.is_empty() { return (false, __calxc_empty_str(), __calxc_empty_str(), __calxc_empty_str()) }
+            if not ok_h { return (false, __calxc_empty_str(), __calxc_empty_str(), __calxc_empty_str()) }
+            var dsz: i64 = -1
+            var dmt: i64 = 0
+            var p_str = __calxc_empty_str()
+            if t2 > t1 and t3 > t2 {
+                let (ok_sz, sv) = parse_i64_str(rest[usize.wrap(t1 + 1)..usize.wrap(t2)].copy())
+                let (ok_mt, mv) = parse_i64_str(rest[usize.wrap(t2 + 1)..usize.wrap(t3)].copy())
+                if ok_sz and ok_mt { dsz = sv; dmt = mv }
+                p_str = rest[usize.wrap(t3 + 1)..rest.len()].copy()
+            } else {
+                p_str = rest[usize.wrap(t1 + 1)..rest.len()].copy()
+            }
+            if p_str.is_empty() { return (false, __calxc_empty_str(), __calxc_empty_str(), __calxc_empty_str()) }
             dep_hashes.push(hv)
+            dep_sizes.push(dsz)
+            dep_mtimes.push(dmt)
             dep_paths.push(p_str)
         }
     }
@@ -823,7 +946,7 @@ fn verify_manifest_and_deps(key: CacheKeyInput) -> (bool, String, String, String
     if m_out_bin.is_empty() { return (false, __calxc_empty_str(), __calxc_empty_str(), __calxc_empty_str()) }
 
     // Verify EVERY dependency file still exists and matches its exact content hash
-    if not verify_deps_parallel(dep_paths, dep_hashes) {
+    if not verify_deps_parallel(dep_paths, dep_hashes, dep_sizes, dep_mtimes) {
         return (false, __calxc_empty_str(), __calxc_empty_str(), __calxc_empty_str())
     }
     return (true, m_out_bin, m_cdll_cache, m_cdll_name)
@@ -942,12 +1065,56 @@ pub fn store_artifact_cache_ex(
     }
 
     man.push_str("\ndep_count={final_paths.len()}\n")
-    for i in 0usize..final_paths.len() {
-        man.push_str("dep=")
-        man.push_str(hex64(final_hashes[i]))
-        man.push_str("\t")
-        man.push_str(sanitize_line_val(__calxc_borrow_str(final_paths, i)))
-        man.push_str("\n")
+    let save_stats = final_paths.len() >= 32
+    var has_k32_s = false
+    var sbuf: List<u8> = [0u8; 40]
+    if save_stats and os() == "windows" {
+        if let ok(k32) = unsafe { CLibrary.open(String("kernel32.dll")) } {
+            has_k32_s = true
+            let gfa = unsafe { k32.symbol(String("GetFileAttributesExA")).to_fn<extern "C" fn(*const u8, i32, *u8) -> i32>() }
+            for i in 0usize..final_paths.len() {
+                let fp = __calxc_borrow_str(final_paths, i)
+                let lp = win_long_path(fp.copy())
+                var dsz: i64 = -1
+                var dmt: i64 = 0
+                if unsafe { gfa(lp.as_ptr(), 0, sbuf.as_mut_ptr()) } != 0 {
+                    let (sv, mv) = decode_win32_fad_size_mtime(sbuf)
+                    dsz = sv
+                    dmt = mv
+                }
+                man.push_str("dep=")
+                man.push_str(hex64(final_hashes[i]))
+                if dsz >= 0 and dmt != 0 {
+                    man.push_str("\t{dsz}\t{dmt}\t")
+                } else {
+                    man.push_str("\t")
+                }
+                man.push_str(sanitize_line_val(fp))
+                man.push_str("\n")
+            }
+            unsafe { k32.close() }
+        }
+    }
+    if not has_k32_s {
+        for i in 0usize..final_paths.len() {
+            let fp = __calxc_borrow_str(final_paths, i)
+            man.push_str("dep=")
+            man.push_str(hex64(final_hashes[i]))
+            if save_stats {
+                let lp = win_long_path(fp.copy())
+                if unsafe { cx_fs_stat(lp.as_ptr(), lp.len()) } != 0 {
+                    let sv = unsafe { cx_fs_stat_size() }
+                    let mv = unsafe { cx_fs_stat_modified() }
+                    man.push_str("\t{sv}\t{mv}\t")
+                } else {
+                    man.push_str("\t")
+                }
+            } else {
+                man.push_str("\t")
+            }
+            man.push_str(sanitize_line_val(fp))
+            man.push_str("\n")
+        }
     }
 
     match write(man_path, str_to_utf8_bytes(man)) {

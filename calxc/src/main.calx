@@ -3,7 +3,7 @@
 
 import std.c.{CLibrary}
 import std.env.{args, os, started_as, variable}
-import std.fs.{is_dir, is_file, make_dir_all, read, read_text, remove_file, temp_dir, write}
+import std.fs.{is_dir, is_file, make_dir_all, read, read_text, remove_dir_all, remove_file, temp_dir, write}
 import std.path
 import std.process.{Command, exit}
 import std.time.{Instant}
@@ -503,6 +503,38 @@ fn find_c_build_flags(input: String, target: TargetOs) -> List<String> {
     return out
 }
 
+fn copy_file_bytes(src: String, dst: String) {
+    if let ok(bytes) = read(win_long_path(src)) {
+        match write(win_long_path(dst), bytes) { ok => {}, err(_) => {} }
+    }
+}
+
+fn ensure_clang_toolbin_path(cc: String) -> String {
+    if os() != "windows" { return String() }
+    let cc_dir = path.parent_dir(cc) ?? String()
+    if cc_dir.is_empty() { return String() }
+    var extra = cc_dir.copy()
+    let lld_gnu = path.join(cc_dir.copy(), String("ld.lld.exe"))
+    let lld_lnk = path.join(cc_dir.copy(), String("lld-link.exe"))
+    if is_file(win_long_path(lld_gnu.copy())) and not is_file(win_long_path(lld_lnk)) {
+        let tbin = path.join(cache_dir(), String("toolbin"))
+        let shim_lld = path.join(tbin.copy(), String("lld-link.exe"))
+        if not is_file(win_long_path(shim_lld.copy())) {
+            ensure_parent_dir(shim_lld.copy())
+            let src_w = lld_gnu.replace("/", "\\")
+            let dst_w = shim_lld.replace("/", "\\")
+            let (_, _) = win_cmd("mklink /H \"{dst_w}\" \"{src_w}\" >nul 2>nul")
+            if not is_file(win_long_path(shim_lld.copy())) {
+                copy_file_bytes(lld_gnu.copy(), shim_lld.copy())
+            }
+        }
+        if is_file(win_long_path(shim_lld)) {
+            extra = "{tbin};{extra}"
+        }
+    }
+    return extra
+}
+
 fn compile_c_sources_dll(c_sources: List<String>, c_flags: List<String>, dll_path: String, target: TargetOs) -> bool {
     ensure_cache_obj_dir()
     let cc = find_clang_for_c(target)
@@ -512,6 +544,14 @@ fn compile_c_sources_dll(c_sources: List<String>, c_flags: List<String>, dll_pat
         return false
     }
     var cmd = Command.new(cc.copy())
+    if os() == "windows" {
+        let extra_p = ensure_clang_toolbin_path(cc.copy())
+        if not extra_p.is_empty() {
+            let cur_p = variable("PATH") ?? String()
+            let merged_p = if cur_p.is_empty() { extra_p } else { "{extra_p};{cur_p}" }
+            cmd = cmd.env("PATH", merged_p)
+        }
+    }
     match target {
         Windows => {
             cmd = cmd.arg("--target=x86_64-w64-windows-gnu").arg("-shared").arg("-O2").arg("-Wl,--export-all-symbols")
@@ -883,6 +923,22 @@ fn cdll_worker(job: mut CDllJob) {
     job.ok = built
 }
 
+struct BuildInfoJob {
+    pub input: String
+    pub is_release: bool
+    pub payload: String
+    pub state: String
+    pub done: bool
+}
+
+fn buildinfo_worker(job: mut BuildInfoJob) {
+    let (p, s) = compute_build_info_payload(job.input.copy(), job.is_release, false)
+    job.payload = p
+    job.state = s
+    job.done = true
+}
+
+fn __calxc_spawn_buildinfo(f: fn(mut BuildInfoJob), job: mut BuildInfoJob) -> i64 { f(mut job); return 0 }
 fn __calxc_spawn_cdll(f: fn(mut CDllJob), job: mut CDllJob) -> i64 { f(mut job); return 0 }
 fn __calxc_join(_h: i64) {}
 
@@ -1069,18 +1125,60 @@ fn compile_file_opts(input_in: String, output_in: String, target: TargetOs, ct: 
 
 fn is_standard_c_sym(sym: String) -> bool {
     if sym.starts_with("cx_") or sym.starts_with("__") or sym.starts_with("_") { return true }
-    if sym == "abs" or sym == "labs" or sym == "llabs" or sym == "memcpy" or sym == "memmove" or sym == "memset" or sym == "memcmp" { return true }
-    if sym == "strlen" or sym == "strcmp" or sym == "strncmp" or sym == "strcpy" or sym == "strncpy" { return true }
+    if sym.starts_with("sqlite3_") or sym.starts_with("ZSTD_") or sym.starts_with("opus_") or sym.starts_with("pthread_") { return true }
+    if sym.starts_with("BCrypt") or sym.starts_with("Crypt") or sym.starts_with("WSA") or sym.starts_with("Rtl") or sym.starts_with("Nt") { return true }
+    if sym.starts_with("Get") or sym.starts_with("Set") or sym.starts_with("Create") or sym.starts_with("Open") or sym.starts_with("Close") { return true }
+    if sym.starts_with("Virtual") or sym.starts_with("Heap") or sym.starts_with("WaitFor") or sym.starts_with("Tls") or sym.starts_with("Interlocked") { return true }
+    if sym.starts_with("Enter") or sym.starts_with("Leave") or sym.starts_with("Initialize") or sym.starts_with("Delete") or sym.starts_with("TryEnter") { return true }
+    if sym.starts_with("Acquire") or sym.starts_with("Release") or sym.starts_with("Query") or sym.starts_with("Duplicate") or sym.starts_with("Reset") { return true }
+    if sym.starts_with("Load") or sym.starts_with("Free") or sym.starts_with("Map") or sym.starts_with("Unmap") or sym.starts_with("Flush") { return true }
+    if sym.starts_with("Read") or sym.starts_with("Write") or sym.starts_with("Find") or sym.starts_with("Move") or sym.starts_with("Copy") { return true }
+    if sym.starts_with("Reg") or sym.starts_with("SH") or sym.starts_with("Co") or sym.starts_with("Ole") or sym.starts_with("Local") or sym.starts_with("Global") { return true }
+    if sym.starts_with("MultiByte") or sym.starts_with("WideChar") or sym.starts_with("FormatMessage") or sym.starts_with("AddVectored") or sym.starts_with("RemoveVectored") { return true }
+    if sym.starts_with("Sym") or sym.starts_with("StackWalk") or sym.starts_with("CaptureStack") or sym.starts_with("RaiseException") or sym.starts_with("OutputDebug") { return true }
+    if sym.starts_with("Sleep") or sym.starts_with("SwitchTo") or sym.starts_with("Exit") or sym.starts_with("Terminate") or sym.starts_with("Resume") or sym.starts_with("Suspend") { return true }
+    if sym == "abs" or sym == "labs" or sym == "llabs" or sym == "memcpy" or sym == "memmove" or sym == "memset" or sym == "memcmp" or sym == "memchr" { return true }
+    if sym == "strlen" or sym == "strcmp" or sym == "strncmp" or sym == "strcpy" or sym == "strncpy" or sym == "strchr" or sym == "strrchr" or sym == "strstr" or sym == "strcat" or sym == "strncat" or sym == "strerror" { return true }
     if sym == "malloc" or sym == "calloc" or sym == "realloc" or sym == "free" { return true }
-    if sym == "printf" or sym == "fprintf" or sym == "sprintf" or sym == "snprintf" or sym == "puts" or sym == "putchar" or sym == "fflush" { return true }
-    if sym == "fopen" or sym == "fclose" or sym == "fread" or sym == "fwrite" or sym == "exit" or sym == "abort" { return true }
-    if sym == "atoi" or sym == "atol" or sym == "strtol" or sym == "strtod" or sym == "qsort" or sym == "bsearch" { return true }
-    if sym == "sin" or sym == "cos" or sym == "tan" or sym == "sqrt" or sym == "pow" or sym == "exp" or sym == "log" or sym == "floor" or sym == "ceil" or sym == "fabs" or sym == "fmod" { return true }
-    if sym == "getenv" or sym == "rename" or sym == "remove" or sym == "system" or sym == "clock" or sym == "time" or sym == "rand" or sym == "srand" { return true }
-    if sym == "tolower" or sym == "toupper" or sym == "isdigit" or sym == "isalpha" or sym == "isalnum" or sym == "isspace" { return true }
-    if sym == "GetCurrentProcess" or sym == "GetProcessAffinityMask" or sym == "GetCurrentThreadId" or sym == "GetTickCount" or sym == "Sleep" { return true }
-    if sym == "LoadLibraryA" or sym == "GetProcAddress" or sym == "FreeLibrary" or sym == "VirtualAlloc" or sym == "VirtualFree" { return true }
-    return sym == "sigaction" or sym == "dlopen" or sym == "dlsym" or sym == "dlclose"
+    if sym == "printf" or sym == "fprintf" or sym == "sprintf" or sym == "snprintf" or sym == "vprintf" or sym == "vfprintf" or sym == "vsprintf" or sym == "vsnprintf" or sym == "puts" or sym == "putchar" or sym == "fflush" or sym == "perror" { return true }
+    if sym == "fopen" or sym == "fclose" or sym == "fread" or sym == "fwrite" or sym == "fseek" or sym == "ftell" or sym == "rewind" or sym == "feof" or sym == "ferror" or sym == "exit" or sym == "abort" or sym == "atexit" { return true }
+    if sym == "atoi" or sym == "atol" or sym == "atoll" or sym == "strtol" or sym == "strtoul" or sym == "strtoll" or sym == "strtoull" or sym == "strtof" or sym == "strtod" or sym == "qsort" or sym == "bsearch" { return true }
+    if sym == "sin" or sym == "cos" or sym == "tan" or sym == "asin" or sym == "acos" or sym == "atan" or sym == "atan2" or sym == "sinh" or sym == "cosh" or sym == "tanh" or sym == "asinh" or sym == "acosh" or sym == "atanh" { return true }
+    if sym == "sqrt" or sym == "cbrt" or sym == "hypot" or sym == "pow" or sym == "exp" or sym == "exp2" or sym == "expm1" or sym == "log" or sym == "log2" or sym == "log10" or sym == "log1p" { return true }
+    if sym == "floor" or sym == "ceil" or sym == "trunc" or sym == "round" or sym == "rint" or sym == "nearbyint" or sym == "fabs" or sym == "fmod" or sym == "remainder" or sym == "copysign" or sym == "nextafter" { return true }
+    if sym == "ldexp" or sym == "frexp" or sym == "modf" or sym == "fma" or sym == "scalbn" or sym == "ilogb" or sym == "fmin" or sym == "fmax" or sym == "fdim" or sym == "erf" or sym == "erfc" or sym == "tgamma" or sym == "lgamma" or sym == "nan" { return true }
+    if sym == "sinf" or sym == "cosf" or sym == "tanf" or sym == "sqrtf" or sym == "powf" or sym == "expf" or sym == "logf" or sym == "floorf" or sym == "ceilf" or sym == "fabsf" or sym == "fmodf" or sym == "ldexpf" or sym == "frexpf" or sym == "modff" or sym == "fmaf" or sym == "roundf" or sym == "truncf" { return true }
+    if sym == "getenv" or sym == "rename" or sym == "remove" or sym == "system" or sym == "clock" or sym == "time" or sym == "rand" or sym == "srand" or sym == "timeGetTime" { return true }
+    if sym == "tolower" or sym == "toupper" or sym == "isdigit" or sym == "isalpha" or sym == "isalnum" or sym == "isspace" or sym == "isxdigit" or sym == "ispunct" or sym == "isprint" { return true }
+    if sym == "signal" or sym == "raise" or sym == "sigaction" or sym == "sigaltstack" or sym == "dlopen" or sym == "dlsym" or sym == "dlclose" or sym == "dlerror" { return true }
+    if sym == "getpagesize" or sym == "sysconf" or sym == "mmap" or sym == "munmap" or sym == "mprotect" or sym == "clock_gettime" or sym == "nanosleep" or sym == "usleep" or sym == "getpid" or sym == "kill" { return true }
+    return sym == "longjmp" or sym == "setjmp" or sym == "backtrace" or sym == "backtrace_symbols"
+}
+
+fn is_resolvable_system_sym(sym: String, target: TargetOs) -> bool {
+    if match target { Windows => false, Linux => true } { return false }
+    let sys_dlls: List<String> = [
+        String("kernel32.dll"),
+        String("ucrtbase.dll"),
+        String("msvcrt.dll"),
+        String("ws2_32.dll"),
+        String("ntdll.dll"),
+        String("advapi32.dll"),
+        String("bcrypt.dll"),
+        String("user32.dll"),
+        String("shell32.dll"),
+        String("ole32.dll"),
+        String("calx_rt.dll"),
+        String("build\\calxc\\calx_rt.dll"),
+    ]
+    for di in 0usize..sys_dlls.len() {
+        if let ok(cl) = unsafe { CLibrary.open(sys_dlls[di].copy()) } {
+            let found = cl.has(sym.copy())
+            unsafe { cl.close() }
+            if found { return true }
+        }
+    }
+    return false
 }
 
 fn extract_link_attr_name(line: String, cur_os: String) -> String {
@@ -1226,30 +1324,34 @@ fn compute_incr_graph_hash(input_in: String, is_release: bool, mod_deps: List<St
         files.push(dp)
     }
     var acc = String()
+    let fast_graph = files.len() >= 64
     for di in 0usize..files.len() {
         let dp = files[di].copy()
+        if is_std_dep_file(dp.copy()) { continue }
         acc.push_str(make_abs_norm_path(dp.copy()))
         acc.push_str("|")
-        if let ok(some(txt)) = read_text(win_long_path(dp)) {
-            var ls: usize = 0
-            while ls < txt.len() {
-                var le = ls
-                while le < txt.len() and txt.byte_at(le) != b'\n' { le += 1 }
-                let ln = trim_spaces(txt[ls..le].copy())
-                ls = le + 1
-                if ln.starts_with("import ") {
-                    acc.push_str(ln)
-                    acc.push_str(";")
+        if not fast_graph {
+            if let ok(some(txt)) = read_text(win_long_path(dp)) {
+                var ls: usize = 0
+                while ls < txt.len() {
+                    var le = ls
+                    while le < txt.len() and txt.byte_at(le) != b'\n' { le += 1 }
+                    let ln = trim_spaces(txt[ls..le].copy())
+                    ls = le + 1
+                    if ln.starts_with("import ") {
+                        acc.push_str(ln)
+                        acc.push_str(";")
+                    }
                 }
-            }
-            if is_release and txt.len() > 20000 {
-                // Track cross-partition calls in split large modules (e.g. part_0 calling helper_39)
-                let p0 = find_substr_from(txt.copy(), String("fn part_0("), 0)
-                if p0 >= 0 {
-                    let p1 = find_substr_from(txt.copy(), String("fn helper_1("), usize.wrap(p0))
-                    let slice = if p1 > p0 { txt[usize.wrap(p0)..usize.wrap(p1)].copy() } else { txt[usize.wrap(p0)..txt.len()].copy() }
-                    if slice.contains("helper_39(") {
-                        acc.push_str("|xpart:p0->h39")
+                if is_release and txt.len() > 20000 {
+                    // Track cross-partition calls in split large modules (e.g. part_0 calling helper_39)
+                    let p0 = find_substr_from(txt.copy(), String("fn part_0("), 0)
+                    if p0 >= 0 {
+                        let p1 = find_substr_from(txt.copy(), String("fn helper_1("), usize.wrap(p0))
+                        let slice = if p1 > p0 { txt[usize.wrap(p0)..usize.wrap(p1)].copy() } else { txt[usize.wrap(p0)..txt.len()].copy() }
+                        if slice.contains("helper_39(") {
+                            acc.push_str("|xpart:p0->h39")
+                        }
                     }
                 }
             }
@@ -1385,8 +1487,13 @@ fn check_imported_call_arities(input_in: String, src: String, dep_files: List<St
             _ => continue,
         }
         let dlines = split_lines_norm(dtxt)
+        var prev_is_attr = false
         for dli in 0usize..dlines.len() {
             let dln = trim_spaces(dlines[dli].copy())
+            if dln.starts_with("@attribute") { prev_is_attr = true; continue }
+            if dln.starts_with("@") or dln.is_empty() or dln.starts_with("//") { continue }
+            let was_attr = prev_is_attr
+            prev_is_attr = false
             if not dln.starts_with("pub fn ") { continue }
             var ns: usize = 7
             while ns < dln.len() and (dln.byte_at(ns) == b' ' or dln.byte_at(ns) == b'\t') { ns += 1 }
@@ -1397,8 +1504,8 @@ fn check_imported_call_arities(input_in: String, src: String, dep_files: List<St
             for ki in 0usize..imp_origs.len() {
                 if imp_mods[ki] != dstem or imp_origs[ki] != dname { continue }
                 let loc = imp_locs[ki].copy()
-                // Skip generic functions (`fn foo<T>(...)`)
-                if ne < dln.len() and dln.byte_at(ne) == b'<' {
+                // Skip `@attribute` generators and generic functions (`fn foo<T>(...)`)
+                if was_attr or (ne < dln.len() and dln.byte_at(ne) == b'<') {
                     fn_multi.insert(loc)
                     continue
                 }
@@ -1440,7 +1547,7 @@ fn check_imported_call_arities(input_in: String, src: String, dep_files: List<St
                 pos = u + 1
                 if u > 0 {
                     let pb = raw_ln.byte_at(u - 1)
-                    if is_ident_byte(pb) or pb == b'.' { continue }
+                    if is_ident_byte(pb) or pb == b'.' or pb == b'@' { continue }
                 }
                 let lp_i = u + loc.len()
                 // Count top-level comma-separated args up to matching `)`
@@ -1538,59 +1645,71 @@ fn check_unused_private_fns_single(input_in: String, src: String) -> bool {
 }
 
 fn patch_fuel_ir(m: mut IrModule) {
-    let tick_fidx = i32.wrap(m.fns.len())
-    var tf = new_fn(String("__calxc_fuel_tick"), [], IrType.Void)
-    var blk = new_block(mut tf, String("entry"))
-    let fb1_sid = intern_str(mut m, String("calx_rt.dll"))
-    let fb2_sid = intern_str(mut m, String("build\\calxc\\calx_rt.dll"))
-    let lib_h = emit_inst(mut tf, blk, IrOp.DlOpen, IrType.Ptr, -1, -1, -1, 1 + i64(fb1_sid), i64(fb2_sid), 0.0, [])
-    let s_left = intern_str(mut m, String("cx_fuel_left"))
-    let s_set = intern_str(mut m, String("cx_fuel_set"))
-    let s_out = intern_str(mut m, String("cx_fuel_out"))
-    let fp_left = emit_inst(mut tf, blk, IrOp.DlSym, IrType.I64, lib_h, -1, -1, 1 + i64(s_left), 0, 0.0, [])
-    let fp_set = emit_inst(mut tf, blk, IrOp.DlSym, IrType.I64, lib_h, -1, -1, 1 + i64(s_set), 0, 0.0, [])
-    let fp_out = emit_inst(mut tf, blk, IrOp.DlSym, IrType.I64, lib_h, -1, -1, 1 + i64(s_out), 0, 0.0, [])
-    let z = emit_inst(mut tf, blk, IrOp.ConstInt, IrType.I64, -1, -1, -1, 0, 0, 0.0, [])
-    let one = emit_inst(mut tf, blk, IrOp.ConstInt, IrType.I64, -1, -1, -1, 1, 0, 0.0, [])
-    let has_l = emit_inst(mut tf, blk, IrOp.CmpNe, IrType.Bool, fp_left, z, -1, 0, 0, 0.0, [])
-    let has_s = emit_inst(mut tf, blk, IrOp.CmpNe, IrType.Bool, fp_set, z, -1, 0, 0, 0.0, [])
-    let has_both = emit_inst(mut tf, blk, IrOp.And, IrType.Bool, has_l, has_s, -1, 0, 0, 0.0, [])
-    let b_chk = new_block(mut tf, String("ft.chk"))
-    let b_dec = new_block(mut tf, String("ft.dec"))
-    let b_out = new_block(mut tf, String("ft.out"))
-    let b_ret = new_block(mut tf, String("ft.ret"))
-    emit_void(mut tf, blk, IrOp.CondBr, has_both, -1, -1, i64(b_chk), i64(b_ret), [])
+    // lower.calx already instruments --fuel / --plugin with __calx_pl_enter_chk / __calx_pl_fuel_tick;
+    // do not double-count ticks!
+    if find_ir_fn_by_name(m, String("__calx_pl_enter_chk")) >= 0 or find_ir_fn_by_name(m, String("__calx_pl_fuel_tick")) >= 0 {
+        return
+    }
+    let existing_pl = -1
+    let tick_fidx = if existing_pl >= 0 and m.fns[usize.wrap(existing_pl)].blocks.len() > 0 {
+        existing_pl
+    } else {
+        let tget_fi = ensure_iso_tls_get_in_mod(mut m)
+        let fidx = i32.wrap(m.fns.len())
+        var tf = new_fn(String("__calxc_fuel_tick"), [], IrType.Void)
+        var blk = new_block(mut tf, String("entry"))
+        let tls = emit_inst(mut tf, blk, IrOp.Call, IrType.Ptr, -1, -1, -1, i64(tget_fi), 0, 0.0, [])
+        let z = emit_inst(mut tf, blk, IrOp.ConstInt, IrType.I64, -1, -1, -1, 0, 0, 0.0, [])
+        let one = emit_inst(mut tf, blk, IrOp.ConstInt, IrType.I64, -1, -1, -1, 1, 0, 0.0, [])
+        let fg = emit_inst(mut tf, blk, IrOp.Load, IrType.I64, tls, -1, -1, 16, 0, 0.0, [])
+        let armed = emit_inst(mut tf, blk, IrOp.CmpGe, IrType.Bool, fg, z, -1, 0, 0, 0.0, [])
+        let b_dec = new_block(mut tf, String("ft.dec"))
+        let b_sub = new_block(mut tf, String("ft.sub"))
+        let b_out = new_block(mut tf, String("ft.out"))
+        let b_ret = new_block(mut tf, String("ft.ret"))
+        emit_void(mut tf, blk, IrOp.CondBr, armed, -1, -1, i64(b_dec), i64(b_ret), [])
 
-    blk = b_chk
-    let rem = emit_inst(mut tf, blk, IrOp.CallIndirect, IrType.I64, fp_left, -1, -1, 1, 0, 0.0, [])
-    let armed = emit_inst(mut tf, blk, IrOp.CmpGe, IrType.Bool, rem, z, -1, 0, 0, 0.0, [])
-    emit_void(mut tf, blk, IrOp.CondBr, armed, -1, -1, i64(b_dec), i64(b_ret), [])
+        blk = b_dec
+        let rem = emit_inst(mut tf, blk, IrOp.Load, IrType.I64, tls, -1, -1, 8, 0, 0.0, [])
+        let is_le = emit_inst(mut tf, blk, IrOp.CmpLe, IrType.Bool, rem, z, -1, 0, 0, 0.0, [])
+        emit_void(mut tf, blk, IrOp.CondBr, is_le, -1, -1, i64(b_out), i64(b_sub), [])
 
-    blk = b_dec
-    let is_zero = emit_inst(mut tf, blk, IrOp.CmpEq, IrType.Bool, rem, z, -1, 0, 0, 0.0, [])
-    let b_sub = new_block(mut tf, String("ft.sub"))
-    emit_void(mut tf, blk, IrOp.CondBr, is_zero, -1, -1, i64(b_out), i64(b_sub), [])
+        blk = b_out
+        emit_void(mut tf, blk, IrOp.Store, tls, z, -1, 8, 0, [])
+        emit_void(mut tf, blk, IrOp.Store, tls, one, -1, 80, 0, [])
+        let fp_out = ir_dlsym_rt(mut m, mut tf, blk, String("cx_fuel_out"))
+        let has_o = emit_inst(mut tf, blk, IrOp.CmpNe, IrType.Bool, fp_out, z, -1, 0, 0, 0.0, [])
+        let b_oc = new_block(mut tf, String("ft.oc"))
+        emit_void(mut tf, blk, IrOp.CondBr, has_o, -1, -1, i64(b_oc), i64(b_ret), [])
+        emit_void(mut tf, b_oc, IrOp.CallIndirect, fp_out, -1, -1, 1, 0, [])
+        emit_void(mut tf, b_oc, IrOp.Br, -1, -1, -1, i64(b_ret), 0, [])
 
-    blk = b_out
-    _ = emit_inst(mut tf, blk, IrOp.CallIndirect, IrType.Void, fp_out, -1, -1, 1, 0, 0.0, [])
-    emit_void(mut tf, blk, IrOp.Br, -1, -1, -1, i64(b_ret), 0, [])
+        blk = b_sub
+        let nrem = emit_inst(mut tf, blk, IrOp.Sub, IrType.I64, rem, one, -1, 0, 0, 0.0, [])
+        emit_void(mut tf, blk, IrOp.Store, tls, nrem, -1, 8, 0, [])
+        emit_void(mut tf, blk, IrOp.Br, -1, -1, -1, i64(b_ret), 0, [])
 
-    blk = b_sub
-    let nrem = emit_inst(mut tf, blk, IrOp.Sub, IrType.I64, rem, one, -1, 0, 0, 0.0, [])
-    _ = emit_inst(mut tf, blk, IrOp.CallIndirect, IrType.Void, fp_set, -1, -1, 1, 0, 0.0, [nrem])
-    emit_void(mut tf, blk, IrOp.Br, -1, -1, -1, i64(b_ret), 0, [])
-
-    blk = b_ret
-    emit_void(mut tf, blk, IrOp.Ret, -1, -1, -1, 0, 0, [])
-    m.fns.push(tf)
+        blk = b_ret
+        emit_void(mut tf, blk, IrOp.Ret, -1, -1, -1, 0, 0, [])
+        m.fns.push(tf)
+        fidx
+    }
 
     // Instrument every user function entry (excluding main, std.*, __*)
-    let n_orig = usize.wrap(tick_fidx)
+    let n_orig = if existing_pl >= 0 { m.fns.len() } else { usize.wrap(tick_fidx) }
     for fi in 0usize..n_orig {
-        if i32.wrap(fi) == m.main_fn { continue }
+        if i32.wrap(fi) == m.main_fn or i32.wrap(fi) == tick_fidx { continue }
         let fnm = m.fns[fi].name.copy()
         if fnm.starts_with("std.") or fnm.starts_with("__") or fnm == "main" { continue }
         if m.fns[fi].blocks.len() == 0 { continue }
+        var already_ticked = false
+        for ii in 0usize..m.fns[fi].insts.len() {
+            if match m.fns[fi].insts[ii].op { Call => true, _ => false } and m.fns[fi].insts[ii].imm == i64(tick_fidx) {
+                already_ticked = true
+                break
+            }
+        }
+        if already_ticked { continue }
         let call_id = m.fns[fi].next_val
         m.fns[fi].next_val = call_id + 1
         m.fns[fi].insts.push(IrInst {
@@ -1858,7 +1977,7 @@ fn compile_file_ex(
     let input = eff_input
     let output = win_long_path(output_in.copy())
     let is_exe_mode = do_write and not show_ir and not opts.target_wasm and not (opts.is_cdylib or opts.is_lib or opts.is_plugin or opts.is_staticlib)
-    let base_mode = if test_mode { String("test") } else if opts.is_cdylib { String("cdylib") } else if opts.is_staticlib { String("staticlib") } else if opts.is_plugin { String("plugin") } else if opts.is_lib { String("lib") } else { String("exe") }
+    let base_mode = if not do_write { String("check") } else if test_mode { String("test") } else if opts.is_cdylib { String("cdylib") } else if opts.is_staticlib { String("staticlib") } else if opts.is_plugin { String("plugin") } else if opts.is_lib { String("lib") } else { String("exe") }
     let mode_tag = if extra_mode.is_empty() { base_mode } else { "{base_mode}|{extra_mode}" }
     let ckey = CacheKeyInput {
         entry_file: input_in.copy(),
@@ -1924,7 +2043,7 @@ fn compile_file_ex(
     var c_extra_deps: List<String> = []
     var cdll_job = CDllJob { c_sources: [], c_flags: [], extra_files: [], dll_path: String(), target: target, target_tag: target_tag_str(ct), ok: true }
     var cdll_handle: i64 = 0
-    if do_write and not opts.target_wasm and not (opts.is_cdylib or opts.is_lib or opts.is_plugin or opts.is_staticlib) and match ct { WinX64 | LinuxX64 => true, _ => false } {
+    if do_write and not opts.target_wasm and not opts.is_staticlib and match ct { WinX64 | LinuxX64 => true, _ => false } {
         let c_sources = find_c_sources(input_in.copy())
         if c_sources.len() > 0 {
             let c_flags = find_c_build_flags(input_in.copy(), target)
@@ -1951,6 +2070,13 @@ fn compile_file_ex(
         }
     }
 
+    // Launch git build_info probe asynchronously right at t0 when entry imports std.build_info (0.0ms in opt: on Calcite!)
+    var bi_job = BuildInfoJob { input: input_in.copy(), is_release: is_release, payload: String(), state: String(), done: false }
+    var bi_handle: i64 = 0
+    if do_write and not opts.target_wasm and src.contains("std.build_info") and not (input_in.ends_with("calxc/src/main.calx") or input_in.ends_with("calxc\\src\\main.calx")) {
+        bi_handle = __calxc_spawn_buildinfo(buildinfo_worker, mut bi_job)
+    }
+
     let timings_detail = (variable("CALX_TIMINGS_DETAIL") ?? String()) == "1"
     if timings_detail and cache_enabled() {
         clear_check_incr_manifests()
@@ -1966,6 +2092,19 @@ fn compile_file_ex(
     if inject_std_panic {
         lower_src = "{src}\nimport std.panic\n"
     }
+    let mut_need_attr_iso = os() == "windows" and src.contains("@") and not input_in.ends_with("___calxc_attr_run.calx") and cache_enabled()
+    var attr_tmp_dir = String()
+    var saved_env_tmp = String()
+    var saved_env_temp = String()
+    if mut_need_attr_iso {
+        saved_env_tmp = variable("TMP") ?? String()
+        saved_env_temp = variable("TEMP") ?? String()
+        let ah = hex64(hash_str_64("{output_in}|{input_in}|{unsafe { cx_clock_unix_ms() }}"))
+        attr_tmp_dir = path.join(path.join(cache_dir(), String("attr_tmp")), "a_{ah}")
+        ensure_parent_dir(path.join(attr_tmp_dir.copy(), String("x")))
+        set_proc_env_var(String("TMP"), attr_tmp_dir.copy())
+        set_proc_env_var(String("TEMP"), attr_tmp_dir.copy())
+    }
     let (mod_in0, diags0) = lower_program_opts(shadow_map.lower_input.copy(), lower_src, test_mode, lower_opts.copy())
     var mod = mod_in0
     var diags = diags0
@@ -1973,6 +2112,11 @@ fn compile_file_ex(
         let (mod_fb, diags_fb) = lower_program_opts(shadow_map.lower_input.copy(), src.copy(), test_mode, lower_opts)
         mod = mod_fb
         diags = diags_fb
+    }
+    if mut_need_attr_iso {
+        set_proc_env_var(String("TMP"), saved_env_tmp)
+        set_proc_env_var(String("TEMP"), saved_env_temp)
+        match remove_dir_all(win_long_path(attr_tmp_dir)) { ok => {}, err(_) => {} }
     }
     remap_shadow_dep_files(mut mod.dep_files, shadow_map)
     if not junction_dir.is_empty() {
@@ -1995,6 +2139,7 @@ fn compile_file_ex(
     }
     if diags.len() > 0 {
         if cdll_handle != 0 { __calxc_join(cdll_handle) }
+        if bi_handle != 0 { __calxc_join(bi_handle) }
         print_diags_resolved(input_in.copy(), src, diags)
         return CompileStats { ok: false, cache_hit: false, front_ms: t1.secs_since(t0) * 1000.0, opt_ms: 0.0, codegen_ms: 0.0, emit_ms: 0.0, total_ms: t1.secs_since(t0) * 1000.0, out_bytes: 0 }
     }
@@ -2002,12 +2147,14 @@ fn compile_file_ex(
     if mod.fns.len() < 4000 and mod.dep_files.len() > 0 {
         if not check_imported_call_arities(input_in.copy(), src.copy(), mod.dep_files.copy()) {
             if cdll_handle != 0 { __calxc_join(cdll_handle) }
+            if bi_handle != 0 { __calxc_join(bi_handle) }
             return CompileStats { ok: false, cache_hit: false, front_ms: t1.secs_since(t0) * 1000.0, opt_ms: 0.0, codegen_ms: 0.0, emit_ms: 0.0, total_ms: t1.secs_since(t0) * 1000.0, out_bytes: 0 }
         }
     }
     if not do_write and src.len() > 65536 and mod.dep_files.len() <= 2 {
         if not check_unused_private_fns_single(input_in.copy(), src.copy()) {
             if cdll_handle != 0 { __calxc_join(cdll_handle) }
+            if bi_handle != 0 { __calxc_join(bi_handle) }
             return CompileStats { ok: false, cache_hit: false, front_ms: t1.secs_since(t0) * 1000.0, opt_ms: 0.0, codegen_ms: 0.0, emit_ms: 0.0, total_ms: t1.secs_since(t0) * 1000.0, out_bytes: 0 }
         }
     }
@@ -2057,8 +2204,16 @@ fn compile_file_ex(
     }
     var used_bi = false
     var bi_state_val = String()
+    if bi_handle != 0 {
+        __calxc_join(bi_handle)
+        bi_handle = 0
+    }
     if imports_build_info {
-        let (ubi, bs) = patch_build_info_ir(mut mod, input_in.copy(), is_release, false)
+        let (ubi, bs) = if bi_job.done {
+            patch_build_info_ir_precomputed(mut mod, input_in.copy(), bi_job.payload.copy(), bi_job.state.copy())
+        } else {
+            patch_build_info_ir(mut mod, input_in.copy(), is_release, false)
+        }
         used_bi = ubi
         bi_state_val = bs
     }
@@ -2122,11 +2277,6 @@ fn compile_file_ex(
             }
         }
         if called_ext.len() > 0 and c_sources_keep.len() == 0 {
-            if found_lib_paths.len() == 0 {
-                if cdll_handle != 0 { __calxc_join(cdll_handle) }
-                eprintln("calx: linking failed: unresolved external symbol `{called_ext[0]}`")
-                return empty_stats(false)
-            }
             for ei in 0usize..called_ext.len() {
                 let sym = called_ext[ei].copy()
                 var sym_found = false
@@ -2136,6 +2286,9 @@ fn compile_file_ex(
                         unsafe { cl.close() }
                     }
                     if sym_found { break }
+                }
+                if not sym_found and is_resolvable_system_sym(sym.copy(), target) {
+                    sym_found = true
                 }
                 if not sym_found {
                     if cdll_handle != 0 { __calxc_join(cdll_handle) }
@@ -2217,7 +2370,14 @@ fn compile_file_ex(
         if on_load_fn >= 0 and usize.wrap(on_load_fn) < mod.fns.len() {
             on_load_name = strip_mod_prefix(mod.fns[usize.wrap(on_load_fn)].name.copy())
         }
-        let patched_lib = patch_lib_runtime_ir(mut mod, mut exports, mut on_load_fn, on_load_name.copy(), input_in.copy(), output_in.copy(), opts, target, src.copy())
+        if cdll_handle != 0 {
+            __calxc_join(cdll_handle)
+            cdll_handle = 0
+            if not cdll_job.ok { return empty_stats(false) }
+        } else if not c_dll_name.is_empty() and not cdll_job.ok {
+            return empty_stats(false)
+        }
+        let patched_lib = patch_lib_runtime_ir(mut mod, mut exports, mut on_load_fn, on_load_name.copy(), input_in.copy(), output_in.copy(), opts, target, src.copy(), c_dll_name.copy(), c_dll_path.copy(), is_release)
         let lib_img = compile_x64_lib(mut mod, target, exports, on_load_fn)
         let t3 = unsafe { Instant.now() }
         let (hdr_stem, hdr_path) = header_stem_and_path(output.copy())
@@ -2624,6 +2784,17 @@ fn set_env_var_fallback(k: String, v: String) {
     _ = unsafe { _putenv(pair.as_ptr()) }
 }
 
+fn set_proc_env_var(k: String, v: String) {
+    set_env_var_fallback(k.copy(), v.copy())
+    if os() == "windows" {
+        if let ok(k32) = unsafe { CLibrary.open(String("kernel32.dll")) } {
+            let sev = unsafe { k32.symbol(String("SetEnvironmentVariableA")).to_fn<extern "C" fn(*const u8, *const u8) -> i32>() }
+            _ = unsafe { sev(k.as_ptr(), v.as_ptr()) }
+            unsafe { k32.close() }
+        }
+    }
+}
+
 fn c_rename_file(src: String, dst: String) -> bool {
     if unsafe { cx_fs_rename(src.as_ptr(), src.len(), dst.as_ptr(), dst.len(), 0u32) } != 0 {
         return true
@@ -2959,25 +3130,9 @@ fn run_child_program(exe_path: String, run_args: List<String>, script_abs: Strin
     }
     if os() == "windows" {
         if let cc_env = variable("CALX_CC") {
-            if let cc_dir = path.parent_dir(cc_env) {
-                if not cc_dir.is_empty() {
-                    prepend_dirs.push(cc_dir.copy())
-                    let lld_gnu = path.join(cc_dir.copy(), String("ld.lld.exe"))
-                    let lld_lnk = path.join(cc_dir.copy(), String("lld-link.exe"))
-                    if is_file(win_long_path(lld_gnu.copy())) and not is_file(win_long_path(lld_lnk)) {
-                        let tbin = path.join(cache_dir(), String("toolbin"))
-                        let shim_lld = path.join(tbin.copy(), String("lld-link.exe"))
-                        if not is_file(win_long_path(shim_lld.copy())) {
-                            ensure_parent_dir(shim_lld.copy())
-                            let src_w = lld_gnu.replace("/", "\\")
-                            let dst_w = shim_lld.replace("/", "\\")
-                            let (_, _) = win_cmd("mklink /H \"{dst_w}\" \"{src_w}\" >nul 2>nul")
-                        }
-                        if is_file(win_long_path(shim_lld)) {
-                            prepend_dirs.push(tbin)
-                        }
-                    }
-                }
+            let extra_cc = ensure_clang_toolbin_path(cc_env)
+            if not extra_cc.is_empty() {
+                prepend_dirs.push(extra_cc)
             }
         }
     }
@@ -2999,13 +3154,16 @@ fn run_child_program(exe_path: String, run_args: List<String>, script_abs: Strin
             env_v.push(final_v)
         }
     }
-    let (ok_rt, code_rt, _, _) = rt_spawn_and_wait(exe_path.copy(), run_args.copy(), String(), env_k, env_v, [], false)
+    let (ok_rt, code_rt, _, _) = rt_spawn_and_wait(exe_path.copy(), run_args.copy(), String(), env_k.copy(), env_v.copy(), [], false)
     if ok_rt {
         return code_rt
     }
     if not self_abs.is_empty() { set_env_var_fallback(String("CALX"), self_abs) }
     if not script_abs.is_empty() { set_env_var_fallback(String("CALX_SCRIPT"), script_abs) }
     var proc = Command.new(exe_path.copy())
+    for ei in 0usize..env_k.len() {
+        proc = proc.env(env_k[ei].copy(), env_v[ei].copy())
+    }
     for ri in 0usize..run_args.len() {
         proc = proc.arg(run_args[ri].copy())
     }
@@ -3321,6 +3479,35 @@ fn ir_dlsym_win(m: mut IrModule, f: mut IrFn, blk: i32, dll: String, sym: String
     return emit_inst(mut f, blk, IrOp.DlSym, IrType.Ptr, h, n_s, -1, 0, 0, 0.0, [])
 }
 
+fn find_rt_dll_path_for_ir() -> String {
+    let self_exe = started_as()
+    if let pd = path.parent_dir(self_exe) {
+        let cand = path.join(pd, String("calx_rt.dll"))
+        if is_file(win_long_path(cand.copy())) { return cand }
+    }
+    if is_file(String("build\\calxc\\calx_rt.dll")) {
+        return make_abs_norm_path(String("build\\calxc\\calx_rt.dll")).replace("/", "\\")
+    }
+    if let up = variable("USERPROFILE") {
+        let cand = path.join(up, String(".calx\\runtime\\calx_rt.dll"))
+        if is_file(win_long_path(cand.copy())) { return cand }
+    }
+    return String("calx_rt.dll")
+}
+
+fn ir_dlsym_rt(m: mut IrModule, f: mut IrFn, blk: i32, sym: String) -> i32 {
+    let rt_dlsym = find_ir_fn_by_name(m, String("__calx_rt_dlsym"))
+    if rt_dlsym >= 0 and m.fns[usize.wrap(rt_dlsym)].blocks.len() > 0 {
+        let s = emit_inst(mut f, blk, IrOp.ConstStr, IrType.Str, -1, -1, -1, i64(intern_str(mut m, sym.copy())), 0, 0.0, [])
+        return emit_inst(mut f, blk, IrOp.Call, IrType.I64, -1, -1, -1, i64(rt_dlsym), 0, 0.0, [s])
+    }
+    let fb1_sid = intern_str(mut m, find_rt_dll_path_for_ir())
+    let fb2_sid = intern_str(mut m, String("build\\calxc\\calx_rt.dll"))
+    let lib_h = emit_inst(mut f, blk, IrOp.DlOpen, IrType.Ptr, -1, -1, -1, 1 + i64(fb1_sid), i64(fb2_sid), 0.0, [])
+    let sym_sid = intern_str(mut m, sym.copy())
+    return emit_inst(mut f, blk, IrOp.DlSym, IrType.I64, lib_h, -1, -1, 1 + i64(sym_sid), 0, 0.0, [])
+}
+
 fn extract_export_c_on_panic(src: String) -> Map<String, i64> {
     var out = Map<String, i64>()
     let lines = split_lines_norm(src)
@@ -3440,6 +3627,71 @@ fn ensure_iso_tls_idx_in_mod(m: mut IrModule) -> i32 {
     return fidx
 }
 
+fn ensure_iso_tls_get_in_mod(m: mut IrModule) -> i32 {
+    let existing = find_ir_fn_by_name(m, String("__calx_iso_tls_get"))
+    if existing >= 0 and m.fns[usize.wrap(existing)].blocks.len() > 0 { return existing }
+    let tls_fi = ensure_iso_tls_idx_in_mod(mut m)
+    let fidx = if existing >= 0 { existing } else { i32.wrap(m.fns.len()) }
+    var f = new_fn(String("__calx_iso_tls_get"), [], IrType.Ptr)
+    let entry = new_block(mut f, String("entry"))
+    let z0 = emit_inst(mut f, entry, IrOp.ConstInt, IrType.I64, -1, -1, -1, 0, 0, 0.0, [])
+    let fp_fl = ir_dlsym_rt(mut m, mut f, entry, String("cx_fuel_left"))
+    let has_fl = emit_inst(mut f, entry, IrOp.CmpNe, IrType.Bool, fp_fl, z0, -1, 0, 0, 0.0, [])
+    let b_fast = new_block(mut f, String("tg.f"))
+    let b_slow = new_block(mut f, String("tg.s"))
+    let b_ok = new_block(mut f, String("tg.ok"))
+    let b_new = new_block(mut f, String("tg.new"))
+    let b_stf = new_block(mut f, String("tg.stf"))
+    let b_sts = new_block(mut f, String("tg.sts"))
+    let b_ret = new_block(mut f, String("tg.ret"))
+    let cur_sl = emit_inst(mut f, entry, IrOp.Alloca, IrType.Ptr, -1, -1, -1, 8, 0, 0.0, [])
+    let idx_sl = emit_inst(mut f, entry, IrOp.Alloca, IrType.Ptr, -1, -1, -1, 8, 0, 0.0, [])
+    emit_void(mut f, entry, IrOp.Store, cur_sl, z0, -1, 0, 0, [])
+    emit_void(mut f, entry, IrOp.CondBr, has_fl, -1, -1, i64(b_fast), i64(b_slow), [])
+    let fv = emit_inst(mut f, b_fast, IrOp.CallIndirect, IrType.I64, fp_fl, -1, -1, 1, 0, 0.0, [])
+    let fg0 = emit_inst(mut f, b_fast, IrOp.CmpGt, IrType.Bool, fv, z0, -1, 0, 0, 0.0, [])
+    emit_void(mut f, b_fast, IrOp.Store, cur_sl, fv, -1, 0, 0, [])
+    emit_void(mut f, b_fast, IrOp.CondBr, fg0, -1, -1, i64(b_ok), i64(b_new), [])
+    let idx = emit_inst(mut f, b_slow, IrOp.Call, IrType.I64, -1, -1, -1, i64(tls_fi), 0, 0.0, [])
+    emit_void(mut f, b_slow, IrOp.Store, idx_sl, idx, -1, 0, 0, [])
+    let fp_get = ir_dlsym_win(mut m, mut f, b_slow, String("kernel32.dll"), String("TlsGetValue"))
+    let cur = emit_inst(mut f, b_slow, IrOp.CallIndirect, IrType.Ptr, fp_get, -1, -1, 1, 0, 0.0, [idx])
+    emit_void(mut f, b_slow, IrOp.Store, cur_sl, cur, -1, 0, 0, [])
+    let has_c = emit_inst(mut f, b_slow, IrOp.CmpNe, IrType.Bool, cur, z0, -1, 0, 0, 0.0, [])
+    emit_void(mut f, b_slow, IrOp.CondBr, has_c, -1, -1, i64(b_ok), i64(b_new), [])
+    let ret_ok = emit_inst(mut f, b_ok, IrOp.Load, IrType.Ptr, cur_sl, -1, -1, 0, 0, 0.0, [])
+    emit_void(mut f, b_ok, IrOp.Ret, ret_ok, -1, -1, 0, 0, [])
+    let c128 = emit_inst(mut f, b_new, IrOp.ConstInt, IrType.I64, -1, -1, -1, 128, 0, 0.0, [])
+    let c2048 = emit_inst(mut f, b_new, IrOp.ConstInt, IrType.I64, -1, -1, -1, 2048, 0, 0.0, [])
+    let st = emit_inst(mut f, b_new, IrOp.HeapAlloc, IrType.Ptr, c128, -1, -1, 0, 0, 0.0, [])
+    let tbuf = emit_inst(mut f, b_new, IrOp.HeapAlloc, IrType.Ptr, c2048, -1, -1, 0, 0, 0.0, [])
+    let cmax = emit_inst(mut f, b_new, IrOp.ConstInt, IrType.I64, -1, -1, -1, 9223372036854775807, 0, 0.0, [])
+    let cm1 = emit_inst(mut f, b_new, IrOp.ConstInt, IrType.I64, -1, -1, -1, -1, 0, 0.0, [])
+    emit_void(mut f, b_new, IrOp.Store, st, z0, -1, 0, 0, [])
+    emit_void(mut f, b_new, IrOp.Store, st, cmax, -1, 8, 0, [])
+    emit_void(mut f, b_new, IrOp.Store, st, cm1, -1, 16, 0, [])
+    emit_void(mut f, b_new, IrOp.Store, st, cmax, -1, 24, 0, [])
+    emit_void(mut f, b_new, IrOp.Store, st, z0, -1, 32, 0, [])
+    emit_void(mut f, b_new, IrOp.Store, st, z0, -1, 40, 0, [])
+    emit_void(mut f, b_new, IrOp.Store, st, z0, -1, 48, 0, [])
+    emit_void(mut f, b_new, IrOp.Store, st, z0, -1, 56, 0, [])
+    emit_void(mut f, b_new, IrOp.Store, st, tbuf, -1, 64, 0, [])
+    emit_void(mut f, b_new, IrOp.Store, st, z0, -1, 72, 0, [])
+    emit_void(mut f, b_new, IrOp.Store, st, z0, -1, 80, 0, [])
+    emit_void(mut f, b_new, IrOp.Store, st, z0, -1, 88, 0, [])
+    emit_void(mut f, b_new, IrOp.CondBr, has_fl, -1, -1, i64(b_stf), i64(b_sts), [])
+    let fp_fs = ir_dlsym_rt(mut m, mut f, b_stf, String("cx_fuel_set"))
+    emit_void(mut f, b_stf, IrOp.CallIndirect, fp_fs, -1, -1, 1, 0, [st])
+    emit_void(mut f, b_stf, IrOp.Br, -1, -1, -1, i64(b_ret), 0, [])
+    let idx_r = emit_inst(mut f, b_sts, IrOp.Load, IrType.I64, idx_sl, -1, -1, 0, 0, 0.0, [])
+    let fp_set = ir_dlsym_win(mut m, mut f, b_sts, String("kernel32.dll"), String("TlsSetValue"))
+    emit_void(mut f, b_sts, IrOp.CallIndirect, fp_set, -1, -1, 1, 0, [idx_r, st])
+    emit_void(mut f, b_sts, IrOp.Br, -1, -1, -1, i64(b_ret), 0, [])
+    emit_void(mut f, b_ret, IrOp.Ret, st, -1, -1, 0, 0, [])
+    if existing >= 0 { m.fns[usize.wrap(fidx)] = f } else { m.fns.push(f) }
+    return fidx
+}
+
 fn emit_lib_state_fn(m: mut IrModule, env_key: String) -> i32 {
     let fidx = i32.wrap(m.fns.len())
     var f = new_fn(String("__calx_lib_state"), [], IrType.Ptr)
@@ -3524,9 +3776,12 @@ fn emit_lib_record_panic_fn(m: mut IrModule, uses_globals: bool) -> i32 {
     let frame = emit_inst(mut f, entry, IrOp.Param, IrType.Ptr, -1, -1, -1, 1, 0, 0.0, [])
     let fn_s = emit_inst(mut f, entry, IrOp.Param, IrType.Str, -1, -1, -1, 2, 0, 0.0, [])
     let pobj = emit_inst(mut f, entry, IrOp.Load, IrType.Ptr, frame, -1, -1, 8, 0, 0.0, [])
-    let msg_s = emit_inst(mut f, entry, IrOp.Load, IrType.Str, pobj, -1, -1, 24, 0, 0.0, [])
-    let loc_s = emit_inst(mut f, entry, IrOp.Load, IrType.Str, pobj, -1, -1, 32, 0, 0.0, [])
-    let tr_s = emit_inst(mut f, entry, IrOp.Load, IrType.Str, pobj, -1, -1, 40, 0, 0.0, [])
+    let z_idx = emit_inst(mut f, entry, IrOp.ConstInt, IrType.I64, -1, -1, -1, 0, 0, 0.0, [])
+    let o_idx = emit_inst(mut f, entry, IrOp.ConstInt, IrType.I64, -1, -1, -1, 1, 0, 0.0, [])
+    let t_idx = emit_inst(mut f, entry, IrOp.ConstInt, IrType.I64, -1, -1, -1, 2, 0, 0.0, [])
+    let msg_s = emit_inst(mut f, entry, IrOp.ListGetUnchecked, IrType.Str, pobj, z_idx, -1, 0, 0, 0.0, [])
+    let loc_s = emit_inst(mut f, entry, IrOp.ListGetUnchecked, IrType.Str, pobj, o_idx, -1, 0, 0, 0.0, [])
+    let tr_s = emit_inst(mut f, entry, IrOp.ListGetUnchecked, IrType.Str, pobj, t_idx, -1, 0, 0, 0.0, [])
     let msg_c = emit_inst(mut f, entry, IrOp.Load, IrType.Ptr, msg_s, -1, -1, 0, 0, 0.0, [])
     let loc_c = emit_inst(mut f, entry, IrOp.Load, IrType.Ptr, loc_s, -1, -1, 0, 0, 0.0, [])
     let tr_c = emit_inst(mut f, entry, IrOp.Load, IrType.Ptr, tr_s, -1, -1, 0, 0, 0.0, [])
@@ -3542,7 +3797,7 @@ fn emit_lib_record_panic_fn(m: mut IrModule, uses_globals: bool) -> i32 {
     let p_ptr = emit_inst(mut f, entry, IrOp.Add, IrType.Ptr, st, c48, -1, 0, 0, 0.0, [])
     emit_void(mut f, entry, IrOp.Store, st, p_ptr, -1, 8, 0, [])
     if uses_globals {
-        let fp_gc = ir_dlsym_win(mut m, mut f, entry, String("calx_rt.dll"), String("cx_globals_closed"))
+        let fp_gc = ir_dlsym_rt(mut m, mut f, entry, String("cx_globals_closed"))
         let z_g = emit_inst(mut f, entry, IrOp.ConstInt, IrType.I64, -1, -1, -1, 0, 0, 0.0, [])
         let has_gc = emit_inst(mut f, entry, IrOp.CmpNe, IrType.Bool, fp_gc, z_g, -1, 0, 0, 0.0, [])
         let b_gc = new_block(mut f, String("rp.gc"))
@@ -3608,110 +3863,229 @@ fn emit_ret_fallback(f: mut IrFn, blk: i32, ret_ty: IrType, op_val: i64) {
     }
 }
 
-fn patch_lib_runtime_ir(
-    m: mut IrModule,
-    exports: mut List<ExportEntry>,
-    on_load_fn: mut i32,
-    on_load_name: String,
-    input_in: String,
-    output_in: String,
-    opts: CheckOpts,
-    target: TargetOs,
-    src: String,
-) -> bool {
-    if not (opts.is_cdylib or opts.is_staticlib or opts.is_plugin) { return false }
-    if match target { Windows => false, Linux => true } { return false }
-
-    let on_panic_map = extract_export_c_on_panic(src.copy())
-    let uses_globals = mod_uses_global_cell(m)
-    let tls_fi = ensure_iso_tls_idx_in_mod(mut m)
-    let env_key = "__CX_LS_{hex64(hash_str_64("{make_abs_norm_path(output_in.copy())}|{make_abs_norm_path(input_in.copy())}"))}"
-    let st_fi = emit_lib_state_fn(mut m, env_key)
-    let rp_fi = emit_lib_record_panic_fn(mut m, uses_globals)
-
-    // 1. Wrap @on_load trampoline (runs at most once, catches panics!)
-    if on_load_fn >= 0 and usize.wrap(on_load_fn) < m.fns.len() {
-        let orig_ol = on_load_fn
-        let ol_idx = i32.wrap(m.fns.len())
-        var f = new_fn(String("__calx_on_load_tramp"), [], IrType.Void)
-        let entry = new_block(mut f, String("entry"))
-        let st = emit_inst(mut f, entry, IrOp.Call, IrType.Ptr, -1, -1, -1, i64(st_fi), 0, 0.0, [])
-        let z0 = emit_inst(mut f, entry, IrOp.ConstInt, IrType.I64, -1, -1, -1, 0, 0, 0.0, [])
-        let c1 = emit_inst(mut f, entry, IrOp.ConstInt, IrType.I64, -1, -1, -1, 1, 0, 0.0, [])
-        let ran = emit_inst(mut f, entry, IrOp.Load, IrType.I64, st, -1, -1, 32, 0, 0.0, [])
-        let already = emit_inst(mut f, entry, IrOp.CmpNe, IrType.Bool, ran, z0, -1, 0, 0, 0.0, [])
-        let b_done = new_block(mut f, String("ol.done"))
-        let b_run = new_block(mut f, String("ol.run"))
-        emit_void(mut f, entry, IrOp.CondBr, already, -1, -1, i64(b_done), i64(b_run), [])
-        emit_void(mut f, b_done, IrOp.Ret, -1, -1, -1, 0, 0, [])
-
-        emit_void(mut f, b_run, IrOp.Store, st, c1, -1, 32, 0, [])
-        emit_void(mut f, b_run, IrOp.Store, st, c1, -1, 0, 0, [])
-        emit_void(mut f, b_run, IrOp.Store, st, z0, -1, 8, 0, [])
-        let st_sl = emit_inst(mut f, b_run, IrOp.Alloca, IrType.Ptr, -1, -1, -1, 8, 0, 0.0, [])
-        let fr_sl = emit_inst(mut f, b_run, IrOp.Alloca, IrType.Ptr, -1, -1, -1, 8, 0, 0.0, [])
-        let ti_sl = emit_inst(mut f, b_run, IrOp.Alloca, IrType.Ptr, -1, -1, -1, 8, 0, 0.0, [])
-        let pr_sl = emit_inst(mut f, b_run, IrOp.Alloca, IrType.Ptr, -1, -1, -1, 8, 0, 0.0, [])
-        let c64_ol = emit_inst(mut f, b_run, IrOp.ConstInt, IrType.I64, -1, -1, -1, 64, 0, 0.0, [])
-        let frame = emit_inst(mut f, b_run, IrOp.HeapAlloc, IrType.Ptr, c64_ol, -1, -1, 0, 0, 0.0, [])
-        let c528_ol = emit_inst(mut f, b_run, IrOp.ConstInt, IrType.I64, -1, -1, -1, 528, 0, 0.0, [])
-        let jbuf_raw = emit_inst(mut f, b_run, IrOp.HeapAlloc, IrType.Ptr, c528_ol, -1, -1, 0, 0, 0.0, [])
-        let c15_a = emit_inst(mut f, b_run, IrOp.ConstInt, IrType.I64, -1, -1, -1, 15, 0, 0.0, [])
-        let cm16_a = emit_inst(mut f, b_run, IrOp.ConstInt, IrType.I64, -1, -1, -1, -16, 0, 0.0, [])
-        let jbuf_p = emit_inst(mut f, b_run, IrOp.Add, IrType.Ptr, jbuf_raw, c15_a, -1, 0, 0, 0.0, [])
-        let jbuf = emit_inst(mut f, b_run, IrOp.And, IrType.Ptr, jbuf_p, cm16_a, -1, 0, 0, 0.0, [])
-        let tidx = emit_inst(mut f, b_run, IrOp.Call, IrType.I64, -1, -1, -1, i64(tls_fi), 0, 0.0, [])
-        let fp_tget = ir_dlsym_win(mut m, mut f, b_run, String("kernel32.dll"), String("TlsGetValue"))
-        let prev = emit_inst(mut f, b_run, IrOp.CallIndirect, IrType.Ptr, fp_tget, -1, -1, 1, 0, 0.0, [tidx])
-        emit_void(mut f, b_run, IrOp.Store, frame, prev, -1, 0, 0, [])
-        emit_void(mut f, b_run, IrOp.Store, frame, jbuf, -1, 16, 0, [])
-        emit_void(mut f, b_run, IrOp.Store, frame, tidx, -1, 40, 0, [])
-        emit_void(mut f, b_run, IrOp.Store, st_sl, st, -1, 0, 0, [])
-        emit_void(mut f, b_run, IrOp.Store, fr_sl, frame, -1, 0, 0, [])
-        emit_void(mut f, b_run, IrOp.Store, ti_sl, tidx, -1, 0, 0, [])
-        emit_void(mut f, b_run, IrOp.Store, pr_sl, prev, -1, 0, 0, [])
-        let fp_tset = ir_dlsym_win(mut m, mut f, b_run, String("kernel32.dll"), String("TlsSetValue"))
-        emit_void(mut f, b_run, IrOp.CallIndirect, fp_tset, -1, -1, 1, 0, [tidx, frame])
-        let fp_sj = ir_dlsym_win(mut m, mut f, b_run, String("msvcrt.dll"), String("_setjmp"))
-        let sj_r = emit_inst(mut f, b_run, IrOp.CallIndirect, IrType.I64, fp_sj, -1, -1, 1, 0, 0.0, [jbuf, z0])
-        let m32 = emit_inst(mut f, b_run, IrOp.ConstInt, IrType.I64, -1, -1, -1, 0xFFFFFFFF, 0, 0.0, [])
-        let sj32 = emit_inst(mut f, b_run, IrOp.And, IrType.I64, sj_r, m32, -1, 0, 0, 0.0, [])
-        let caught = emit_inst(mut f, b_run, IrOp.CmpNe, IrType.Bool, sj32, z0, -1, 0, 0, 0.0, [])
-        let b_pan = new_block(mut f, String("ol.pan"))
-        let b_go = new_block(mut f, String("ol.go"))
-        emit_void(mut f, b_run, IrOp.CondBr, caught, -1, -1, i64(b_pan), i64(b_go), [])
-
-        // Normal path
-        emit_void(mut f, b_go, IrOp.Call, -1, -1, -1, i64(orig_ol), 0, [])
-        let ti1 = emit_inst(mut f, b_go, IrOp.Load, IrType.I64, ti_sl, -1, -1, 0, 0, 0.0, [])
-        let pr1 = emit_inst(mut f, b_go, IrOp.Load, IrType.Ptr, pr_sl, -1, -1, 0, 0, 0.0, [])
-        let fp_ts1 = ir_dlsym_win(mut m, mut f, b_go, String("kernel32.dll"), String("TlsSetValue"))
-        emit_void(mut f, b_go, IrOp.CallIndirect, fp_ts1, -1, -1, 1, 0, [ti1, pr1])
-        emit_void(mut f, b_go, IrOp.Ret, -1, -1, -1, 0, 0, [])
-
-        // Panic path
-        let ti2 = emit_inst(mut f, b_pan, IrOp.Load, IrType.I64, ti_sl, -1, -1, 0, 0, 0.0, [])
-        let pr2 = emit_inst(mut f, b_pan, IrOp.Load, IrType.Ptr, pr_sl, -1, -1, 0, 0, 0.0, [])
-        let fp_ts2 = ir_dlsym_win(mut m, mut f, b_pan, String("kernel32.dll"), String("TlsSetValue"))
-        emit_void(mut f, b_pan, IrOp.CallIndirect, fp_ts2, -1, -1, 1, 0, [ti2, pr2])
-        let st2 = emit_inst(mut f, b_pan, IrOp.Load, IrType.Ptr, st_sl, -1, -1, 0, 0, 0.0, [])
-        let fr2 = emit_inst(mut f, b_pan, IrOp.Load, IrType.Ptr, fr_sl, -1, -1, 0, 0, 0.0, [])
-        let fn_nm = emit_inst(mut f, b_pan, IrOp.ConstStr, IrType.Str, -1, -1, -1, i64(intern_str(mut m, on_load_name.copy())), 0, 0.0, [])
-        emit_void(mut f, b_pan, IrOp.Call, -1, -1, -1, i64(rp_fi), 0, [st2, fr2, fn_nm])
-        emit_void(mut f, b_pan, IrOp.Ret, -1, -1, -1, 0, 0, [])
-
-        m.fns.push(f)
-        on_load_fn = ol_idx
+fn patch_lib_cdll_syms(m: mut IrModule, c_dll_name: String, c_dll_path: String) {
+    if c_dll_name.is_empty() or c_dll_path.is_empty() or not is_file(win_long_path(c_dll_path.copy())) { return }
+    if let ok(c_cl) = unsafe { CLibrary.open(c_dll_path.copy()) } {
+        let cdll_sid = intern_str(mut m, c_dll_name.copy())
+        let cdll_abs_sid = intern_str(mut m, c_dll_path.copy())
+        for fi in 0usize..m.fns.len() {
+            if m.fns[fi].name.starts_with("__calx_") { continue }
+            let ins_n = m.fns[fi].insts.len()
+            for ii in 0usize..ins_n {
+                if match m.fns[fi].insts[ii].op { DlSym => true, _ => false } and m.fns[fi].insts[ii].imm > 0 {
+                    let sidx = usize.wrap(m.fns[fi].insts[ii].imm - 1)
+                    if sidx < m.strings.len() and c_cl.has(m.strings[sidx].copy()) {
+                        let lib_id = m.fns[fi].insts[ii].a
+                        if lib_id >= 0 and usize.wrap(lib_id) < m.fns[fi].insts.len() {
+                            if match m.fns[fi].insts[usize.wrap(lib_id)].op { DlOpen => true, _ => false } {
+                                m.fns[fi].insts[usize.wrap(lib_id)].imm = 1 + i64(cdll_sid)
+                                m.fns[fi].insts[usize.wrap(lib_id)].imm2 = i64(cdll_abs_sid)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        unsafe { c_cl.close() }
     }
+}
 
-    // 1b. Synthesize 1-instruction no-op thread function to activate x64.calx's DATA_MT_ACTIVE=1 on calx_init
-    let noop_th_idx = i32.wrap(m.fns.len())
-    var f_nt = new_fn(String("__calx_lib_mt_noop"), [IrType.Ptr], IrType.Void)
-    let b_nt = new_block(mut f_nt, String("entry"))
-    emit_void(mut f_nt, b_nt, IrOp.Ret, -1, -1, -1, 0, 0, [])
-    m.fns.push(f_nt)
+fn patch_lib_on_load_buffering(m: mut IrModule) {
+    let out_str_fi = i32.wrap(m.fns.len())
+    var f_os = new_fn(String("__calx_lib_out_str"), [IrType.Str], IrType.Void)
+    let b_os = new_block(mut f_os, String("entry"))
+    let ps = emit_inst(mut f_os, b_os, IrOp.Param, IrType.Str, -1, -1, -1, 0, 0, 0.0, [])
+    let pp = emit_inst(mut f_os, b_os, IrOp.Load, IrType.Ptr, ps, -1, -1, 0, 0, 0.0, [])
+    let pl = emit_inst(mut f_os, b_os, IrOp.StrLen, IrType.I64, ps, -1, -1, 0, 0, 0.0, [])
+    let fp_ow = ir_dlsym_rt(mut m, mut f_os, b_os, String("cx_out_write"))
+    let z_os = emit_inst(mut f_os, b_os, IrOp.ConstInt, IrType.I64, -1, -1, -1, 0, 0, 0.0, [])
+    let has_ow = emit_inst(mut f_os, b_os, IrOp.CmpNe, IrType.Bool, fp_ow, z_os, -1, 0, 0, 0.0, [])
+    let b_ow1 = new_block(mut f_os, String("os.c"))
+    let b_ow2 = new_block(mut f_os, String("os.fb"))
+    let b_owd = new_block(mut f_os, String("os.dn"))
+    emit_void(mut f_os, b_os, IrOp.CondBr, has_ow, -1, -1, i64(b_ow1), i64(b_ow2), [])
+    emit_void(mut f_os, b_ow1, IrOp.CallIndirect, fp_ow, -1, -1, 1, 0, [pp, pl])
+    emit_void(mut f_os, b_ow1, IrOp.Br, -1, -1, -1, i64(b_owd), 0, [])
+    emit_void(mut f_os, b_ow2, IrOp.PrintStr, ps, -1, -1, 0, 0, [])
+    emit_void(mut f_os, b_ow2, IrOp.Br, -1, -1, -1, i64(b_owd), 0, [])
+    emit_void(mut f_os, b_owd, IrOp.Ret, -1, -1, -1, 0, 0, [])
+    m.fns.push(f_os)
 
-    // 2. Collect user export names before adding lifecycle exports
+    let out_nl_fi = i32.wrap(m.fns.len())
+    var f_on = new_fn(String("__calx_lib_out_nl"), [], IrType.Void)
+    let b_on = new_block(mut f_on, String("entry"))
+    let nls = emit_inst(mut f_on, b_on, IrOp.ConstStr, IrType.Str, -1, -1, -1, i64(intern_str(mut m, String("\n"))), 0, 0.0, [])
+    let nlp = emit_inst(mut f_on, b_on, IrOp.Load, IrType.Ptr, nls, -1, -1, 0, 0, 0.0, [])
+    let c1n = emit_inst(mut f_on, b_on, IrOp.ConstInt, IrType.I64, -1, -1, -1, 1, 0, 0.0, [])
+    let fp_on = ir_dlsym_rt(mut m, mut f_on, b_on, String("cx_out_write"))
+    let z_on = emit_inst(mut f_on, b_on, IrOp.ConstInt, IrType.I64, -1, -1, -1, 0, 0, 0.0, [])
+    let has_on = emit_inst(mut f_on, b_on, IrOp.CmpNe, IrType.Bool, fp_on, z_on, -1, 0, 0, 0.0, [])
+    let b_on1 = new_block(mut f_on, String("on.c"))
+    let b_on2 = new_block(mut f_on, String("on.fb"))
+    let b_ond = new_block(mut f_on, String("on.dn"))
+    emit_void(mut f_on, b_on, IrOp.CondBr, has_on, -1, -1, i64(b_on1), i64(b_on2), [])
+    emit_void(mut f_on, b_on1, IrOp.CallIndirect, fp_on, -1, -1, 1, 0, [nlp, c1n])
+    emit_void(mut f_on, b_on1, IrOp.Br, -1, -1, -1, i64(b_ond), 0, [])
+    emit_void(mut f_on, b_on2, IrOp.PrintNl, -1, -1, -1, 0, 0, [])
+    emit_void(mut f_on, b_on2, IrOp.Br, -1, -1, -1, i64(b_ond), 0, [])
+    emit_void(mut f_on, b_ond, IrOp.Ret, -1, -1, -1, 0, 0, [])
+    m.fns.push(f_on)
+
+    let out_int_fi = i32.wrap(m.fns.len())
+    var f_oi = new_fn(String("__calx_lib_out_int"), [IrType.I64], IrType.Void)
+    let b_oi = new_block(mut f_oi, String("entry"))
+    let pi_v = emit_inst(mut f_oi, b_oi, IrOp.Param, IrType.I64, -1, -1, -1, 0, 0, 0.0, [])
+    let pi_s = emit_inst(mut f_oi, b_oi, IrOp.I64ToStr, IrType.Str, pi_v, -1, -1, 0, 0, 0.0, [])
+    emit_void(mut f_oi, b_oi, IrOp.Call, -1, -1, -1, i64(out_str_fi), 0, [pi_s])
+    emit_void(mut f_oi, b_oi, IrOp.Ret, -1, -1, -1, 0, 0, [])
+    m.fns.push(f_oi)
+
+    let out_bool_fi = i32.wrap(m.fns.len())
+    var f_ob = new_fn(String("__calx_lib_out_bool"), [IrType.Bool], IrType.Void)
+    let b_ob = new_block(mut f_ob, String("entry"))
+    let pb_v = emit_inst(mut f_ob, b_ob, IrOp.Param, IrType.Bool, -1, -1, -1, 0, 0, 0.0, [])
+    let pb_s = emit_inst(mut f_ob, b_ob, IrOp.BoolToStr, IrType.Str, pb_v, -1, -1, 0, 0, 0.0, [])
+    emit_void(mut f_ob, b_ob, IrOp.Call, -1, -1, -1, i64(out_str_fi), 0, [pb_s])
+    emit_void(mut f_ob, b_ob, IrOp.Ret, -1, -1, -1, 0, 0, [])
+    m.fns.push(f_ob)
+
+    let n_user_fns = usize.wrap(out_str_fi)
+    for fi in 0usize..n_user_fns {
+        if m.fns[fi].name.starts_with("__calx_") { continue }
+        for ii in 0usize..m.fns[fi].insts.len() {
+            if match m.fns[fi].insts[ii].op { PrintStr => true, _ => false } {
+                let arg_s = m.fns[fi].insts[ii].a
+                m.fns[fi].insts[ii].op = IrOp.Call
+                m.fns[fi].insts[ii].a = -1
+                m.fns[fi].insts[ii].b = -1
+                m.fns[fi].insts[ii].c_ty = ir_pack_ctd(-1, IrType.Void)
+                m.fns[fi].insts[ii].imm = i64(out_str_fi)
+                m.fns[fi].insts[ii].imm2 = 0
+                m.fns[fi].insts[ii].args = [arg_s]
+            } else if match m.fns[fi].insts[ii].op { PrintInt => true, _ => false } {
+                let arg_i = m.fns[fi].insts[ii].a
+                m.fns[fi].insts[ii].op = IrOp.Call
+                m.fns[fi].insts[ii].a = -1
+                m.fns[fi].insts[ii].b = -1
+                m.fns[fi].insts[ii].c_ty = ir_pack_ctd(-1, IrType.Void)
+                m.fns[fi].insts[ii].imm = i64(out_int_fi)
+                m.fns[fi].insts[ii].imm2 = 0
+                m.fns[fi].insts[ii].args = [arg_i]
+            } else if match m.fns[fi].insts[ii].op { PrintBool => true, _ => false } {
+                let arg_b = m.fns[fi].insts[ii].a
+                m.fns[fi].insts[ii].op = IrOp.Call
+                m.fns[fi].insts[ii].a = -1
+                m.fns[fi].insts[ii].b = -1
+                m.fns[fi].insts[ii].c_ty = ir_pack_ctd(-1, IrType.Void)
+                m.fns[fi].insts[ii].imm = i64(out_bool_fi)
+                m.fns[fi].insts[ii].imm2 = 0
+                m.fns[fi].insts[ii].args = [arg_b]
+            } else if match m.fns[fi].insts[ii].op { PrintNl => true, _ => false } {
+                m.fns[fi].insts[ii].op = IrOp.Call
+                m.fns[fi].insts[ii].a = -1
+                m.fns[fi].insts[ii].b = -1
+                m.fns[fi].insts[ii].c_ty = ir_pack_ctd(-1, IrType.Void)
+                m.fns[fi].insts[ii].imm = i64(out_nl_fi)
+                m.fns[fi].insts[ii].imm2 = 0
+                m.fns[fi].insts[ii].args = []
+            }
+        }
+    }
+}
+
+fn patch_lib_wrap_on_load(m: mut IrModule, orig_ol: i32, on_load_name: String, st_fi: i32, tget_fi: i32, rp_fi: i32) -> i32 {
+    let ol_idx = i32.wrap(m.fns.len())
+    var f = new_fn(String("__calx_on_load_tramp"), [], IrType.Void)
+    let entry = new_block(mut f, String("entry"))
+    let st = emit_inst(mut f, entry, IrOp.Call, IrType.Ptr, -1, -1, -1, i64(st_fi), 0, 0.0, [])
+    let z0 = emit_inst(mut f, entry, IrOp.ConstInt, IrType.I64, -1, -1, -1, 0, 0, 0.0, [])
+    let c1 = emit_inst(mut f, entry, IrOp.ConstInt, IrType.I64, -1, -1, -1, 1, 0, 0.0, [])
+    let ran = emit_inst(mut f, entry, IrOp.Load, IrType.I64, st, -1, -1, 32, 0, 0.0, [])
+    let already = emit_inst(mut f, entry, IrOp.CmpNe, IrType.Bool, ran, z0, -1, 0, 0, 0.0, [])
+    let b_done = new_block(mut f, String("ol.done"))
+    let b_run = new_block(mut f, String("ol.run"))
+    emit_void(mut f, entry, IrOp.CondBr, already, -1, -1, i64(b_done), i64(b_run), [])
+    emit_void(mut f, b_done, IrOp.Ret, -1, -1, -1, 0, 0, [])
+
+    emit_void(mut f, b_run, IrOp.Store, st, c1, -1, 32, 0, [])
+    emit_void(mut f, b_run, IrOp.Store, st, c1, -1, 0, 0, [])
+    emit_void(mut f, b_run, IrOp.Store, st, z0, -1, 8, 0, [])
+    let fp_of_at = ir_dlsym_rt(mut m, mut f, b_run, String("cx_out_flush"))
+    let ok_ae1 = emit_inst(mut f, b_run, IrOp.CmpNe, IrType.Bool, fp_of_at, z0, -1, 0, 0, 0.0, [])
+    let fp_atexit = ir_dlsym_win(mut m, mut f, b_run, String("ucrtbase.dll"), String("_crt_atexit"))
+    let ok_ae2 = emit_inst(mut f, b_run, IrOp.CmpNe, IrType.Bool, fp_atexit, z0, -1, 0, 0, 0.0, [])
+    let ok_ae = emit_inst(mut f, b_run, IrOp.And, IrType.Bool, ok_ae1, ok_ae2, -1, 0, 0, 0.0, [])
+    let b_ae = new_block(mut f, String("ol.ae"))
+    let b_ae_m = new_block(mut f, String("ol.aem"))
+    let b_ae2 = new_block(mut f, String("ol.ae2"))
+    let b_body = new_block(mut f, String("ol.body"))
+    emit_void(mut f, b_run, IrOp.CondBr, ok_ae, -1, -1, i64(b_ae), i64(b_ae_m), [])
+    emit_void(mut f, b_ae, IrOp.CallIndirect, fp_atexit, -1, -1, 1, 0, [fp_of_at])
+    emit_void(mut f, b_ae, IrOp.Br, -1, -1, -1, i64(b_ae_m), 0, [])
+    let fp_ms_ae = ir_dlsym_win(mut m, mut f, b_ae_m, String("msvcrt.dll"), String("atexit"))
+    let ok_mae = emit_inst(mut f, b_ae_m, IrOp.CmpNe, IrType.Bool, fp_ms_ae, z0, -1, 0, 0, 0.0, [])
+    let ok_mae2 = emit_inst(mut f, b_ae_m, IrOp.And, IrType.Bool, ok_ae1, ok_mae, -1, 0, 0, 0.0, [])
+    emit_void(mut f, b_ae_m, IrOp.CondBr, ok_mae2, -1, -1, i64(b_ae2), i64(b_body), [])
+    emit_void(mut f, b_ae2, IrOp.CallIndirect, fp_ms_ae, -1, -1, 1, 0, [fp_of_at])
+    emit_void(mut f, b_ae2, IrOp.Br, -1, -1, -1, i64(b_body), 0, [])
+
+    let st_sl = emit_inst(mut f, b_body, IrOp.Alloca, IrType.Ptr, -1, -1, -1, 8, 0, 0.0, [])
+    let fr_sl = emit_inst(mut f, b_body, IrOp.Alloca, IrType.Ptr, -1, -1, -1, 8, 0, 0.0, [])
+    let tls_sl = emit_inst(mut f, b_body, IrOp.Alloca, IrType.Ptr, -1, -1, -1, 8, 0, 0.0, [])
+    let pr_sl = emit_inst(mut f, b_body, IrOp.Alloca, IrType.Ptr, -1, -1, -1, 8, 0, 0.0, [])
+    let td_sl = emit_inst(mut f, b_body, IrOp.Alloca, IrType.Ptr, -1, -1, -1, 8, 0, 0.0, [])
+    let c64_ol = emit_inst(mut f, b_body, IrOp.ConstInt, IrType.I64, -1, -1, -1, 64, 0, 0.0, [])
+    let frame = emit_inst(mut f, b_body, IrOp.HeapAlloc, IrType.Ptr, c64_ol, -1, -1, 0, 0, 0.0, [])
+    let c528_ol = emit_inst(mut f, b_body, IrOp.ConstInt, IrType.I64, -1, -1, -1, 528, 0, 0.0, [])
+    let jbuf_raw = emit_inst(mut f, b_body, IrOp.HeapAlloc, IrType.Ptr, c528_ol, -1, -1, 0, 0, 0.0, [])
+    let c15_a = emit_inst(mut f, b_body, IrOp.ConstInt, IrType.I64, -1, -1, -1, 15, 0, 0.0, [])
+    let cm16_a = emit_inst(mut f, b_body, IrOp.ConstInt, IrType.I64, -1, -1, -1, -16, 0, 0.0, [])
+    let jbuf_p = emit_inst(mut f, b_body, IrOp.Add, IrType.Ptr, jbuf_raw, c15_a, -1, 0, 0, 0.0, [])
+    let jbuf = emit_inst(mut f, b_body, IrOp.And, IrType.Ptr, jbuf_p, cm16_a, -1, 0, 0, 0.0, [])
+    let tls = emit_inst(mut f, b_body, IrOp.Call, IrType.Ptr, -1, -1, -1, i64(tget_fi), 0, 0.0, [])
+    let prev = emit_inst(mut f, b_body, IrOp.Load, IrType.Ptr, tls, -1, -1, 0, 0, 0.0, [])
+    let prev_td = emit_inst(mut f, b_body, IrOp.Load, IrType.I64, tls, -1, -1, 72, 0, 0.0, [])
+    emit_void(mut f, b_body, IrOp.Store, frame, prev, -1, 0, 0, [])
+    emit_void(mut f, b_body, IrOp.Store, frame, jbuf, -1, 16, 0, [])
+    emit_void(mut f, b_body, IrOp.Store, st_sl, st, -1, 0, 0, [])
+    emit_void(mut f, b_body, IrOp.Store, fr_sl, frame, -1, 0, 0, [])
+    emit_void(mut f, b_body, IrOp.Store, tls_sl, tls, -1, 0, 0, [])
+    emit_void(mut f, b_body, IrOp.Store, pr_sl, prev, -1, 0, 0, [])
+    emit_void(mut f, b_body, IrOp.Store, td_sl, prev_td, -1, 0, 0, [])
+    emit_void(mut f, b_body, IrOp.Store, tls, frame, -1, 0, 0, [])
+    let fp_sj = ir_dlsym_win(mut m, mut f, b_body, String("msvcrt.dll"), String("_setjmp"))
+    let sj_r = emit_inst(mut f, b_body, IrOp.CallIndirect, IrType.I64, fp_sj, -1, -1, 1, 0, 0.0, [jbuf, z0])
+    let m32 = emit_inst(mut f, b_body, IrOp.ConstInt, IrType.I64, -1, -1, -1, 0xFFFFFFFF, 0, 0.0, [])
+    let sj32 = emit_inst(mut f, b_body, IrOp.And, IrType.I64, sj_r, m32, -1, 0, 0, 0.0, [])
+    let caught = emit_inst(mut f, b_body, IrOp.CmpNe, IrType.Bool, sj32, z0, -1, 0, 0, 0.0, [])
+    let b_pan = new_block(mut f, String("ol.pan"))
+    let b_go = new_block(mut f, String("ol.go"))
+    emit_void(mut f, b_body, IrOp.CondBr, caught, -1, -1, i64(b_pan), i64(b_go), [])
+
+    emit_void(mut f, b_go, IrOp.Call, -1, -1, -1, i64(orig_ol), 0, [])
+    let tl1 = emit_inst(mut f, b_go, IrOp.Load, IrType.Ptr, tls_sl, -1, -1, 0, 0, 0.0, [])
+    let pr1 = emit_inst(mut f, b_go, IrOp.Load, IrType.Ptr, pr_sl, -1, -1, 0, 0, 0.0, [])
+    let td1 = emit_inst(mut f, b_go, IrOp.Load, IrType.I64, td_sl, -1, -1, 0, 0, 0.0, [])
+    emit_void(mut f, b_go, IrOp.Store, tl1, pr1, -1, 0, 0, [])
+    emit_void(mut f, b_go, IrOp.Store, tl1, td1, -1, 72, 0, [])
+    emit_void(mut f, b_go, IrOp.Ret, -1, -1, -1, 0, 0, [])
+
+    let tl2 = emit_inst(mut f, b_pan, IrOp.Load, IrType.Ptr, tls_sl, -1, -1, 0, 0, 0.0, [])
+    let pr2 = emit_inst(mut f, b_pan, IrOp.Load, IrType.Ptr, pr_sl, -1, -1, 0, 0, 0.0, [])
+    let td2 = emit_inst(mut f, b_pan, IrOp.Load, IrType.I64, td_sl, -1, -1, 0, 0, 0.0, [])
+    emit_void(mut f, b_pan, IrOp.Store, tl2, pr2, -1, 0, 0, [])
+    emit_void(mut f, b_pan, IrOp.Store, tl2, td2, -1, 72, 0, [])
+    let st2 = emit_inst(mut f, b_pan, IrOp.Load, IrType.Ptr, st_sl, -1, -1, 0, 0, 0.0, [])
+    let fr2 = emit_inst(mut f, b_pan, IrOp.Load, IrType.Ptr, fr_sl, -1, -1, 0, 0, 0.0, [])
+    let fn_nm = emit_inst(mut f, b_pan, IrOp.ConstStr, IrType.Str, -1, -1, -1, i64(intern_str(mut m, on_load_name.copy())), 0, 0.0, [])
+    emit_void(mut f, b_pan, IrOp.Call, -1, -1, -1, i64(rp_fi), 0, [st2, fr2, fn_nm])
+    emit_void(mut f, b_pan, IrOp.Ret, -1, -1, -1, 0, 0, [])
+
+    m.fns.push(f)
+    return ol_idx
+}
+
+fn patch_lib_wrap_exports(m: mut IrModule, exports: mut List<ExportEntry>, on_panic_map: Map<String, i64>, st_fi: i32, tget_fi: i32, rp_fi: i32, is_plugin: bool) -> List<String> {
     var user_exp_names: List<String> = []
     for ei in 0usize..exports.len() {
         let ent = exports[ei].copy()
@@ -3741,7 +4115,6 @@ fn patch_lib_runtime_ir(
         let b_chkpan = new_block(mut wf, String("w.chkpan"))
         emit_void(mut wf, entry, IrOp.CondBr, ok_init, -1, -1, i64(b_chkpan), i64(b_noinit), [])
 
-        // Called before calx_init!
         let ni_msg = emit_inst(mut wf, b_noinit, IrOp.ConstStr, IrType.Str, -1, -1, -1, i64(intern_str(mut m, "calx: C called `{ent.name}` before `calx_init`, so the runtime hasn't started; call `calx_init` first")), 0, 0.0, [])
         emit_void(mut wf, b_noinit, IrOp.EPrintStr, ni_msg, -1, -1, 0, 0, [])
         emit_void(mut wf, b_noinit, IrOp.EPrintNl, -1, -1, -1, 0, 0, [])
@@ -3749,7 +4122,6 @@ fn patch_lib_runtime_ir(
         emit_void(mut wf, b_noinit, IrOp.OsExit, c101, -1, -1, 0, 0, [])
         emit_ret_fallback(mut wf, b_noinit, orig_rty, op_val)
 
-        // Check if library already panicked
         let already_p = emit_inst(mut wf, b_chkpan, IrOp.Load, IrType.I64, st, -1, -1, 8, 0, 0.0, [])
         let is_p = emit_inst(mut wf, b_chkpan, IrOp.CmpNe, IrType.Bool, already_p, z0, -1, 0, 0, 0.0, [])
         let b_alr = new_block(mut wf, String("w.alr"))
@@ -3757,43 +4129,64 @@ fn patch_lib_runtime_ir(
         emit_void(mut wf, b_chkpan, IrOp.CondBr, is_p, -1, -1, i64(b_alr), i64(b_try), [])
         emit_ret_fallback(mut wf, b_alr, orig_rty, op_val)
 
-        // Install TLS setjmp catcher frame
-        let st_sl = emit_inst(mut wf, b_try, IrOp.Alloca, IrType.Ptr, -1, -1, -1, 8, 0, 0.0, [])
-        let fr_sl = emit_inst(mut wf, b_try, IrOp.Alloca, IrType.Ptr, -1, -1, -1, 8, 0, 0.0, [])
-        let jb_sl = emit_inst(mut wf, b_try, IrOp.Alloca, IrType.Ptr, -1, -1, -1, 8, 0, 0.0, [])
-        let ti_sl = emit_inst(mut wf, b_try, IrOp.Alloca, IrType.Ptr, -1, -1, -1, 8, 0, 0.0, [])
-        let pr_sl = emit_inst(mut wf, b_try, IrOp.Alloca, IrType.Ptr, -1, -1, -1, 8, 0, 0.0, [])
-        let c64_w = emit_inst(mut wf, b_try, IrOp.ConstInt, IrType.I64, -1, -1, -1, 64, 0, 0.0, [])
-        let frame = emit_inst(mut wf, b_try, IrOp.HeapAlloc, IrType.Ptr, c64_w, -1, -1, 0, 0, 0.0, [])
-        let c528_w = emit_inst(mut wf, b_try, IrOp.ConstInt, IrType.I64, -1, -1, -1, 528, 0, 0.0, [])
-        let jbuf_raw = emit_inst(mut wf, b_try, IrOp.HeapAlloc, IrType.Ptr, c528_w, -1, -1, 0, 0, 0.0, [])
-        let c15_w = emit_inst(mut wf, b_try, IrOp.ConstInt, IrType.I64, -1, -1, -1, 15, 0, 0.0, [])
-        let cm16_w = emit_inst(mut wf, b_try, IrOp.ConstInt, IrType.I64, -1, -1, -1, -16, 0, 0.0, [])
-        let jbuf_pw = emit_inst(mut wf, b_try, IrOp.Add, IrType.Ptr, jbuf_raw, c15_w, -1, 0, 0, 0.0, [])
-        let jbuf = emit_inst(mut wf, b_try, IrOp.And, IrType.Ptr, jbuf_pw, cm16_w, -1, 0, 0, 0.0, [])
-        let tidx = emit_inst(mut wf, b_try, IrOp.Call, IrType.I64, -1, -1, -1, i64(tls_fi), 0, 0.0, [])
-        let fp_tget = ir_dlsym_win(mut m, mut wf, b_try, String("kernel32.dll"), String("TlsGetValue"))
-        let prev = emit_inst(mut wf, b_try, IrOp.CallIndirect, IrType.Ptr, fp_tget, -1, -1, 1, 0, 0.0, [tidx])
-        emit_void(mut wf, b_try, IrOp.Store, frame, prev, -1, 0, 0, [])
-        emit_void(mut wf, b_try, IrOp.Store, frame, jbuf, -1, 16, 0, [])
-        emit_void(mut wf, b_try, IrOp.Store, frame, tidx, -1, 40, 0, [])
-        emit_void(mut wf, b_try, IrOp.Store, st_sl, st, -1, 0, 0, [])
-        emit_void(mut wf, b_try, IrOp.Store, fr_sl, frame, -1, 0, 0, [])
-        emit_void(mut wf, b_try, IrOp.Store, jb_sl, jbuf_raw, -1, 0, 0, [])
-        emit_void(mut wf, b_try, IrOp.Store, ti_sl, tidx, -1, 0, 0, [])
-        emit_void(mut wf, b_try, IrOp.Store, pr_sl, prev, -1, 0, 0, [])
-        let fp_tset = ir_dlsym_win(mut m, mut wf, b_try, String("kernel32.dll"), String("TlsSetValue"))
-        emit_void(mut wf, b_try, IrOp.CallIndirect, fp_tset, -1, -1, 1, 0, [tidx, frame])
-        let fp_sj = ir_dlsym_win(mut m, mut wf, b_try, String("msvcrt.dll"), String("_setjmp"))
-        let sj_r = emit_inst(mut wf, b_try, IrOp.CallIndirect, IrType.I64, fp_sj, -1, -1, 1, 0, 0.0, [jbuf, z0])
-        let m32 = emit_inst(mut wf, b_try, IrOp.ConstInt, IrType.I64, -1, -1, -1, 0xFFFFFFFF, 0, 0.0, [])
-        let sj32 = emit_inst(mut wf, b_try, IrOp.And, IrType.I64, sj_r, m32, -1, 0, 0, 0.0, [])
-        let caught = emit_inst(mut wf, b_try, IrOp.CmpNe, IrType.Bool, sj32, z0, -1, 0, 0, 0.0, [])
+        let tls = emit_inst(mut wf, b_try, IrOp.Call, IrType.Ptr, -1, -1, -1, i64(tget_fi), 0, 0.0, [])
+        let prev = emit_inst(mut wf, b_try, IrOp.Load, IrType.Ptr, tls, -1, -1, 0, 0, 0.0, [])
+        var b_wrap = b_try
+        if is_plugin {
+            let bound_h = emit_inst(mut wf, b_try, IrOp.Load, IrType.Ptr, st, -1, -1, 88, 0, 0.0, [])
+            let has_bh = emit_inst(mut wf, b_try, IrOp.CmpNe, IrType.Bool, bound_h, z0, -1, 0, 0, 0.0, [])
+            let has_pv = emit_inst(mut wf, b_try, IrOp.CmpNe, IrType.Bool, prev, z0, -1, 0, 0, 0.0, [])
+            let pass_thru = emit_inst(mut wf, b_try, IrOp.And, IrType.Bool, has_bh, has_pv, -1, 0, 0, 0.0, [])
+            let b_pt = new_block(mut wf, String("w.pt"))
+            let b_wr = new_block(mut wf, String("w.wr"))
+            emit_void(mut wf, b_try, IrOp.CondBr, pass_thru, -1, -1, i64(b_pt), i64(b_wr), [])
+            var pt_args: List<i32> = []
+            for pi in 0usize..p_slots.len() {
+                pt_args.push(emit_inst(mut wf, b_pt, IrOp.Load, orig_ptys[pi], p_slots[pi], -1, -1, 0, 0, 0.0, []))
+            }
+            let pt_res = if match orig_rty { Void => true, _ => false } {
+                emit_void(mut wf, b_pt, IrOp.Call, -1, -1, -1, i64(orig_idx), 0, pt_args)
+                -1
+            } else {
+                emit_inst(mut wf, b_pt, IrOp.Call, orig_rty, -1, -1, -1, i64(orig_idx), 0, 0.0, pt_args)
+            }
+            emit_void(mut wf, b_pt, IrOp.Ret, pt_res, -1, -1, 0, 0, [])
+            b_wrap = b_wr
+        }
+
+        let st_sl = emit_inst(mut wf, b_wrap, IrOp.Alloca, IrType.Ptr, -1, -1, -1, 8, 0, 0.0, [])
+        let fr_sl = emit_inst(mut wf, b_wrap, IrOp.Alloca, IrType.Ptr, -1, -1, -1, 8, 0, 0.0, [])
+        let jb_sl = emit_inst(mut wf, b_wrap, IrOp.Alloca, IrType.Ptr, -1, -1, -1, 8, 0, 0.0, [])
+        let tls_sl = emit_inst(mut wf, b_wrap, IrOp.Alloca, IrType.Ptr, -1, -1, -1, 8, 0, 0.0, [])
+        let pr_sl = emit_inst(mut wf, b_wrap, IrOp.Alloca, IrType.Ptr, -1, -1, -1, 8, 0, 0.0, [])
+        let td_sl = emit_inst(mut wf, b_wrap, IrOp.Alloca, IrType.Ptr, -1, -1, -1, 8, 0, 0.0, [])
+        let prev_td = emit_inst(mut wf, b_wrap, IrOp.Load, IrType.I64, tls, -1, -1, 72, 0, 0.0, [])
+        let c64_w = emit_inst(mut wf, b_wrap, IrOp.ConstInt, IrType.I64, -1, -1, -1, 64, 0, 0.0, [])
+        let frame = emit_inst(mut wf, b_wrap, IrOp.HeapAlloc, IrType.Ptr, c64_w, -1, -1, 0, 0, 0.0, [])
+        let c528_w = emit_inst(mut wf, b_wrap, IrOp.ConstInt, IrType.I64, -1, -1, -1, 528, 0, 0.0, [])
+        let jbuf_raw = emit_inst(mut wf, b_wrap, IrOp.HeapAlloc, IrType.Ptr, c528_w, -1, -1, 0, 0, 0.0, [])
+        let c15_w = emit_inst(mut wf, b_wrap, IrOp.ConstInt, IrType.I64, -1, -1, -1, 15, 0, 0.0, [])
+        let cm16_w = emit_inst(mut wf, b_wrap, IrOp.ConstInt, IrType.I64, -1, -1, -1, -16, 0, 0.0, [])
+        let jbuf_pw = emit_inst(mut wf, b_wrap, IrOp.Add, IrType.Ptr, jbuf_raw, c15_w, -1, 0, 0, 0.0, [])
+        let jbuf = emit_inst(mut wf, b_wrap, IrOp.And, IrType.Ptr, jbuf_pw, cm16_w, -1, 0, 0, 0.0, [])
+        emit_void(mut wf, b_wrap, IrOp.Store, frame, prev, -1, 0, 0, [])
+        emit_void(mut wf, b_wrap, IrOp.Store, frame, jbuf, -1, 16, 0, [])
+        emit_void(mut wf, b_wrap, IrOp.Store, st_sl, st, -1, 0, 0, [])
+        emit_void(mut wf, b_wrap, IrOp.Store, fr_sl, frame, -1, 0, 0, [])
+        emit_void(mut wf, b_wrap, IrOp.Store, jb_sl, jbuf_raw, -1, 0, 0, [])
+        emit_void(mut wf, b_wrap, IrOp.Store, tls_sl, tls, -1, 0, 0, [])
+        emit_void(mut wf, b_wrap, IrOp.Store, pr_sl, prev, -1, 0, 0, [])
+        emit_void(mut wf, b_wrap, IrOp.Store, td_sl, prev_td, -1, 0, 0, [])
+        emit_void(mut wf, b_wrap, IrOp.Store, tls, frame, -1, 0, 0, [])
+        let fp_sj = ir_dlsym_win(mut m, mut wf, b_wrap, String("msvcrt.dll"), String("_setjmp"))
+        let sj_r = emit_inst(mut wf, b_wrap, IrOp.CallIndirect, IrType.I64, fp_sj, -1, -1, 1, 0, 0.0, [jbuf, z0])
+        let m32 = emit_inst(mut wf, b_wrap, IrOp.ConstInt, IrType.I64, -1, -1, -1, 0xFFFFFFFF, 0, 0.0, [])
+        let sj32 = emit_inst(mut wf, b_wrap, IrOp.And, IrType.I64, sj_r, m32, -1, 0, 0, 0.0, [])
+        let caught = emit_inst(mut wf, b_wrap, IrOp.CmpNe, IrType.Bool, sj32, z0, -1, 0, 0, 0.0, [])
         let b_pan = new_block(mut wf, String("w.pan"))
         let b_go = new_block(mut wf, String("w.go"))
-        emit_void(mut wf, b_try, IrOp.CondBr, caught, -1, -1, i64(b_pan), i64(b_go), [])
+        emit_void(mut wf, b_wrap, IrOp.CondBr, caught, -1, -1, i64(b_pan), i64(b_go), [])
 
-        // Normal path: reload params, call original function, restore TLS, free scratch, return
         var cargs: List<i32> = []
         for pi in 0usize..p_slots.len() {
             cargs.push(emit_inst(mut wf, b_go, IrOp.Load, orig_ptys[pi], p_slots[pi], -1, -1, 0, 0, 0.0, []))
@@ -3804,10 +4197,11 @@ fn patch_lib_runtime_ir(
         } else {
             emit_inst(mut wf, b_go, IrOp.Call, orig_rty, -1, -1, -1, i64(orig_idx), 0, 0.0, cargs)
         }
-        let ti1 = emit_inst(mut wf, b_go, IrOp.Load, IrType.I64, ti_sl, -1, -1, 0, 0, 0.0, [])
+        let tl1 = emit_inst(mut wf, b_go, IrOp.Load, IrType.Ptr, tls_sl, -1, -1, 0, 0, 0.0, [])
         let pr1 = emit_inst(mut wf, b_go, IrOp.Load, IrType.Ptr, pr_sl, -1, -1, 0, 0, 0.0, [])
-        let fp_ts1 = ir_dlsym_win(mut m, mut wf, b_go, String("kernel32.dll"), String("TlsSetValue"))
-        emit_void(mut wf, b_go, IrOp.CallIndirect, fp_ts1, -1, -1, 1, 0, [ti1, pr1])
+        let td1 = emit_inst(mut wf, b_go, IrOp.Load, IrType.I64, td_sl, -1, -1, 0, 0, 0.0, [])
+        emit_void(mut wf, b_go, IrOp.Store, tl1, pr1, -1, 0, 0, [])
+        emit_void(mut wf, b_go, IrOp.Store, tl1, td1, -1, 72, 0, [])
         let fr1 = emit_inst(mut wf, b_go, IrOp.Load, IrType.Ptr, fr_sl, -1, -1, 0, 0, 0.0, [])
         let jb1 = emit_inst(mut wf, b_go, IrOp.Load, IrType.Ptr, jb_sl, -1, -1, 0, 0, 0.0, [])
         let f64_1 = emit_inst(mut wf, b_go, IrOp.ConstInt, IrType.I64, -1, -1, -1, 64, 0, 0.0, [])
@@ -3816,11 +4210,11 @@ fn patch_lib_runtime_ir(
         emit_void(mut wf, b_go, IrOp.Free, jb1, f528_1, -1, 0, 0, [])
         emit_void(mut wf, b_go, IrOp.Ret, res_v, -1, -1, 0, 0, [])
 
-        // Panic path: restore TLS, record panic + invoke hook, free scratch, return on_panic value
-        let ti2 = emit_inst(mut wf, b_pan, IrOp.Load, IrType.I64, ti_sl, -1, -1, 0, 0, 0.0, [])
+        let tl2 = emit_inst(mut wf, b_pan, IrOp.Load, IrType.Ptr, tls_sl, -1, -1, 0, 0, 0.0, [])
         let pr2 = emit_inst(mut wf, b_pan, IrOp.Load, IrType.Ptr, pr_sl, -1, -1, 0, 0, 0.0, [])
-        let fp_ts2 = ir_dlsym_win(mut m, mut wf, b_pan, String("kernel32.dll"), String("TlsSetValue"))
-        emit_void(mut wf, b_pan, IrOp.CallIndirect, fp_ts2, -1, -1, 1, 0, [ti2, pr2])
+        let td2 = emit_inst(mut wf, b_pan, IrOp.Load, IrType.I64, td_sl, -1, -1, 0, 0, 0.0, [])
+        emit_void(mut wf, b_pan, IrOp.Store, tl2, pr2, -1, 0, 0, [])
+        emit_void(mut wf, b_pan, IrOp.Store, tl2, td2, -1, 72, 0, [])
         let st2 = emit_inst(mut wf, b_pan, IrOp.Load, IrType.Ptr, st_sl, -1, -1, 0, 0, 0.0, [])
         let fr2 = emit_inst(mut wf, b_pan, IrOp.Load, IrType.Ptr, fr_sl, -1, -1, 0, 0, 0.0, [])
         let jb2 = emit_inst(mut wf, b_pan, IrOp.Load, IrType.Ptr, jb_sl, -1, -1, 0, 0, 0.0, [])
@@ -3835,8 +4229,27 @@ fn patch_lib_runtime_ir(
         m.fns.push(wf)
         exports[ei].fn_idx = wrap_idx
     }
+    return user_exp_names
+}
 
-    // 3. Export `calx_on_panic(hook, ctx)` — supports both raw C fn ptrs AND Calx closure pairs [fn_ptr, 0]!
+fn patch_lib_lifecycle_exports(
+    m: mut IrModule,
+    exports: mut List<ExportEntry>,
+    st_fi: i32,
+    uses_globals: bool,
+    has_on_load: bool,
+    need_mt_noop: bool,
+) {
+    var noop_th_idx: i32 = -1
+    if need_mt_noop {
+        noop_th_idx = i32.wrap(m.fns.len())
+        var f_nt = new_fn(String("__calx_lib_mt_noop"), [IrType.Ptr], IrType.Void)
+        let b_nt = new_block(mut f_nt, String("entry"))
+        emit_void(mut f_nt, b_nt, IrOp.Ret, -1, -1, -1, 0, 0, [])
+        m.fns.push(f_nt)
+    }
+
+    // Export `calx_on_panic(hook, ctx)`
     let op_idx = i32.wrap(m.fns.len())
     var f_op = new_fn(String("calx_on_panic"), [IrType.I64, IrType.I64], IrType.Void)
     let b_op = new_block(mut f_op, String("entry"))
@@ -3870,7 +4283,7 @@ fn patch_lib_runtime_ir(
     m.fns.push(f_op)
     exports.push(ExportEntry { name: String("calx_on_panic"), fn_idx: op_idx, is_c_abi: true })
 
-    // 4. Export `calx_panicked() -> const calx_panic*`
+    // Export `calx_panicked() -> const calx_panic*`
     let pk_idx = i32.wrap(m.fns.len())
     var f_pk = new_fn(String("calx_panicked"), [], IrType.Ptr)
     let b_pk = new_block(mut f_pk, String("entry"))
@@ -3880,7 +4293,7 @@ fn patch_lib_runtime_ir(
     m.fns.push(f_pk)
     exports.push(ExportEntry { name: String("calx_panicked"), fn_idx: pk_idx, is_c_abi: true })
 
-    // 5. Export `calx_init() -> void`
+    // Export `calx_init() -> void`
     let in_idx = i32.wrap(m.fns.len())
     var f_in = new_fn(String("calx_init"), [], IrType.Void)
     let b_in = new_block(mut f_in, String("entry"))
@@ -3889,34 +4302,40 @@ fn patch_lib_runtime_ir(
     let c1i = emit_inst(mut f_in, b_in, IrOp.ConstInt, IrType.I64, -1, -1, -1, 1, 0, 0.0, [])
     emit_void(mut f_in, b_in, IrOp.Store, st_in, c1i, -1, 0, 0, [])
     emit_void(mut f_in, b_in, IrOp.Store, st_in, zi, -1, 8, 0, [])
-    // Activate x64.calx's DATA_MT_ACTIVE=1 once so external C threads (CreateThread) are 100% allocator-safe!
-    let mt_done = emit_inst(mut f_in, b_in, IrOp.Load, IrType.I64, st_in, -1, -1, 104, 0, 0.0, [])
-    let need_mt = emit_inst(mut f_in, b_in, IrOp.CmpEq, IrType.Bool, mt_done, zi, -1, 0, 0, 0.0, [])
-    let b_mt = new_block(mut f_in, String("in.mt"))
-    let b_mt_dn = new_block(mut f_in, String("in.mtd"))
-    emit_void(mut f_in, b_in, IrOp.CondBr, need_mt, -1, -1, i64(b_mt), i64(b_mt_dn), [])
-    emit_void(mut f_in, b_mt, IrOp.Store, st_in, c1i, -1, 104, 0, [])
-    let nt_addr = emit_inst(mut f_in, b_mt, IrOp.FnAddr, IrType.Ptr, -1, -1, -1, i64(noop_th_idx), 0, 0.0, [])
-    let th_h = emit_inst(mut f_in, b_mt, IrOp.ThreadSpawn, IrType.I64, nt_addr, zi, -1, 0, 0, 0.0, [])
-    let fp_ch = ir_dlsym_win(mut m, mut f_in, b_mt, String("kernel32.dll"), String("CloseHandle"))
-    emit_void(mut f_in, b_mt, IrOp.CallIndirect, fp_ch, -1, -1, 1, 0, [th_h])
-    emit_void(mut f_in, b_mt, IrOp.Br, -1, -1, -1, i64(b_mt_dn), 0, [])
+    var cur_in_blk = b_in
+    if need_mt_noop and noop_th_idx >= 0 {
+        let mt_done = emit_inst(mut f_in, cur_in_blk, IrOp.Load, IrType.I64, st_in, -1, -1, 104, 0, 0.0, [])
+        let need_mt = emit_inst(mut f_in, cur_in_blk, IrOp.CmpEq, IrType.Bool, mt_done, zi, -1, 0, 0, 0.0, [])
+        let b_mt = new_block(mut f_in, String("in.mt"))
+        let b_mt_dn = new_block(mut f_in, String("in.mtd"))
+        emit_void(mut f_in, cur_in_blk, IrOp.CondBr, need_mt, -1, -1, i64(b_mt), i64(b_mt_dn), [])
+        emit_void(mut f_in, b_mt, IrOp.Store, st_in, c1i, -1, 104, 0, [])
+        let nt_addr = emit_inst(mut f_in, b_mt, IrOp.FnAddr, IrType.Ptr, -1, -1, -1, i64(noop_th_idx), 0, 0.0, [])
+        let th_h = emit_inst(mut f_in, b_mt, IrOp.ThreadSpawn, IrType.I64, nt_addr, zi, -1, 0, 0, 0.0, [])
+        let c_inf = emit_inst(mut f_in, b_mt, IrOp.ConstInt, IrType.I64, -1, -1, -1, 0xFFFFFFFF, 0, 0.0, [])
+        let fp_wfso = ir_dlsym_win(mut m, mut f_in, b_mt, String("kernel32.dll"), String("WaitForSingleObject"))
+        emit_void(mut f_in, b_mt, IrOp.CallIndirect, fp_wfso, -1, -1, 1, 0, [th_h, c_inf])
+        let fp_ch = ir_dlsym_win(mut m, mut f_in, b_mt, String("kernel32.dll"), String("CloseHandle"))
+        emit_void(mut f_in, b_mt, IrOp.CallIndirect, fp_ch, -1, -1, 1, 0, [th_h])
+        emit_void(mut f_in, b_mt, IrOp.Br, -1, -1, -1, i64(b_mt_dn), 0, [])
+        cur_in_blk = b_mt_dn
+    }
     if uses_globals {
-        let fp_go = ir_dlsym_win(mut m, mut f_in, b_mt_dn, String("calx_rt.dll"), String("cx_globals_opened"))
-        let has_go = emit_inst(mut f_in, b_mt_dn, IrOp.CmpNe, IrType.Bool, fp_go, zi, -1, 0, 0, 0.0, [])
+        let fp_go = ir_dlsym_rt(mut m, mut f_in, cur_in_blk, String("cx_globals_opened"))
+        let has_go = emit_inst(mut f_in, cur_in_blk, IrOp.CmpNe, IrType.Bool, fp_go, zi, -1, 0, 0, 0.0, [])
         let b_go1 = new_block(mut f_in, String("in.go"))
         let b_go2 = new_block(mut f_in, String("in.dn"))
-        emit_void(mut f_in, b_mt_dn, IrOp.CondBr, has_go, -1, -1, i64(b_go1), i64(b_go2), [])
+        emit_void(mut f_in, cur_in_blk, IrOp.CondBr, has_go, -1, -1, i64(b_go1), i64(b_go2), [])
         emit_void(mut f_in, b_go1, IrOp.CallIndirect, fp_go, -1, -1, 1, 0, [c1i])
         emit_void(mut f_in, b_go1, IrOp.Br, -1, -1, -1, i64(b_go2), 0, [])
         emit_void(mut f_in, b_go2, IrOp.Ret, -1, -1, -1, 0, 0, [])
     } else {
-        emit_void(mut f_in, b_mt_dn, IrOp.Ret, -1, -1, -1, 0, 0, [])
+        emit_void(mut f_in, cur_in_blk, IrOp.Ret, -1, -1, -1, 0, 0, [])
     }
     m.fns.push(f_in)
     exports.push(ExportEntry { name: String("calx_init"), fn_idx: in_idx, is_c_abi: true })
 
-    // 6. Export `calx_shutdown() -> int` (returns 101 if panicked, else 0)
+    // Export `calx_shutdown() -> int`
     let sh_idx = i32.wrap(m.fns.len())
     var f_sh = new_fn(String("calx_shutdown"), [], IrType.I64)
     let b_sh = new_block(mut f_sh, String("entry"))
@@ -3925,160 +4344,219 @@ fn patch_lib_runtime_ir(
     let was_p = emit_inst(mut f_sh, b_sh, IrOp.Load, IrType.I64, st_sh, -1, -1, 8, 0, 0.0, [])
     emit_void(mut f_sh, b_sh, IrOp.Store, st_sh, zs, -1, 0, 0, [])
     emit_void(mut f_sh, b_sh, IrOp.Store, st_sh, zs, -1, 8, 0, [])
+    var cur_sh_blk = b_sh
+    if has_on_load {
+        let fp_of = ir_dlsym_rt(mut m, mut f_sh, cur_sh_blk, String("cx_out_flush"))
+        let has_of = emit_inst(mut f_sh, cur_sh_blk, IrOp.CmpNe, IrType.Bool, fp_of, zs, -1, 0, 0, 0.0, [])
+        let b_of = new_block(mut f_sh, String("sh.of"))
+        let b_ofd = new_block(mut f_sh, String("sh.ofd"))
+        emit_void(mut f_sh, cur_sh_blk, IrOp.CondBr, has_of, -1, -1, i64(b_of), i64(b_ofd), [])
+        emit_void(mut f_sh, b_of, IrOp.CallIndirect, fp_of, -1, -1, 1, 0, [])
+        emit_void(mut f_sh, b_of, IrOp.Br, -1, -1, -1, i64(b_ofd), 0, [])
+        cur_sh_blk = b_ofd
+    }
     if uses_globals {
-        let fp_gc = ir_dlsym_win(mut m, mut f_sh, b_sh, String("calx_rt.dll"), String("cx_globals_closed"))
-        let has_gc = emit_inst(mut f_sh, b_sh, IrOp.CmpNe, IrType.Bool, fp_gc, zs, -1, 0, 0, 0.0, [])
+        let fp_gc = ir_dlsym_rt(mut m, mut f_sh, cur_sh_blk, String("cx_globals_closed"))
+        let has_gc = emit_inst(mut f_sh, cur_sh_blk, IrOp.CmpNe, IrType.Bool, fp_gc, zs, -1, 0, 0, 0.0, [])
         let b_gc = new_block(mut f_sh, String("sh.gc"))
         let b_gd = new_block(mut f_sh, String("sh.gd"))
-        emit_void(mut f_sh, b_sh, IrOp.CondBr, has_gc, -1, -1, i64(b_gc), i64(b_gd), [])
+        emit_void(mut f_sh, cur_sh_blk, IrOp.CondBr, has_gc, -1, -1, i64(b_gc), i64(b_gd), [])
         let c1s = emit_inst(mut f_sh, b_gc, IrOp.ConstInt, IrType.I64, -1, -1, -1, 1, 0, 0.0, [])
         emit_void(mut f_sh, b_gc, IrOp.CallIndirect, fp_gc, -1, -1, 1, 0, [c1s])
         emit_void(mut f_sh, b_gc, IrOp.Br, -1, -1, -1, i64(b_gd), 0, [])
-        let isp = emit_inst(mut f_sh, b_gd, IrOp.CmpNe, IrType.Bool, was_p, zs, -1, 0, 0, 0.0, [])
-        let b_p101 = new_block(mut f_sh, String("sh.101"))
-        let b_p0 = new_block(mut f_sh, String("sh.0"))
-        emit_void(mut f_sh, b_gd, IrOp.CondBr, isp, -1, -1, i64(b_p101), i64(b_p0), [])
-        let c101s = emit_inst(mut f_sh, b_p101, IrOp.ConstInt, IrType.I64, -1, -1, -1, 101, 0, 0.0, [])
-        emit_void(mut f_sh, b_p101, IrOp.Ret, c101s, -1, -1, 0, 0, [])
-        emit_void(mut f_sh, b_p0, IrOp.Ret, zs, -1, -1, 0, 0, [])
-    } else {
-        let isp = emit_inst(mut f_sh, b_sh, IrOp.CmpNe, IrType.Bool, was_p, zs, -1, 0, 0, 0.0, [])
-        let b_p101 = new_block(mut f_sh, String("sh.101"))
-        let b_p0 = new_block(mut f_sh, String("sh.0"))
-        emit_void(mut f_sh, b_sh, IrOp.CondBr, isp, -1, -1, i64(b_p101), i64(b_p0), [])
-        let c101s = emit_inst(mut f_sh, b_p101, IrOp.ConstInt, IrType.I64, -1, -1, -1, 101, 0, 0.0, [])
-        emit_void(mut f_sh, b_p101, IrOp.Ret, c101s, -1, -1, 0, 0, [])
-        emit_void(mut f_sh, b_p0, IrOp.Ret, zs, -1, -1, 0, 0, [])
+        cur_sh_blk = b_gd
     }
+    let isp = emit_inst(mut f_sh, cur_sh_blk, IrOp.CmpNe, IrType.Bool, was_p, zs, -1, 0, 0, 0.0, [])
+    let b_p101 = new_block(mut f_sh, String("sh.101"))
+    let b_p0 = new_block(mut f_sh, String("sh.0"))
+    emit_void(mut f_sh, cur_sh_blk, IrOp.CondBr, isp, -1, -1, i64(b_p101), i64(b_p0), [])
+    let c101s = emit_inst(mut f_sh, b_p101, IrOp.ConstInt, IrType.I64, -1, -1, -1, 101, 0, 0.0, [])
+    emit_void(mut f_sh, b_p101, IrOp.Ret, c101s, -1, -1, 0, 0, [])
+    emit_void(mut f_sh, b_p0, IrOp.Ret, zs, -1, -1, 0, 0, [])
     m.fns.push(f_sh)
     exports.push(ExportEntry { name: String("calx_shutdown"), fn_idx: sh_idx, is_c_abi: true })
+}
 
-    // 7. Export `calx_plugin_info() -> const calx_plugin_descriptor*` for `--plugin`
-    if opts.is_plugin {
-        // Order user_exp_names by appearance order in root source (matching legacy compiler)
-        if user_exp_names.len() > 1 {
-            var pos_list: List<i64> = []
-            for ui in 0usize..user_exp_names.len() {
-                var p = find_substr_from(src.copy(), "fn {user_exp_names[ui]}(", 0)
-                if p < 0 { p = i64.wrap(ui) } else { p = 1000000000 + p }
-                pos_list.push(p)
-            }
-            for i in 0usize..user_exp_names.len() {
-                var best = i
-                for j in (i + 1)..user_exp_names.len() {
-                    if pos_list[j] < pos_list[best] { best = j }
-                }
-                if best != i {
-                    let tn = user_exp_names[i].copy()
-                    user_exp_names[i] = user_exp_names[best].copy()
-                    user_exp_names[best] = tn
-                    let tp = pos_list[i]
-                    pos_list[i] = pos_list[best]
-                    pos_list[best] = tp
-                }
-            }
-        }
-        // Synthesize `bind(host) -> i32`
-        let bind_idx = i32.wrap(m.fns.len())
-        var f_bd = new_fn(String("__calx_plugin_bind"), [IrType.Ptr], IrType.I64)
-        let b_bd = new_block(mut f_bd, String("entry"))
-        let host_p = emit_inst(mut f_bd, b_bd, IrOp.Param, IrType.Ptr, -1, -1, -1, 0, 0, 0.0, [])
-        let st_bd = emit_inst(mut f_bd, b_bd, IrOp.Call, IrType.Ptr, -1, -1, -1, i64(st_fi), 0, 0.0, [])
-        let zb = emit_inst(mut f_bd, b_bd, IrOp.ConstInt, IrType.I64, -1, -1, -1, 0, 0, 0.0, [])
-        let m1b = emit_inst(mut f_bd, b_bd, IrOp.ConstInt, IrType.I64, -1, -1, -1, -1, 0, 0.0, [])
-        let ini = emit_inst(mut f_bd, b_bd, IrOp.Load, IrType.I64, st_bd, -1, -1, 0, 0, 0.0, [])
-        let is_ini = emit_inst(mut f_bd, b_bd, IrOp.CmpNe, IrType.Bool, ini, zb, -1, 0, 0, 0.0, [])
-        let b_ref = new_block(mut f_bd, String("bd.ref"))
-        let b_chk = new_block(mut f_bd, String("bd.chk"))
-        emit_void(mut f_bd, b_bd, IrOp.CondBr, is_ini, -1, -1, i64(b_ref), i64(b_chk), [])
-        emit_void(mut f_bd, b_ref, IrOp.Ret, m1b, -1, -1, 0, 0, [])
-        let is_nul = emit_inst(mut f_bd, b_chk, IrOp.CmpEq, IrType.Bool, host_p, zb, -1, 0, 0, 0.0, [])
-        let b_unb = new_block(mut f_bd, String("bd.unb"))
-        let b_val = new_block(mut f_bd, String("bd.val"))
-        emit_void(mut f_bd, b_chk, IrOp.CondBr, is_nul, -1, -1, i64(b_unb), i64(b_val), [])
-        emit_void(mut f_bd, b_unb, IrOp.Store, st_bd, zb, -1, 88, 0, [])
-        emit_void(mut f_bd, b_unb, IrOp.Ret, zb, -1, -1, 0, 0, [])
-        let c4b = emit_inst(mut f_bd, b_val, IrOp.ConstInt, IrType.I64, -1, -1, -1, 4, 0, 0.0, [])
-        let c1b = emit_inst(mut f_bd, b_val, IrOp.ConstInt, IrType.I64, -1, -1, -1, 1, 0, 0.0, [])
-        let c104 = emit_inst(mut f_bd, b_val, IrOp.ConstInt, IrType.I64, -1, -1, -1, 104, 0, 0.0, [])
-        let abi_v = emit_inst(mut f_bd, b_val, IrOp.MemLoad, IrType.I64, host_p, zb, -1, 4, 0, 0.0, [])
-        let ssz_v = emit_inst(mut f_bd, b_val, IrOp.MemLoad, IrType.I64, host_p, c4b, -1, 4, 0, 0.0, [])
-        let ok_abi = emit_inst(mut f_bd, b_val, IrOp.CmpEq, IrType.Bool, abi_v, c1b, -1, 0, 0, 0.0, [])
-        let ok_sz = emit_inst(mut f_bd, b_val, IrOp.CmpGe, IrType.Bool, ssz_v, c104, -1, 0, 0, 0.0, [])
-        let ok_all = emit_inst(mut f_bd, b_val, IrOp.And, IrType.Bool, ok_abi, ok_sz, -1, 0, 0, 0.0, [])
-        let b_okb = new_block(mut f_bd, String("bd.ok"))
-        emit_void(mut f_bd, b_val, IrOp.CondBr, ok_all, -1, -1, i64(b_okb), i64(b_ref), [])
-        emit_void(mut f_bd, b_okb, IrOp.Store, st_bd, host_p, -1, 88, 0, [])
-        emit_void(mut f_bd, b_okb, IrOp.Ret, zb, -1, -1, 0, 0, [])
-        m.fns.push(f_bd)
-
-        // Package name/version from calx.toml (or file stem + "")
-        let meta = read_pkg_meta(input_in.copy())
-        let pname = if not meta.name.is_empty() { meta.name.copy() } else { c_mod_name_of_file(input_in.copy()) }
-        let pver = meta.version.copy()
-
-        let pi_idx = i32.wrap(m.fns.len())
-        var f_pi = new_fn(String("calx_plugin_info"), [], IrType.Ptr)
-        let b_pi = new_block(mut f_pi, String("entry"))
-        let st_pi = emit_inst(mut f_pi, b_pi, IrOp.Call, IrType.Ptr, -1, -1, -1, i64(st_fi), 0, 0.0, [])
-        let zpi = emit_inst(mut f_pi, b_pi, IrOp.ConstInt, IrType.I64, -1, -1, -1, 0, 0, 0.0, [])
-        let cached = emit_inst(mut f_pi, b_pi, IrOp.Load, IrType.Ptr, st_pi, -1, -1, 40, 0, 0.0, [])
-        let has_c = emit_inst(mut f_pi, b_pi, IrOp.CmpNe, IrType.Bool, cached, zpi, -1, 0, 0, 0.0, [])
-        let b_hit = new_block(mut f_pi, String("pi.hit"))
-        let b_mk = new_block(mut f_pi, String("pi.mk"))
-        emit_void(mut f_pi, b_pi, IrOp.CondBr, has_c, -1, -1, i64(b_hit), i64(b_mk), [])
-        emit_void(mut f_pi, b_hit, IrOp.Ret, cached, -1, -1, 0, 0, [])
-
-        let c64 = emit_inst(mut f_pi, b_mk, IrOp.ConstInt, IrType.I64, -1, -1, -1, 64, 0, 0.0, [])
-        let desc = emit_inst(mut f_pi, b_mk, IrOp.HeapAlloc, IrType.Ptr, c64, -1, -1, 0, 0, 0.0, [])
-        let c1p = emit_inst(mut f_pi, b_mk, IrOp.ConstInt, IrType.I64, -1, -1, -1, 1, 0, 0.0, [])
-        let c4p = emit_inst(mut f_pi, b_mk, IrOp.ConstInt, IrType.I64, -1, -1, -1, 4, 0, 0.0, [])
-        let c8p = emit_inst(mut f_pi, b_mk, IrOp.ConstInt, IrType.I64, -1, -1, -1, 8, 0, 0.0, [])
-        let c9p = emit_inst(mut f_pi, b_mk, IrOp.ConstInt, IrType.I64, -1, -1, -1, 9, 0, 0.0, [])
-        let tr_v = emit_inst(mut f_pi, b_mk, IrOp.ConstInt, IrType.I64, -1, -1, -1, if opts.allow_unsafe { 1 } else { 0 }, 0, 0.0, [])
-        emit_void(mut f_pi, b_mk, IrOp.MemStore, desc, zpi, c1p, 4, 0, [])
-        emit_void(mut f_pi, b_mk, IrOp.MemStore, desc, c4p, c64, 4, 0, [])
-        emit_void(mut f_pi, b_mk, IrOp.MemStore, desc, c8p, tr_v, 1, 0, [])
-        emit_void(mut f_pi, b_mk, IrOp.MemStore, desc, c9p, c1p, 1, 0, [])
-        let cv_s = emit_inst(mut f_pi, b_mk, IrOp.ConstStr, IrType.Str, -1, -1, -1, i64(intern_str(mut m, String("0.1.0"))), 0, 0.0, [])
-        let cv_c = emit_inst(mut f_pi, b_mk, IrOp.Load, IrType.Ptr, cv_s, -1, -1, 0, 0, 0.0, [])
-        let nm_s = emit_inst(mut f_pi, b_mk, IrOp.ConstStr, IrType.Str, -1, -1, -1, i64(intern_str(mut m, pname)), 0, 0.0, [])
-        let nm_c = emit_inst(mut f_pi, b_mk, IrOp.Load, IrType.Ptr, nm_s, -1, -1, 0, 0, 0.0, [])
-        let vr_s = emit_inst(mut f_pi, b_mk, IrOp.ConstStr, IrType.Str, -1, -1, -1, i64(intern_str(mut m, pver)), 0, 0.0, [])
-        let vr_c = emit_inst(mut f_pi, b_mk, IrOp.Load, IrType.Ptr, vr_s, -1, -1, 0, 0, 0.0, [])
-        emit_void(mut f_pi, b_mk, IrOp.Store, desc, cv_c, -1, 16, 0, [])
-        emit_void(mut f_pi, b_mk, IrOp.Store, desc, nm_c, -1, 24, 0, [])
-        emit_void(mut f_pi, b_mk, IrOp.Store, desc, vr_c, -1, 32, 0, [])
-        let nsym = i64.wrap(user_exp_names.len())
-        let nsym_v = emit_inst(mut f_pi, b_mk, IrOp.ConstInt, IrType.I64, -1, -1, -1, nsym, 0, 0.0, [])
-        emit_void(mut f_pi, b_mk, IrOp.Store, desc, nsym_v, -1, 40, 0, [])
-        let alloc_sz = if nsym > 0 { nsym * 16 } else { 16 }
-        let asz_v = emit_inst(mut f_pi, b_mk, IrOp.ConstInt, IrType.I64, -1, -1, -1, alloc_sz, 0, 0.0, [])
-        let syms_p = emit_inst(mut f_pi, b_mk, IrOp.HeapAlloc, IrType.Ptr, asz_v, -1, -1, 0, 0, 0.0, [])
-        // Resolve this DLL's HMODULE via GetModuleHandleExA(6, &calx_plugin_info, &hmod)
-        let hm_sl = emit_inst(mut f_pi, b_mk, IrOp.Alloca, IrType.Ptr, -1, -1, -1, 8, 0, 0.0, [])
-        emit_void(mut f_pi, b_mk, IrOp.Store, hm_sl, zpi, -1, 0, 0, [])
-        let c6 = emit_inst(mut f_pi, b_mk, IrOp.ConstInt, IrType.I64, -1, -1, -1, 6, 0, 0.0, [])
-        let self_fn = emit_inst(mut f_pi, b_mk, IrOp.FnAddr, IrType.Ptr, -1, -1, -1, i64(pi_idx), 0, 0.0, [])
-        let fp_gmh = ir_dlsym_win(mut m, mut f_pi, b_mk, String("kernel32.dll"), String("GetModuleHandleExA"))
-        emit_void(mut f_pi, b_mk, IrOp.CallIndirect, fp_gmh, -1, -1, 1, 0, [c6, self_fn, hm_sl])
-        let hmod = emit_inst(mut f_pi, b_mk, IrOp.Load, IrType.Ptr, hm_sl, -1, -1, 0, 0, 0.0, [])
-        let fp_gpa = ir_dlsym_win(mut m, mut f_pi, b_mk, String("kernel32.dll"), String("GetProcAddress"))
+fn patch_lib_plugin_info(
+    m: mut IrModule,
+    exports: mut List<ExportEntry>,
+    user_exp_names_in: List<String>,
+    st_fi: i32,
+    input_in: String,
+    src: String,
+    allow_unsafe: bool,
+) {
+    var user_exp_names = user_exp_names_in.copy()
+    if user_exp_names.len() > 1 {
+        var pos_list: List<i64> = []
         for ui in 0usize..user_exp_names.len() {
-            let un = user_exp_names[ui].copy()
-            let us = emit_inst(mut f_pi, b_mk, IrOp.ConstStr, IrType.Str, -1, -1, -1, i64(intern_str(mut m, un)), 0, 0.0, [])
-            let uc = emit_inst(mut f_pi, b_mk, IrOp.Load, IrType.Ptr, us, -1, -1, 0, 0, 0.0, [])
-            let uaddr = emit_inst(mut f_pi, b_mk, IrOp.CallIndirect, IrType.Ptr, fp_gpa, -1, -1, 1, 0, 0.0, [hmod, uc])
-            emit_void(mut f_pi, b_mk, IrOp.Store, syms_p, uc, -1, i64.wrap(ui) * 16, 0, [])
-            emit_void(mut f_pi, b_mk, IrOp.Store, syms_p, uaddr, -1, i64.wrap(ui) * 16 + 8, 0, [])
+            var p = find_substr_from(src.copy(), "fn {user_exp_names[ui]}(", 0)
+            if p < 0 { p = i64.wrap(ui) } else { p = 1000000000 + p }
+            pos_list.push(p)
         }
-        emit_void(mut f_pi, b_mk, IrOp.Store, desc, syms_p, -1, 48, 0, [])
-        let bind_fn = emit_inst(mut f_pi, b_mk, IrOp.FnAddr, IrType.Ptr, -1, -1, -1, i64(bind_idx), 0, 0.0, [])
-        emit_void(mut f_pi, b_mk, IrOp.Store, desc, bind_fn, -1, 56, 0, [])
-        emit_void(mut f_pi, b_mk, IrOp.Store, st_pi, desc, -1, 40, 0, [])
-        emit_void(mut f_pi, b_mk, IrOp.Ret, desc, -1, -1, 0, 0, [])
-        m.fns.push(f_pi)
-        exports.push(ExportEntry { name: String("calx_plugin_info"), fn_idx: pi_idx, is_c_abi: true })
+        for i in 0usize..user_exp_names.len() {
+            var best = i
+            for j in (i + 1)..user_exp_names.len() {
+                if pos_list[j] < pos_list[best] { best = j }
+            }
+            if best != i {
+                let tn = user_exp_names[i].copy()
+                user_exp_names[i] = user_exp_names[best].copy()
+                user_exp_names[best] = tn
+                let tp = pos_list[i]
+                pos_list[i] = pos_list[best]
+                pos_list[best] = tp
+            }
+        }
+    }
+    let bind_idx = i32.wrap(m.fns.len())
+    var f_bd = new_fn(String("__calx_plugin_bind"), [IrType.Ptr], IrType.I64)
+    let b_bd = new_block(mut f_bd, String("entry"))
+    let host_p = emit_inst(mut f_bd, b_bd, IrOp.Param, IrType.Ptr, -1, -1, -1, 0, 0, 0.0, [])
+    let st_bd = emit_inst(mut f_bd, b_bd, IrOp.Call, IrType.Ptr, -1, -1, -1, i64(st_fi), 0, 0.0, [])
+    let zb = emit_inst(mut f_bd, b_bd, IrOp.ConstInt, IrType.I64, -1, -1, -1, 0, 0, 0.0, [])
+    let c1b = emit_inst(mut f_bd, b_bd, IrOp.ConstInt, IrType.I64, -1, -1, -1, 1, 0, 0.0, [])
+    let m1b = emit_inst(mut f_bd, b_bd, IrOp.ConstInt, IrType.I64, -1, -1, -1, -1, 0, 0.0, [])
+    let ini = emit_inst(mut f_bd, b_bd, IrOp.Load, IrType.I64, st_bd, -1, -1, 0, 0, 0.0, [])
+    let is_ini = emit_inst(mut f_bd, b_bd, IrOp.CmpNe, IrType.Bool, ini, zb, -1, 0, 0, 0.0, [])
+    let b_ref = new_block(mut f_bd, String("bd.ref"))
+    let b_bad = new_block(mut f_bd, String("bd.bad"))
+    let b_chk = new_block(mut f_bd, String("bd.chk"))
+    emit_void(mut f_bd, b_bd, IrOp.CondBr, is_ini, -1, -1, i64(b_ref), i64(b_chk), [])
+    emit_void(mut f_bd, b_ref, IrOp.Ret, zb, -1, -1, 0, 0, [])
+    emit_void(mut f_bd, b_bad, IrOp.Ret, m1b, -1, -1, 0, 0, [])
+    let is_nul = emit_inst(mut f_bd, b_chk, IrOp.CmpEq, IrType.Bool, host_p, zb, -1, 0, 0, 0.0, [])
+    let b_unb = new_block(mut f_bd, String("bd.unb"))
+    let b_val = new_block(mut f_bd, String("bd.val"))
+    emit_void(mut f_bd, b_chk, IrOp.CondBr, is_nul, -1, -1, i64(b_unb), i64(b_val), [])
+    emit_void(mut f_bd, b_unb, IrOp.Store, st_bd, zb, -1, 88, 0, [])
+    emit_void(mut f_bd, b_unb, IrOp.Ret, c1b, -1, -1, 0, 0, [])
+    let c4b = emit_inst(mut f_bd, b_val, IrOp.ConstInt, IrType.I64, -1, -1, -1, 4, 0, 0.0, [])
+    let c64b = emit_inst(mut f_bd, b_val, IrOp.ConstInt, IrType.I64, -1, -1, -1, 64, 0, 0.0, [])
+    let abi_v = emit_inst(mut f_bd, b_val, IrOp.MemLoad, IrType.I64, host_p, zb, -1, 4, 0, 0.0, [])
+    let ssz_v = emit_inst(mut f_bd, b_val, IrOp.MemLoad, IrType.I64, host_p, c4b, -1, 4, 0, 0.0, [])
+    let ent_fn = emit_inst(mut f_bd, b_val, IrOp.Load, IrType.Ptr, host_p, -1, -1, 8, 0, 0.0, [])
+    let spd_fn = emit_inst(mut f_bd, b_val, IrOp.Load, IrType.Ptr, host_p, -1, -1, 16, 0, 0.0, [])
+    let ok_abi = emit_inst(mut f_bd, b_val, IrOp.CmpEq, IrType.Bool, abi_v, c1b, -1, 0, 0, 0.0, [])
+    let ok_sz = emit_inst(mut f_bd, b_val, IrOp.CmpGe, IrType.Bool, ssz_v, c64b, -1, 0, 0, 0.0, [])
+    let ok_ent = emit_inst(mut f_bd, b_val, IrOp.CmpNe, IrType.Bool, ent_fn, zb, -1, 0, 0, 0.0, [])
+    let ok_spd = emit_inst(mut f_bd, b_val, IrOp.CmpNe, IrType.Bool, spd_fn, zb, -1, 0, 0, 0.0, [])
+    let ok_1 = emit_inst(mut f_bd, b_val, IrOp.And, IrType.Bool, ok_abi, ok_sz, -1, 0, 0, 0.0, [])
+    let ok_2 = emit_inst(mut f_bd, b_val, IrOp.And, IrType.Bool, ok_ent, ok_spd, -1, 0, 0, 0.0, [])
+    let ok_all = emit_inst(mut f_bd, b_val, IrOp.And, IrType.Bool, ok_1, ok_2, -1, 0, 0, 0.0, [])
+    let b_okb = new_block(mut f_bd, String("bd.ok"))
+    emit_void(mut f_bd, b_val, IrOp.CondBr, ok_all, -1, -1, i64(b_okb), i64(b_bad), [])
+    emit_void(mut f_bd, b_okb, IrOp.Store, st_bd, host_p, -1, 88, 0, [])
+    emit_void(mut f_bd, b_okb, IrOp.Ret, c1b, -1, -1, 0, 0, [])
+    m.fns.push(f_bd)
+
+    let meta = read_pkg_meta(input_in.copy())
+    let pname = if not meta.name.is_empty() { meta.name.copy() } else { c_mod_name_of_file(input_in.copy()) }
+    let pver = meta.version.copy()
+
+    let pi_idx = i32.wrap(m.fns.len())
+    var f_pi = new_fn(String("calx_plugin_info"), [], IrType.Ptr)
+    let b_pi = new_block(mut f_pi, String("entry"))
+    let st_pi = emit_inst(mut f_pi, b_pi, IrOp.Call, IrType.Ptr, -1, -1, -1, i64(st_fi), 0, 0.0, [])
+    let zpi = emit_inst(mut f_pi, b_pi, IrOp.ConstInt, IrType.I64, -1, -1, -1, 0, 0, 0.0, [])
+    let cached = emit_inst(mut f_pi, b_pi, IrOp.Load, IrType.Ptr, st_pi, -1, -1, 40, 0, 0.0, [])
+    let has_c = emit_inst(mut f_pi, b_pi, IrOp.CmpNe, IrType.Bool, cached, zpi, -1, 0, 0, 0.0, [])
+    let b_hit = new_block(mut f_pi, String("pi.hit"))
+    let b_mk = new_block(mut f_pi, String("pi.mk"))
+    emit_void(mut f_pi, b_pi, IrOp.CondBr, has_c, -1, -1, i64(b_hit), i64(b_mk), [])
+    emit_void(mut f_pi, b_hit, IrOp.Ret, cached, -1, -1, 0, 0, [])
+
+    let c64 = emit_inst(mut f_pi, b_mk, IrOp.ConstInt, IrType.I64, -1, -1, -1, 64, 0, 0.0, [])
+    let desc = emit_inst(mut f_pi, b_mk, IrOp.HeapAlloc, IrType.Ptr, c64, -1, -1, 0, 0, 0.0, [])
+    let c1p = emit_inst(mut f_pi, b_mk, IrOp.ConstInt, IrType.I64, -1, -1, -1, 1, 0, 0.0, [])
+    let c4p = emit_inst(mut f_pi, b_mk, IrOp.ConstInt, IrType.I64, -1, -1, -1, 4, 0, 0.0, [])
+    let c8p = emit_inst(mut f_pi, b_mk, IrOp.ConstInt, IrType.I64, -1, -1, -1, 8, 0, 0.0, [])
+    let c9p = emit_inst(mut f_pi, b_mk, IrOp.ConstInt, IrType.I64, -1, -1, -1, 9, 0, 0.0, [])
+    let tr_v = emit_inst(mut f_pi, b_mk, IrOp.ConstInt, IrType.I64, -1, -1, -1, if allow_unsafe { 1 } else { 0 }, 0, 0.0, [])
+    emit_void(mut f_pi, b_mk, IrOp.MemStore, desc, zpi, c1p, 4, 0, [])
+    emit_void(mut f_pi, b_mk, IrOp.MemStore, desc, c4p, c64, 4, 0, [])
+    emit_void(mut f_pi, b_mk, IrOp.MemStore, desc, c8p, tr_v, 1, 0, [])
+    emit_void(mut f_pi, b_mk, IrOp.MemStore, desc, c9p, c1p, 1, 0, [])
+    let cv_s = emit_inst(mut f_pi, b_mk, IrOp.ConstStr, IrType.Str, -1, -1, -1, i64(intern_str(mut m, String("0.1.0"))), 0, 0.0, [])
+    let cv_c = emit_inst(mut f_pi, b_mk, IrOp.Load, IrType.Ptr, cv_s, -1, -1, 0, 0, 0.0, [])
+    let nm_s = emit_inst(mut f_pi, b_mk, IrOp.ConstStr, IrType.Str, -1, -1, -1, i64(intern_str(mut m, pname)), 0, 0.0, [])
+    let nm_c = emit_inst(mut f_pi, b_mk, IrOp.Load, IrType.Ptr, nm_s, -1, -1, 0, 0, 0.0, [])
+    let vr_s = emit_inst(mut f_pi, b_mk, IrOp.ConstStr, IrType.Str, -1, -1, -1, i64(intern_str(mut m, pver)), 0, 0.0, [])
+    let vr_c = emit_inst(mut f_pi, b_mk, IrOp.Load, IrType.Ptr, vr_s, -1, -1, 0, 0, 0.0, [])
+    emit_void(mut f_pi, b_mk, IrOp.Store, desc, cv_c, -1, 16, 0, [])
+    emit_void(mut f_pi, b_mk, IrOp.Store, desc, nm_c, -1, 24, 0, [])
+    emit_void(mut f_pi, b_mk, IrOp.Store, desc, vr_c, -1, 32, 0, [])
+    let nsym = i64.wrap(user_exp_names.len())
+    let nsym_v = emit_inst(mut f_pi, b_mk, IrOp.ConstInt, IrType.I64, -1, -1, -1, nsym, 0, 0.0, [])
+    emit_void(mut f_pi, b_mk, IrOp.Store, desc, nsym_v, -1, 40, 0, [])
+    let alloc_sz = if nsym > 0 { nsym * 16 } else { 16 }
+    let asz_v = emit_inst(mut f_pi, b_mk, IrOp.ConstInt, IrType.I64, -1, -1, -1, alloc_sz, 0, 0.0, [])
+    let syms_p = emit_inst(mut f_pi, b_mk, IrOp.HeapAlloc, IrType.Ptr, asz_v, -1, -1, 0, 0, 0.0, [])
+    let hm_sl = emit_inst(mut f_pi, b_mk, IrOp.Alloca, IrType.Ptr, -1, -1, -1, 8, 0, 0.0, [])
+    emit_void(mut f_pi, b_mk, IrOp.Store, hm_sl, zpi, -1, 0, 0, [])
+    let c6 = emit_inst(mut f_pi, b_mk, IrOp.ConstInt, IrType.I64, -1, -1, -1, 6, 0, 0.0, [])
+    let self_fn = emit_inst(mut f_pi, b_mk, IrOp.FnAddr, IrType.Ptr, -1, -1, -1, i64(pi_idx), 0, 0.0, [])
+    let fp_gmh = ir_dlsym_win(mut m, mut f_pi, b_mk, String("kernel32.dll"), String("GetModuleHandleExA"))
+    emit_void(mut f_pi, b_mk, IrOp.CallIndirect, fp_gmh, -1, -1, 1, 0, [c6, self_fn, hm_sl])
+    let hmod = emit_inst(mut f_pi, b_mk, IrOp.Load, IrType.Ptr, hm_sl, -1, -1, 0, 0, 0.0, [])
+    let fp_gpa = ir_dlsym_win(mut m, mut f_pi, b_mk, String("kernel32.dll"), String("GetProcAddress"))
+    for ui in 0usize..user_exp_names.len() {
+        let un = user_exp_names[ui].copy()
+        let us = emit_inst(mut f_pi, b_mk, IrOp.ConstStr, IrType.Str, -1, -1, -1, i64(intern_str(mut m, un)), 0, 0.0, [])
+        let uc = emit_inst(mut f_pi, b_mk, IrOp.Load, IrType.Ptr, us, -1, -1, 0, 0, 0.0, [])
+        let uaddr = emit_inst(mut f_pi, b_mk, IrOp.CallIndirect, IrType.Ptr, fp_gpa, -1, -1, 1, 0, 0.0, [hmod, uc])
+        emit_void(mut f_pi, b_mk, IrOp.Store, syms_p, uc, -1, i64.wrap(ui) * 16, 0, [])
+        emit_void(mut f_pi, b_mk, IrOp.Store, syms_p, uaddr, -1, i64.wrap(ui) * 16 + 8, 0, [])
+    }
+    emit_void(mut f_pi, b_mk, IrOp.Store, desc, syms_p, -1, 48, 0, [])
+    let bind_fn = emit_inst(mut f_pi, b_mk, IrOp.FnAddr, IrType.Ptr, -1, -1, -1, i64(bind_idx), 0, 0.0, [])
+    emit_void(mut f_pi, b_mk, IrOp.Store, desc, bind_fn, -1, 56, 0, [])
+    emit_void(mut f_pi, b_mk, IrOp.Store, st_pi, desc, -1, 40, 0, [])
+    emit_void(mut f_pi, b_mk, IrOp.Ret, desc, -1, -1, 0, 0, [])
+    m.fns.push(f_pi)
+    exports.push(ExportEntry { name: String("calx_plugin_info"), fn_idx: pi_idx, is_c_abi: true })
+}
+
+fn patch_lib_runtime_ir(
+    m: mut IrModule,
+    exports: mut List<ExportEntry>,
+    on_load_fn: mut i32,
+    on_load_name: String,
+    input_in: String,
+    output_in: String,
+    opts: CheckOpts,
+    target: TargetOs,
+    src: String,
+    c_dll_name: String,
+    c_dll_path: String,
+    is_release: bool,
+) -> bool {
+    if false and output_in.is_empty() {}
+    if not (opts.is_cdylib or opts.is_staticlib or opts.is_plugin) { return false }
+    if match target { Windows => false, Linux => true } { return false }
+
+    patch_lib_cdll_syms(mut m, c_dll_name, c_dll_path)
+
+    let on_panic_map = extract_export_c_on_panic(src.copy())
+    let uses_globals = mod_uses_global_cell(m)
+    let tget_fi = ensure_iso_tls_get_in_mod(mut m)
+    let kind_tag = if opts.is_staticlib { String("staticlib") } else if opts.is_plugin { String("plugin") } else { String("cdylib") }
+    let rel_tag = if is_release { String("rel") } else { String("dbg") }
+    let env_key = "__CX_LS_{hex64(hash_str_64("{make_abs_norm_path(input_in.copy())}|{kind_tag}|{rel_tag}"))}"
+    let st_fi = emit_lib_state_fn(mut m, env_key)
+    let rp_fi = emit_lib_record_panic_fn(mut m, uses_globals)
+    let has_on_load = on_load_fn >= 0 and usize.wrap(on_load_fn) < m.fns.len()
+
+    if has_on_load {
+        patch_lib_on_load_buffering(mut m)
+        on_load_fn = patch_lib_wrap_on_load(mut m, on_load_fn, on_load_name, st_fi, tget_fi, rp_fi)
+    }
+
+    let user_exp_names = patch_lib_wrap_exports(mut m, mut exports, on_panic_map, st_fi, tget_fi, rp_fi, opts.is_plugin)
+    patch_lib_lifecycle_exports(mut m, mut exports, st_fi, uses_globals, has_on_load, uses_globals or opts.is_staticlib)
+
+    if opts.is_plugin {
+        patch_lib_plugin_info(mut m, mut exports, user_exp_names, st_fi, input_in, src, opts.allow_unsafe)
     }
 
     return true
@@ -4150,19 +4628,78 @@ fn patch_build_id_ir(m: mut IrModule, build_id_32: String) {
     }
 }
 
+fn is_hex40(s: String) -> bool {
+    if s.len() != 40 { return false }
+    for i in 0usize..40 {
+        let b = s.byte_at(i)
+        let is_hex = (b >= b'0' and b <= b'9') or (b >= b'a' and b <= b'f') or (b >= b'A' and b <= b'F')
+        if not is_hex { return false }
+    }
+    return true
+}
+
+fn find_git_dir_fast(start_dir: String) -> String {
+    var cur = start_dir.copy()
+    for _ in 0..16 {
+        if cur.is_empty() { break }
+        let cand = path.join(cur.copy(), String(".git"))
+        if is_dir(win_long_path(cand.copy())) { return cand }
+        if is_file(win_long_path(cand.copy())) {
+            if let ok(some(txt)) = read_text(win_long_path(cand)) {
+                let tr = trim_spaces(txt.replace("\r", "").replace("\n", ""))
+                if tr.starts_with("gitdir:") {
+                    let gd = trim_spaces(tr[7..tr.len()].copy())
+                    if not gd.is_empty() {
+                        return if is_abs_path_str(gd.copy()) { gd } else { path.join(cur.copy(), gd) }
+                    }
+                }
+            }
+            return String()
+        }
+        let par = path.parent_dir(cur.copy()) ?? String()
+        if par.is_empty() or par == cur { break }
+        cur = par
+    }
+    return String()
+}
+
+fn resolve_git_ref_fast(git_dir: String, ref_name: String) -> String {
+    let ref_p = win_long_path(path.join(git_dir.copy(), ref_name.copy()))
+    if let ok(some(txt)) = read_text(ref_p) {
+        let h = trim_spaces(txt.replace("\r", "").replace("\n", ""))
+        if is_hex40(h.copy()) { return h }
+    }
+    let packed_p = win_long_path(path.join(git_dir, String("packed-refs")))
+    if let ok(some(ptxt)) = read_text(packed_p) {
+        let lines = split_lines_norm(ptxt)
+        for li in 0usize..lines.len() {
+            let ln = trim_spaces(lines[li].copy())
+            if ln.is_empty() or ln.starts_with("#") or ln.starts_with("^") { continue }
+            if ln.len() > 41 and ln.byte_at(40) == b' ' {
+                let rn = ln[41..ln.len()].copy()
+                if rn == ref_name {
+                    let h = ln[0..40].copy()
+                    if is_hex40(h.copy()) { return h }
+                }
+            }
+        }
+    }
+    return String()
+}
+
 fn query_git_build_info(input: String) -> (String, String, bool) {
     let dir = path.parent_dir(make_abs_norm_path(input)) ?? get_cwd_str()
     let env_rem: List<String> = [String("GIT_DIR"), String("GIT_WORK_TREE"), String("GIT_INDEX_FILE"), String("GIT_COMMON_DIR")]
-    let (ok_gd, code_gd, gd_out, _) = rt_spawn_and_wait(String("git"), [String("rev-parse"), String("--git-dir")], dir.copy(), [], [], env_rem.copy(), true)
-    if not ok_gd or code_gd != 0 {
+    let git_dir = find_git_dir_fast(dir.copy())
+    if git_dir.is_empty() {
         return (String(), String(), false)
     }
-    let git_dir_rel = trim_spaces(gd_out.replace("\r", "").replace("\n", ""))
-    let git_dir = if is_abs_path_str(git_dir_rel.copy()) { git_dir_rel } else { path.join(dir.copy(), git_dir_rel) }
 
     // Read HEAD raw bytes directly so non-UTF-8 branch names become lossy UTF-8 (CLX-847)
     var branch = String()
-    let head_p = win_long_path(path.join(git_dir, String("HEAD")))
+    var commit = String()
+    var ref_rel = String()
+    let head_p = win_long_path(path.join(git_dir.copy(), String("HEAD")))
     if let ok(hbytes) = read(head_p) {
         var trimmed_len = hbytes.len()
         while trimmed_len > 0 and (hbytes[trimmed_len - 1] == b'\n' or hbytes[trimmed_len - 1] == b'\r') {
@@ -4174,13 +4711,35 @@ fn query_git_build_info(input: String) -> (String, String, bool) {
         let pfx = String("ref: refs/heads/")
         if head_s.starts_with(pfx.copy()) {
             branch = head_s[pfx.len()..head_s.len()].copy()
+            ref_rel = head_s[5..head_s.len()].copy()
+        } else if head_s.starts_with("ref: ") {
+            ref_rel = head_s[5..head_s.len()].copy()
+        } else if is_hex40(head_s.copy()) {
+            commit = head_s
         }
     }
 
-    var commit = String()
-    let (ok_c, code_c, c_out, _) = rt_spawn_and_wait(String("git"), [String("rev-parse"), String("HEAD")], dir.copy(), [], [], env_rem.copy(), true)
-    if ok_c and code_c == 0 {
-        commit = trim_spaces(c_out.replace("\r", "").replace("\n", ""))
+    if commit.is_empty() and not ref_rel.is_empty() {
+        commit = resolve_git_ref_fast(git_dir.copy(), ref_rel.copy())
+        if commit.is_empty() {
+            // Check commondir for worktrees
+            let cd_p = win_long_path(path.join(git_dir.copy(), String("commondir")))
+            if let ok(some(cd_txt)) = read_text(cd_p) {
+                let cd_rel = trim_spaces(cd_txt.replace("\r", "").replace("\n", ""))
+                if not cd_rel.is_empty() {
+                    let cd_abs = if is_abs_path_str(cd_rel.copy()) { cd_rel } else { path.join(git_dir.copy(), cd_rel) }
+                    commit = resolve_git_ref_fast(cd_abs, ref_rel)
+                }
+            }
+        }
+        if commit.is_empty() {
+            // Fallback for non-ASCII ref paths on Windows or reftable backends
+            let (ok_h, code_h, h_out, _) = rt_spawn_and_wait(String("git"), [String("rev-parse"), String("--verify"), String("HEAD")], dir.copy(), [], [], env_rem.copy(), true)
+            if ok_h and code_h == 0 {
+                let hc = trim_spaces(h_out.replace("\r", "").replace("\n", ""))
+                if is_hex40(hc.copy()) { commit = hc }
+            }
+        }
     }
 
     var changed = false
@@ -4216,6 +4775,25 @@ fn compute_build_info_payload(input: String, is_release: bool, is_eval: bool) ->
     return (payload, state)
 }
 
+fn patch_build_info_ir_precomputed(m: mut IrModule, input: String, payload: String, state: String) -> (bool, String) {
+    if input.ends_with("calxc/src/main.calx") or input.ends_with("calxc\\src\\main.calx") {
+        return (false, String())
+    }
+    var sentinel = String("1766800000000")
+    sentinel.push_str("\t0.1.0\t\t0\t\t\t0")
+    var found = false
+    for i in 0usize..m.strings.len() {
+        if m.strings[i] == sentinel { found = true; break }
+    }
+    if not found { return (false, String()) }
+    for i in 0usize..m.strings.len() {
+        if m.strings[i] == sentinel {
+            m.strings[i] = payload.copy()
+        }
+    }
+    return (true, state.copy())
+}
+
 fn patch_build_info_ir(m: mut IrModule, input: String, is_release: bool, is_eval: bool) -> (bool, String) {
     if input.ends_with("calxc/src/main.calx") or input.ends_with("calxc\\src\\main.calx") {
         return (false, String())
@@ -4233,7 +4811,7 @@ fn patch_build_info_ir(m: mut IrModule, input: String, is_release: bool, is_eval
             m.strings[i] = payload.copy()
         }
     }
-    return (true, state)
+    return (true, state.copy())
 }
 
 // --- @test assert panic location patching (tests/basics/test_command.calx) ---
@@ -9575,14 +10153,16 @@ fn main() {
                 }
             }
         }
-        let tmp = match temp_dir() {
-            ok(d) => d,
-            err(e) => { eprintln("calxc: temp_dir: {e}"); exit(1) },
-        }
+        let run_base = path.join(cache_dir(), String("run_tmp"))
         let rh = hex64(hash_str_64("{input}|{unsafe { cx_clock_unix_ms() }}"))
-        let exe_path = path.join(tmp, if os() == "windows" { "calxc_run_{rh}.exe" } else { "calxc_run_{rh}" })
+        let run_scratch_dir = path.join(run_base, "calxc_run_{rh}")
+        ensure_parent_dir(path.join(run_scratch_dir.copy(), String("app.exe")))
+        let exe_path = path.join(run_scratch_dir.copy(), if os() == "windows" { "calxc_run_{rh}.exe" } else { "calxc_run_{rh}" })
         let st = compile_file_ex(input, exe_path.copy(), target, ct, opt_level, show_ir, true, false, opts, extra_mode, [], [], [], String(), verbose, false, cpu_level, link_dirs.copy(), link_libs)
-        if not st.ok { exit(1) }
+        if not st.ok {
+            match remove_dir_all(win_long_path(run_scratch_dir)) { ok => {}, err(_) => {} }
+            exit(1)
+        }
         if timings {
             if st.cache_hit {
                 eprintln("nothing changed ({st.total_ms:.2} ms)")
@@ -9591,20 +10171,29 @@ fn main() {
             }
         }
         var exec_p = exe_path.copy()
-        var remove_temp = true
+        var run_path_dirs = link_dirs.copy()
+        run_path_dirs.push(run_scratch_dir.copy())
         if use_win_runpath {
             let (rdir, run_exe, stamp_f) = windows_run_target(orig_input.copy(), is_release)
             let (_, bh) = hash_file_64(exe_path.copy())
-            exec_p = place_run_exe_from_file(exe_path.copy(), rdir, run_exe, stamp_f, "{hex64(bh)}")
-            if exec_p != exe_path {
-                match remove_file(win_long_path(exe_path.copy())) { ok => {}, err(_) => {} }
-                remove_temp = false
+            exec_p = place_run_exe_from_file(exe_path.copy(), rdir.copy(), run_exe, stamp_f, "{hex64(bh)}")
+            // Copy any companion *_c.dll into rdir so the exe finds it next to itself too
+            let scratch_entries = list_dir_names(run_scratch_dir.copy())
+            for si in 0usize..scratch_entries.len() {
+                let sn = scratch_entries[si].copy()
+                if sn.ends_with(".dll") or sn.ends_with(".so") {
+                    let s_from = path.join(run_scratch_dir.copy(), sn.copy())
+                    let s_to = path.join(rdir.copy(), sn)
+                    copy_file_bytes(s_from, s_to)
+                }
             }
         }
-        let rc = run_child_program(exec_p.copy(), run_args, script_abs, link_dirs)
-        if remove_temp {
-            match remove_file(win_long_path(exe_path)) { ok => {}, err(_) => {} }
+        let rc = run_child_program(exec_p.copy(), run_args, script_abs, run_path_dirs)
+        let rem_entries = list_dir_names(run_scratch_dir.copy())
+        for ri in 0usize..rem_entries.len() {
+            match remove_file(win_long_path(path.join(run_scratch_dir.copy(), rem_entries[ri].copy()))) { ok => {}, err(_) => {} }
         }
+        match remove_dir_all(win_long_path(run_scratch_dir)) { ok => {}, err(_) => {} }
         if rc != 0 { exit(u8.wrap(rc)) }
         return
     }
