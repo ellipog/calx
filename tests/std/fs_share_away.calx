@@ -1,0 +1,42 @@
+// std.fs on Windows with a network share whose server can't be reached: what's there can't be told,
+// so it's an error with the system's code, 53, ERROR_BAD_NETPATH, and not `NotFound` or `none`
+// (CLX-893).
+import std.fs.{FsError, exists, is_dir, is_file, kind, metadata, open_read, read, remove_file, separator}
+
+fn away(e: FsError) -> bool {
+    return match e {
+        Os(code) => code == 53,
+        _ => false,
+    }
+}
+
+fn main() {
+    var asked = true
+    var told = false
+    if separator() == "\\" {
+        // No server can have a name in `.invalid`.
+        let path = "\\\\calx-away.invalid\\worlds\\level.dat"
+        asked = match kind(path) {
+            ok(_) => false,
+            err(e) => away(e),
+        }
+        match metadata(path) {
+            ok(_) => asked = false,
+            err(e) => asked = asked and away(e),
+        }
+        match read(path) {
+            ok(_) => asked = false,
+            err(e) => asked = asked and away(e),
+        }
+        match open_read(path) {
+            ok(_) => asked = false,
+            err(e) => asked = asked and away(e),
+        }
+        match remove_file(path) {
+            ok => asked = false,
+            err(e) => asked = asked and away(e),
+        }
+        told = is_file(path) or is_dir(path) or exists(path)
+    }
+    println("{asked} {told}")    // out: true false
+}

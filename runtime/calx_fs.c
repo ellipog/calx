@@ -106,12 +106,13 @@ cx_u8 cx_fs_separator(void) {
 
 #ifdef _WIN32
 
+/* A network share whose server can't be reached, ERROR_BAD_NETPATH, isn't FS_NOT_FOUND, as what's
+ * there can't be told. */
 static void fail_win(DWORD e) {
     switch (e) {
     case ERROR_FILE_NOT_FOUND:
     case ERROR_PATH_NOT_FOUND:
     case ERROR_INVALID_DRIVE:
-    case ERROR_BAD_NETPATH:
         fs_fail(FS_NOT_FOUND, (cx_i32)e);
         break;
     case ERROR_ACCESS_DENIED:
@@ -437,7 +438,7 @@ cx_u32 cx_fs_kind(const cx_u8* path, size_t len, cx_u32 follow) {
     cx_u32 kind;
     if (attrs == INVALID_FILE_ATTRIBUTES) {
         DWORD e = GetLastError();
-        if (e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND || e == ERROR_INVALID_NAME || e == ERROR_BAD_NETPATH) {
+        if (e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND || e == ERROR_INVALID_NAME) {
             kind = KIND_NONE;
         } else {
             fail_win(e);
