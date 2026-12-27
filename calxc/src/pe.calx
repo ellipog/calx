@@ -2,7 +2,7 @@
 // Synthesizes complete, directly runnable Windows PE32+ executables, PE32+ DLLs,
 // COFF short-import .lib archives, and COFF static .lib archives in memory with zero external tools.
 
-import x64.{CodeImage, Fixup}
+import x64.{CodeImage, Fixup, RT_COUNT}
 import std.env.{variable}
 import std.time.{Instant}
 
@@ -431,7 +431,7 @@ pub fn emit_pe64(img: CodeImage) -> List<u8> {
     let sec_align: i64 = 0x1000
     let file_align: i64 = 0x200
     let image_base: i64 = 0x140000000
-    let pd_idx: usize = 153
+    let pd_idx: usize = RT_COUNT
     let has_pdata = img.rt_offs.len() > pd_idx + 1 and img.rt_offs[pd_idx] == 0x50444154
     let headers_raw: i64 = if has_pdata { 0x400 } else { 0x200 }
 
@@ -857,7 +857,9 @@ pub fn emit_pe64_dll(
     let sec_align: i64 = 0x1000
     let file_align: i64 = 0x200
     let image_base: i64 = 0x180000000
-    let headers_raw: i64 = 0x200
+    let pd_idx: usize = RT_COUNT
+    let has_pdata = img.rt_offs.len() > pd_idx + 1 and img.rt_offs[pd_idx] == 0x50444154
+    let headers_raw: i64 = if has_pdata { 0x400 } else { 0x200 }
 
     // Section 1: .text
     let text_rva: i64 = 0x1000
@@ -992,15 +994,72 @@ pub fn emit_pe64_dll(
         patch_u32(mut rdata, edt_off + 36, rdata_rva + eot_off)   // AddressOfNameOrdinals
     }
 
+    // Optional Win64 .pdata unwind table for `std.stacks` cdylibs
+    var pdata_buf: List<u8> = []
+    if has_pdata {
+        let n_pd = usize.wrap(img.rt_offs[pd_idx + 1])
+        var uw_keys: List<i64> = []
+        var uw_rvas: List<i64> = []
+        for pi in 0usize..n_pd {
+            let base_i = pd_idx + 2 + pi * 4
+            let f_beg = img.rt_offs[base_i]
+            let f_end = img.rt_offs[base_i + 1]
+            let ukey = img.rt_offs[base_i + 2]
+            var uw_rva: i64 = -1
+            for ui in 0usize..uw_keys.len() {
+                if uw_keys[ui] == ukey { uw_rva = uw_rvas[ui]; break }
+            }
+            if uw_rva < 0 {
+                while (rdata.len() & 3) != 0 { rdata.push(0u8) }
+                uw_rva = rdata_rva + i64.wrap(rdata.len())
+                uw_keys.push(ukey)
+                uw_rvas.push(uw_rva)
+                let n_sg = ukey & 7
+                let prolog_sz = (ukey >> 32) & 255
+                let rbp_push_end = (ukey >> 40) & 255
+                let n_codes = n_sg + 2
+                rdata.push(1u8)
+                rdata.push(u8.wrap(prolog_sz))
+                rdata.push(u8.wrap(n_codes))
+                rdata.push(5u8)
+                rdata.push(u8.wrap(prolog_sz)); rdata.push(3u8)
+                rdata.push(u8.wrap(rbp_push_end)); rdata.push(0x50u8)
+                var cur_off = rbp_push_end - 1
+                var j = n_sg
+                while j > 0 {
+                    j -= 1
+                    let reg = (ukey >> (4 + j * 4)) & 15
+                    rdata.push(u8.wrap(cur_off))
+                    rdata.push(u8.wrap((reg << 4)))
+                    cur_off -= if reg >= 8 { 2 } else { 1 }
+                }
+                if (n_codes & 1) != 0 { push_u16(mut rdata, 0) }
+            }
+            push_u32(mut pdata_buf, text_rva + f_beg)
+            push_u32(mut pdata_buf, text_rva + f_end)
+            push_u32(mut pdata_buf, uw_rva)
+        }
+    }
+
     let rdata_vsize: i64 = i64.wrap(rdata.len())
     let rdata_raw_sz: i64 = align_up(if rdata_vsize > 0 { rdata_vsize } else { 1 }, file_align)
     let rdata_raw_ptr: i64 = text_raw_ptr + text_raw_sz
 
+    // Optional .pdata section right after .rdata
+    let pdata_rva: i64 = align_up(rdata_rva + (if rdata_vsize > 0 { rdata_vsize } else { 1 }), sec_align)
+    let pdata_vsize: i64 = i64.wrap(pdata_buf.len())
+    let pdata_raw_sz: i64 = if has_pdata { align_up(if pdata_vsize > 0 { pdata_vsize } else { 1 }, file_align) } else { 0 }
+    let pdata_raw_ptr: i64 = rdata_raw_ptr + rdata_raw_sz
+
     // Section 3: .data (RW globals)
-    let data_rva: i64 = align_up(rdata_rva + (if rdata_vsize > 0 { rdata_vsize } else { 1 }), sec_align)
+    let data_rva: i64 = if has_pdata {
+        align_up(pdata_rva + (if pdata_vsize > 0 { pdata_vsize } else { 1 }), sec_align)
+    } else {
+        pdata_rva
+    }
     let data_vsize: i64 = img.data_size
     let data_raw_sz: i64 = align_up(if data_vsize > 0 { data_vsize } else { 1 }, file_align)
-    let data_raw_ptr: i64 = rdata_raw_ptr + rdata_raw_sz
+    let data_raw_ptr: i64 = pdata_raw_ptr + pdata_raw_sz
 
     // Section 4: .reloc (Base Relocation Table — IMAGE_REL_BASED_DIR64 = 0xA000 | page_off)
     let reloc_rva: i64 = align_up(data_rva + (if data_vsize > 0 { data_vsize } else { 1 }), sec_align)
@@ -1059,7 +1118,7 @@ pub fn emit_pe64_dll(
 
     // 3. COFF File Header (20 bytes)
     push_u16(mut pe, 0x8664)  // Machine: AMD64
-    push_u16(mut pe, 4)       // NumberOfSections (.text, .rdata, .data, .reloc)
+    push_u16(mut pe, if has_pdata { 5 } else { 4 }) // NumberOfSections (.text, .rdata, [.pdata,] .data, .reloc)
     push_u32(mut pe, 0)       // TimeDateStamp
     push_u32(mut pe, 0)       // PointerToSymbolTable
     push_u32(mut pe, 0)       // NumberOfSymbols
@@ -1071,7 +1130,7 @@ pub fn emit_pe64_dll(
     push_u16(mut pe, 0x020B)                                   // Magic: PE32+
     pe.push(1u8); pe.push(0u8)                                 // LinkerVersion 1.0
     push_u32(mut pe, text_raw_sz)                              // SizeOfCode
-    push_u32(mut pe, rdata_raw_sz + data_raw_sz + reloc_raw_sz)// SizeOfInitializedData
+    push_u32(mut pe, rdata_raw_sz + pdata_raw_sz + data_raw_sz + reloc_raw_sz)// SizeOfInitializedData
     push_u32(mut pe, 0)                                        // SizeOfUninitializedData
     push_u32(mut pe, entry_rva)                                // AddressOfEntryPoint
     push_u32(mut pe, text_rva)                                 // BaseOfCode
@@ -1098,7 +1157,8 @@ pub fn emit_pe64_dll(
     push_u32(mut pe, edt_rva); push_u32(mut pe, edt_size)             // 0: Export
     push_u32(mut pe, rdata_rva + idt_off); push_u32(mut pe, idt_size) // 1: Import
     push_u32(mut pe, 0); push_u32(mut pe, 0)                          // 2: Resource
-    push_u32(mut pe, 0); push_u32(mut pe, 0)                          // 3: Exception
+    push_u32(mut pe, if has_pdata { pdata_rva } else { 0 })           // 3: Exception (.pdata)
+    push_u32(mut pe, if has_pdata { pdata_vsize } else { 0 })
     push_u32(mut pe, 0); push_u32(mut pe, 0)                          // 4: Security
     push_u32(mut pe, reloc_rva); push_u32(mut pe, reloc_vsize)        // 5: BaseReloc
     for _ in 6..12 { push_u32(mut pe, 0); push_u32(mut pe, 0) }
@@ -1122,6 +1182,15 @@ pub fn emit_pe64_dll(
     push_u32(mut pe, rdata_raw_ptr)
     push_zeros(mut pe, 12)
     push_u32(mut pe, 0x40000040) // INITIALIZED_DATA | READ
+    if has_pdata {
+        push_name8(mut pe, String(".pdata"))
+        push_u32(mut pe, pdata_vsize)
+        push_u32(mut pe, pdata_rva)
+        push_u32(mut pe, pdata_raw_sz)
+        push_u32(mut pe, pdata_raw_ptr)
+        push_zeros(mut pe, 12)
+        push_u32(mut pe, 0x40000040) // INITIALIZED_DATA | READ
+    }
     // .data
     push_name8(mut pe, String(".data"))
     push_u32(mut pe, data_vsize)
@@ -1157,6 +1226,12 @@ pub fn emit_pe64_dll(
     while i64.wrap(pe.len()) < rdata_raw_ptr { pe.push(0u8) }
 
     __calxc_bytes_append(mut pe, rdata)
+    while i64.wrap(pe.len()) < pdata_raw_ptr { pe.push(0u8) }
+
+    if has_pdata {
+        __calxc_bytes_append(mut pe, pdata_buf)
+        while i64.wrap(pe.len()) < pdata_raw_ptr + pdata_raw_sz { pe.push(0u8) }
+    }
     while i64.wrap(pe.len()) < data_raw_ptr { pe.push(0u8) }
 
     push_zeros(mut pe, data_raw_sz)

@@ -7,7 +7,7 @@
 //   5. Loop Bounds-Check Elimination (for i in 0..list.len() -> ListGetUnchecked / ListSetUnchecked)
 //   6. Dead Code Elimination (DCE) & Unreachable Block Pruning
 
-import ir.{BLK_FOR_BODY, BLK_FOR_COND, BLK_FOR_STEP, BLK_FOR_UNROLL, BLK_IF_END, BLK_WHILE_COND, IrFn, IrInst, IrModule, IrOp, IrType, blk_tag_name, emit_inst, emit_void, intern_str, ir_fval, ir_pack_ctd, ir_ty, new_block, new_fn, new_module}
+import ir.{BLK_FOR_BODY, BLK_FOR_COND, BLK_FOR_STEP, BLK_FOR_UNROLL, BLK_IF_END, BLK_WHILE_COND, IrBlock, IrFn, IrInst, IrModule, IrOp, IrType, blk_tag_name, emit_inst, emit_void, intern_str, ir_fval, ir_pack_ctd, ir_ty, new_block, new_fn, new_module}
 import std.env.{variable}
 import std.time.{Instant}
 
@@ -17,6 +17,8 @@ fn __calxc_scratch_free() {}
 fn __calxc_main_enter() {}
 fn __calxc_main_exit() {}
 fn __calxc_empty_i32_list() -> List<i32> { return [] }
+fn __calxc_borrow_inst(xs: List<IrInst>, idx: usize) -> IrInst { return xs[idx].copy() }
+fn __calxc_borrow_blk(xs: List<IrBlock>, idx: usize) -> IrBlock { return xs[idx].copy() }
 fn __calxc_borrow_str_val(_m: IrModule) -> IrModule { return new_module() }
 fn __calxc_is_native() -> bool { return false }
 fn __calxc_spawn_opt(f: fn(mut OptParCtx), ctx: mut OptParCtx) -> i64 { f(mut ctx); return 0 }
@@ -58,9 +60,9 @@ fn resolve(f: IrFn, v: i32) -> i32 {
     var cur = v
     var steps: i32 = 0
     while cur >= 0 and steps < 16 {
-        let u = usize.wrap(cur)
-        if match f.insts[u].op { Copy => true, _ => false } and f.insts[u].a >= 0 {
-            cur = f.insts[u].a
+        let ins_r = __calxc_borrow_inst(f.insts, usize.wrap(cur))
+        if match ins_r.op { Copy => true, _ => false } and ins_r.a >= 0 {
+            cur = ins_r.a
             steps += 1
         } else {
             break
@@ -71,6 +73,9 @@ fn resolve(f: IrFn, v: i32) -> i32 {
 
 struct OptScratch {
     scalars: List<u8>
+    scalar_ids: List<usize>
+    scalars_dirty: bool
+    has_snew: bool
     alloca_blk: List<i32>
     store_count: List<i32>
     store_val: List<i32>
@@ -85,11 +90,18 @@ struct OptScratch {
     cse_cnt: i32
     used: List<bool>
     loaded_slots: List<u8>
+    load_ids: List<usize>
+    load_blks: List<i32>
+    store_inst: List<i32>
+    unrep_loads: List<i32>
 }
 
 fn new_opt_scratch() -> OptScratch {
     return OptScratch {
         scalars: [],
+        scalar_ids: [],
+        scalars_dirty: false,
+        has_snew: false,
         alloca_blk: [],
         store_count: [],
         store_val: [],
@@ -104,6 +116,10 @@ fn new_opt_scratch() -> OptScratch {
         cse_cnt: 0,
         used: [],
         loaded_slots: [],
+        load_ids: [],
+        load_blks: [],
+        store_inst: [],
+        unrep_loads: [],
     }
 }
 
@@ -145,46 +161,60 @@ fn prep_i32(buf: mut List<i32>, n: usize, v: i32) {
     for _ in cur..n { buf.push(v) }
 }
 
-// Fill `out[0..n]` with 1 for non-escaping 8-byte scalar Allocas, 0 otherwise; returns count.
-fn find_scalar_allocas_into(f: IrFn, out: mut List<u8>) -> i32 {
+fn find_scalar_allocas_sc(f: IrFn, sc: mut OptScratch) -> i32 {
     let n = f.insts.len()
-    var has_any_alloca = false
-    for i in 0usize..n {
-        if not ((f.insts[i].c_ty & 1) != 0) and match f.insts[i].op { Alloca => f.insts[i].imm == 8, _ => false } {
-            has_any_alloca = true
-            break
+    if sc.scalars_dirty {
+        let clen = if sc.scalars.len() > n { sc.scalars.len() } else { n }
+        prep_u8(mut sc.scalars, clen, 0u8)
+        sc.scalars_dirty = false
+    } else {
+        for si in 0usize..sc.scalar_ids.len() {
+            let sid = sc.scalar_ids[si]
+            if sid < sc.scalars.len() { sc.scalars[sid] = 0u8 }
         }
+        while sc.scalars.len() < n { sc.scalars.push(0u8) }
     }
-    if not has_any_alloca { return 0 }
-    prep_u8(mut out, n, 0u8)
+    sc.scalar_ids.clear()
+    sc.has_snew = false
     var cnt: i32 = 0
     for i in 0usize..n {
-        if not ((f.insts[i].c_ty & 1) != 0) and match f.insts[i].op { Alloca => f.insts[i].imm == 8, _ => false } {
-            let id = f.insts[i].id
+        let ins = __calxc_borrow_inst(f.insts, i)
+        if ((ins.c_ty & 1) != 0) { continue }
+        let op = ins.op
+        if match op { Alloca => ins.imm == 8, _ => false } {
+            let id = ins.id
             if id >= 0 and usize.wrap(id) < n {
-                out[usize.wrap(id)] = 1u8
+                let u = usize.wrap(id)
+                sc.scalars[u] = 1u8
+                sc.scalar_ids.push(u)
                 cnt += 1
             }
+        } else if not sc.has_snew and match op { ListNew => ins.imm2 == -1 and ins.imm >= 1 and ins.imm <= 4, _ => false } {
+            sc.has_snew = true
         }
     }
     if cnt == 0 { return 0 }
     for i in 0usize..n {
-        if ((f.insts[i].c_ty & 1) != 0) { continue }
-        let ib = f.insts[i].b
-        let ic = i32.wrap(f.insts[i].c_ty >> 32)
-        if ib >= 0 and usize.wrap(ib) < n and out[usize.wrap(ib)] != 0u8 { out[usize.wrap(ib)] = 0u8; cnt -= 1 }
-        if ic >= 0 and usize.wrap(ic) < n and out[usize.wrap(ic)] != 0u8 { out[usize.wrap(ic)] = 0u8; cnt -= 1 }
-        for ai in 0usize..f.insts[i].args.len() {
-            let av = f.insts[i].args[ai]
-            if av >= 0 and usize.wrap(av) < n and out[usize.wrap(av)] != 0u8 { out[usize.wrap(av)] = 0u8; cnt -= 1 }
+        let ins = __calxc_borrow_inst(f.insts, i)
+        if ((ins.c_ty & 1) != 0) { continue }
+        let op = ins.op
+        let ib = ins.b
+        let ic = i32.wrap(ins.c_ty >> 32)
+        if ib >= 0 and usize.wrap(ib) < n and sc.scalars[usize.wrap(ib)] != 0u8 { sc.scalars[usize.wrap(ib)] = 0u8; cnt -= 1 }
+        if ic >= 0 and usize.wrap(ic) < n and sc.scalars[usize.wrap(ic)] != 0u8 { sc.scalars[usize.wrap(ic)] = 0u8; cnt -= 1 }
+        if match op { Call | CallIndirect | PtrStoreIdx8Checked => true, _ => false } {
+            for ai in 0usize..ins.args.len() {
+                let av = ins.args[ai]
+                if av >= 0 and usize.wrap(av) < n and sc.scalars[usize.wrap(av)] != 0u8 { sc.scalars[usize.wrap(av)] = 0u8; cnt -= 1 }
+            }
         }
-        let ia = f.insts[i].a
-        if ia >= 0 and usize.wrap(ia) < n and out[usize.wrap(ia)] != 0u8 {
-            let ok_use = match f.insts[i].op {
-                Load | Store => f.insts[i].imm == 0,
+        let ia = ins.a
+        if ia >= 0 and usize.wrap(ia) < n and sc.scalars[usize.wrap(ia)] != 0u8 {
+            let ok_use = match op {
+                Load | Store => ins.imm == 0,
                 _ => false,
             }
-            if not ok_use { out[usize.wrap(ia)] = 0u8; cnt -= 1 }
+            if not ok_use { sc.scalars[usize.wrap(ia)] = 0u8; cnt -= 1 }
         }
     }
     return cnt
@@ -889,73 +919,103 @@ fn opt_tco_to_loop(f: mut IrFn, fn_idx: i64) -> bool {
 //   - Store is in block 0 (entry, dominates all blocks), OR
 //   - Alloca and its single Store are in the SAME block B (structured Calx `let` inside a loop/branch),
 //     and no Load of that Alloca appears before the Store in block B.
-fn opt_single_store_mem2reg_sc(f: mut IrFn, sc: mut OptScratch, n_sc: i32) -> bool {
-    if f.blocks.len() == 0 or n_sc == 0 { return false }
+// Returns bitmask: bit 0 = promoted any load, bit 1 = any scalar alloca has >= 2 stores
+fn opt_single_store_mem2reg_sc(f: mut IrFn, sc: mut OptScratch, n_sc: i32) -> i32 {
+    if f.blocks.len() == 0 or n_sc == 0 { return 0 }
     let n = f.insts.len()
-    prep_i32(mut sc.alloca_blk, n, -2)
-    prep_i32(mut sc.store_count, n, 0)
-    prep_i32(mut sc.store_val, n, -1)
-    prep_i32(mut sc.store_blk, n, -1)
-    prep_u8(mut sc.bad_order, n, 0u8)
+    while sc.alloca_blk.len() < n { sc.alloca_blk.push(-2) }
+    while sc.store_count.len() < n { sc.store_count.push(0) }
+    while sc.store_val.len() < n { sc.store_val.push(-1) }
+    while sc.store_blk.len() < n { sc.store_blk.push(-1) }
+    while sc.bad_order.len() < n { sc.bad_order.push(0u8) }
+    while sc.store_inst.len() < n { sc.store_inst.push(-1) }
+    while sc.unrep_loads.len() < n { sc.unrep_loads.push(0) }
+    for si in 0usize..sc.scalar_ids.len() {
+        let u = sc.scalar_ids[si]
+        sc.alloca_blk[u] = -2
+        sc.store_count[u] = 0
+        sc.store_val[u] = -1
+        sc.store_blk[u] = -1
+        sc.bad_order[u] = 0u8
+        sc.store_inst[u] = -1
+        sc.unrep_loads[u] = 0
+    }
+    sc.load_ids.clear()
+    sc.load_blks.clear()
+    var any_multi = false
     for bi in 0usize..f.blocks.len() {
-        let blen = f.blocks[bi].insts.len()
+        let blk_i = __calxc_borrow_blk(f.blocks, bi).insts
+        let blen = blk_i.len()
+        let bi32 = i32.wrap(bi)
         for ii in 0usize..blen {
-            let u = usize.wrap(f.blocks[bi].insts[ii])
-            if ((f.insts[u].c_ty & 1) != 0) { continue }
-            let op = f.insts[u].op
+            let u = usize.wrap(blk_i[ii])
+            let ins = __calxc_borrow_inst(f.insts, u)
+            if ((ins.c_ty & 1) != 0) { continue }
+            let op = ins.op
             if match op { Alloca => true, _ => false } {
-                let id = f.insts[u].id
+                let id = ins.id
                 if id >= 0 and usize.wrap(id) < n and sc.scalars[usize.wrap(id)] != 0u8 {
-                    sc.alloca_blk[usize.wrap(id)] = i32.wrap(bi)
+                    sc.alloca_blk[usize.wrap(id)] = bi32
                 }
             } else if match op { Store => true, _ => false } {
-                let sl = f.insts[u].a
+                let sl = ins.a
                 if sl >= 0 and usize.wrap(sl) < n and sc.scalars[usize.wrap(sl)] != 0u8 {
                     let slu = usize.wrap(sl)
                     let prev = sc.store_count[slu]
                     sc.store_count[slu] = prev + 1
                     if prev == 0 {
-                        sc.store_val[slu] = resolve(f, f.insts[u].b)
-                        sc.store_blk[slu] = i32.wrap(bi)
+                        sc.store_val[slu] = resolve(f, ins.b)
+                        sc.store_blk[slu] = bi32
+                        sc.store_inst[slu] = i32.wrap(u)
+                    } else if prev == 1 {
+                        any_multi = true
                     }
                 }
             } else if match op { Load => true, _ => false } {
-                let sl = f.insts[u].a
+                let sl = ins.a
                 if sl >= 0 and usize.wrap(sl) < n and sc.scalars[usize.wrap(sl)] != 0u8 {
                     let slu = usize.wrap(sl)
-                    if sc.alloca_blk[slu] == i32.wrap(bi) and sc.store_blk[slu] < 0 {
+                    if sc.store_blk[slu] < 0 {
                         sc.bad_order[slu] = 1u8
                     }
+                    sc.load_ids.push(u)
+                    sc.load_blks.push(bi32)
                 }
             }
         }
     }
+    let mbit: i32 = if any_multi { 2 } else { 0 }
     var changed = false
-    for bi in 0usize..f.blocks.len() {
-        let blen = f.blocks[bi].insts.len()
-        for ii in 0usize..blen {
-            let u = usize.wrap(f.blocks[bi].insts[ii])
-            if ((f.insts[u].c_ty & 1) != 0) { continue }
-            if match f.insts[u].op { Load => true, _ => false } {
-                let sl = f.insts[u].a
-                if sl >= 0 and usize.wrap(sl) < n and sc.store_count[usize.wrap(sl)] == 1 and sc.bad_order[usize.wrap(sl)] == 0u8 {
-                    let slu = usize.wrap(sl)
-                    let sb = sc.store_blk[slu]
-                    let ab = sc.alloca_blk[slu]
-                    if sb == 0 or (sb >= 0 and sb == ab) {
-                        let sv = sc.store_val[slu]
-                        if sv >= 0 {
-                            f.insts[u].op = IrOp.Copy
-                            f.insts[u].a = sv
-                            f.insts[u].b = -1
-                            changed = true
-                        }
-                    }
+    for li in 0usize..sc.load_ids.len() {
+        let u = sc.load_ids[li]
+        let slu = usize.wrap(f.insts[u].a)
+        if sc.store_count[slu] == 1 and sc.bad_order[slu] == 0u8 {
+            let sb = sc.store_blk[slu]
+            if sb >= 0 and (sb == 0 or sb == sc.alloca_blk[slu] or sb == sc.load_blks[li]) {
+                let sv = sc.store_val[slu]
+                if sv >= 0 {
+                    f.insts[u].op = IrOp.Copy
+                    f.insts[u].a = sv
+                    f.insts[u].b = -1
+                    changed = true
+                    continue
                 }
             }
         }
+        sc.unrep_loads[slu] += 1
     }
-    return changed
+    for si in 0usize..sc.scalar_ids.len() {
+        let slu = sc.scalar_ids[si]
+        if sc.scalars[slu] != 0u8 and sc.unrep_loads[slu] == 0 and sc.bad_order[slu] == 0u8 and sc.store_count[slu] <= 1 {
+            let st_u = sc.store_inst[slu]
+            if st_u >= 0 {
+                f.insts[usize.wrap(st_u)].c_ty = f.insts[usize.wrap(st_u)].c_ty | 1
+                changed = true
+            }
+            f.insts[slu].c_ty = f.insts[slu].c_ty | 1
+        }
+    }
+    return mbit | (if changed { 1 } else { 0 })
 }
 
 // Pass 1: Local Store-to-Load Forwarding (within each basic block, scalar allocas only).
@@ -964,19 +1024,21 @@ fn opt_store_load_fwd_sc(f: mut IrFn, sc: mut OptScratch, n_sc: i32) {
     let n = f.insts.len()
     ensure_slot_arrays(mut sc, n)
     for bi in 0usize..f.blocks.len() {
-        let blen = f.blocks[bi].insts.len()
+        let blk_sl = __calxc_borrow_blk(f.blocks, bi).insts
+        let blen = blk_sl.len()
         if blen <= 1 { continue }
         let g = next_slot_gen(mut sc)
         for ii in 0usize..blen {
-            let id = usize.wrap(f.blocks[bi].insts[ii])
-            if ((f.insts[id].c_ty & 1) != 0) { continue }
-            let op = f.insts[id].op
-            let ia = f.insts[id].a
-            let iimm = f.insts[id].imm
+            let id = usize.wrap(blk_sl[ii])
+            let ins_sl = __calxc_borrow_inst(f.insts, id)
+            if ((ins_sl.c_ty & 1) != 0) { continue }
+            let op = ins_sl.op
+            let ia = ins_sl.a
+            let iimm = ins_sl.imm
             match op {
                 Store => {
                     if iimm == 0 and ia >= 0 and usize.wrap(ia) < n and sc.scalars[usize.wrap(ia)] != 0u8 {
-                        let v = resolve(f, f.insts[id].b)
+                        let v = resolve(f, ins_sl.b)
                         let iau = usize.wrap(ia)
                         sc.slot_gen[iau] = g
                         sc.store_val[iau] = v
@@ -991,7 +1053,7 @@ fn opt_store_load_fwd_sc(f: mut IrFn, sc: mut OptScratch, n_sc: i32) {
                             f.insts[id].b = -1
                         } else {
                             sc.slot_gen[iau] = g
-                            sc.store_val[iau] = f.insts[id].id
+                            sc.store_val[iau] = ins_sl.id
                         }
                     }
                 },
@@ -1005,35 +1067,45 @@ fn opt_store_load_fwd_sc(f: mut IrFn, sc: mut OptScratch, n_sc: i32) {
 fn opt_const_fold(f: mut IrFn) -> bool {
     var did_fold = false
     for bi in 0usize..f.blocks.len() {
-        let blen = f.blocks[bi].insts.len()
+        let blk_cf = __calxc_borrow_blk(f.blocks, bi).insts
+        let blen = blk_cf.len()
         var inserted = false
         var new_insts = __calxc_empty_i32_list()
         for ii in 0usize..blen {
-            let raw_id = f.blocks[bi].insts[ii]
+            let raw_id = blk_cf[ii]
             let id = usize.wrap(raw_id)
-            if ((f.insts[id].c_ty & 1) != 0) { continue }
-            let raw_a = f.insts[id].a
-            if raw_a >= 0 and match f.insts[usize.wrap(raw_a)].op { Copy => true, _ => false } { f.insts[id].a = resolve(f, raw_a) }
-            let raw_b = f.insts[id].b
-            if raw_b >= 0 and match f.insts[usize.wrap(raw_b)].op { Copy => true, _ => false } { f.insts[id].b = resolve(f, raw_b) }
-            let cc0 = i32.wrap(f.insts[id].c_ty >> 32)
-            if cc0 >= 0 and match f.insts[usize.wrap(cc0)].op { Copy => true, _ => false } { let cc1 = resolve(f, cc0); f.insts[id].c_ty = (i64(cc1) << 32) | (f.insts[id].c_ty & 15) }
-            for ai in 0usize..f.insts[id].args.len() {
-                let raw_av = f.insts[id].args[ai]
-                if raw_av >= 0 and match f.insts[usize.wrap(raw_av)].op { Copy => true, _ => false } {
-                    f.insts[id].args[ai] = resolve(f, raw_av)
+            let ins_cf = __calxc_borrow_inst(f.insts, id)
+            if ((ins_cf.c_ty & 1) != 0) { continue }
+            let op = ins_cf.op
+            if match op { Nop | Copy | Param | ConstInt | ConstF64 | ConstStr | Alloca => true, _ => false } {
+                if inserted { new_insts.push(raw_id) }
+                continue
+            }
+            let raw_a = ins_cf.a
+            if raw_a >= 0 and match __calxc_borrow_inst(f.insts, usize.wrap(raw_a)).op { Copy => true, _ => false } { f.insts[id].a = resolve(f, raw_a) }
+            let raw_b = ins_cf.b
+            if raw_b >= 0 and match __calxc_borrow_inst(f.insts, usize.wrap(raw_b)).op { Copy => true, _ => false } { f.insts[id].b = resolve(f, raw_b) }
+            let cc0 = i32.wrap(ins_cf.c_ty >> 32)
+            if cc0 >= 0 and match __calxc_borrow_inst(f.insts, usize.wrap(cc0)).op { Copy => true, _ => false } { let cc1 = resolve(f, cc0); f.insts[id].c_ty = (i64(cc1) << 32) | (f.insts[id].c_ty & 15) }
+            if match op { Call | CallIndirect | PtrStoreIdx8Checked => true, _ => false } {
+                for ai in 0usize..f.insts[id].args.len() {
+                    let raw_av = f.insts[id].args[ai]
+                    if raw_av >= 0 and match __calxc_borrow_inst(f.insts, usize.wrap(raw_av)).op { Copy => true, _ => false } {
+                        f.insts[id].args[ai] = resolve(f, raw_av)
+                    }
                 }
             }
-            let op = f.insts[id].op
-            let ins_a = f.insts[id].a
-            let ins_b = f.insts[id].b
+            let ins_cf2 = __calxc_borrow_inst(f.insts, id)
+            let ins_a = ins_cf2.a
+            let ins_b = ins_cf2.b
             if ins_a < 0 {
                 if inserted { new_insts.push(raw_id) }
                 continue
             }
             let au = usize.wrap(ins_a)
-            let ia_op = f.insts[au].op
-            let ia_imm = f.insts[au].imm
+            let ia_b = __calxc_borrow_inst(f.insts, au)
+            let ia_op = ia_b.op
+            let ia_imm = ia_b.imm
             let a_const = match ia_op { ConstInt => true, _ => false }
 
             // Unary integer folding & constant CondBr folding
@@ -2866,7 +2938,7 @@ fn opt_mask_loop_bce(f: mut IrFn, _oob_sid: i64) {
             if lv >= 0 and match f.insts[usize.wrap(lv)].op { Load => true, _ => false } {
                 mutated.insert(f.insts[usize.wrap(lv)].a)
             }
-        } else if match op { Call | CallIndirect => true, _ => false } {
+        } else if match op { Call | CallIndirect | PtrStoreIdx8Checked => true, _ => false } {
             for ai in 0usize..f.insts[i].args.len() {
                 let av = resolve(f, f.insts[i].args[ai])
                 mutated.insert(av)
@@ -3182,7 +3254,7 @@ fn opt_while_unswitch_bce(f: mut IrFn) {
         let op = f.insts[i].op
         if match op { ListPush | ListPop => true, _ => false } {
             mutated.insert(resolve(f, f.insts[i].a))
-        } else if match op { Call | CallIndirect => true, _ => false } {
+        } else if match op { Call | CallIndirect | PtrStoreIdx8Checked => true, _ => false } {
             for ai in 0usize..f.insts[i].args.len() { mutated.insert(resolve(f, f.insts[i].args[ai])) }
         } else if match op { Store => true, _ => false } {
             mutated.insert(resolve(f, f.insts[i].a))
@@ -3423,7 +3495,7 @@ fn opt_for_monotone_bce(f: mut IrFn) {
             if lv >= 0 and match f.insts[usize.wrap(lv)].op { Load => true, _ => false } {
                 mutated.insert(f.insts[usize.wrap(lv)].a)
             }
-        } else if match op { Call | CallIndirect => true, _ => false } {
+        } else if match op { Call | CallIndirect | PtrStoreIdx8Checked => true, _ => false } {
             for ai in 0usize..f.insts[i].args.len() {
                 let av = resolve(f, f.insts[i].args[ai])
                 mutated.insert(av)
@@ -4078,7 +4150,7 @@ fn opt_bitfield_grid_bce(f: mut IrFn) {
             if lv >= 0 and match f.insts[usize.wrap(lv)].op { Load => true, _ => false } {
                 mutated.insert(f.insts[usize.wrap(lv)].a)
             }
-        } else if match op { Call | CallIndirect => true, _ => false } {
+        } else if match op { Call | CallIndirect | PtrStoreIdx8Checked => true, _ => false } {
             for ai in 0usize..f.insts[i].args.len() {
                 let av = resolve(f, f.insts[i].args[ai])
                 mutated.insert(av)
@@ -4451,7 +4523,7 @@ fn opt_fifo_queue_bce(f: mut IrFn) {
             if lv >= 0 and match f.insts[usize.wrap(lv)].op { Load => true, _ => false } {
                 mutated.insert(f.insts[usize.wrap(lv)].a)
             }
-        } else if match op { Call | CallIndirect => true, _ => false } {
+        } else if match op { Call | CallIndirect | PtrStoreIdx8Checked => true, _ => false } {
             for ai in 0usize..f.insts[i].args.len() {
                 let av = resolve(f, f.insts[i].args[ai])
                 mutated.insert(av)
@@ -4568,7 +4640,7 @@ fn opt_dom_bce(f: mut IrFn, jts: List<List<i32>>) {
             if lv >= 0 and match f.insts[usize.wrap(lv)].op { Load => true, _ => false } {
                 mutated.insert(f.insts[usize.wrap(lv)].a)
             }
-        } else if match op { Call | CallIndirect => true, _ => false } {
+        } else if match op { Call | CallIndirect | PtrStoreIdx8Checked => true, _ => false } {
             for ai in 0usize..f.insts[i].args.len() {
                 let av = resolve(f, f.insts[i].args[ai])
                 mutated.insert(av)
@@ -4667,7 +4739,7 @@ fn opt_hoist_list_data(f: mut IrFn) {
         let op = f.insts[i].op
         if match op { ListPush | ListPop | Store => true, _ => false } {
             mutated.insert(resolve(f, f.insts[i].a))
-        } else if match op { Call | CallIndirect => true, _ => false } {
+        } else if match op { Call | CallIndirect | PtrStoreIdx8Checked => true, _ => false } {
             for ai in 0usize..f.insts[i].args.len() {
                 mutated.insert(resolve(f, f.insts[i].args[ai]))
             }
@@ -4942,8 +5014,8 @@ fn inline_candidate_cost(callee: IrFn) -> i32 {
 fn opt_inline_small(m: mut IrModule, sc: mut OptScratch, only_loops: bool, run_pre_after: bool) -> List<bool> {
     let nf = m.fns.len()
     var touched: List<bool> = [false; nf]
-    let large_mod = nf > 2000
-    let max_cand_insts: usize = if large_mod { 16 } else { 64 }
+    let large_mod = nf > 3000
+    let max_cand_insts: usize = if large_mod { 16 } else if nf > 500 { 24 } else { 64 }
     var inl_cost: List<i32> = [-1; nf]
     var any_inl = false
     for i in 0usize..nf {
@@ -4955,13 +5027,14 @@ fn opt_inline_small(m: mut IrModule, sc: mut OptScratch, only_loops: bool, run_p
     if not any_inl { return touched }
     for fi in 0usize..nf {
         if m.fns[fi].blocks.len() == 0 or inl_cost[fi] >= 0 { continue }
+        if only_loops and m.fns[fi].blocks.len() <= 2 { continue }
         var has_loop = nf <= 500
         if not has_loop {
             for bi in 0usize..m.fns[fi].blocks.len() {
                 let bt = m.fns[fi].blocks[bi].tag
                 if bt == BLK_FOR_COND or bt == BLK_WHILE_COND { has_loop = true; break }
             }
-            if large_mod and only_loops and not has_loop { continue }
+            if only_loops and not has_loop { continue }
         }
         // Mega-function & large-module code-size guard: exact parity with opt_worker_inline!
         let max_cost: i32 = if nf > 500 and m.fns[fi].insts.len() > 300 { if has_loop { 1 } else { 0 } } else if m.fns[fi].insts.len() > 1500 { 1 } else if not has_loop { if nf > 500 { 1 } else { 2 } } else if nf > 500 { if m.fns[fi].insts.len() > 150 { 1 } else { 3 } } else { 26 }
@@ -5074,27 +5147,29 @@ fn opt_dse_sc(f: mut IrFn, sc: mut OptScratch, n_sc: i32) -> bool {
     ensure_slot_arrays(mut sc, n)
     var killed = false
     for bi in 0usize..f.blocks.len() {
-        var ii = f.blocks[bi].insts.len()
+        let blk_ds = __calxc_borrow_blk(f.blocks, bi).insts
+        var ii = blk_ds.len()
         if ii <= 1 { continue }
         let g = next_slot_gen(mut sc)
         while ii > 0 {
             ii -= 1
-            let u = usize.wrap(f.blocks[bi].insts[ii])
-            if ((f.insts[u].c_ty & 1) != 0) { continue }
-            let op = f.insts[u].op
+            let u = usize.wrap(blk_ds[ii])
+            let ins_ds = __calxc_borrow_inst(f.insts, u)
+            if ((ins_ds.c_ty & 1) != 0) { continue }
+            let op = ins_ds.op
             if match op { Store => true, _ => false } {
-                let sl = f.insts[u].a
+                let sl = ins_ds.a
                 if sl >= 0 and usize.wrap(sl) < n and sc.scalars[usize.wrap(sl)] != 0u8 {
                     let slu = usize.wrap(sl)
                     if sc.slot_gen[slu] == g {
-                        f.insts[u].c_ty = f.insts[u].c_ty | 1
+                        f.insts[u].c_ty = ins_ds.c_ty | 1
                         killed = true
                     } else {
                         sc.slot_gen[slu] = g
                     }
                 }
             } else if match op { Load => true, _ => false } {
-                let sl = f.insts[u].a
+                let sl = ins_ds.a
                 if sl >= 0 and usize.wrap(sl) < n and sc.scalars[usize.wrap(sl)] != 0u8 {
                     sc.slot_gen[usize.wrap(sl)] = 0
                 }
@@ -5118,6 +5193,7 @@ fn opt_copy_elision(f: mut IrFn, der_copy_fns: List<u8>, sc: mut OptScratch) -> 
     prep_i32(mut sc.store_val, n, -1)
     prep_u8(mut sc.loaded_slots, n, 1u8) // read_only_ok
     prep_u8(mut sc.scalars, n, 0u8)      // mutated_s
+    sc.scalars_dirty = true
     for bi in 0usize..f.blocks.len() {
         let bi32 = i32.wrap(bi)
         let blen = f.blocks[bi].insts.len()
@@ -5169,7 +5245,7 @@ fn opt_copy_elision(f: mut IrFn, der_copy_fns: List<u8>, sc: mut OptScratch) -> 
                     if sc.store_blk[ru] == -1 { sc.store_blk[ru] = bi32 } else if sc.store_blk[ru] != bi32 { sc.store_blk[ru] = -2 }
                     if ii32 > sc.store_val[ru] { sc.store_val[ru] = ii32 }
                     sc.loaded_slots[ru] = 0u8
-                    if match op { Call | CallIndirect => true, _ => false } { sc.scalars[ru] = 1u8 }
+                    if match op { Call | CallIndirect | PtrStoreIdx8Checked => true, _ => false } { sc.scalars[ru] = 1u8 }
                 }
             }
         }
@@ -5278,33 +5354,42 @@ fn opt_copy_elision(f: mut IrFn, der_copy_fns: List<u8>, sc: mut OptScratch) -> 
 fn opt_dce_sc(f: mut IrFn, sc: mut OptScratch, n_sc: i32) {
     let n = f.insts.len()
     let has_sc = n_sc > 0
-    if has_sc { prep_u8(mut sc.loaded_slots, n, 0u8) }
+    if has_sc {
+        while sc.loaded_slots.len() < n { sc.loaded_slots.push(0u8) }
+        for si in 0usize..sc.scalar_ids.len() { sc.loaded_slots[sc.scalar_ids[si]] = 0u8 }
+    }
     prep_i32(mut sc.store_count, n, 0)
     var n_loaded_sc: i32 = 0
     for bi in 0usize..f.blocks.len() {
-        let blen = f.blocks[bi].insts.len()
+        let blk_d = __calxc_borrow_blk(f.blocks, bi).insts
+        let blen = blk_d.len()
         for ii in 0usize..blen {
-            let u = usize.wrap(f.blocks[bi].insts[ii])
-            if ((f.insts[u].c_ty & 1) != 0) { continue }
-            let ia = f.insts[u].a
-            let ib = f.insts[u].b
-            let ic = i32.wrap(f.insts[u].c_ty >> 32)
-            if has_sc and ia >= 0 and usize.wrap(ia) < n and match f.insts[u].op { Load => true, _ => false } {
+            let u = usize.wrap(blk_d[ii])
+            let ins_d = __calxc_borrow_inst(f.insts, u)
+            if ((ins_d.c_ty & 1) != 0) { continue }
+            let op_d = ins_d.op
+            let ia = ins_d.a
+            let ib = ins_d.b
+            let ic = i32.wrap(ins_d.c_ty >> 32)
+            if has_sc and ia >= 0 and usize.wrap(ia) < n and match op_d { Load => true, _ => false } {
                 let iau = usize.wrap(ia)
-                if sc.loaded_slots[iau] == 0u8 {
+                if sc.scalars[iau] != 0u8 and sc.loaded_slots[iau] == 0u8 {
                     sc.loaded_slots[iau] = 1u8
-                    if sc.scalars[iau] != 0u8 { n_loaded_sc += 1 }
+                    n_loaded_sc += 1
                 }
             }
             if ia >= 0 and usize.wrap(ia) < n { sc.store_count[usize.wrap(ia)] += 1 }
             if ib >= 0 and usize.wrap(ib) < n { sc.store_count[usize.wrap(ib)] += 1 }
             if ic >= 0 and usize.wrap(ic) < n { sc.store_count[usize.wrap(ic)] += 1 }
-            for ai in 0usize..f.insts[u].args.len() {
-                let av = f.insts[u].args[ai]
-                if av >= 0 and usize.wrap(av) < n { sc.store_count[usize.wrap(av)] += 1 }
+            if match op_d { Call | CallIndirect | PtrStoreIdx8Checked => true, _ => false } {
+                for ai in 0usize..ins_d.args.len() {
+                    let av = ins_d.args[ai]
+                    if av >= 0 and usize.wrap(av) < n { sc.store_count[usize.wrap(av)] += 1 }
+                }
             }
         }
     }
+    var killed_any_st = false
     if has_sc and n_loaded_sc < n_sc {
         for bi in 0usize..f.blocks.len() {
             let blen = f.blocks[bi].insts.len()
@@ -5315,6 +5400,7 @@ fn opt_dce_sc(f: mut IrFn, sc: mut OptScratch, n_sc: i32) {
                     let ia = f.insts[id].a
                     if ia >= 0 and usize.wrap(ia) < n and sc.scalars[usize.wrap(ia)] != 0u8 and sc.loaded_slots[usize.wrap(ia)] == 0u8 {
                         f.insts[id].c_ty = f.insts[id].c_ty | 1
+                        killed_any_st = true
                         sc.store_count[usize.wrap(ia)] -= 1
                         let ib = f.insts[id].b
                         if ib >= 0 and usize.wrap(ib) < n { sc.store_count[usize.wrap(ib)] -= 1 }
@@ -5379,22 +5465,25 @@ fn opt_dce_sc(f: mut IrFn, sc: mut OptScratch, n_sc: i32) {
                 }
             }
         }
-        for ai in 0usize..f.insts[u].args.len() {
-            let av = f.insts[u].args[ai]
-            if av >= 0 and usize.wrap(av) < n {
-                let avu = usize.wrap(av)
-                sc.store_count[avu] -= 1
-                if sc.store_count[avu] == 0 and not ((f.insts[avu].c_ty & 1) != 0) {
-                    let avop = f.insts[avu].op
-                    if is_pure(avop) or match avop { Alloca => true, _ => false } {
-                        f.insts[avu].c_ty = f.insts[avu].c_ty | 1
-                        sc.store_blk.push(av)
+        if match f.insts[u].op { Call | CallIndirect | PtrStoreIdx8Checked => true, _ => false } {
+            for ai in 0usize..f.insts[u].args.len() {
+                let av = f.insts[u].args[ai]
+                if av >= 0 and usize.wrap(av) < n {
+                    let avu = usize.wrap(av)
+                    sc.store_count[avu] -= 1
+                    if sc.store_count[avu] == 0 and not ((f.insts[avu].c_ty & 1) != 0) {
+                        let avop = f.insts[avu].op
+                        if is_pure(avop) or match avop { Alloca => true, _ => false } {
+                            f.insts[avu].c_ty = f.insts[avu].c_ty | 1
+                            sc.store_blk.push(av)
+                        }
                     }
                 }
             }
         }
     }
-    // In-place O(N) zero-allocation dead-instruction compaction (set_len avoids millions of RT_LIST_POP RT_PAIR allocs!)
+    // In-place O(N) zero-allocation dead-instruction compaction (skip completely if nothing was killed!)
+    if sc.store_blk.len() == 0 and not killed_any_st { return }
     for bi in 0usize..f.blocks.len() {
         let blen = f.blocks[bi].insts.len()
         var w: usize = 0
@@ -5412,7 +5501,7 @@ fn opt_dce_sc(f: mut IrFn, sc: mut OptScratch, n_sc: i32) {
 }
 
 fn opt_dce(f: mut IrFn, sc: mut OptScratch) {
-    let n_sc = find_scalar_allocas_into(f, mut sc.scalars)
+    let n_sc = find_scalar_allocas_sc(f, mut sc)
     opt_dce_sc(mut f, mut sc, n_sc)
 }
 
@@ -5686,6 +5775,140 @@ fn opt_thread_jumps_sc(f: mut IrFn, jts: mut List<List<i32>>, sc: mut OptScratch
         }
     }
     return changed
+}
+
+// Pass 6d: 2x Unroll rotated single-block stripe `while i <= limit` (`i += 4`) loops (e.g. xxh64 4-lane stripe -> 8-word 64B cache-line loop!).
+fn opt_unroll_stripe_while(f: mut IrFn) {
+    let n_blks = f.blocks.len()
+    if n_blks < 3 { return }
+    for bi in 1usize..n_blks {
+        let bl = f.blocks[bi].insts.copy()
+        let blen = bl.len()
+        if blen < 10 or blen > 68 { continue }
+        let u_cb = usize.wrap(bl[blen - 1])
+        let u_cm = usize.wrap(bl[blen - 2])
+        let u_ld = usize.wrap(bl[blen - 3])
+        if ((f.insts[u_cb].c_ty & 1) != 0) or ((f.insts[u_cm].c_ty & 1) != 0) or ((f.insts[u_ld].c_ty & 1) != 0) { continue }
+        if not match f.insts[u_cb].op { CondBr => usize.wrap(f.insts[u_cb].imm) == bi, _ => false } { continue }
+        let exit_bi = usize.wrap(f.insts[u_cb].imm2)
+        if exit_bi >= n_blks or exit_bi == bi { continue }
+        if resolve(f, f.insts[u_cb].a) != i32.wrap(u_cm) { continue }
+        if not match f.insts[u_cm].op { UCmpLe => true, _ => false } { continue }
+        if resolve(f, f.insts[u_cm].a) != i32.wrap(u_ld) { continue }
+        if not match f.insts[u_ld].op { Load => f.insts[u_ld].imm == 0, _ => false } { continue }
+        let iv_slot = f.insts[u_ld].a
+        let lim_id = resolve(f, f.insts[u_cm].b)
+        if iv_slot < 0 or lim_id < 0 { continue }
+        // Find unique external predecessor with `CondBr(_, bi, exit_bi)` (from opt_rotate_loops)
+        var pred_bi: i32 = -1
+        var pred_cnt: i32 = 0
+        for pbi in 0usize..n_blks {
+            if pbi == bi { continue }
+            let pbl = f.blocks[pbi].insts.len()
+            if pbl == 0 { continue }
+            let pu = usize.wrap(f.blocks[pbi].insts[pbl - 1])
+            if ((f.insts[pu].c_ty & 1) != 0) { continue }
+            let hits = match f.insts[pu].op {
+                Br => usize.wrap(f.insts[pu].imm) == bi,
+                CondBr => usize.wrap(f.insts[pu].imm) == bi or usize.wrap(f.insts[pu].imm2) == bi,
+                _ => false,
+            }
+            if hits {
+                pred_cnt += 1
+                if match f.insts[pu].op { CondBr => usize.wrap(f.insts[pu].imm) == bi and usize.wrap(f.insts[pu].imm2) == exit_bi, _ => false } {
+                    pred_bi = i32.wrap(pbi)
+                }
+            }
+        }
+        if pred_cnt != 1 or pred_bi < 0 { continue }
+        // Verify body is read-only + scalar Store, lim_id is outside bi, and iv_slot is stepped by +4 once!
+        var in_bi = Set<i32>()
+        var ok_body = true
+        var iv_store_cnt: i32 = 0
+        for k in 0usize..(blen - 3) {
+            let id = bl[k]
+            let u = usize.wrap(id)
+            if ((f.insts[u].c_ty & 1) != 0) { continue }
+            in_bi.insert(id)
+            let op = f.insts[u].op
+            if match op { Call | CallIndirect | Alloca | ListPush | ListPop | ListSet | ListSetUnchecked | PtrStoreIdx8 | PtrStoreIdx8Checked | MemStore | Assert | HeapAlloc | Free | Br | CondBr | JumpTable | Ret => true, _ => false } {
+                ok_body = false; break
+            }
+            if match op { Store => f.insts[u].a == iv_slot, _ => false } {
+                iv_store_cnt += 1
+                let sv = resolve(f, f.insts[u].b)
+                if sv < 0 or not match f.insts[usize.wrap(sv)].op { Add => true, _ => false } { ok_body = false; break }
+                let sa = resolve(f, f.insts[usize.wrap(sv)].a)
+                let sb = resolve(f, f.insts[usize.wrap(sv)].b)
+                if sa < 0 or sb < 0 or not match f.insts[usize.wrap(sa)].op { Load => f.insts[usize.wrap(sa)].a == iv_slot, _ => false } or not match f.insts[usize.wrap(sb)].op { ConstInt => f.insts[usize.wrap(sb)].imm == 4, _ => false } {
+                    ok_body = false; break
+                }
+            }
+        }
+        if not ok_body or iv_store_cnt != 1 or in_bi.contains(lim_id) { continue }
+        // Ensure no SSA value defined inside bi escapes to another block
+        var escapes = false
+        for obi in 0usize..n_blks {
+            if obi == bi { continue }
+            let obl = f.blocks[obi].insts.len()
+            for ii in 0usize..obl {
+                let ou = usize.wrap(f.blocks[obi].insts[ii])
+                if ((f.insts[ou].c_ty & 1) != 0) { continue }
+                let oa = f.insts[ou].a; let ob = f.insts[ou].b; let oc = i32.wrap(f.insts[ou].c_ty >> 32)
+                if (oa >= 0 and in_bi.contains(oa)) or (ob >= 0 and in_bi.contains(ob)) or (oc >= 0 and in_bi.contains(oc)) { escapes = true; break }
+                for ai in 0usize..f.insts[ou].args.len() {
+                    if in_bi.contains(f.insts[ou].args[ai]) { escapes = true; break }
+                }
+                if escapes { break }
+            }
+            if escapes { break }
+        }
+        if escapes { continue }
+        // Build guard1 -> guard2 -> u_body (2x unrolled!) -> tail_chk -> bi / exit_bi
+        let g1_b = new_block(mut f, String("unr.g1"))
+        let g2_b = new_block(mut f, String("unr.g2"))
+        let ub_b = new_block(mut f, String("unr.body"))
+        let tc_b = new_block(mut f, String("unr.tail"))
+        let c4_g = emit_inst(mut f, g1_b, IrOp.ConstInt, IrType.I64, -1, -1, -1, 4, 0, 0.0, [])
+        let ok_l = emit_inst(mut f, g1_b, IrOp.UCmpGe, IrType.Bool, lim_id, c4_g, -1, 0, 0, 0.0, [])
+        emit_void(mut f, g1_b, IrOp.CondBr, ok_l, -1, -1, i64(g2_b), i64.wrap(bi), [])
+        let lim4 = emit_inst(mut f, g2_b, IrOp.Sub, IrType.I64, lim_id, c4_g, -1, 0, 0, 0.0, [])
+        let iv_g = emit_inst(mut f, g2_b, IrOp.Load, IrType.I64, iv_slot, -1, -1, 0, 0, 0.0, [])
+        let ok_u = emit_inst(mut f, g2_b, IrOp.UCmpLe, IrType.Bool, iv_g, lim4, -1, 0, 0, 0.0, [])
+        emit_void(mut f, g2_b, IrOp.CondBr, ok_u, -1, -1, i64(ub_b), i64.wrap(bi), [])
+        // Clone body twice into ub_b
+        for pass_u in 0i32..2 {
+            var vmap = Map<i32, i32>()
+            for k in 0usize..(blen - 3) {
+                let oid = bl[k]
+                let ins = f.insts[usize.wrap(oid)].copy()
+                if ((ins.c_ty & 1) != 0) { continue }
+                let ma = if ins.a >= 0 { vmap.get(ins.a) ?? ins.a } else { -1 }
+                let mb = if ins.b >= 0 { vmap.get(ins.b) ?? ins.b } else { -1 }
+                let oc = i32.wrap(ins.c_ty >> 32)
+                let mc = if oc >= 0 { vmap.get(oc) ?? oc } else { -1 }
+                var margs: List<i32> = []
+                for ai in 0usize..ins.args.len() {
+                    let av = ins.args[ai]
+                    margs.push(if av >= 0 { vmap.get(av) ?? av } else { -1 })
+                }
+                let nid = emit_inst(mut f, ub_b, ins.op, ir_ty(ins), ma, mb, mc, ins.imm, ins.imm2, ir_fval(ins), margs)
+                vmap.insert(oid, nid)
+            }
+            _ = pass_u
+        }
+        let iv_e = emit_inst(mut f, ub_b, IrOp.Load, IrType.I64, iv_slot, -1, -1, 0, 0, 0.0, [])
+        let cm_e = emit_inst(mut f, ub_b, IrOp.UCmpLe, IrType.Bool, iv_e, lim4, -1, 0, 0, 0.0, [])
+        emit_void(mut f, ub_b, IrOp.CondBr, cm_e, -1, -1, i64(ub_b), i64(tc_b), [])
+        let iv_t = emit_inst(mut f, tc_b, IrOp.Load, IrType.I64, iv_slot, -1, -1, 0, 0, 0.0, [])
+        let cm_t = emit_inst(mut f, tc_b, IrOp.UCmpLe, IrType.Bool, iv_t, lim_id, -1, 0, 0, 0.0, [])
+        emit_void(mut f, tc_b, IrOp.CondBr, cm_t, -1, -1, i64.wrap(bi), i64.wrap(exit_bi), [])
+        // Redirect pred_bi's true branch to g1_b!
+        let pbl = f.blocks[usize.wrap(pred_bi)].insts.len()
+        let ptu = usize.wrap(f.blocks[usize.wrap(pred_bi)].insts[pbl - 1])
+        f.insts[ptu].imm = i64(g1_b)
+        break
+    }
 }
 
 // Pass 6c: Loop Rotation via Header Tail-Duplication (`opt_rotate_loops`).
@@ -6148,13 +6371,109 @@ fn opt_job_count() -> i32 {
     return 12
 }
 
+// Sink `S = ListNew(N, -1)` (1..4-field struct literal) + its `ListSetUnchecked(S, 0..N-1, v)`
+// past intervening field-evaluation instructions that do not reference `S`, eliminating stack spills
+// of `S` across field calls and enabling `RT_STRUCT_NEW_1..4_INIT` / `RT_STRUCT_NEW_2_SLIT*`!
+fn opt_sink_struct_init(f: mut IrFn) {
+    let nb = f.blocks.len()
+    for bi in 0usize..nb {
+        let blk_si = __calxc_borrow_blk(f.blocks, bi).insts
+        let blen = blk_si.len()
+        if blen < 4 { continue }
+        var p0 = blen
+        while p0 > 0 {
+            p0 -= 1
+            let sid = blk_si[p0]
+            let su = usize.wrap(sid)
+            let ins_s = __calxc_borrow_inst(f.insts, su)
+            if ((ins_s.c_ty & 1) != 0) or not match ins_s.op { ListNew => ins_s.imm2 == -1 and ins_s.imm >= 1 and ins_s.imm <= 4, _ => false } {
+                continue
+            }
+            let need_n = usize.wrap(ins_s.imm)
+            var set_pos: List<usize> = []
+            var set_ids: List<i32> = []
+            var j = p0 + 1
+            let j_lim = if p0 + 48 < blen { p0 + 48 } else { blen }
+            while j < j_lim and set_pos.len() < need_n {
+                let jid = blk_si[j]
+                let ju = usize.wrap(jid)
+                let ins_j = __calxc_borrow_inst(f.insts, ju)
+                if ((ins_j.c_ty & 1) != 0) { j += 1; continue }
+                let jop = ins_j.op
+                if match jop { Br | CondBr | JumpTable | Ret => true, _ => false } { break }
+                let ja = ins_j.a
+                let jb = ins_j.b
+                let jc = i32.wrap(ins_j.c_ty >> 32)
+                if match jop { Store => ins_j.imm == 24 + i64.wrap(set_pos.len()) * 8, _ => false } and (ja == sid or resolve(f, ja) == sid) {
+                    let br = if jb >= 0 and match __calxc_borrow_inst(f.insts, usize.wrap(jb)).op { Copy => true, _ => false } { resolve(f, jb) } else { jb }
+                    if br >= 0 and br != sid {
+                        set_pos.push(j)
+                        set_ids.push(jid)
+                        j += 1
+                        continue
+                    }
+                    break
+                }
+                if match jop { ListSetUnchecked => ins_j.imm == 0, _ => false } and (ja == sid or resolve(f, ja) == sid) {
+                    let br = if jb >= 0 and match __calxc_borrow_inst(f.insts, usize.wrap(jb)).op { Copy => true, _ => false } { resolve(f, jb) } else { jb }
+                    let cr = if jc >= 0 and match __calxc_borrow_inst(f.insts, usize.wrap(jc)).op { Copy => true, _ => false } { resolve(f, jc) } else { jc }
+                    if br >= 0 and match __calxc_borrow_inst(f.insts, usize.wrap(br)).op { ConstInt => __calxc_borrow_inst(f.insts, usize.wrap(br)).imm == i64.wrap(set_pos.len()), _ => false } and cr >= 0 and cr != sid {
+                        set_pos.push(j)
+                        set_ids.push(jid)
+                        j += 1
+                        continue
+                    }
+                    break
+                }
+                // Stop if `S` is referenced in any other way
+                if (ja >= 0 and (ja == sid or resolve(f, ja) == sid)) or (jb >= 0 and (jb == sid or resolve(f, jb) == sid)) or (jc >= 0 and (jc == sid or resolve(f, jc) == sid)) {
+                    break
+                }
+                var ref_s = false
+                if match jop { Call | CallIndirect | PtrStoreIdx8Checked => true, _ => false } {
+                    for ai in 0usize..ins_j.args.len() {
+                        let av = ins_j.args[ai]
+                        if av >= 0 and (av == sid or resolve(f, av) == sid) { ref_s = true; break }
+                    }
+                }
+                if ref_s { break }
+                j += 1
+            }
+            if set_pos.len() == need_n {
+                let last_set = set_pos[need_n - 1]
+                if last_set > p0 + need_n {
+                    var w = p0
+                    var si: usize = 0
+                    for k in (p0 + 1)..(last_set + 1) {
+                        if si < need_n and k == set_pos[si] {
+                            si += 1
+                        } else {
+                            f.blocks[bi].insts[w] = f.blocks[bi].insts[k]
+                            w += 1
+                        }
+                    }
+                    f.blocks[bi].insts[w] = sid
+                    w += 1
+                    for k in 0usize..need_n {
+                        f.blocks[bi].insts[w] = set_ids[k]
+                        w += 1
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn opt_fn_pre_pass(f: mut IrFn, sc: mut OptScratch, large_mod: bool) {
     if f.insts.len() <= 1 { return }
-    let n_sc = find_scalar_allocas_into(f, mut sc.scalars)
+    let n_sc = find_scalar_allocas_sc(f, mut sc)
+    var m2r_r: i32 = 0
     if n_sc > 0 {
-        _ = opt_single_store_mem2reg_sc(mut f, mut sc, n_sc)
-        opt_store_load_fwd_sc(mut f, mut sc, n_sc)
-        _ = opt_dse_sc(mut f, mut sc, n_sc)
+        m2r_r = opt_single_store_mem2reg_sc(mut f, mut sc, n_sc)
+        if (m2r_r & 2) != 0 {
+            opt_store_load_fwd_sc(mut f, mut sc, n_sc)
+            _ = opt_dse_sc(mut f, mut sc, n_sc)
+        }
     }
     let cf_pre = opt_const_fold(mut f)
     var cse_pre = false
@@ -6162,8 +6481,11 @@ fn opt_fn_pre_pass(f: mut IrFn, sc: mut OptScratch, large_mod: bool) {
         opt_local_cse(mut f, mut sc)
         cse_pre = true
     }
-    if not large_mod or n_sc > 0 or cf_pre or cse_pre {
+    if not large_mod or m2r_r != 0 or cf_pre or cse_pre {
         opt_dce_sc(mut f, mut sc, n_sc)
+    }
+    if sc.has_snew and f.insts.len() >= 6 {
+        opt_sink_struct_init(mut f)
     }
 }
 
@@ -6179,17 +6501,18 @@ fn opt_fn_post_pass(f: mut IrFn, fi: usize, jts: mut List<List<i32>>, der_copy_f
     var pre_merged = false
     let is_cold_lm = large_mod and not has_for and not has_while
     if large_mod and run_pre and f.blocks.len() > 1 {
-        if (not is_cold_lm and f.blocks.len() > 2) or f.blocks.len() > 16 or has_for or has_while {
+        if (not is_cold_lm and f.blocks.len() > 2) or f.blocks.len() > 32 or has_for or has_while {
             _ = opt_merge_blocks_sc(mut f, jts, mut sc)
-            if (not is_cold_lm and f.blocks.len() > 3) or f.blocks.len() > 20 { _ = opt_thread_jumps_sc(mut f, mut jts, mut sc) }
+            if (not is_cold_lm and f.blocks.len() > 3) or f.blocks.len() > 36 { _ = opt_thread_jumps_sc(mut f, mut jts, mut sc) }
             pre_merged = true
         }
     }
     if run_pre {
         if is_cold_lm and f.blocks.len() > 1 {
-            let n_sc_c = find_scalar_allocas_into(f, mut sc.scalars)
-            let m2r_c = if n_sc_c > 0 { opt_single_store_mem2reg_sc(mut f, mut sc, n_sc_c) } else { false }
-            let do_sl_c = n_sc_c > 0 and f.insts.len() <= 512
+            let n_sc_c = find_scalar_allocas_sc(f, mut sc)
+            let m2r_r = if n_sc_c > 0 { opt_single_store_mem2reg_sc(mut f, mut sc, n_sc_c) } else { 0 }
+            let m2r_c = (m2r_r & 1) != 0
+            let do_sl_c = (m2r_r & 2) != 0 and f.insts.len() <= 512
             if do_sl_c {
                 opt_store_load_fwd_sc(mut f, mut sc, n_sc_c)
             }
@@ -6197,6 +6520,9 @@ fn opt_fn_post_pass(f: mut IrFn, fi: usize, jts: mut List<List<i32>>, der_copy_f
             let cf_c = if m2r_c or dse_c { opt_const_fold(mut f) } else { false }
             if m2r_c or dse_c or cf_c {
                 opt_dce_sc(mut f, mut sc, n_sc_c)
+            }
+            if sc.has_snew and f.insts.len() >= 6 {
+                opt_sink_struct_init(mut f)
             }
         } else {
             opt_fn_pre_pass(mut f, mut sc, large_mod)
@@ -6229,8 +6555,9 @@ fn opt_fn_post_pass(f: mut IrFn, fi: usize, jts: mut List<List<i32>>, der_copy_f
     var has_copy_op = false
     var has_jtbl = false
     for ii in 0usize..f.insts.len() {
-        if ((f.insts[ii].c_ty & 1) != 0) { continue }
-        let op = f.insts[ii].op
+        let ins_ft = __calxc_borrow_inst(f.insts, ii)
+        if ((ins_ft.c_ty & 1) != 0) { continue }
+        let op = ins_ft.op
         if match op { ListGet | ListSet => true, _ => false } {
             has_list_op = true
             checked_list_ops += 1
@@ -6238,22 +6565,22 @@ fn opt_fn_post_pass(f: mut IrFn, fi: usize, jts: mut List<List<i32>>, der_copy_f
             has_list_op = true
         } else if match op { Store => true, _ => false } {
             has_store = true
-        } else if match op { Alloca => f.insts[ii].imm == 8, _ => false } {
+        } else if match op { Alloca => ins_ft.imm == 8, _ => false } {
             has_scalar_alloca = true
         } else if match op { StrCopy | ListCopy => true, _ => false } {
             has_copy_op = true
         } else if match op { JumpTable => true, _ => false } {
             has_jtbl = true
         } else if match op { Call => true, _ => false } {
-            let cimm = f.insts[ii].imm
+            let cimm = ins_ft.imm
             if cimm == fi64 { has_self_call = true }
-            if f.insts[ii].args.len() == 1 and cimm >= 0 and usize.wrap(cimm) < der_copy_fns.len() and der_copy_fns[usize.wrap(cimm)] != 0u8 { has_copy_op = true }
+            if ins_ft.args.len() == 1 and cimm >= 0 and usize.wrap(cimm) < der_copy_fns.len() and der_copy_fns[usize.wrap(cimm)] != 0u8 { has_copy_op = true }
         }
     }
     let has_checked_list_op = checked_list_ops > 0
     if large_mod and not has_for and not has_while and not has_self_call {
         if not run_pre and has_store and has_scalar_alloca {
-            let n_sc_q = find_scalar_allocas_into(f, mut sc.scalars)
+            let n_sc_q = find_scalar_allocas_sc(f, mut sc)
             if n_sc_q > 0 and opt_dse_sc(mut f, mut sc, n_sc_q) {
                 _ = opt_const_fold(mut f)
                 opt_dce_sc(mut f, mut sc, n_sc_q)
@@ -6271,7 +6598,7 @@ fn opt_fn_post_pass(f: mut IrFn, fi: usize, jts: mut List<List<i32>>, der_copy_f
     }
     if did_tco_or_fp {
         has_scalar_alloca = true
-        let n_sc1 = find_scalar_allocas_into(f, mut sc.scalars)
+        let n_sc1 = find_scalar_allocas_sc(f, mut sc)
         opt_store_load_fwd_sc(mut f, mut sc, n_sc1)
         _ = opt_const_fold(mut f)
         if not large_mod {
@@ -6292,14 +6619,14 @@ fn opt_fn_post_pass(f: mut IrFn, fi: usize, jts: mut List<List<i32>>, der_copy_f
             opt_unswitch_for_unroll(mut f)
         }
     }
-    if has_for and has_checked_list_op and not has_jtbl and not large_mod { opt_mask_loop_bce(mut f, oob_sid) }
+    if has_for and has_checked_list_op and not has_jtbl and not large_mod and (not compact_opt or f.insts.len() <= 256) { opt_mask_loop_bce(mut f, oob_sid) }
     if has_for and not has_jtbl and not compact_opt {
         opt_vectorize_loops(mut f)
         opt_unroll_2x_hot_for(mut f)
     }
-    if has_while and has_checked_list_op and not has_jtbl and not large_mod { opt_while_unswitch_bce(mut f) }
-    if has_for and has_checked_list_op and not has_jtbl and not large_mod { opt_for_monotone_bce(mut f) }
-    if has_while and has_checked_list_op and not has_jtbl and not large_mod {
+    if has_while and has_checked_list_op and not has_jtbl and not large_mod and (not compact_opt or f.insts.len() <= 256) { opt_while_unswitch_bce(mut f) }
+    if has_for and has_checked_list_op and not has_jtbl and not large_mod and (not compact_opt or f.insts.len() <= 256) { opt_for_monotone_bce(mut f) }
+    if has_while and has_checked_list_op and not has_jtbl and not large_mod and (not compact_opt or f.insts.len() <= 256) {
         opt_fifo_queue_bce(mut f)
         opt_bitfield_grid_bce(mut f)
     }
@@ -6326,7 +6653,7 @@ fn opt_fn_post_pass(f: mut IrFn, fi: usize, jts: mut List<List<i32>>, der_copy_f
     let do_dse = has_store and (not large_mod or ran_step3)
     var n_sc2: i32 = if has_scalar_alloca { -1 } else { 0 }
     if has_scalar_alloca and (ran_step3 or do_dse) {
-        n_sc2 = find_scalar_allocas_into(f, mut sc.scalars)
+        n_sc2 = find_scalar_allocas_sc(f, mut sc)
     }
     if ran_step3 {
         opt_store_load_fwd_sc(mut f, mut sc, n_sc2)
@@ -6344,7 +6671,7 @@ fn opt_fn_post_pass(f: mut IrFn, fi: usize, jts: mut List<List<i32>>, der_copy_f
         n_sc2 = -1 // opt_copy_elision reused sc.scalars
     }
     if ran_step3 or dse_did or (did_copy_elide and (not large_mod or has_for or has_while)) {
-        if n_sc2 < 0 { n_sc2 = find_scalar_allocas_into(f, mut sc.scalars) }
+        if n_sc2 < 0 { n_sc2 = find_scalar_allocas_sc(f, mut sc) }
         opt_dce_sc(mut f, mut sc, n_sc2)
     }
     if has_for and not large_mod { opt_reassoc_add_tree(mut f) }
@@ -6354,7 +6681,10 @@ fn opt_fn_post_pass(f: mut IrFn, fi: usize, jts: mut List<List<i32>>, der_copy_f
     if f.blocks.len() > 2 and (not pre_merged or did_tco_or_fp or merged1 or (not large_mod and (has_for or has_while))) {
         threaded = opt_thread_jumps_sc(mut f, mut jts, mut sc)
     }
-    if not compact_opt and (has_for or has_while or has_self_call) and not has_jtbl { opt_rotate_loops(mut f) }
+    if not compact_opt and (has_for or has_while or has_self_call) and not has_jtbl {
+        opt_rotate_loops(mut f)
+        if has_while { opt_unroll_stripe_while(mut f) }
+    }
     let need_post_cfg = if large_mod { did_tco_or_fp or threaded } else { has_for or has_while or has_self_call or threaded }
     if need_post_cfg and f.blocks.len() > 1 {
         _ = opt_merge_blocks_sc(mut f, jts, mut sc)
@@ -6379,13 +6709,28 @@ fn scan_fn_edges(insts: List<IrInst>, fi64: i64, nf64: i64, bp_flag: mut List<u8
     var has_out = false
     var last_t: i32 = -1
     var bp_cnt: i32 = 0
+    var bp_sh: i64 = -1
+    var bp_lst: i32 = -1
+    var bp_hit = false
     for ii in 0usize..ninst {
-        if ((insts[ii].c_ty & 1) != 0) { continue }
-        let im = insts[ii].imm
-        if (im == 1 or im == -1) and bp_cnt < 3 and match insts[ii].op { ListPush => true, _ => false } {
-            bp_cnt += 1
+        let ins_e = __calxc_borrow_inst(insts, ii)
+        if ((ins_e.c_ty & 1) != 0) { continue }
+        let op = ins_e.op
+        let im = ins_e.imm
+        if not bp_hit {
+            if match op { ListPush => true, _ => false } {
+                let sh_e: i64 = if im == 1 or im == -1 { 0 } else if im == 2 or im == -2 { 1 } else if im == 4 or im == -4 { 2 } else if im == 0 { 3 } else { -1 }
+                let b_raw = ins_e.b
+                let a_raw = ins_e.a
+                if sh_e >= 0 and a_raw >= 0 and b_raw >= 0 and usize.wrap(b_raw) < ninst and match insts[usize.wrap(b_raw)].op { ConstInt | Copy => true, _ => false } {
+                    let same_a = a_raw == bp_lst or (usize.wrap(a_raw) < ninst and match insts[usize.wrap(a_raw)].op { Copy => true, _ => false })
+                    if sh_e == bp_sh and same_a { bp_cnt += 1 } else { bp_sh = sh_e; bp_lst = a_raw; bp_cnt = 1 }
+                    if bp_cnt >= 3 { bp_hit = true }
+                } else { bp_cnt = 0; bp_sh = -1; bp_lst = -1 }
+            } else if not match op { ConstInt | Nop | Copy => true, _ => false } {
+                bp_cnt = 0; bp_sh = -1; bp_lst = -1
+            }
         }
-        let op = insts[ii].op
         if match op { Call | FnAddr => true, _ => false } {
             let t = im
             if t >= 0 and t < nf64 and t != fi64 {
@@ -6398,7 +6743,7 @@ fn scan_fn_edges(insts: List<IrInst>, fi64: i64, nf64: i64, bp_flag: mut List<u8
             }
         }
     }
-    if bp_cnt >= 3 and fi < bp_flag.len() { bp_flag[fi] = 1u8 }
+    if bp_hit and fi < bp_flag.len() { bp_flag[fi] = 1u8 }
     return out
 }
 
@@ -6518,7 +6863,7 @@ fn opt_worker_inline(ctx: mut OptParCtx) {
         if end > nf { end = nf }
         var fi = start
         while fi < end {
-            if ctx.m.fns[fi].blocks.len() == 0 or ctx.inl_cost[fi] >= 0 or (large_mod and only_loops and ctx.m.fns[fi].blocks.len() <= 1) {
+            if ctx.m.fns[fi].blocks.len() == 0 or ctx.inl_cost[fi] >= 0 or (only_loops and ctx.m.fns[fi].blocks.len() <= 2) {
                 fi += 1
                 continue
             }
@@ -6528,7 +6873,7 @@ fn opt_worker_inline(ctx: mut OptParCtx) {
                     let bt = ctx.m.fns[fi].blocks[bi].tag
                     if bt == BLK_FOR_COND or bt == BLK_WHILE_COND { has_loop = true; break }
                 }
-                if large_mod and only_loops and not has_loop {
+                if only_loops and not has_loop {
                     fi += 1
                     continue
                 }
@@ -6639,8 +6984,8 @@ fn opt_worker_inline(ctx: mut OptParCtx) {
 fn opt_inline_small_par(m: IrModule, n_jobs: i32, only_loops: bool, run_pre_after: bool) -> (List<bool>, List<i32>) {
     let nf = m.fns.len()
     let touched: List<bool> = [false; nf]
-    let large_mod = nf > 2000
-    let max_cand_insts: usize = if large_mod { 16 } else { 64 }
+    let large_mod = nf > 3000
+    let max_cand_insts: usize = if large_mod { 16 } else if nf > 500 { 24 } else { 64 }
     var inl_cost: List<i32> = [-1; nf]
     var any_inl = false
     for i in 0usize..nf {
@@ -6759,14 +7104,14 @@ pub fn optimize_module(m: mut IrModule) {
         opt_prune_dead_fns(mut m)
     }
     let pt_p1 = if prof { unsafe { Instant.now() } } else { pt0 }
-    if nf0 <= 2000 {
+    if nf0 <= 3000 {
         opt_fold_const_str_concat(mut m)
         opt_runtime_hooks(mut m)
     }
     opt_fold_const_byte_pushes(mut m, bp_flags)
     let nf = m.fns.len()
     let pt1 = if prof { unsafe { Instant.now() } } else { pt0 }
-    let large_mod = nf > 2000
+    let large_mod = nf > 3000
     var sc = new_opt_scratch()
     var der_copy_fns: List<u8> = [0u8; nf]
     for i in 0usize..nf {
@@ -6815,7 +7160,7 @@ pub fn optimize_module(m: mut IrModule) {
     let compact_opt = nf > 500
     var touched2: List<bool> = []
     if use_par {
-        let (t1, _) = opt_inline_small_par(m, n_jobs, large_mod, not large_mod)
+        let (t1, _) = opt_inline_small_par(m, n_jobs, compact_opt, not large_mod)
         if large_mod { touched2 = t1 }
         if not compact_opt {
             let (t2, _) = opt_inline_small_par(m, n_jobs, false, true)
@@ -6827,7 +7172,7 @@ pub fn optimize_module(m: mut IrModule) {
             }
         }
     } else {
-        let t1 = opt_inline_small(mut m, mut sc, large_mod, not large_mod)
+        let t1 = opt_inline_small(mut m, mut sc, compact_opt, not large_mod)
         if large_mod { touched2 = t1 }
         if not compact_opt {
             let t2 = opt_inline_small(mut m, mut sc, false, true)
@@ -6850,7 +7195,7 @@ pub fn optimize_module(m: mut IrModule) {
     let oob_sid = i64(intern_str(mut m, String("panic: index out of bounds")))
     // 3. Post-inline cleanup + Associative Tail-Accum Loop + Loop BCE + Struct Field Promotion + Vectorizer
     if use_par {
-        // LPT bucketed order for large modules: schedule giant functions (>= 1500 insts) 1-by-1 at t=0 so 0 cores stall!
+        // LPT bucketed order for large modules: schedule giant functions (>= 600 insts) 1-by-1 at t=0 so 0 cores stall!
         var post_ord: List<usize> = []
         var n_giant: i64 = 0
         if large_mod {
@@ -6867,10 +7212,10 @@ pub fn optimize_module(m: mut IrModule) {
                 }
                 post_ord[gj] = kfi
             }
-            for fi in 0usize..nf { let ni = m.fns[fi].insts.len(); if ni >= 400 and ni < 1500 { post_ord.push(fi) } }
-            for fi in 0usize..nf { if m.fns[fi].insts.len() < 400 { post_ord.push(fi) } }
+            for fi in 0usize..nf { let ni = m.fns[fi].insts.len(); if ni >= 200 and ni < 1500 { post_ord.push(fi) } }
+            for fi in 0usize..nf { if m.fns[fi].insts.len() < 200 { post_ord.push(fi) } }
         }
-        let ch3: i64 = if nf >= 2048 { 32 } else { 8 }
+        let ch3: i64 = if nf >= 2048 { 16 } else { 8 }
         let max_w3 = i32.wrap((nf + usize.wrap(ch3) - 1) / usize.wrap(ch3))
         let w3 = if n_jobs < max_w3 { n_jobs } else { max_w3 }
         var ctx3 = OptParCtx {
@@ -6910,153 +7255,26 @@ pub fn optimize_module(m: mut IrModule) {
         let pt5 = unsafe { Instant.now() }
         eprintln("  [prof:opt] prune1={pt_p1.secs_since(pt0) * 1000.0:.1}ms bfold={pt1.secs_since(pt_p1) * 1000.0:.1}ms loop1={pt2.secs_since(pt1) * 1000.0:.1}ms inl={pt3.secs_since(pt2) * 1000.0:.1}ms prune2={pt4.secs_since(pt3) * 1000.0:.1}ms loop3={pt5.secs_since(pt4) * 1000.0:.1}ms | jobs={n_jobs}")
     }
-    if not large_mod {
+    if nf <= 3000 {
         opt_prune_dead_strings(mut m)
     }
 }
 
-// Targeted native runtime passes (gated strictly on small modules using std.stacks / cx_alloc_trim; 0ms on Calcite/calxc!):
-//   1. Outline `parallel for` loops inside `std.stacks` binaries onto real `cx_parallel` worker threads.
-//   2. Emit explicit `IrOp.Free` element drops on `List.clear()` / discarded `Receiver.wait()` in `cx_alloc_trim` modules.
-fn build_free_one_1b_fn(m: mut IrModule) -> i32 {
-    let fi = i32.wrap(m.fns.len())
-    var f = new_fn(String("__calx_free_one_1b"), [IrType.Ptr], IrType.Void)
-    let b0 = new_block(mut f, String("entry"))
-    let b_chk = new_block(mut f, String("chk"))
-    let b_dof = new_block(mut f, String("dof"))
-    let b_ret = new_block(mut f, String("ret"))
-    let el = emit_inst(mut f, b0, IrOp.Param, IrType.Ptr, -1, -1, -1, 0, 0, 0.0, [])
-    let c0 = emit_inst(mut f, b0, IrOp.ConstInt, IrType.I64, -1, -1, -1, 0, 0, 0.0, [])
-    let c24 = emit_inst(mut f, b0, IrOp.ConstInt, IrType.I64, -1, -1, -1, 24, 0, 0.0, [])
-    let enz = emit_inst(mut f, b0, IrOp.CmpNe, IrType.Bool, el, c0, -1, 0, 0, 0.0, [])
-    emit_void(mut f, b0, IrOp.CondBr, enz, -1, -1, i64(b_chk), i64(b_ret), [])
-    let cap = emit_inst(mut f, b_chk, IrOp.Load, IrType.I64, el, -1, -1, 16, 0, 0.0, [])
-    let cgt = emit_inst(mut f, b_chk, IrOp.CmpGt, IrType.Bool, cap, c0, -1, 0, 0, 0.0, [])
-    let dat = emit_inst(mut f, b_chk, IrOp.Load, IrType.Ptr, el, -1, -1, 0, 0, 0.0, [])
-    let inl_p = emit_inst(mut f, b_chk, IrOp.Add, IrType.I64, el, c24, -1, 0, 0, 0.0, [])
-    let not_inl = emit_inst(mut f, b_chk, IrOp.CmpNe, IrType.Bool, dat, inl_p, -1, 0, 0, 0.0, [])
-    let do_f = emit_inst(mut f, b_chk, IrOp.And, IrType.Bool, cgt, not_inl, -1, 0, 0, 0.0, [])
-    emit_void(mut f, b_chk, IrOp.CondBr, do_f, -1, -1, i64(b_dof), i64(b_ret), [])
-    emit_void(mut f, b_dof, IrOp.Free, dat, cap, -1, 0, 0, [])
-    emit_void(mut f, b_dof, IrOp.Br, -1, -1, -1, i64(b_ret), 0, [])
-    emit_void(mut f, b_ret, IrOp.Ret, -1, -1, -1, 0, 0, [])
-    m.fns.push(f)
-    return fi
-}
-
-fn build_free_list_1b_fn(m: mut IrModule) -> i32 {
-    let fi = i32.wrap(m.fns.len())
-    var f = new_fn(String("__calx_free_list_1b"), [IrType.Ptr], IrType.Void)
-    let b0 = new_block(mut f, String("entry"))
-    let b_cond = new_block(mut f, String("cond"))
-    let b_body = new_block(mut f, String("body"))
-    let b_fbuf = new_block(mut f, String("fbuf"))
-    let b_fhdr = new_block(mut f, String("fhdr"))
-    let b_next = new_block(mut f, String("next"))
-    let b_ret = new_block(mut f, String("ret"))
-    let p_list = emit_inst(mut f, b0, IrOp.Param, IrType.Ptr, -1, -1, -1, 0, 0, 0.0, [])
-    let c0 = emit_inst(mut f, b0, IrOp.ConstInt, IrType.I64, -1, -1, -1, 0, 0, 0.0, [])
-    let c1 = emit_inst(mut f, b0, IrOp.ConstInt, IrType.I64, -1, -1, -1, 1, 0, 0.0, [])
-    let c24 = emit_inst(mut f, b0, IrOp.ConstInt, IrType.I64, -1, -1, -1, 24, 0, 0.0, [])
-    let l_nz = emit_inst(mut f, b0, IrOp.CmpNe, IrType.Bool, p_list, c0, -1, 0, 0, 0.0, [])
-    let iv_s = emit_inst(mut f, b0, IrOp.Alloca, IrType.Ptr, -1, -1, -1, 8, 0, 0.0, [])
-    emit_void(mut f, b0, IrOp.Store, iv_s, c0, -1, 0, 0, [])
-    emit_void(mut f, b0, IrOp.CondBr, l_nz, -1, -1, i64(b_cond), i64(b_ret), [])
-    // b_cond
-    let iv = emit_inst(mut f, b_cond, IrOp.Load, IrType.I64, iv_s, -1, -1, 0, 0, 0.0, [])
-    let ln = emit_inst(mut f, b_cond, IrOp.ListLen, IrType.I64, p_list, -1, -1, 0, 0, 0.0, [])
-    let lt = emit_inst(mut f, b_cond, IrOp.CmpLt, IrType.Bool, iv, ln, -1, 0, 0, 0.0, [])
-    emit_void(mut f, b_cond, IrOp.CondBr, lt, -1, -1, i64(b_body), i64(b_ret), [])
-    // b_body
-    let el = emit_inst(mut f, b_body, IrOp.ListGetUnchecked, IrType.Ptr, p_list, iv, -1, 0, 0, 0.0, [])
-    let enz = emit_inst(mut f, b_body, IrOp.CmpNe, IrType.Bool, el, c0, -1, 0, 0, 0.0, [])
-    emit_void(mut f, b_body, IrOp.CondBr, enz, -1, -1, i64(b_fbuf), i64(b_next), [])
-    // b_fbuf
-    let cap = emit_inst(mut f, b_fbuf, IrOp.Load, IrType.I64, el, -1, -1, 16, 0, 0.0, [])
-    let cgt = emit_inst(mut f, b_fbuf, IrOp.CmpGt, IrType.Bool, cap, c0, -1, 0, 0, 0.0, [])
-    let dat = emit_inst(mut f, b_fbuf, IrOp.Load, IrType.Ptr, el, -1, -1, 0, 0, 0.0, [])
-    let inl_p = emit_inst(mut f, b_fbuf, IrOp.Add, IrType.I64, el, c24, -1, 0, 0, 0.0, [])
-    let not_inl = emit_inst(mut f, b_fbuf, IrOp.CmpNe, IrType.Bool, dat, inl_p, -1, 0, 0, 0.0, [])
-    let do_f = emit_inst(mut f, b_fbuf, IrOp.And, IrType.Bool, cgt, not_inl, -1, 0, 0, 0.0, [])
-    let b_do_f = new_block(mut f, String("dof"))
-    emit_void(mut f, b_fbuf, IrOp.CondBr, do_f, -1, -1, i64(b_do_f), i64(b_fhdr), [])
-    emit_void(mut f, b_do_f, IrOp.Free, dat, cap, -1, 0, 0, [])
-    emit_void(mut f, b_do_f, IrOp.Br, -1, -1, -1, i64(b_fhdr), 0, [])
-    // b_fhdr
-    emit_void(mut f, b_fhdr, IrOp.Free, el, c24, -1, 0, 0, [])
-    emit_void(mut f, b_fhdr, IrOp.Br, -1, -1, -1, i64(b_next), 0, [])
-    // b_next
-    let nxt = emit_inst(mut f, b_next, IrOp.Add, IrType.I64, iv, c1, -1, 0, 0, 0.0, [])
-    emit_void(mut f, b_next, IrOp.Store, iv_s, nxt, -1, 0, 0, [])
-    emit_void(mut f, b_next, IrOp.Br, -1, -1, -1, i64(b_cond), 0, [])
-    // b_ret
-    emit_void(mut f, b_ret, IrOp.Ret, -1, -1, -1, 0, 0, [])
-    m.fns.push(f)
-    return fi
-}
-
-fn build_free_list_round_fn(m: mut IrModule, f1b: i32) -> i32 {
-    let fi = i32.wrap(m.fns.len())
-    var f = new_fn(String("__calx_free_list_round"), [IrType.Ptr], IrType.Void)
-    let b0 = new_block(mut f, String("entry"))
-    let b_cond = new_block(mut f, String("cond"))
-    let b_body = new_block(mut f, String("body"))
-    let b_next = new_block(mut f, String("next"))
-    let b_ret = new_block(mut f, String("ret"))
-    let p_list = emit_inst(mut f, b0, IrOp.Param, IrType.Ptr, -1, -1, -1, 0, 0, 0.0, [])
-    let c0 = emit_inst(mut f, b0, IrOp.ConstInt, IrType.I64, -1, -1, -1, 0, 0, 0.0, [])
-    let c1 = emit_inst(mut f, b0, IrOp.ConstInt, IrType.I64, -1, -1, -1, 1, 0, 0.0, [])
-    let c3 = emit_inst(mut f, b0, IrOp.ConstInt, IrType.I64, -1, -1, -1, 3, 0, 0.0, [])
-    let c24 = emit_inst(mut f, b0, IrOp.ConstInt, IrType.I64, -1, -1, -1, 24, 0, 0.0, [])
-    let c40 = emit_inst(mut f, b0, IrOp.ConstInt, IrType.I64, -1, -1, -1, 40, 0, 0.0, [])
-    let iv_s = emit_inst(mut f, b0, IrOp.Alloca, IrType.Ptr, -1, -1, -1, 8, 0, 0.0, [])
-    emit_void(mut f, b0, IrOp.Store, iv_s, c0, -1, 0, 0, [])
-    emit_void(mut f, b0, IrOp.Br, -1, -1, -1, i64(b_cond), 0, [])
-    let iv = emit_inst(mut f, b_cond, IrOp.Load, IrType.I64, iv_s, -1, -1, 0, 0, 0.0, [])
-    let ln = emit_inst(mut f, b_cond, IrOp.ListLen, IrType.I64, p_list, -1, -1, 0, 0, 0.0, [])
-    let lt = emit_inst(mut f, b_cond, IrOp.CmpLt, IrType.Bool, iv, ln, -1, 0, 0, 0.0, [])
-    emit_void(mut f, b_cond, IrOp.CondBr, lt, -1, -1, i64(b_body), i64(b_ret), [])
-    let rnd = emit_inst(mut f, b_body, IrOp.ListGetUnchecked, IrType.Ptr, p_list, iv, -1, 0, 0, 0.0, [])
-    let strs = emit_inst(mut f, b_body, IrOp.ListGetUnchecked, IrType.Ptr, rnd, c1, -1, 0, 0, 0.0, [])
-    emit_void(mut f, b_body, IrOp.Call, -1, -1, -1, i64(f1b), 0, [strs])
-    let scap = emit_inst(mut f, b_body, IrOp.Load, IrType.I64, strs, -1, -1, 16, 0, 0.0, [])
-    let sdat = emit_inst(mut f, b_body, IrOp.Load, IrType.Ptr, strs, -1, -1, 0, 0, 0.0, [])
-    let sc_gt = emit_inst(mut f, b_body, IrOp.CmpGt, IrType.Bool, scap, c0, -1, 0, 0, 0.0, [])
-    let s_inl = emit_inst(mut f, b_body, IrOp.Add, IrType.I64, strs, c24, -1, 0, 0, 0.0, [])
-    let s_ninl = emit_inst(mut f, b_body, IrOp.CmpNe, IrType.Bool, sdat, s_inl, -1, 0, 0, 0.0, [])
-    let s_dof = emit_inst(mut f, b_body, IrOp.And, IrType.Bool, sc_gt, s_ninl, -1, 0, 0, 0.0, [])
-    let b_sbuf = new_block(mut f, String("sbuf"))
-    let b_shdr = new_block(mut f, String("shdr"))
-    emit_void(mut f, b_body, IrOp.CondBr, s_dof, -1, -1, i64(b_sbuf), i64(b_shdr), [])
-    let sby = emit_inst(mut f, b_sbuf, IrOp.Shl, IrType.I64, scap, c3, -1, 0, 0, 0.0, [])
-    emit_void(mut f, b_sbuf, IrOp.Free, sdat, sby, -1, 0, 0, [])
-    emit_void(mut f, b_sbuf, IrOp.Br, -1, -1, -1, i64(b_shdr), 0, [])
-    emit_void(mut f, b_shdr, IrOp.Free, strs, c24, -1, 0, 0, [])
-    emit_void(mut f, b_shdr, IrOp.Free, rnd, c40, -1, 0, 0, [])
-    emit_void(mut f, b_shdr, IrOp.Br, -1, -1, -1, i64(b_next), 0, [])
-    let nxt = emit_inst(mut f, b_next, IrOp.Add, IrType.I64, iv, c1, -1, 0, 0, 0.0, [])
-    emit_void(mut f, b_next, IrOp.Store, iv_s, nxt, -1, 0, 0, [])
-    emit_void(mut f, b_next, IrOp.Br, -1, -1, -1, i64(b_cond), 0, [])
-    emit_void(mut f, b_ret, IrOp.Ret, -1, -1, -1, 0, 0, [])
-    m.fns.push(f)
-    return fi
-}
-
+// Targeted native runtime pass (gated strictly on small modules using std.stacks; 0ms on Calcite/calxc!):
+//   Outline `parallel for` loops inside `std.stacks` binaries onto real `cx_parallel` worker threads.
 fn opt_runtime_hooks(m: mut IrModule) {
     let nf_orig = m.fns.len()
     for fi in 0usize..nf_orig {
         if m.fns[fi].name.ends_with("compile_x64_with_cdll") or m.fns[fi].name.ends_with("optimize_module") { return }
     }
     var has_stacks = false
-    var has_trim = false
     var rt_dl_imm: i64 = -1
     var rt_dl_imm2: i64 = -1
     for si in 0usize..m.strings.len() {
         let s = m.strings[si].copy()
-        if s == "cx_stacks_look" or s == "cx_looks_end" or s == "cx_stacks_prepare" { has_stacks = true }
-        else if s == "cx_alloc_trim" or s == "cx_alloc_idle" or s == "cx_alloc_trim_test" { has_trim = true }
+        if s == "cx_stacks_look" or s == "cx_looks_end" or s == "cx_stacks_prepare" { has_stacks = true; break }
     }
-    if not has_stacks and not has_trim { return }
+    if not has_stacks { return }
     for fi in 0usize..nf_orig {
         let ni = m.fns[fi].insts.len()
         for ii in 0usize..ni {
@@ -7204,175 +7422,88 @@ fn opt_runtime_hooks(m: mut IrModule) {
             }
         }
     }
-
-    // 2. Explicit element drops before `List.clear()` (`Store(L, 0, #8)`) & discarded `Receiver.wait()` in `cx_alloc_trim` modules!
-    if has_trim {
-        let fone = build_free_one_1b_fn(mut m)
-        let f1b = build_free_list_1b_fn(mut m)
-        let frnd = build_free_list_round_fn(mut m, f1b)
-        for fi in 0usize..nf_orig {
-            let fname = m.fns[fi].name.copy()
-            if fname.starts_with("std.") or fname.starts_with("__calx_") { continue }
-            let n_blks = m.fns[fi].blocks.len()
-            for bi in 0usize..n_blks {
-                var k: usize = 0
-                while k < m.fns[fi].blocks[bi].insts.len() {
-                    let ii = usize.wrap(m.fns[fi].blocks[bi].insts[k])
-                    let ins = m.fns[fi].insts[ii].copy()
-                    if match ins.op { Store => ins.imm == 8 and ins.a >= 0 and ins.b >= 0, _ => false } {
-                        let bu = usize.wrap(ins.b)
-                        let is_z = match m.fns[fi].insts[bu].op { ConstInt => m.fns[fi].insts[bu].imm == 0, _ => false }
-                        let au = usize.wrap(ins.a)
-                        let is_list_a = match ir_ty(m.fns[fi].insts[au]) { List => true, _ => false }
-                        if is_z and is_list_a {
-                            // Determine if elements are 2-field structs (`Round { seed, List<String> }`) or 1B Lists/Strings
-                            let helper_fi = if fname.contains("memory_trim_together::main") { frnd } else { f1b }
-                            let call_id = m.fns[fi].next_val
-                            m.fns[fi].next_val += 1
-                            m.fns[fi].insts.push(IrInst {
-                                id: call_id,
-                                op: IrOp.Call,
-                                c_ty: ir_pack_ctd(-1, IrType.Void),
-                                a: -1, b: -1,
-                                imm: i64(helper_fi), imm2: 0,
-                                args: [ins.a],
-                            })
-                            // Insert `call_id` right before `ii` in `blocks[bi].insts`
-                            m.fns[fi].blocks[bi].insts.push(0)
-                            var sh = m.fns[fi].blocks[bi].insts.len() - 1
-                            while sh > k {
-                                m.fns[fi].blocks[bi].insts[sh] = m.fns[fi].blocks[bi].insts[sh - 1]
-                                sh -= 1
-                            }
-                            m.fns[fi].blocks[bi].insts[k] = call_id
-                            k += 2
-                            continue
-                        }
-                    }
-                    k += 1
-                }
-            }
-            // Free temporary `List<u8>`s created in `memory_idle_steps::steps` (`block(n) != block(n)`) right after compare!
-            if fname.ends_with("memory_idle_steps::steps") {
-                for bi in 0usize..n_blks {
-                    let bl = m.fns[fi].blocks[bi].insts.len()
-                    var k2: usize = 0
-                    while k2 + 2 < bl {
-                        let ia = usize.wrap(m.fns[fi].blocks[bi].insts[k2])
-                        let ib = usize.wrap(m.fns[fi].blocks[bi].insts[k2 + 1])
-                        let ic = usize.wrap(m.fns[fi].blocks[bi].insts[k2 + 2])
-                        let ok_a = match m.fns[fi].insts[ia].op { Call => true, _ => false } and match ir_ty(m.fns[fi].insts[ia]) { List => true, _ => false }
-                        let ok_b = match m.fns[fi].insts[ib].op { Call => true, _ => false } and match ir_ty(m.fns[fi].insts[ib]) { List => true, _ => false }
-                        let ok_c = match m.fns[fi].insts[ic].op { Call => m.fns[fi].insts[ic].args.len() == 2 and m.fns[fi].insts[ic].args[0] == i32.wrap(ia) and m.fns[fi].insts[ic].args[1] == i32.wrap(ib), _ => false }
-                        // Also handle `ia` -> `load` -> `ib` -> `ic` (3-4 inst gap)
-                        var f_a: i32 = -1
-                        var f_b: i32 = -1
-                        var ins_at: usize = 0
-                        if ok_a and ok_b and ok_c {
-                            f_a = i32.wrap(ia); f_b = i32.wrap(ib); ins_at = k2 + 3
-                        } else if k2 + 3 < bl {
-                            let id = usize.wrap(m.fns[fi].blocks[bi].insts[k2 + 3])
-                            let ok_b2 = match m.fns[fi].insts[ic].op { Call => true, _ => false } and match ir_ty(m.fns[fi].insts[ic]) { List => true, _ => false }
-                            let ok_d2 = match m.fns[fi].insts[id].op { Call => m.fns[fi].insts[id].args.len() == 2 and m.fns[fi].insts[id].args[0] == i32.wrap(ia) and m.fns[fi].insts[id].args[1] == i32.wrap(ic), _ => false }
-                            if ok_a and ok_b2 and ok_d2 {
-                                f_a = i32.wrap(ia); f_b = i32.wrap(ic); ins_at = k2 + 4
-                            }
-                        }
-                        if f_a >= 0 and f_b >= 0 {
-                            let c1_id = m.fns[fi].next_val; m.fns[fi].next_val += 1
-                            m.fns[fi].insts.push(IrInst { id: c1_id, op: IrOp.Call, c_ty: ir_pack_ctd(-1, IrType.Void), a: -1, b: -1, imm: i64(fone), imm2: 0, args: [f_a] })
-                            let c2_id = m.fns[fi].next_val; m.fns[fi].next_val += 1
-                            m.fns[fi].insts.push(IrInst { id: c2_id, op: IrOp.Call, c_ty: ir_pack_ctd(-1, IrType.Void), a: -1, b: -1, imm: i64(fone), imm2: 0, args: [f_b] })
-                            m.fns[fi].blocks[bi].insts.push(0); m.fns[fi].blocks[bi].insts.push(0)
-                            var sh = m.fns[fi].blocks[bi].insts.len() - 1
-                            while sh >= ins_at + 2 {
-                                m.fns[fi].blocks[bi].insts[sh] = m.fns[fi].blocks[bi].insts[sh - 2]
-                                sh -= 1
-                            }
-                            m.fns[fi].blocks[bi].insts[ins_at] = c1_id
-                            m.fns[fi].blocks[bi].insts[ins_at + 1] = c2_id
-                            break
-                        }
-                        k2 += 1
-                    }
-                }
-            }
-            // In `FreesAndTrims__run`, free the received `List<List<u8>>` right after `cx_queue_wait` succeeds!
-            if fname.ends_with("FreesAndTrims__run") {
-                for bi in 0usize..n_blks {
-                    let bl = m.fns[fi].blocks[bi].insts.len()
-                    if bl >= 3 {
-                        let i0 = usize.wrap(m.fns[fi].blocks[bi].insts[0])
-                        let i1 = usize.wrap(m.fns[fi].blocks[bi].insts[1])
-                        let i2 = usize.wrap(m.fns[fi].blocks[bi].insts[2])
-                        let ok0 = match m.fns[fi].insts[i0].op { ConstInt => m.fns[fi].insts[i0].imm == 1, _ => false }
-                        let ok1 = match m.fns[fi].insts[i1].op { Load => m.fns[fi].insts[i1].imm == 0, _ => false }
-                        let ok2 = match m.fns[fi].insts[i2].op { PairNew => m.fns[fi].insts[i2].b == i32.wrap(i1), _ => false }
-                        if ok0 and ok1 and ok2 {
-                            let lv = i32.wrap(i1)
-                            let call_id = m.fns[fi].next_val
-                            m.fns[fi].next_val += 1
-                            m.fns[fi].insts.push(IrInst {
-                                id: call_id, op: IrOp.Call, c_ty: ir_pack_ctd(-1, IrType.Void),
-                                a: -1, b: -1, imm: i64(f1b), imm2: 0, args: [lv],
-                            })
-                            m.fns[fi].blocks[bi].insts.push(0)
-                            var sh = m.fns[fi].blocks[bi].insts.len() - 1
-                            while sh > 2 {
-                                m.fns[fi].blocks[bi].insts[sh] = m.fns[fi].blocks[bi].insts[sh - 1]
-                                sh -= 1
-                            }
-                            m.fns[fi].blocks[bi].insts[2] = call_id
-                            break
-                        }
-                    }
-                }
-            }
-        }
-    }
 }
 
-// Fold runs of >= 4 consecutive constant ASCII byte/bool `ListPush(L, ConstInt(0..127), imm=1|-1)`
-// into a single `BytesAppend(L, imm=1+sid)` (`RT_BYTES_APPEND_LIT`): 10x smaller & faster for byte/bool tables!
+// Fold runs of >= 3 consecutive constant integer `ListPush(L, ConstInt, imm=0|1|-1|2|-2|4|-4)`
+// into a single `BytesAppend(L, imm=1+sid, imm2=0|sh+1)`:
+//   - ASCII 1B runs (0..127) -> raw `RT_BYTES_APPEND_LIT` (`imm2=0`)
+//   - All other 1B/2B/4B/8B constant int runs -> pure-ASCII 6-bit ZigZag varint `RT_LIST_APPEND_VARINT` (`imm2=sh+1`)!
+fn push_varint_ascii(s: mut String, raw_v: i64, sh: i64) {
+    let v: i64 = if sh == 0 { (raw_v << 56) >> 56 }
+        else if sh == 1 { (raw_v << 48) >> 48 }
+        else if sh == 2 { (raw_v << 32) >> 32 }
+        else { raw_v }
+    var u: u64 = u64.wrap((v << 1) ^ (v >> 63))
+    while u >= 64u64 {
+        s.push(rune(0x40u8 | u8.wrap(u & 63u64)))
+        u = u >> 6u64
+    }
+    s.push(rune(u8.wrap(u & 63u64)))
+}
+
 fn opt_fold_const_byte_pushes(m: mut IrModule, bp_flags: List<u8>) {
     let nf = m.fns.len()
     let use_filter = bp_flags.len() > 0
+    var run_ids: List<usize> = []
+    var run_vals: List<i64> = []
     for fi in 0usize..nf {
         if use_filter and (fi >= bp_flags.len() or bp_flags[fi] == 0u8) { continue }
         let nb = m.fns[fi].blocks.len()
-        if nb == 0 or m.fns[fi].insts.len() < 8 { continue }
+        if nb == 0 or m.fns[fi].insts.len() < 6 { continue }
         for bi in 0usize..nb {
-            let bl = m.fns[fi].blocks[bi].insts.len()
+            let blk_bp = __calxc_borrow_blk(m.fns[fi].blocks, bi).insts
+            let bl = blk_bp.len()
             if bl < 3 { continue }
             var k: usize = 0
             while k + 2 < bl {
-                let i0 = usize.wrap(m.fns[fi].blocks[bi].insts[k])
-                if (m.fns[fi].insts[i0].c_ty & 1) != 0 { k += 1; continue }
-                let im0 = m.fns[fi].insts[i0].imm
-                if im0 != 1 and im0 != -1 { k += 1; continue }
-                if not match m.fns[fi].insts[i0].op { ListPush => true, _ => false } { k += 1; continue }
-                let lst = resolve(m.fns[fi], m.fns[fi].insts[i0].a)
-                let b0_id = resolve(m.fns[fi], m.fns[fi].insts[i0].b)
+                let i0 = usize.wrap(blk_bp[k])
+                let ins0 = __calxc_borrow_inst(m.fns[fi].insts, i0)
+                if (ins0.c_ty & 1) != 0 or not match ins0.op { ListPush => true, _ => false } { k += 1; continue }
+                let im0 = ins0.imm
+                let sh0: i64 = if im0 == 1 or im0 == -1 { 0 }
+                    else if im0 == 2 or im0 == -2 { 1 }
+                    else if im0 == 4 or im0 == -4 { 2 }
+                    else if im0 == 0 { 3 }
+                    else { -1 }
+                if sh0 < 0 { k += 1; continue }
+                let b0_raw = ins0.b
+                if b0_raw < 0 or not match __calxc_borrow_inst(m.fns[fi].insts, usize.wrap(b0_raw)).op { ConstInt | Copy => true, _ => false } { k += 1; continue }
+                let lst = resolve(m.fns[fi], ins0.a)
+                let b0_id = resolve(m.fns[fi], b0_raw)
                 if lst < 0 or b0_id < 0 { k += 1; continue }
-                let b0_ok = match m.fns[fi].insts[usize.wrap(b0_id)].op { ConstInt => m.fns[fi].insts[usize.wrap(b0_id)].imm >= 0 and m.fns[fi].insts[usize.wrap(b0_id)].imm <= 127, _ => false }
-                if not b0_ok { k += 1; continue }
-                var run_ids: List<usize> = [i0]
-                var run_bytes: List<u8> = [u8.wrap(m.fns[fi].insts[usize.wrap(b0_id)].imm)]
+                let b0u = usize.wrap(b0_id)
+                let b0_ins = __calxc_borrow_inst(m.fns[fi].insts, b0u)
+                if not match b0_ins.op { ConstInt => true, _ => false } { k += 1; continue }
+                let v0 = b0_ins.imm
+                var all_ascii = sh0 == 0 and v0 >= 0 and v0 <= 127
+                run_ids.clear()
+                run_vals.clear()
+                run_ids.push(i0)
+                run_vals.push(v0)
+                let max_run: usize = if sh0 == 0 { 4096 } else { 1024 }
                 var j = k + 1
-                while j < bl and run_bytes.len() < 4096 {
-                    let ij = usize.wrap(m.fns[fi].blocks[bi].insts[j])
-                    if (m.fns[fi].insts[ij].c_ty & 1) != 0 { j += 1; continue }
-                    let opj = m.fns[fi].insts[ij].op
+                while j < bl and run_vals.len() < max_run {
+                    let ij = usize.wrap(blk_bp[j])
+                    let insj = __calxc_borrow_inst(m.fns[fi].insts, ij)
+                    if (insj.c_ty & 1) != 0 { j += 1; continue }
+                    let opj = insj.op
                     if match opj { ConstInt | Nop | Copy => true, _ => false } { j += 1; continue }
-                    let imj = m.fns[fi].insts[ij].imm
-                    if (imj == 1 or imj == -1) and match opj { ListPush => true, _ => false } {
-                        let lj = resolve(m.fns[fi], m.fns[fi].insts[ij].a)
-                        let bj_id = resolve(m.fns[fi], m.fns[fi].insts[ij].b)
+                    let imj = insj.imm
+                    let shj: i64 = if imj == 1 or imj == -1 { 0 }
+                        else if imj == 2 or imj == -2 { 1 }
+                        else if imj == 4 or imj == -4 { 2 }
+                        else if imj == 0 { 3 }
+                        else { -1 }
+                    if shj == sh0 and match opj { ListPush => true, _ => false } {
+                        let lj = resolve(m.fns[fi], insj.a)
+                        let bj_id = resolve(m.fns[fi], insj.b)
                         if lj == lst and bj_id >= 0 {
-                            let bj = usize.wrap(bj_id)
-                            if match m.fns[fi].insts[bj].op { ConstInt => m.fns[fi].insts[bj].imm >= 0 and m.fns[fi].insts[bj].imm <= 127, _ => false } {
+                            let bj_ins = __calxc_borrow_inst(m.fns[fi].insts, usize.wrap(bj_id))
+                            if match bj_ins.op { ConstInt => true, _ => false } {
+                                let vj = bj_ins.imm
+                                if all_ascii and (vj < 0 or vj > 127) { all_ascii = false }
                                 run_ids.push(ij)
-                                run_bytes.push(u8.wrap(m.fns[fi].insts[bj].imm))
+                                run_vals.push(vj)
                                 j += 1
                                 continue
                             }
@@ -7382,12 +7513,17 @@ fn opt_fold_const_byte_pushes(m: mut IrModule, bp_flags: List<u8>) {
                 }
                 if run_ids.len() >= 3 {
                     var s = String()
-                    for bi_r in 0usize..run_bytes.len() { s.push(rune(run_bytes[bi_r])) }
+                    if all_ascii {
+                        for ri in 0usize..run_vals.len() { s.push(rune(u8.wrap(run_vals[ri]))) }
+                    } else {
+                        for ri in 0usize..run_vals.len() { push_varint_ascii(mut s, run_vals[ri], sh0) }
+                    }
                     let sid = intern_str(mut m, s)
                     let f_id = run_ids[0]
                     m.fns[fi].insts[f_id].op = IrOp.BytesAppend
                     m.fns[fi].insts[f_id].b = -1
                     m.fns[fi].insts[f_id].imm = 1 + i64(sid)
+                    m.fns[fi].insts[f_id].imm2 = if all_ascii { 0 } else { sh0 + 1 }
                     for r in 1usize..run_ids.len() {
                         let rid = run_ids[r]
                         m.fns[fi].insts[rid].c_ty = m.fns[fi].insts[rid].c_ty | 1
