@@ -18502,7 +18502,7 @@ fn run_par_lower_wave(base: own Lowerer, cands: own List<i32>, synth_tasks: own 
         eff_jobs = nc / 32
         if eff_jobs < 1 { eff_jobs = 1 }
     }
-    let k_chunks: usize = if nc < 768 { nc } else { 768 }
+    let k_chunks: usize = if nc < 128 { nc } else { 128 }
     var ch_starts: List<usize> = []
     var ch_ends: List<usize> = []
     var ch_out: List<ParLowerChunkOut> = []
