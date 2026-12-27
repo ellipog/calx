@@ -5,6 +5,7 @@
 import std.env.{variable}
 import std.fs.{is_file, read_text}
 import std.path.{join, parent_dir}
+import std.time.{Instant}
 import ast.{AstPool, AttrUse, Diag, EnumDecl, Expr, FnDecl, MatchPat, Stmt, StructDecl, expr_arg_mut, expr_bin_op, expr_bool, expr_pat_kind, expr_un_op, expr_unsafe, stmt_assign_op, stmt_incl, stmt_is_mut, stmt_is_par, stmt_pat_kind}
 
 pub struct CheckOpts {
@@ -145,6 +146,7 @@ fn __calxc_atomic_add(arr: mut List<i64>, idx: usize, delta: i64) -> i64 {
 fn __calxc_borrow_str_val(p: AstPool) -> AstPool { return p.copy() }
 fn __calxc_empty_str() -> String { return String() }
 fn __calxc_empty_bool_list() -> List<bool> { return [] }
+fn __calxc_empty_str_list() -> List<String> { return [] }
 fn __calxc_borrow_str(xs: List<String>, idx: usize) -> String { return xs[idx].copy() }
 fn __calxc_scratch_begin() {}
 fn __calxc_scratch_end() {}
@@ -327,23 +329,48 @@ fn generic_type_args(raw: String) -> List<String> {
 }
 
 fn is_unsigned_type(t: String) -> bool {
+    let n = t.len()
+    if n < 2 or n > 5 { return false }
+    if t.byte_at(0) != b'u' { return false }
     return t == "u8" or t == "u16" or t == "u32" or t == "u64" or t == "usize"
 }
 
 fn is_signed_int_type(t: String) -> bool {
+    let n = t.len()
+    if n < 2 or n > 5 { return false }
+    if t.byte_at(0) != b'i' { return false }
     return t == "i8" or t == "i16" or t == "i32" or t == "i64" or t == "isize"
 }
 
 fn is_int_type(t: String) -> bool {
-    return is_signed_int_type(t) or is_unsigned_type(t)
+    let n = t.len()
+    if n < 2 or n > 5 { return false }
+    let b0 = t.byte_at(0)
+    if b0 == b'i' { return t == "i32" or t == "i64" or t == "i8" or t == "i16" or t == "isize" }
+    if b0 == b'u' { return t == "usize" or t == "u8" or t == "u32" or t == "u64" or t == "u16" }
+    return false
 }
 
 fn is_float_type(t: String) -> bool {
-    return t == "f32" or t == "f64"
+    if t.len() != 3 or t.byte_at(0) != b'f' { return false }
+    return t == "f64" or t == "f32"
 }
 
 fn is_prim_copy_type(t: String) -> bool {
-    return is_int_type(t) or is_float_type(t) or t == "bool" or t == "char" or t == "rune" or t == "str" or t == "void" or t == "()" or t == "never"
+    let n = t.len()
+    if n < 2 or n > 5 { return false }
+    let b0 = t.byte_at(0)
+    if b0 < b'a' { return n == 2 and b0 == b'(' and t.byte_at(1) == b')' }
+    if b0 == b'i' { return t == "i32" or t == "i64" or t == "i8" or t == "i16" or t == "isize" }
+    if b0 == b'u' { return t == "usize" or t == "u8" or t == "u32" or t == "u64" or t == "u16" }
+    if b0 == b'b' { return t == "bool" }
+    if b0 == b'f' { return t == "f64" or t == "f32" }
+    if b0 == b'v' { return t == "void" }
+    if b0 == b's' { return t == "str" }
+    if b0 == b'c' { return t == "char" }
+    if b0 == b'r' { return t == "rune" }
+    if b0 == b'n' { return t == "never" }
+    return false
 }
 
 fn is_builtin_type_or_trait_name(name: String) -> bool {
@@ -394,15 +421,6 @@ fn get_target_attr_key(attrs: List<AttrUse>) -> String {
         }
     }
     return String()
-}
-
-fn join_mod_path_chk(parts: List<String>) -> String {
-    var out = String()
-    for i in 0usize..parts.len() {
-        if i > 0 { out.push('.') }
-        out.push_str(parts[i])
-    }
-    return out
 }
 
 fn resolve_alias(pool: AstPool, t: CheckTables, c: Checker, raw: own String, depth: i32) -> String {
@@ -462,8 +480,12 @@ fn resolve_alias(pool: AstPool, t: CheckTables, c: Checker, raw: own String, dep
 }
 
 fn lookup_struct_idx_base(t: CheckTables, c: Checker, base: String) -> i32 {
-    if not t.struct_unqual_map.contains(base) and not t.aliased_imports.contains(base) {
-        return -1
+    if not t.aliased_imports.contains(base) {
+        if let idx = t.struct_unqual_map.get(base) {
+            if idx >= 0 { return idx }
+        } else {
+            return -1
+        }
     }
     let scoped = "{c.cur_mod}::{base}"
     if let idx = t.struct_map.get(scoped) { return i32.wrap(idx) }
@@ -491,8 +513,12 @@ fn lookup_struct_idx(t: CheckTables, c: Checker, name: String) -> i32 {
 }
 
 fn lookup_enum_idx_base(t: CheckTables, c: Checker, base: String) -> i32 {
-    if not t.enum_unqual_map.contains(base) and not t.aliased_imports.contains(base) {
-        return -1
+    if not t.aliased_imports.contains(base) {
+        if let idx = t.enum_unqual_map.get(base) {
+            if idx >= 0 { return idx }
+        } else {
+            return -1
+        }
     }
     let scoped = "{c.cur_mod}::{base}"
     if let idx = t.enum_map.get(scoped) { return i32.wrap(idx) }
@@ -521,8 +547,12 @@ fn lookup_enum_idx(t: CheckTables, c: Checker, name: String) -> i32 {
 
 fn lookup_fn_idx(t: CheckTables, c: Checker, name: String) -> i32 {
     if name.is_empty() { return -1 }
-    if not t.fn_unqual_map.contains(name) and not t.aliased_imports.contains(name) {
-        return -1
+    if not t.aliased_imports.contains(name) {
+        if let idx = t.fn_unqual_map.get(name) {
+            if idx >= 0 { return idx }
+        } else {
+            return -1
+        }
     }
     let scoped = "{c.cur_mod}::{name}"
     if let idx = t.fn_map.get(scoped) { return i32.wrap(idx) }
@@ -537,8 +567,15 @@ fn lookup_fn_idx(t: CheckTables, c: Checker, name: String) -> i32 {
 }
 
 fn lookup_method_idx_base(t: CheckTables, c: Checker, base: String, mname: String) -> i32 {
-    if not t.method_owners.contains(base) and not t.aliased_imports.contains(base) {
-        return -1
+    let has_alias = t.aliased_imports.contains(base)
+    if not has_alias {
+        if not t.method_owners.contains(base) { return -1 }
+        let plain = "{base}::{mname}"
+        if let idx = t.method_unqual_map.get(plain) {
+            if idx >= 0 { return idx }
+        } else {
+            return -1
+        }
     }
     let scoped = "{c.cur_mod}::{base}::{mname}"
     if let idx = t.method_map.get(scoped) { return i32.wrap(idx) }
@@ -870,72 +907,79 @@ fn collect_direct_embedded_types(pool: AstPool, t: CheckTables, c: Checker, raw:
     out.push(base)
 }
 
-fn struct_reaches(pool: AstPool, t: CheckTables, c: Checker, target_key: String, cur_key: String, visited: mut Set<String>, depth: i32) -> bool {
-    if depth > 32 { return false }
-    if let sidx = t.struct_map.get(cur_key.copy()) {
+fn struct_dfs_color(pool: AstPool, t: CheckTables, c: Checker, cur_key: String, color: mut Map<String, i32>, depth: i32) -> bool {
+    if depth > 48 { return false }
+    let st = color.get(cur_key) ?? 0
+    if st == 1 { return true }
+    if st == 2 { return false }
+    color.insert(cur_key.copy(), 1)
+    var has_cycle = false
+    if let sidx = t.struct_map.get(cur_key) {
         let sd = __calxc_borrow_struct(pool.structs, sidx)
-        let mk = decl_mod_key(sd.mod_name.copy(), sd.mod_path.copy())
+        let mk = decl_mod_key(sd.mod_name, sd.mod_path)
         var children: List<String> = []
         for fi in 0usize..sd.fields.len() {
+            if sd.fields[fi].type_name.is_empty() or sd.fields[fi].type_name == "String" or is_prim_copy_type(sd.fields[fi].type_name) { continue }
             collect_direct_embedded_types(pool, t, c, sd.fields[fi].type_name.copy(), sd.type_params, mut children, 0)
         }
         for ci in 0usize..children.len() {
             let ch = children[ci].copy()
             let ch_scoped = "{mk}::{ch}"
-            if ch_scoped == target_key or ch == target_key { return true }
-            var next_key = String()
-            if let _ = t.struct_map.get(ch_scoped.copy()) { next_key = ch_scoped.copy() }
-            else if let _ = t.enum_map.get(ch_scoped.copy()) { next_key = ch_scoped.copy() }
-            else if let _ = t.struct_map.get(ch.copy()) { next_key = ch.copy() }
-            else if let _ = t.enum_map.get(ch.copy()) { next_key = ch.copy() }
-            if not next_key.is_empty() and not visited.contains(next_key.copy()) {
-                visited.insert(next_key.copy())
-                if struct_reaches(pool, t, c, target_key.copy(), next_key, mut visited, depth + 1) {
-                    return true
+            var next_key = __calxc_empty_str()
+            if t.struct_map.contains(ch_scoped) or t.enum_map.contains(ch_scoped) { next_key = ch_scoped }
+            else if t.struct_map.contains(ch) or t.enum_map.contains(ch) { next_key = ch }
+            if not next_key.is_empty() {
+                if struct_dfs_color(pool, t, c, next_key, mut color, depth + 1) {
+                    has_cycle = true
+                    break
                 }
             }
         }
-        return false
-    }
-    if let eidx = t.enum_map.get(cur_key) {
+    } else if let eidx = t.enum_map.get(cur_key) {
         let ed = __calxc_borrow_enum(pool.enums, eidx)
-        if not ed.has_payload { return false }
-        let mk = decl_mod_key(ed.mod_name.copy(), ed.mod_path.copy())
-        var children: List<String> = []
-        for vi in 0usize..ed.variant_types.len() {
-            let vts = split_top(ed.variant_types[vi].copy(), b',')
-            for ti in 0usize..vts.len() {
-                collect_direct_embedded_types(pool, t, c, vts[ti].copy(), ed.type_params, mut children, 0)
+        if ed.has_payload {
+            let mk = decl_mod_key(ed.mod_name, ed.mod_path)
+            var children: List<String> = []
+            for vi in 0usize..ed.variant_types.len() {
+                if ed.variant_types[vi].is_empty() { continue }
+                let vts = split_top(ed.variant_types[vi].copy(), b',')
+                for ti in 0usize..vts.len() {
+                    if is_prim_copy_type(vts[ti]) or vts[ti] == "String" { continue }
+                    collect_direct_embedded_types(pool, t, c, vts[ti].copy(), ed.type_params, mut children, 0)
+                }
             }
-        }
-        for ci in 0usize..children.len() {
-            let ch = children[ci].copy()
-            let ch_scoped = "{mk}::{ch}"
-            if ch_scoped == target_key or ch == target_key { return true }
-            var next_key = String()
-            if let _ = t.struct_map.get(ch_scoped.copy()) { next_key = ch_scoped.copy() }
-            else if let _ = t.enum_map.get(ch_scoped.copy()) { next_key = ch_scoped.copy() }
-            else if let _ = t.struct_map.get(ch.copy()) { next_key = ch.copy() }
-            else if let _ = t.enum_map.get(ch.copy()) { next_key = ch.copy() }
-            if not next_key.is_empty() and not visited.contains(next_key.copy()) {
-                visited.insert(next_key.copy())
-                if struct_reaches(pool, t, c, target_key.copy(), next_key, mut visited, depth + 1) {
-                    return true
+            for ci in 0usize..children.len() {
+                let ch = children[ci].copy()
+                let ch_scoped = "{mk}::{ch}"
+                var next_key = __calxc_empty_str()
+                if t.struct_map.contains(ch_scoped) or t.enum_map.contains(ch_scoped) { next_key = ch_scoped }
+                else if t.struct_map.contains(ch) or t.enum_map.contains(ch) { next_key = ch }
+                if not next_key.is_empty() {
+                    if struct_dfs_color(pool, t, c, next_key, mut color, depth + 1) {
+                        has_cycle = true
+                        break
+                    }
                 }
             }
         }
     }
-    return false
+    if not has_cycle {
+        color.insert(cur_key.copy(), 2)
+    } else {
+        color.insert(cur_key.copy(), 0)
+    }
+    return has_cycle
 }
 
 fn check_recursive_structs(pool: AstPool, t: CheckTables, c: mut Checker) {
+    var color = Map<String, i32>()
     for i in 0usize..pool.structs.len() {
         let sd = __calxc_borrow_struct(pool.structs, i)
-        let mk = decl_mod_key(sd.mod_name.copy(), sd.mod_path.copy())
+        if sd.fields.len() == 0 { continue }
+        let mk = decl_mod_key(sd.mod_name, sd.mod_path)
         let skey = "{mk}::{sd.name}"
-        var visited = Set<String>()
-        visited.insert(skey.copy())
-        if struct_reaches(pool, t, c, skey.copy(), skey, mut visited, 0) {
+        if (color.get(skey) ?? 0) == 2 { continue }
+        if struct_dfs_color(pool, t, c, skey, mut color, 0) {
             emit(mut c, sd.line, 1, "recursive type `{sd.name}` has infinite size; wrap the recursive field in `Box<{sd.name}>` or `List<{sd.name}>`")
         }
     }
@@ -1202,11 +1246,30 @@ fn check_type_expr(pool: AstPool, t: CheckTables, c: mut Checker, raw: String, l
 }
 
 fn check_type_expr_ex(pool: AstPool, t: CheckTables, c: mut Checker, raw: String, line: i64, col: i64, allow_never: bool, allow_fallible_never: bool, allow_length: bool) {
-    if raw.is_empty() or raw == "__any" or raw == "String" or raw == "void" or raw == "()" or raw == "bool" or raw == "char" or raw == "rune" or raw == "str" or is_int_type(raw) or is_float_type(raw) {
+    if raw.is_empty() or raw == "__any" or raw == "String" or is_prim_copy_type(raw) {
+        if raw == "never" and not allow_never {
+            emit(mut c, line, col, "`never` is only allowed as a function's return type")
+        }
+        return
+    }
+    // Ultra-fast path for plain identifier types (`BlockPos`, `Chunk`, `Player`, etc.) with zero copies!
+    var is_plain_ident = true
+    let rlen = raw.len()
+    for ri in 0usize..rlen {
+        let rb = raw.byte_at(ri)
+        if not ((rb >= b'a' and rb <= b'z') or (rb >= b'A' and rb <= b'Z') or (rb >= b'0' and rb <= b'9') or rb == b'_') {
+            is_plain_ident = false
+            break
+        }
+    }
+    if is_plain_ident {
+        if not allow_length and c.cur_lengths.len() > 0 and c.cur_lengths.contains(raw) {
+            emit(mut c, line, col, "`{raw}` is a length, a `usize`, not a type; it's an array's length, as in `[T; {raw}]`")
+        }
         return
     }
     let s = trim_s(raw)
-    if s.is_empty() or s == "__any" or s == "String" or s == "void" or s == "()" or s == "bool" or s == "char" or s == "rune" or s == "str" or is_int_type(s) or is_float_type(s) {
+    if s.is_empty() or s == "__any" or s == "String" or (s != "never" and is_prim_copy_type(s)) {
         return
     }
     let safe_only = is_safe_only_mode(c.opts)
@@ -1858,41 +1921,45 @@ fn check_non_fn_attrs(pool: AstPool, t: CheckTables, c: mut Checker) {
     for i in 0usize..pool.structs.len() {
         let sd = __calxc_borrow_struct(pool.structs, i)
         let is_root = i < c.root_struct_end
-        check_type_bounds_list(mut c, sd.line, sd.type_params, sd.type_bounds)
-        if has_attr(sd.attrs, String("test")) {
-            emit(mut c, sd.line, 1, "`@test` is for a function written in Calx")
+        if sd.type_bounds.len() > 0 {
+            check_type_bounds_list(mut c, sd.line, sd.type_params, sd.type_bounds)
         }
-        if has_attr(sd.attrs, String("export")) {
-            emit(mut c, sd.line, 1, "`@export` is for a function written in Calx")
-        }
-        if has_attr(sd.attrs, String("on_load")) {
-            emit(mut c, sd.line, 1, "`@on_load` is for a function written in Calx")
-        }
-        if has_attr(sd.attrs, String("track_caller")) {
-            emit(mut c, sd.line, 1, "`@track_caller` is only for a function written in Calx")
-        }
-        if has_attr(sd.attrs, String("attribute")) {
-            emit(mut c, sd.line, 1, "`@attribute` is for a function written in Calx")
-        }
-        if has_attr(sd.attrs, String("link")) {
-            emit(mut c, sd.line, 1, "`@link` goes on an `extern \"C\"` block or a C function")
-        }
-        if has_attr(sd.attrs, String("link_name")) {
-            emit(mut c, sd.line, 1, "`@link_name` goes on a C function, naming the C function it calls")
-        }
-        if has_attr(sd.attrs, String("import_module")) {
-            emit(mut c, sd.line, 1, "`@import_module` goes on an `extern \"C\"` block or a C function")
-        }
-        let h_cnt = count_attr(sd.attrs, String("handle"))
-        if h_cnt > 1 {
-            emit(mut c, sd.line, 1, "`@handle` is already on `{sd.name}`")
-        }
-        for ai in 0usize..sd.attrs.len() {
-            if sd.attrs[ai].name == "handle" and sd.attrs[ai].args.len() > 0 {
-                emit(mut c, sd.line, 1, "`@handle` takes no arguments")
+        if sd.attrs.len() > 0 {
+            if has_attr(sd.attrs, String("test")) {
+                emit(mut c, sd.line, 1, "`@test` is for a function written in Calx")
             }
+            if has_attr(sd.attrs, String("export")) {
+                emit(mut c, sd.line, 1, "`@export` is for a function written in Calx")
+            }
+            if has_attr(sd.attrs, String("on_load")) {
+                emit(mut c, sd.line, 1, "`@on_load` is for a function written in Calx")
+            }
+            if has_attr(sd.attrs, String("track_caller")) {
+                emit(mut c, sd.line, 1, "`@track_caller` is only for a function written in Calx")
+            }
+            if has_attr(sd.attrs, String("attribute")) {
+                emit(mut c, sd.line, 1, "`@attribute` is for a function written in Calx")
+            }
+            if has_attr(sd.attrs, String("link")) {
+                emit(mut c, sd.line, 1, "`@link` goes on an `extern \"C\"` block or a C function")
+            }
+            if has_attr(sd.attrs, String("link_name")) {
+                emit(mut c, sd.line, 1, "`@link_name` goes on a C function, naming the C function it calls")
+            }
+            if has_attr(sd.attrs, String("import_module")) {
+                emit(mut c, sd.line, 1, "`@import_module` goes on an `extern \"C\"` block or a C function")
+            }
+            let h_cnt = count_attr(sd.attrs, String("handle"))
+            if h_cnt > 1 {
+                emit(mut c, sd.line, 1, "`@handle` is already on `{sd.name}`")
+            }
+            for ai in 0usize..sd.attrs.len() {
+                if sd.attrs[ai].name == "handle" and sd.attrs[ai].args.len() > 0 {
+                    emit(mut c, sd.line, 1, "`@handle` takes no arguments")
+                }
+            }
+            check_target_attr_on_item(pool, t, mut c, decl_mod_key(sd.mod_name, sd.mod_path), sd.attrs, sd.line, false)
         }
-        check_target_attr_on_item(pool, t, mut c, decl_mod_key(sd.mod_name, sd.mod_path), sd.attrs, sd.line, false)
         // Check non-builtin struct attrs and field attrs on root structs
         if is_root {
             var lib_attrs: List<String> = []
@@ -1935,12 +2002,14 @@ fn check_non_fn_attrs(pool: AstPool, t: CheckTables, c: mut Checker) {
             }
         } else {
             for fi in 0usize..sd.fields.len() {
-                check_type_expr(pool, t, mut c, sd.fields[fi].type_name.copy(), sd.line, 1, false, false)
+                if sd.fields[fi].type_name.is_empty() or sd.fields[fi].type_name == "String" or is_prim_copy_type(sd.fields[fi].type_name) { continue }
+                check_type_expr(pool, t, mut c, sd.fields[fi].type_name, sd.line, 1, false, false)
             }
         }
     }
     for i in 0usize..pool.enums.len() {
         let ed = __calxc_borrow_enum(pool.enums, i)
+        if ed.attrs.len() == 0 { continue }
         if has_attr(ed.attrs, String("test")) {
             emit(mut c, ed.line, 1, "`@test` is for a function written in Calx")
         }
@@ -3294,7 +3363,9 @@ fn check_stmt_node(pool: AstPool, t: CheckTables, c: mut Checker, sid: i32, s: S
                         let exp_str = exp_t == "str" or exp_t == "String"
                         let got_str = got_t == "str" or got_t == "String"
                         if (exp_num and (got_str or got_t == "bool")) or (exp_t == "bool" and (got_str or got_num)) or (exp_str and (got_num or got_t == "bool")) {
-                            emit(mut c, s.line, s.col, "expected `{exp_t}`, found `{got_t}`")
+                            let disp_got = if got_t == "__int" or got_t == "__uint" { String("i32") } else { got_t }
+                            let ve = __calxc_borrow_expr(pool.exprs, usize.wrap(s.value))
+                            emit(mut c, ve.line, ve.col, "expected `{exp_t}`, found `{disp_got}`")
                         }
                     }
                 }
@@ -4297,6 +4368,21 @@ fn check_expr_node(pool: AstPool, t: CheckTables, c: mut Checker, e: Expr, handl
                 Add | Sub | Mul | Div | Rem => {
                     if is_int_type(lt) and is_int_type(rt) and lt != rt {
                         emit(mut c, e.line, e.col, "expected `{lt}`, found `{rt}`; convert it with `{lt}(...)`")
+                    } else {
+                        let l_num = is_int_type(lt) or is_float_type(lt) or lt == "__int" or lt == "__uint"
+                        let r_num = is_int_type(rt) or is_float_type(rt) or rt == "__int" or rt == "__uint"
+                        let l_str = lt == "str" or lt == "String"
+                        let r_str = rt == "str" or rt == "String"
+                        if (l_num and r_str) or (l_str and r_num) or (l_num and rt == "bool") or (lt == "bool" and r_num) or (l_str and rt == "bool") or (lt == "bool" and r_str) {
+                            let dl = if lt == "__int" or lt == "__uint" { String("i32") } else { lt.copy() }
+                            let dr = if rt == "__int" or rt == "__uint" { String("i32") } else { rt.copy() }
+                            if l_num and r_str {
+                                let le = __calxc_borrow_expr(pool.exprs, usize.wrap(e.lhs))
+                                emit(mut c, le.line, le.col, "expected `{dr}`, found `{dl}`")
+                            } else {
+                                emit(mut c, e.line, e.col, "expected `{dl}`, found `{dr}`")
+                            }
+                        }
                     }
                     if lt != "__any" and lt != "__int" and lt != "__uint" { return lt }
                     if rt != "__any" and rt != "__int" and rt != "__uint" { return rt }
@@ -4883,8 +4969,10 @@ fn check_expr_call(pool: AstPool, t: CheckTables, c: mut Checker, e: Expr, handl
         }
     }
     var arg0_ty = s_any(t)
-    var mut_arg_paths: List<String> = []
-    var view_arg_paths: List<String> = []
+    var mut_arg_paths = __calxc_empty_str_list()
+    var has_mut_args = false
+    var view_arg_paths = __calxc_empty_str_list()
+    var has_view_args = false
     let is_isolate = cname == "isolate" or cname == "isolate_owned"
     for ai in 0usize..e.args.len() {
         let arg_eid = e.args[ai]
@@ -4915,7 +5003,7 @@ fn check_expr_call(pool: AstPool, t: CheckTables, c: mut Checker, e: Expr, handl
             c.no_unsafe_closure_depth = prev_no_uns
             c.no_outer_mut_scope = prev_no_mut
         }
-        if ai == 0 { arg0_ty = aty.copy() }
+        if ai == 0 and fidx < 0 and not is_extern_call { arg0_ty = aty.copy() }
         let is_m = expr_arg_mut(e, ai)
         var ap = __calxc_empty_str()
         if is_m or fn_has_own_param {
@@ -4923,7 +5011,10 @@ fn check_expr_call(pool: AstPool, t: CheckTables, c: mut Checker, e: Expr, handl
         }
         if is_m {
             check_lvalue_mutability(pool, t, mut c, arg_eid, e.line, e.col, false)
-            if not ap.is_empty() { mut_arg_paths.push(ap.copy()) }
+            if not ap.is_empty() {
+                if not has_mut_args { mut_arg_paths = []; has_mut_args = true }
+                mut_arg_paths.push(ap.copy())
+            }
         }
         var is_own_arg = false
         if fidx >= 0 and not has_named {
@@ -4935,7 +5026,7 @@ fn check_expr_call(pool: AstPool, t: CheckTables, c: mut Checker, e: Expr, handl
                 if fd.params[ai].is_own {
                     is_own_arg = true
                     maybe_move_expr(pool, t, mut c, arg_eid, e.line, e.col)
-                    if not ap.is_empty() {
+                    if not ap.is_empty() and has_view_args {
                         for vi in 0usize..view_arg_paths.len() {
                             if paths_conflict(ap, view_arg_paths[vi]) {
                                 emit(mut c, e.line, e.col, "can't move `{ap}` after `{view_arg_paths[vi]}` in the same expression")
@@ -4954,10 +5045,11 @@ fn check_expr_call(pool: AstPool, t: CheckTables, c: mut Checker, e: Expr, handl
             }
         }
         if fn_has_own_param and not is_m and not is_own_arg and not ap.is_empty() and is_owning_type(pool, t, mut c, aty, 0) {
+            if not has_view_args { view_arg_paths = []; has_view_args = true }
             view_arg_paths.push(ap)
         }
     }
-    if mut_arg_paths.len() > 0 {
+    if has_mut_args {
         for ai in 0usize..e.args.len() {
             let ap = expr_path_str(pool, e.args[ai])
             if ap.is_empty() { continue }
@@ -5035,7 +5127,7 @@ fn check_expr_method_call(pool: AstPool, t: CheckTables, c: mut Checker, e: Expr
             }
             return "{ok_t} ! Error"
         }
-        return String("__any")
+        return s_any(t)
     }
 
     if recv_res.ends_with("?") and recv_res.len() > 1 and (mname == "take" or mname == "replace") {
@@ -5047,21 +5139,21 @@ fn check_expr_method_call(pool: AstPool, t: CheckTables, c: mut Checker, e: Expr
         return recv_res
     }
 
-    var static_type = String()
-    var static_prim = String()
+    var static_type = __calxc_empty_str()
+    var static_prim = __calxc_empty_str()
     if e.lhs >= 0 {
         let le = __calxc_borrow_expr(pool.exprs, usize.wrap(e.lhs))
-        if match le.kind { Ident => true, _ => false } and find_var_idx(c, le.text.copy()) < 0 {
+        if match le.kind { Ident => true, _ => false } and find_var_idx(c, le.text) < 0 {
             if le.text.len() > 0 and le.text.byte_at(0) >= b'A' and le.text.byte_at(0) <= b'Z' {
                 static_type = le.text.copy()
-            } else if is_int_type(le.text.copy()) or is_float_type(le.text.copy()) {
+            } else if is_int_type(le.text) or is_float_type(le.text) {
                 static_prim = le.text.copy()
             }
         }
     }
 
     if not static_prim.is_empty() {
-        var a0_ty = String("__any")
+        var a0_ty = s_any(t)
         for ai in 0usize..e.args.len() {
             let at = resolve_alias(pool, t, c, check_expr(pool, t, mut c, e.args[ai], false), 0)
             if ai == 0 { a0_ty = at }
@@ -5073,7 +5165,7 @@ fn check_expr_method_call(pool: AstPool, t: CheckTables, c: mut Checker, e: Expr
                 emit(mut c, e.line, e.col, "`i32.round` takes an `f32`; for an `f64`, it's `i64.round`")
             } else if static_prim == "i64" and a0_ty == "f32" {
                 emit(mut c, e.line, e.col, "`i64.round` takes an `f64`; for an `f32`, it's `i32.round`")
-            } else if is_int_type(a0_ty.copy()) or a0_ty == "__int" or a0_ty == "__uint" {
+            } else if is_int_type(a0_ty) or a0_ty == "__int" or a0_ty == "__uint" {
                 emit(mut c, e.line, e.col, "`{static_prim}.round` rounds a float; write `{static_prim}(...)`")
             }
             return static_prim
@@ -5084,10 +5176,10 @@ fn check_expr_method_call(pool: AstPool, t: CheckTables, c: mut Checker, e: Expr
             }
             return static_prim
         }
-        if mname == "wrap" and is_int_type(static_prim.copy()) and is_int_type(a0_ty.copy()) {
-            let dw = int_bit_width(static_prim.copy())
-            let sw = int_bit_width(a0_ty.copy())
-            if dw > 0 and sw > 0 and is_signed_int_type(static_prim.copy()) == is_signed_int_type(a0_ty.copy()) and dw > sw {
+        if mname == "wrap" and is_int_type(static_prim) and is_int_type(a0_ty) {
+            let dw = int_bit_width(static_prim)
+            let sw = int_bit_width(a0_ty)
+            if dw > 0 and sw > 0 and is_signed_int_type(static_prim) == is_signed_int_type(a0_ty) and dw > sw {
                 emit(mut c, e.line, e.col, "converting `{a0_ty}` to `{static_prim}` can't lose information; write `{static_prim}(...)`")
             }
             return static_prim
@@ -5111,11 +5203,11 @@ fn check_expr_method_call(pool: AstPool, t: CheckTables, c: mut Checker, e: Expr
         }
     }
 
-    if mname == "copy" and static_type.is_empty() and contains_handle_type(pool, t, mut c, recv_res.copy(), 0) {
+    if mname == "copy" and static_type.is_empty() and contains_handle_type(pool, t, mut c, recv_res, 0) {
         emit(mut c, e.line, e.col, "`{recv_res}` can't be copied; it is or holds a `@handle`")
     }
 
-    if mname == "index" and static_type.is_empty() and lookup_struct_idx(t, c, recv_base.copy()) >= 0 and t.trait_impls.contains("Index::{recv_base}") {
+    if mname == "index" and static_type.is_empty() and lookup_struct_idx(t, c, recv_base) >= 0 and t.trait_impls.contains("Index::{recv_base}") {
         emit(mut c, e.line, e.col, "`index` is what `a[k]` calls; write `a[k]`")
     }
 
@@ -5125,27 +5217,27 @@ fn check_expr_method_call(pool: AstPool, t: CheckTables, c: mut Checker, e: Expr
     if (mname == "runes" or mname == "chars") and (recv_res == "String" or recv_res == "str") and not c.in_for_iter_expr {
         emit(mut c, e.line, e.col, "`{mname}` goes over the text in a `for` loop: `for x in s.{mname}()`")
     }
-    if mname == "rint" and is_int_type(recv_res.copy()) {
+    if mname == "rint" and is_int_type(recv_res) {
         emit(mut c, e.line, e.col, "`{recv_res}` has no method `rint`")
     }
     if mname == "join" and recv_base == "List" {
-        let targs = generic_type_args(recv_res.copy())
+        let targs = generic_type_args(recv_res)
         if targs.len() >= 1 {
             let et = resolve_alias(pool, t, c, targs[0].copy(), 0)
-            if is_int_type(et.copy()) or is_float_type(et.copy()) or et == "bool" {
+            if is_int_type(et) or is_float_type(et) or et == "bool" {
                 emit(mut c, e.line, e.col, "`List<{et}>` has no method `join`")
             }
         }
     }
 
     let owner = if not static_type.is_empty() { static_type.copy() } else { recv_base.copy() }
-    let midx = if not owner.is_empty() and owner != "__any" { lookup_method_idx(t, c, owner.copy(), mname.copy()) } else { -1 }
+    let midx = if not owner.is_empty() and owner != "__any" { lookup_method_idx(t, c, owner, mname) } else { -1 }
 
-    if is_unsafe_raw_ptr_op(mname.copy()) and c.unsafe_depth == 0 and midx < 0 {
+    if is_unsafe_raw_ptr_op(mname) and c.unsafe_depth == 0 and midx < 0 {
         emit(mut c, e.line, e.col, "`{mname}` can only be used inside `unsafe`")
     }
 
-    if mname == "cmp" and is_float_type(recv_res.copy()) {
+    if mname == "cmp" and is_float_type(recv_res) {
         emit(mut c, e.line, e.col, "values of type `{recv_res}` can't be compared with `cmp`; floats have no `Order`, use `total_cmp`")
     }
     if mname == "sort" and recv_base == "List" {
@@ -5333,17 +5425,21 @@ fn check_fn_body(pool: AstPool, t: CheckTables, c: mut Checker, fd: FnDecl, is_r
         c.cur_fn_returns_never = fd.ret_type == "never"
     }
     c.cur_fn_fallible_known = true
-    if not c.par_mode or c.cur_type_params.len() > 0 { c.cur_type_params = Set<String>() }
-    if not c.par_mode or c.cur_type_param_bounds.len() > 0 { c.cur_type_param_bounds = Map<String, String>() }
-    if not c.par_mode or c.cur_lengths.len() > 0 { c.cur_lengths = Set<String>() }
-    for ti in 0usize..fd.type_params.len() {
-        c.cur_type_params.insert(fd.type_params[ti].copy())
-        if ti < fd.type_bounds.len() and not fd.type_bounds[ti].is_empty() {
-            c.cur_type_param_bounds.insert(fd.type_params[ti].copy(), fd.type_bounds[ti].copy())
+    if fd.type_params.len() > 0 {
+        c.cur_type_params = Set<String>()
+        c.cur_type_param_bounds = Map<String, String>()
+        for ti in 0usize..fd.type_params.len() {
+            c.cur_type_params.insert(fd.type_params[ti].copy())
+            if ti < fd.type_bounds.len() and not fd.type_bounds[ti].is_empty() {
+                c.cur_type_param_bounds.insert(fd.type_params[ti].copy(), fd.type_bounds[ti].copy())
+            }
         }
     }
-    for li in 0usize..fd.lengths.len() {
-        c.cur_lengths.insert(fd.lengths[li].copy())
+    if fd.lengths.len() > 0 {
+        c.cur_lengths = Set<String>()
+        for li in 0usize..fd.lengths.len() {
+            c.cur_lengths.insert(fd.lengths[li].copy())
+        }
     }
     c.unsafe_depth = 0
     c.par_depth = 0
@@ -5355,15 +5451,9 @@ fn check_fn_body(pool: AstPool, t: CheckTables, c: mut Checker, fd: FnDecl, is_r
     c.in_for_iter_expr = false
     c.has_owning_var = false
     c.scope_depth = 0
-    if not c.par_mode {
-        c.vars = []
-        c.active_for_paths = []
-        c.active_interp_paths = []
-    } else {
-        while c.vars.len() > 0 { _ = c.vars.pop() }
-        while c.active_for_paths.len() > 0 { _ = c.active_for_paths.pop() }
-        while c.active_interp_paths.len() > 0 { _ = c.active_interp_paths.pop() }
-    }
+    c.vars = []
+    c.active_for_paths = []
+    c.active_interp_paths = []
 
     push_scope(mut c)
     for pi in 0usize..fd.params.len() {
@@ -5382,20 +5472,30 @@ fn check_fn_body(pool: AstPool, t: CheckTables, c: mut Checker, fd: FnDecl, is_r
 }
 
 fn build_symbol_tables(pool: AstPool, t: mut CheckTables, c: Checker) {
-    for i in 0usize..pool.imports.len() {
-        let imp = pool.imports[i].copy()
-        if imp.path.len() == 0 { continue }
-        let mpath = join_mod_path_chk(imp.path.copy())
-        let mstem = imp.path[imp.path.len() - 1].copy()
-        let imp_mod = if not imp.mod_path.is_empty() { imp.mod_path.copy() } else { c.root_mod.copy() }
-        t.mod_imports.insert("{imp_mod}::{mstem}", mpath.copy())
-        if not imp.alias.is_empty() {
-            t.mod_imports.insert("{imp_mod}::{imp.alias}", mpath.copy())
+    let n_imp = pool.imports.len()
+    let n_st = pool.structs.len()
+    let n_en = pool.enums.len()
+    let n_fn = pool.fns.len()
+    for i in 0usize..n_imp {
+        let plen = pool.imports[i].path.len()
+        if plen == 0 { continue }
+        var mpath = String()
+        for pi in 0usize..plen {
+            if pi > 0 { mpath.push('.') }
+            mpath.push_str(pool.imports[i].path[pi])
         }
-        for ii in 0usize..imp.items.len() {
-            let item = imp.items[ii].copy()
-            let has_alias = ii < imp.item_aliases.len() and not imp.item_aliases[ii].is_empty()
-            let local_nm = if has_alias { imp.item_aliases[ii].copy() } else { item.copy() }
+        let mstem = __calxc_borrow_str(pool.imports[i].path, plen - 1)
+        let imp_mod = if not pool.imports[i].mod_path.is_empty() { pool.imports[i].mod_path.copy() } else { c.root_mod.copy() }
+        t.mod_imports.insert("{imp_mod}::{mstem}", mpath.copy())
+        if not pool.imports[i].alias.is_empty() {
+            t.mod_imports.insert("{imp_mod}::{pool.imports[i].alias}", mpath.copy())
+        }
+        let ilen = pool.imports[i].items.len()
+        let ialen = pool.imports[i].item_aliases.len()
+        for ii in 0usize..ilen {
+            let item = __calxc_borrow_str(pool.imports[i].items, ii)
+            let has_alias = ii < ialen and not pool.imports[i].item_aliases[ii].is_empty()
+            let local_nm = if has_alias { __calxc_borrow_str(pool.imports[i].item_aliases, ii) } else { item.copy() }
             if has_alias {
                 t.aliased_imports.insert(local_nm.copy())
                 t.alias_names.insert(local_nm.copy())
@@ -5403,9 +5503,9 @@ fn build_symbol_tables(pool: AstPool, t: mut CheckTables, c: Checker) {
             t.item_imports.insert("{imp_mod}::{local_nm}", "{mpath}::{item}")
         }
     }
-    for i in 0usize..pool.structs.len() {
+    for i in 0usize..n_st {
         let sd = __calxc_borrow_struct(pool.structs, i)
-        let mk = decl_mod_key(sd.mod_name, sd.mod_path)
+        let mk = if not sd.mod_path.is_empty() { sd.mod_path } else { sd.mod_name }
         t.struct_map.insert("{mk}::{sd.name}", i)
         if let prev = t.struct_unqual_map.get(sd.name) {
             if prev >= 0 {
@@ -5415,9 +5515,9 @@ fn build_symbol_tables(pool: AstPool, t: mut CheckTables, c: Checker) {
             t.struct_unqual_map.insert(sd.name.copy(), i32.wrap(i))
         }
     }
-    for i in 0usize..pool.enums.len() {
+    for i in 0usize..n_en {
         let ed = __calxc_borrow_enum(pool.enums, i)
-        let mk = decl_mod_key(ed.mod_name, ed.mod_path)
+        let mk = if not ed.mod_path.is_empty() { ed.mod_path } else { ed.mod_name }
         t.enum_map.insert("{mk}::{ed.name}", i)
         if let prev = t.enum_unqual_map.get(ed.name) {
             if prev >= 0 {
@@ -5426,64 +5526,71 @@ fn build_symbol_tables(pool: AstPool, t: mut CheckTables, c: Checker) {
         } else {
             t.enum_unqual_map.insert(ed.name.copy(), i32.wrap(i))
         }
+        if t.struct_unqual_map.contains(ed.name) {
+            t.struct_unqual_map.insert(ed.name.copy(), -2)
+            t.enum_unqual_map.insert(ed.name.copy(), -2)
+        }
     }
     for i in 0usize..pool.type_alias_decls.len() {
-        let ta = pool.type_alias_decls[i].copy()
-        t.alias_names.insert(ta.name.copy())
-        t.alias_map.insert("{ta.mod_name}::{ta.name}", i)
-        if let _ = t.alias_map.get(ta.name.copy()) {} else {
-            t.alias_map.insert(ta.name.copy(), i)
+        let ta_name = pool.type_alias_decls[i].name.copy()
+        let ta_mod = pool.type_alias_decls[i].mod_name.copy()
+        t.alias_names.insert(ta_name.copy())
+        t.alias_map.insert("{ta_mod}::{ta_name}", i)
+        if not t.alias_map.contains(ta_name) {
+            t.alias_map.insert(ta_name.copy(), i)
         }
     }
     for i in 0usize..pool.consts.len() {
-        let cd = pool.consts[i].copy()
-        t.const_set.insert("{cd.mod_path}::{cd.name}")
-        t.const_set.insert(cd.name.copy())
-        if not cd.type_name.is_empty() {
-            if not cd.mod_path.is_empty() {
-                t.const_types.insert("{cd.mod_path}::{cd.name}", cd.type_name.copy())
+        let cd_name = pool.consts[i].name.copy()
+        let cd_mod = pool.consts[i].mod_path.copy()
+        let cd_tn = pool.consts[i].type_name.copy()
+        t.const_set.insert("{cd_mod}::{cd_name}")
+        t.const_set.insert(cd_name.copy())
+        if not cd_tn.is_empty() {
+            if not cd_mod.is_empty() {
+                t.const_types.insert("{cd_mod}::{cd_name}", cd_tn.copy())
             }
             var has_prev = false
             var prev_diff = false
-            if let prev_ct = t.const_types.find(cd.name.copy()) {
+            if let prev_ct = t.const_types.find(cd_name) {
                 has_prev = true
-                if prev_ct != cd.type_name { prev_diff = true }
+                if prev_ct != cd_tn { prev_diff = true }
             }
             if has_prev {
                 if prev_diff {
-                    t.const_types.insert(cd.name.copy(), String("__any"))
+                    t.const_types.insert(cd_name.copy(), String("__any"))
                 }
             } else {
-                t.const_types.insert(cd.name.copy(), cd.type_name.copy())
+                t.const_types.insert(cd_name.copy(), cd_tn.copy())
             }
         }
     }
     for i in 0usize..pool.extern_fns.len() {
-        let fd = pool.extern_fns[i].copy()
-        t.extern_map.insert(fd.name.copy(), i)
+        t.extern_map.insert(pool.extern_fns[i].name.copy(), i)
     }
     for i in 0usize..pool.interfaces.len() {
-        let id = pool.interfaces[i].copy()
-        t.iface_map.insert(id.name.copy(), i)
+        t.iface_map.insert(pool.interfaces[i].name.copy(), i)
     }
-    for i in 0usize..pool.fns.len() {
+    for i in 0usize..n_fn {
         let fd = __calxc_borrow_fn(pool.fns, i)
         if fd.name == "__pad" { continue }
-        if not fn_matches_cur_target(fd, c.opts.target_wasm) { continue }
-        for ai in 0usize..fd.attrs.len() {
-            if fd.attrs[ai].name == "attribute" {
-                var csv = String()
-                for ki in 0usize..fd.attrs[ai].args.len() {
-                    let (anm, is_s) = unquote_str_arg(fd.attrs[ai].args[ki].copy())
-                    if is_s {
-                        if not csv.is_empty() { csv.push(',') }
-                        csv.push_str(anm)
+        if fd.attrs.len() > 0 {
+            if not fn_matches_cur_target(fd, c.opts.target_wasm) { continue }
+            for ai in 0usize..fd.attrs.len() {
+                if fd.attrs[ai].name == "attribute" {
+                    var csv = String()
+                    for ki in 0usize..fd.attrs[ai].args.len() {
+                        let (anm, is_s) = unquote_str_arg(fd.attrs[ai].args[ki].copy())
+                        if is_s {
+                            if not csv.is_empty() { csv.push(',') }
+                            csv.push_str(anm)
+                        }
                     }
+                    t.attr_field_map.insert(fd.name.copy(), csv)
                 }
-                t.attr_field_map.insert(fd.name.copy(), csv)
             }
         }
-        let mk = decl_mod_key(fd.mod_name, fd.mod_path)
+        let mk = if not fd.mod_path.is_empty() { fd.mod_path } else { fd.mod_name }
         if fd.owner_type.is_empty() {
             t.fn_map.insert("{mk}::{fd.name}", i)
             if let prev = t.fn_unqual_map.get(fd.name) {
@@ -5495,24 +5602,24 @@ fn build_symbol_tables(pool: AstPool, t: mut CheckTables, c: Checker) {
             }
             if fd.is_unsafe { t.unsafe_fn_set.insert(fd.name.copy()) }
         } else {
-            let ob = strip_generic_base(fd.owner_type)
+            let ob = if fd.owner_type.contains("<") { strip_generic_base(fd.owner_type) } else { fd.owner_type }
             if not t.method_owners.contains(ob) { t.method_owners.insert(ob.copy()) }
-            t.method_map.insert("{mk}::{ob}::{fd.name}", i)
             let mplain = "{ob}::{fd.name}"
+            t.method_map.insert("{mk}::{mplain}", i)
             if let prev = t.method_unqual_map.get(mplain) {
                 if prev >= 0 {
-                    t.method_unqual_map.insert(mplain, -2)
+                    t.method_unqual_map.insert(mplain.copy(), -2)
                 }
             } else {
-                t.method_unqual_map.insert(mplain, i32.wrap(i))
+                t.method_unqual_map.insert(mplain.copy(), i32.wrap(i))
             }
-            if fd.is_unsafe { t.unsafe_method_set.insert("{ob}::{fd.name}") }
+            if fd.is_unsafe { t.unsafe_method_set.insert(mplain) }
             if not fd.trait_name.is_empty() {
-                let tb = strip_generic_base(fd.trait_name)
+                let tb = if fd.trait_name.contains("<") { strip_generic_base(fd.trait_name) } else { fd.trait_name }
                 t.trait_impls.insert("{tb}::{ob}")
                 if tb == "Iterator" and fd.name == "next" {
                     let prev_ic = t.iter_impl_counts.get(ob) ?? 0
-                    t.iter_impl_counts.insert(ob, prev_ic + 1)
+                    t.iter_impl_counts.insert(ob.copy(), prev_ic + 1)
                 }
             }
         }
@@ -5539,7 +5646,176 @@ fn dfs_mod_cycle(adj: Map<String, List<String>>, color: mut Map<String, i32>, u:
     color.insert(u.copy(), 2)
 }
 
+fn norm_pkg_path(raw: String) -> String {
+    let s = raw.replace("\\", "/")
+    var parts: List<String> = []
+    var start: usize = 0
+    for i in 0usize..s.len() {
+        if s.byte_at(i) == b'/' {
+            let seg = s[start..i].copy()
+            if seg == ".." {
+                if parts.len() > 0 and parts[parts.len() - 1] != ".." and not parts[parts.len() - 1].is_empty() {
+                    _ = parts.pop()
+                } else {
+                    parts.push(seg)
+                }
+            } else if seg != "." and (not seg.is_empty() or parts.len() == 0) {
+                parts.push(seg)
+            }
+            start = i + 1
+        }
+    }
+    if start < s.len() {
+        let seg = s[start..s.len()].copy()
+        if seg == ".." {
+            if parts.len() > 0 and parts[parts.len() - 1] != ".." and not parts[parts.len() - 1].is_empty() {
+                _ = parts.pop()
+            } else {
+                parts.push(seg)
+            }
+        } else if seg != "." and not seg.is_empty() {
+            parts.push(seg)
+        }
+    }
+    var out = String()
+    for i in 0usize..parts.len() {
+        if i > 0 { out.push('/') }
+        out.push_str(parts[i])
+    }
+    return out
+}
+
+fn parse_toml_deps(toml_path: String, pkg_dir: String, out: mut Map<String, String>) {
+    if let ok(some(txt)) = read_text(toml_path) {
+        var in_deps = false
+        var cur_subdep = __calxc_empty_str()
+        var ls: usize = 0
+        while ls < txt.len() {
+            var le = ls
+            while le < txt.len() and txt.byte_at(le) != b'\n' { le += 1 }
+            let line = trim_s(txt[ls..le].copy())
+            if line.starts_with("[") {
+                in_deps = line == "[dependencies]"
+                cur_subdep = __calxc_empty_str()
+                if line.starts_with("[dependencies.") and line.ends_with("]") and line.len() > 15 {
+                    cur_subdep = trim_s(line[14..line.len() - 1].copy())
+                }
+            } else if not line.is_empty() and not line.starts_with("#") {
+                if in_deps {
+                    var eq_p: usize = line.len()
+                    for ci in 0usize..line.len() { if line.byte_at(ci) == b'=' { eq_p = ci; break } }
+                    if eq_p < line.len() {
+                        let dname = trim_s(line[0..eq_p].copy())
+                        var q1: usize = line.len()
+                        var q2: usize = line.len()
+                        for ci in eq_p + 1..line.len() {
+                            if line.byte_at(ci) == b'"' {
+                                if q1 == line.len() { q1 = ci } else { q2 = ci; break }
+                            }
+                        }
+                        if q1 < q2 and q2 < line.len() and line[eq_p + 1..q1].contains("path") {
+                            let rel = line[q1 + 1..q2].copy()
+                            out.insert(dname, norm_pkg_path(join(pkg_dir.copy(), rel)))
+                        }
+                    }
+                } else if not cur_subdep.is_empty() and line.starts_with("path") {
+                    var q1: usize = line.len()
+                    var q2: usize = line.len()
+                    for ci in 4usize..line.len() {
+                        if line.byte_at(ci) == b'"' {
+                            if q1 == line.len() { q1 = ci } else { q2 = ci; break }
+                        }
+                    }
+                    if q1 < q2 and q2 < line.len() {
+                        let rel = line[q1 + 1..q2].copy()
+                        out.insert(cur_subdep.copy(), norm_pkg_path(join(pkg_dir.copy(), rel)))
+                    }
+                }
+            }
+            ls = le + 1
+        }
+    }
+}
+
+fn check_pkg_deps(pool: AstPool, c: mut Checker) {
+    if pool.imports.len() == 0 or pool.file_path.ends_with("__calxc_attr_run.calx") { return }
+    var probe = parent_dir(pool.file_path.copy()) ?? String(".")
+    if probe.is_empty() { probe = String(".") }
+    var pkg_root = __calxc_empty_str()
+    var toml_p = __calxc_empty_str()
+    for _ in 0..4 {
+        let cand = if probe == "." { String("calx.toml") } else { join(probe.copy(), String("calx.toml")) }
+        if is_file(cand.copy()) {
+            pkg_root = probe.copy()
+            toml_p = cand
+            break
+        }
+        if let par = parent_dir(probe.copy()) {
+            if par.is_empty() or par == probe { break }
+            probe = par
+        } else { break }
+    }
+    if pkg_root.is_empty() { return }
+    var dep_dirs = Map<String, String>()
+    parse_toml_deps(toml_p, pkg_root.copy(), mut dep_dirs)
+    if dep_dirs.len() == 0 { return }
+    var trans_deps = Map<String, String>()
+    for (_, ddir) in dep_dirs {
+        let sub_toml = join(ddir.copy(), String("calx.toml"))
+        if is_file(sub_toml.copy()) {
+            parse_toml_deps(sub_toml, ddir.copy(), mut trans_deps)
+        }
+    }
+    for i in 0usize..pool.imports.len() {
+        if not pool.imports[i].mod_path.is_empty() and pool.imports[i].mod_path != c.root_mod { continue }
+        let plen = pool.imports[i].path.len()
+        if plen == 0 { continue }
+        let pkg = __calxc_borrow_str(pool.imports[i].path, 0)
+        if pkg == "std" { continue }
+        let iline = pool.imports[i].line
+        if let ddir = dep_dirs.find(pkg) {
+            if is_file(join(pkg_root.copy(), "{pkg}.calx")) {
+                emit(mut c, iline, 8, "`{pkg}` is both a package this package's calx.toml lists and a module of this package; rename the module")
+                continue
+            }
+            if plen >= 2 {
+                var sub_s = String()
+                var sub_d = String()
+                for pi in 1usize..plen {
+                    if pi > 1 { sub_s.push('/'); sub_d.push('.') }
+                    sub_s.push_str(pool.imports[i].path[pi])
+                    sub_d.push_str(pool.imports[i].path[pi])
+                }
+                let f1 = "{ddir}/src/{sub_s}.calx"
+                let f2 = "{ddir}/src/{sub_s}/mod.calx"
+                let f3 = "{ddir}/{sub_s}.calx"
+                let f4 = "{ddir}/{sub_s}/mod.calx"
+                if not is_file(f1) and not is_file(f2) and not is_file(f3.copy()) and not is_file(f4) {
+                    emit(mut c, iline, 8, "the package `{pkg}` has no module `{sub_d}`; it would be the file `{f3}`")
+                }
+            } else {
+                let r1 = "{ddir}/src/{pkg}.calx"
+                let r2 = "{ddir}/src/lib.calx"
+                let r3 = "{ddir}/{pkg}.calx"
+                let r4 = "{ddir}/lib.calx"
+                if not is_file(r1) and not is_file(r2) and not is_file(r3.copy()) and not is_file(r4) {
+                    emit(mut c, iline, 8, "the package `{pkg}` has no module of its own name, the file `{r3}`; import one of its modules, as `import {pkg}.NAME`")
+                }
+            }
+        } else if trans_deps.contains(pkg) {
+            if is_file(join(pkg_root.copy(), "{pkg}.calx")) {
+                emit(mut c, iline, 8, "`{pkg}` is the name of a package this program uses, so this package's modules can't use it; rename the module")
+            } else {
+                emit(mut c, iline, 8, "`{pkg}` is a package this program uses, but this package's calx.toml doesn't list it; add it under [dependencies] to import it here")
+            }
+        }
+    }
+}
+
 fn check_modules_and_imports(pool: AstPool, t: CheckTables, c: mut Checker) {
+    // 0. Package dependency import checks (`calx.toml`)
+    check_pkg_deps(pool, mut c)
+
     // 1. User module cannot declare `module std` or `module std.*`
     if pool.module_name == "std" or pool.module_name.starts_with("std.") {
         emit(mut c, 1, 1, "`std` is the standard library's name")
@@ -5551,27 +5827,27 @@ fn check_modules_and_imports(pool: AstPool, t: CheckTables, c: mut Checker) {
     if not c.root_mod.is_empty() { loaded_mods.insert(c.root_mod.copy()) }
     for i in 0usize..pool.structs.len() {
         let sd = __calxc_borrow_struct(pool.structs, i)
-        let mk = decl_mod_key(sd.mod_name, sd.mod_path)
+        let mk = if not sd.mod_path.is_empty() { sd.mod_path } else { sd.mod_name }
         if not mk.is_empty() and mk != last_mk {
             if not loaded_mods.contains(mk) { loaded_mods.insert(mk.copy()) }
-            last_mk = mk
+            last_mk = mk.copy()
         }
     }
     for i in 0usize..pool.enums.len() {
         let ed = __calxc_borrow_enum(pool.enums, i)
-        let mk = decl_mod_key(ed.mod_name, ed.mod_path)
+        let mk = if not ed.mod_path.is_empty() { ed.mod_path } else { ed.mod_name }
         if not mk.is_empty() and mk != last_mk {
             if not loaded_mods.contains(mk) { loaded_mods.insert(mk.copy()) }
-            last_mk = mk
+            last_mk = mk.copy()
         }
     }
     for i in 0usize..pool.fns.len() {
         let fd = __calxc_borrow_fn(pool.fns, i)
         if fd.name == "__pad" { continue }
-        let mk = decl_mod_key(fd.mod_name, fd.mod_path)
+        let mk = if not fd.mod_path.is_empty() { fd.mod_path } else { fd.mod_name }
         if not mk.is_empty() and mk != last_mk {
             if not loaded_mods.contains(mk) { loaded_mods.insert(mk.copy()) }
-            last_mk = mk
+            last_mk = mk.copy()
         }
     }
     for i in 0usize..pool.type_alias_decls.len() {
@@ -5589,41 +5865,49 @@ fn check_modules_and_imports(pool: AstPool, t: CheckTables, c: mut Checker) {
         }
     }
     for i in 0usize..pool.imports.len() {
-        let imp_m = pool.imports[i].mod_path.copy()
-        if not imp_m.is_empty() and imp_m != last_mk {
+        if not pool.imports[i].mod_path.is_empty() and pool.imports[i].mod_path != last_mk {
+            let imp_m = pool.imports[i].mod_path.copy()
             if not loaded_mods.contains(imp_m) { loaded_mods.insert(imp_m.copy()) }
             last_mk = imp_m
         }
     }
 
     // 3. Module import cycle detection (non-std modules)
-    var adj = Map<String, List<String>>()
+    var adj_idx = Map<String, usize>()
+    var adj_lists: List<List<String>> = []
     var all_nodes: List<String> = []
-    var seen_nodes = Set<String>()
     var seen_edges = Set<String>()
     for i in 0usize..pool.imports.len() {
-        let imp = pool.imports[i].copy()
-        if imp.path.len() == 0 { continue }
-        if imp.path[0] == "std" { continue }
-        let src_m = if not imp.mod_path.is_empty() { imp.mod_path.copy() } else { c.root_mod.copy() }
-        if src_m.starts_with("std.") { continue }
-        let dst_m = join_mod_path_chk(imp.path.copy())
-        if src_m.is_empty() or dst_m.is_empty() { continue }
-        let ek = "{src_m}->{dst_m}"
-        if seen_edges.contains(ek.copy()) { continue }
-        seen_edges.insert(ek)
-        if not seen_nodes.contains(src_m.copy()) {
-            seen_nodes.insert(src_m.copy())
-            all_nodes.push(src_m.copy())
+        let plen = pool.imports[i].path.len()
+        if plen == 0 or pool.imports[i].path[0] == "std" { continue }
+        let src_m = if not pool.imports[i].mod_path.is_empty() { pool.imports[i].mod_path.copy() } else { c.root_mod.copy() }
+        if src_m.is_empty() or src_m.starts_with("std.") { continue }
+        var dst_m = String()
+        for pi in 0usize..plen {
+            if pi > 0 { dst_m.push('.') }
+            dst_m.push_str(pool.imports[i].path[pi])
         }
-        var lst = if let prev = adj.find(src_m.copy()) { prev.copy() } else { List<String>() }
-        lst.push(dst_m)
-        adj.insert(src_m, lst)
+        if dst_m.is_empty() { continue }
+        let ek = "{src_m}->{dst_m}"
+        if seen_edges.contains(ek) { continue }
+        seen_edges.insert(ek)
+        if let ai = adj_idx.get(src_m) {
+            adj_lists[ai].push(dst_m)
+        } else {
+            let ai = adj_lists.len()
+            adj_idx.insert(src_m.copy(), ai)
+            all_nodes.push(src_m.copy())
+            adj_lists.push([dst_m])
+        }
+    }
+    var adj = Map<String, List<String>>()
+    for ni in 0usize..all_nodes.len() {
+        adj.insert(all_nodes[ni].copy(), adj_lists[ni].copy())
     }
     var color = Map<String, i32>()
     for ni in 0usize..all_nodes.len() {
         let nd = all_nodes[ni].copy()
-        if (color.get(nd.copy()) ?? 0) == 0 {
+        if (color.get(nd) ?? 0) == 0 {
             dfs_mod_cycle(adj, mut color, nd, mut c)
         }
     }
@@ -5634,31 +5918,37 @@ fn check_modules_and_imports(pool: AstPool, t: CheckTables, c: mut Checker) {
     var seen_src_items = Set<String>()
     var seen_local_items = Set<String>()
     for i in 0usize..pool.imports.len() {
-        let imp = pool.imports[i].copy()
-        if imp.path.len() == 0 { continue }
-        let is_std_dst = imp.path[0] == "std"
-        let cur_m = if not imp.mod_path.is_empty() { imp.mod_path.copy() } else { c.root_mod.copy() }
-        let dst_m = join_mod_path_chk(imp.path.copy())
-        let dst_loaded = loaded_mods.contains(dst_m.copy())
-        if is_std_dst { continue }
-        let prev_l = last_imp_line.get(cur_m.copy()) ?? -1
-        let is_gen_imp = is_attr_runner or (prev_l >= 0 and imp.line <= prev_l)
+        let plen = pool.imports[i].path.len()
+        if plen == 0 or pool.imports[i].path[0] == "std" { continue }
+        let ilen = pool.imports[i].items.len()
+        let cur_m = if not pool.imports[i].mod_path.is_empty() { pool.imports[i].mod_path.copy() } else { c.root_mod.copy() }
+        let imp_line = pool.imports[i].line
+        let prev_l = last_imp_line.get(cur_m) ?? -1
+        let is_gen_imp = is_attr_runner or (prev_l >= 0 and imp_line <= prev_l)
         if not is_gen_imp {
-            last_imp_line.insert(cur_m.copy(), imp.line)
+            last_imp_line.insert(cur_m.copy(), imp_line)
         }
-        for ii in 0usize..imp.items.len() {
-            let iname = imp.items[ii].copy()
-            let local_nm = if ii < imp.item_aliases.len() and not imp.item_aliases[ii].is_empty() { imp.item_aliases[ii].copy() } else { iname.copy() }
-            let src_k = "{cur_m}::{dst_m}::{iname}"
-            let loc_k = "{cur_m}::{local_nm}"
+        if ilen == 0 { continue }
+        var dst_m = String()
+        for pi in 0usize..plen {
+            if pi > 0 { dst_m.push('.') }
+            dst_m.push_str(pool.imports[i].path[pi])
+        }
+        let dst_loaded = loaded_mods.contains(dst_m)
+        let ialen = pool.imports[i].item_aliases.len()
+        for ii in 0usize..ilen {
+            let iname = __calxc_borrow_str(pool.imports[i].items, ii)
+            let local_nm = if ii < ialen and not pool.imports[i].item_aliases[ii].is_empty() { __calxc_borrow_str(pool.imports[i].item_aliases, ii) } else { iname.copy() }
             if not is_gen_imp {
-                if seen_src_items.contains(src_k.copy()) {
-                    emit(mut c, imp.line, 1, "`{iname}` is already imported")
+                let src_k = "{cur_m}::{dst_m}::{iname}"
+                if seen_src_items.contains(src_k) {
+                    emit(mut c, imp_line, 1, "`{iname}` is already imported")
                 } else {
                     seen_src_items.insert(src_k)
                 }
-                if seen_local_items.contains(loc_k.copy()) {
-                    emit(mut c, imp.line, 1, "`{local_nm}` is already imported")
+                let loc_k = "{cur_m}::{local_nm}"
+                if seen_local_items.contains(loc_k) {
+                    emit(mut c, imp_line, 1, "`{local_nm}` is already imported")
                 } else {
                     seen_local_items.insert(loc_k)
                 }
@@ -5666,37 +5956,37 @@ fn check_modules_and_imports(pool: AstPool, t: CheckTables, c: mut Checker) {
             if dst_m != cur_m {
                 let dkey = "{cur_m}::{local_nm}"
                 if t.struct_map.contains(dkey) or t.enum_map.contains(dkey) or t.fn_map.contains(dkey) or t.alias_map.contains(dkey) or t.const_set.contains(dkey) {
-                    emit(mut c, imp.line, 1, "`{local_nm}` is already declared in `{cur_m}`")
+                    emit(mut c, imp_line, 1, "`{local_nm}` is already declared in `{cur_m}`")
                 }
             }
             if dst_loaded and dst_m != cur_m {
                 let qk = "{dst_m}::{iname}"
-                if let sidx = t.struct_map.get(qk.copy()) {
-                    if not pool.structs[sidx].is_pub {
-                        emit(mut c, imp.line, 1, "`{iname}` isn't `pub` in `{dst_m}`")
+                if let sidx = t.struct_map.get(qk) {
+                    if not __calxc_borrow_struct(pool.structs, sidx).is_pub {
+                        emit(mut c, imp_line, 1, "`{iname}` isn't `pub` in `{dst_m}`")
                     }
-                } else if let eidx = t.enum_map.get(qk.copy()) {
-                    if not pool.enums[eidx].is_pub {
-                        emit(mut c, imp.line, 1, "`{iname}` isn't `pub` in `{dst_m}`")
+                } else if let eidx = t.enum_map.get(qk) {
+                    if not __calxc_borrow_enum(pool.enums, eidx).is_pub {
+                        emit(mut c, imp_line, 1, "`{iname}` isn't `pub` in `{dst_m}`")
                     }
-                } else if let fidx = t.fn_map.get(qk.copy()) {
-                    if not pool.fns[fidx].is_pub {
-                        emit(mut c, imp.line, 1, "`{iname}` isn't `pub` in `{dst_m}`")
+                } else if let fidx = t.fn_map.get(qk) {
+                    if not __calxc_borrow_fn(pool.fns, fidx).is_pub {
+                        emit(mut c, imp_line, 1, "`{iname}` isn't `pub` in `{dst_m}`")
                     }
-                } else if let aidx = t.alias_map.get(qk.copy()) {
+                } else if let aidx = t.alias_map.get(qk) {
                     if not pool.type_alias_decls[aidx].is_pub {
-                        emit(mut c, imp.line, 1, "`{iname}` isn't `pub` in `{dst_m}`")
+                        emit(mut c, imp_line, 1, "`{iname}` isn't `pub` in `{dst_m}`")
                     }
                 } else if t.const_set.contains(qk) {
                     // ConstDecl doesn't carry is_pub in AstPool
-                } else if let iidx = t.iface_map.get(iname.copy()) {
+                } else if let iidx = t.iface_map.get(iname) {
                     if not pool.interfaces[iidx].is_pub {
-                        emit(mut c, imp.line, 1, "`{iname}` isn't `pub` in `{dst_m}`")
+                        emit(mut c, imp_line, 1, "`{iname}` isn't `pub` in `{dst_m}`")
                     }
-                } else if t.extern_map.contains(iname.copy()) {
+                } else if t.extern_map.contains(iname) {
                     // extern fn
                 } else {
-                    emit(mut c, imp.line, 1, "`{dst_m}` has no `{iname}`")
+                    emit(mut c, imp_line, 1, "`{dst_m}` has no `{iname}`")
                 }
             }
         }
@@ -5762,19 +6052,39 @@ fn check_attr_module_rules(pool: AstPool, t: CheckTables, c: mut Checker) {
     }
     if not has_any { return }
 
-    // Transitive closure of non-std modules imported by attribute-defining modules
+    // Transitive closure of non-std modules imported by attribute-defining modules (BFS over indexed adjacency!)
     var attr_needed_mods = Set<String>()
-    var changed = true
-    while changed {
-        changed = false
-        for i in 0usize..pool.imports.len() {
-            let imp = pool.imports[i].copy()
-            if imp.path.len() == 0 or imp.path[0] == "std" { continue }
-            let src_m = if not imp.mod_path.is_empty() { imp.mod_path.copy() } else { c.root_mod.copy() }
-            let dst_m = join_mod_path_chk(imp.path.copy())
-            if (attr_def_mods.contains(src_m.copy()) or attr_needed_mods.contains(src_m)) and not attr_needed_mods.contains(dst_m.copy()) {
-                attr_needed_mods.insert(dst_m)
-                changed = true
+    var imp_adj_idx = Map<String, usize>()
+    var imp_adj_lists: List<List<String>> = []
+    for i in 0usize..pool.imports.len() {
+        let plen = pool.imports[i].path.len()
+        if plen == 0 or pool.imports[i].path[0] == "std" { continue }
+        let src_m = if not pool.imports[i].mod_path.is_empty() { pool.imports[i].mod_path.copy() } else { c.root_mod.copy() }
+        var dst_m = String()
+        for pi in 0usize..plen {
+            if pi > 0 { dst_m.push('.') }
+            dst_m.push_str(pool.imports[i].path[pi])
+        }
+        if let ai = imp_adj_idx.get(src_m) {
+            imp_adj_lists[ai].push(dst_m)
+        } else {
+            let ai = imp_adj_lists.len()
+            imp_adj_idx.insert(src_m.copy(), ai)
+            imp_adj_lists.push([dst_m])
+        }
+    }
+    var queue: List<String> = []
+    for dm in attr_def_mods { queue.push(dm.copy()) }
+    var qi: usize = 0
+    while qi < queue.len() {
+        let cur_q = queue[qi].copy()
+        qi += 1
+        if let ai = imp_adj_idx.get(cur_q) {
+            for ni in 0usize..imp_adj_lists[ai].len() {
+                if not attr_needed_mods.contains(imp_adj_lists[ai][ni]) {
+                    attr_needed_mods.insert(imp_adj_lists[ai][ni].copy())
+                    queue.push(imp_adj_lists[ai][ni].copy())
+                }
             }
         }
     }
@@ -5861,11 +6171,13 @@ fn find_private_type_in_sig(pool: AstPool, t: CheckTables, c: Checker, mod_key: 
         }
     }
 
-    let (ok_t, err_t, is_fall) = split_fallible(s.copy())
-    if is_fall {
-        let r1 = find_private_type_in_sig(pool, t, c, mod_key.copy(), ok_t, depth + 1)
-        if not r1.is_empty() { return r1 }
-        return find_private_type_in_sig(pool, t, c, mod_key, err_t, depth + 1)
+    if is_fallible_type(s) {
+        let (ok_t, err_t, is_fall) = split_fallible(s.copy())
+        if is_fall {
+            let r1 = find_private_type_in_sig(pool, t, c, mod_key.copy(), ok_t, depth + 1)
+            if not r1.is_empty() { return r1 }
+            return find_private_type_in_sig(pool, t, c, mod_key, err_t, depth + 1)
+        }
     }
     if s.ends_with("?") and s.len() > 1 {
         return find_private_type_in_sig(pool, t, c, mod_key, s[0..s.len() - 1].copy(), depth + 1)
@@ -5881,7 +6193,7 @@ fn find_private_type_in_sig(pool: AstPool, t: CheckTables, c: Checker, mod_key: 
         if parts.len() >= 1 {
             return find_private_type_in_sig(pool, t, c, mod_key, parts[0].copy(), depth + 1)
         }
-        return String()
+        return __calxc_empty_str()
     }
     if s.starts_with("(") and s.ends_with(")") and s.len() >= 2 {
         let parts = split_top(s[1..s.len() - 1].copy(), b',')
@@ -5889,16 +6201,17 @@ fn find_private_type_in_sig(pool: AstPool, t: CheckTables, c: Checker, mod_key: 
             let r = find_private_type_in_sig(pool, t, c, mod_key.copy(), parts[i].copy(), depth + 1)
             if not r.is_empty() { return r }
         }
-        return String()
+        return __calxc_empty_str()
     }
 
-    let base = strip_generic_base(s.copy())
-    if not is_builtin_type_or_trait_name(base.copy()) {
+    let lt = find_top_char(s, b'<')
+    let base = if lt < s.len() { trim_s(s[0..lt].copy()) } else { s.copy() }
+    if not is_builtin_type_or_trait_name(base) {
         let qk = "{mod_key}::{base}"
-        if let sidx = t.struct_map.get(qk.copy()) {
-            if not pool.structs[sidx].is_pub { return base }
-        } else if let eidx = t.enum_map.get(qk.copy()) {
-            if not pool.enums[eidx].is_pub { return base }
+        if let sidx = t.struct_map.get(qk) {
+            if not __calxc_borrow_struct(pool.structs, sidx).is_pub { return base }
+        } else if let eidx = t.enum_map.get(qk) {
+            if not __calxc_borrow_enum(pool.enums, eidx).is_pub { return base }
         } else if let aidx = t.alias_map.get(qk) {
             let ta = pool.type_alias_decls[aidx].copy()
             if not ta.is_pub and ta.type_params.len() == 0 {
@@ -5907,12 +6220,14 @@ fn find_private_type_in_sig(pool: AstPool, t: CheckTables, c: Checker, mod_key: 
             }
         }
     }
-    let targs = generic_type_args(s)
-    for i in 0usize..targs.len() {
-        let r = find_private_type_in_sig(pool, t, c, mod_key.copy(), targs[i].copy(), depth + 1)
-        if not r.is_empty() { return r }
+    if lt < s.len() {
+        let targs = generic_type_args(s)
+        for i in 0usize..targs.len() {
+            let r = find_private_type_in_sig(pool, t, c, mod_key.copy(), targs[i].copy(), depth + 1)
+            if not r.is_empty() { return r }
+        }
     }
-    return String()
+    return __calxc_empty_str()
 }
 
 fn check_private_in_public_types(pool: AstPool, t: CheckTables, c: mut Checker) {
@@ -6026,15 +6341,23 @@ fn check_worker(ctx: mut CheckParCtx) {
             let fd = __calxc_borrow_fn(ctx.pool.fns, i)
             __calxc_scratch_begin()
             wc.cur_mod = decl_mod_key(fd.mod_name, fd.mod_path)
-            wc.cur_type_params = Set<String>()
-            wc.cur_type_param_bounds = Map<String, String>()
-            wc.cur_lengths = Set<String>()
+            let had_gen = fd.type_params.len() > 0 or fd.lengths.len() > 0
+            if had_gen {
+                wc.cur_type_params = Set<String>()
+                wc.cur_type_param_bounds = Map<String, String>()
+                wc.cur_lengths = Set<String>()
+            }
             check_fn_sig_and_pub(ctx.pool, ctx.tables, mut wc, fd)
-            if fn_matches_cur_target(fd, target_wasm) {
+            if fd.attrs.len() == 0 or fn_matches_cur_target(fd, target_wasm) {
                 let is_r = i < root_fn_end
                 check_fn_body(ctx.pool, ctx.tables, mut wc, fd, is_r)
             }
             __calxc_scratch_end()
+            if had_gen {
+                wc.cur_type_params = Set<String>()
+                wc.cur_type_param_bounds = Map<String, String>()
+                wc.cur_lengths = Set<String>()
+            }
             i += 1
         }
         if wc.diags.len() > 0 {
@@ -6128,32 +6451,46 @@ pub fn check_ast(pool: AstPool, opts: CheckOpts) -> List<Diag> {
         par_mode: false,
     }
 
+    let prof = (variable("CALXC_PROFILE") ?? String()) == "1"
+    let pt0 = if prof { unsafe { Instant.now() } } else { unsafe { Instant.now() } }
     compute_root_bounds(pool, mut c)
+    let pt1 = if prof { unsafe { Instant.now() } } else { pt0 }
     build_symbol_tables(pool, mut t, c)
+    let pt2 = if prof { unsafe { Instant.now() } } else { pt0 }
     __calxc_scratch_begin()
     check_modules_and_imports(pool, t, mut c)
     __calxc_scratch_end()
+    let pt3 = if prof { unsafe { Instant.now() } } else { pt0 }
     __calxc_scratch_begin()
     check_duplicate_and_builtin_decls(pool, mut c)
+    let pt3b = if prof { unsafe { Instant.now() } } else { pt0 }
     check_type_alias_cycles(pool, t, mut c)
+    let pt3c = if prof { unsafe { Instant.now() } } else { pt0 }
     check_recursive_structs(pool, t, mut c)
+    let pt3d = if prof { unsafe { Instant.now() } } else { pt0 }
     check_enums(pool, t, mut c)
     __calxc_scratch_end()
+    let pt4 = if prof { unsafe { Instant.now() } } else { pt0 }
     check_consts(pool, mut t, mut c)
+    let pt5 = if prof { unsafe { Instant.now() } } else { pt0 }
     let n_fns = pool.fns.len()
     let n_jobs = if __calxc_is_native() and n_fns >= 128 { check_num_jobs() } else { 1 }
     let use_par = __calxc_is_native() and n_fns >= 128 and n_jobs > 1
     __calxc_scratch_begin()
     check_imports_wasm(pool, mut c)
     check_attr_module_rules(pool, t, mut c)
+    let pt5a = if prof { unsafe { Instant.now() } } else { pt0 }
     check_private_in_public_types(pool, t, mut c)
+    let pt5b = if prof { unsafe { Instant.now() } } else { pt0 }
     check_non_fn_attrs(pool, t, mut c)
+    let pt5c = if prof { unsafe { Instant.now() } } else { pt0 }
     check_extern_fns(pool, t, mut c)
     check_fn_decls_and_build_kind(pool, t, mut c, use_par)
     __calxc_scratch_end()
+    let pt6 = if prof { unsafe { Instant.now() } } else { pt0 }
 
     if use_par {
-        let n_chunks: usize = 64
+        let n_chunks: usize = 256
         let chunk_sz = (n_fns + n_chunks - 1) / n_chunks
         var chunk_diags: List<List<Diag>> = []
         for _ in 0usize..n_chunks {
@@ -6198,15 +6535,26 @@ pub fn check_ast(pool: AstPool, opts: CheckOpts) -> List<Diag> {
     } else {
         for i in 0usize..n_fns {
             let fd = __calxc_borrow_fn(pool.fns, i)
-            if fn_matches_cur_target(fd, c.opts.target_wasm) {
+            if fd.attrs.len() == 0 or fn_matches_cur_target(fd, c.opts.target_wasm) {
                 let is_r = i < c.root_fn_end
+                let had_gen = fd.type_params.len() > 0 or fd.lengths.len() > 0
                 __calxc_scratch_begin()
                 check_fn_body(pool, t, mut c, fd, is_r)
                 __calxc_scratch_end()
+                if had_gen {
+                    c.cur_type_params = Set<String>()
+                    c.cur_type_param_bounds = Map<String, String>()
+                    c.cur_lengths = Set<String>()
+                }
             }
         }
     }
     __calxc_scratch_free()
+    if prof {
+        let pt7 = unsafe { Instant.now() }
+        eprintln("  [prof:pool] exprs={pool.exprs.len()} stmts={pool.stmts.len()} pats={pool.match_pats.len()} fns={pool.fns.len()} structs={pool.structs.len()} enums={pool.enums.len()} imps={pool.imports.len()} tas={pool.type_alias_decls.len()}")
+        eprintln("  [prof:check] bnd={pt1.secs_since(pt0)*1000.0:.1} sym={pt2.secs_since(pt1)*1000.0:.1} mod={pt3.secs_since(pt2)*1000.0:.1} dup={pt3b.secs_since(pt3)*1000.0:.1} cyc={pt3c.secs_since(pt3b)*1000.0:.1} rec={pt3d.secs_since(pt3c)*1000.0:.1} enm={pt4.secs_since(pt3d)*1000.0:.1} cst={pt5.secs_since(pt4)*1000.0:.1} am={pt5a.secs_since(pt5)*1000.0:.1} priv={pt5b.secs_since(pt5a)*1000.0:.1} nfa={pt5c.secs_since(pt5b)*1000.0:.1} fnd={pt6.secs_since(pt5c)*1000.0:.1} par={pt7.secs_since(pt6)*1000.0:.1} (ms)")
+    }
 
     return c.diags
 }
