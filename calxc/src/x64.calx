@@ -16109,7 +16109,7 @@ fn emit_function(a: mut Asm, f: IrFn, cur_fn_idx: i64, jts: List<List<i32>>, com
                         }
                     } else {
                         var is_sib_tail = false
-                        if not force_fp and ins.args.len() <= 4 and fa.saved_xmms.len() == 0 and (fa.omit_frame or fa.omit_rbp or fa.saved_gprs.len() <= 1) {
+                        if not force_fp and fa.alloca_offs.len() == 0 and ins.args.len() <= 4 and fa.saved_xmms.len() == 0 and (fa.omit_frame or fa.omit_rbp or fa.saved_gprs.len() <= 1) {
                             var nii_t = ii + 1
                             while nii_t < n_inst {
                                 let nu_t = usize.wrap(f.blocks[bi].insts[nii_t])
