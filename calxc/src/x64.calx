@@ -10183,10 +10183,12 @@ fn plan_fast_cold_fn(
                 alloca_offs[au] = chosen_a
             }
             // Seed finished alloca slots into Pass 2's unified spill pool (`eb < bi or (eb == bi and epos < ii)`)!
-            for sk in 0usize..a_slot_offs.len() {
-                u_slot_offs.push(a_slot_offs[sk])
-                u_slot_eblk.push(a_slot_eblk[sk])
-                u_slot_epos.push(a_slot_epos[sk])
+            if no_backedge {
+                for sk in 0usize..a_slot_offs.len() {
+                    u_slot_offs.push(a_slot_offs[sk])
+                    u_slot_eblk.push(a_slot_eblk[sk])
+                    u_slot_epos.push(a_slot_epos[sk])
+                }
             }
         }
     }
@@ -10283,10 +10285,8 @@ fn plan_fast_cold_fn(
                     if la_a >= 0 and usize.wrap(la_a) < n_insts {
                         let lau = usize.wrap(la_a)
                         if match insts[lau].op { Alloca => true, _ => false } and alloca_esc[lau] == 0u8 and (not has_alloca_gpr or alloca_gpr[lau] < 0) {
-                            var end_la = usize.wrap(last_use_pos[u])
-                            if end_la < blen and skip_flags[usize.wrap(blocks[bi].insts[end_la])] != 0u8 { end_la = blen }
                             var clean_la = true
-                            for k_la in (ii + 1)..end_la {
+                            for k_la in (ii + 1)..blen {
                                 let ku_la = usize.wrap(blocks[bi].insts[k_la])
                                 if ((insts[ku_la].c_ty & 1) == 0) and match insts[ku_la].op { Store => insts[ku_la].a == la_a, _ => false } {
                                     clean_la = false; break
@@ -10496,9 +10496,8 @@ fn plan_fast_cold_fn(
                         if la_a >= 0 and usize.wrap(la_a) < n_insts {
                             let lau = usize.wrap(la_a)
                             if match insts[lau].op { Alloca => true, _ => false } and alloca_esc[lau] == 0u8 and (not has_alloca_gpr or alloca_gpr[lau] < 0) {
-                                let end_la = usize.wrap(last_use_pos[u])
                                 var clean_la = true
-                                for k_la in (ii + 1)..end_la {
+                                for k_la in (ii + 1)..blen {
                                     let ku_la = usize.wrap(blocks[bi].insts[k_la])
                                     if ((insts[ku_la].c_ty & 1) == 0) and match insts[ku_la].op { Store => insts[ku_la].a == la_a, _ => false } {
                                         clean_la = false; break
@@ -10517,7 +10516,7 @@ fn plan_fast_cold_fn(
                     var chosen_off: i64 = 0
                     let ulen = u_slot_offs.len()
                     let ulim0: usize = if ulen > 32usize { 32usize } else { ulen }
-                    let end_b_u: i32 = if is_intra { bi32 } else { max_use_blk[u] }
+                    let end_b_u: i32 = if is_intra { bi32 } else if no_backedge { max_use_blk[u] } else { i32.wrap(n_blks) }
                     let end_p_u: i32 = if is_intra { last_use_pos[u] } else { 2147483647 }
                     for ki in 0usize..ulim0 {
                         let eb = u_slot_eblk[ki]
@@ -12565,10 +12564,8 @@ fn plan_fn_alloc(f: IrFn, cur_fn_idx: i64, jts: List<List<i32>>, compact_align: 
                     if is_scalar_alloca[lau] != 0u8 and (not has_alloca_gpr or alloca_gpr[lau] < 0) and (not has_alloca_xmm or alloca_xmm[lau] < 0) {
                         let bi_la = usize.wrap(def_blk[i])
                         let blen_la = f.blocks[bi_la].insts.len()
-                        var end_la = usize.wrap(last_use_pos[i])
-                        if end_la < blen_la and skip_flags[usize.wrap(f.blocks[bi_la].insts[end_la])] != 0u8 { end_la = blen_la }
                         var clean_la = true
-                        for k_la in (usize.wrap(def_pos[i]) + 1)..end_la {
+                        for k_la in (usize.wrap(def_pos[i]) + 1)..blen_la {
                             let ku_la = usize.wrap(f.blocks[bi_la].insts[k_la])
                             if ((f.insts[ku_la].c_ty & 1) == 0) and match f.insts[ku_la].op { Store => f.insts[ku_la].a == la_a, _ => false } {
                                 clean_la = false; break
@@ -14995,8 +14992,10 @@ fn emit_function(a: mut Asm, f: IrFn, cur_fn_idx: i64, jts: List<List<i32>>, com
                                 break
                             }
                             if matched_n == need_n {
-                                let g2_ok = need_n < 3 or direct_gpr(f, fa, resolve_id(f, fvals[2])) != RDX
-                                if g2_ok {
+                                let g1_ok = need_n < 2 or direct_gpr(f, fa, resolve_id(f, fvals[1])) != RCX
+                                let g2_r = if need_n >= 3 { direct_gpr(f, fa, resolve_id(f, fvals[2])) } else { -1 }
+                                let g2_ok = need_n < 3 or (g2_r != RCX and g2_r != RDX)
+                                if g1_ok and g2_ok {
                                     load_val(mut a, f, fa, RCX, fvals[0])
                                     if need_n >= 2 { load_val(mut a, f, fa, RDX, fvals[1]) }
                                     if need_n >= 3 { load_val(mut a, f, fa, R8, fvals[2]) }
@@ -15113,7 +15112,7 @@ fn emit_function(a: mut Asm, f: IrFn, cur_fn_idx: i64, jts: List<List<i32>>, com
                                         let is_nx_slit = sb_nx >= 0 and fa.skip_flags[usize.wrap(sb_nx)] != 0u8 and match f.insts[usize.wrap(sb_nx)].op { ConstStr => true, _ => false }
                                         if not is_nx_slit {
                                             let dg_nx = direct_gpr(f, fa, sb_nx)
-                                            let ok_nx = dg_nx != RDX and (cnt_p < 2 or dg_nx != R8)
+                                            let ok_nx = dg_nx != RCX and dg_nx != RDX and (cnt_p < 2 or dg_nx != R8)
                                             if ok_nx {
                                                 vals_p[cnt_p] = f.insts[pu_s].b
                                                 cnt_p += 1
