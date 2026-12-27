@@ -1646,6 +1646,80 @@ fn resolve_attr_use_fn(lut: AttrLookup, use_mod: String, attr_name: String, attr
     return -1
 }
 
+fn attr_line_matches_name(trimmed: String, attr_name: String) -> bool {
+    if trimmed.len() < 2 or trimmed.byte_at(0) != b'@' { return false }
+    var pos: usize = 1
+    while pos < trimmed.len() {
+        let b = trimmed.byte_at(pos)
+        if not ((b >= b'a' and b <= b'z') or (b >= b'A' and b <= b'Z') or (b >= b'0' and b <= b'9') or b == b'_' or b == b'.') {
+            break
+        }
+        pos += 1
+    }
+    let found = trimmed[1..pos].copy()
+    if found == attr_name { return true }
+    if found.ends_with(".{attr_name}") { return true }
+    let short_a = attr_short_name(attr_name)
+    if found == short_a or found.ends_with(".{short_a}") { return true }
+    return false
+}
+
+fn find_attr_line_a(file_path: String, base_dir: String, mod_name: String, decl_line: i64, attr_name: String) -> i64 {
+    if decl_line <= 1 { return decl_line }
+    var target_file = file_path.copy()
+    if not mod_name.is_empty() and not base_dir.is_empty() {
+        let rel = "{mod_name.replace(".", "/")}.calx"
+        let cand = path.join(base_dir, rel)
+        if is_file(cand.copy()) {
+            target_file = cand
+        }
+    }
+    let src = match read_text(target_file) {
+        ok(some(s)) => s,
+        _ => return decl_line,
+    }
+    var lines: List<String> = []
+    var ls: usize = 0
+    while ls <= src.len() {
+        var le = ls
+        while le < src.len() and src.byte_at(le) != b'\n' { le += 1 }
+        var ln = src[ls..le].copy()
+        if ln.ends_with("\r") { ln = ln[0..ln.len() - 1].copy() }
+        lines.push(ln)
+        if le >= src.len() { break }
+        ls = le + 1
+    }
+    let d_idx = usize.wrap(decl_line - 1)
+    if d_idx < lines.len() {
+        let dl = trim_s(lines[d_idx].copy())
+        if attr_line_matches_name(dl, attr_name.copy()) {
+            return decl_line
+        }
+    }
+    var scan: i64 = decl_line - 2
+    let min_scan: i64 = if decl_line > 30 { decl_line - 30 } else { 0 }
+    while scan >= min_scan {
+        let u = usize.wrap(scan)
+        if u < lines.len() {
+            let tr = trim_s(lines[u].copy())
+            if tr.is_empty() or tr.starts_with("//") {
+                scan -= 1
+                continue
+            }
+            if tr.starts_with("@") {
+                if attr_line_matches_name(tr, attr_name.copy()) {
+                    return scan + 1
+                }
+                scan -= 1
+                continue
+            }
+            break
+        }
+        scan -= 1
+    }
+    return decl_line
+}
+
 pub fn expand_attributes(pool: AstPool, file_path: String, base_dir: String) -> (List<String>, List<String>, List<Diag>) {
     let prof = (variable("CALXC_PROFILE") ?? String()) == "1"
     let t0 = if prof { unsafe { Instant.now() } } else { unsafe { Instant.now() } }
@@ -1763,19 +1837,22 @@ pub fn expand_attributes(pool: AstPool, file_path: String, base_dir: String) -> 
         if afd.params.len() > 0 {
             let p0 = attr_short_name(trim_s(afd.params[0].type_name.copy()))
             if p0 == "StructDecl" and u.decl_kind != 0 {
-                diags.push(Diag { file: file_path.copy(), line: u.line, col: 1, msg: "`@{u.attr.name}` is for a struct, since its first parameter is a `StructDecl`" })
+                let dline = find_attr_line_a(file_path.copy(), base_dir.copy(), u.mod_name.copy(), u.line, u.attr.name.copy())
+                diags.push(Diag { file: file_path.copy(), line: dline, col: 1, msg: "`@{u.attr.name}` is for a struct, since its first parameter is a `StructDecl`" })
                 is_native_use.push(true)
                 native_codes.push([])
                 continue
             }
             if p0 == "EnumDecl" and u.decl_kind != 1 {
-                diags.push(Diag { file: file_path.copy(), line: u.line, col: 1, msg: "`@{u.attr.name}` is for an enum, since its first parameter is an `EnumDecl`" })
+                let dline = find_attr_line_a(file_path.copy(), base_dir.copy(), u.mod_name.copy(), u.line, u.attr.name.copy())
+                diags.push(Diag { file: file_path.copy(), line: dline, col: 1, msg: "`@{u.attr.name}` is for an enum, since its first parameter is an `EnumDecl`" })
                 is_native_use.push(true)
                 native_codes.push([])
                 continue
             }
             if p0 == "FnDecl" and u.decl_kind != 2 {
-                diags.push(Diag { file: file_path.copy(), line: u.line, col: 1, msg: "`@{u.attr.name}` is for a function, since its first parameter is a `FnDecl`" })
+                let dline = find_attr_line_a(file_path.copy(), base_dir.copy(), u.mod_name.copy(), u.line, u.attr.name.copy())
+                diags.push(Diag { file: file_path.copy(), line: dline, col: 1, msg: "`@{u.attr.name}` is for a function, since its first parameter is a `FnDecl`" })
                 is_native_use.push(true)
                 native_codes.push([])
                 continue
@@ -1788,7 +1865,8 @@ pub fn expand_attributes(pool: AstPool, file_path: String, base_dir: String) -> 
                 expand_native_json_enum(__calxc_borrow_enum(pool.enums, u.decl_idx))
             }
             if not nerr.is_empty() {
-                diags.push(Diag { file: file_path.copy(), line: u.line, col: 1, msg: nerr })
+                let nline = find_attr_line_a(file_path.copy(), base_dir.copy(), u.mod_name.copy(), u.line, u.attr.name.copy())
+                diags.push(Diag { file: file_path.copy(), line: nline, col: 1, msg: nerr })
                 is_native_use.push(true)
                 native_codes.push([])
             } else {
@@ -2229,7 +2307,39 @@ pub fn expand_attributes(pool: AstPool, file_path: String, base_dir: String) -> 
             }
             if not o.status.success() {
                 let err_txt = trim_s(o.error_text())
-                let std_txt = trim_s(o.text())
+                let raw_std = o.text()
+                let std_txt = trim_s(raw_std.copy())
+                // Count how many `\0calx answer\0` markers completed before the panic so we pinpoint the exact failing attribute use.
+                let pmarker = String("\0calx answer\0")
+                var done_cnt: usize = 0
+                var pscan: usize = 0
+                while pscan + pmarker.len() <= raw_std.len() {
+                    if raw_std.byte_at(pscan) == 0u8 {
+                        var peq = true
+                        for pmi in 1usize..pmarker.len() {
+                            if raw_std.byte_at(pscan + pmi) != pmarker.byte_at(pmi) { peq = false; break }
+                        }
+                        if peq {
+                            done_cnt += 1
+                            pscan += pmarker.len()
+                            continue
+                        }
+                    }
+                    pscan += 1
+                }
+                if done_cnt < runner_use_idxs.len() and (err_txt.contains("panic") or std_txt.contains("panic")) {
+                    let fu = uses[runner_use_idxs[done_cnt]].copy()
+                    let fdname = if fu.decl_kind == 0 {
+                        pool.structs[fu.decl_idx].name.copy()
+                    } else if fu.decl_kind == 1 {
+                        pool.enums[fu.decl_idx].name.copy()
+                    } else {
+                        pool.fns[fu.decl_idx].name.copy()
+                    }
+                    let fline = find_attr_line_a(file_path.copy(), base_dir.copy(), fu.mod_name.copy(), fu.line, fu.attr.name.copy())
+                    diags.push(Diag { file: file_path.copy(), line: fline, col: 1, msg: "`@{fu.attr.name}` stopped while it generated code for `{fdname}`" })
+                    return (gen_mods, gen_codes, diags)
+                }
                 let detail = if not err_txt.is_empty() and not std_txt.is_empty() {
                     "{err_txt}\n{std_txt}"
                 } else if not err_txt.is_empty() {
@@ -2297,7 +2407,8 @@ pub fn expand_attributes(pool: AstPool, file_path: String, base_dir: String) -> 
             }
         } else {
             let msg = read_piece(out_txt, mut pos)
-            diags.push(Diag { file: file_path.copy(), line: uses[orig_ui].line, col: 1, msg: msg })
+            let rline = find_attr_line_a(file_path.copy(), base_dir.copy(), uses[orig_ui].mod_name.copy(), uses[orig_ui].line, uses[orig_ui].attr.name.copy())
+            diags.push(Diag { file: file_path.copy(), line: rline, col: 1, msg: msg })
         }
         runner_codes.push(r_items)
         ridx += 1
@@ -2335,8 +2446,9 @@ pub fn expand_attributes(pool: AstPool, file_path: String, base_dir: String) -> 
         let rname = req_names[ri].copy()
         let rmsg = req_msgs[ri].copy()
         let u = uses[ru].copy()
+        let uline = find_attr_line_a(file_path.copy(), base_dir.copy(), u.mod_name.copy(), u.line, u.attr.name.copy())
         if trim_s(rmsg.copy()).is_empty() {
-            diags.push(Diag { file: file_path.copy(), line: u.line, col: 1, msg: "`@{u.attr.name}` asks for `{rname}` to be used, with no message to give when it isn't" })
+            diags.push(Diag { file: file_path.copy(), line: uline, col: 1, msg: "`@{u.attr.name}` asks for `{rname}` to be used, with no message to give when it isn't" })
             continue
         }
         var own_codes: List<String> = []
@@ -2353,7 +2465,7 @@ pub fn expand_attributes(pool: AstPool, file_path: String, base_dir: String) -> 
             } else {
                 pool.fns[u.decl_idx].name.copy()
             }
-            diags.push(Diag { file: file_path.copy(), line: u.line, col: 1, msg: "`@{u.attr.name}` asks for `{rname}` to be used, but the code it generated for `{dname}` has no type, function or constant `{rname}`" })
+            diags.push(Diag { file: file_path.copy(), line: uline, col: 1, msg: "`@{u.attr.name}` asks for `{rname}` to be used, but the code it generated for `{dname}` has no type, function or constant `{rname}`" })
             continue
         }
         var used_outside = pool_mentions_name(pool, rname.copy())
@@ -2369,7 +2481,7 @@ pub fn expand_attributes(pool: AstPool, file_path: String, base_dir: String) -> 
             }
         }
         if not used_outside {
-            diags.push(Diag { file: file_path.copy(), line: u.line, col: 1, msg: rmsg })
+            diags.push(Diag { file: file_path.copy(), line: uline, col: 1, msg: rmsg })
         }
     }
     // Coalesce ALL generated snippets by module, deduplicating leading `import ` lines onto line 1
@@ -2421,7 +2533,23 @@ pub fn expand_attributes(pool: AstPool, file_path: String, base_dir: String) -> 
     var coal_codes: List<String> = []
     for ci in 0usize..coal_mods.len() {
         if coal_imps[ci].is_empty() {
-            coal_codes.push(coal_bodies[ci].copy())
+            var body_out = coal_bodies[ci].copy()
+            if uses.len() == 1 and coal_mods.len() == 1 and not is_native_use[0] and not body_out.contains("//") and not body_out.contains("#\"") {
+                let u0 = uses[0].copy()
+                let uline0 = find_attr_line_a(file_path.copy(), base_dir.copy(), u0.mod_name.copy(), u0.line, u0.attr.name.copy())
+                var nl_cnt: i32 = 0
+                for bi in 0usize..body_out.len() {
+                    if body_out.byte_at(bi) == b'\n' { nl_cnt += 1 }
+                }
+                if uline0 > 1 and nl_cnt > 0 and nl_cnt <= 5 {
+                    var flat = String()
+                    var p_i: i64 = 1
+                    while p_i < uline0 { flat.push('\n'); p_i += 1 }
+                    flat.push_str(body_out.replace("\r", " ").replace("\n", " "))
+                    body_out = flat
+                }
+            }
+            coal_codes.push(body_out)
         } else {
             var full = coal_imps[ci].copy()
             full.push('\n')
