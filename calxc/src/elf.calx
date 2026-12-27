@@ -180,12 +180,47 @@ pub fn emit_elf64(img: CodeImage) -> List<u8> {
         }
     }
     var rdata: List<u8> = []
+    var n_used_s: usize = 0
+    for i in 0usize..img.strings.len() { if str_used[i] { n_used_s += 1 } }
+    var ht_cap: usize = 16
+    while ht_cap < n_used_s * 2 + 8 { ht_cap = ht_cap * 2 }
+    let ht_mask = ht_cap - 1
+    var ht_idx: List<i32> = [-1; ht_cap]
     var str_vaddrs: List<i64> = [0; img.strings.len()]
     for i in 0usize..img.strings.len() {
         if not str_used[i] { continue }
-        while (rdata.len() & 7) != 0 { rdata.push(0u8) }
-        str_vaddrs[i] = rdata_vaddr + i64.wrap(rdata.len())
         let slen = img.strings[i].len()
+        var h: i64 = (2166136261 ^ i64.wrap(slen)) * 16777619
+        let head_n: usize = if slen < 12 { slen } else { 12 }
+        for si in 0usize..head_n {
+            h = ((h ^ i64(img.strings[i].byte_at(si))) * 16777619) & 0x7FFFFFFF
+        }
+        if slen > 12 {
+            let tail_s = slen - 8
+            for si in tail_s..slen {
+                h = ((h ^ i64(img.strings[i].byte_at(si))) * 16777619) & 0x7FFFFFFF
+            }
+            h = ((h ^ i64(img.strings[i].byte_at(slen >> 1))) * 16777619) & 0x7FFFFFFF
+        }
+        var slot = usize.wrap(h) & ht_mask
+        var found_idx: i32 = -1
+        loop {
+            let cand = ht_idx[slot]
+            if cand < 0 { break }
+            let cu = usize.wrap(cand)
+            if img.strings[cu].len() == slen and img.strings[cu] == img.strings[i] {
+                found_idx = cand
+                break
+            }
+            slot = (slot + 1) & ht_mask
+        }
+        if found_idx >= 0 {
+            str_vaddrs[i] = str_vaddrs[usize.wrap(found_idx)]
+            continue
+        }
+        let cur_va = rdata_vaddr + i64.wrap(rdata.len())
+        str_vaddrs[i] = cur_va
+        ht_idx[slot] = i32.wrap(i)
         push_u64(mut rdata, i64.wrap(slen))
         for si in 0usize..slen { rdata.push(img.strings[i].byte_at(si)) }
         rdata.push(0u8)
