@@ -3,6 +3,8 @@
 // COFF short-import .lib archives, and COFF static .lib archives in memory with zero external tools.
 
 import x64.{CodeImage, Fixup}
+import std.env.{variable}
+import std.time.{Instant}
 
 fn __calxc_bytes_append(dst: mut List<u8>, src: List<u8>) {
     for i in 0usize..src.len() { dst.push(src[i]) }
@@ -289,6 +291,8 @@ fn patch_pe_fixups(pe: mut List<u8>, fixups: List<Fixup>, imp_slot_map: List<i64
 }
 
 pub fn emit_pe64(img: CodeImage) -> List<u8> {
+    let prof_pe = (variable("CALXC_PROFILE") ?? String()) == "1"
+    let pt0 = if prof_pe { unsafe { Instant.now() } } else { unsafe { Instant.now() } }
     let sec_align: i64 = 0x1000
     let file_align: i64 = 0x200
     let image_base: i64 = 0x140000000
@@ -394,20 +398,120 @@ pub fn emit_pe64(img: CodeImage) -> List<u8> {
     }
     let final_rdata_len = pack_pe_strings(mut rdata, str_start_off, img.strings, str_used, mut str_rvas, mut ht_idx, ht_mask, rdata_rva)
     unsafe { rdata.set_len(final_rdata_len) }
+    let pt1 = if prof_pe { unsafe { Instant.now() } } else { pt0 }
+
+    // Optional Win64 .pdata unwind table + PE Export Directory (emitted ONLY for `std.stacks` binaries!)
+    let has_pdata = img.rt_offs.len() > 130 and img.rt_offs[129] == 0x50444154
+    var pdata_buf: List<u8> = []
+    var edt_rva: i64 = 0
+    var edt_size: i64 = 0
+    if has_pdata {
+        let n_pd = usize.wrap(img.rt_offs[130])
+        var uw_keys: List<i64> = []
+        var uw_rvas: List<i64> = []
+        var pd_exps: List<PeExport> = []
+        for pi in 0usize..n_pd {
+            let base_i = 131 + pi * 4
+            let f_beg = img.rt_offs[base_i]
+            let f_end = img.rt_offs[base_i + 1]
+            let ukey = img.rt_offs[base_i + 2]
+            let nsid = usize.wrap(img.rt_offs[base_i + 3])
+            // Reuse or emit Win64 UNWIND_INFO in .rdata
+            var uw_rva: i64 = -1
+            for ui in 0usize..uw_keys.len() {
+                if uw_keys[ui] == ukey { uw_rva = uw_rvas[ui]; break }
+            }
+            if uw_rva < 0 {
+                while (rdata.len() & 3) != 0 { rdata.push(0u8) }
+                uw_rva = rdata_rva + i64.wrap(rdata.len())
+                uw_keys.push(ukey)
+                uw_rvas.push(uw_rva)
+                let n_sg = ukey & 7
+                let prolog_sz = (ukey >> 32) & 255
+                let rbp_push_end = (ukey >> 40) & 255
+                let n_codes = n_sg + 2
+                rdata.push(1u8)                  // Version=1, Flags=0
+                rdata.push(u8.wrap(prolog_sz))   // SizeOfProlog
+                rdata.push(u8.wrap(n_codes))     // CountOfCodes
+                rdata.push(5u8)                  // FrameRegister=RBP(5), FrameOffset=0
+                // Code 0: UWOP_SET_FPREG (op=3, info=0) at prolog_sz
+                rdata.push(u8.wrap(prolog_sz)); rdata.push(3u8)
+                // Code 1: UWOP_PUSH_NONVOL RBP(5) (op=0, info=5) at rbp_push_end
+                rdata.push(u8.wrap(rbp_push_end)); rdata.push(0x50u8)
+                // Codes 2..: saved_gprs in reverse push order
+                var cur_off = rbp_push_end - 1
+                var j = n_sg
+                while j > 0 {
+                    j -= 1
+                    let reg = (ukey >> (4 + j * 4)) & 15
+                    rdata.push(u8.wrap(cur_off))
+                    rdata.push(u8.wrap((reg << 4)))
+                    cur_off -= if reg >= 8 { 2 } else { 1 }
+                }
+                if (n_codes & 1) != 0 { push_u16(mut rdata, 0) }
+            }
+            push_u32(mut pdata_buf, text_rva + f_beg)
+            push_u32(mut pdata_buf, text_rva + f_end)
+            push_u32(mut pdata_buf, uw_rva)
+            if nsid < img.strings.len() and img.strings[nsid].len() > 0 {
+                pd_exps.push(PeExport { name: img.strings[nsid].copy(), code_off: f_beg })
+            }
+        }
+        // Emit Export Directory Table in .rdata so dbghelp.dll SymFromAddrW resolves function names!
+        let sorted_exps = sort_pe_exports(pd_exps)
+        let n_exp = i64.wrap(sorted_exps.len())
+        if n_exp > 0 {
+            while (rdata.len() & 3) != 0 { rdata.push(0u8) }
+            let edt_off = i64.wrap(rdata.len())
+            edt_rva = rdata_rva + edt_off
+            push_zeros(mut rdata, 40)
+            let eat_off = i64.wrap(rdata.len())
+            for i in 0usize..sorted_exps.len() { push_u32(mut rdata, text_rva + sorted_exps[i].code_off) }
+            let enpt_off = i64.wrap(rdata.len())
+            push_zeros(mut rdata, n_exp * 4)
+            let eot_off = i64.wrap(rdata.len())
+            for i in 0usize..sorted_exps.len() { push_u16(mut rdata, i64.wrap(i)) }
+            let mod_name_rva = rdata_rva + i64.wrap(rdata.len())
+            push_ascii(mut rdata, String("app.exe")); rdata.push(0u8)
+            for i in 0usize..sorted_exps.len() {
+                let nrva = rdata_rva + i64.wrap(rdata.len())
+                patch_u32(mut rdata, enpt_off + i64.wrap(i) * 4, nrva)
+                push_ascii(mut rdata, sorted_exps[i].name.copy()); rdata.push(0u8)
+            }
+            edt_size = i64.wrap(rdata.len()) - edt_off
+            patch_u32(mut rdata, edt_off + 12, mod_name_rva)
+            patch_u32(mut rdata, edt_off + 16, 1)
+            patch_u32(mut rdata, edt_off + 20, n_exp)
+            patch_u32(mut rdata, edt_off + 24, n_exp)
+            patch_u32(mut rdata, edt_off + 28, rdata_rva + eat_off)
+            patch_u32(mut rdata, edt_off + 32, rdata_rva + enpt_off)
+            patch_u32(mut rdata, edt_off + 36, rdata_rva + eot_off)
+        }
+    }
 
     let rdata_vsize: i64 = i64.wrap(rdata.len())
     let rdata_raw_sz: i64 = align_up(if rdata_vsize > 0 { rdata_vsize } else { 1 }, file_align)
     let rdata_raw_ptr: i64 = text_raw_ptr + text_raw_sz
 
-    // Section 3: .data (zero-initialized RW BSS: 0 bytes on disk, zero-filled by Windows loader!)
-    let data_rva: i64 = align_up(rdata_rva + (if rdata_vsize > 0 { rdata_vsize } else { 1 }), sec_align)
+    // Optional Section 3: .pdata (Win64 RUNTIME_FUNCTION array)
+    let pdata_rva: i64 = align_up(rdata_rva + (if rdata_vsize > 0 { rdata_vsize } else { 1 }), sec_align)
+    let pdata_vsize: i64 = i64.wrap(pdata_buf.len())
+    let pdata_raw_sz: i64 = if has_pdata { align_up(if pdata_vsize > 0 { pdata_vsize } else { 1 }, file_align) } else { 0 }
+    let pdata_raw_ptr: i64 = rdata_raw_ptr + rdata_raw_sz
+
+    // Last Section: .data (zero-initialized RW BSS: 0 bytes on disk, zero-filled by Windows loader!)
+    let data_rva: i64 = if has_pdata {
+        align_up(pdata_rva + (if pdata_vsize > 0 { pdata_vsize } else { 1 }), sec_align)
+    } else {
+        pdata_rva
+    }
     let data_vsize: i64 = img.data_size
     let data_uninit_sz: i64 = align_up(if data_vsize > 0 { data_vsize } else { 1 }, file_align)
 
     let size_of_image: i64 = align_up(data_rva + (if data_vsize > 0 { data_vsize } else { 1 }), sec_align)
 
     // --- Assemble Complete PE32+ File (single pre-sized allocation, ZERO img.code.copy()!) ---
-    let total_pe_sz = usize.wrap(rdata_raw_ptr + rdata_raw_sz)
+    let total_pe_sz = usize.wrap(pdata_raw_ptr + pdata_raw_sz)
     var pe: List<u8> = [0u8; total_pe_sz]
     unsafe { pe.set_len(0) }
 
@@ -420,19 +524,19 @@ pub fn emit_pe64(img: CodeImage) -> List<u8> {
     pe.push(b'P'); pe.push(b'E'); pe.push(0u8); pe.push(0u8)
 
     // 3. COFF File Header (20 bytes)
-    push_u16(mut pe, 0x8664)  // Machine: AMD64
-    push_u16(mut pe, 3)       // NumberOfSections
-    push_u32(mut pe, 0)       // TimeDateStamp (deterministic!)
-    push_u32(mut pe, 0)       // PointerToSymbolTable
-    push_u32(mut pe, 0)       // NumberOfSymbols
-    push_u16(mut pe, 240)     // SizeOfOptionalHeader (PE32+ = 240)
-    push_u16(mut pe, 0x0022)  // Characteristics: EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE
+    push_u16(mut pe, 0x8664)                  // Machine: AMD64
+    push_u16(mut pe, if has_pdata { 4 } else { 3 }) // NumberOfSections
+    push_u32(mut pe, 0)                       // TimeDateStamp (deterministic!)
+    push_u32(mut pe, 0)                       // PointerToSymbolTable
+    push_u32(mut pe, 0)                       // NumberOfSymbols
+    push_u16(mut pe, 240)                     // SizeOfOptionalHeader (PE32+ = 240)
+    push_u16(mut pe, 0x0022)                  // Characteristics: EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE
 
     // 4. Optional Header PE32+ (240 bytes)
     push_u16(mut pe, 0x020B)                  // Magic: PE32+
     pe.push(1u8); pe.push(0u8)                // LinkerVersion 1.0
     push_u32(mut pe, text_raw_sz)             // SizeOfCode
-    push_u32(mut pe, rdata_raw_sz)            // SizeOfInitializedData
+    push_u32(mut pe, rdata_raw_sz + pdata_raw_sz) // SizeOfInitializedData
     push_u32(mut pe, data_uninit_sz)          // SizeOfUninitializedData
     push_u32(mut pe, text_rva + img.entry_off)// AddressOfEntryPoint
     push_u32(mut pe, text_rva)                // BaseOfCode
@@ -456,13 +560,16 @@ pub fn emit_pe64(img: CodeImage) -> List<u8> {
     push_u32(mut pe, 16)                      // NumberOfRvaAndSizes
 
     // Data Directories (16 entries * 8 bytes = 128 bytes)
-    push_u32(mut pe, 0); push_u32(mut pe, 0)                 // 0: Export
+    push_u32(mut pe, edt_rva); push_u32(mut pe, edt_size)             // 0: Export
     push_u32(mut pe, rdata_rva + idt_off); push_u32(mut pe, idt_size) // 1: Import
-    for _ in 2..12 { push_u32(mut pe, 0); push_u32(mut pe, 0) }
+    push_u32(mut pe, 0); push_u32(mut pe, 0)                          // 2: Resource
+    push_u32(mut pe, if has_pdata { pdata_rva } else { 0 })           // 3: Exception (.pdata)
+    push_u32(mut pe, if has_pdata { pdata_vsize } else { 0 })
+    for _ in 4..12 { push_u32(mut pe, 0); push_u32(mut pe, 0) }
     push_u32(mut pe, rdata_rva + iat_off); push_u32(mut pe, iat_size) // 12: IAT
     for _ in 13..16 { push_u32(mut pe, 0); push_u32(mut pe, 0) }
 
-    // 5. Section Headers (3 * 40 bytes = 120 bytes)
+    // 5. Section Headers (3 or 4 * 40 bytes)
     // .text
     push_name8(mut pe, String(".text"))
     push_u32(mut pe, text_vsize)
@@ -479,6 +586,16 @@ pub fn emit_pe64(img: CodeImage) -> List<u8> {
     push_u32(mut pe, rdata_raw_ptr)
     push_zeros(mut pe, 12)
     push_u32(mut pe, 0x40000040) // INITIALIZED_DATA | READ
+    // Optional .pdata
+    if has_pdata {
+        push_name8(mut pe, String(".pdata"))
+        push_u32(mut pe, pdata_vsize)
+        push_u32(mut pe, pdata_rva)
+        push_u32(mut pe, pdata_raw_sz)
+        push_u32(mut pe, pdata_raw_ptr)
+        push_zeros(mut pe, 12)
+        push_u32(mut pe, 0x40000040) // INITIALIZED_DATA | READ
+    }
     // .data (BSS: zero bytes on disk)
     push_name8(mut pe, String(".data"))
     push_u32(mut pe, data_vsize)
@@ -492,13 +609,25 @@ pub fn emit_pe64(img: CodeImage) -> List<u8> {
     while i64.wrap(pe.len()) < headers_raw { pe.push(0u8) }
 
     // Write .text via fast ERMS bulk append & patch RIP-relative fixups in-place!
+    let pt2 = if prof_pe { unsafe { Instant.now() } } else { pt0 }
     __calxc_bytes_append(mut pe, img.code)
+    let pt3 = if prof_pe { unsafe { Instant.now() } } else { pt0 }
     patch_pe_fixups(mut pe, img.fixups, imp_slot_map, str_rvas, text_rva, text_raw_ptr, rdata_rva, iat_off, data_rva)
     while i64.wrap(pe.len()) < rdata_raw_ptr { pe.push(0u8) }
 
     // Write .rdata via fast ERMS bulk append + padding
     __calxc_bytes_append(mut pe, rdata)
-    while i64.wrap(pe.len()) < rdata_raw_ptr + rdata_raw_sz { pe.push(0u8) }
+    while i64.wrap(pe.len()) < pdata_raw_ptr { pe.push(0u8) }
+
+    // Optional .pdata
+    if has_pdata {
+        __calxc_bytes_append(mut pe, pdata_buf)
+        while i64.wrap(pe.len()) < pdata_raw_ptr + pdata_raw_sz { pe.push(0u8) }
+    }
+    if prof_pe {
+        let pt4 = unsafe { Instant.now() }
+        eprintln("  [prof:pe] rdata+str={pt1.secs_since(pt0) * 1000.0:.1}ms hdr={pt2.secs_since(pt1) * 1000.0:.1}ms copy={pt3.secs_since(pt2) * 1000.0:.1}ms patch+fin={pt4.secs_since(pt3) * 1000.0:.1}ms | fx={img.fixups.len()} strs={n_used_s}")
+    }
 
     return pe
 }

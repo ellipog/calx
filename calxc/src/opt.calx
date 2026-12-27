@@ -889,8 +889,8 @@ fn opt_tco_to_loop(f: mut IrFn, fn_idx: i64) -> bool {
 //   - Store is in block 0 (entry, dominates all blocks), OR
 //   - Alloca and its single Store are in the SAME block B (structured Calx `let` inside a loop/branch),
 //     and no Load of that Alloca appears before the Store in block B.
-fn opt_single_store_mem2reg_sc(f: mut IrFn, sc: mut OptScratch, n_sc: i32) {
-    if f.blocks.len() == 0 or n_sc == 0 { return }
+fn opt_single_store_mem2reg_sc(f: mut IrFn, sc: mut OptScratch, n_sc: i32) -> bool {
+    if f.blocks.len() == 0 or n_sc == 0 { return false }
     let n = f.insts.len()
     prep_i32(mut sc.alloca_blk, n, -2)
     prep_i32(mut sc.store_count, n, 0)
@@ -930,6 +930,7 @@ fn opt_single_store_mem2reg_sc(f: mut IrFn, sc: mut OptScratch, n_sc: i32) {
             }
         }
     }
+    var changed = false
     for bi in 0usize..f.blocks.len() {
         let blen = f.blocks[bi].insts.len()
         for ii in 0usize..blen {
@@ -947,12 +948,14 @@ fn opt_single_store_mem2reg_sc(f: mut IrFn, sc: mut OptScratch, n_sc: i32) {
                             f.insts[u].op = IrOp.Copy
                             f.insts[u].a = sv
                             f.insts[u].b = -1
+                            changed = true
                         }
                     }
                 }
             }
         }
     }
+    return changed
 }
 
 // Pass 1: Local Store-to-Load Forwarding (within each basic block, scalar allocas only).
@@ -4936,32 +4939,33 @@ fn inline_candidate_cost(callee: IrFn) -> i32 {
     return -1
 }
 
-fn opt_inline_small(m: mut IrModule, sc: mut OptScratch, only_loops: bool) -> List<bool> {
+fn opt_inline_small(m: mut IrModule, sc: mut OptScratch, only_loops: bool, run_pre_after: bool) -> List<bool> {
     let nf = m.fns.len()
     var touched: List<bool> = [false; nf]
-    var inl_cost: List<i32> = []
+    let large_mod = nf > 2000
+    let max_cand_insts: usize = if large_mod { 16 } else { 64 }
+    var inl_cost: List<i32> = [-1; nf]
     var any_inl = false
     for i in 0usize..nf {
+        if m.fns[i].blocks.len() != 1 or m.fns[i].insts.len() > max_cand_insts { continue }
         let c = inline_candidate_cost(m.fns[i])
-        inl_cost.push(c)
+        inl_cost[i] = c
         if c >= 0 { any_inl = true }
     }
     if not any_inl { return touched }
-    let large_mod = nf > 2000
     for fi in 0usize..nf {
-        if m.fns[fi].blocks.len() == 0 { continue }
-        var has_loop = not large_mod
-        if large_mod {
+        if m.fns[fi].blocks.len() == 0 or inl_cost[fi] >= 0 { continue }
+        var has_loop = nf <= 500
+        if not has_loop {
             for bi in 0usize..m.fns[fi].blocks.len() {
                 let bt = m.fns[fi].blocks[bi].tag
                 if bt == BLK_FOR_COND or bt == BLK_WHILE_COND { has_loop = true; break }
             }
-            if only_loops and not has_loop { continue }
+            if large_mod and only_loops and not has_loop { continue }
         }
-        // Mega-function & large-module code-size guard: keep full 26-inst inlining on all
-        // benchmarks/self-host and on hot loop functions in huge modules; avoid bloating
-        // 30k+ loop-free cold functions in giant multi-file codebases!
-        let max_cost: i32 = if m.fns[fi].insts.len() > 1500 { 4 } else if not has_loop and nf > 500 { 5 } else if large_mod { 10 } else { 26 }
+        // Mega-function & large-module code-size guard: exact parity with opt_worker_inline!
+        let max_cost: i32 = if m.fns[fi].insts.len() > 1500 { 1 } else if not has_loop { if nf > 500 { 1 } else { 2 } } else if nf > 500 { 4 } else { 26 }
+        var did_fn_inl = false
         for bi in 0usize..m.fns[fi].blocks.len() {
             let blen = m.fns[fi].blocks[bi].insts.len()
             var did_blk_inl = false
@@ -4974,7 +4978,7 @@ fn opt_inline_small(m: mut IrModule, sc: mut OptScratch, only_loops: bool) -> Li
                     if cidx != fi and cidx < nf and inl_cost[cidx] >= 0 and inl_cost[cidx] <= max_cost {
                         if not did_blk_inl {
                             did_blk_inl = true
-                            touched[fi] = true
+                            did_fn_inl = true
                             new_list = []
                             for pk in 0usize..ii { new_list.push(m.fns[fi].blocks[bi].insts[pk]) }
                         }
@@ -5051,6 +5055,12 @@ fn opt_inline_small(m: mut IrModule, sc: mut OptScratch, only_loops: bool) -> Li
                 if did_blk_inl { new_list.push(id) }
             }
             if did_blk_inl { m.fns[fi].blocks[bi].insts = new_list }
+        }
+        if did_fn_inl {
+            touched[fi] = true
+            if run_pre_after {
+                opt_fn_pre_pass(mut m.fns[fi], mut sc, large_mod)
+            }
         }
     }
     return touched
@@ -6142,40 +6152,70 @@ fn opt_fn_pre_pass(f: mut IrFn, sc: mut OptScratch, large_mod: bool) {
     if f.insts.len() <= 1 { return }
     let n_sc = find_scalar_allocas_into(f, mut sc.scalars)
     if n_sc > 0 {
-        opt_single_store_mem2reg_sc(mut f, mut sc, n_sc)
+        _ = opt_single_store_mem2reg_sc(mut f, mut sc, n_sc)
         opt_store_load_fwd_sc(mut f, mut sc, n_sc)
         _ = opt_dse_sc(mut f, mut sc, n_sc)
     }
-    _ = opt_const_fold(mut f)
-    if f.insts.len() > 8 {
-        if not large_mod {
-            opt_local_cse(mut f, mut sc)
-        } else if f.blocks.len() > 2 and f.insts.len() <= 2048 {
-            var pre_loop = false
-            for bi in 0usize..f.blocks.len() {
-                let bt = f.blocks[bi].tag
-                if bt == BLK_FOR_COND or bt == BLK_WHILE_COND { pre_loop = true; break }
-            }
-            if pre_loop { opt_local_cse(mut f, mut sc) }
-        }
+    let cf_pre = opt_const_fold(mut f)
+    var cse_pre = false
+    if f.insts.len() > 8 and not large_mod {
+        opt_local_cse(mut f, mut sc)
+        cse_pre = true
     }
-    opt_dce_sc(mut f, mut sc, n_sc)
+    if not large_mod or n_sc > 0 or cf_pre or cse_pre {
+        opt_dce_sc(mut f, mut sc, n_sc)
+    }
 }
 
-fn opt_fn_post_pass(f: mut IrFn, fi: usize, jts: mut List<List<i32>>, der_copy_fns: List<u8>, sc: mut OptScratch, oob_sid: i64, large_mod: bool, run_pre: bool, use_scratch: bool) {
+fn opt_fn_post_pass(f: mut IrFn, fi: usize, jts: mut List<List<i32>>, der_copy_fns: List<u8>, sc: mut OptScratch, oob_sid: i64, large_mod: bool, compact_opt: bool, run_pre: bool, use_scratch: bool) {
     if f.insts.len() <= 1 { return }
-    var pre_merged = false
-    if large_mod and run_pre and f.blocks.len() > 1 {
-        _ = opt_merge_blocks_sc(mut f, jts, mut sc)
-        if f.blocks.len() > 3 { _ = opt_thread_jumps_sc(mut f, mut jts, mut sc) }
-        pre_merged = true
-    }
-    if run_pre {
-        opt_fn_pre_pass(mut f, mut sc, large_mod)
-    }
-    // Cheap O(N) feature scan so non-loop / non-list / non-recursive functions skip 16 specialized passes!
     var has_for = false
     var has_while = false
+    for bi in 0usize..f.blocks.len() {
+        let bt = f.blocks[bi].tag
+        if bt == BLK_FOR_COND { has_for = true }
+        else if bt == BLK_WHILE_COND { has_while = true }
+    }
+    var pre_merged = false
+    let is_cold_lm = large_mod and not has_for and not has_while
+    if large_mod and run_pre and f.blocks.len() > 1 {
+        if (not is_cold_lm and f.blocks.len() > 2) or f.blocks.len() > 12 or has_for or has_while {
+            _ = opt_merge_blocks_sc(mut f, jts, mut sc)
+            if (not is_cold_lm and f.blocks.len() > 3) or f.blocks.len() > 14 { _ = opt_thread_jumps_sc(mut f, mut jts, mut sc) }
+            pre_merged = true
+        }
+    }
+    if run_pre {
+        if is_cold_lm and f.blocks.len() > 1 {
+            let n_sc_c = find_scalar_allocas_into(f, mut sc.scalars)
+            let m2r_c = if n_sc_c > 0 { opt_single_store_mem2reg_sc(mut f, mut sc, n_sc_c) } else { false }
+            let cf_c = if f.insts.len() > 48 { opt_const_fold(mut f) } else { false }
+            if m2r_c or cf_c {
+                opt_dce_sc(mut f, mut sc, n_sc_c)
+            }
+        } else {
+            opt_fn_pre_pass(mut f, mut sc, large_mod)
+        }
+    }
+    let fi64 = i64.wrap(fi)
+    // Fast early-exit for loop-free cold functions in large modules (avoids scanning 6M cold insts!)
+    if large_mod and not has_for and not has_while {
+        var has_self_c = false
+        let ni_c = f.insts.len()
+        if f.blocks.len() >= 2 and ni_c <= 512 {
+            for ii in 0usize..ni_c {
+                if ((f.insts[ii].c_ty & 1) != 0) { continue }
+                if match f.insts[ii].op { Call => f.insts[ii].imm == fi64, _ => false } {
+                    has_self_c = true
+                    break
+                }
+            }
+        }
+        if not has_self_c {
+            return
+        }
+    }
+    // Cheap O(N) feature scan so non-loop / non-list / non-recursive functions skip 16 specialized passes!
     var has_list_op = false
     var checked_list_ops: i32 = 0
     var has_self_call = false
@@ -6183,11 +6223,6 @@ fn opt_fn_post_pass(f: mut IrFn, fi: usize, jts: mut List<List<i32>>, der_copy_f
     var has_scalar_alloca = false
     var has_copy_op = false
     var has_jtbl = false
-    let fi64 = i64.wrap(fi)
-    for bi in 0usize..f.blocks.len() {
-        if f.blocks[bi].tag == BLK_FOR_COND { has_for = true }
-        else if f.blocks[bi].tag == BLK_WHILE_COND { has_while = true }
-    }
     for ii in 0usize..f.insts.len() {
         if ((f.insts[ii].c_ty & 1) != 0) { continue }
         let op = f.insts[ii].op
@@ -6226,7 +6261,7 @@ fn opt_fn_post_pass(f: mut IrFn, fi: usize, jts: mut List<List<i32>>, der_copy_f
         if opt_tco_to_loop(mut f, fi64) { did_tco_or_fp = true }
         if opt_tail_accum(mut f, fi64) { did_tco_or_fp = true }
     }
-    if has_for and not has_jtbl {
+    if has_for and not has_jtbl and (not large_mod or f.insts.len() <= 256) {
         if opt_loop_field_promote(mut f) { did_tco_or_fp = true }
     }
     if did_tco_or_fp {
@@ -6235,41 +6270,41 @@ fn opt_fn_post_pass(f: mut IrFn, fi: usize, jts: mut List<List<i32>>, der_copy_f
         opt_store_load_fwd_sc(mut f, mut sc, n_sc1)
         _ = opt_const_fold(mut f)
     }
-    if has_checked_list_op and (has_for or has_while) and not has_jtbl {
+    if has_checked_list_op and (has_for or has_while) and not has_jtbl and (not large_mod or f.insts.len() <= 512) {
         if use_scratch { __calxc_scratch_begin() }
         opt_loop_bce(mut f)
         if use_scratch { __calxc_scratch_end() }
     }
-    if has_for and not has_jtbl {
+    if has_for and not has_jtbl and not large_mod {
         opt_vectorize_loops(mut f)
-        if not large_mod {
+        if not compact_opt {
             opt_unroll_small_for(mut f)
             opt_prune_unreachable(mut f, jts)
             opt_unswitch_for_unroll(mut f)
         }
     }
-    if has_for and has_checked_list_op and not has_jtbl { opt_mask_loop_bce(mut f, oob_sid) }
-    if has_for and not has_jtbl and not large_mod {
+    if has_for and has_checked_list_op and not has_jtbl and not large_mod { opt_mask_loop_bce(mut f, oob_sid) }
+    if has_for and not has_jtbl and not compact_opt {
         opt_vectorize_loops(mut f)
         opt_unroll_2x_hot_for(mut f)
     }
-    if has_while and has_checked_list_op and not has_jtbl { opt_while_unswitch_bce(mut f) }
-    if has_for and has_checked_list_op and not has_jtbl { opt_for_monotone_bce(mut f) }
-    if has_while and has_checked_list_op and not has_jtbl {
+    if has_while and has_checked_list_op and not has_jtbl and not large_mod { opt_while_unswitch_bce(mut f) }
+    if has_for and has_checked_list_op and not has_jtbl and not large_mod { opt_for_monotone_bce(mut f) }
+    if has_while and has_checked_list_op and not has_jtbl and not large_mod {
         opt_fifo_queue_bce(mut f)
         opt_bitfield_grid_bce(mut f)
     }
-    if checked_list_ops >= 2 and (not large_mod or ((has_for or has_while) and f.insts.len() <= 4096)) {
+    if checked_list_ops >= 2 and not large_mod {
         if use_scratch { __calxc_scratch_begin() }
         opt_dom_bce(mut f, jts)
         if use_scratch { __calxc_scratch_end() }
     }
-    if (has_for or has_while) and has_list_op and not has_jtbl {
+    if (has_for or has_while) and has_list_op and not has_jtbl and (not large_mod or f.insts.len() <= 512) {
         if use_scratch { __calxc_scratch_begin() }
         opt_hoist_list_data(mut f)
         if use_scratch { __calxc_scratch_end() }
     }
-    if has_while and not has_jtbl and not large_mod {
+    if has_while and not has_jtbl and not compact_opt {
         opt_unroll_shift_while(mut f)
         opt_peel_break_while(mut f)
     }
@@ -6279,7 +6314,7 @@ fn opt_fn_post_pass(f: mut IrFn, fi: usize, jts: mut List<List<i32>>, der_copy_f
         merged1 = opt_merge_blocks_sc(mut f, jts, mut sc)
     }
     let ran_step3 = if large_mod { did_tco_or_fp or merged1 } else { has_for or has_while or has_self_call or has_checked_list_op or merged1 }
-    let do_dse = has_store and (not large_mod or ran_step3 or (not run_pre and (has_for or has_while)))
+    let do_dse = has_store and (not large_mod or ran_step3)
     var n_sc2: i32 = if has_scalar_alloca { -1 } else { 0 }
     if has_scalar_alloca and (ran_step3 or do_dse) {
         n_sc2 = find_scalar_allocas_into(f, mut sc.scalars)
@@ -6295,7 +6330,7 @@ fn opt_fn_post_pass(f: mut IrFn, fi: usize, jts: mut List<List<i32>>, der_copy_f
         _ = opt_const_fold(mut f)
     }
     var did_copy_elide = false
-    if has_copy_op and (not large_mod or has_for or has_while or f.insts.len() <= 2048) {
+    if has_copy_op and (not large_mod or f.insts.len() <= 256) {
         did_copy_elide = opt_copy_elision(mut f, der_copy_fns, mut sc)
         n_sc2 = -1 // opt_copy_elision reused sc.scalars
     }
@@ -6303,14 +6338,14 @@ fn opt_fn_post_pass(f: mut IrFn, fi: usize, jts: mut List<List<i32>>, der_copy_f
         if n_sc2 < 0 { n_sc2 = find_scalar_allocas_into(f, mut sc.scalars) }
         opt_dce_sc(mut f, mut sc, n_sc2)
     }
-    if has_for { opt_reassoc_add_tree(mut f) }
+    if has_for and not large_mod { opt_reassoc_add_tree(mut f) }
     // Preserve strict IEEE-754 double rounding for `a * b + c` (required for bit-exact std.java.math / FDLIBM);
     // hardware FMA3 (`IrOp.FMulAdd`) is still used whenever explicitly lowered from `.mul_add(b, c)`.
     var threaded = false
     if f.blocks.len() > 2 and (not pre_merged or did_tco_or_fp or has_for or has_while or merged1) {
         threaded = opt_thread_jumps_sc(mut f, mut jts, mut sc)
     }
-    if not large_mod and (has_for or has_while or has_self_call) and not has_jtbl { opt_rotate_loops(mut f) }
+    if not compact_opt and (has_for or has_while or has_self_call) and not has_jtbl { opt_rotate_loops(mut f) }
     let need_post_cfg = if large_mod { did_tco_or_fp or threaded } else { has_for or has_while or has_self_call or threaded }
     if need_post_cfg and f.blocks.len() > 1 {
         _ = opt_merge_blocks_sc(mut f, jts, mut sc)
@@ -6319,12 +6354,12 @@ fn opt_fn_post_pass(f: mut IrFn, fi: usize, jts: mut List<List<i32>>, der_copy_f
         if use_scratch { __calxc_scratch_end() }
         opt_dce(mut f, mut sc)
     }
-    if (has_for or has_while) and not has_jtbl and f.blocks.len() >= 4 and (not large_mod or f.insts.len() <= 4096) {
+    if not large_mod and (has_for or has_while) and not has_jtbl and f.blocks.len() >= 4 {
         if use_scratch { __calxc_scratch_begin() }
         opt_sink_pure_across_blocks(mut f, jts)
         if use_scratch { __calxc_scratch_end() }
     }
-    if not large_mod or ((has_for or has_while) and f.insts.len() <= 4096) {
+    if not large_mod {
         opt_schedule_pressure(mut f, mut sc)
     }
 }
@@ -6466,7 +6501,7 @@ fn opt_worker_inline(ctx: mut OptParCtx) {
         if end > nf { end = nf }
         var fi = start
         while fi < end {
-            if ctx.m.fns[fi].blocks.len() == 0 or ctx.inl_cost[fi] >= 0 {
+            if ctx.m.fns[fi].blocks.len() == 0 or ctx.inl_cost[fi] >= 0 or (large_mod and only_loops and ctx.m.fns[fi].blocks.len() <= 1) {
                 fi += 1
                 continue
             }
@@ -6481,7 +6516,7 @@ fn opt_worker_inline(ctx: mut OptParCtx) {
                     continue
                 }
             }
-            let max_cost: i32 = if ctx.m.fns[fi].insts.len() > 1500 { 2 } else if not has_loop { if large_mod { 2 } else { 4 } } else if large_mod { 8 } else if nf > 500 { 12 } else { 26 }
+            let max_cost: i32 = if ctx.m.fns[fi].insts.len() > 1500 { 1 } else if not has_loop { if nf > 500 { 1 } else { 2 } } else if nf > 500 { 4 } else { 26 }
             var did_fn_inl = false
             for bi in 0usize..ctx.m.fns[fi].blocks.len() {
                 let blen = ctx.m.fns[fi].blocks[bi].insts.len()
@@ -6588,7 +6623,7 @@ fn opt_inline_small_par(m: IrModule, n_jobs: i32, only_loops: bool, run_pre_afte
     let nf = m.fns.len()
     let touched: List<bool> = [false; nf]
     let large_mod = nf > 2000
-    let max_cand_insts: usize = if large_mod { 24 } else { 64 }
+    let max_cand_insts: usize = if large_mod { 16 } else { 64 }
     var inl_cost: List<i32> = [-1; nf]
     var any_inl = false
     for i in 0usize..nf {
@@ -6666,7 +6701,7 @@ fn opt_worker_post(ctx: mut OptParCtx) {
             let idx = usize.wrap(g)
             let fi = if has_ord { ctx.order[idx] } else { idx }
             let run_pre = (fi < tlen and ctx.touched[fi]) or (ctx.large_mod and ctx.m.fns[fi].blocks.len() > 1)
-            opt_fn_post_pass(mut ctx.m.fns[fi], fi, mut ctx.m.jump_tables, ctx.der_copy_fns, mut sc, ctx.oob_sid, ctx.large_mod, run_pre, true)
+            opt_fn_post_pass(mut ctx.m.fns[fi], fi, mut ctx.m.jump_tables, ctx.der_copy_fns, mut sc, ctx.oob_sid, ctx.large_mod, nf > 500, run_pre, true)
         }
     }
     // Phase 2: chunked work-stealing over remaining functions
@@ -6681,8 +6716,13 @@ fn opt_worker_post(ctx: mut OptParCtx) {
         var idx = start
         while idx < end {
             let fi = if has_ord { ctx.order[idx] } else { idx }
-            let run_pre = (fi < tlen and ctx.touched[fi]) or (ctx.large_mod and ctx.m.fns[fi].blocks.len() > 1)
-            opt_fn_post_pass(mut ctx.m.fns[fi], fi, mut ctx.m.jump_tables, ctx.der_copy_fns, mut sc, ctx.oob_sid, ctx.large_mod, run_pre, true)
+            let is_t = fi < tlen and ctx.touched[fi]
+            if ctx.large_mod and not is_t and ctx.m.fns[fi].blocks.len() <= 1 {
+                idx += 1
+                continue
+            }
+            let run_pre = is_t or (ctx.large_mod and ctx.m.fns[fi].blocks.len() > 1)
+            opt_fn_post_pass(mut ctx.m.fns[fi], fi, mut ctx.m.jump_tables, ctx.der_copy_fns, mut sc, ctx.oob_sid, ctx.large_mod, nf > 500, run_pre, true)
             idx += 1
         }
     }
@@ -6699,6 +6739,9 @@ pub fn optimize_module(m: mut IrModule) {
         opt_prune_dead_fns_par(mut m, n_jobs)
     } else {
         opt_prune_dead_fns(mut m)
+    }
+    if nf <= 2000 {
+        opt_fold_const_str_concat(mut m)
     }
     let pt1 = if prof { unsafe { Instant.now() } } else { pt0 }
     let large_mod = nf > 2000
@@ -6740,7 +6783,9 @@ pub fn optimize_module(m: mut IrModule) {
         }
     } else {
         for i in 0usize..nf {
-            opt_fn_pre_pass(mut m.fns[i], mut sc, large_mod)
+            if not large_mod or m.fns[i].blocks.len() == 1 {
+                opt_fn_pre_pass(mut m.fns[i], mut sc, large_mod)
+            }
         }
     }
     let pt2 = if prof { unsafe { Instant.now() } } else { pt0 }
@@ -6759,21 +6804,14 @@ pub fn optimize_module(m: mut IrModule) {
             }
         }
     } else {
-        let touched1 = opt_inline_small(mut m, mut sc, large_mod)
-        for i in 0usize..nf {
-            if not touched1[i] { continue }
-            opt_fn_pre_pass(mut m.fns[i], mut sc, large_mod)
-        }
+        let t1 = opt_inline_small(mut m, mut sc, large_mod, not large_mod)
+        if large_mod { touched2 = t1 }
         if not compact_opt {
-            let t2 = opt_inline_small(mut m, mut sc, false)
+            let t2 = opt_inline_small(mut m, mut sc, false, true)
             var any_t2 = false
-            for i in 0usize..nf {
-                if not t2[i] { continue }
-                any_t2 = true
-                opt_fn_pre_pass(mut m.fns[i], mut sc, large_mod)
-            }
+            for i in 0usize..t2.len() { if t2[i] { any_t2 = true; break } }
             if any_t2 {
-                touched2 = opt_inline_small(mut m, mut sc, false)
+                touched2 = opt_inline_small(mut m, mut sc, false, false)
             }
         }
     }
@@ -6809,7 +6847,7 @@ pub fn optimize_module(m: mut IrModule) {
             for fi in 0usize..nf { let ni = m.fns[fi].insts.len(); if ni >= 400 and ni < 1500 { post_ord.push(fi) } }
             for fi in 0usize..nf { if m.fns[fi].insts.len() < 400 { post_ord.push(fi) } }
         }
-        let ch3: i64 = if nf >= 2048 { 16 } else { 8 }
+        let ch3: i64 = if nf >= 2048 { 32 } else { 8 }
         let max_w3 = i32.wrap((nf + usize.wrap(ch3) - 1) / usize.wrap(ch3))
         let w3 = if n_jobs < max_w3 { n_jobs } else { max_w3 }
         var ctx3 = OptParCtx {
@@ -6840,8 +6878,8 @@ pub fn optimize_module(m: mut IrModule) {
         }
     } else {
         for i in 0usize..nf {
-            let run_pre = i < touched2.len() and touched2[i]
-            opt_fn_post_pass(mut m.fns[i], i, mut m.jump_tables, der_copy_fns, mut sc, oob_sid, large_mod, run_pre, true)
+            let run_pre = (i < touched2.len() and touched2[i]) or (large_mod and m.fns[i].blocks.len() > 1)
+            opt_fn_post_pass(mut m.fns[i], i, mut m.jump_tables, der_copy_fns, mut sc, oob_sid, large_mod, compact_opt, run_pre, true)
         }
         __calxc_scratch_free()
     }
@@ -6851,6 +6889,54 @@ pub fn optimize_module(m: mut IrModule) {
     }
     if not large_mod {
         opt_prune_dead_strings(mut m)
+    }
+}
+
+// Constant-fold StrConcat(ConstStr(a), ConstStr(b)) -> ConstStr(intern_str(a + b))!
+// Eliminates runtime StrConcat/RT_ALLOC for `println("literal")` (keeps hello.exe <= 1,536 B & shrinks Calcite!).
+fn opt_fold_const_str_concat(m: mut IrModule) {
+    let nf = m.fns.len()
+    let n_str = m.strings.len()
+    if n_str == 0 { return }
+    for fi in 0usize..nf {
+        let ni = m.fns[fi].insts.len()
+        if ni == 0 { continue }
+        for ii in 0usize..ni {
+            if (m.fns[fi].insts[ii].c_ty & 1) != 0 { continue }
+            if match m.fns[fi].insts[ii].op { StrConcat => true, _ => false } {
+                var a = m.fns[fi].insts[ii].a
+                var b = m.fns[fi].insts[ii].b
+                var lm: i32 = 0
+                while a >= 0 and lm < 16 and match m.fns[fi].insts[usize.wrap(a)].op { Copy => true, _ => false } {
+                    a = m.fns[fi].insts[usize.wrap(a)].a; lm += 1
+                }
+                lm = 0
+                while b >= 0 and lm < 16 and match m.fns[fi].insts[usize.wrap(b)].op { Copy => true, _ => false } {
+                    b = m.fns[fi].insts[usize.wrap(b)].a; lm += 1
+                }
+                if a >= 0 and b >= 0 {
+                    let au = usize.wrap(a)
+                    let bu = usize.wrap(b)
+                    if match m.fns[fi].insts[au].op { ConstStr => true, _ => false } and match m.fns[fi].insts[bu].op { ConstStr => true, _ => false } {
+                        let sa_id = usize.wrap(m.fns[fi].insts[au].imm)
+                        let sb_id = usize.wrap(m.fns[fi].insts[bu].imm)
+                        if sa_id < m.strings.len() and sb_id < m.strings.len() {
+                            let la = m.strings[sa_id].len()
+                            let lb = m.strings[sb_id].len()
+                            if la + lb <= 256 {
+                                var combined = m.strings[sa_id].copy()
+                                combined.push_str(m.strings[sb_id].copy())
+                                let nsid = intern_str(mut m, combined)
+                                m.fns[fi].insts[ii].op = IrOp.ConstStr
+                                m.fns[fi].insts[ii].a = -1
+                                m.fns[fi].insts[ii].b = -1
+                                m.fns[fi].insts[ii].imm = i64(nsid)
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
