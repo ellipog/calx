@@ -964,7 +964,8 @@ fn opt_single_store_mem2reg_sc(f: mut IrFn, sc: mut OptScratch, n_sc: i32) -> i3
                     let prev = sc.store_count[slu]
                     sc.store_count[slu] = prev + 1
                     if prev == 0 {
-                        sc.store_val[slu] = resolve(f, ins.b)
+                        let ib_m = ins.b
+                        sc.store_val[slu] = if ib_m >= 0 and match __calxc_borrow_inst(f.insts, usize.wrap(ib_m)).op { Copy => true, _ => false } { resolve(f, ib_m) } else { ib_m }
                         sc.store_blk[slu] = bi32
                         sc.store_inst[slu] = i32.wrap(u)
                     } else if prev == 1 {
@@ -1082,23 +1083,36 @@ fn opt_const_fold(f: mut IrFn) -> bool {
                 continue
             }
             let raw_a = ins_cf.a
-            if raw_a >= 0 and match __calxc_borrow_inst(f.insts, usize.wrap(raw_a)).op { Copy => true, _ => false } { f.insts[id].a = resolve(f, raw_a) }
+            var ins_a = raw_a
+            if raw_a >= 0 and match __calxc_borrow_inst(f.insts, usize.wrap(raw_a)).op { Copy => true, _ => false } {
+                ins_a = resolve(f, raw_a)
+                f.insts[id].a = ins_a
+            }
             let raw_b = ins_cf.b
-            if raw_b >= 0 and match __calxc_borrow_inst(f.insts, usize.wrap(raw_b)).op { Copy => true, _ => false } { f.insts[id].b = resolve(f, raw_b) }
+            var ins_b = raw_b
+            if raw_b >= 0 and match __calxc_borrow_inst(f.insts, usize.wrap(raw_b)).op { Copy => true, _ => false } {
+                ins_b = resolve(f, raw_b)
+                f.insts[id].b = ins_b
+            }
             let cc0 = i32.wrap(ins_cf.c_ty >> 32)
-            if cc0 >= 0 and match __calxc_borrow_inst(f.insts, usize.wrap(cc0)).op { Copy => true, _ => false } { let cc1 = resolve(f, cc0); f.insts[id].c_ty = (i64(cc1) << 32) | (f.insts[id].c_ty & 15) }
+            if cc0 >= 0 and match __calxc_borrow_inst(f.insts, usize.wrap(cc0)).op { Copy => true, _ => false } {
+                let cc1 = resolve(f, cc0)
+                f.insts[id].c_ty = (i64(cc1) << 32) | (f.insts[id].c_ty & 15)
+            }
             if match op { Call | CallIndirect | PtrStoreIdx8Checked => true, _ => false } {
-                for ai in 0usize..f.insts[id].args.len() {
-                    let raw_av = f.insts[id].args[ai]
+                for ai in 0usize..ins_cf.args.len() {
+                    let raw_av = ins_cf.args[ai]
                     if raw_av >= 0 and match __calxc_borrow_inst(f.insts, usize.wrap(raw_av)).op { Copy => true, _ => false } {
                         f.insts[id].args[ai] = resolve(f, raw_av)
                     }
                 }
+                if inserted { new_insts.push(raw_id) }
+                continue
             }
-            let ins_cf2 = __calxc_borrow_inst(f.insts, id)
-            let ins_a = ins_cf2.a
-            let ins_b = ins_cf2.b
-            if ins_a < 0 {
+            if ins_a < 0 or not match op {
+                Neg | Not | BitNot | CondBr | Add | Sub | Mul | SDiv | SRem | UDiv | URem | And | Or | Xor | Shl | Shr | UShr | CmpEq | CmpNe | CmpLt | CmpLe | CmpGt | CmpGe | UCmpLt | UCmpLe | UCmpGt | UCmpGe | FAdd | FSub | FMul | FDiv => true,
+                _ => false,
+            } {
                 if inserted { new_insts.push(raw_id) }
                 continue
             }
@@ -1197,8 +1211,9 @@ fn opt_const_fold(f: mut IrFn) -> bool {
                 continue
             }
             let bu = usize.wrap(ins_b)
-            let ib_op = f.insts[bu].op
-            let ib_imm = f.insts[bu].imm
+            let ib_b = __calxc_borrow_inst(f.insts, bu)
+            let ib_op = ib_b.op
+            let ib_imm = ib_b.imm
             let b_const = match ib_op { ConstInt => true, _ => false }
 
             // Same-operand identities (x - x = 0, x ^ x = 0, x == x = 1, x != x = 0, x & x = x, x | x = x)
@@ -5392,17 +5407,19 @@ fn opt_dce_sc(f: mut IrFn, sc: mut OptScratch, n_sc: i32) {
     var killed_any_st = false
     if has_sc and n_loaded_sc < n_sc {
         for bi in 0usize..f.blocks.len() {
-            let blen = f.blocks[bi].insts.len()
+            let blk_d2 = __calxc_borrow_blk(f.blocks, bi).insts
+            let blen = blk_d2.len()
             for ii in 0usize..blen {
-                let id = usize.wrap(f.blocks[bi].insts[ii])
-                if ((f.insts[id].c_ty & 1) != 0) { continue }
-                if match f.insts[id].op { Store => true, _ => false } {
-                    let ia = f.insts[id].a
+                let id = usize.wrap(blk_d2[ii])
+                let ins_d2 = __calxc_borrow_inst(f.insts, id)
+                if ((ins_d2.c_ty & 1) != 0) { continue }
+                if match ins_d2.op { Store => true, _ => false } {
+                    let ia = ins_d2.a
                     if ia >= 0 and usize.wrap(ia) < n and sc.scalars[usize.wrap(ia)] != 0u8 and sc.loaded_slots[usize.wrap(ia)] == 0u8 {
-                        f.insts[id].c_ty = f.insts[id].c_ty | 1
+                        f.insts[id].c_ty = ins_d2.c_ty | 1
                         killed_any_st = true
                         sc.store_count[usize.wrap(ia)] -= 1
-                        let ib = f.insts[id].b
+                        let ib = ins_d2.b
                         if ib >= 0 and usize.wrap(ib) < n { sc.store_count[usize.wrap(ib)] -= 1 }
                     }
                 }
@@ -5411,15 +5428,17 @@ fn opt_dce_sc(f: mut IrFn, sc: mut OptScratch, n_sc: i32) {
     }
     sc.store_blk.clear()
     for bi in 0usize..f.blocks.len() {
-        let blen = f.blocks[bi].insts.len()
+        let blk_d3 = __calxc_borrow_blk(f.blocks, bi).insts
+        let blen = blk_d3.len()
         for ii in 0usize..blen {
-            let raw_id = f.blocks[bi].insts[ii]
+            let raw_id = blk_d3[ii]
             let id = usize.wrap(raw_id)
-            if ((f.insts[id].c_ty & 1) != 0) { continue }
             if sc.store_count[id] == 0 {
-                let op = f.insts[id].op
+                let ins_d3 = __calxc_borrow_inst(f.insts, id)
+                if ((ins_d3.c_ty & 1) != 0) { continue }
+                let op = ins_d3.op
                 if is_pure(op) or match op { Alloca => true, _ => false } {
-                    f.insts[id].c_ty = f.insts[id].c_ty | 1
+                    f.insts[id].c_ty = ins_d3.c_ty | 1
                     sc.store_blk.push(raw_id)
                 }
             }
@@ -5775,6 +5794,329 @@ fn opt_thread_jumps_sc(f: mut IrFn, jts: mut List<List<i32>>, sc: mut OptScratch
         }
     }
     return changed
+}
+
+// Pass 6b2: Short-Circuit Boolean Merge Elimination (`opt_simplify_bool_merge`).
+// Eliminates `Alloca(s) + Store(s, lv) + CondBr(lv, rhs, m) / rhs: Store(s, rv); Br(m) / m: r = Load(s); [Not(r);] CondBr(r, T, F)`
+// chains (every `if a and b and c`, `if a or b`, `while a and b`!), unlocking direct `FUSE_CONDBR_CMP` and saving 20-30B + 1 stack slot per op!
+fn opt_simplify_bool_merge(f: mut IrFn, jts: mut List<List<i32>>, sc: mut OptScratch) -> bool {
+    let n_blks = f.blocks.len()
+    let n_insts = f.insts.len()
+    if n_blks < 3 or n_insts < 6 { return false }
+    // Quick O(B) pre-check: exit with 0 allocations if no block looks like `[Load(scalar); [Not;] CondBr]`!
+    var any_cand = false
+    var has_empty_br = false
+    for bi in 1usize..n_blks {
+        let bl = __calxc_borrow_blk(f.blocks, bi).insts
+        let blen = bl.len()
+        if blen == 0 { continue }
+        var lcnt: i32 = 0
+        var first_ld: i32 = -1
+        var last_op_cb = false
+        var last_op_br = false
+        for ii in 0usize..blen {
+            let u = usize.wrap(bl[ii])
+            let ins_c = __calxc_borrow_inst(f.insts, u)
+            if ((ins_c.c_ty & 1) != 0) { continue }
+            let op = ins_c.op
+            if match op { Nop | Copy | ConstInt | ConstF64 | Alloca | Param => true, _ => false } { continue }
+            if lcnt == 0 and match op { Load => ins_c.imm == 0, _ => false } {
+                let sa = resolve(f, ins_c.a)
+                if sa >= 0 and usize.wrap(sa) < sc.scalars.len() and sc.scalars[usize.wrap(sa)] != 0u8 {
+                    first_ld = i32.wrap(u)
+                }
+            }
+            last_op_cb = match op { CondBr => true, _ => false }
+            last_op_br = match op { Br => true, _ => false }
+            lcnt += 1
+            if lcnt > 3 { break }
+        }
+        if lcnt == 1 and last_op_br { has_empty_br = true }
+        if first_ld >= 0 and last_op_cb and (lcnt == 2 or lcnt == 3) { any_cand = true }
+    }
+    if not any_cand { return false }
+    if has_empty_br {
+        _ = opt_thread_jumps_sc(mut f, mut jts, mut sc)
+    }
+    __calxc_scratch_begin()
+    // Build O(N) use_count + alloca_touch + predecessor adjacency list (`pred_head` / `pred_blk` / `pred_nxt`)
+    var use_cnt: List<i32> = [0; n_insts]
+    var pred_cnt: List<i32> = [0; n_blks]
+    var has_jt_pred: List<u8> = [0u8; n_blks]
+    var pred_head: List<i32> = [-1; n_blks]
+    var pred_blk: List<i32> = []
+    var pred_nxt: List<i32> = []
+    for bi in 0usize..n_blks {
+        let bl = __calxc_borrow_blk(f.blocks, bi).insts
+        let blen = bl.len()
+        if blen == 0 { continue }
+        let bi32 = i32.wrap(bi)
+        for ii in 0usize..blen {
+            let u = usize.wrap(bl[ii])
+            let ins_u = __calxc_borrow_inst(f.insts, u)
+            if ((ins_u.c_ty & 1) != 0) { continue }
+            let op = ins_u.op
+            if ins_u.a >= 0 {
+                let ra = resolve(f, ins_u.a)
+                if ra >= 0 and usize.wrap(ra) < n_insts { use_cnt[usize.wrap(ra)] += 1 }
+            }
+            if ins_u.b >= 0 {
+                let rb = resolve(f, ins_u.b)
+                if rb >= 0 and usize.wrap(rb) < n_insts { use_cnt[usize.wrap(rb)] += 1 }
+            }
+            let c0 = i32.wrap(ins_u.c_ty >> 32)
+            if c0 >= 0 {
+                let rc = resolve(f, c0)
+                if rc >= 0 and usize.wrap(rc) < n_insts { use_cnt[usize.wrap(rc)] += 1 }
+            }
+            if match op { Call | CallIndirect | PtrStoreIdx8Checked => true, _ => false } {
+                for ai in 0usize..ins_u.args.len() {
+                    let rav = resolve(f, ins_u.args[ai])
+                    if rav >= 0 and usize.wrap(rav) < n_insts { use_cnt[usize.wrap(rav)] += 1 }
+                }
+            }
+            if match op { Br => true, _ => false } {
+                let t = usize.wrap(ins_u.imm)
+                if t < n_blks {
+                    pred_cnt[t] += 1
+                    let ei = i32.wrap(pred_blk.len())
+                    pred_blk.push(bi32); pred_nxt.push(pred_head[t]); pred_head[t] = ei
+                }
+            } else if match op { CondBr => true, _ => false } {
+                let t1 = usize.wrap(ins_u.imm)
+                let t2 = usize.wrap(ins_u.imm2)
+                if t1 < n_blks {
+                    pred_cnt[t1] += 1
+                    let ei = i32.wrap(pred_blk.len())
+                    pred_blk.push(bi32); pred_nxt.push(pred_head[t1]); pred_head[t1] = ei
+                }
+                if t2 < n_blks {
+                    pred_cnt[t2] += 1
+                    if t2 != t1 {
+                        let ei = i32.wrap(pred_blk.len())
+                        pred_blk.push(bi32); pred_nxt.push(pred_head[t2]); pred_head[t2] = ei
+                    }
+                }
+            } else if match op { JumpTable => true, _ => false } {
+                let jti = usize.wrap(ins_u.imm2)
+                for k in 0usize..jts[jti].len() {
+                    let tj = usize.wrap(jts[jti][k])
+                    if tj < n_blks { pred_cnt[tj] += 1; has_jt_pred[tj] = 1u8 }
+                }
+            }
+        }
+    }
+    var changed_any = false
+    var round: i32 = 0
+    while round < 4 {
+        round += 1
+        var round_changed = false
+        var bi = n_blks
+        while bi > 1 {
+            bi -= 1
+            if has_jt_pred[bi] != 0u8 or pred_cnt[bi] <= 0 { continue }
+            let bl = __calxc_borrow_blk(f.blocks, bi).insts
+            let blen = bl.len()
+            if blen == 0 { continue }
+            var ld_u: i32 = -1
+            var nt_u: i32 = -1
+            var cb_u: i32 = -1
+            var ok_m = true
+            for ii in 0usize..blen {
+                let u = usize.wrap(bl[ii])
+                let ins_m = __calxc_borrow_inst(f.insts, u)
+                if ((ins_m.c_ty & 1) != 0) { continue }
+                let op = ins_m.op
+                if match op { Nop | Copy | ConstInt | ConstF64 | Alloca | Param => true, _ => false } { continue }
+                if ld_u < 0 {
+                    if match op { Load => ins_m.imm == 0, _ => false } { ld_u = i32.wrap(u) }
+                    else { ok_m = false; break }
+                } else if cb_u < 0 and nt_u < 0 and match op { Not => true, _ => false } {
+                    nt_u = i32.wrap(u)
+                } else if cb_u < 0 and match op { CondBr => true, _ => false } {
+                    cb_u = i32.wrap(u)
+                } else {
+                    ok_m = false; break
+                }
+            }
+            if not ok_m or ld_u < 0 or cb_u < 0 { continue }
+            let ldu = usize.wrap(ld_u)
+            let cbu = usize.wrap(cb_u)
+            let s_id = resolve(f, f.insts[ldu].a)
+            if s_id < 0 or usize.wrap(s_id) >= sc.scalars.len() or sc.scalars[usize.wrap(s_id)] == 0u8 { continue }
+            let su = usize.wrap(s_id)
+            if use_cnt[ldu] != 1 { continue }
+            var eff_T = f.insts[cbu].imm
+            var eff_F = f.insts[cbu].imm2
+            if nt_u >= 0 {
+                let ntu = usize.wrap(nt_u)
+                if use_cnt[ntu] != 1 { continue }
+                if resolve(f, f.insts[ntu].a) != f.insts[ldu].id { continue }
+                if resolve(f, f.insts[cbu].a) != f.insts[ntu].id { continue }
+                let tmp_t = eff_T; eff_T = eff_F; eff_F = tmp_t
+            } else {
+                if resolve(f, f.insts[cbu].a) != f.insts[ldu].id { continue }
+            }
+            let bi64 = i64.wrap(bi)
+            if eff_T == bi64 or eff_F == bi64 { continue }
+            // Check every live predecessor of `bi`
+            var m_pblk: List<usize> = []
+            var m_kind: List<i32> = []
+            var m_stu: List<usize> = []
+            var m_termu: List<usize> = []
+            var m_val: List<i32> = []
+            var m_tgt: List<i64> = []
+            var matched_edges: i32 = 0
+            var all_preds_ok = true
+            var pe = pred_head[bi]
+            while pe >= 0 {
+                let pbi = usize.wrap(pred_blk[usize.wrap(pe)])
+                pe = pred_nxt[usize.wrap(pe)]
+                if pbi == bi { all_preds_ok = false; break }
+                var dup = false
+                for dk in 0usize..m_pblk.len() { if m_pblk[dk] == pbi { dup = true; break } }
+                if dup { continue }
+                let pbl = __calxc_borrow_blk(f.blocks, pbi).insts
+                let pblen = pbl.len()
+                if pblen == 0 { continue }
+                // Find terminator of pbi
+                var t_idx: i32 = -1
+                var pk = pblen
+                while pk > 0 {
+                    pk -= 1
+                    let ku = usize.wrap(pbl[pk])
+                    let kins = __calxc_borrow_inst(f.insts, ku)
+                    if ((kins.c_ty & 1) != 0) { continue }
+                    if match kins.op { Nop | Copy | ConstInt | ConstF64 | Alloca => true, _ => false } { continue }
+                    t_idx = i32.wrap(pk)
+                    break
+                }
+                if t_idx < 0 { continue }
+                let tu = usize.wrap(pbl[usize.wrap(t_idx)])
+                let top = f.insts[tu].op
+                var kind: i32 = 0
+                var edge_tgt: i64 = -1
+                if match top { Br => f.insts[tu].imm == bi64, _ => false } {
+                    kind = 1
+                } else if match top { CondBr => f.insts[tu].imm == bi64 or f.insts[tu].imm2 == bi64, _ => false } {
+                    if f.insts[tu].imm == bi64 and f.insts[tu].imm2 == bi64 { all_preds_ok = false; break }
+                    if f.insts[tu].imm2 == bi64 { kind = 2 } else { kind = 3 }
+                } else {
+                    continue
+                }
+                // Find last live non-trivial inst before terminator in pbi
+                var st_u: i32 = -1
+                var sk = usize.wrap(t_idx)
+                while sk > 0 {
+                    sk -= 1
+                    let ku = usize.wrap(pbl[sk])
+                    let kins = __calxc_borrow_inst(f.insts, ku)
+                    if ((kins.c_ty & 1) != 0) { continue }
+                    if match kins.op { Nop | Copy | ConstInt | ConstF64 | Alloca => true, _ => false } { continue }
+                    if match kins.op { Store => kins.imm == 0, _ => false } and resolve(f, kins.a) == s_id {
+                        st_u = i32.wrap(ku)
+                    }
+                    break
+                }
+                if st_u < 0 { all_preds_ok = false; break }
+                let stu = usize.wrap(st_u)
+                let sv_raw = f.insts[stu].b
+                let sv = resolve(f, sv_raw)
+                if sv < 0 { all_preds_ok = false; break }
+                if kind == 2 {
+                    let cv = resolve(f, f.insts[tu].a)
+                    if sv == cv { edge_tgt = eff_F }
+                    else if match f.insts[usize.wrap(sv)].op { ConstInt => true, _ => false } {
+                        edge_tgt = if f.insts[usize.wrap(sv)].imm != 0 { eff_T } else { eff_F }
+                    } else { all_preds_ok = false; break }
+                } else if kind == 3 {
+                    let cv = resolve(f, f.insts[tu].a)
+                    if sv == cv { edge_tgt = eff_T }
+                    else if match f.insts[usize.wrap(sv)].op { ConstInt => true, _ => false } {
+                        edge_tgt = if f.insts[usize.wrap(sv)].imm != 0 { eff_T } else { eff_F }
+                    } else { all_preds_ok = false; break }
+                }
+                m_pblk.push(pbi)
+                m_kind.push(kind)
+                m_stu.push(stu)
+                m_termu.push(tu)
+                m_val.push(sv_raw)
+                m_tgt.push(edge_tgt)
+                matched_edges += 1
+            }
+            if not all_preds_ok or matched_edges != pred_cnt[bi] or matched_edges != use_cnt[su] - 1 { continue }
+            // Apply sound rewrite!
+            for mi in 0usize..m_pblk.len() {
+                let pbi = m_pblk[mi]
+                let pbi32 = i32.wrap(pbi)
+                let mk = m_kind[mi]
+                let stu = m_stu[mi]
+                let tu = m_termu[mi]
+                let sv_raw = m_val[mi]
+                let sv_r = resolve(f, sv_raw)
+                f.insts[stu].c_ty = f.insts[stu].c_ty | 1
+                use_cnt[su] -= 1
+                if sv_r >= 0 and usize.wrap(sv_r) < n_insts { use_cnt[usize.wrap(sv_r)] -= 1 }
+                pred_cnt[bi] -= 1
+                if mk == 1 {
+                    if sv_r >= 0 and match f.insts[usize.wrap(sv_r)].op { ConstInt => true, _ => false } {
+                        let ntgt = if f.insts[usize.wrap(sv_r)].imm != 0 { eff_T } else { eff_F }
+                        f.insts[tu].imm = ntgt
+                        let ntu = usize.wrap(ntgt)
+                        if ntu < n_blks {
+                            pred_cnt[ntu] += 1
+                            let ei = i32.wrap(pred_blk.len())
+                            pred_blk.push(pbi32); pred_nxt.push(pred_head[ntu]); pred_head[ntu] = ei
+                        }
+                    } else {
+                        f.insts[tu].op = IrOp.CondBr
+                        f.insts[tu].a = sv_raw
+                        f.insts[tu].imm = eff_T
+                        f.insts[tu].imm2 = eff_F
+                        if sv_r >= 0 and usize.wrap(sv_r) < n_insts { use_cnt[usize.wrap(sv_r)] += 1 }
+                        let t1u = usize.wrap(eff_T)
+                        let t2u = usize.wrap(eff_F)
+                        if t1u < n_blks {
+                            pred_cnt[t1u] += 1
+                            let ei = i32.wrap(pred_blk.len())
+                            pred_blk.push(pbi32); pred_nxt.push(pred_head[t1u]); pred_head[t1u] = ei
+                        }
+                        if t2u < n_blks {
+                            pred_cnt[t2u] += 1
+                            if t2u != t1u {
+                                let ei = i32.wrap(pred_blk.len())
+                                pred_blk.push(pbi32); pred_nxt.push(pred_head[t2u]); pred_head[t2u] = ei
+                            }
+                        }
+                    }
+                } else {
+                    let ntgt = m_tgt[mi]
+                    if mk == 2 { f.insts[tu].imm2 = ntgt } else { f.insts[tu].imm = ntgt }
+                    let ntu = usize.wrap(ntgt)
+                    if ntu < n_blks {
+                        pred_cnt[ntu] += 1
+                        let ei = i32.wrap(pred_blk.len())
+                        pred_blk.push(pbi32); pred_nxt.push(pred_head[ntu]); pred_head[ntu] = ei
+                    }
+                }
+            }
+            // Kill merge block `bi` and dead alloca `su`
+            let t1_old = usize.wrap(f.insts[cbu].imm)
+            let t2_old = usize.wrap(f.insts[cbu].imm2)
+            if t1_old < n_blks { pred_cnt[t1_old] -= 1 }
+            if t2_old < n_blks { pred_cnt[t2_old] -= 1 }
+            f.insts[ldu].c_ty = f.insts[ldu].c_ty | 1
+            if nt_u >= 0 { f.insts[usize.wrap(nt_u)].c_ty = f.insts[usize.wrap(nt_u)].c_ty | 1 }
+            f.insts[cbu].c_ty = f.insts[cbu].c_ty | 1
+            f.insts[su].c_ty = f.insts[su].c_ty | 1
+            f.blocks[bi].insts.clear()
+            round_changed = true
+            changed_any = true
+        }
+        if not round_changed { break }
+    }
+    __calxc_scratch_end()
+    return changed_any
 }
 
 // Pass 6d: 2x Unroll rotated single-block stripe `while i <= limit` (`i += 4`) loops (e.g. xxh64 4-lane stripe -> 8-word 64B cache-line loop!).
@@ -6368,6 +6710,21 @@ fn opt_job_count() -> i32 {
             return val
         }
     }
+    if let np = variable("NUMBER_OF_PROCESSORS") {
+        var val: i32 = 0
+        var any_digit = false
+        for i in 0usize..np.len() {
+            let b = np.byte_at(i)
+            if b >= b'0' and b <= b'9' {
+                any_digit = true
+                if val < 1000 { val = val * 10 + i32(b - b'0') }
+            }
+        }
+        if any_digit and val >= 1 {
+            if val > 20 { return 20 }
+            return val
+        }
+    }
     return 12
 }
 
@@ -6390,11 +6747,12 @@ fn opt_sink_struct_init(f: mut IrFn) {
                 continue
             }
             let need_n = usize.wrap(ins_s.imm)
-            var set_pos: List<usize> = []
-            var set_ids: List<i32> = []
+            var sp0: usize = 0; var sp1: usize = 0; var sp2: usize = 0; var sp3: usize = 0
+            var si0: i32 = -1; var si1: i32 = -1; var si2: i32 = -1; var si3: i32 = -1
+            var n_set: usize = 0
             var j = p0 + 1
             let j_lim = if p0 + 48 < blen { p0 + 48 } else { blen }
-            while j < j_lim and set_pos.len() < need_n {
+            while j < j_lim and n_set < need_n {
                 let jid = blk_si[j]
                 let ju = usize.wrap(jid)
                 let ins_j = __calxc_borrow_inst(f.insts, ju)
@@ -6404,11 +6762,14 @@ fn opt_sink_struct_init(f: mut IrFn) {
                 let ja = ins_j.a
                 let jb = ins_j.b
                 let jc = i32.wrap(ins_j.c_ty >> 32)
-                if match jop { Store => ins_j.imm == 24 + i64.wrap(set_pos.len()) * 8, _ => false } and (ja == sid or resolve(f, ja) == sid) {
+                if match jop { Store => ins_j.imm == 24 + i64.wrap(n_set) * 8, _ => false } and (ja == sid or resolve(f, ja) == sid) {
                     let br = if jb >= 0 and match __calxc_borrow_inst(f.insts, usize.wrap(jb)).op { Copy => true, _ => false } { resolve(f, jb) } else { jb }
                     if br >= 0 and br != sid {
-                        set_pos.push(j)
-                        set_ids.push(jid)
+                        if n_set == 0 { sp0 = j; si0 = jid }
+                        else if n_set == 1 { sp1 = j; si1 = jid }
+                        else if n_set == 2 { sp2 = j; si2 = jid }
+                        else { sp3 = j; si3 = jid }
+                        n_set += 1
                         j += 1
                         continue
                     }
@@ -6417,9 +6778,12 @@ fn opt_sink_struct_init(f: mut IrFn) {
                 if match jop { ListSetUnchecked => ins_j.imm == 0, _ => false } and (ja == sid or resolve(f, ja) == sid) {
                     let br = if jb >= 0 and match __calxc_borrow_inst(f.insts, usize.wrap(jb)).op { Copy => true, _ => false } { resolve(f, jb) } else { jb }
                     let cr = if jc >= 0 and match __calxc_borrow_inst(f.insts, usize.wrap(jc)).op { Copy => true, _ => false } { resolve(f, jc) } else { jc }
-                    if br >= 0 and match __calxc_borrow_inst(f.insts, usize.wrap(br)).op { ConstInt => __calxc_borrow_inst(f.insts, usize.wrap(br)).imm == i64.wrap(set_pos.len()), _ => false } and cr >= 0 and cr != sid {
-                        set_pos.push(j)
-                        set_ids.push(jid)
+                    if br >= 0 and match __calxc_borrow_inst(f.insts, usize.wrap(br)).op { ConstInt => __calxc_borrow_inst(f.insts, usize.wrap(br)).imm == i64.wrap(n_set), _ => false } and cr >= 0 and cr != sid {
+                        if n_set == 0 { sp0 = j; si0 = jid }
+                        else if n_set == 1 { sp1 = j; si1 = jid }
+                        else if n_set == 2 { sp2 = j; si2 = jid }
+                        else { sp3 = j; si3 = jid }
+                        n_set += 1
                         j += 1
                         continue
                     }
@@ -6439,13 +6803,14 @@ fn opt_sink_struct_init(f: mut IrFn) {
                 if ref_s { break }
                 j += 1
             }
-            if set_pos.len() == need_n {
-                let last_set = set_pos[need_n - 1]
+            if n_set == need_n {
+                let last_set = if need_n == 1 { sp0 } else if need_n == 2 { sp1 } else if need_n == 3 { sp2 } else { sp3 }
                 if last_set > p0 + need_n {
                     var w = p0
                     var si: usize = 0
                     for k in (p0 + 1)..(last_set + 1) {
-                        if si < need_n and k == set_pos[si] {
+                        let cur_sp = if si == 0 { sp0 } else if si == 1 { sp1 } else if si == 2 { sp2 } else { sp3 }
+                        if si < need_n and k == cur_sp {
                             si += 1
                         } else {
                             f.blocks[bi].insts[w] = f.blocks[bi].insts[k]
@@ -6454,10 +6819,10 @@ fn opt_sink_struct_init(f: mut IrFn) {
                     }
                     f.blocks[bi].insts[w] = sid
                     w += 1
-                    for k in 0usize..need_n {
-                        f.blocks[bi].insts[w] = set_ids[k]
-                        w += 1
-                    }
+                    f.blocks[bi].insts[w] = si0; w += 1
+                    if need_n >= 2 { f.blocks[bi].insts[w] = si1; w += 1 }
+                    if need_n >= 3 { f.blocks[bi].insts[w] = si2; w += 1 }
+                    if need_n >= 4 { f.blocks[bi].insts[w] = si3; w += 1 }
                 }
             }
         }
@@ -6677,6 +7042,13 @@ fn opt_fn_post_pass(f: mut IrFn, fi: usize, jts: mut List<List<i32>>, der_copy_f
     if has_for and not large_mod { opt_reassoc_add_tree(mut f) }
     // Preserve strict IEEE-754 double rounding for `a * b + c` (required for bit-exact std.java.math / FDLIBM);
     // hardware FMA3 (`IrOp.FMulAdd`) is still used whenever explicitly lowered from `.mul_add(b, c)`.
+    if f.blocks.len() >= 3 and has_scalar_alloca and not is_cold_lm {
+        if n_sc2 < 0 { n_sc2 = find_scalar_allocas_sc(f, mut sc) }
+        if n_sc2 > 0 and opt_simplify_bool_merge(mut f, mut jts, mut sc) {
+            _ = opt_const_fold(mut f)
+            opt_dce_sc(mut f, mut sc, n_sc2)
+        }
+    }
     var threaded = false
     if f.blocks.len() > 2 and (not pre_merged or did_tco_or_fp or merged1 or (not large_mod and (has_for or has_while))) {
         threaded = opt_thread_jumps_sc(mut f, mut jts, mut sc)
@@ -6722,12 +7094,25 @@ fn scan_fn_edges(insts: List<IrInst>, fi64: i64, nf64: i64, bp_flag: mut List<u8
                 let sh_e: i64 = if im == 1 or im == -1 { 0 } else if im == 2 or im == -2 { 1 } else if im == 4 or im == -4 { 2 } else if im == 0 { 3 } else { -1 }
                 let b_raw = ins_e.b
                 let a_raw = ins_e.a
-                if sh_e >= 0 and a_raw >= 0 and b_raw >= 0 and usize.wrap(b_raw) < ninst and match insts[usize.wrap(b_raw)].op { ConstInt | Copy => true, _ => false } {
-                    let same_a = a_raw == bp_lst or (usize.wrap(a_raw) < ninst and match insts[usize.wrap(a_raw)].op { Copy => true, _ => false })
+                var b_is_ci = false
+                if sh_e >= 0 and a_raw >= 0 and b_raw >= 0 and usize.wrap(b_raw) < ninst {
+                    let b_op = __calxc_borrow_inst(insts, usize.wrap(b_raw)).op
+                    if match b_op { ConstInt => true, _ => false } { b_is_ci = true }
+                    else if match b_op { Copy => true, _ => false } {
+                        var bc = __calxc_borrow_inst(insts, usize.wrap(b_raw)).a
+                        var lm_b: i32 = 0
+                        while bc >= 0 and usize.wrap(bc) < ninst and lm_b < 8 and match __calxc_borrow_inst(insts, usize.wrap(bc)).op { Copy => true, _ => false } {
+                            bc = __calxc_borrow_inst(insts, usize.wrap(bc)).a; lm_b += 1
+                        }
+                        if bc >= 0 and usize.wrap(bc) < ninst and match __calxc_borrow_inst(insts, usize.wrap(bc)).op { ConstInt => true, _ => false } { b_is_ci = true }
+                    }
+                }
+                if b_is_ci {
+                    let same_a = a_raw == bp_lst or (usize.wrap(a_raw) < ninst and match __calxc_borrow_inst(insts, usize.wrap(a_raw)).op { Copy => true, _ => false })
                     if sh_e == bp_sh and same_a { bp_cnt += 1 } else { bp_sh = sh_e; bp_lst = a_raw; bp_cnt = 1 }
                     if bp_cnt >= 3 { bp_hit = true }
                 } else { bp_cnt = 0; bp_sh = -1; bp_lst = -1 }
-            } else if not match op { ConstInt | Nop | Copy => true, _ => false } {
+            } else if bp_cnt > 0 and not match op { ConstInt | Nop | Copy => true, _ => false } {
                 bp_cnt = 0; bp_sh = -1; bp_lst = -1
             }
         }
@@ -7192,7 +7577,7 @@ pub fn optimize_module(m: mut IrModule) {
         }
     }
     let pt4 = if prof { unsafe { Instant.now() } } else { pt0 }
-    let oob_sid = i64(intern_str(mut m, String("panic: index out of bounds")))
+    let oob_sid: i64 = if large_mod { 0 } else { i64(intern_str(mut m, String("panic: index out of bounds"))) }
     // 3. Post-inline cleanup + Associative Tail-Accum Loop + Loop BCE + Struct Field Promotion + Vectorizer
     if use_par {
         // LPT bucketed order for large modules: schedule giant functions (>= 600 insts) 1-by-1 at t=0 so 0 cores stall!
