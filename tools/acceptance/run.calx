@@ -29,8 +29,9 @@
 
 import std.cli.{cli}
 import std.env.{os, variable}
-import std.fs.{exists, glob, is_dir, is_file, read_text, write_text}
+import std.fs.{current_dir, exists, glob, is_dir, is_file, read_text, write_text}
 import std.json.{json, pretty}
+import std.path.{is_absolute, join, normalize}
 import std.process.{Command, exit}
 import std.shell
 
@@ -77,6 +78,7 @@ const SYSTEMS: [str; 3] = ["windows", "linux", "macos"]
 struct Check {
     kind: String
     what: String
+    test_name: String    // the runner's name for a test, leaving the original spelling in what
     args: List<String>
     // Filled in as they run: "passed", "failed", "incomplete" or "not run", and what there is to say.
     status: String
@@ -163,6 +165,13 @@ fn read_requirements(path: String) -> List<Requirement> {
     return out
 }
 
+// Match find_tests in tests/run.calx. Paths inside the repository are relative to its root.
+fn runner_name(root: String, what: String) -> String {
+    let full = if is_absolute(what.copy()) { what.copy() } else { join(root.copy(), what.copy()) }
+    let file = normalize(full).replace("\\", "/")
+    return if file.starts_with("{root}/") { file[(root.len() + 1)..] } else { file }
+}
+
 // Whether tests/run.calx finds a test in a file or folder: a program, or one of its pages with an example.
 fn has_test(what: String) -> bool {
     if is_dir(what.copy()) {
@@ -177,6 +186,7 @@ fn has_test(what: String) -> bool {
 
 // Reads the checks, each once however many requirements it answers for.
 fn read_checks(path: String, all: mut List<Requirement>) -> List<Check> {
+    let root = current_dir()!.replace("\\", "/")
     var out = List<Check>()
     for (n, parts) in rows(path.copy(), 3) {
         let at = all.position(|r| r.id == parts[0]) ?? stop("{path}:{n}: there's no requirement {parts[0]}")
@@ -189,7 +199,8 @@ fn read_checks(path: String, all: mut List<Requirement>) -> List<Check> {
             "run" | "blocked" => {},
             _ => stop("{path}:{n}: `{kind}` isn't a kind of check"),
         }
-        if kind == "test" and not has_test(what.copy()) {
+        let test_name = if kind == "test" { runner_name(root, what) } else { String() }
+        if kind == "test" and not has_test(test_name.copy()) {
             stop("{path}:{n}: {what} has no test in it")
         }
         let known = out.position(|c| c.kind == kind and c.what == what) ?? out.len()
@@ -201,7 +212,7 @@ fn read_checks(path: String, all: mut List<Requirement>) -> List<Check> {
                     err(e) => stop("{path}:{n}: {e.message}"),
                 }
             }
-            out.push(Check { kind: kind, what: what, args: args, status: "not run", said: "" })
+            out.push(Check { kind: kind, what: what, test_name: test_name, args: args, status: "not run", said: "" })
         }
         if all[at].checks.contains(known) {
             stop("{path}:{n}: {parts[0]} has this check twice")
@@ -254,8 +265,12 @@ fn run_tests(calx: String, which: List<usize>, checks: mut List<Check>, modes: s
         return
     }
     var words: List<String> = ["run", "tests/run.calx", "--", "-j", "{jobs}", "--modes", String(modes)]
+    var selected = Set<String>()
     for i in which {
-        words.push(checks[i].what.copy())
+        if not selected.contains(checks[i].test_name) {
+            selected.insert(checks[i].test_name.copy())
+            words.push(checks[i].what.copy())
+        }
     }
     var text = String()
     match Command.new(calx).args(words).env("CALX_HARDWARE", hardware).output() {
@@ -268,7 +283,10 @@ fn run_tests(calx: String, which: List<usize>, checks: mut List<Check>, modes: s
     var skipped = List<(String, String)>()
     for line in text.lines() {
         if line.starts_with("FAIL ") {
-            failed.push((line[5..].split(" [")[0].copy(), String()))
+            // The mode is last. A file name can itself contain " [".
+            let labelled = line[5..]
+            let end = labelled.find_last(" [") ?? labelled.len()
+            failed.push((labelled[..end], String()))
         } else if line.starts_with("skipped ") {
             if let (name, why) = line[8..].split_once(": ") {
                 skipped.push((name.copy(), why.copy()))
@@ -283,9 +301,9 @@ fn run_tests(calx: String, which: List<usize>, checks: mut List<Check>, modes: s
         }
     }
     // One that's no check's by its name would leave a check it's for passed.
-    let stray = failed.find(|f| not which.any(|i| part_of(f.0, checks[i].what))) ?? skipped.find(|s| not which.any(|i| part_of(s.0, checks[i].what)))
+    let stray = failed.find(|f| not which.any(|i| part_of(f.0, checks[i].test_name))) ?? skipped.find(|s| not which.any(|i| part_of(s.0, checks[i].test_name)))
     for i in which {
-        let what = checks[i].what.copy()
+        let what = checks[i].test_name.copy()
         if let k = failed.position(|f| part_of(f.0, what)) {
             checks[i].status = "failed"
             checks[i].said = failed[k].1.copy()

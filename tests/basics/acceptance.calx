@@ -4,7 +4,7 @@
 // mode: once
 // file: main.calx
 import std.env.{os, script, variable}
-import std.fs.{make_dir_all, read_text, write_text}
+import std.fs.{current_dir, make_dir_all, read_text, write_text}
 import std.json.{Json, parse}
 
 import std.path.{join, parent_dir}
@@ -17,7 +17,7 @@ fn acceptance(folder: String, args: List<String>) -> String {
     return "{o.text()}{o.error_text()}exit {o.status.code ?? -1}".replace("{folder}/", "").replace(", {os()})", ")")
 }
 
-// The programs that lists of this test name, by their whole path, since they aren't in the repository.
+// The lists name these programs by their full paths, inside or outside the repository.
 // `@@` stands for `//`, as the runner would take what follows it for this test's own.
 const SKIPPED: str = "@@ needs: calx-no-such-program\nfn main() \{\}"
 const RELEASE_FAILS: str = #"
@@ -116,7 +116,7 @@ fn main() {
     // folder with the name of a program stops the runner.
     let at = dir.replace("\\", "/")
     make_dir_all("{at}/stops/folder.calx")!
-    for (name, text) in [("skipped", SKIPPED), ("release", RELEASE_FAILS), ("device", DEVICE), ("a command", COMMAND)] {
+    for (name, text) in [("skipped", SKIPPED), ("release [only]", RELEASE_FAILS), ("device", DEVICE), ("a command", COMMAND)] {
         write_text("{at}/{name}.calx", "{text.replace("@@", "//")}\n")!
     }
     let parts = lists(
@@ -126,7 +126,7 @@ GOOD | test | tests/integers/bits.calx
 SKIPPED | test | FOLDER/skipped.calx
 NAMED | test | FOLDER/./skipped.calx
 STOPS | test | FOLDER/stops
-RELEASE | test | FOLDER/release.calx
+RELEASE | test | FOLDER/release [only].calx
 DEVICE | test | FOLDER/device.calx
 COMMAND | run | run "FOLDER/a command.calx"
 READ | read | README.md
@@ -138,9 +138,24 @@ BOTH | read | README.md
     // out: incomplete SKIPPED: skipped.calx: it runs `calx-no-such-program`, which isn't installed
     // out: 1 passed, 1 incomplete (2 requirements, plain)
     // out: exit 3
-    // The runner says a name in its shortest form, which isn't the check's here.
-    println(shown(parts, at, ["NAMED"]).lines()[0])
-    // out: incomplete NAMED: ./skipped.calx: skipped.calx didn't pass, and no check has that name
+    // A skip or failure belongs to every check of the same test, however its path was written.
+    println(shown(parts, at, ["SKIPPED", "NAMED", "--json", out.copy()]))
+    // out: incomplete SKIPPED: skipped.calx: it runs `calx-no-such-program`, which isn't installed
+    // out: incomplete NAMED: ./skipped.calx: it runs `calx-no-such-program`, which isn't installed
+    // out: 0 passed, 2 incomplete (2 requirements, plain)
+    // out: exit 3
+    let named = parse(read_text(out)! ?? String())!
+    assert(named.pointer("/requirements/1/checks/0") == some(Json.Str("test {at}/./skipped.calx")))
+    let root = current_dir()!.replace("\\", "/")
+    let aliases = lists(
+        "{at}/aliases", "HERE | any | x\nFULL | any | y\n",
+        "HERE | test | examples/replay/packet.calx\nFULL | test | {root}/examples/replay/packet.calx\n"
+    )
+    println(shown(aliases, root, []))
+    // out: failed HERE: examples/replay/packet.calx: exit status 1
+    // out: failed FULL: examples/replay/packet.calx: exit status 1
+    // out: 0 passed, 2 failed (2 requirements, plain)
+    // out: exit 1
     // What the runner says as it stops is its own.
     for line in shown(parts, at, ["GOOD", "STOPS"]).lines() {
         println(line.split(" to their end: ")[0])
@@ -155,7 +170,7 @@ BOTH | read | README.md
     // out: 2 passed (2 requirements, plain)
     // out: exit 0
     println(shown(parts, at, ["GOOD", "RELEASE", "--full"]))
-    // out: failed RELEASE: release.calx: output differs:
+    // out: failed RELEASE: release [only].calx: output differs:
     // out: 1 passed, 1 failed (2 requirements, full)
     // out: exit 1
     println(shown(parts, at, ["GOOD", "READ", "BOTH"]))
@@ -236,7 +251,7 @@ BOTH | read | README.md
     // A name that gives the tests nothing to run isn't shown by running nothing: a page without an
     // example, one with examples that the tests don't take, a file that's no program, and an empty folder.
     make_dir_all("{at}/empty")!
-    for what in [String("docs/README.md"), "docs/CALX_SPEC.md", "LICENSE", "{at}/empty"] {
+    for what in [String("docs/README.md"), "docs/CALX_SPEC.md", "LICENSE", "{at}/empty", "./tests/run.calx"] {
         let nothing = lists(join(dir.copy(), "nothing"), "A | any | x\n", "A | test | {what}\n")
         println(acceptance(nothing, []).lines()[0].replace("{at}/", ""))
     }
@@ -244,6 +259,7 @@ BOTH | read | README.md
     // out: acceptance: checks.txt:1: docs/CALX_SPEC.md has no test in it
     // out: acceptance: checks.txt:1: LICENSE has no test in it
     // out: acceptance: checks.txt:1: empty has no test in it
+    // out: acceptance: checks.txt:1: ./tests/run.calx has no test in it
     let kind = lists(join(dir, "kind"), "A | any | x\n", "A | hope | it works\n")
     println(acceptance(kind, []))
     // out: acceptance: checks.txt:1: `hope` isn't a kind of check
