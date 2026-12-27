@@ -1,0 +1,58 @@
+// std.net: what the other end sent before it went is there to read, also where a write fails on the
+// connection before it's read (CLX-930). Windows has no `pair`, so there each line is only printed.
+import std.env.{os}
+import std.fs.{open_read, remove_dir_all, temp_dir, write}
+import std.net.{Event, Net}
+import std.path.{join}
+
+// What's read of a connection whose other end says `said` and goes, where `writes` says how this end
+// writes first: not at all, bytes or a file. And how many times it's closed.
+fn read_after(said: String, writes: str) -> (usize, i32) {
+    let here = Net.new()!
+    let there = Net.new()!
+    let (a, socket) = here.pair()!
+    let b = there.adopt(socket)!
+    there.write(b, said.to_bytes())
+    assert(there.drain(1000), "what it said waits")
+    there.close(b, 0)
+    var events = List<Event>()
+    there.poll(1000, mut events)
+    assert(events == [Event.Closed(b)], "{events}")
+    match writes {
+        "bytes" => here.write(a, "too late".to_bytes()),
+        "a file" => {
+            let dir = temp_dir()!
+            let path = join(dir.copy(), "sent.txt")
+            write(path.copy(), "too late".to_bytes())!
+            let file = open_read(path)!
+            _ = here.send_file(a, file, 0, 8)
+            file.close()!
+            remove_dir_all(dir)!
+        },
+        _ => {},
+    }
+    here.flush()
+    var got = List<u8>()
+    var closed = 0
+    for _ in 0..10 {
+        here.poll(20, mut events)
+        for e in events {
+            if e == Event.Received(a) or e == Event.Closed(a) { _ = here.read(a, mut got) }
+            if e == Event.Closed(a) { closed += 1 }
+        }
+    }
+    assert(got == said[..got.len()].to_bytes(), "other bytes than were sent")
+    return (got.len(), closed)
+}
+
+fn main() {
+    for writes in ["nothing", "bytes", "a file"] {
+        // What macOS holds for a socket nobody reads is 8 KiB.
+        var got: List<(usize, i32)> = [(7, 1), (0, 1), (4000, 1)]
+        if os() != "windows" { got = [read_after("asleep\n", writes), read_after("", writes), read_after("x".repeat(4000), writes)] }
+        println("{writes}: {got[0]}, {got[1]}, {got[2]}")
+    }
+    // out: nothing: (7, 1), (0, 1), (4000, 1)
+    // out: bytes: (7, 1), (0, 1), (4000, 1)
+    // out: a file: (7, 1), (0, 1), (4000, 1)
+}
