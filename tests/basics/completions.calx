@@ -2,24 +2,24 @@
 // ones the command takes, and all that `calx help` lists. A shell of this system is asked itself too.
 // mode: once
 import std.env.{arch, os, variable}
-import std.fs.{remove_dir_all, temp_dir, write_text}
-import std.process.{Command}
+import std.fs.{remove_dir_all, temp_dir}
+import std.process.{Command, output_all}
 
 const SHELLS: [str; 4] = ["bash", "zsh", "fish", "powershell"]
 
 fn main() {
     let exe = variable("CALX") ?? String("calx")
     let dir = temp_dir()!
+    let host = if os() == "windows" { "powershell" } else { "bash" }
     var all: List<LinkedMap<String, List<String>>> = []
     for shell in SHELLS {
-        let script = Command.new(exe).args(["completions", String(shell)]).output()!.text()
-        write_text("{dir}/{shell}", script)!
+        let generated = Command.new(exe).args(["completions", String(shell)]).output()!
+        assert(generated.status.success(), "calx completions {shell} {generated.status}: {generated.error_text()}")
+        let script = generated.text()
         all.push(offered(shell, script))
-    }
-
-    // A shell of this system's, with the script it's given.
-    for line in ["test --s", "verify --a", "effects --c", "run --l", "serve --p", "completions f"] {
-        println("{line} [{ask(dir, line)}]")
+        if shell == host {
+            ask(dir, script)
+        }
     }
     // out: test --s [--safe-only --stdin --seed --save]
     // out: verify --a [--allow-unsafe-module]
@@ -51,7 +51,9 @@ fn main() {
 
     // What the help lists is offered for some command.
     var listed: usize = 0
-    for word in Command.new(exe).args(["help"]).output()!.text().split_whitespace() {
+    let help = Command.new(exe).args(["help"]).output()!
+    assert(help.status.success(), "calx help {help.status}: {help.error_text()}")
+    for word in help.text().split_whitespace() {
         let option = word.trim_prefix("(").trim_suffix(",").trim_suffix(")").trim_suffix(":").trim_suffix(",")
         if option.starts_with("--") and option.len() > 2 {
             assert(known.contains(option), "the help has {option}, and no command is offered it")
@@ -61,7 +63,9 @@ fn main() {
     println("{listed > 40}")    // out: true
 
     // None is refused by the command it's offered for. The file isn't there, so nothing is built.
-    var tried = 0
+    // Each option gets its own invocation. Keep a few in flight to overlap process startup.
+    var probes = List<Command>()
+    var labels = List<String>()
     for command in ["check", "build", "emit-c", "run", "test", "verify", "expand", "effects", "analyze", "eval"] {
         for option in first[command] {
             if option == "--xcframework" and os() != "macos" {
@@ -88,13 +92,19 @@ fn main() {
                 _ => {},
             }
             args.push("gone.calx")
-            let o = Command.new(exe).args(args).dir(dir).output()!
-            let said = "{o.text()}{o.error_text()}"
-            assert(o.status.code != some(2) or said.contains("gone.calx"), "calx {args.join(" ")}: {said}")
-            tried += 1
+            labels.push(args.join(" "))
+            probes.push(Command.new(exe).args(args).dir(dir))
         }
     }
-    println("{tried > 100}")    // out: true
+    let results = output_all(probes, 4)!
+    for (i, o) in results.enumerate() {
+        // verify uses 2 for an unreadable input as well as for a bad option.
+        let code = o.status.code ?? -1
+        let said = "{o.text()}{o.error_text()}"
+        let missing = code == 2 and labels[i].starts_with("verify ") and said.contains("gone.calx")
+        assert(code == 0 or code == 1 or missing, "calx {labels[i]} {o.status}: {said}")
+    }
+    println("{results.len() > 100}")    // out: true
     remove_dir_all(dir)!
 }
 
@@ -156,12 +166,26 @@ fn keep(out: mut LinkedMap<String, List<String>>, command: String, options: List
     }
 }
 
-// What a shell completes `calx {line}` to.
-fn ask(dir: String, line: String) -> String {
-    let answer = if os() == "windows" {
-        Command.new("powershell.exe").args(["-NoProfile", "-Command", "& ([scriptblock]::Create((Get-Content -Raw '{dir}/powershell'))); $r = [System.Management.Automation.CommandCompletion]::CompleteInput('calx {line}', {line.len() + 5}, $null); ($r.CompletionMatches | ForEach-Object CompletionText) -join ' '"]).output()!
-    } else {
-        Command.new("bash").args(["-c", ". '{dir}/bash'; COMP_WORDS=(calx {line}); COMP_CWORD=2; _calx; echo \"$\{COMPREPLY[*]\}\""]).output()!
+// Load the script once and ask the same shell about each line, including the empty result.
+fn ask(dir: String, completions: String) {
+    let windows = os() == "windows"
+    var script = "{completions}\n"
+    for line in ["test --s", "verify --a", "effects --c", "run --l", "serve --p", "completions f"] {
+        if windows {
+            script.push_str("$r = [System.Management.Automation.CommandCompletion]::CompleteInput('calx {line}', {line.len() + 5}, $null)\n")
+            script.push_str("'{line} [' + (($r.CompletionMatches | ForEach-Object CompletionText) -join ' ') + ']'\n")
+        } else {
+            script.push_str("COMP_WORDS=(calx {line}); COMP_CWORD=2; _calx; echo \"{line} [$\{COMPREPLY[*]\}]\"\n")
+        }
     }
-    return "{answer.text().trim()}{answer.error_text()}"
+    let shell = if windows {
+        Command.new("powershell.exe").args(["-NoProfile", "-NonInteractive", "-Command", script])
+    } else {
+        Command.new("bash").args(["-c", script])
+    }
+    let answer = shell.dir(dir).output()!
+    assert(answer.status.success() and answer.error_text().is_empty(), "shell {answer.status}: {answer.error_text()}")
+    for line in answer.text().lines() {
+        println(line)
+    }
 }
