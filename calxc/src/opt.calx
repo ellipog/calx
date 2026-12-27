@@ -5128,102 +5128,6 @@ fn opt_dce_sc(f: mut IrFn, sc: mut OptScratch, n_sc: i32) {
     }
 }
 
-// Pass 5d: Hardware FMA Fusion (`opt_fuse_fma`).
-// Fuses single-use intra-block `FMul` consumed by `FAdd` / `FSub` into `FMulAdd(a, b, c, imm=0/1/2)`:
-//   imm=0: a*b + c (vfmadd), imm=1: a*b - c (vfmsub), imm=2: c - a*b (vfnmadd).
-fn opt_fuse_fma(f: mut IrFn, sc: mut OptScratch) {
-    let n = f.insts.len()
-    var has_fmul = false
-    var has_fadd_sub = false
-    for i in 0usize..n {
-        if ((f.insts[i].c_ty & 1) != 0) { continue }
-        let op = f.insts[i].op
-        if match op { FMul => true, _ => false } { has_fmul = true }
-        else if match op { FAdd | FSub => true, _ => false } { has_fadd_sub = true }
-    }
-    if not has_fmul or not has_fadd_sub { return }
-    prep_i32(mut sc.store_count, n, 0)
-    prep_i32(mut sc.alloca_blk, n, -1)
-    for bi in 0usize..f.blocks.len() {
-        let bi32 = i32.wrap(bi)
-        let blen = f.blocks[bi].insts.len()
-        for ii in 0usize..blen {
-            let u = usize.wrap(f.blocks[bi].insts[ii])
-            if ((f.insts[u].c_ty & 1) != 0) { continue }
-            sc.alloca_blk[u] = bi32
-            let ra = resolve(f, f.insts[u].a)
-            let rb = resolve(f, f.insts[u].b)
-            let rc = resolve(f, i32.wrap(f.insts[u].c_ty >> 32))
-            if ra >= 0 and usize.wrap(ra) < n { sc.store_count[usize.wrap(ra)] += 1 }
-            if rb >= 0 and usize.wrap(rb) < n { sc.store_count[usize.wrap(rb)] += 1 }
-            if rc >= 0 and usize.wrap(rc) < n { sc.store_count[usize.wrap(rc)] += 1 }
-            for ai in 0usize..f.insts[u].args.len() {
-                let rav = resolve(f, f.insts[u].args[ai])
-                if rav >= 0 and usize.wrap(rav) < n { sc.store_count[usize.wrap(rav)] += 1 }
-            }
-        }
-    }
-    for bi in 0usize..f.blocks.len() {
-        let bi32 = i32.wrap(bi)
-        let blen = f.blocks[bi].insts.len()
-        for ii in 0usize..blen {
-            let u = usize.wrap(f.blocks[bi].insts[ii])
-            if ((f.insts[u].c_ty & 1) != 0) { continue }
-            let op = f.insts[u].op
-            if not match op { FAdd | FSub => true, _ => false } { continue }
-            let ra = resolve(f, f.insts[u].a)
-            let rb = resolve(f, f.insts[u].b)
-            if ra < 0 or rb < 0 { continue }
-            let rau = usize.wrap(ra)
-            let rbu = usize.wrap(rb)
-            let a_mul = rau < n and sc.alloca_blk[rau] == bi32 and sc.store_count[rau] == 1 and not ((f.insts[rau].c_ty & 1) != 0) and match f.insts[rau].op { FMul => true, _ => false }
-            let b_mul = rbu < n and sc.alloca_blk[rbu] == bi32 and sc.store_count[rbu] == 1 and not ((f.insts[rbu].c_ty & 1) != 0) and match f.insts[rbu].op { FMul => true, _ => false }
-            if match op { FAdd => true, _ => false } {
-                if b_mul {
-                    let ma = resolve(f, f.insts[rbu].a)
-                    let mb = resolve(f, f.insts[rbu].b)
-                    f.insts[u].op = IrOp.FMulAdd
-                    f.insts[u].a = ma
-                    f.insts[u].b = mb
-                    f.insts[u].c_ty = (i64(ra) << 32) | (f.insts[u].c_ty & 15)
-                    f.insts[u].imm = 0
-                    f.insts[rbu].c_ty = f.insts[rbu].c_ty | 1
-                } else if a_mul {
-                    let ma = resolve(f, f.insts[rau].a)
-                    let mb = resolve(f, f.insts[rau].b)
-                    f.insts[u].op = IrOp.FMulAdd
-                    f.insts[u].a = ma
-                    f.insts[u].b = mb
-                    f.insts[u].c_ty = (i64(rb) << 32) | (f.insts[u].c_ty & 15)
-                    f.insts[u].imm = 0
-                    f.insts[rau].c_ty = f.insts[rau].c_ty | 1
-                }
-            } else {
-                // FSub(a, b): if a is FMul -> a*b - c (imm=1); else if b is FMul -> c - a*b (imm=2)
-                if a_mul {
-                    let ma = resolve(f, f.insts[rau].a)
-                    let mb = resolve(f, f.insts[rau].b)
-                    f.insts[u].op = IrOp.FMulAdd
-                    f.insts[u].a = ma
-                    f.insts[u].b = mb
-                    f.insts[u].c_ty = (i64(rb) << 32) | (f.insts[u].c_ty & 15)
-                    f.insts[u].imm = 1
-                    f.insts[rau].c_ty = f.insts[rau].c_ty | 1
-                } else if b_mul {
-                    let ma = resolve(f, f.insts[rbu].a)
-                    let mb = resolve(f, f.insts[rbu].b)
-                    f.insts[u].op = IrOp.FMulAdd
-                    f.insts[u].a = ma
-                    f.insts[u].b = mb
-                    f.insts[u].c_ty = (i64(ra) << 32) | (f.insts[u].c_ty & 15)
-                    f.insts[u].imm = 2
-                    f.insts[rbu].c_ty = f.insts[rbu].c_ty | 1
-                }
-            }
-        }
-    }
-}
-
 fn opt_dce(f: mut IrFn, sc: mut OptScratch) {
     let n_sc = find_scalar_allocas_into(f, mut sc.scalars)
     opt_dce_sc(mut f, mut sc, n_sc)
@@ -5270,11 +5174,13 @@ fn opt_schedule_pressure(f: mut IrFn, sc: mut OptScratch) {
     }
     if not has_dense_blk { return }
     prep_i32(mut sc.alloca_blk, n_insts, -1)
+    prep_i32(mut sc.store_count, n_insts, -1)
     for bi in 0usize..n_blks {
         let blen0 = f.blocks[bi].insts.len()
         for ii in 0usize..blen0 {
             let u = usize.wrap(f.blocks[bi].insts[ii])
             if ((f.insts[u].c_ty & 1) != 0) { continue }
+            sc.store_count[u] = i32.wrap(bi)
             let ia = f.insts[u].a
             let ib = f.insts[u].b
             let ic = i32.wrap(f.insts[u].c_ty >> 32)
@@ -5373,7 +5279,7 @@ fn opt_schedule_pressure(f: mut IrFn, sc: mut OptScratch) {
                     let sb = f.insts[u].b
                     let op_a = if sa >= 0 { resolve(f, sa) } else { -1 }
                     let op_b = if sb >= 0 { resolve(f, sb) } else { -1 }
-                    if op_a >= 0 and not match f.insts[usize.wrap(op_a)].op { ConstInt | ConstF64 => true, _ => false } {
+                    if op_a >= 0 and sc.store_count[usize.wrap(op_a)] == i32.wrap(bi) and not match f.insts[usize.wrap(op_a)].op { ConstInt | ConstF64 => true, _ => false } {
                         var used_at_or_after = false
                         var m = limit + 1
                         while m < blen {
@@ -5390,7 +5296,7 @@ fn opt_schedule_pressure(f: mut IrFn, sc: mut OptScratch) {
                         }
                         if not used_at_or_after { ext_cnt += 1 }
                     }
-                    if op_b >= 0 and op_b != op_a and not match f.insts[usize.wrap(op_b)].op { ConstInt | ConstF64 => true, _ => false } {
+                    if op_b >= 0 and op_b != op_a and sc.store_count[usize.wrap(op_b)] == i32.wrap(bi) and not match f.insts[usize.wrap(op_b)].op { ConstInt | ConstF64 => true, _ => false } {
                         var used_at_or_after = false
                         var m = limit + 1
                         while m < blen {
@@ -5982,7 +5888,6 @@ fn opt_fn_post_pass(f: mut IrFn, fi: usize, jts: mut List<List<i32>>, der_copy_f
     var has_scalar_alloca = false
     var has_copy_op = false
     var has_jtbl = false
-    var has_f64_op = false
     let fi64 = i64.wrap(fi)
     for bi in 0usize..f.blocks.len() {
         if f.blocks[bi].tag == BLK_FOR_COND { has_for = true }
@@ -6004,8 +5909,6 @@ fn opt_fn_post_pass(f: mut IrFn, fi: usize, jts: mut List<List<i32>>, der_copy_f
             has_copy_op = true
         } else if match op { JumpTable => true, _ => false } {
             has_jtbl = true
-        } else if match op { FMul => true, _ => false } {
-            has_f64_op = true
         } else if match op { Call => true, _ => false } {
             if f.insts[ii].imm == fi64 { has_self_call = true }
             if f.insts[ii].args.len() == 1 and der_copy_fns.contains(f.insts[ii].imm) { has_copy_op = true }
@@ -6094,7 +5997,8 @@ fn opt_fn_post_pass(f: mut IrFn, fi: usize, jts: mut List<List<i32>>, der_copy_f
         opt_dce_sc(mut f, mut sc, n_sc2)
     }
     if has_for { opt_reassoc_add_tree(mut f) }
-    if has_f64_op { opt_fuse_fma(mut f, mut sc) }
+    // Preserve strict IEEE-754 double rounding for `a * b + c` (required for bit-exact std.java.math / FDLIBM);
+    // hardware FMA3 (`IrOp.FMulAdd`) is still used whenever explicitly lowered from `.mul_add(b, c)`.
     var threaded = false
     if multi_blk {
         threaded = opt_thread_jumps_sc(mut f, mut jts, mut sc)
@@ -6253,18 +6157,18 @@ fn opt_worker_inline(ctx: mut OptParCtx) {
                 fi += 1
                 continue
             }
-            var has_loop = not large_mod
-            if large_mod {
+            var has_loop = nf <= 500
+            if not has_loop {
                 for bi in 0usize..ctx.m.fns[fi].blocks.len() {
                     let bt = ctx.m.fns[fi].blocks[bi].tag
                     if bt == BLK_FOR_COND or bt == BLK_WHILE_COND { has_loop = true; break }
                 }
-                if only_loops and not has_loop {
+                if large_mod and only_loops and not has_loop {
                     fi += 1
                     continue
                 }
             }
-            let max_cost: i32 = if ctx.m.fns[fi].insts.len() > 1500 { 4 } else if large_mod and not has_loop { 5 } else { 26 }
+            let max_cost: i32 = if ctx.m.fns[fi].insts.len() > 1500 { 4 } else if not has_loop { 5 } else if large_mod { 12 } else { 26 }
             var did_fn_inl = false
             for bi in 0usize..ctx.m.fns[fi].blocks.len() {
                 let blen = ctx.m.fns[fi].blocks[bi].insts.len()
@@ -6502,10 +6406,11 @@ pub fn optimize_module(m: mut IrModule) {
     let pt2 = if prof { unsafe { Instant.now() } } else { pt0 }
     // 2. Multi-round cross-function inlining straight in memory (e.g. rotl64 -> round64 -> merge_round64 -> xxh64!)
     let large_mod = nf > 2000
+    let compact_opt = nf > 500
     var touched2: List<bool> = []
     if use_par {
         _ = opt_inline_small_par(m, n_jobs, large_mod, true)
-        if not large_mod {
+        if not compact_opt {
             let t2 = opt_inline_small_par(m, n_jobs, false, true)
             var any_t2 = false
             for i in 0usize..t2.len() { if t2[i] { any_t2 = true; break } }
@@ -6519,7 +6424,7 @@ pub fn optimize_module(m: mut IrModule) {
             if not touched1[i] { continue }
             opt_fn_pre_pass(mut m.fns[i], mut sc)
         }
-        if not large_mod {
+        if not compact_opt {
             let t2 = opt_inline_small(mut m, mut sc, false)
             var any_t2 = false
             for i in 0usize..nf {
@@ -6580,4 +6485,95 @@ pub fn optimize_module(m: mut IrModule) {
         let pt5 = unsafe { Instant.now() }
         eprintln("  [prof:opt] prune1={pt1.secs_since(pt0) * 1000.0:.1}ms loop1={pt2.secs_since(pt1) * 1000.0:.1}ms inl={pt3.secs_since(pt2) * 1000.0:.1}ms prune2={pt4.secs_since(pt3) * 1000.0:.1}ms loop3={pt5.secs_since(pt4) * 1000.0:.1}ms | jobs={n_jobs}")
     }
+    if not large_mod {
+        opt_prune_dead_strings(mut m)
+    }
+}
+
+// Prune string literals that are only referenced by dead functions or dead instructions,
+// remapping all live ConstStr / Assert / DlOpen / DlSym indices cleanly!
+fn opt_prune_dead_strings(m: mut IrModule) {
+    let n_str = m.strings.len()
+    if n_str == 0 { return }
+    let nf = m.fns.len()
+    var used: List<bool> = [false; n_str]
+    for fi in 0usize..nf {
+        if m.fns[fi].blocks.len() == 0 { continue }
+        let ni = m.fns[fi].insts.len()
+        for ii in 0usize..ni {
+            if ((m.fns[fi].insts[ii].c_ty & 1) != 0) { continue }
+            let op = m.fns[fi].insts[ii].op
+            if match op { ConstStr => true, _ => false } {
+                let s = m.fns[fi].insts[ii].imm
+                if s >= 0 and usize.wrap(s) < n_str { used[usize.wrap(s)] = true }
+            } else if match op { Assert => true, _ => false } {
+                let m2 = m.fns[fi].insts[ii].imm2
+                if m2 != 1 and m2 != 2 {
+                    let s = m.fns[fi].insts[ii].imm
+                    if s >= 0 and usize.wrap(s) < n_str { used[usize.wrap(s)] = true }
+                }
+            } else if match op { DlOpen => true, _ => false } {
+                let im1 = m.fns[fi].insts[ii].imm
+                if im1 > 0 {
+                    let s1 = im1 - 1
+                    if usize.wrap(s1) < n_str { used[usize.wrap(s1)] = true }
+                    let s2 = m.fns[fi].insts[ii].imm2
+                    if s2 >= 0 and usize.wrap(s2) < n_str { used[usize.wrap(s2)] = true }
+                }
+            } else if match op { DlSym => true, _ => false } {
+                let im1 = m.fns[fi].insts[ii].imm
+                if im1 > 0 {
+                    let s1 = im1 - 1
+                    if usize.wrap(s1) < n_str { used[usize.wrap(s1)] = true }
+                }
+            }
+        }
+    }
+    var n_used: usize = 0
+    for i in 0usize..n_str {
+        if used[i] { n_used += 1 }
+    }
+    if n_used == n_str { return }
+    var remap: List<i32> = [-1; n_str]
+    var new_strings: List<String> = []
+    for i in 0usize..n_str {
+        if not used[i] { continue }
+        let nid = i32.wrap(new_strings.len())
+        remap[i] = nid
+        new_strings.push(m.strings[i].copy())
+    }
+    for fi in 0usize..nf {
+        if m.fns[fi].blocks.len() == 0 { continue }
+        let ni = m.fns[fi].insts.len()
+        for ii in 0usize..ni {
+            if ((m.fns[fi].insts[ii].c_ty & 1) != 0) { continue }
+            let op = m.fns[fi].insts[ii].op
+            if match op { ConstStr => true, _ => false } {
+                let s = m.fns[fi].insts[ii].imm
+                if s >= 0 and usize.wrap(s) < n_str { m.fns[fi].insts[ii].imm = i64(remap[usize.wrap(s)]) }
+            } else if match op { Assert => true, _ => false } {
+                let m2 = m.fns[fi].insts[ii].imm2
+                if m2 != 1 and m2 != 2 {
+                    let s = m.fns[fi].insts[ii].imm
+                    if s >= 0 and usize.wrap(s) < n_str { m.fns[fi].insts[ii].imm = i64(remap[usize.wrap(s)]) }
+                }
+            } else if match op { DlOpen => true, _ => false } {
+                let im1 = m.fns[fi].insts[ii].imm
+                if im1 > 0 {
+                    let s1 = im1 - 1
+                    if usize.wrap(s1) < n_str { m.fns[fi].insts[ii].imm = i64(remap[usize.wrap(s1)]) + 1 }
+                    let s2 = m.fns[fi].insts[ii].imm2
+                    if s2 >= 0 and usize.wrap(s2) < n_str { m.fns[fi].insts[ii].imm2 = i64(remap[usize.wrap(s2)]) }
+                }
+            } else if match op { DlSym => true, _ => false } {
+                let im1 = m.fns[fi].insts[ii].imm
+                if im1 > 0 {
+                    let s1 = im1 - 1
+                    if usize.wrap(s1) < n_str { m.fns[fi].insts[ii].imm = i64(remap[usize.wrap(s1)]) + 1 }
+                }
+            }
+        }
+    }
+    m.strings = new_strings
+    m.string_map = Map<String, i32>()
 }

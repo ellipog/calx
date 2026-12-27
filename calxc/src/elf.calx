@@ -4,6 +4,10 @@
 
 import x64.{CodeImage}
 
+fn __calxc_bytes_append(dst: mut List<u8>, src: List<u8>) {
+    for i in 0usize..src.len() { dst.push(src[i]) }
+}
+
 pub struct ElfExport {
     pub name: String
     pub code_off: i64
@@ -164,54 +168,51 @@ pub fn emit_elf64(img: CodeImage) -> List<u8> {
     let text_vaddr: i64 = base_vaddr + text_off
     let text_sz: i64 = i64.wrap(img.code.len())
 
-    // Build .rodata (length-prefixed strings) right after .text in the RX segment
+    // Build .rodata (only referenced length-prefixed strings) right after .text in the RX segment
     let rdata_off: i64 = align_up(text_off + text_sz, 16)
     let rdata_vaddr: i64 = base_vaddr + rdata_off
+    var str_used: List<bool> = [false; img.strings.len()]
+    for i in 0usize..img.fixups.len() {
+        let fx = img.fixups[i]
+        if match fx.kind { StrAddr => true, _ => false } {
+            let u = usize.wrap(fx.target)
+            if u < str_used.len() { str_used[u] = true }
+        }
+    }
     var rdata: List<u8> = []
-    var str_vaddrs: List<i64> = []
+    var str_vaddrs: List<i64> = [0; img.strings.len()]
     for i in 0usize..img.strings.len() {
+        if not str_used[i] { continue }
         while (rdata.len() & 7) != 0 { rdata.push(0u8) }
-        str_vaddrs.push(rdata_vaddr + i64.wrap(rdata.len()))
-        let s = img.strings[i].copy()
-        push_u64(mut rdata, i64.wrap(s.len()))
-        push_ascii(mut rdata, s.copy())
+        str_vaddrs[i] = rdata_vaddr + i64.wrap(rdata.len())
+        let slen = img.strings[i].len()
+        push_u64(mut rdata, i64.wrap(slen))
+        for si in 0usize..slen { rdata.push(img.strings[i].byte_at(si)) }
         rdata.push(0u8)
     }
     let rdata_sz: i64 = i64.wrap(rdata.len())
     let rx_filesz: i64 = rdata_off + rdata_sz
 
-    // Segment 2: RW .data on next page
-    let data_file_off: i64 = align_up(rx_filesz, page_align)
-    let data_vaddr: i64 = base_vaddr + data_file_off
+    // Segment 2: RW .data (NOBITS BSS on next virtual page — 0 file bytes, p_offset % 4096 == p_vaddr % 4096!)
+    let data_file_off: i64 = align_up(rx_filesz, 16)
+    let data_vaddr: i64 = align_up(base_vaddr + rx_filesz, page_align) + (data_file_off & 0xFFF)
     let data_sz: i64 = img.data_size
 
-    // Build .shstrtab (unmapped, placed after RW segment)
+    // Build .shstrtab (unmapped, placed right after RX segment)
     var shstrtab: List<u8> = [0u8]
     let nm_text = add_strtab(mut shstrtab, String(".text"))
     let nm_rodata = add_strtab(mut shstrtab, String(".rodata"))
-    let nm_data = add_strtab(mut shstrtab, String(".data"))
+    let nm_data = add_strtab(mut shstrtab, String(".bss"))
     let nm_shstrtab = add_strtab(mut shstrtab, String(".shstrtab"))
-    let shstrtab_off: i64 = data_file_off + data_sz
+    let shstrtab_off: i64 = data_file_off
     let shstrtab_sz: i64 = i64.wrap(shstrtab.len())
     let shdr_off: i64 = align_up(shstrtab_off + shstrtab_sz, 8)
-    let n_shdrs: i64 = 5 // NULL, .text, .rodata, .data, .shstrtab
+    let n_shdrs: i64 = 5 // NULL, .text, .rodata, .bss, .shstrtab
     let shstrndx: i64 = 4
 
-    // Patch RIP-relative fixups in .text
-    var text = img.code.copy()
-    for i in 0usize..img.fixups.len() {
-        let fx = img.fixups[i]
-        let next_rip = text_vaddr + fx.code_off + 4
-        var target: i64 = 0
-        match fx.kind {
-            StrAddr => { target = str_vaddrs[usize.wrap(fx.target)] },
-            DataAddr => { target = data_vaddr + fx.target },
-            _ => {},
-        }
-        patch_u32(mut text, fx.code_off, target - next_rip)
-    }
-
-    var elf: List<u8> = []
+    let total_elf_sz = usize.wrap(shdr_off + n_shdrs * 64)
+    var elf: List<u8> = [0u8; total_elf_sz]
+    unsafe { elf.set_len(0) }
     // ELF64 Header (64 bytes)
     elf.push(0x7Fu8); elf.push(b'E'); elf.push(b'L'); elf.push(b'F')
     elf.push(2u8) // ELFCLASS64
@@ -243,13 +244,13 @@ pub fn emit_elf64(img: CodeImage) -> List<u8> {
     push_u64(mut elf, rx_filesz) // p_memsz
     push_u64(mut elf, page_align)
 
-    // Program Header 1: PT_LOAD (RW)
+    // Program Header 1: PT_LOAD (RW BSS: p_filesz = 0, p_memsz = data_sz)
     push_u32(mut elf, 1) // PT_LOAD
     push_u32(mut elf, 6) // PF_R | PF_W
     push_u64(mut elf, data_file_off)
     push_u64(mut elf, data_vaddr)
     push_u64(mut elf, data_vaddr)
-    push_u64(mut elf, data_sz)
+    push_u64(mut elf, 0)
     push_u64(mut elf, data_sz)
     push_u64(mut elf, page_align)
 
@@ -264,20 +265,30 @@ pub fn emit_elf64(img: CodeImage) -> List<u8> {
     push_u64(mut elf, 16)
 
     while i64.wrap(elf.len()) < text_off { elf.push(0u8) }
-    for i in 0usize..text.len() { elf.push(text[i]) }
+    __calxc_bytes_append(mut elf, img.code)
+    for i in 0usize..img.fixups.len() {
+        let fx = img.fixups[i]
+        let next_rip = text_vaddr + fx.code_off + 4
+        var target: i64 = 0
+        match fx.kind {
+            StrAddr => { target = str_vaddrs[usize.wrap(fx.target)] },
+            DataAddr => { target = data_vaddr + fx.target },
+            _ => {},
+        }
+        patch_u32(mut elf, text_off + fx.code_off, target - next_rip)
+    }
     while i64.wrap(elf.len()) < rdata_off { elf.push(0u8) }
-    for i in 0usize..rdata.len() { elf.push(rdata[i]) }
-    while i64.wrap(elf.len()) < data_file_off { elf.push(0u8) }
-    push_zeros(mut elf, data_sz)
+    __calxc_bytes_append(mut elf, rdata)
+    while i64.wrap(elf.len()) < shstrtab_off { elf.push(0u8) }
 
     // Write .shstrtab + Section Headers
-    for i in 0usize..shstrtab.len() { elf.push(shstrtab[i]) }
+    __calxc_bytes_append(mut elf, shstrtab)
     while i64.wrap(elf.len()) < shdr_off { elf.push(0u8) }
 
     push_shdr(mut elf, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
     push_shdr(mut elf, nm_text, 1, 6, text_vaddr, text_off, text_sz, 0, 0, 16, 0)
     push_shdr(mut elf, nm_rodata, 1, 2, rdata_vaddr, rdata_off, rdata_sz, 0, 0, 16, 0)
-    push_shdr(mut elf, nm_data, 1, 3, data_vaddr, data_file_off, data_sz, 0, 0, 16, 0)
+    push_shdr(mut elf, nm_data, 8, 3, data_vaddr, data_file_off, data_sz, 0, 0, 16, 0)
     push_shdr(mut elf, nm_shstrtab, 3, 0, 0, shstrtab_off, shstrtab_sz, 0, 0, 1, 0)
 
     return elf
@@ -456,20 +467,6 @@ pub fn emit_elf64_so(
     }
     push_u64(mut dyn_buf, 0); push_u64(mut dyn_buf, 0)                     // DT_NULL
 
-    // Patch RIP-relative fixups in .text (PIC vaddr == file offset in ET_DYN)
-    var text = img.code.copy()
-    for i in 0usize..img.fixups.len() {
-        let fx = img.fixups[i]
-        let next_rip = text_off + fx.code_off + 4
-        var target: i64 = 0
-        match fx.kind {
-            StrAddr => { target = rdata_off + str_offs[usize.wrap(fx.target)] },
-            DataAddr => { target = data_off + fx.target },
-            _ => {},
-        }
-        patch_u32(mut text, fx.code_off, target - next_rip)
-    }
-
     // Build .shstrtab (placed after RW segment, unmapped)
     var shstrtab: List<u8> = [0u8]
     let nm_hash = add_strtab(mut shstrtab, String(".hash"))
@@ -492,8 +489,9 @@ pub fn emit_elf64_so(
     let n_shdrs: i64 = 10 + (if has_init { 1 } else { 0 }) + (if has_fini { 1 } else { 0 })
     let shstrndx: i64 = n_shdrs - 1
 
-    // --- Assemble ELF64 Shared Object ---
-    var elf: List<u8> = []
+    // --- Assemble ELF64 Shared Object (pre-sized, ZERO img.code.copy()) ---
+    var elf: List<u8> = [0u8; usize.wrap(shdr_off + n_shdrs * 64)]
+    unsafe { elf.set_len(0) }
 
     // ELF64 Header (64 bytes)
     elf.push(0x7Fu8); elf.push(b'E'); elf.push(b'L'); elf.push(b'F')
@@ -558,22 +556,33 @@ pub fn emit_elf64_so(
 
     // Write RX segment contents
     while i64.wrap(elf.len()) < hash_off { elf.push(0u8) }
-    for i in 0usize..hash_buf.len() { elf.push(hash_buf[i]) }
+    __calxc_bytes_append(mut elf, hash_buf)
 
     while i64.wrap(elf.len()) < dynsym_off { elf.push(0u8) }
-    for i in 0usize..dynsym_buf.len() { elf.push(dynsym_buf[i]) }
+    __calxc_bytes_append(mut elf, dynsym_buf)
 
     while i64.wrap(elf.len()) < dynstr_off { elf.push(0u8) }
-    for i in 0usize..dynstr.len() { elf.push(dynstr[i]) }
+    __calxc_bytes_append(mut elf, dynstr)
 
     while i64.wrap(elf.len()) < rela_off { elf.push(0u8) }
-    for i in 0usize..rela_buf.len() { elf.push(rela_buf[i]) }
+    __calxc_bytes_append(mut elf, rela_buf)
 
     while i64.wrap(elf.len()) < text_off { elf.push(0u8) }
-    for i in 0usize..text.len() { elf.push(text[i]) }
+    __calxc_bytes_append(mut elf, img.code)
+    for i in 0usize..img.fixups.len() {
+        let fx = img.fixups[i]
+        let next_rip = text_off + fx.code_off + 4
+        var target: i64 = 0
+        match fx.kind {
+            StrAddr => { target = rdata_off + str_offs[usize.wrap(fx.target)] },
+            DataAddr => { target = data_off + fx.target },
+            _ => {},
+        }
+        patch_u32(mut elf, text_off + fx.code_off, target - next_rip)
+    }
 
     while i64.wrap(elf.len()) < rdata_off { elf.push(0u8) }
-    for i in 0usize..rdata.len() { elf.push(rdata[i]) }
+    __calxc_bytes_append(mut elf, rdata)
 
     // Write RW segment contents
     while i64.wrap(elf.len()) < rw_off { elf.push(0u8) }
@@ -586,13 +595,13 @@ pub fn emit_elf64_so(
         push_u64(mut elf, text_off + fini_off)
     }
     while i64.wrap(elf.len()) < dynamic_off { elf.push(0u8) }
-    for i in 0usize..dyn_buf.len() { elf.push(dyn_buf[i]) }
+    __calxc_bytes_append(mut elf, dyn_buf)
 
     while i64.wrap(elf.len()) < data_off { elf.push(0u8) }
     push_zeros(mut elf, data_sz)
 
     // Write .shstrtab
-    for i in 0usize..shstrtab.len() { elf.push(shstrtab[i]) }
+    __calxc_bytes_append(mut elf, shstrtab)
     while i64.wrap(elf.len()) < shdr_off { elf.push(0u8) }
 
     // Section Headers
@@ -819,29 +828,29 @@ pub fn emit_elf64_staticlib(
     push_u16(mut obj, shstrtab_idx) // e_shstrndx
 
     while i64.wrap(obj.len()) < text_off { obj.push(0u8) }
-    for i in 0usize..text.len() { obj.push(text[i]) }
+    __calxc_bytes_append(mut obj, text)
 
     while i64.wrap(obj.len()) < rodata_off { obj.push(0u8) }
-    for i in 0usize..rdata.len() { obj.push(rdata[i]) }
+    __calxc_bytes_append(mut obj, rdata)
 
     while i64.wrap(obj.len()) < data_off { obj.push(0u8) }
     push_zeros(mut obj, img.data_size)
 
     while i64.wrap(obj.len()) < rela_text_off { obj.push(0u8) }
-    for i in 0usize..rela_text.len() { obj.push(rela_text[i]) }
+    __calxc_bytes_append(mut obj, rela_text)
 
     if has_init {
         while i64.wrap(obj.len()) < init_arr_off { obj.push(0u8) }
-        for i in 0usize..init_arr.len() { obj.push(init_arr[i]) }
+        __calxc_bytes_append(mut obj, init_arr)
         while i64.wrap(obj.len()) < rela_init_off { obj.push(0u8) }
-        for i in 0usize..rela_init.len() { obj.push(rela_init[i]) }
+        __calxc_bytes_append(mut obj, rela_init)
     }
 
     while i64.wrap(obj.len()) < symtab_off { obj.push(0u8) }
-    for i in 0usize..symtab.len() { obj.push(symtab[i]) }
+    __calxc_bytes_append(mut obj, symtab)
 
-    for i in 0usize..strtab.len() { obj.push(strtab[i]) }
-    for i in 0usize..shstrtab.len() { obj.push(shstrtab[i]) }
+    __calxc_bytes_append(mut obj, strtab)
+    __calxc_bytes_append(mut obj, shstrtab)
 
     while i64.wrap(obj.len()) < shdr_off { obj.push(0u8) }
 
@@ -914,14 +923,14 @@ pub fn emit_elf64_staticlib(
     // Optional "//" extended filename table
     if ext_body_sz > 0 {
         push_gnu_ar_header(mut ar, String("//"), ext_body_sz)
-        for i in 0usize..ext_names.len() { ar.push(ext_names[i]) }
+        __calxc_bytes_append(mut ar, ext_names)
         if (ext_body_sz & 1) != 0 { ar.push(0x0Au8) }
     }
 
     // Object member
     let obj_sz = i64.wrap(obj.len())
     push_gnu_ar_header(mut ar, obj_hdr_name, obj_sz)
-    for i in 0usize..obj.len() { ar.push(obj[i]) }
+    __calxc_bytes_append(mut ar, obj)
     if (obj_sz & 1) != 0 { ar.push(0x0Au8) }
 
     return ar

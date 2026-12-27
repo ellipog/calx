@@ -4,6 +4,10 @@
 
 import x64.{CodeImage}
 
+fn __calxc_bytes_append(dst: mut List<u8>, src: List<u8>) {
+    for i in 0usize..src.len() { dst.push(src[i]) }
+}
+
 pub struct PeExport {
     pub name: String
     pub code_off: i64
@@ -178,11 +182,45 @@ pub fn emit_pe64(img: CodeImage) -> List<u8> {
     let text_raw_sz: i64 = align_up(if text_vsize > 0 { text_vsize } else { 1 }, file_align)
     let text_raw_ptr: i64 = headers_raw
 
-    // Section 2: .rdata (IAT + Import Directory + ILT + Hint/Names + KERNEL32.dll + strings)
+    // Section 2: .rdata (compact demand-driven IAT + Import Directory + ILT + Hint/Names + KERNEL32.dll + used strings)
     let rdata_rva: i64 = align_up(text_rva + (if text_vsize > 0 { text_vsize } else { 1 }), sec_align)
-    let imports = kernel32_imports()
+    let all_imports = kernel32_imports()
+    var imp_used: List<bool> = [false; all_imports.len()]
+    var str_used: List<bool> = [false; img.strings.len()]
+    for i in 0usize..img.fixups.len() {
+        let fx = img.fixups[i]
+        match fx.kind {
+            IatCall => {
+                let u = usize.wrap(fx.target)
+                if u < imp_used.len() { imp_used[u] = true }
+            },
+            StrAddr => {
+                let u = usize.wrap(fx.target)
+                if u < str_used.len() { str_used[u] = true }
+            },
+            _ => {},
+        }
+    }
+    var imports: List<String> = []
+    var imp_slot_map: List<i64> = [-1; all_imports.len()]
+    for i in 0usize..all_imports.len() {
+        if imp_used[i] {
+            imp_slot_map[i] = i64.wrap(imports.len())
+            imports.push(all_imports[i].copy())
+        }
+    }
+    if imports.len() == 0 {
+        imp_slot_map[2] = 0
+        imports.push(all_imports[2].copy())
+    }
     let n_imp = i64.wrap(imports.len())
-    var rdata: List<u8> = []
+    // Pre-size .rdata buffer to avoid repeated reallocations on large modules
+    var est_rdata: usize = usize.wrap((n_imp + 1) * 16 + 128 + n_imp * 32)
+    for i in 0usize..img.strings.len() {
+        if str_used[i] { est_rdata += img.strings[i].len() + 16 }
+    }
+    var rdata: List<u8> = [0u8; est_rdata]
+    unsafe { rdata.set_len(0) }
 
     // Layout inside .rdata:
     // [0 .. (n_imp+1)*8): IAT (Import Address Table)
@@ -228,14 +266,15 @@ pub fn emit_pe64(img: CodeImage) -> List<u8> {
     patch_u32(mut rdata, idt_off + 12, rdata_rva + dll_name_off)
     patch_u32(mut rdata, idt_off + 16, rdata_rva + iat_off)
 
-    // String literals: 8-byte aligned [len: u64][bytes...][0]
-    var str_rvas: List<i64> = []
+    // String literals: 8-byte aligned [len: u64][bytes...][0] (only referenced strings!)
+    var str_rvas: List<i64> = [0; img.strings.len()]
     for i in 0usize..img.strings.len() {
+        if not str_used[i] { continue }
         while (rdata.len() & 7) != 0 { rdata.push(0u8) }
-        str_rvas.push(rdata_rva + i64.wrap(rdata.len()))
-        let s = img.strings[i].copy()
-        push_u64(mut rdata, i64.wrap(s.len()))
-        push_ascii(mut rdata, s.copy())
+        str_rvas[i] = rdata_rva + i64.wrap(rdata.len())
+        let slen = img.strings[i].len()
+        push_u64(mut rdata, i64.wrap(slen))
+        for si in 0usize..slen { rdata.push(img.strings[i].byte_at(si)) }
         rdata.push(0u8)
     }
 
@@ -243,31 +282,17 @@ pub fn emit_pe64(img: CodeImage) -> List<u8> {
     let rdata_raw_sz: i64 = align_up(if rdata_vsize > 0 { rdata_vsize } else { 1 }, file_align)
     let rdata_raw_ptr: i64 = text_raw_ptr + text_raw_sz
 
-    // Section 3: .data (RW globals)
+    // Section 3: .data (zero-initialized RW BSS: 0 bytes on disk, zero-filled by Windows loader!)
     let data_rva: i64 = align_up(rdata_rva + (if rdata_vsize > 0 { rdata_vsize } else { 1 }), sec_align)
     let data_vsize: i64 = img.data_size
-    let data_raw_sz: i64 = align_up(if data_vsize > 0 { data_vsize } else { 1 }, file_align)
-    let data_raw_ptr: i64 = rdata_raw_ptr + rdata_raw_sz
+    let data_uninit_sz: i64 = align_up(if data_vsize > 0 { data_vsize } else { 1 }, file_align)
 
     let size_of_image: i64 = align_up(data_rva + (if data_vsize > 0 { data_vsize } else { 1 }), sec_align)
 
-    // Patch all RIP-relative fixups in a mutable copy of .text
-    var text = img.code.copy()
-    for i in 0usize..img.fixups.len() {
-        let fx = img.fixups[i]
-        let next_rip_rva = text_rva + fx.code_off + 4
-        var target_rva: i64 = 0
-        match fx.kind {
-            IatCall => { target_rva = rdata_rva + iat_off + fx.target * 8 },
-            StrAddr => { target_rva = str_rvas[usize.wrap(fx.target)] },
-            DataAddr => { target_rva = data_rva + fx.target },
-            _ => {},
-        }
-        patch_u32(mut text, fx.code_off, target_rva - next_rip_rva)
-    }
-
-    // --- Assemble Complete PE32+ File ---
-    var pe: List<u8> = []
+    // --- Assemble Complete PE32+ File (single pre-sized allocation, ZERO img.code.copy()!) ---
+    let total_pe_sz = usize.wrap(rdata_raw_ptr + rdata_raw_sz)
+    var pe: List<u8> = [0u8; total_pe_sz]
+    unsafe { pe.set_len(0) }
 
     // 1. DOS Header (64 bytes, e_lfanew = 0x40)
     pe.push(b'M'); pe.push(b'Z')
@@ -290,8 +315,8 @@ pub fn emit_pe64(img: CodeImage) -> List<u8> {
     push_u16(mut pe, 0x020B)                  // Magic: PE32+
     pe.push(1u8); pe.push(0u8)                // LinkerVersion 1.0
     push_u32(mut pe, text_raw_sz)             // SizeOfCode
-    push_u32(mut pe, rdata_raw_sz + data_raw_sz) // SizeOfInitializedData
-    push_u32(mut pe, 0)                       // SizeOfUninitializedData
+    push_u32(mut pe, rdata_raw_sz)            // SizeOfInitializedData
+    push_u32(mut pe, data_uninit_sz)          // SizeOfUninitializedData
     push_u32(mut pe, text_rva + img.entry_off)// AddressOfEntryPoint
     push_u32(mut pe, text_rva)                // BaseOfCode
     push_u64(mut pe, image_base)              // ImageBase
@@ -337,28 +362,37 @@ pub fn emit_pe64(img: CodeImage) -> List<u8> {
     push_u32(mut pe, rdata_raw_ptr)
     push_zeros(mut pe, 12)
     push_u32(mut pe, 0x40000040) // INITIALIZED_DATA | READ
-    // .data
+    // .data (BSS: zero bytes on disk)
     push_name8(mut pe, String(".data"))
     push_u32(mut pe, data_vsize)
     push_u32(mut pe, data_rva)
-    push_u32(mut pe, data_raw_sz)
-    push_u32(mut pe, data_raw_ptr)
+    push_u32(mut pe, 0)
+    push_u32(mut pe, 0)
     push_zeros(mut pe, 12)
-    push_u32(mut pe, 0xC0000040) // INITIALIZED_DATA | READ | WRITE
+    push_u32(mut pe, 0xC0000080) // UNINITIALIZED_DATA | READ | WRITE
 
     // Pad headers to headers_raw (0x200)
     while i64.wrap(pe.len()) < headers_raw { pe.push(0u8) }
 
-    // Write .text + padding
-    for i in 0usize..text.len() { pe.push(text[i]) }
+    // Write .text via fast ERMS bulk append & patch RIP-relative fixups in-place!
+    __calxc_bytes_append(mut pe, img.code)
+    for i in 0usize..img.fixups.len() {
+        let fx = img.fixups[i]
+        let next_rip_rva = text_rva + fx.code_off + 4
+        var target_rva: i64 = 0
+        match fx.kind {
+            IatCall => { target_rva = rdata_rva + iat_off + imp_slot_map[usize.wrap(fx.target)] * 8 },
+            StrAddr => { target_rva = str_rvas[usize.wrap(fx.target)] },
+            DataAddr => { target_rva = data_rva + fx.target },
+            _ => {},
+        }
+        patch_u32(mut pe, text_raw_ptr + fx.code_off, target_rva - next_rip_rva)
+    }
     while i64.wrap(pe.len()) < rdata_raw_ptr { pe.push(0u8) }
 
-    // Write .rdata + padding
-    for i in 0usize..rdata.len() { pe.push(rdata[i]) }
-    while i64.wrap(pe.len()) < data_raw_ptr { pe.push(0u8) }
-
-    // Write .data (zero-initialized)
-    push_zeros(mut pe, data_raw_sz)
+    // Write .rdata via fast ERMS bulk append + padding
+    __calxc_bytes_append(mut pe, rdata)
+    while i64.wrap(pe.len()) < rdata_raw_ptr + rdata_raw_sz { pe.push(0u8) }
 
     return pe
 }
@@ -423,9 +457,29 @@ pub fn emit_pe64_dll(
     let text_raw_sz: i64 = align_up(if text_vsize > 0 { text_vsize } else { 1 }, file_align)
     let text_raw_ptr: i64 = headers_raw
 
-    // Section 2: .rdata (IAT + IDT + ILT + Hint/Names + strings + Export Directory)
+    // Section 2: .rdata (compact IAT + IDT + ILT + Hint/Names + strings + Export Directory)
     let rdata_rva: i64 = align_up(text_rva + (if text_vsize > 0 { text_vsize } else { 1 }), sec_align)
-    let imports = kernel32_imports()
+    let all_imports = kernel32_imports()
+    var imp_used: List<bool> = [false; all_imports.len()]
+    for i in 0usize..img.fixups.len() {
+        let fx = img.fixups[i]
+        if match fx.kind { IatCall => true, _ => false } {
+            let u = usize.wrap(fx.target)
+            if u < imp_used.len() { imp_used[u] = true }
+        }
+    }
+    var imports: List<String> = []
+    var imp_slot_map: List<i64> = [-1; all_imports.len()]
+    for i in 0usize..all_imports.len() {
+        if imp_used[i] {
+            imp_slot_map[i] = i64.wrap(imports.len())
+            imports.push(all_imports[i].copy())
+        }
+    }
+    if imports.len() == 0 {
+        imp_slot_map[2] = 0
+        imports.push(all_imports[2].copy())
+    }
     let n_imp = i64.wrap(imports.len())
     var rdata: List<u8> = []
 
@@ -582,23 +636,10 @@ pub fn emit_pe64_dll(
 
     let size_of_image: i64 = align_up(reloc_rva + (if reloc_vsize > 0 { reloc_vsize } else { 1 }), sec_align)
 
-    // Patch RIP-relative fixups in .text
-    var text = img.code.copy()
-    for i in 0usize..img.fixups.len() {
-        let fx = img.fixups[i]
-        let next_rip_rva = text_rva + fx.code_off + 4
-        var target_rva: i64 = 0
-        match fx.kind {
-            IatCall => { target_rva = rdata_rva + iat_off + fx.target * 8 },
-            StrAddr => { target_rva = str_rvas[usize.wrap(fx.target)] },
-            DataAddr => { target_rva = data_rva + fx.target },
-            _ => {},
-        }
-        patch_u32(mut text, fx.code_off, target_rva - next_rip_rva)
-    }
-
-    // --- Assemble Complete PE32+ DLL ---
-    var pe: List<u8> = []
+    // --- Assemble Complete PE32+ DLL (pre-sized, ZERO img.code.copy()) ---
+    let total_dll_sz = usize.wrap(reloc_raw_ptr + reloc_raw_sz)
+    var pe: List<u8> = [0u8; total_dll_sz]
+    unsafe { pe.set_len(0) }
 
     // 1. DOS Header (64 bytes)
     pe.push(b'M'); pe.push(b'Z')
@@ -692,16 +733,28 @@ pub fn emit_pe64_dll(
 
     while i64.wrap(pe.len()) < headers_raw { pe.push(0u8) }
 
-    for i in 0usize..text.len() { pe.push(text[i]) }
+    __calxc_bytes_append(mut pe, img.code)
+    for i in 0usize..img.fixups.len() {
+        let fx = img.fixups[i]
+        let next_rip_rva = text_rva + fx.code_off + 4
+        var target_rva: i64 = 0
+        match fx.kind {
+            IatCall => { target_rva = rdata_rva + iat_off + imp_slot_map[usize.wrap(fx.target)] * 8 },
+            StrAddr => { target_rva = str_rvas[usize.wrap(fx.target)] },
+            DataAddr => { target_rva = data_rva + fx.target },
+            _ => {},
+        }
+        patch_u32(mut pe, text_raw_ptr + fx.code_off, target_rva - next_rip_rva)
+    }
     while i64.wrap(pe.len()) < rdata_raw_ptr { pe.push(0u8) }
 
-    for i in 0usize..rdata.len() { pe.push(rdata[i]) }
+    __calxc_bytes_append(mut pe, rdata)
     while i64.wrap(pe.len()) < data_raw_ptr { pe.push(0u8) }
 
     push_zeros(mut pe, data_raw_sz)
     while i64.wrap(pe.len()) < reloc_raw_ptr { pe.push(0u8) }
 
-    for i in 0usize..reloc_buf.len() { pe.push(reloc_buf[i]) }
+    __calxc_bytes_append(mut pe, reloc_buf)
     while i64.wrap(pe.len()) < reloc_raw_ptr + reloc_raw_sz { pe.push(0u8) }
 
     return pe
@@ -796,7 +849,8 @@ fn build_coff_archive(
         cur_off += 60 + bsz + (bsz & 1)
     }
 
-    var ar: List<u8> = []
+    var ar: List<u8> = [0u8; usize.wrap(cur_off)]
+    unsafe { ar.set_len(0) }
     push_ascii(mut ar, String("!<arch>\n"))
 
     // 1st Linker Member ("/") — big-endian offsets
@@ -830,7 +884,7 @@ fn build_coff_archive(
     // Optional Longnames Member ("//")
     if ln_body_sz > 0 {
         push_ar_header(mut ar, String("//"), ln_body_sz)
-        for i in 0usize..longnames.len() { ar.push(longnames[i]) }
+        __calxc_bytes_append(mut ar, longnames)
         if (ln_body_sz & 1) != 0 { ar.push(0x0Au8) }
     }
 
@@ -838,9 +892,7 @@ fn build_coff_archive(
     for i in 0usize..member_bodies.len() {
         let bsz = i64.wrap(member_bodies[i].len())
         push_ar_header(mut ar, hdr_names[i].copy(), bsz)
-        for j in 0usize..member_bodies[i].len() {
-            ar.push(member_bodies[i][j])
-        }
+        __calxc_bytes_append(mut ar, member_bodies[i])
         if (bsz & 1) != 0 { ar.push(0x0Au8) }
     }
 
@@ -1133,7 +1185,7 @@ pub fn emit_coff_staticlib(
     }
 
     // Raw section payloads & relocations
-    for i in 0usize..text.len() { obj.push(text[i]) }
+    __calxc_bytes_append(mut obj, text)
     if text_rel_ovfl {
         push_u32(mut obj, text_rel_entries)
         push_u32(mut obj, 0)
@@ -1145,11 +1197,11 @@ pub fn emit_coff_staticlib(
         push_u16(mut obj, text_rels[i].rel_type)
     }
 
-    for i in 0usize..rdata.len() { obj.push(rdata[i]) }
+    __calxc_bytes_append(mut obj, rdata)
     push_zeros(mut obj, data_sz)
 
     if has_on_load {
-        for i in 0usize..crt_data.len() { obj.push(crt_data[i]) }
+        __calxc_bytes_append(mut obj, crt_data)
         for i in 0usize..crt_rels.len() {
             push_u32(mut obj, crt_rels[i].vaddr)
             push_u32(mut obj, crt_rels[i].sym_idx)
@@ -1158,8 +1210,8 @@ pub fn emit_coff_staticlib(
     }
 
     // Symbol Table + String Table
-    for i in 0usize..symtab_bytes.len() { obj.push(symtab_bytes[i]) }
-    for i in 0usize..strtab_bytes.len() { obj.push(strtab_bytes[i]) }
+    __calxc_bytes_append(mut obj, symtab_bytes)
+    __calxc_bytes_append(mut obj, strtab_bytes)
 
     let member_names: List<String> = [obj_name.copy()]
     let member_bodies: List<List<u8>> = [obj]
