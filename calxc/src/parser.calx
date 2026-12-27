@@ -22,12 +22,14 @@ fn __calxc_borrow_enum(xs: List<EnumDecl>, idx: usize) -> EnumDecl { return xs[i
 
 pub fn new_tok_intern() -> List<String> {
     var out: List<String> = []
-    for _ in 0usize..4096 { out.push(__calxc_empty_str()) }
+    out.reserve(8192)
+    for _ in 0usize..8192 { out.push(__calxc_empty_str()) }
     return out
 }
 
 fn new_tok_intern_small() -> List<String> {
     var out: List<String> = []
+    out.reserve(256)
     for _ in 0usize..256 { out.push(__calxc_empty_str()) }
     return out
 }
@@ -45,9 +47,9 @@ fn tok_text_intern(p: mut Parser, t: Token) -> String {
     }
     let idx = usize.wrap(h & p.tok_intern_mask)
     let cand = __calxc_borrow_str(p.tok_intern, idx)
-    if cand.len() == ulen {
+    if cand.len() == ulen and cand.byte_at(0) == p.src.byte_at(lo) and cand.byte_at(ulen - 1) == p.src.byte_at(lo + ulen - 1) {
         var eq = true
-        for k in 0usize..ulen {
+        for k in 1usize..ulen {
             if cand.byte_at(k) != p.src.byte_at(lo + k) { eq = false; break }
         }
         if eq {
@@ -67,9 +69,9 @@ fn tok_span_intern(p: mut Parser, lo: usize, ulen: usize) -> String {
     }
     let idx = usize.wrap(h & p.tok_intern_mask)
     let cand = __calxc_borrow_str(p.tok_intern, idx)
-    if cand.len() == ulen {
+    if cand.len() == ulen and cand.byte_at(0) == p.src.byte_at(lo) and cand.byte_at(ulen - 1) == p.src.byte_at(lo + ulen - 1) {
         var eq = true
-        for k in 0usize..ulen {
+        for k in 1usize..ulen {
             if cand.byte_at(k) != p.src.byte_at(lo + k) { eq = false; break }
         }
         if eq {
@@ -134,19 +136,20 @@ fn keyword_kind_span(src: String, lo: usize, n: usize) -> TokKind {
         if n == 3 and src.byte_at(lo + 1) == b'n' and src.byte_at(lo + 2) == b'd' { return TokKind.KwAnd }
         if n == 2 and src.byte_at(lo + 1) == b's' { return TokKind.KwAs }
     } else if c0 == b'b' {
-        if span_eq_str(src, lo, n, "break") { return TokKind.KwBreak }
+        if n == 5 and span_eq_str(src, lo, n, "break") { return TokKind.KwBreak }
     } else if c0 == b'c' {
-        if span_eq_str(src, lo, n, "const") { return TokKind.KwConst }
-        if span_eq_str(src, lo, n, "continue") { return TokKind.KwContinue }
+        if n == 5 and span_eq_str(src, lo, n, "const") { return TokKind.KwConst }
+        if n == 8 and span_eq_str(src, lo, n, "continue") { return TokKind.KwContinue }
     } else if c0 == b'e' {
-        if span_eq_str(src, lo, n, "else") { return TokKind.KwElse }
-        if span_eq_str(src, lo, n, "enum") { return TokKind.KwEnum }
-        if span_eq_str(src, lo, n, "extern") { return TokKind.KwExtern }
+        if n == 4 {
+            if span_eq_str(src, lo, n, "else") { return TokKind.KwElse }
+            if span_eq_str(src, lo, n, "enum") { return TokKind.KwEnum }
+        } else if n == 6 and span_eq_str(src, lo, n, "extern") { return TokKind.KwExtern }
     } else if c0 == b'f' {
         if n == 2 and src.byte_at(lo + 1) == b'n' { return TokKind.KwFn }
         if n == 3 and src.byte_at(lo + 1) == b'o' and src.byte_at(lo + 2) == b'r' { return TokKind.KwFor }
-        if span_eq_str(src, lo, n, "fail") { return TokKind.KwFail }
-        if span_eq_str(src, lo, n, "false") { return TokKind.KwFalse }
+        if n == 4 and span_eq_str(src, lo, n, "fail") { return TokKind.KwFail }
+        if n == 5 and span_eq_str(src, lo, n, "false") { return TokKind.KwFalse }
     } else if c0 == b'i' {
         if n == 2 {
             let c1 = src.byte_at(lo + 1)
@@ -154,45 +157,47 @@ fn keyword_kind_span(src: String, lo: usize, n: usize) -> TokKind {
             if c1 == b'n' { return TokKind.KwIn }
             return TokKind.Ident
         }
-        if span_eq_str(src, lo, n, "impl") { return TokKind.KwImpl }
-        if span_eq_str(src, lo, n, "import") { return TokKind.KwImport }
-        if span_eq_str(src, lo, n, "interface") { return TokKind.KwInterface }
+        if n == 4 and span_eq_str(src, lo, n, "impl") { return TokKind.KwImpl }
+        if n == 6 and span_eq_str(src, lo, n, "import") { return TokKind.KwImport }
+        if n == 9 and span_eq_str(src, lo, n, "interface") { return TokKind.KwInterface }
     } else if c0 == b'l' {
         if n == 3 and src.byte_at(lo + 1) == b'e' and src.byte_at(lo + 2) == b't' { return TokKind.KwLet }
-        if span_eq_str(src, lo, n, "loop") { return TokKind.KwLoop }
+        if n == 4 and span_eq_str(src, lo, n, "loop") { return TokKind.KwLoop }
     } else if c0 == b'm' {
         if n == 3 and src.byte_at(lo + 1) == b'u' and src.byte_at(lo + 2) == b't' { return TokKind.KwMut }
-        if span_eq_str(src, lo, n, "match") { return TokKind.KwMatch }
-        if span_eq_str(src, lo, n, "module") { return TokKind.KwModule }
+        if n == 5 and span_eq_str(src, lo, n, "match") { return TokKind.KwMatch }
+        if n == 6 and span_eq_str(src, lo, n, "module") { return TokKind.KwModule }
     } else if c0 == b'n' {
         if n == 3 and src.byte_at(lo + 1) == b'o' and src.byte_at(lo + 2) == b't' { return TokKind.KwNot }
-        if span_eq_str(src, lo, n, "none") { return TokKind.KwNone }
+        if n == 4 and span_eq_str(src, lo, n, "none") { return TokKind.KwNone }
     } else if c0 == b'o' {
         if n == 2 and src.byte_at(lo + 1) == b'r' { return TokKind.KwOr }
         if n == 3 and src.byte_at(lo + 1) == b'w' and src.byte_at(lo + 2) == b'n' { return TokKind.KwOwn }
     } else if c0 == b'p' {
         if n == 3 and src.byte_at(lo + 1) == b'u' and src.byte_at(lo + 2) == b'b' { return TokKind.KwPub }
     } else if c0 == b'r' {
-        if span_eq_str(src, lo, n, "return") { return TokKind.KwReturn }
+        if n == 6 and span_eq_str(src, lo, n, "return") { return TokKind.KwReturn }
     } else if c0 == b's' {
-        if span_eq_str(src, lo, n, "struct") { return TokKind.KwStruct }
+        if n == 6 and span_eq_str(src, lo, n, "struct") { return TokKind.KwStruct }
     } else if c0 == b't' {
-        if span_eq_str(src, lo, n, "true") { return TokKind.KwTrue }
-        if n == 3 and src.byte_at(lo + 1) == b'r' and src.byte_at(lo + 2) == b'y' { return TokKind.KwTry }
-        if span_eq_str(src, lo, n, "type") { return TokKind.KwType }
+        if n == 4 {
+            if span_eq_str(src, lo, n, "true") { return TokKind.KwTrue }
+            if span_eq_str(src, lo, n, "type") { return TokKind.KwType }
+        } else if n == 3 and src.byte_at(lo + 1) == b'r' and src.byte_at(lo + 2) == b'y' { return TokKind.KwTry }
     } else if c0 == b'u' {
-        if span_eq_str(src, lo, n, "unsafe") { return TokKind.KwUnsafe }
+        if n == 6 and span_eq_str(src, lo, n, "unsafe") { return TokKind.KwUnsafe }
     } else if c0 == b'v' {
         if n == 3 and src.byte_at(lo + 1) == b'a' and src.byte_at(lo + 2) == b'r' { return TokKind.KwVar }
     } else if c0 == b'w' {
-        if span_eq_str(src, lo, n, "while") { return TokKind.KwWhile }
+        if n == 5 and span_eq_str(src, lo, n, "while") { return TokKind.KwWhile }
     }
     return TokKind.Ident
 }
 
 fn lex_fast(src: String) -> List<Token> {
-    var out: List<Token> = []
     let n = src.len()
+    var out: List<Token> = []
+    out.reserve(n / 5 + 16)
     var i: usize = 0
     var line: i64 = 1
     var col: i64 = 1
@@ -252,7 +257,7 @@ fn lex_fast(src: String) -> List<Token> {
         let scol = col
 
         // Fast path: Identifiers & Keywords (ZERO string allocations!)
-        if lex_is_alpha(b) {
+        if (b >= b'a' and b <= b'z') or (b >= b'A' and b <= b'Z') or b == b'_' {
             if b == b'b' and i + 1 < n and src.byte_at(i + 1) == b'\'' {
                 i += 2; col += 2
                 while i < n {
@@ -265,10 +270,17 @@ fn lex_fast(src: String) -> List<Token> {
                 continue
             }
             i += 1
-            while i < n and lex_is_alnum(src.byte_at(i)) { i += 1 }
+            while i < n {
+                let c = src.byte_at(i)
+                if (c >= b'a' and c <= b'z') or (c >= b'0' and c <= b'9') or c == b'_' or (c >= b'A' and c <= b'Z') {
+                    i += 1
+                } else {
+                    break
+                }
+            }
             let wlen = i - start
             col += i64.wrap(wlen)
-            let k = keyword_kind_span(src, start, wlen)
+            let k = if b >= b'a' and b <= b'w' and wlen >= 2 and wlen <= 9 { keyword_kind_span(src, start, wlen) } else { TokKind.Ident }
             out.push(Token { kind: k, start: i64.wrap(start), len: i64.wrap(wlen), line: sline, col: scol })
             continue
         }
@@ -5430,7 +5442,14 @@ fn parse_source_append_impl(pool_in: own AstPool, file_path: own String, src: ow
         ti_use = if src.len() < 4096 { new_tok_intern_small() } else { new_tok_intern() }
     }
     let ti_mask = u64(ti_use.len() - 1)
-    var p = Parser { src: src, toks: toks, pos: 0, gt_pending: 0, last_prec: 0, saw_closure: false, in_fn_body: false, fn_has_complex_bind: false, fn_locals: [], pool: pool_in, tok_intern: ti_use, tok_intern_mask: ti_mask, s_void: String("void") }
+    var pool_work = pool_in
+    if pool_work.exprs.len() == 0 and toks.len() > 64 {
+        let tlen = toks.len()
+        pool_work.exprs.reserve(tlen / 5 + 32)
+        pool_work.stmts.reserve(tlen / 24 + 16)
+        pool_work.fns.reserve(tlen / 256 + 8)
+    }
+    var p = Parser { src: src, toks: toks, pos: 0, gt_pending: 0, last_prec: 0, saw_closure: false, in_fn_body: false, fn_has_complex_bind: false, fn_locals: [], pool: pool_work, tok_intern: ti_use, tok_intern_mask: ti_mask, s_void: String("void") }
     p.pool.file_path = file_path
     while not at(p, TokKind.Eof) {
         let item_start = cur(p).start

@@ -274,6 +274,11 @@ fn build_attr_lookup(pool: AstPool, active_mods: Set<String>) -> AttrLookup {
     var item_imp_orig = Map<String, String>()
     var alias_mod_map = Map<String, i32>()
     var alias_uniq_map = Map<String, i32>()
+    if n_imp > 32 {
+        mod_imp_map.reserve(n_imp / 2 + 16)
+        item_imp_mod.reserve(n_imp)
+        item_imp_orig.reserve(n_imp)
+    }
     let n_ta = pool.type_alias_decls.len()
     for ii in 0usize..n_imp {
         let plen = pool.imports[ii].path.len()
@@ -670,6 +675,218 @@ fn emit_fn_decl(pool: AstPool, lut: AttrLookup, fd: FnDecl) -> String {
     }
     let cf = if can_fail { "true" } else { "false" }
     return "FnDecl \{ name: String({calx_str_lit(fd.name)}), is_pub: {pb}, is_unsafe: {uns}, generics: {str_list_expr(fd.type_params.copy())}, lengths: {str_list_expr(fd.lengths)}, params: {params}, result: {emit_type_ref(pool, lut, fd.mod_name.copy(), fd.type_params.copy(), res_tn)}, error: {emit_type_ref(pool, lut, fd.mod_name.copy(), fd.type_params, err_tn)}, can_fail: {cf}, doc: String({calx_str_lit(fd.doc)}) \}"
+}
+
+fn enc_s(out: mut String, s: String) {
+    out.push_str("{s.len()}:")
+    out.push_str(s)
+}
+
+fn enc_n(out: mut String, n: usize) {
+    out.push_str("{n}:")
+}
+
+fn enc_sl(out: mut String, xs: List<String>) {
+    enc_n(mut out, xs.len())
+    for i in 0usize..xs.len() { enc_s(mut out, xs[i]) }
+}
+
+fn enc_ty_exp(out: mut String, raw: String) {
+    let s = trim_s(raw)
+    if s.is_empty() or s == "void" or s == "()" {
+        out.push('T'); enc_s(mut out, String("()")); enc_n(mut out, 0); return
+    }
+    if s.len() > 1 and s.byte_at(s.len() - 1) == b'?' {
+        out.push('O'); enc_ty_exp(mut out, s[0..s.len() - 1].copy()); return
+    }
+    if s.starts_with("[") and s.ends_with("]") and s.len() >= 2 {
+        let parts = split_top_level(s[1..s.len() - 1].copy(), b';')
+        if parts.len() == 2 {
+            out.push('A'); enc_s(mut out, s); enc_s(mut out, parts[1].copy()); enc_ty_exp(mut out, parts[0].copy()); return
+        }
+    }
+    if s.starts_with("(") and s.ends_with(")") and s.len() >= 2 {
+        let parts = split_top_level(s[1..s.len() - 1].copy(), b',')
+        out.push('T'); enc_s(mut out, s); enc_n(mut out, parts.len())
+        for i in 0usize..parts.len() { enc_ty_exp(mut out, parts[i].copy()) }
+        return
+    }
+    if s.starts_with("*const ") {
+        out.push('P'); enc_s(mut out, s.copy()); enc_ty_exp(mut out, s[7..s.len()].copy()); return
+    }
+    if s.starts_with("*") and s.len() > 1 {
+        out.push('P'); enc_s(mut out, s.copy()); enc_ty_exp(mut out, s[1..s.len()].copy()); return
+    }
+    if s.starts_with("dyn ") {
+        out.push('D'); enc_s(mut out, s.copy()); enc_s(mut out, trim_s(s[4..s.len()].copy())); return
+    }
+    if s == "Self" { out.push('S'); return }
+    if is_all_digits(s.copy()) { out.push('K'); enc_s(mut out, s); return }
+    if s.starts_with("fn(") or s.starts_with("unsafe fn(") or s.starts_with("extern ") {
+        out.push('F'); enc_s(mut out, s); return
+    }
+    var lt: usize = s.len()
+    for i in 0usize..s.len() { if s.byte_at(i) == b'<' { lt = i; break } }
+    if lt < s.len() and s.ends_with(">") {
+        let bname = trim_s(s[0..lt].copy())
+        let parts = split_top_level(s[lt + 1..s.len() - 1].copy(), b',')
+        if bname == "List" and parts.len() == 1 {
+            out.push('L'); enc_ty_exp(mut out, parts[0].copy()); return
+        }
+        out.push('G'); enc_s(mut out, s); enc_s(mut out, bname); enc_n(mut out, parts.len())
+        for i in 0usize..parts.len() { enc_ty_exp(mut out, parts[i].copy()) }
+        return
+    }
+    out.push('N'); enc_s(mut out, s)
+}
+
+fn enc_ty(out: mut String, pool: AstPool, lut: AttrLookup, cur_mod: String, own_tparams: List<String>, raw: String) {
+    if is_prim_type_fast_a(raw) { out.push('N'); enc_s(mut out, raw); return }
+    if raw.len() > 2 and raw.byte_at(raw.len() - 1) == b'?' {
+        let inn = raw[0..raw.len() - 1].copy()
+        if is_prim_type_fast_a(inn) { out.push('O'); out.push('N'); enc_s(mut out, inn); return }
+    } else if raw.starts_with("List<") and raw.ends_with(">") and raw.len() > 6 {
+        let inn = raw[5..raw.len() - 1].copy()
+        if is_prim_type_fast_a(inn) { out.push('L'); out.push('N'); enc_s(mut out, inn); return }
+    }
+    enc_ty_exp(mut out, expand_type_alias(pool, lut, cur_mod, own_tparams, raw, 0))
+}
+
+fn enc_fields(out: mut String, pool: AstPool, lut: AttrLookup, cur_mod: String, own_tparams: List<String>, fields: List<StructField>) {
+    enc_n(mut out, fields.len())
+    for i in 0usize..fields.len() {
+        let f = fields[i].copy()
+        enc_s(mut out, f.name)
+        enc_ty(mut out, pool, lut, cur_mod.copy(), own_tparams.copy(), f.type_name)
+        out.push(if f.is_pub { '1' } else { '0' })
+        enc_s(mut out, f.default_text)
+        enc_n(mut out, f.attrs.len())
+        for ai in 0usize..f.attrs.len() {
+            enc_s(mut out, f.attrs[ai].name)
+            enc_sl(mut out, f.attrs[ai].args)
+        }
+        enc_s(mut out, f.doc)
+    }
+}
+
+fn enc_struct_decl(out: mut String, pool: AstPool, lut: AttrLookup, sd: StructDecl) {
+    enc_s(mut out, sd.name)
+    out.push(if sd.is_pub { '1' } else { '0' })
+    enc_sl(mut out, sd.type_params)
+    enc_sl(mut out, sd.lengths)
+    enc_fields(mut out, pool, lut, sd.mod_name.copy(), sd.type_params.copy(), sd.fields)
+    enc_s(mut out, sd.doc)
+}
+
+fn enc_enum_decl(out: mut String, pool: AstPool, lut: AttrLookup, ed: EnumDecl) {
+    enc_s(mut out, ed.name)
+    out.push(if ed.is_pub { '1' } else { '0' })
+    enc_sl(mut out, ed.type_params)
+    enc_sl(mut out, ed.lengths)
+    enc_n(mut out, ed.variants.len())
+    for vi in 0usize..ed.variants.len() {
+        enc_s(mut out, ed.variants[vi])
+        let vdoc = if vi < ed.variant_docs.len() { ed.variant_docs[vi].copy() } else { String() }
+        let vval = if vi < ed.variant_val_texts.len() { ed.variant_val_texts[vi].copy() } else { String() }
+        let pt_csv = if vi < ed.variant_types.len() { ed.variant_types[vi].copy() } else { String() }
+        let pf_csv = if vi < ed.variant_fields.len() { ed.variant_fields[vi].copy() } else { String() }
+        if pt_csv.is_empty() {
+            enc_n(mut out, 0); enc_n(mut out, 0)
+        } else {
+            let ptypes = split_top_level(pt_csv, b',')
+            if pf_csv.is_empty() {
+                enc_n(mut out, ptypes.len())
+                for pi in 0usize..ptypes.len() {
+                    enc_ty(mut out, pool, lut, ed.mod_name.copy(), ed.type_params.copy(), ptypes[pi].copy())
+                }
+                enc_n(mut out, 0)
+            } else {
+                enc_n(mut out, 0)
+                let fnames = split_top_level(pf_csv, b',')
+                enc_n(mut out, ptypes.len())
+                for pi in 0usize..ptypes.len() {
+                    let fnm = if pi < fnames.len() { fnames[pi].copy() } else { "f{pi}" }
+                    enc_s(mut out, fnm)
+                    enc_ty(mut out, pool, lut, ed.mod_name.copy(), ed.type_params.copy(), ptypes[pi].copy())
+                    out.push('1')
+                    enc_s(mut out, String())
+                    enc_n(mut out, 0)
+                    enc_s(mut out, String())
+                }
+            }
+        }
+        enc_s(mut out, vval)
+        enc_s(mut out, vdoc)
+    }
+    enc_s(mut out, ed.repr_type)
+    enc_s(mut out, ed.doc)
+}
+
+fn emit_compact_decoder(src: mut String) {
+    src.push_str("fn __ru(s: str, p: mut usize) -> usize \{\n")
+    src.push_str("    var n: usize = 0\n")
+    src.push_str("    while p < s.len() \{\n")
+    src.push_str("        let b = s.byte_at(p)\n")
+    src.push_str("        p += 1\n")
+    src.push_str("        if b == b':' \{ break \}\n")
+    src.push_str("        n = n * 10 + usize(b - b'0')\n")
+    src.push_str("    \}\n")
+    src.push_str("    return n\n")
+    src.push_str("\}\n")
+    src.push_str("fn __rs(s: str, p: mut usize) -> String \{\n")
+    src.push_str("    let n = __ru(s, mut p)\n")
+    src.push_str("    if n == 0 \{ return String() \}\n")
+    src.push_str("    let r = String(s[p..p + n])\n")
+    src.push_str("    p += n\n")
+    src.push_str("    return r\n")
+    src.push_str("\}\n")
+    src.push_str("fn __rb(s: str, p: mut usize) -> bool \{ let b = s.byte_at(p) == b'1'; p += 1; return b \}\n")
+    src.push_str("fn __rsl(s: str, p: mut usize) -> List<String> \{\n")
+    src.push_str("    let n = __ru(s, mut p)\n")
+    src.push_str("    var out: List<String> = []\n")
+    src.push_str("    for _ in 0usize..n \{ out.push(__rs(s, mut p)) \}\n")
+    src.push_str("    return out\n")
+    src.push_str("\}\n")
+    src.push_str("fn __rt(s: str, p: mut usize) -> TypeRef \{\n")
+    src.push_str("    let tag = s.byte_at(p); p += 1\n")
+    src.push_str("    if tag == b'N' \{ let nm = __rs(s, mut p); return TypeRef \{ kind: TypeKind.Named, text: nm.copy(), name: nm, args: List<TypeRef>(), len: String() \} \}\n")
+    src.push_str("    if tag == b'O' \{ let t = __rt(s, mut p); let tx = \"\{t.text\}?\"; return TypeRef \{ kind: TypeKind.Optional, text: tx, name: String(), args: [t], len: String() \} \}\n")
+    src.push_str("    if tag == b'L' \{ let t = __rt(s, mut p); let tx = \"List<\{t.text\}>\"; return TypeRef \{ kind: TypeKind.Named, text: tx, name: String(\"List\"), args: [t], len: String() \} \}\n")
+    src.push_str("    if tag == b'G' \{ let tx = __rs(s, mut p); let nm = __rs(s, mut p); let n = __ru(s, mut p); var a: List<TypeRef> = []; for _ in 0usize..n \{ a.push(__rt(s, mut p)) \}; return TypeRef \{ kind: TypeKind.Named, text: tx, name: nm, args: a, len: String() \} \}\n")
+    src.push_str("    if tag == b'A' \{ let tx = __rs(s, mut p); let ln = __rs(s, mut p); let t = __rt(s, mut p); return TypeRef \{ kind: TypeKind.Array, text: tx, name: String(), args: [t], len: ln \} \}\n")
+    src.push_str("    if tag == b'T' \{ let tx = __rs(s, mut p); let n = __ru(s, mut p); var a: List<TypeRef> = []; for _ in 0usize..n \{ a.push(__rt(s, mut p)) \}; return TypeRef \{ kind: TypeKind.Tuple, text: tx, name: String(), args: a, len: String() \} \}\n")
+    src.push_str("    if tag == b'P' \{ let tx = __rs(s, mut p); let t = __rt(s, mut p); return TypeRef \{ kind: TypeKind.Pointer, text: tx, name: String(), args: [t], len: String() \} \}\n")
+    src.push_str("    if tag == b'D' \{ let tx = __rs(s, mut p); let nm = __rs(s, mut p); return TypeRef \{ kind: TypeKind.Dyn, text: tx, name: nm, args: List<TypeRef>(), len: String() \} \}\n")
+    src.push_str("    if tag == b'S' \{ return TypeRef \{ kind: TypeKind.SelfType, text: String(\"Self\"), name: String(\"Self\"), args: List<TypeRef>(), len: String() \} \}\n")
+    src.push_str("    if tag == b'K' \{ let ln = __rs(s, mut p); return TypeRef \{ kind: TypeKind.Length, text: ln.copy(), name: ln.copy(), args: List<TypeRef>(), len: ln \} \}\n")
+    src.push_str("    let tx = __rs(s, mut p); return TypeRef \{ kind: TypeKind.Function, text: tx, name: String(), args: List<TypeRef>(), len: String() \}\n")
+    src.push_str("\}\n")
+    src.push_str("fn __rf(s: str, p: mut usize) -> Field \{\n")
+    src.push_str("    let nm = __rs(s, mut p); let ty = __rt(s, mut p); let pb = __rb(s, mut p); let df = __rs(s, mut p)\n")
+    src.push_str("    let na = __ru(s, mut p); var ats: List<AttributeUse> = []\n")
+    src.push_str("    for _ in 0usize..na \{ let an = __rs(s, mut p); let aa = __rsl(s, mut p); ats.push(AttributeUse \{ name: an, args: aa \}) \}\n")
+    src.push_str("    let dc = __rs(s, mut p)\n")
+    src.push_str("    return Field \{ name: nm, ty: ty, is_pub: pb, default: df, attributes: ats, doc: dc \}\n")
+    src.push_str("\}\n")
+    src.push_str("fn __rsd(s: str, p: mut usize) -> StructDecl \{\n")
+    src.push_str("    let nm = __rs(s, mut p); let pb = __rb(s, mut p); let gs = __rsl(s, mut p); let ls = __rsl(s, mut p)\n")
+    src.push_str("    let nf = __ru(s, mut p); var fs: List<Field> = []\n")
+    src.push_str("    for _ in 0usize..nf \{ fs.push(__rf(s, mut p)) \}\n")
+    src.push_str("    return StructDecl \{ name: nm, is_pub: pb, generics: gs, lengths: ls, fields: fs, doc: __rs(s, mut p) \}\n")
+    src.push_str("\}\n")
+    src.push_str("fn __red(s: str, p: mut usize) -> EnumDecl \{\n")
+    src.push_str("    let nm = __rs(s, mut p); let pb = __rb(s, mut p); let gs = __rsl(s, mut p); let ls = __rsl(s, mut p)\n")
+    src.push_str("    let nv = __ru(s, mut p); var vs: List<Variant> = []\n")
+    src.push_str("    for _ in 0usize..nv \{\n")
+    src.push_str("        let vn = __rs(s, mut p)\n")
+    src.push_str("        let np = __ru(s, mut p); var ps: List<TypeRef> = []; for _ in 0usize..np \{ ps.push(__rt(s, mut p)) \}\n")
+    src.push_str("        let nf = __ru(s, mut p); var fs: List<Field> = []; for _ in 0usize..nf \{ fs.push(__rf(s, mut p)) \}\n")
+    src.push_str("        let vv = __rs(s, mut p); let vd = __rs(s, mut p)\n")
+    src.push_str("        vs.push(Variant \{ name: vn, payload: ps, fields: fs, value: vv, doc: vd \})\n")
+    src.push_str("    \}\n")
+    src.push_str("    let rp = __rs(s, mut p); let dc = __rs(s, mut p)\n")
+    src.push_str("    return EnumDecl \{ name: nm, is_pub: pb, generics: gs, lengths: ls, variants: vs, repr: rp, doc: dc \}\n")
+    src.push_str("\}\n")
 }
 
 fn format_import(imp: ImportDecl) -> String {
@@ -1087,89 +1304,150 @@ pub fn expand_attributes(pool: AstPool, file_path: String, base_dir: String) -> 
             src.push('\n')
         }
     }
-    src.push_str("fn __tr(kind: TypeKind, text: String, name: String, len: String, args: List<TypeRef>) -> TypeRef \{\n")
-    src.push_str("    return TypeRef \{ kind: kind, text: text, name: name, args: args, len: len \}\n")
-    src.push_str("\}\n")
-    src.push_str("fn __tn(s: str) -> TypeRef \{\n")
-    src.push_str("    let st = String(s)\n")
-    src.push_str("    return TypeRef \{ kind: TypeKind.Named, text: st.copy(), name: st, args: List<TypeRef>(), len: String() \}\n")
-    src.push_str("\}\n")
-    src.push_str("fn __to(t: TypeRef) -> TypeRef \{\n")
-    src.push_str("    let tx = \"\{t.text\}?\"\n")
-    src.push_str("    return TypeRef \{ kind: TypeKind.Optional, text: tx, name: String(), args: [t], len: String() \}\n")
-    src.push_str("\}\n")
-    src.push_str("fn __tl(t: TypeRef) -> TypeRef \{\n")
-    src.push_str("    let tx = \"List<\{t.text\}>\"\n")
-    src.push_str("    return TypeRef \{ kind: TypeKind.Named, text: tx, name: String(\"List\"), args: [t], len: String() \}\n")
-    src.push_str("\}\n")
-    src.push_str("fn __au(n: str, a: List<String>) -> AttributeUse \{ return AttributeUse \{ name: String(n), args: a \} \}\n")
-    src.push_str("fn __au0(n: str) -> AttributeUse \{ return AttributeUse \{ name: String(n), args: List<String>() \} \}\n")
-    src.push_str("fn __f(n: str, ty: TypeRef, p: bool) -> Field \{\n")
-    src.push_str("    return Field \{ name: String(n), ty: ty, is_pub: p, default: String(), attributes: List<AttributeUse>(), doc: String() \}\n")
-    src.push_str("\}\n")
-    src.push_str("fn __fd(n: str, ty: TypeRef, p: bool, d: str) -> Field \{\n")
-    src.push_str("    return Field \{ name: String(n), ty: ty, is_pub: p, default: String(d), attributes: List<AttributeUse>(), doc: String() \}\n")
-    src.push_str("\}\n")
-    src.push_str("fn __fa(n: str, ty: TypeRef, p: bool, a: List<AttributeUse>) -> Field \{\n")
-    src.push_str("    return Field \{ name: String(n), ty: ty, is_pub: p, default: String(), attributes: a, doc: String() \}\n")
-    src.push_str("\}\n")
-    src.push_str("fn __sd(n: str, p: bool, fs: List<Field>) -> StructDecl \{\n")
-    src.push_str("    return StructDecl \{ name: String(n), is_pub: p, generics: List<String>(), lengths: List<String>(), fields: fs, doc: String() \}\n")
-    src.push_str("\}\n")
-    src.push_str("fn __v(n: str) -> Variant \{\n")
-    src.push_str("    return Variant \{ name: String(n), payload: List<TypeRef>(), fields: List<Field>(), value: String(), doc: String() \}\n")
-    src.push_str("\}\n")
-    src.push_str("fn __vp(n: str, ps: List<TypeRef>) -> Variant \{\n")
-    src.push_str("    return Variant \{ name: String(n), payload: ps, fields: List<Field>(), value: String(), doc: String() \}\n")
-    src.push_str("\}\n")
-    src.push_str("fn __ed(n: str, p: bool, vs: List<Variant>) -> EnumDecl \{\n")
-    src.push_str("    return EnumDecl \{ name: String(n), is_pub: p, generics: List<String>(), lengths: List<String>(), variants: vs, repr: String(), doc: String() \}\n")
-    src.push_str("\}\n")
-    let batch_sz: usize = 12
-    let n_batches = (uses.len() + batch_sz - 1) / batch_sz
-    for bi in 0usize..n_batches {
-        src.push_str("fn __ab_{bi}() \{\n")
-        let lo = bi * batch_sz
-        var hi = lo + batch_sz
-        if hi > uses.len() { hi = uses.len() }
-        for ui in lo..hi {
-            let u = uses[ui].copy()
-            let afd = __calxc_borrow_fn(pool.fns, u.fn_idx)
-            let takes_decl = afd.params.len() > 0 and (afd.params[0].type_name == "Decl" or afd.params[0].type_name.ends_with(".Decl"))
-            let can_fail = afd.ret_type.contains("!")
-            var d_expr = if u.decl_kind == 0 {
-                emit_struct_decl(pool, lut, __calxc_borrow_struct(pool.structs, u.decl_idx))
-            } else if u.decl_kind == 1 {
-                emit_enum_decl(pool, lut, __calxc_borrow_enum(pool.enums, u.decl_idx))
-            } else {
-                emit_fn_decl(pool, lut, __calxc_borrow_fn(pool.fns, u.decl_idx))
+    let use_compact = uses.len() >= 16
+    var has_fn_use = false
+    if use_compact {
+        for ui in 0usize..uses.len() {
+            if uses[ui].decl_kind == 2 { has_fn_use = true; break }
+        }
+    }
+    if not use_compact or has_fn_use {
+        src.push_str("fn __tr(kind: TypeKind, text: String, name: String, len: String, args: List<TypeRef>) -> TypeRef \{\n")
+        src.push_str("    return TypeRef \{ kind: kind, text: text, name: name, args: args, len: len \}\n")
+        src.push_str("\}\n")
+        src.push_str("fn __tn(s: str) -> TypeRef \{\n")
+        src.push_str("    let st = String(s)\n")
+        src.push_str("    return TypeRef \{ kind: TypeKind.Named, text: st.copy(), name: st, args: List<TypeRef>(), len: String() \}\n")
+        src.push_str("\}\n")
+        src.push_str("fn __to(t: TypeRef) -> TypeRef \{\n")
+        src.push_str("    let tx = \"\{t.text\}?\"\n")
+        src.push_str("    return TypeRef \{ kind: TypeKind.Optional, text: tx, name: String(), args: [t], len: String() \}\n")
+        src.push_str("\}\n")
+        src.push_str("fn __tl(t: TypeRef) -> TypeRef \{\n")
+        src.push_str("    let tx = \"List<\{t.text\}>\"\n")
+        src.push_str("    return TypeRef \{ kind: TypeKind.Named, text: tx, name: String(\"List\"), args: [t], len: String() \}\n")
+        src.push_str("\}\n")
+    }
+    if use_compact {
+        emit_compact_decoder(mut src)
+        var blob = String()
+        var body_src = String()
+        let batch_sz: usize = 48
+        let n_batches = (uses.len() + batch_sz - 1) / batch_sz
+        for bi in 0usize..n_batches {
+            body_src.push_str("fn __ab_{bi}(__p: mut usize) \{\n")
+            let lo = bi * batch_sz
+            var hi = lo + batch_sz
+            if hi > uses.len() { hi = uses.len() }
+            for ui in lo..hi {
+                let u = uses[ui].copy()
+                let afd = __calxc_borrow_fn(pool.fns, u.fn_idx)
+                let takes_decl = afd.params.len() > 0 and (afd.params[0].type_name == "Decl" or afd.params[0].type_name.ends_with(".Decl"))
+                let can_fail = afd.ret_type.contains("!")
+                var d_expr = if u.decl_kind == 0 {
+                    enc_struct_decl(mut blob, pool, lut, __calxc_borrow_struct(pool.structs, u.decl_idx))
+                    String("__rsd(__D, mut __p)")
+                } else if u.decl_kind == 1 {
+                    enc_enum_decl(mut blob, pool, lut, __calxc_borrow_enum(pool.enums, u.decl_idx))
+                    String("__red(__D, mut __p)")
+                } else {
+                    emit_fn_decl(pool, lut, __calxc_borrow_fn(pool.fns, u.decl_idx))
+                }
+                if takes_decl {
+                    d_expr = if u.decl_kind == 0 { "Decl.Struct({d_expr})" }
+                        else if u.decl_kind == 1 { "Decl.Enum({d_expr})" }
+                        else { "Decl.Fn({d_expr})" }
+                }
+                var call_args = d_expr
+                for ai in 0usize..u.attr.args.len() {
+                    call_args.push_str(", {u.attr.args[ai]}")
+                }
+                let call_name = if not afd.mod_name.is_empty() { "__attr_fn_{u.fn_idx}" } else { afd.name.copy() }
+                if can_fail {
+                    body_src.push_str("    match {call_name}({call_args}) \{ ok(g) => answer(g), err(e) => refuse(e) \}\n")
+                } else {
+                    body_src.push_str("    answer({call_name}({call_args}))\n")
+                }
             }
-            if takes_decl {
-                d_expr = if u.decl_kind == 0 { "Decl.Struct({d_expr})" }
-                    else if u.decl_kind == 1 { "Decl.Enum({d_expr})" }
-                    else { "Decl.Fn({d_expr})" }
+            body_src.push_str("\}\n")
+        }
+        src.push_str("const __D: str = {calx_str_lit(blob)}\n")
+        src.push_str(body_src)
+        src.push_str("fn main() \{\n    var __p: usize = 0\n")
+        for bi in 0usize..n_batches {
+            src.push_str("    __ab_{bi}(mut __p)\n")
+        }
+        src.push_str("\}\n")
+    } else {
+        src.push_str("fn __au(n: str, a: List<String>) -> AttributeUse \{ return AttributeUse \{ name: String(n), args: a \} \}\n")
+        src.push_str("fn __au0(n: str) -> AttributeUse \{ return AttributeUse \{ name: String(n), args: List<String>() \} \}\n")
+        src.push_str("fn __f(n: str, ty: TypeRef, p: bool) -> Field \{\n")
+        src.push_str("    return Field \{ name: String(n), ty: ty, is_pub: p, default: String(), attributes: List<AttributeUse>(), doc: String() \}\n")
+        src.push_str("\}\n")
+        src.push_str("fn __fd(n: str, ty: TypeRef, p: bool, d: str) -> Field \{\n")
+        src.push_str("    return Field \{ name: String(n), ty: ty, is_pub: p, default: String(d), attributes: List<AttributeUse>(), doc: String() \}\n")
+        src.push_str("\}\n")
+        src.push_str("fn __fa(n: str, ty: TypeRef, p: bool, a: List<AttributeUse>) -> Field \{\n")
+        src.push_str("    return Field \{ name: String(n), ty: ty, is_pub: p, default: String(), attributes: a, doc: String() \}\n")
+        src.push_str("\}\n")
+        src.push_str("fn __sd(n: str, p: bool, fs: List<Field>) -> StructDecl \{\n")
+        src.push_str("    return StructDecl \{ name: String(n), is_pub: p, generics: List<String>(), lengths: List<String>(), fields: fs, doc: String() \}\n")
+        src.push_str("\}\n")
+        src.push_str("fn __v(n: str) -> Variant \{\n")
+        src.push_str("    return Variant \{ name: String(n), payload: List<TypeRef>(), fields: List<Field>(), value: String(), doc: String() \}\n")
+        src.push_str("\}\n")
+        src.push_str("fn __vp(n: str, ps: List<TypeRef>) -> Variant \{\n")
+        src.push_str("    return Variant \{ name: String(n), payload: ps, fields: List<Field>(), value: String(), doc: String() \}\n")
+        src.push_str("\}\n")
+        src.push_str("fn __ed(n: str, p: bool, vs: List<Variant>) -> EnumDecl \{\n")
+        src.push_str("    return EnumDecl \{ name: String(n), is_pub: p, generics: List<String>(), lengths: List<String>(), variants: vs, repr: String(), doc: String() \}\n")
+        src.push_str("\}\n")
+        let batch_sz: usize = 12
+        let n_batches = (uses.len() + batch_sz - 1) / batch_sz
+        for bi in 0usize..n_batches {
+            src.push_str("fn __ab_{bi}() \{\n")
+            let lo = bi * batch_sz
+            var hi = lo + batch_sz
+            if hi > uses.len() { hi = uses.len() }
+            for ui in lo..hi {
+                let u = uses[ui].copy()
+                let afd = __calxc_borrow_fn(pool.fns, u.fn_idx)
+                let takes_decl = afd.params.len() > 0 and (afd.params[0].type_name == "Decl" or afd.params[0].type_name.ends_with(".Decl"))
+                let can_fail = afd.ret_type.contains("!")
+                var d_expr = if u.decl_kind == 0 {
+                    emit_struct_decl(pool, lut, __calxc_borrow_struct(pool.structs, u.decl_idx))
+                } else if u.decl_kind == 1 {
+                    emit_enum_decl(pool, lut, __calxc_borrow_enum(pool.enums, u.decl_idx))
+                } else {
+                    emit_fn_decl(pool, lut, __calxc_borrow_fn(pool.fns, u.decl_idx))
+                }
+                if takes_decl {
+                    d_expr = if u.decl_kind == 0 { "Decl.Struct({d_expr})" }
+                        else if u.decl_kind == 1 { "Decl.Enum({d_expr})" }
+                        else { "Decl.Fn({d_expr})" }
+                }
+                var call_args = d_expr
+                for ai in 0usize..u.attr.args.len() {
+                    call_args.push_str(", {u.attr.args[ai]}")
+                }
+                let call_name = if not afd.mod_name.is_empty() { "__attr_fn_{u.fn_idx}" } else { afd.name.copy() }
+                if can_fail {
+                    src.push_str("    match {call_name}({call_args}) \{\n")
+                    src.push_str("        ok(g) => answer(g),\n")
+                    src.push_str("        err(e) => refuse(e),\n")
+                    src.push_str("    \}\n")
+                } else {
+                    src.push_str("    answer({call_name}({call_args}))\n")
+                }
             }
-            var call_args = d_expr
-            for ai in 0usize..u.attr.args.len() {
-                call_args.push_str(", {u.attr.args[ai]}")
-            }
-            let call_name = if not afd.mod_name.is_empty() { "__attr_fn_{u.fn_idx}" } else { afd.name.copy() }
-            if can_fail {
-                src.push_str("    match {call_name}({call_args}) \{\n")
-                src.push_str("        ok(g) => answer(g),\n")
-                src.push_str("        err(e) => refuse(e),\n")
-                src.push_str("    \}\n")
-            } else {
-                src.push_str("    answer({call_name}({call_args}))\n")
-            }
+            src.push_str("\}\n")
+        }
+        src.push_str("fn main() \{\n")
+        for bi in 0usize..n_batches {
+            src.push_str("    __ab_{bi}()\n")
         }
         src.push_str("\}\n")
     }
-    src.push_str("fn main() \{\n")
-    for bi in 0usize..n_batches {
-        src.push_str("    __ab_{bi}()\n")
-    }
-    src.push_str("\}\n")
 
     // Filename MUST end with `__calxc_attr_run.calx` so lower.calx skips recursive attribute expansion.
     let runner_fname = "calxc_{hash_path_hex(file_path.copy())}___calxc_attr_run.calx"
@@ -1277,8 +1555,9 @@ pub fn expand_attributes(pool: AstPool, file_path: String, base_dir: String) -> 
         var found: usize = out_txt.len()
         var scan = pos
         while scan + marker.len() <= out_txt.len() {
+            if out_txt.byte_at(scan) != 0u8 { scan += 1; continue }
             var eq = true
-            for mi in 0usize..marker.len() {
+            for mi in 1usize..marker.len() {
                 if out_txt.byte_at(scan + mi) != marker.byte_at(mi) { eq = false; break }
             }
             if eq { found = scan; break }
