@@ -1,0 +1,4126 @@
+// Greenfield AArch64 (ARMv8-A) Native Machine-Code Assembler, Code Generator, and Micro-Runtime.
+// Emits raw 32-bit fixed-width AArch64 instructions directly into a byte buffer with exact fixups
+// for both Linux AArch64 (ELF64, raw Linux syscalls) and macOS Apple Silicon (Mach-O 64, Darwin syscalls).
+// Zero LLVM, zero Clang, zero external assembler, zero C runtime.
+
+import ir.{IrFn, IrModule, IrType, intern_str, ir_c, ir_dead, ir_ty}
+import x64.{CodeImage, FixKind, Fixup}
+
+pub enum Arm64TargetOs {
+    Linux
+    Darwin
+}
+
+// --- AArch64 General-Purpose Registers (X0..X30, SP/XZR=31) ---
+const X0: i32 = 0
+const X1: i32 = 1
+const X2: i32 = 2
+const X3: i32 = 3
+const X4: i32 = 4
+const X5: i32 = 5
+const X8: i32 = 8
+const X9: i32 = 9
+const X10: i32 = 10
+const X11: i32 = 11
+const X12: i32 = 12
+const X13: i32 = 13
+const X14: i32 = 14
+const X15: i32 = 15
+const X16: i32 = 16
+const X17: i32 = 17
+const X19: i32 = 19
+const X20: i32 = 20
+const X21: i32 = 21
+const X22: i32 = 22
+const X23: i32 = 23
+const X24: i32 = 24
+const X25: i32 = 25
+const X26: i32 = 26
+const FP: i32 = 29
+const LR: i32 = 30
+const SP: i32 = 31
+const XZR: i32 = 31
+
+// Scalar FP registers D0..D3
+const D0: i32 = 0
+const D1: i32 = 1
+const D2: i32 = 2
+const D3: i32 = 3
+
+// AArch64 condition codes
+const COND_EQ: i64 = 0
+const COND_NE: i64 = 1
+const COND_HS: i64 = 2  // unsigned >= (CS)
+const COND_LO: i64 = 3  // unsigned <  (CC)
+const COND_MI: i64 = 4  // negative / FP <
+const COND_VC: i64 = 7  // no overflow
+const COND_HI: i64 = 8  // unsigned >
+const COND_LS: i64 = 9  // unsigned <= / FP <=
+const COND_GE: i64 = 10 // signed >= / FP >=
+const COND_LT: i64 = 11 // signed <
+const COND_GT: i64 = 12 // signed > / FP >
+const COND_LE: i64 = 13 // signed <=
+
+// --- .data Layout (writable static runtime state) ---
+const DATA_ARENA_CUR: i64 = 0
+const DATA_ARENA_END: i64 = 8
+const DATA_CAPTURE_STR: i64 = 16
+const DATA_PAR_DEPTH: i64 = 24
+const DATA_FMT_BUF: i64 = 64      // 256 bytes scratch formatting buffer
+const DATA_NONE_PAIR: i64 = 320   // 16 bytes {0, 0} static Option.None
+const DATA_EMPTY_LIST: i64 = 336  // 24 bytes {0, 0, 0} static empty List
+const DATA_EMPTY_STR: i64 = 360   // 24 bytes {&DATA_EMPTY_NUL, 0, 0} static empty StrBuf
+const DATA_EMPTY_NUL: i64 = 384   // 8 bytes of 0
+const DATA_TIMESPEC: i64 = 392    // 16 bytes struct timespec
+const DATA_TOTAL_SIZE: i64 = 512
+
+// --- Micro-Runtime Helper Indices ---
+const RT_WRITE_RAW: i64 = 0
+const RT_PRINT_STR: i64 = 1
+const RT_EPRINT_STR: i64 = 2
+const RT_PRINT_NL: i64 = 3
+const RT_EPRINT_NL: i64 = 4
+const RT_PRINT_I64: i64 = 5
+const RT_EPRINT_I64: i64 = 6
+const RT_PRINT_BOOL: i64 = 7
+const RT_PRINT_F64: i64 = 8
+const RT_ALLOC: i64 = 9
+const RT_FREE: i64 = 10
+const RT_MEMCPY: i64 = 11
+const RT_PANIC: i64 = 12
+const RT_PAIR_NEW: i64 = 13
+const RT_LIST_NEW: i64 = 14
+const RT_LIST_REPEAT: i64 = 15
+const RT_LIST_PUSH: i64 = 16
+const RT_LIST_POP: i64 = 17
+const RT_LIST_COPY: i64 = 18
+const RT_BYTES_APPEND: i64 = 19
+const RT_STR_FROM_LIT: i64 = 20
+const RT_STR_ENSURE: i64 = 21
+const RT_STR_PUSH_BYTE: i64 = 22
+const RT_STR_PUSH_STR: i64 = 23
+const RT_STR_CONCAT: i64 = 24
+const RT_STR_EQ: i64 = 25
+const RT_STR_COPY: i64 = 26
+const RT_STR_SLICE: i64 = 27
+const RT_STR_STARTS_WITH: i64 = 28
+const RT_STR_ENDS_WITH: i64 = 29
+const RT_STR_REPLACE: i64 = 30
+const RT_STR_FROM_UTF8: i64 = 31
+const RT_I64_TO_STR: i64 = 32
+const RT_F64_TO_STR: i64 = 33
+const RT_BOOL_TO_STR: i64 = 34
+const RT_F64_PARSE: i64 = 35
+const RT_MAP_NEW: i64 = 36
+const RT_MAP_INSERT: i64 = 37
+const RT_MAP_GET: i64 = 38
+const RT_MAP_CONTAINS: i64 = 39
+const RT_MAP_REMOVE: i64 = 40
+const RT_MAP_FIND_PTR: i64 = 41
+const RT_MAP_COPY: i64 = 42
+const RT_OS_EXIT: i64 = 43
+const RT_OS_NAME: i64 = 44
+const RT_TIME_NOW_NS: i64 = 45
+const RT_FS_READ_TEXT: i64 = 46
+const RT_FS_WRITE_BYTES: i64 = 47
+const RT_FS_REMOVE: i64 = 48
+const RT_FS_IS_FILE: i64 = 49
+const RT_STDIN_READ: i64 = 50
+const RT_COUNT: usize = 51
+
+// Local branch patch kinds
+const LFIX_B26: i32 = 0     // B / BL imm26
+const LFIX_B19: i32 = 1     // B.cond / CBZ / CBNZ imm19
+const LFIX_ADR21: i32 = 2   // ADR imm21
+const LFIX_JT_REL32: i32 = 3 // 32-bit signed offset relative to jump-table base
+
+pub struct Arm64Asm {
+    os: Arm64TargetOs
+    buf: List<u8>
+    fixups: List<Fixup>
+    fn_call_offs: List<i64>
+    fn_call_tgts: List<i32>
+    fn_adr_offs: List<i64>
+    fn_adr_tgts: List<i32>
+    rt_call_offs: List<i64>
+    rt_call_tgts: List<i32>
+    lfix_offs: List<i64>
+    lfix_lbls: List<i32>
+    lfix_kinds: List<i32>
+    lfix_bases: List<i32>
+    labels: List<i64>
+    // Interned runtime strings
+    str_true: i32
+    str_false: i32
+    str_nl: i32
+    str_oob: i32
+    str_dot: i32
+    str_minus: i32
+    str_nan: i32
+    str_inf: i32
+    str_linux: i32
+    str_macos: i32
+    str_io_err: i32
+}
+
+// --- Low-Level Byte Buffer & Patching ---
+
+fn emit_u32(a: mut Arm64Asm, inst: i64) {
+    a.buf.push(u8.wrap(inst & 0xFF))
+    a.buf.push(u8.wrap((inst >> 8) & 0xFF))
+    a.buf.push(u8.wrap((inst >> 16) & 0xFF))
+    a.buf.push(u8.wrap((inst >> 24) & 0xFF))
+}
+
+fn read_u32(a: Arm64Asm, off: i64) -> i64 {
+    let u = usize.wrap(off)
+    return i64(a.buf[u]) | (i64(a.buf[u + 1]) << 8) | (i64(a.buf[u + 2]) << 16) | (i64(a.buf[u + 3]) << 24)
+}
+
+fn patch_u32(a: mut Arm64Asm, off: i64, inst: i64) {
+    let u = usize.wrap(off)
+    a.buf[u] = u8.wrap(inst & 0xFF)
+    a.buf[u + 1] = u8.wrap((inst >> 8) & 0xFF)
+    a.buf[u + 2] = u8.wrap((inst >> 16) & 0xFF)
+    a.buf[u + 3] = u8.wrap((inst >> 24) & 0xFF)
+}
+
+fn here(a: Arm64Asm) -> i64 {
+    return i64.wrap(a.buf.len())
+}
+
+fn new_label(a: mut Arm64Asm) -> i32 {
+    let id = i32.wrap(a.labels.len())
+    a.labels.push(-1)
+    return id
+}
+
+fn bind_label(a: mut Arm64Asm, id: i32) {
+    a.labels[usize.wrap(id)] = here(a)
+}
+
+fn resolve_local_labels(a: mut Arm64Asm) {
+    for i in 0usize..a.lfix_offs.len() {
+        let off = a.lfix_offs[i]
+        let tgt = a.labels[usize.wrap(a.lfix_lbls[i])]
+        let kind = a.lfix_kinds[i]
+        if kind == LFIX_B26 {
+            let imm26 = ((tgt - off) >> 2) & 0x03FFFFFF
+            let orig = read_u32(a, off) & 0xFC000000
+            patch_u32(mut a, off, orig | imm26)
+        } else if kind == LFIX_B19 {
+            let imm19 = ((tgt - off) >> 2) & 0x7FFFF
+            let orig = read_u32(a, off) & 0xFF00001F
+            patch_u32(mut a, off, orig | (imm19 << 5))
+        } else if kind == LFIX_ADR21 {
+            let delta = tgt - off
+            let immlo = delta & 3
+            let immhi = (delta >> 2) & 0x7FFFF
+            let orig = read_u32(a, off) & 0x9F00001F
+            patch_u32(mut a, off, orig | (immlo << 29) | (immhi << 5))
+        } else if kind == LFIX_JT_REL32 {
+            let base = a.labels[usize.wrap(a.lfix_bases[i])]
+            patch_u32(mut a, off, (tgt - base) & 0xFFFFFFFF)
+        }
+    }
+    a.lfix_offs = []
+    a.lfix_lbls = []
+    a.lfix_kinds = []
+    a.lfix_bases = []
+    a.labels = []
+}
+
+fn align_up(v: i64, a: i64) -> i64 {
+    return (v + a - 1) & (~(a - 1))
+}
+
+fn is_darwin_os(os: Arm64TargetOs) -> bool {
+    return match os { Darwin => true, Linux => false }
+}
+
+// =========================================================================
+// AArch64 (ARMv8-A) 32-bit Fixed-Width Instruction Encoder
+// =========================================================================
+
+// --- ALU Immediate & Move ---
+
+fn a64_nop(a: mut Arm64Asm) {
+    emit_u32(mut a, 0xD503201F)
+}
+
+fn a64_add_imm(a: mut Arm64Asm, rd: i32, rn: i32, imm12: i64) {
+    emit_u32(mut a, 0x91000000 | ((imm12 & 0xFFF) << 10) | (i64(rn & 31) << 5) | i64(rd & 31))
+}
+
+fn a64_add_imm_lsl12(a: mut Arm64Asm, rd: i32, rn: i32, imm12: i64) {
+    emit_u32(mut a, 0x91400000 | ((imm12 & 0xFFF) << 10) | (i64(rn & 31) << 5) | i64(rd & 31))
+}
+
+fn a64_adds_imm(a: mut Arm64Asm, rd: i32, rn: i32, imm12: i64) {
+    emit_u32(mut a, 0xB1000000 | ((imm12 & 0xFFF) << 10) | (i64(rn & 31) << 5) | i64(rd & 31))
+}
+
+fn a64_sub_imm(a: mut Arm64Asm, rd: i32, rn: i32, imm12: i64) {
+    emit_u32(mut a, 0xD1000000 | ((imm12 & 0xFFF) << 10) | (i64(rn & 31) << 5) | i64(rd & 31))
+}
+
+fn a64_sub_imm_lsl12(a: mut Arm64Asm, rd: i32, rn: i32, imm12: i64) {
+    emit_u32(mut a, 0xD1400000 | ((imm12 & 0xFFF) << 10) | (i64(rn & 31) << 5) | i64(rd & 31))
+}
+
+fn a64_subs_imm(a: mut Arm64Asm, rd: i32, rn: i32, imm12: i64) {
+    emit_u32(mut a, 0xF1000000 | ((imm12 & 0xFFF) << 10) | (i64(rn & 31) << 5) | i64(rd & 31))
+}
+
+fn a64_cmp_imm(a: mut Arm64Asm, rn: i32, imm12: i64) {
+    a64_subs_imm(mut a, XZR, rn, imm12)
+}
+
+fn a64_cmn_imm(a: mut Arm64Asm, rn: i32, imm12: i64) {
+    a64_adds_imm(mut a, XZR, rn, imm12)
+}
+
+fn a64_movz(a: mut Arm64Asm, rd: i32, imm16: i64, hw: i64) {
+    emit_u32(mut a, 0xD2800000 | ((hw & 3) << 21) | ((imm16 & 0xFFFF) << 5) | i64(rd & 31))
+}
+
+fn a64_movk(a: mut Arm64Asm, rd: i32, imm16: i64, hw: i64) {
+    emit_u32(mut a, 0xF2800000 | ((hw & 3) << 21) | ((imm16 & 0xFFFF) << 5) | i64(rd & 31))
+}
+
+fn a64_movn(a: mut Arm64Asm, rd: i32, imm16: i64, hw: i64) {
+    emit_u32(mut a, 0x92800000 | ((hw & 3) << 21) | ((imm16 & 0xFFFF) << 5) | i64(rd & 31))
+}
+
+// Materialize any 64-bit immediate into Rd cleanly using MOVZ/MOVN + MOVK (1 to 4 instructions).
+fn a64_mov_imm64(a: mut Arm64Asm, rd: i32, val: i64) {
+    let c0 = val & 0xFFFF
+    let c1 = (val >> 16) & 0xFFFF
+    let c2 = (val >> 32) & 0xFFFF
+    let c3 = (val >> 48) & 0xFFFF
+    if val >= 0 and val <= 0xFFFF {
+        a64_movz(mut a, rd, c0, 0)
+        return
+    }
+    if val < 0 and val >= -65536 {
+        a64_movn(mut a, rd, (~val) & 0xFFFF, 0)
+        return
+    }
+    var zcnt: i32 = 0
+    var fcnt: i32 = 0
+    if c0 == 0 { zcnt += 1 } else if c0 == 0xFFFF { fcnt += 1 }
+    if c1 == 0 { zcnt += 1 } else if c1 == 0xFFFF { fcnt += 1 }
+    if c2 == 0 { zcnt += 1 } else if c2 == 0xFFFF { fcnt += 1 }
+    if c3 == 0 { zcnt += 1 } else if c3 == 0xFFFF { fcnt += 1 }
+
+    if fcnt > zcnt {
+        var first = true
+        if c0 != 0xFFFF { a64_movn(mut a, rd, (~c0) & 0xFFFF, 0); first = false }
+        if c1 != 0xFFFF {
+            if first { a64_movn(mut a, rd, (~c1) & 0xFFFF, 1); first = false }
+            else { a64_movk(mut a, rd, c1, 1) }
+        }
+        if c2 != 0xFFFF {
+            if first { a64_movn(mut a, rd, (~c2) & 0xFFFF, 2); first = false }
+            else { a64_movk(mut a, rd, c2, 2) }
+        }
+        if c3 != 0xFFFF {
+            if first { a64_movn(mut a, rd, (~c3) & 0xFFFF, 3); first = false }
+            else { a64_movk(mut a, rd, c3, 3) }
+        }
+        if first { a64_movn(mut a, rd, 0, 0) }
+    } else {
+        var first = true
+        if c0 != 0 { a64_movz(mut a, rd, c0, 0); first = false }
+        if c1 != 0 {
+            if first { a64_movz(mut a, rd, c1, 1); first = false }
+            else { a64_movk(mut a, rd, c1, 1) }
+        }
+        if c2 != 0 {
+            if first { a64_movz(mut a, rd, c2, 2); first = false }
+            else { a64_movk(mut a, rd, c2, 2) }
+        }
+        if c3 != 0 {
+            if first { a64_movz(mut a, rd, c3, 3); first = false }
+            else { a64_movk(mut a, rd, c3, 3) }
+        }
+        if first { a64_movz(mut a, rd, 0, 0) }
+    }
+}
+
+// --- ALU Register Operations ---
+
+fn a64_mov_rr(a: mut Arm64Asm, rd: i32, rm: i32) {
+    if rd == rm { return }
+    if rd == SP or rm == SP {
+        a64_add_imm(mut a, rd, rm, 0)
+    } else {
+        // ORR Xd, XZR, Xm
+        emit_u32(mut a, 0xAA0003E0 | (i64(rm & 31) << 16) | i64(rd & 31))
+    }
+}
+
+pub fn a64_mov32_rr(a: mut Arm64Asm, rd: i32, rm: i32) {
+    // ORR Wd, WZR, Wm (zero-extends low 32 bits to 64 bits)
+    emit_u32(mut a, 0x2A0003E0 | (i64(rm & 31) << 16) | i64(rd & 31))
+}
+
+fn a64_add_rr(a: mut Arm64Asm, rd: i32, rn: i32, rm: i32) {
+    emit_u32(mut a, 0x8B000000 | (i64(rm & 31) << 16) | (i64(rn & 31) << 5) | i64(rd & 31))
+}
+
+fn a64_add_ext_uxtx(a: mut Arm64Asm, rd: i32, rn: i32, rm: i32) {
+    // ADD Xd, Xn|SP, Xm, UXTX (safe when Rd or Rn is SP!)
+    emit_u32(mut a, 0x8B206000 | (i64(rm & 31) << 16) | (i64(rn & 31) << 5) | i64(rd & 31))
+}
+
+fn a64_sub_ext_uxtx(a: mut Arm64Asm, rd: i32, rn: i32, rm: i32) {
+    // SUB Xd, Xn|SP, Xm, UXTX (safe when Rd or Rn is SP!)
+    emit_u32(mut a, 0xCB206000 | (i64(rm & 31) << 16) | (i64(rn & 31) << 5) | i64(rd & 31))
+}
+
+fn a64_add_lsl(a: mut Arm64Asm, rd: i32, rn: i32, rm: i32, shift: i64) {
+    emit_u32(mut a, 0x8B000000 | (i64(rm & 31) << 16) | ((shift & 63) << 10) | (i64(rn & 31) << 5) | i64(rd & 31))
+}
+
+fn a64_sub_rr(a: mut Arm64Asm, rd: i32, rn: i32, rm: i32) {
+    emit_u32(mut a, 0xCB000000 | (i64(rm & 31) << 16) | (i64(rn & 31) << 5) | i64(rd & 31))
+}
+
+fn a64_subs_rr(a: mut Arm64Asm, rd: i32, rn: i32, rm: i32) {
+    emit_u32(mut a, 0xEB000000 | (i64(rm & 31) << 16) | (i64(rn & 31) << 5) | i64(rd & 31))
+}
+
+fn a64_cmp_rr(a: mut Arm64Asm, rn: i32, rm: i32) {
+    a64_subs_rr(mut a, XZR, rn, rm)
+}
+
+fn a64_neg(a: mut Arm64Asm, rd: i32, rm: i32) {
+    a64_sub_rr(mut a, rd, XZR, rm)
+}
+
+fn a64_mul(a: mut Arm64Asm, rd: i32, rn: i32, rm: i32) {
+    // MADD Xd, Xn, Xm, XZR
+    emit_u32(mut a, 0x9B007C00 | (i64(rm & 31) << 16) | (i64(rn & 31) << 5) | i64(rd & 31))
+}
+
+fn a64_msub(a: mut Arm64Asm, rd: i32, rn: i32, rm: i32, ra: i32) {
+    // MSUB Xd, Xn, Xm, Xa -> Xd = Xa - Xn * Xm
+    emit_u32(mut a, 0x9B008000 | (i64(rm & 31) << 16) | (i64(ra & 31) << 10) | (i64(rn & 31) << 5) | i64(rd & 31))
+}
+
+fn a64_umulh(a: mut Arm64Asm, rd: i32, rn: i32, rm: i32) {
+    emit_u32(mut a, 0x9BC07C00 | (i64(rm & 31) << 16) | (i64(rn & 31) << 5) | i64(rd & 31))
+}
+
+fn a64_sdiv(a: mut Arm64Asm, rd: i32, rn: i32, rm: i32) {
+    emit_u32(mut a, 0x9AC00C00 | (i64(rm & 31) << 16) | (i64(rn & 31) << 5) | i64(rd & 31))
+}
+
+fn a64_udiv(a: mut Arm64Asm, rd: i32, rn: i32, rm: i32) {
+    emit_u32(mut a, 0x9AC00800 | (i64(rm & 31) << 16) | (i64(rn & 31) << 5) | i64(rd & 31))
+}
+
+fn a64_and_rr(a: mut Arm64Asm, rd: i32, rn: i32, rm: i32) {
+    emit_u32(mut a, 0x8A000000 | (i64(rm & 31) << 16) | (i64(rn & 31) << 5) | i64(rd & 31))
+}
+
+fn a64_orr_rr(a: mut Arm64Asm, rd: i32, rn: i32, rm: i32) {
+    emit_u32(mut a, 0xAA000000 | (i64(rm & 31) << 16) | (i64(rn & 31) << 5) | i64(rd & 31))
+}
+
+fn a64_eor_rr(a: mut Arm64Asm, rd: i32, rn: i32, rm: i32) {
+    emit_u32(mut a, 0xCA000000 | (i64(rm & 31) << 16) | (i64(rn & 31) << 5) | i64(rd & 31))
+}
+
+fn a64_mvn(a: mut Arm64Asm, rd: i32, rm: i32) {
+    // ORN Xd, XZR, Xm
+    emit_u32(mut a, 0xAA2003E0 | (i64(rm & 31) << 16) | i64(rd & 31))
+}
+
+pub fn a64_tst_rr(a: mut Arm64Asm, rn: i32, rm: i32) {
+    // ANDS XZR, Xn, Xm
+    emit_u32(mut a, 0xEA00001F | (i64(rm & 31) << 16) | (i64(rn & 31) << 5))
+}
+
+fn a64_lslv(a: mut Arm64Asm, rd: i32, rn: i32, rm: i32) {
+    emit_u32(mut a, 0x9AC02000 | (i64(rm & 31) << 16) | (i64(rn & 31) << 5) | i64(rd & 31))
+}
+
+fn a64_lsrv(a: mut Arm64Asm, rd: i32, rn: i32, rm: i32) {
+    emit_u32(mut a, 0x9AC02400 | (i64(rm & 31) << 16) | (i64(rn & 31) << 5) | i64(rd & 31))
+}
+
+fn a64_asrv(a: mut Arm64Asm, rd: i32, rn: i32, rm: i32) {
+    emit_u32(mut a, 0x9AC02800 | (i64(rm & 31) << 16) | (i64(rn & 31) << 5) | i64(rd & 31))
+}
+
+fn a64_rorv(a: mut Arm64Asm, rd: i32, rn: i32, rm: i32) {
+    emit_u32(mut a, 0x9AC02C00 | (i64(rm & 31) << 16) | (i64(rn & 31) << 5) | i64(rd & 31))
+}
+
+fn a64_ubfm(a: mut Arm64Asm, rd: i32, rn: i32, immr: i64, imms: i64) {
+    emit_u32(mut a, 0xD3400000 | ((immr & 63) << 16) | ((imms & 63) << 10) | (i64(rn & 31) << 5) | i64(rd & 31))
+}
+
+fn a64_sbfm(a: mut Arm64Asm, rd: i32, rn: i32, immr: i64, imms: i64) {
+    emit_u32(mut a, 0x93400000 | ((immr & 63) << 16) | ((imms & 63) << 10) | (i64(rn & 31) << 5) | i64(rd & 31))
+}
+
+fn a64_lsl_imm(a: mut Arm64Asm, rd: i32, rn: i32, shift: i64) {
+    if shift == 0 {
+        a64_mov_rr(mut a, rd, rn)
+        return
+    }
+    let s = shift & 63
+    a64_ubfm(mut a, rd, rn, 64 - s, 63 - s)
+}
+
+fn a64_lsr_imm(a: mut Arm64Asm, rd: i32, rn: i32, shift: i64) {
+    a64_ubfm(mut a, rd, rn, shift & 63, 63)
+}
+
+pub fn a64_asr_imm(a: mut Arm64Asm, rd: i32, rn: i32, shift: i64) {
+    a64_sbfm(mut a, rd, rn, shift & 63, 63)
+}
+
+fn a64_cset(a: mut Arm64Asm, rd: i32, cond: i64) {
+    // CSINC Xd, XZR, XZR, invert(cond)
+    let inv = (cond ^ 1) & 15
+    emit_u32(mut a, 0x9A9F07E0 | (inv << 12) | i64(rd & 31))
+}
+
+pub fn a64_csel(a: mut Arm64Asm, rd: i32, rn: i32, rm: i32, cond: i64) {
+    emit_u32(mut a, 0x9A800000 | (i64(rm & 31) << 16) | ((cond & 15) << 12) | (i64(rn & 31) << 5) | i64(rd & 31))
+}
+
+// --- PC-Relative Addressing ---
+
+fn a64_adr_label(a: mut Arm64Asm, rd: i32, lbl: i32) {
+    a.lfix_offs.push(here(a))
+    a.lfix_lbls.push(lbl)
+    a.lfix_kinds.push(LFIX_ADR21)
+    a.lfix_bases.push(-1)
+    emit_u32(mut a, 0x10000000 | i64(rd & 31))
+}
+
+fn a64_adrp(a: mut Arm64Asm, rd: i32, page_imm21: i64) {
+    let immlo = page_imm21 & 3
+    let immhi = (page_imm21 >> 2) & 0x7FFFF
+    emit_u32(mut a, 0x90000000 | (immlo << 29) | (immhi << 5) | i64(rd & 31))
+}
+
+// Emit ADRP Xd, #0 + ADD Xd, Xd, #0 with StrAddr / DataAddr fixup (patched by Mach-O / ELF64 emitter!)
+fn a64_lea_str(a: mut Arm64Asm, rd: i32, str_idx: i32) {
+    let off = here(a)
+    a.fixups.push(Fixup { kind: FixKind.StrAddr, code_off: off, target: i64(str_idx) })
+    a64_adrp(mut a, rd, 0)
+    a64_add_imm(mut a, rd, rd, 0)
+}
+
+fn a64_lea_data(a: mut Arm64Asm, rd: i32, data_off: i64) {
+    let off = here(a)
+    a.fixups.push(Fixup { kind: FixKind.DataAddr, code_off: off, target: data_off })
+    a64_adrp(mut a, rd, 0)
+    a64_add_imm(mut a, rd, rd, 0)
+}
+
+fn a64_lea_fn(a: mut Arm64Asm, rd: i32, fn_idx: i64) {
+    a.fn_adr_offs.push(here(a))
+    a.fn_adr_tgts.push(i32.wrap(fn_idx))
+    emit_u32(mut a, 0x10000000 | i64(rd & 31))
+}
+
+// --- Floating-Point / Scalar SIMD (D0..D31, S0..S31) ---
+
+fn a64_fmov_d_x(a: mut Arm64Asm, dd: i32, xn: i32) {
+    emit_u32(mut a, 0x9E670000 | (i64(xn & 31) << 5) | i64(dd & 31))
+}
+
+fn a64_fmov_x_d(a: mut Arm64Asm, xd: i32, dn: i32) {
+    emit_u32(mut a, 0x9E660000 | (i64(dn & 31) << 5) | i64(xd & 31))
+}
+
+fn a64_fmov_s_w(a: mut Arm64Asm, sd: i32, wn: i32) {
+    emit_u32(mut a, 0x1E270000 | (i64(wn & 31) << 5) | i64(sd & 31))
+}
+
+fn a64_fmov_w_s(a: mut Arm64Asm, wd: i32, sn: i32) {
+    emit_u32(mut a, 0x1E260000 | (i64(sn & 31) << 5) | i64(wd & 31))
+}
+
+pub fn a64_fmov_dd(a: mut Arm64Asm, dd: i32, dn: i32) {
+    if dd == dn { return }
+    emit_u32(mut a, 0x1E604000 | (i64(dn & 31) << 5) | i64(dd & 31))
+}
+
+fn a64_fadd(a: mut Arm64Asm, dd: i32, dn: i32, dm: i32) {
+    emit_u32(mut a, 0x1E602800 | (i64(dm & 31) << 16) | (i64(dn & 31) << 5) | i64(dd & 31))
+}
+
+fn a64_fsub(a: mut Arm64Asm, dd: i32, dn: i32, dm: i32) {
+    emit_u32(mut a, 0x1E603800 | (i64(dm & 31) << 16) | (i64(dn & 31) << 5) | i64(dd & 31))
+}
+
+fn a64_fmul(a: mut Arm64Asm, dd: i32, dn: i32, dm: i32) {
+    emit_u32(mut a, 0x1E600800 | (i64(dm & 31) << 16) | (i64(dn & 31) << 5) | i64(dd & 31))
+}
+
+fn a64_fdiv(a: mut Arm64Asm, dd: i32, dn: i32, dm: i32) {
+    emit_u32(mut a, 0x1E601800 | (i64(dm & 31) << 16) | (i64(dn & 31) << 5) | i64(dd & 31))
+}
+
+fn a64_fneg(a: mut Arm64Asm, dd: i32, dn: i32) {
+    emit_u32(mut a, 0x1E614000 | (i64(dn & 31) << 5) | i64(dd & 31))
+}
+
+fn a64_fsqrt(a: mut Arm64Asm, dd: i32, dn: i32) {
+    emit_u32(mut a, 0x1E61C000 | (i64(dn & 31) << 5) | i64(dd & 31))
+}
+
+fn a64_fcmp(a: mut Arm64Asm, dn: i32, dm: i32) {
+    emit_u32(mut a, 0x1E602000 | (i64(dm & 31) << 16) | (i64(dn & 31) << 5))
+}
+
+pub fn a64_fcmp_zero(a: mut Arm64Asm, dn: i32) {
+    emit_u32(mut a, 0x1E602008 | (i64(dn & 31) << 5))
+}
+
+fn a64_scvtf(a: mut Arm64Asm, dd: i32, xn: i32) {
+    emit_u32(mut a, 0x9E620000 | (i64(xn & 31) << 5) | i64(dd & 31))
+}
+
+fn a64_fcvtzs(a: mut Arm64Asm, xd: i32, dn: i32) {
+    emit_u32(mut a, 0x9E780000 | (i64(dn & 31) << 5) | i64(xd & 31))
+}
+
+fn a64_fcvt_s_d(a: mut Arm64Asm, sd: i32, dn: i32) {
+    emit_u32(mut a, 0x1E624000 | (i64(dn & 31) << 5) | i64(sd & 31))
+}
+
+fn a64_fcvt_d_s(a: mut Arm64Asm, dd: i32, sn: i32) {
+    emit_u32(mut a, 0x1E22C000 | (i64(sn & 31) << 5) | i64(dd & 31))
+}
+
+fn a64_fmadd(a: mut Arm64Asm, dd: i32, dn: i32, dm: i32, da: i32) {
+    emit_u32(mut a, 0x1F400000 | (i64(dm & 31) << 16) | (i64(da & 31) << 10) | (i64(dn & 31) << 5) | i64(dd & 31))
+}
+
+// --- Memory Load / Store ---
+
+fn a64_ldr64_uoff(a: mut Arm64Asm, rt: i32, rn: i32, byte_off: i64) {
+    let imm12 = (byte_off >> 3) & 0xFFF
+    emit_u32(mut a, 0xF9400000 | (imm12 << 10) | (i64(rn & 31) << 5) | i64(rt & 31))
+}
+
+fn a64_str64_uoff(a: mut Arm64Asm, rt: i32, rn: i32, byte_off: i64) {
+    let imm12 = (byte_off >> 3) & 0xFFF
+    emit_u32(mut a, 0xF9000000 | (imm12 << 10) | (i64(rn & 31) << 5) | i64(rt & 31))
+}
+
+fn a64_ldr32_uoff(a: mut Arm64Asm, rt: i32, rn: i32, byte_off: i64) {
+    let imm12 = (byte_off >> 2) & 0xFFF
+    emit_u32(mut a, 0xB9400000 | (imm12 << 10) | (i64(rn & 31) << 5) | i64(rt & 31))
+}
+
+pub fn a64_ldrsw_uoff(a: mut Arm64Asm, rt: i32, rn: i32, byte_off: i64) {
+    let imm12 = (byte_off >> 2) & 0xFFF
+    emit_u32(mut a, 0xB9800000 | (imm12 << 10) | (i64(rn & 31) << 5) | i64(rt & 31))
+}
+
+fn a64_str32_uoff(a: mut Arm64Asm, rt: i32, rn: i32, byte_off: i64) {
+    let imm12 = (byte_off >> 2) & 0xFFF
+    emit_u32(mut a, 0xB9000000 | (imm12 << 10) | (i64(rn & 31) << 5) | i64(rt & 31))
+}
+
+fn a64_ldrh_uoff(a: mut Arm64Asm, rt: i32, rn: i32, byte_off: i64) {
+    let imm12 = (byte_off >> 1) & 0xFFF
+    emit_u32(mut a, 0x79400000 | (imm12 << 10) | (i64(rn & 31) << 5) | i64(rt & 31))
+}
+
+pub fn a64_ldrsh_uoff(a: mut Arm64Asm, rt: i32, rn: i32, byte_off: i64) {
+    let imm12 = (byte_off >> 1) & 0xFFF
+    emit_u32(mut a, 0x79800000 | (imm12 << 10) | (i64(rn & 31) << 5) | i64(rt & 31))
+}
+
+fn a64_strh_uoff(a: mut Arm64Asm, rt: i32, rn: i32, byte_off: i64) {
+    let imm12 = (byte_off >> 1) & 0xFFF
+    emit_u32(mut a, 0x79000000 | (imm12 << 10) | (i64(rn & 31) << 5) | i64(rt & 31))
+}
+
+fn a64_ldrb_uoff(a: mut Arm64Asm, rt: i32, rn: i32, byte_off: i64) {
+    let imm12 = byte_off & 0xFFF
+    emit_u32(mut a, 0x39400000 | (imm12 << 10) | (i64(rn & 31) << 5) | i64(rt & 31))
+}
+
+pub fn a64_ldrsb_uoff(a: mut Arm64Asm, rt: i32, rn: i32, byte_off: i64) {
+    let imm12 = byte_off & 0xFFF
+    emit_u32(mut a, 0x39800000 | (imm12 << 10) | (i64(rn & 31) << 5) | i64(rt & 31))
+}
+
+fn a64_strb_uoff(a: mut Arm64Asm, rt: i32, rn: i32, byte_off: i64) {
+    let imm12 = byte_off & 0xFFF
+    emit_u32(mut a, 0x39000000 | (imm12 << 10) | (i64(rn & 31) << 5) | i64(rt & 31))
+}
+
+fn a64_ldur64(a: mut Arm64Asm, rt: i32, rn: i32, simm9: i64) {
+    emit_u32(mut a, 0xF8400000 | ((simm9 & 0x1FF) << 12) | (i64(rn & 31) << 5) | i64(rt & 31))
+}
+
+fn a64_stur64(a: mut Arm64Asm, rt: i32, rn: i32, simm9: i64) {
+    emit_u32(mut a, 0xF8000000 | ((simm9 & 0x1FF) << 12) | (i64(rn & 31) << 5) | i64(rt & 31))
+}
+
+fn a64_ldr64_reg(a: mut Arm64Asm, rt: i32, rn: i32, rm: i32) {
+    emit_u32(mut a, 0xF8606800 | (i64(rm & 31) << 16) | (i64(rn & 31) << 5) | i64(rt & 31))
+}
+
+fn a64_str64_reg(a: mut Arm64Asm, rt: i32, rn: i32, rm: i32) {
+    emit_u32(mut a, 0xF8206800 | (i64(rm & 31) << 16) | (i64(rn & 31) << 5) | i64(rt & 31))
+}
+
+fn a64_ldr64_reg_lsl3(a: mut Arm64Asm, rt: i32, rn: i32, rm: i32) {
+    emit_u32(mut a, 0xF8607800 | (i64(rm & 31) << 16) | (i64(rn & 31) << 5) | i64(rt & 31))
+}
+
+fn a64_str64_reg_lsl3(a: mut Arm64Asm, rt: i32, rn: i32, rm: i32) {
+    emit_u32(mut a, 0xF8207800 | (i64(rm & 31) << 16) | (i64(rn & 31) << 5) | i64(rt & 31))
+}
+
+fn a64_ldr32_reg_lsl2(a: mut Arm64Asm, rt: i32, rn: i32, rm: i32) {
+    emit_u32(mut a, 0xB8607800 | (i64(rm & 31) << 16) | (i64(rn & 31) << 5) | i64(rt & 31))
+}
+
+fn a64_ldrsw_reg_lsl2(a: mut Arm64Asm, rt: i32, rn: i32, rm: i32) {
+    emit_u32(mut a, 0xB8A07800 | (i64(rm & 31) << 16) | (i64(rn & 31) << 5) | i64(rt & 31))
+}
+
+fn a64_str32_reg_lsl2(a: mut Arm64Asm, rt: i32, rn: i32, rm: i32) {
+    emit_u32(mut a, 0xB8207800 | (i64(rm & 31) << 16) | (i64(rn & 31) << 5) | i64(rt & 31))
+}
+
+fn a64_ldrh_reg_lsl1(a: mut Arm64Asm, rt: i32, rn: i32, rm: i32) {
+    emit_u32(mut a, 0x78607800 | (i64(rm & 31) << 16) | (i64(rn & 31) << 5) | i64(rt & 31))
+}
+
+fn a64_ldrsh_reg_lsl1(a: mut Arm64Asm, rt: i32, rn: i32, rm: i32) {
+    emit_u32(mut a, 0x78A07800 | (i64(rm & 31) << 16) | (i64(rn & 31) << 5) | i64(rt & 31))
+}
+
+fn a64_strh_reg_lsl1(a: mut Arm64Asm, rt: i32, rn: i32, rm: i32) {
+    emit_u32(mut a, 0x78207800 | (i64(rm & 31) << 16) | (i64(rn & 31) << 5) | i64(rt & 31))
+}
+
+fn a64_ldrb_reg(a: mut Arm64Asm, rt: i32, rn: i32, rm: i32) {
+    emit_u32(mut a, 0x38606800 | (i64(rm & 31) << 16) | (i64(rn & 31) << 5) | i64(rt & 31))
+}
+
+fn a64_ldrsb_reg(a: mut Arm64Asm, rt: i32, rn: i32, rm: i32) {
+    emit_u32(mut a, 0x38A06800 | (i64(rm & 31) << 16) | (i64(rn & 31) << 5) | i64(rt & 31))
+}
+
+fn a64_strb_reg(a: mut Arm64Asm, rt: i32, rn: i32, rm: i32) {
+    emit_u32(mut a, 0x38206800 | (i64(rm & 31) << 16) | (i64(rn & 31) << 5) | i64(rt & 31))
+}
+
+fn a64_ldr_f64_uoff(a: mut Arm64Asm, dt: i32, rn: i32, byte_off: i64) {
+    let imm12 = (byte_off >> 3) & 0xFFF
+    emit_u32(mut a, 0xFD400000 | (imm12 << 10) | (i64(rn & 31) << 5) | i64(dt & 31))
+}
+
+fn a64_str_f64_uoff(a: mut Arm64Asm, dt: i32, rn: i32, byte_off: i64) {
+    let imm12 = (byte_off >> 3) & 0xFFF
+    emit_u32(mut a, 0xFD000000 | (imm12 << 10) | (i64(rn & 31) << 5) | i64(dt & 31))
+}
+
+fn a64_stp(a: mut Arm64Asm, rt1: i32, rt2: i32, rn: i32, byte_off: i64) {
+    let imm7 = (byte_off >> 3) & 0x7F
+    emit_u32(mut a, 0xA9000000 | (imm7 << 15) | (i64(rt2 & 31) << 10) | (i64(rn & 31) << 5) | i64(rt1 & 31))
+}
+
+fn a64_ldp(a: mut Arm64Asm, rt1: i32, rt2: i32, rn: i32, byte_off: i64) {
+    let imm7 = (byte_off >> 3) & 0x7F
+    emit_u32(mut a, 0xA9400000 | (imm7 << 15) | (i64(rt2 & 31) << 10) | (i64(rn & 31) << 5) | i64(rt1 & 31))
+}
+
+fn a64_stp_pre(a: mut Arm64Asm, rt1: i32, rt2: i32, rn: i32, byte_off: i64) {
+    let imm7 = (byte_off >> 3) & 0x7F
+    emit_u32(mut a, 0xA9800000 | (imm7 << 15) | (i64(rt2 & 31) << 10) | (i64(rn & 31) << 5) | i64(rt1 & 31))
+}
+
+fn a64_ldp_post(a: mut Arm64Asm, rt1: i32, rt2: i32, rn: i32, byte_off: i64) {
+    let imm7 = (byte_off >> 3) & 0x7F
+    emit_u32(mut a, 0xA8C00000 | (imm7 << 15) | (i64(rt2 & 31) << 10) | (i64(rn & 31) << 5) | i64(rt1 & 31))
+}
+
+fn a64_ldaxr64(a: mut Arm64Asm, rt: i32, rn: i32) {
+    emit_u32(mut a, 0xC85FFC00 | (i64(rn & 31) << 5) | i64(rt & 31))
+}
+
+fn a64_stlxr64(a: mut Arm64Asm, rs: i32, rt: i32, rn: i32) {
+    emit_u32(mut a, 0xC800FC00 | (i64(rs & 31) << 16) | (i64(rn & 31) << 5) | i64(rt & 31))
+}
+
+// --- Control Flow & System ---
+
+fn a64_b_label(a: mut Arm64Asm, lbl: i32) {
+    a.lfix_offs.push(here(a))
+    a.lfix_lbls.push(lbl)
+    a.lfix_kinds.push(LFIX_B26)
+    a.lfix_bases.push(-1)
+    emit_u32(mut a, 0x14000000)
+}
+
+pub fn a64_bl_label(a: mut Arm64Asm, lbl: i32) {
+    a.lfix_offs.push(here(a))
+    a.lfix_lbls.push(lbl)
+    a.lfix_kinds.push(LFIX_B26)
+    a.lfix_bases.push(-1)
+    emit_u32(mut a, 0x94000000)
+}
+
+fn a64_b_cond(a: mut Arm64Asm, cond: i64, lbl: i32) {
+    a.lfix_offs.push(here(a))
+    a.lfix_lbls.push(lbl)
+    a.lfix_kinds.push(LFIX_B19)
+    a.lfix_bases.push(-1)
+    emit_u32(mut a, 0x54000000 | (cond & 15))
+}
+
+fn a64_cbz(a: mut Arm64Asm, rt: i32, lbl: i32) {
+    a.lfix_offs.push(here(a))
+    a.lfix_lbls.push(lbl)
+    a.lfix_kinds.push(LFIX_B19)
+    a.lfix_bases.push(-1)
+    emit_u32(mut a, 0xB4000000 | i64(rt & 31))
+}
+
+fn a64_cbnz(a: mut Arm64Asm, rt: i32, lbl: i32) {
+    a.lfix_offs.push(here(a))
+    a.lfix_lbls.push(lbl)
+    a.lfix_kinds.push(LFIX_B19)
+    a.lfix_bases.push(-1)
+    emit_u32(mut a, 0xB5000000 | i64(rt & 31))
+}
+
+fn a64_br(a: mut Arm64Asm, rn: i32) {
+    emit_u32(mut a, 0xD61F0000 | (i64(rn & 31) << 5))
+}
+
+fn a64_blr(a: mut Arm64Asm, rn: i32) {
+    emit_u32(mut a, 0xD63F0000 | (i64(rn & 31) << 5))
+}
+
+fn a64_ret(a: mut Arm64Asm) {
+    emit_u32(mut a, 0xD65F03C0)
+}
+
+fn a64_svc(a: mut Arm64Asm, imm16: i64) {
+    emit_u32(mut a, 0xD4000001 | ((imm16 & 0xFFFF) << 5))
+}
+
+fn a64_bl_fn(a: mut Arm64Asm, fn_idx: i64) {
+    a.fn_call_offs.push(here(a))
+    a.fn_call_tgts.push(i32.wrap(fn_idx))
+    emit_u32(mut a, 0x94000000)
+}
+
+fn a64_bl_rt(a: mut Arm64Asm, rt_idx: i64) {
+    a.rt_call_offs.push(here(a))
+    a.rt_call_tgts.push(i32.wrap(rt_idx))
+    emit_u32(mut a, 0x94000000)
+}
+
+fn a64_b_rt(a: mut Arm64Asm, rt_idx: i64) {
+    a.rt_call_offs.push(here(a))
+    a.rt_call_tgts.push(i32.wrap(rt_idx))
+    emit_u32(mut a, 0x14000000)
+}
+
+// --- Safe Arbitrary-Offset Helpers (Uses X17 as Scratch when offset overflows immediate) ---
+
+fn a64_add_sp_imm(a: mut Arm64Asm, rd: i32, rn: i32, imm: i64) {
+    if imm == 0 {
+        a64_mov_rr(mut a, rd, rn)
+    } else if imm > 0 and imm <= 4095 {
+        a64_add_imm(mut a, rd, rn, imm)
+    } else if imm > 0 and (imm & 0xFFF) == 0 and (imm >> 12) <= 4095 {
+        a64_add_imm_lsl12(mut a, rd, rn, imm >> 12)
+    } else if imm < 0 and (-imm) <= 4095 {
+        a64_sub_imm(mut a, rd, rn, -imm)
+    } else {
+        a64_mov_imm64(mut a, X17, imm)
+        a64_add_ext_uxtx(mut a, rd, rn, X17)
+    }
+}
+
+fn a64_sub_sp_imm(a: mut Arm64Asm, rd: i32, rn: i32, imm: i64) {
+    if imm == 0 {
+        a64_mov_rr(mut a, rd, rn)
+    } else if imm > 0 and imm <= 4095 {
+        a64_sub_imm(mut a, rd, rn, imm)
+    } else if imm > 0 and (imm & 0xFFF) == 0 and (imm >> 12) <= 4095 {
+        a64_sub_imm_lsl12(mut a, rd, rn, imm >> 12)
+    } else {
+        a64_mov_imm64(mut a, X17, imm)
+        a64_sub_ext_uxtx(mut a, rd, rn, X17)
+    }
+}
+
+fn a64_ldr64_off(a: mut Arm64Asm, rt: i32, rn: i32, off: i64) {
+    if off >= 0 and (off & 7) == 0 and off <= 32760 {
+        a64_ldr64_uoff(mut a, rt, rn, off)
+    } else if off >= -256 and off <= 255 {
+        a64_ldur64(mut a, rt, rn, off)
+    } else {
+        a64_mov_imm64(mut a, X17, off)
+        a64_ldr64_reg(mut a, rt, rn, X17)
+    }
+}
+
+fn a64_str64_off(a: mut Arm64Asm, rt: i32, rn: i32, off: i64) {
+    if off >= 0 and (off & 7) == 0 and off <= 32760 {
+        a64_str64_uoff(mut a, rt, rn, off)
+    } else if off >= -256 and off <= 255 {
+        a64_stur64(mut a, rt, rn, off)
+    } else {
+        a64_mov_imm64(mut a, X17, off)
+        a64_str64_reg(mut a, rt, rn, X17)
+    }
+}
+
+fn a64_load_data64(a: mut Arm64Asm, rt: i32, data_off: i64) {
+    a64_lea_data(mut a, X16, data_off)
+    a64_ldr64_uoff(mut a, rt, X16, 0)
+}
+
+fn a64_store_data64(a: mut Arm64Asm, data_off: i64, rt: i32) {
+    a64_lea_data(mut a, X16, data_off)
+    a64_str64_uoff(mut a, rt, X16, 0)
+}
+
+// Emit platform syscall (Linux AArch64: X8 = num, SVC #0; Darwin ARM64: X16 = num, SVC #0x80)
+fn a64_syscall(a: mut Arm64Asm, linux_nr: i64, darwin_nr: i64) {
+    if is_darwin_os(a.os) {
+        a64_mov_imm64(mut a, X16, darwin_nr)
+        a64_svc(mut a, 0x80)
+    } else {
+        a64_mov_imm64(mut a, X8, linux_nr)
+        a64_svc(mut a, 0)
+    }
+}
+
+// Helper: emit element load from [base + idx * stride] according to elem_code
+// elem_code: 0=8B, 1=u8, -1=i8, 2=u16, -2=i16, 4=u32, -4=i32, 5=f32(widened to f64 bits)
+fn a64_emit_elem_load(a: mut Arm64Asm, dst: i32, base: i32, idx: i32, ec: i64) {
+    if ec == 1 {
+        a64_ldrb_reg(mut a, dst, base, idx)
+    } else if ec == -1 {
+        a64_ldrsb_reg(mut a, dst, base, idx)
+    } else if ec == 2 {
+        a64_ldrh_reg_lsl1(mut a, dst, base, idx)
+    } else if ec == -2 {
+        a64_ldrsh_reg_lsl1(mut a, dst, base, idx)
+    } else if ec == 4 {
+        a64_ldr32_reg_lsl2(mut a, dst, base, idx)
+    } else if ec == -4 {
+        a64_ldrsw_reg_lsl2(mut a, dst, base, idx)
+    } else if ec == 5 {
+        a64_ldr32_reg_lsl2(mut a, dst, base, idx)
+        a64_fmov_s_w(mut a, D0, dst)
+        a64_fcvt_d_s(mut a, D0, D0)
+        a64_fmov_x_d(mut a, dst, D0)
+    } else {
+        a64_ldr64_reg_lsl3(mut a, dst, base, idx)
+    }
+}
+
+fn a64_emit_elem_store(a: mut Arm64Asm, val: i32, base: i32, idx: i32, ec: i64) {
+    if ec == 1 or ec == -1 {
+        a64_strb_reg(mut a, val, base, idx)
+    } else if ec == 2 or ec == -2 {
+        a64_strh_reg_lsl1(mut a, val, base, idx)
+    } else if ec == 4 or ec == -4 {
+        a64_str32_reg_lsl2(mut a, val, base, idx)
+    } else if ec == 5 {
+        a64_fmov_d_x(mut a, D0, val)
+        a64_fcvt_s_d(mut a, D0, D0)
+        a64_fmov_w_s(mut a, X16, D0)
+        a64_str32_reg_lsl2(mut a, X16, base, idx)
+    } else {
+        a64_str64_reg_lsl3(mut a, val, base, idx)
+    }
+}
+
+fn elem_code_shift(ec: i64) -> i64 {
+    if ec == 1 or ec == -1 { return 0 }
+    if ec == 2 or ec == -2 { return 1 }
+    if ec == 4 or ec == -4 or ec == 5 { return 2 }
+    return 3
+}
+
+// =========================================================================
+// AArch64 Native Micro-Runtime (Linux AArch64 & macOS Apple Silicon Darwin)
+// =========================================================================
+
+fn emit_arm64_micro_runtime(a: mut Arm64Asm, main_fn: i32) -> (i64, List<i64>) {
+    var rt_offs: List<i64> = []
+    for _ in 0usize..RT_COUNT { rt_offs.push(0) }
+
+    // --- Entry Point (_start) ---
+    let entry_off = here(a)
+    // Align SP to 16 bytes & set up root frame
+    a64_stp_pre(mut a, FP, LR, SP, -16)
+    a64_mov_rr(mut a, FP, SP)
+    // Initialize DATA_EMPTY_STR.data = &DATA_EMPTY_NUL
+    a64_lea_data(mut a, X9, DATA_EMPTY_NUL)
+    a64_store_data64(mut a, DATA_EMPTY_STR, X9)
+    // Call user main_fn if present
+    if main_fn >= 0 {
+        a64_bl_fn(mut a, i64(main_fn))
+    }
+    // Exit(0)
+    a64_mov_imm64(mut a, X0, 0)
+    a64_bl_rt(mut a, RT_OS_EXIT)
+    a64_ldp_post(mut a, FP, LR, SP, 16)
+    a64_ret(mut a)
+
+    // --- RT_OS_EXIT(X0 = code) ---
+    rt_offs[usize.wrap(RT_OS_EXIT)] = here(a)
+    // Linux AArch64: exit_group = 94; Darwin ARM64: exit = 1
+    a64_syscall(mut a, 94, 1)
+    a64_ret(mut a)
+
+    // --- RT_WRITE_RAW(X0 = fd, X1 = ptr, X2 = len) ---
+    rt_offs[usize.wrap(RT_WRITE_RAW)] = here(a)
+    let l_wr_done = new_label(mut a)
+    let l_wr_sys = new_label(mut a)
+    a64_cmp_imm(mut a, X2, 0)
+    a64_b_cond(mut a, COND_LE, l_wr_done)
+    // If fd == 1 and DATA_CAPTURE_STR != 0, append to capture StrBuf instead of stdout
+    a64_cmp_imm(mut a, X0, 1)
+    a64_b_cond(mut a, COND_NE, l_wr_sys)
+    a64_load_data64(mut a, X9, DATA_CAPTURE_STR)
+    a64_cbz(mut a, X9, l_wr_sys)
+    // Append X1[0..X2] into StrBuf* X9
+    a64_stp_pre(mut a, FP, LR, SP, -48)
+    a64_mov_rr(mut a, FP, SP)
+    a64_stp(mut a, X19, X20, SP, 16)
+    a64_str64_uoff(mut a, X21, SP, 32)
+    a64_mov_rr(mut a, X19, X9)   // cap StrBuf*
+    a64_mov_rr(mut a, X20, X1)   // src ptr
+    a64_mov_rr(mut a, X21, X2)   // len
+    a64_mov_rr(mut a, X0, X19)
+    a64_mov_rr(mut a, X1, X21)
+    a64_bl_rt(mut a, RT_STR_ENSURE)
+    a64_ldr64_uoff(mut a, X0, X19, 0)  // data
+    a64_ldr64_uoff(mut a, X9, X19, 8)  // old_len
+    a64_add_rr(mut a, X0, X0, X9)      // dst = data + old_len
+    a64_mov_rr(mut a, X1, X20)         // src
+    a64_mov_rr(mut a, X2, X21)         // len
+    a64_bl_rt(mut a, RT_MEMCPY)
+    a64_ldr64_uoff(mut a, X9, X19, 8)
+    a64_add_rr(mut a, X9, X9, X21)
+    a64_str64_uoff(mut a, X9, X19, 8)
+    a64_ldr64_uoff(mut a, X10, X19, 0)
+    a64_strb_reg(mut a, XZR, X10, X9)  // NUL terminate
+    a64_ldr64_uoff(mut a, X21, SP, 32)
+    a64_ldp(mut a, X19, X20, SP, 16)
+    a64_ldp_post(mut a, FP, LR, SP, 48)
+    a64_ret(mut a)
+    bind_label(mut a, l_wr_sys)
+    // Linux AArch64: write = 64; Darwin ARM64: write = 4
+    a64_syscall(mut a, 64, 4)
+    bind_label(mut a, l_wr_done)
+    a64_ret(mut a)
+    resolve_local_labels(mut a)
+
+    // --- RT_MEMCPY(X0 = dst, X1 = src, X2 = len) ---
+    rt_offs[usize.wrap(RT_MEMCPY)] = here(a)
+    let l_mc_lp = new_label(mut a)
+    let l_mc_done = new_label(mut a)
+    a64_mov_imm64(mut a, X9, 0)
+    bind_label(mut a, l_mc_lp)
+    a64_cmp_rr(mut a, X9, X2)
+    a64_b_cond(mut a, COND_GE, l_mc_done)
+    a64_ldrb_reg(mut a, X10, X1, X9)
+    a64_strb_reg(mut a, X10, X0, X9)
+    a64_add_imm(mut a, X9, X9, 1)
+    a64_b_label(mut a, l_mc_lp)
+    bind_label(mut a, l_mc_done)
+    a64_ret(mut a)
+    resolve_local_labels(mut a)
+
+    // --- RT_ALLOC(X0 = byte_size) -> X0 = zeroed 8B-aligned ptr ---
+    // Bump allocator backed by 1 MiB anonymous mmap chunks; large requests (>= 512 KiB) mmap directly.
+    rt_offs[usize.wrap(RT_ALLOC)] = here(a)
+    let l_al_min = new_label(mut a)
+    let l_al_slow = new_label(mut a)
+    let l_al_direct = new_label(mut a)
+    let l_al_zero = new_label(mut a)
+    let l_al_zdone = new_label(mut a)
+    // Clamp minimum size to 16, align up to 8
+    a64_cmp_imm(mut a, X0, 16)
+    a64_b_cond(mut a, COND_GE, l_al_min)
+    a64_mov_imm64(mut a, X0, 16)
+    bind_label(mut a, l_al_min)
+    a64_add_imm(mut a, X0, X0, 7)
+    a64_mov_imm64(mut a, X9, -8)
+    a64_and_rr(mut a, X0, X0, X9)
+    // Fast path: arena_cur + size <= arena_end
+    a64_load_data64(mut a, X9, DATA_ARENA_CUR)
+    a64_load_data64(mut a, X10, DATA_ARENA_END)
+    a64_add_rr(mut a, X11, X9, X0)
+    a64_cmp_rr(mut a, X11, X10)
+    a64_b_cond(mut a, COND_HI, l_al_slow)
+    a64_cbz(mut a, X9, l_al_slow)
+    a64_store_data64(mut a, DATA_ARENA_CUR, X11)
+    // Zero-fill [X9 .. X11) in 8-byte words
+    a64_mov_rr(mut a, X12, X9)
+    bind_label(mut a, l_al_zero)
+    a64_cmp_rr(mut a, X12, X11)
+    a64_b_cond(mut a, COND_HS, l_al_zdone)
+    a64_str64_uoff(mut a, XZR, X12, 0)
+    a64_add_imm(mut a, X12, X12, 8)
+    a64_b_label(mut a, l_al_zero)
+    bind_label(mut a, l_al_zdone)
+    a64_mov_rr(mut a, X0, X9)
+    a64_ret(mut a)
+
+    // Slow path: mmap new chunk (already zeroed by kernel!)
+    bind_label(mut a, l_al_slow)
+    a64_mov_rr(mut a, X15, X0) // requested size
+    a64_mov_imm64(mut a, X9, 524288) // 512 KiB threshold
+    a64_cmp_rr(mut a, X15, X9)
+    a64_b_cond(mut a, COND_HS, l_al_direct)
+    // mmap 1 MiB arena chunk
+    a64_mov_imm64(mut a, X0, 0)          // addr = NULL
+    a64_mov_imm64(mut a, X1, 1048576)    // len = 1 MiB
+    a64_mov_imm64(mut a, X2, 3)          // PROT_READ | PROT_WRITE
+    if is_darwin_os(a.os) {
+        a64_mov_imm64(mut a, X3, 0x1002) // MAP_PRIVATE | MAP_ANON (Darwin)
+    } else {
+        a64_mov_imm64(mut a, X3, 0x22)   // MAP_PRIVATE | MAP_ANONYMOUS (Linux)
+    }
+    a64_mov_imm64(mut a, X4, -1)         // fd = -1
+    a64_mov_imm64(mut a, X5, 0)          // offset = 0
+    // Linux AArch64: mmap = 222; Darwin ARM64: mmap = 197
+    a64_syscall(mut a, 222, 197)
+    // X0 = base; arena_cur = base + X15; arena_end = base + 1 MiB
+    a64_add_rr(mut a, X11, X0, X15)
+    a64_mov_imm64(mut a, X12, 1048576)
+    a64_add_rr(mut a, X12, X0, X12)
+    a64_store_data64(mut a, DATA_ARENA_CUR, X11)
+    a64_store_data64(mut a, DATA_ARENA_END, X12)
+    a64_ret(mut a)
+
+    // Direct mmap for huge allocations >= 512 KiB
+    bind_label(mut a, l_al_direct)
+    // Page-align size up to 16 KiB
+    a64_mov_imm64(mut a, X9, 16383)
+    a64_add_rr(mut a, X1, X15, X9)
+    a64_mov_imm64(mut a, X9, -16384)
+    a64_and_rr(mut a, X1, X1, X9)
+    a64_mov_imm64(mut a, X0, 0)
+    a64_mov_imm64(mut a, X2, 3)
+    if is_darwin_os(a.os) {
+        a64_mov_imm64(mut a, X3, 0x1002)
+    } else {
+        a64_mov_imm64(mut a, X3, 0x22)
+    }
+    a64_mov_imm64(mut a, X4, -1)
+    a64_mov_imm64(mut a, X5, 0)
+    a64_syscall(mut a, 222, 197)
+    a64_ret(mut a)
+    resolve_local_labels(mut a)
+
+    // --- RT_FREE(X0 = ptr, X1 = size) ---
+    // Unmap large direct allocations (>= 512 KiB); arena allocations stay in arena.
+    rt_offs[usize.wrap(RT_FREE)] = here(a)
+    let l_fr_ret = new_label(mut a)
+    a64_cbz(mut a, X0, l_fr_ret)
+    a64_mov_imm64(mut a, X9, 524288)
+    a64_cmp_rr(mut a, X1, X9)
+    a64_b_cond(mut a, COND_LO, l_fr_ret)
+    // Linux AArch64: munmap = 215; Darwin ARM64: munmap = 73
+    a64_syscall(mut a, 215, 73)
+    bind_label(mut a, l_fr_ret)
+    a64_ret(mut a)
+    resolve_local_labels(mut a)
+
+    // --- RT_PRINT_STR(X0 = StrBuf*) ---
+    rt_offs[usize.wrap(RT_PRINT_STR)] = here(a)
+    a64_ldr64_uoff(mut a, X1, X0, 0) // data
+    a64_ldr64_uoff(mut a, X2, X0, 8) // len
+    a64_mov_imm64(mut a, X0, 1)      // stdout
+    a64_b_rt(mut a, RT_WRITE_RAW)
+
+    // --- RT_EPRINT_STR(X0 = StrBuf*) ---
+    rt_offs[usize.wrap(RT_EPRINT_STR)] = here(a)
+    a64_ldr64_uoff(mut a, X1, X0, 0) // data
+    a64_ldr64_uoff(mut a, X2, X0, 8) // len
+    a64_mov_imm64(mut a, X0, 2)      // stderr
+    a64_b_rt(mut a, RT_WRITE_RAW)
+
+    // --- RT_PRINT_NL() ---
+    let s_nl = a.str_nl
+    let s_true = a.str_true
+    let s_false = a.str_false
+    let s_nan = a.str_nan
+    let s_inf = a.str_inf
+    let s_linux = a.str_linux
+    let s_macos = a.str_macos
+    let s_io_err = a.str_io_err
+    rt_offs[usize.wrap(RT_PRINT_NL)] = here(a)
+    a64_lea_str(mut a, X9, s_nl)
+    a64_add_imm(mut a, X1, X9, 8)
+    a64_mov_imm64(mut a, X2, 1)
+    a64_mov_imm64(mut a, X0, 1)
+    a64_b_rt(mut a, RT_WRITE_RAW)
+
+    // --- RT_EPRINT_NL() ---
+    rt_offs[usize.wrap(RT_EPRINT_NL)] = here(a)
+    a64_lea_str(mut a, X9, s_nl)
+    a64_add_imm(mut a, X1, X9, 8)
+    a64_mov_imm64(mut a, X2, 1)
+    a64_mov_imm64(mut a, X0, 2)
+    a64_b_rt(mut a, RT_WRITE_RAW)
+
+    // --- RT_PANIC(X0 = rdata_lit* [len:i64][bytes...]) ---
+    rt_offs[usize.wrap(RT_PANIC)] = here(a)
+    a64_stp_pre(mut a, FP, LR, SP, -16)
+    a64_mov_rr(mut a, FP, SP)
+    a64_ldr64_uoff(mut a, X2, X0, 0)
+    a64_add_imm(mut a, X1, X0, 8)
+    a64_mov_imm64(mut a, X0, 2)
+    a64_bl_rt(mut a, RT_WRITE_RAW)
+    a64_bl_rt(mut a, RT_EPRINT_NL)
+    a64_mov_imm64(mut a, X0, 1)
+    a64_bl_rt(mut a, RT_OS_EXIT)
+    a64_ldp_post(mut a, FP, LR, SP, 16)
+    a64_ret(mut a)
+
+    // --- RT_PRINT_BOOL(X0 = bool) ---
+    rt_offs[usize.wrap(RT_PRINT_BOOL)] = here(a)
+    let l_pb_f = new_label(mut a)
+    let l_pb_go = new_label(mut a)
+    a64_cbz(mut a, X0, l_pb_f)
+    a64_lea_str(mut a, X9, s_true)
+    a64_b_label(mut a, l_pb_go)
+    bind_label(mut a, l_pb_f)
+    a64_lea_str(mut a, X9, s_false)
+    bind_label(mut a, l_pb_go)
+    a64_ldr64_uoff(mut a, X2, X9, 0)
+    a64_add_imm(mut a, X1, X9, 8)
+    a64_mov_imm64(mut a, X0, 1)
+    a64_b_rt(mut a, RT_WRITE_RAW)
+    resolve_local_labels(mut a)
+
+    // --- RT_PRINT_I64(X0 = val) & RT_EPRINT_I64(X0 = val) ---
+    for pmode in 0i64..2 {
+        let rt_id = if pmode == 0 { RT_PRINT_I64 } else { RT_EPRINT_I64 }
+        rt_offs[usize.wrap(rt_id)] = here(a)
+        a64_stp_pre(mut a, FP, LR, SP, -16)
+        a64_mov_rr(mut a, FP, SP)
+        a64_bl_rt(mut a, RT_I64_TO_STR)
+        if pmode == 0 {
+            a64_bl_rt(mut a, RT_PRINT_STR)
+        } else {
+            a64_bl_rt(mut a, RT_EPRINT_STR)
+        }
+        a64_ldp_post(mut a, FP, LR, SP, 16)
+        a64_ret(mut a)
+    }
+
+    // --- RT_PRINT_F64(D0 = val) ---
+    rt_offs[usize.wrap(RT_PRINT_F64)] = here(a)
+    a64_stp_pre(mut a, FP, LR, SP, -16)
+    a64_mov_rr(mut a, FP, SP)
+    a64_bl_rt(mut a, RT_F64_TO_STR)
+    a64_bl_rt(mut a, RT_PRINT_STR)
+    a64_ldp_post(mut a, FP, LR, SP, 16)
+    a64_ret(mut a)
+
+    // --- RT_PAIR_NEW(X0 = tag, X1 = val) -> X0 = Pair* [tag:i64, val:i64] ---
+    rt_offs[usize.wrap(RT_PAIR_NEW)] = here(a)
+    a64_stp_pre(mut a, FP, LR, SP, -32)
+    a64_mov_rr(mut a, FP, SP)
+    a64_stp(mut a, X19, X20, SP, 16)
+    a64_mov_rr(mut a, X19, X0)
+    a64_mov_rr(mut a, X20, X1)
+    a64_mov_imm64(mut a, X0, 16)
+    a64_bl_rt(mut a, RT_ALLOC)
+    a64_str64_uoff(mut a, X19, X0, 0)
+    a64_str64_uoff(mut a, X20, X0, 8)
+    a64_ldp(mut a, X19, X20, SP, 16)
+    a64_ldp_post(mut a, FP, LR, SP, 32)
+    a64_ret(mut a)
+
+    // --- RT_STR_FROM_LIT(X0 = rdata_lit* [len:i64][bytes...]) -> X0 = StrBuf* ---
+    rt_offs[usize.wrap(RT_STR_FROM_LIT)] = here(a)
+    a64_stp_pre(mut a, FP, LR, SP, -32)
+    a64_mov_rr(mut a, FP, SP)
+    a64_str64_uoff(mut a, X19, SP, 16)
+    a64_mov_rr(mut a, X19, X0)
+    a64_mov_imm64(mut a, X0, 24)
+    a64_bl_rt(mut a, RT_ALLOC)
+    a64_add_imm(mut a, X9, X19, 8)    // data ptr
+    a64_ldr64_uoff(mut a, X10, X19, 0) // len
+    a64_str64_uoff(mut a, X9, X0, 0)
+    a64_str64_uoff(mut a, X10, X0, 8)
+    a64_str64_uoff(mut a, XZR, X0, 16) // cap = 0 (immutable literal view)
+    a64_ldr64_uoff(mut a, X19, SP, 16)
+    a64_ldp_post(mut a, FP, LR, SP, 32)
+    a64_ret(mut a)
+
+    // --- RT_STR_ENSURE(X0 = StrBuf*, X1 = extra_bytes) ---
+    rt_offs[usize.wrap(RT_STR_ENSURE)] = here(a)
+    a64_stp_pre(mut a, FP, LR, SP, -48)
+    a64_mov_rr(mut a, FP, SP)
+    a64_stp(mut a, X19, X20, SP, 16)
+    a64_stp(mut a, X21, X22, SP, 32)
+    a64_mov_rr(mut a, X19, X0)         // StrBuf*
+    a64_ldr64_uoff(mut a, X20, X19, 8) // len
+    a64_ldr64_uoff(mut a, X9, X19, 16) // cap
+    a64_add_rr(mut a, X21, X20, X1)
+    a64_add_imm(mut a, X21, X21, 1)    // needed = len + extra + 1
+    let l_se_ok = new_label(mut a)
+    a64_cmp_rr(mut a, X21, X9)
+    a64_b_cond(mut a, COND_LE, l_se_ok)
+    // Grow cap = max(cap * 2, needed, 16)
+    a64_lsl_imm(mut a, X22, X9, 1)
+    let l_se_m1 = new_label(mut a)
+    a64_cmp_rr(mut a, X22, X21)
+    a64_b_cond(mut a, COND_GE, l_se_m1)
+    a64_mov_rr(mut a, X22, X21)
+    bind_label(mut a, l_se_m1)
+    let l_se_m2 = new_label(mut a)
+    a64_cmp_imm(mut a, X22, 16)
+    a64_b_cond(mut a, COND_GE, l_se_m2)
+    a64_mov_imm64(mut a, X22, 16)
+    bind_label(mut a, l_se_m2)
+    a64_mov_rr(mut a, X0, X22)
+    a64_bl_rt(mut a, RT_ALLOC)
+    a64_mov_rr(mut a, X21, X0)         // new_data
+    a64_ldr64_uoff(mut a, X1, X19, 0)  // old_data
+    a64_mov_rr(mut a, X2, X20)         // len
+    a64_bl_rt(mut a, RT_MEMCPY)
+    a64_strb_reg(mut a, XZR, X21, X20) // NUL terminate
+    a64_str64_uoff(mut a, X21, X19, 0)
+    a64_str64_uoff(mut a, X22, X19, 16)
+    bind_label(mut a, l_se_ok)
+    a64_ldp(mut a, X21, X22, SP, 32)
+    a64_ldp(mut a, X19, X20, SP, 16)
+    a64_ldp_post(mut a, FP, LR, SP, 48)
+    a64_ret(mut a)
+    resolve_local_labels(mut a)
+
+    // --- RT_STR_PUSH_BYTE(X0 = StrBuf*, X1 = byte) ---
+    rt_offs[usize.wrap(RT_STR_PUSH_BYTE)] = here(a)
+    a64_stp_pre(mut a, FP, LR, SP, -32)
+    a64_mov_rr(mut a, FP, SP)
+    a64_stp(mut a, X19, X20, SP, 16)
+    a64_mov_rr(mut a, X19, X0)
+    a64_mov_rr(mut a, X20, X1)
+    a64_mov_imm64(mut a, X1, 1)
+    a64_bl_rt(mut a, RT_STR_ENSURE)
+    a64_ldr64_uoff(mut a, X9, X19, 0)
+    a64_ldr64_uoff(mut a, X10, X19, 8)
+    a64_strb_reg(mut a, X20, X9, X10)
+    a64_add_imm(mut a, X10, X10, 1)
+    a64_strb_reg(mut a, XZR, X9, X10)
+    a64_str64_uoff(mut a, X10, X19, 8)
+    a64_ldp(mut a, X19, X20, SP, 16)
+    a64_ldp_post(mut a, FP, LR, SP, 32)
+    a64_ret(mut a)
+
+    // --- RT_STR_PUSH_STR(X0 = dst StrBuf*, X1 = src StrBuf*) ---
+    rt_offs[usize.wrap(RT_STR_PUSH_STR)] = here(a)
+    a64_stp_pre(mut a, FP, LR, SP, -48)
+    a64_mov_rr(mut a, FP, SP)
+    a64_stp(mut a, X19, X20, SP, 16)
+    a64_str64_uoff(mut a, X21, SP, 32)
+    a64_mov_rr(mut a, X19, X0)
+    a64_mov_rr(mut a, X20, X1)
+    a64_ldr64_uoff(mut a, X21, X20, 8) // src.len
+    let l_sps_done = new_label(mut a)
+    a64_cbz(mut a, X21, l_sps_done)
+    a64_mov_rr(mut a, X0, X19)
+    a64_mov_rr(mut a, X1, X21)
+    a64_bl_rt(mut a, RT_STR_ENSURE)
+    a64_ldr64_uoff(mut a, X9, X19, 0)
+    a64_ldr64_uoff(mut a, X10, X19, 8)
+    a64_add_rr(mut a, X0, X9, X10)
+    a64_ldr64_uoff(mut a, X1, X20, 0)
+    a64_mov_rr(mut a, X2, X21)
+    a64_bl_rt(mut a, RT_MEMCPY)
+    a64_ldr64_uoff(mut a, X9, X19, 0)
+    a64_ldr64_uoff(mut a, X10, X19, 8)
+    a64_add_rr(mut a, X10, X10, X21)
+    a64_strb_reg(mut a, XZR, X9, X10)
+    a64_str64_uoff(mut a, X10, X19, 8)
+    bind_label(mut a, l_sps_done)
+    a64_ldr64_uoff(mut a, X21, SP, 32)
+    a64_ldp(mut a, X19, X20, SP, 16)
+    a64_ldp_post(mut a, FP, LR, SP, 48)
+    a64_ret(mut a)
+    resolve_local_labels(mut a)
+
+    // --- RT_STR_COPY(X0 = StrBuf*) -> X0 = fresh owned StrBuf* ---
+    rt_offs[usize.wrap(RT_STR_COPY)] = here(a)
+    a64_stp_pre(mut a, FP, LR, SP, -48)
+    a64_mov_rr(mut a, FP, SP)
+    a64_stp(mut a, X19, X20, SP, 16)
+    a64_stp(mut a, X21, X22, SP, 32)
+    a64_mov_rr(mut a, X19, X0)
+    a64_ldr64_uoff(mut a, X20, X19, 8) // len
+    a64_add_imm(mut a, X21, X20, 1)    // cap = len + 1
+    a64_mov_rr(mut a, X0, X21)
+    a64_bl_rt(mut a, RT_ALLOC)
+    a64_mov_rr(mut a, X22, X0)         // new_data
+    a64_ldr64_uoff(mut a, X1, X19, 0)
+    a64_mov_rr(mut a, X2, X20)
+    a64_bl_rt(mut a, RT_MEMCPY)
+    a64_strb_reg(mut a, XZR, X22, X20)
+    a64_mov_imm64(mut a, X0, 24)
+    a64_bl_rt(mut a, RT_ALLOC)
+    a64_str64_uoff(mut a, X22, X0, 0)
+    a64_str64_uoff(mut a, X20, X0, 8)
+    a64_str64_uoff(mut a, X21, X0, 16)
+    a64_ldp(mut a, X21, X22, SP, 32)
+    a64_ldp(mut a, X19, X20, SP, 16)
+    a64_ldp_post(mut a, FP, LR, SP, 48)
+    a64_ret(mut a)
+
+    // --- RT_STR_CONCAT(X0 = s1, X1 = s2) -> X0 = new StrBuf* ---
+    rt_offs[usize.wrap(RT_STR_CONCAT)] = here(a)
+    a64_stp_pre(mut a, FP, LR, SP, -64)
+    a64_mov_rr(mut a, FP, SP)
+    a64_stp(mut a, X19, X20, SP, 16)
+    a64_stp(mut a, X21, X22, SP, 32)
+    a64_str64_uoff(mut a, X23, SP, 48)
+    a64_mov_rr(mut a, X19, X0)         // s1
+    a64_mov_rr(mut a, X20, X1)         // s2
+    a64_ldr64_uoff(mut a, X21, X19, 8) // len1
+    a64_ldr64_uoff(mut a, X22, X20, 8) // len2
+    a64_add_rr(mut a, X0, X21, X22)
+    a64_add_imm(mut a, X0, X0, 1)
+    a64_bl_rt(mut a, RT_ALLOC)
+    a64_mov_rr(mut a, X23, X0)         // buf
+    a64_ldr64_uoff(mut a, X1, X19, 0)
+    a64_mov_rr(mut a, X2, X21)
+    a64_bl_rt(mut a, RT_MEMCPY)
+    a64_add_rr(mut a, X0, X23, X21)
+    a64_ldr64_uoff(mut a, X1, X20, 0)
+    a64_mov_rr(mut a, X2, X22)
+    a64_bl_rt(mut a, RT_MEMCPY)
+    a64_add_rr(mut a, X21, X21, X22)   // total_len
+    a64_strb_reg(mut a, XZR, X23, X21)
+    a64_mov_imm64(mut a, X0, 24)
+    a64_bl_rt(mut a, RT_ALLOC)
+    a64_str64_uoff(mut a, X23, X0, 0)
+    a64_str64_uoff(mut a, X21, X0, 8)
+    a64_add_imm(mut a, X9, X21, 1)
+    a64_str64_uoff(mut a, X9, X0, 16)
+    a64_ldr64_uoff(mut a, X23, SP, 48)
+    a64_ldp(mut a, X21, X22, SP, 32)
+    a64_ldp(mut a, X19, X20, SP, 16)
+    a64_ldp_post(mut a, FP, LR, SP, 64)
+    a64_ret(mut a)
+
+    // --- RT_STR_EQ(X0 = s1, X1 = s2) -> X0 = 0/1 ---
+    rt_offs[usize.wrap(RT_STR_EQ)] = here(a)
+    let l_seq_f = new_label(mut a)
+    let l_seq_t = new_label(mut a)
+    let l_seq_lp = new_label(mut a)
+    a64_ldr64_uoff(mut a, X9, X0, 8)   // len1
+    a64_ldr64_uoff(mut a, X10, X1, 8)  // len2
+    a64_cmp_rr(mut a, X9, X10)
+    a64_b_cond(mut a, COND_NE, l_seq_f)
+    a64_ldr64_uoff(mut a, X11, X0, 0)  // data1
+    a64_ldr64_uoff(mut a, X12, X1, 0)  // data2
+    a64_mov_imm64(mut a, X13, 0)
+    bind_label(mut a, l_seq_lp)
+    a64_cmp_rr(mut a, X13, X9)
+    a64_b_cond(mut a, COND_GE, l_seq_t)
+    a64_ldrb_reg(mut a, X14, X11, X13)
+    a64_ldrb_reg(mut a, X15, X12, X13)
+    a64_cmp_rr(mut a, X14, X15)
+    a64_b_cond(mut a, COND_NE, l_seq_f)
+    a64_add_imm(mut a, X13, X13, 1)
+    a64_b_label(mut a, l_seq_lp)
+    bind_label(mut a, l_seq_t)
+    a64_mov_imm64(mut a, X0, 1)
+    a64_ret(mut a)
+    bind_label(mut a, l_seq_f)
+    a64_mov_imm64(mut a, X0, 0)
+    a64_ret(mut a)
+    resolve_local_labels(mut a)
+
+    // --- RT_STR_SLICE(X0 = s, X1 = start, X2 = end) -> X0 = new StrBuf* ---
+    rt_offs[usize.wrap(RT_STR_SLICE)] = here(a)
+    a64_stp_pre(mut a, FP, LR, SP, -64)
+    a64_mov_rr(mut a, FP, SP)
+    a64_stp(mut a, X19, X20, SP, 16)
+    a64_stp(mut a, X21, X22, SP, 32)
+    a64_mov_rr(mut a, X19, X0)
+    a64_ldr64_uoff(mut a, X9, X19, 8)  // slen
+    // If end < 0 or end > slen, clamp end = slen
+    let l_sl_e1 = new_label(mut a)
+    a64_cmp_imm(mut a, X2, 0)
+    a64_b_cond(mut a, COND_GE, l_sl_e1)
+    a64_mov_rr(mut a, X2, X9)
+    bind_label(mut a, l_sl_e1)
+    let l_sl_e2 = new_label(mut a)
+    a64_cmp_rr(mut a, X2, X9)
+    a64_b_cond(mut a, COND_LE, l_sl_e2)
+    a64_mov_rr(mut a, X2, X9)
+    bind_label(mut a, l_sl_e2)
+    // Clamp start >= 0 and start <= end
+    let l_sl_s1 = new_label(mut a)
+    a64_cmp_imm(mut a, X1, 0)
+    a64_b_cond(mut a, COND_GE, l_sl_s1)
+    a64_mov_imm64(mut a, X1, 0)
+    bind_label(mut a, l_sl_s1)
+    let l_sl_s2 = new_label(mut a)
+    a64_cmp_rr(mut a, X1, X2)
+    a64_b_cond(mut a, COND_LE, l_sl_s2)
+    a64_mov_rr(mut a, X1, X2)
+    bind_label(mut a, l_sl_s2)
+    a64_mov_rr(mut a, X20, X1)         // start
+    a64_sub_rr(mut a, X21, X2, X1)     // new_len
+    a64_add_imm(mut a, X0, X21, 1)
+    a64_bl_rt(mut a, RT_ALLOC)
+    a64_mov_rr(mut a, X22, X0)         // new_data
+    a64_ldr64_uoff(mut a, X1, X19, 0)
+    a64_add_rr(mut a, X1, X1, X20)
+    a64_mov_rr(mut a, X2, X21)
+    a64_bl_rt(mut a, RT_MEMCPY)
+    a64_strb_reg(mut a, XZR, X22, X21)
+    a64_mov_imm64(mut a, X0, 24)
+    a64_bl_rt(mut a, RT_ALLOC)
+    a64_str64_uoff(mut a, X22, X0, 0)
+    a64_str64_uoff(mut a, X21, X0, 8)
+    a64_add_imm(mut a, X9, X21, 1)
+    a64_str64_uoff(mut a, X9, X0, 16)
+    a64_ldp(mut a, X21, X22, SP, 32)
+    a64_ldp(mut a, X19, X20, SP, 16)
+    a64_ldp_post(mut a, FP, LR, SP, 64)
+    a64_ret(mut a)
+    resolve_local_labels(mut a)
+
+    // --- RT_STR_STARTS_WITH(X0 = s, X1 = prefix) -> X0 = 0/1 ---
+    rt_offs[usize.wrap(RT_STR_STARTS_WITH)] = here(a)
+    let l_sw_f = new_label(mut a)
+    let l_sw_t = new_label(mut a)
+    let l_sw_lp = new_label(mut a)
+    a64_ldr64_uoff(mut a, X9, X0, 8)   // slen
+    a64_ldr64_uoff(mut a, X10, X1, 8)  // plen
+    a64_cmp_rr(mut a, X9, X10)
+    a64_b_cond(mut a, COND_LT, l_sw_f)
+    a64_ldr64_uoff(mut a, X11, X0, 0)
+    a64_ldr64_uoff(mut a, X12, X1, 0)
+    a64_mov_imm64(mut a, X13, 0)
+    bind_label(mut a, l_sw_lp)
+    a64_cmp_rr(mut a, X13, X10)
+    a64_b_cond(mut a, COND_GE, l_sw_t)
+    a64_ldrb_reg(mut a, X14, X11, X13)
+    a64_ldrb_reg(mut a, X15, X12, X13)
+    a64_cmp_rr(mut a, X14, X15)
+    a64_b_cond(mut a, COND_NE, l_sw_f)
+    a64_add_imm(mut a, X13, X13, 1)
+    a64_b_label(mut a, l_sw_lp)
+    bind_label(mut a, l_sw_t)
+    a64_mov_imm64(mut a, X0, 1)
+    a64_ret(mut a)
+    bind_label(mut a, l_sw_f)
+    a64_mov_imm64(mut a, X0, 0)
+    a64_ret(mut a)
+    resolve_local_labels(mut a)
+
+    // --- RT_STR_ENDS_WITH(X0 = s, X1 = suffix) -> X0 = 0/1 ---
+    rt_offs[usize.wrap(RT_STR_ENDS_WITH)] = here(a)
+    let l_ew_f = new_label(mut a)
+    let l_ew_t = new_label(mut a)
+    let l_ew_lp = new_label(mut a)
+    a64_ldr64_uoff(mut a, X9, X0, 8)   // slen
+    a64_ldr64_uoff(mut a, X10, X1, 8)  // suflen
+    a64_cmp_rr(mut a, X9, X10)
+    a64_b_cond(mut a, COND_LT, l_ew_f)
+    a64_sub_rr(mut a, X9, X9, X10)     // start = slen - suflen
+    a64_ldr64_uoff(mut a, X11, X0, 0)
+    a64_add_rr(mut a, X11, X11, X9)
+    a64_ldr64_uoff(mut a, X12, X1, 0)
+    a64_mov_imm64(mut a, X13, 0)
+    bind_label(mut a, l_ew_lp)
+    a64_cmp_rr(mut a, X13, X10)
+    a64_b_cond(mut a, COND_GE, l_ew_t)
+    a64_ldrb_reg(mut a, X14, X11, X13)
+    a64_ldrb_reg(mut a, X15, X12, X13)
+    a64_cmp_rr(mut a, X14, X15)
+    a64_b_cond(mut a, COND_NE, l_ew_f)
+    a64_add_imm(mut a, X13, X13, 1)
+    a64_b_label(mut a, l_ew_lp)
+    bind_label(mut a, l_ew_t)
+    a64_mov_imm64(mut a, X0, 1)
+    a64_ret(mut a)
+    bind_label(mut a, l_ew_f)
+    a64_mov_imm64(mut a, X0, 0)
+    a64_ret(mut a)
+    resolve_local_labels(mut a)
+
+    // --- RT_STR_REPLACE(X0 = s, X1 = from, X2 = to) -> X0 = new StrBuf* ---
+    rt_offs[usize.wrap(RT_STR_REPLACE)] = here(a)
+    a64_stp_pre(mut a, FP, LR, SP, -80)
+    a64_mov_rr(mut a, FP, SP)
+    a64_stp(mut a, X19, X20, SP, 16)
+    a64_stp(mut a, X21, X22, SP, 32)
+    a64_stp(mut a, X23, X24, SP, 48)
+    a64_str64_uoff(mut a, X25, SP, 64)
+    a64_mov_rr(mut a, X19, X0)         // s
+    a64_mov_rr(mut a, X20, X1)         // from
+    a64_mov_rr(mut a, X21, X2)         // to
+    a64_ldr64_uoff(mut a, X23, X20, 8) // flen
+    let l_sr_go = new_label(mut a)
+    a64_cbnz(mut a, X23, l_sr_go)
+    a64_mov_rr(mut a, X0, X19)
+    a64_bl_rt(mut a, RT_STR_COPY)
+    let l_sr_ret = new_label(mut a)
+    a64_b_label(mut a, l_sr_ret)
+    bind_label(mut a, l_sr_go)
+    a64_mov_imm64(mut a, X0, 24)
+    a64_bl_rt(mut a, RT_ALLOC)
+    a64_mov_rr(mut a, X22, X0)         // out StrBuf*
+    a64_mov_imm64(mut a, X24, 0)       // i = 0
+    a64_ldr64_uoff(mut a, X25, X19, 8) // slen
+    let l_sr_lp = new_label(mut a)
+    let l_sr_nomatch = new_label(mut a)
+    let l_sr_cmp = new_label(mut a)
+    let l_sr_done = new_label(mut a)
+    bind_label(mut a, l_sr_lp)
+    a64_cmp_rr(mut a, X24, X25)
+    a64_b_cond(mut a, COND_GE, l_sr_done)
+    // Check if i + flen <= slen and s[i..i+flen] == from
+    a64_add_rr(mut a, X9, X24, X23)
+    a64_cmp_rr(mut a, X9, X25)
+    a64_b_cond(mut a, COND_GT, l_sr_nomatch)
+    a64_ldr64_uoff(mut a, X10, X19, 0)
+    a64_add_rr(mut a, X10, X10, X24)
+    a64_ldr64_uoff(mut a, X11, X20, 0)
+    a64_mov_imm64(mut a, X12, 0)
+    bind_label(mut a, l_sr_cmp)
+    a64_cmp_rr(mut a, X12, X23)
+    let l_sr_matched = new_label(mut a)
+    a64_b_cond(mut a, COND_GE, l_sr_matched)
+    a64_ldrb_reg(mut a, X13, X10, X12)
+    a64_ldrb_reg(mut a, X14, X11, X12)
+    a64_cmp_rr(mut a, X13, X14)
+    a64_b_cond(mut a, COND_NE, l_sr_nomatch)
+    a64_add_imm(mut a, X12, X12, 1)
+    a64_b_label(mut a, l_sr_cmp)
+    bind_label(mut a, l_sr_matched)
+    a64_mov_rr(mut a, X0, X22)
+    a64_mov_rr(mut a, X1, X21)
+    a64_bl_rt(mut a, RT_STR_PUSH_STR)
+    a64_add_rr(mut a, X24, X24, X23)
+    a64_b_label(mut a, l_sr_lp)
+    bind_label(mut a, l_sr_nomatch)
+    a64_ldr64_uoff(mut a, X10, X19, 0)
+    a64_ldrb_reg(mut a, X1, X10, X24)
+    a64_mov_rr(mut a, X0, X22)
+    a64_bl_rt(mut a, RT_STR_PUSH_BYTE)
+    a64_add_imm(mut a, X24, X24, 1)
+    a64_b_label(mut a, l_sr_lp)
+    bind_label(mut a, l_sr_done)
+    a64_mov_rr(mut a, X0, X22)
+    bind_label(mut a, l_sr_ret)
+    a64_ldr64_uoff(mut a, X25, SP, 64)
+    a64_ldp(mut a, X23, X24, SP, 48)
+    a64_ldp(mut a, X21, X22, SP, 32)
+    a64_ldp(mut a, X19, X20, SP, 16)
+    a64_ldp_post(mut a, FP, LR, SP, 80)
+    a64_ret(mut a)
+    resolve_local_labels(mut a)
+
+    // --- RT_STR_FROM_UTF8(X0 = List<u8>*) -> X0 = Option<Str> Pair(1, StrBuf*) ---
+    rt_offs[usize.wrap(RT_STR_FROM_UTF8)] = here(a)
+    a64_stp_pre(mut a, FP, LR, SP, -48)
+    a64_mov_rr(mut a, FP, SP)
+    a64_stp(mut a, X19, X20, SP, 16)
+    a64_str64_uoff(mut a, X21, SP, 32)
+    a64_mov_rr(mut a, X19, X0)
+    a64_ldr64_uoff(mut a, X20, X19, 8) // len
+    a64_add_imm(mut a, X0, X20, 1)
+    a64_bl_rt(mut a, RT_ALLOC)
+    a64_mov_rr(mut a, X21, X0)
+    a64_ldr64_uoff(mut a, X1, X19, 0)
+    a64_mov_rr(mut a, X2, X20)
+    a64_bl_rt(mut a, RT_MEMCPY)
+    a64_strb_reg(mut a, XZR, X21, X20)
+    a64_mov_imm64(mut a, X0, 24)
+    a64_bl_rt(mut a, RT_ALLOC)
+    a64_str64_uoff(mut a, X21, X0, 0)
+    a64_str64_uoff(mut a, X20, X0, 8)
+    a64_add_imm(mut a, X9, X20, 1)
+    a64_str64_uoff(mut a, X9, X0, 16)
+    a64_mov_rr(mut a, X1, X0)
+    a64_mov_imm64(mut a, X0, 1)
+    a64_bl_rt(mut a, RT_PAIR_NEW)
+    a64_ldr64_uoff(mut a, X21, SP, 32)
+    a64_ldp(mut a, X19, X20, SP, 16)
+    a64_ldp_post(mut a, FP, LR, SP, 48)
+    a64_ret(mut a)
+
+    // --- RT_I64_TO_STR(X0 = val) -> X0 = StrBuf* ---
+    rt_offs[usize.wrap(RT_I64_TO_STR)] = here(a)
+    a64_stp_pre(mut a, FP, LR, SP, -64)
+    a64_mov_rr(mut a, FP, SP)
+    a64_stp(mut a, X19, X20, SP, 16)
+    a64_stp(mut a, X21, X22, SP, 32)
+    // Stack temp digits buffer at [SP + 48 .. 64] isn't big enough for 24 bytes, use DATA_FMT_BUF!
+    a64_lea_data(mut a, X19, DATA_FMT_BUF)
+    a64_add_imm(mut a, X20, X19, 63)   // write backwards from end of 64B slice
+    a64_strb_uoff(mut a, XZR, X20, 0)
+    a64_mov_imm64(mut a, X21, 0)       // is_neg
+    a64_mov_rr(mut a, X9, X0)
+    let l_i2s_pos = new_label(mut a)
+    a64_cmp_imm(mut a, X9, 0)
+    a64_b_cond(mut a, COND_GE, l_i2s_pos)
+    a64_mov_imm64(mut a, X21, 1)
+    a64_neg(mut a, X9, X9)             // unsigned magnitude works even for INT64_MIN!
+    bind_label(mut a, l_i2s_pos)
+    a64_mov_imm64(mut a, X10, 10)
+    let l_i2s_lp = new_label(mut a)
+    bind_label(mut a, l_i2s_lp)
+    a64_udiv(mut a, X11, X9, X10)      // q = val / 10 (unsigned handles INT64_MIN!)
+    a64_msub(mut a, X12, X11, X10, X9) // rem = val - q * 10
+    a64_add_imm(mut a, X12, X12, 48)   // '0' + rem
+    a64_sub_imm(mut a, X20, X20, 1)
+    a64_strb_uoff(mut a, X12, X20, 0)
+    a64_mov_rr(mut a, X9, X11)
+    a64_cbnz(mut a, X9, l_i2s_lp)
+    let l_i2s_ns = new_label(mut a)
+    a64_cbz(mut a, X21, l_i2s_ns)
+    a64_sub_imm(mut a, X20, X20, 1)
+    a64_mov_imm64(mut a, X12, 45)      // '-'
+    a64_strb_uoff(mut a, X12, X20, 0)
+    bind_label(mut a, l_i2s_ns)
+    a64_add_imm(mut a, X9, X19, 63)
+    a64_sub_rr(mut a, X21, X9, X20)    // len
+    a64_add_imm(mut a, X0, X21, 1)
+    a64_bl_rt(mut a, RT_ALLOC)
+    a64_mov_rr(mut a, X22, X0)
+    a64_mov_rr(mut a, X1, X20)
+    a64_mov_rr(mut a, X2, X21)
+    a64_bl_rt(mut a, RT_MEMCPY)
+    a64_strb_reg(mut a, XZR, X22, X21)
+    a64_mov_imm64(mut a, X0, 24)
+    a64_bl_rt(mut a, RT_ALLOC)
+    a64_str64_uoff(mut a, X22, X0, 0)
+    a64_str64_uoff(mut a, X21, X0, 8)
+    a64_add_imm(mut a, X9, X21, 1)
+    a64_str64_uoff(mut a, X9, X0, 16)
+    a64_ldp(mut a, X21, X22, SP, 32)
+    a64_ldp(mut a, X19, X20, SP, 16)
+    a64_ldp_post(mut a, FP, LR, SP, 64)
+    a64_ret(mut a)
+    resolve_local_labels(mut a)
+
+    // --- RT_BOOL_TO_STR(X0 = bool) -> X0 = StrBuf* ---
+    rt_offs[usize.wrap(RT_BOOL_TO_STR)] = here(a)
+    let l_b2s_f = new_label(mut a)
+    let l_b2s_go = new_label(mut a)
+    a64_cbz(mut a, X0, l_b2s_f)
+    a64_lea_str(mut a, X0, s_true)
+    a64_b_label(mut a, l_b2s_go)
+    bind_label(mut a, l_b2s_f)
+    a64_lea_str(mut a, X0, s_false)
+    bind_label(mut a, l_b2s_go)
+    a64_b_rt(mut a, RT_STR_FROM_LIT)
+    resolve_local_labels(mut a)
+
+    // --- RT_F64_TO_STR(D0 = val) -> X0 = StrBuf* ---
+    // Formats IEEE-754 f64 with NaN/Inf checks, sign, integer part, and 6 fractional digits.
+    rt_offs[usize.wrap(RT_F64_TO_STR)] = here(a)
+    a64_stp_pre(mut a, FP, LR, SP, -64)
+    a64_mov_rr(mut a, FP, SP)
+    a64_stp(mut a, X19, X20, SP, 16)
+    a64_stp(mut a, X21, X22, SP, 32)
+    a64_str_f64_uoff(mut a, D0, SP, 48)
+    // Check NaN: D0 != D0
+    a64_fcmp(mut a, D0, D0)
+    let l_f2s_notnan = new_label(mut a)
+    a64_b_cond(mut a, COND_VC, l_f2s_notnan)
+    a64_lea_str(mut a, X0, s_nan)
+    a64_bl_rt(mut a, RT_STR_FROM_LIT)
+    let l_f2s_ret = new_label(mut a)
+    a64_b_label(mut a, l_f2s_ret)
+    bind_label(mut a, l_f2s_notnan)
+    // Allocate output StrBuf
+    a64_mov_imm64(mut a, X0, 24)
+    a64_bl_rt(mut a, RT_ALLOC)
+    a64_mov_rr(mut a, X19, X0) // out StrBuf*
+    // Check sign bit
+    a64_ldr64_uoff(mut a, X9, SP, 48)
+    a64_lsr_imm(mut a, X10, X9, 63)
+    let l_f2s_pos = new_label(mut a)
+    a64_cbz(mut a, X10, l_f2s_pos)
+    a64_mov_rr(mut a, X0, X19)
+    a64_mov_imm64(mut a, X1, 45) // '-'
+    a64_bl_rt(mut a, RT_STR_PUSH_BYTE)
+    // Clear sign bit in [SP+48]
+    a64_ldr64_uoff(mut a, X9, SP, 48)
+    a64_mov_imm64(mut a, X10, 0x7FFFFFFFFFFFFFFF)
+    a64_and_rr(mut a, X9, X9, X10)
+    a64_str64_uoff(mut a, X9, SP, 48)
+    bind_label(mut a, l_f2s_pos)
+    // Check Inf: bits == 0x7FF0000000000000
+    a64_ldr64_uoff(mut a, X9, SP, 48)
+    a64_mov_imm64(mut a, X10, 0x7FF0000000000000)
+    let l_f2s_fin = new_label(mut a)
+    a64_cmp_rr(mut a, X9, X10)
+    a64_b_cond(mut a, COND_NE, l_f2s_fin)
+    a64_lea_str(mut a, X0, s_inf)
+    a64_bl_rt(mut a, RT_STR_FROM_LIT)
+    a64_mov_rr(mut a, X1, X0)
+    a64_mov_rr(mut a, X0, X19)
+    a64_bl_rt(mut a, RT_STR_PUSH_STR)
+    a64_mov_rr(mut a, X0, X19)
+    a64_b_label(mut a, l_f2s_ret)
+    bind_label(mut a, l_f2s_fin)
+    // Integer part: X20 = trunc(D0)
+    a64_ldr_f64_uoff(mut a, D0, SP, 48)
+    a64_fcvtzs(mut a, X20, D0)
+    // Fractional scaled by 1_000_000: frac = round((D0 - f64(X20)) * 1e6)
+    a64_scvtf(mut a, D1, X20)
+    a64_fsub(mut a, D0, D0, D1)
+    a64_mov_imm64(mut a, X9, 1000000)
+    a64_scvtf(mut a, D1, X9)
+    a64_fmul(mut a, D0, D0, D1)
+    a64_mov_imm64(mut a, X9, 0x3FE0000000000000) // 0.5
+    a64_fmov_d_x(mut a, D2, X9)
+    a64_fadd(mut a, D0, D0, D2)
+    a64_fcvtzs(mut a, X21, D0) // frac (0..1000000)
+    // Carry if frac >= 1000000
+    a64_mov_imm64(mut a, X9, 1000000)
+    let l_f2s_nc = new_label(mut a)
+    a64_cmp_rr(mut a, X21, X9)
+    a64_b_cond(mut a, COND_LT, l_f2s_nc)
+    a64_sub_rr(mut a, X21, X21, X9)
+    a64_add_imm(mut a, X20, X20, 1)
+    bind_label(mut a, l_f2s_nc)
+    // Emit integer part
+    a64_mov_rr(mut a, X0, X20)
+    a64_bl_rt(mut a, RT_I64_TO_STR)
+    a64_mov_rr(mut a, X1, X0)
+    a64_mov_rr(mut a, X0, X19)
+    a64_bl_rt(mut a, RT_STR_PUSH_STR)
+    // Emit '.'
+    a64_mov_rr(mut a, X0, X19)
+    a64_mov_imm64(mut a, X1, 46) // '.'
+    a64_bl_rt(mut a, RT_STR_PUSH_BYTE)
+    // Emit fractional digits (at least 1 digit, strip trailing zeros)
+    a64_mov_imm64(mut a, X22, 100000) // divisor
+    let l_f2s_flp = new_label(mut a)
+    bind_label(mut a, l_f2s_flp)
+    a64_udiv(mut a, X9, X21, X22)
+    a64_msub(mut a, X21, X9, X22, X21)
+    a64_add_imm(mut a, X1, X9, 48)
+    a64_mov_rr(mut a, X0, X19)
+    a64_bl_rt(mut a, RT_STR_PUSH_BYTE)
+    a64_mov_imm64(mut a, X9, 10)
+    a64_udiv(mut a, X22, X22, X9)
+    let l_f2s_fdone = new_label(mut a)
+    a64_cbz(mut a, X22, l_f2s_fdone)
+    a64_cbnz(mut a, X21, l_f2s_flp)
+    bind_label(mut a, l_f2s_fdone)
+    a64_mov_rr(mut a, X0, X19)
+    bind_label(mut a, l_f2s_ret)
+    a64_ldp(mut a, X21, X22, SP, 32)
+    a64_ldp(mut a, X19, X20, SP, 16)
+    a64_ldp_post(mut a, FP, LR, SP, 64)
+    a64_ret(mut a)
+    resolve_local_labels(mut a)
+
+    // --- RT_F64_PARSE(X0 = StrBuf*) -> X0 = Option<f64> Pair(tag, f64_bits) ---
+    rt_offs[usize.wrap(RT_F64_PARSE)] = here(a)
+    a64_stp_pre(mut a, FP, LR, SP, -48)
+    a64_mov_rr(mut a, FP, SP)
+    a64_stp(mut a, X19, X20, SP, 16)
+    a64_ldr64_uoff(mut a, X9, X0, 0)   // data
+    a64_ldr64_uoff(mut a, X10, X0, 8)  // len
+    let l_fp_fail = new_label(mut a)
+    a64_cbz(mut a, X10, l_fp_fail)
+    a64_mov_imm64(mut a, X11, 0)       // idx
+    a64_mov_imm64(mut a, X12, 0)       // neg
+    a64_mov_imm64(mut a, X13, 0)       // has_digit
+    // Check leading '-'
+    a64_ldrb_reg(mut a, X14, X9, X11)
+    let l_fp_ns = new_label(mut a)
+    a64_cmp_imm(mut a, X14, 45)
+    a64_b_cond(mut a, COND_NE, l_fp_ns)
+    a64_mov_imm64(mut a, X12, 1)
+    a64_add_imm(mut a, X11, X11, 1)
+    bind_label(mut a, l_fp_ns)
+    a64_fmov_d_x(mut a, D0, XZR)       // acc = 0.0
+    a64_mov_imm64(mut a, X15, 10)
+    a64_scvtf(mut a, D2, X15)          // 10.0
+    // Integer digits
+    let l_fp_ilp = new_label(mut a)
+    let l_fp_dot = new_label(mut a)
+    bind_label(mut a, l_fp_ilp)
+    a64_cmp_rr(mut a, X11, X10)
+    a64_b_cond(mut a, COND_GE, l_fp_dot)
+    a64_ldrb_reg(mut a, X14, X9, X11)
+    a64_sub_imm(mut a, X14, X14, 48)
+    a64_cmp_imm(mut a, X14, 9)
+    a64_b_cond(mut a, COND_HI, l_fp_dot)
+    a64_fmul(mut a, D0, D0, D2)
+    a64_scvtf(mut a, D1, X14)
+    a64_fadd(mut a, D0, D0, D1)
+    a64_mov_imm64(mut a, X13, 1)
+    a64_add_imm(mut a, X11, X11, 1)
+    a64_b_label(mut a, l_fp_ilp)
+    // Optional '.' + fractional digits
+    bind_label(mut a, l_fp_dot)
+    let l_fp_end = new_label(mut a)
+    a64_cmp_rr(mut a, X11, X10)
+    a64_b_cond(mut a, COND_GE, l_fp_end)
+    a64_ldrb_reg(mut a, X14, X9, X11)
+    a64_cmp_imm(mut a, X14, 46)
+    a64_b_cond(mut a, COND_NE, l_fp_end)
+    a64_add_imm(mut a, X11, X11, 1)
+    a64_mov_imm64(mut a, X15, 1)
+    a64_scvtf(mut a, D3, X15)          // scale = 1.0
+    let l_fp_flp = new_label(mut a)
+    bind_label(mut a, l_fp_flp)
+    a64_cmp_rr(mut a, X11, X10)
+    a64_b_cond(mut a, COND_GE, l_fp_end)
+    a64_ldrb_reg(mut a, X14, X9, X11)
+    a64_sub_imm(mut a, X14, X14, 48)
+    a64_cmp_imm(mut a, X14, 9)
+    a64_b_cond(mut a, COND_HI, l_fp_end)
+    a64_fmul(mut a, D3, D3, D2)
+    a64_scvtf(mut a, D1, X14)
+    a64_fdiv(mut a, D1, D1, D3)
+    a64_fadd(mut a, D0, D0, D1)
+    a64_mov_imm64(mut a, X13, 1)
+    a64_add_imm(mut a, X11, X11, 1)
+    a64_b_label(mut a, l_fp_flp)
+    bind_label(mut a, l_fp_end)
+    a64_cbz(mut a, X13, l_fp_fail)
+    let l_fp_sgn = new_label(mut a)
+    a64_cbz(mut a, X12, l_fp_sgn)
+    a64_fneg(mut a, D0, D0)
+    bind_label(mut a, l_fp_sgn)
+    a64_fmov_x_d(mut a, X1, D0)
+    a64_mov_imm64(mut a, X0, 1)
+    a64_bl_rt(mut a, RT_PAIR_NEW)
+    a64_ldp(mut a, X19, X20, SP, 16)
+    a64_ldp_post(mut a, FP, LR, SP, 48)
+    a64_ret(mut a)
+    bind_label(mut a, l_fp_fail)
+    a64_lea_data(mut a, X0, DATA_NONE_PAIR)
+    a64_ldp(mut a, X19, X20, SP, 16)
+    a64_ldp_post(mut a, FP, LR, SP, 48)
+    a64_ret(mut a)
+    resolve_local_labels(mut a)
+
+    // --- RT_LIST_NEW(X0 = cap, X1 = elem_shift) -> X0 = List* {data, len, cap} ---
+    rt_offs[usize.wrap(RT_LIST_NEW)] = here(a)
+    a64_stp_pre(mut a, FP, LR, SP, -48)
+    a64_mov_rr(mut a, FP, SP)
+    a64_stp(mut a, X19, X20, SP, 16)
+    a64_str64_uoff(mut a, X21, SP, 32)
+    a64_mov_rr(mut a, X19, X0) // cap
+    a64_mov_rr(mut a, X20, X1) // shift (0..3)
+    a64_mov_imm64(mut a, X21, 0)
+    let l_ln_nd = new_label(mut a)
+    a64_cmp_imm(mut a, X19, 0)
+    a64_b_cond(mut a, COND_LE, l_ln_nd)
+    a64_lslv(mut a, X0, X19, X20)
+    a64_bl_rt(mut a, RT_ALLOC)
+    a64_mov_rr(mut a, X21, X0)
+    bind_label(mut a, l_ln_nd)
+    a64_mov_imm64(mut a, X0, 24)
+    a64_bl_rt(mut a, RT_ALLOC)
+    a64_str64_uoff(mut a, X21, X0, 0)
+    a64_str64_uoff(mut a, XZR, X0, 8)
+    a64_str64_uoff(mut a, X19, X0, 16)
+    a64_ldr64_uoff(mut a, X21, SP, 32)
+    a64_ldp(mut a, X19, X20, SP, 16)
+    a64_ldp_post(mut a, FP, LR, SP, 48)
+    a64_ret(mut a)
+    resolve_local_labels(mut a)
+
+    // --- RT_LIST_REPEAT(X0 = count, X1 = init_val, X2 = elem_code) -> X0 = List* ---
+    rt_offs[usize.wrap(RT_LIST_REPEAT)] = here(a)
+    a64_stp_pre(mut a, FP, LR, SP, -64)
+    a64_mov_rr(mut a, FP, SP)
+    a64_stp(mut a, X19, X20, SP, 16)
+    a64_stp(mut a, X21, X22, SP, 32)
+    a64_mov_rr(mut a, X19, X0) // count
+    a64_mov_rr(mut a, X20, X1) // init_val
+    a64_mov_rr(mut a, X21, X2) // elem_code
+    // Compute shift from elem_code
+    a64_mov_imm64(mut a, X1, 3)
+    let l_lr_s1 = new_label(mut a)
+    a64_cmp_imm(mut a, X21, 1); a64_b_cond(mut a, COND_EQ, l_lr_s1)
+    a64_cmn_imm(mut a, X21, 1); a64_b_cond(mut a, COND_NE, l_lr_s1)
+    a64_mov_imm64(mut a, X1, 0)
+    bind_label(mut a, l_lr_s1)
+    let l_lr_s2 = new_label(mut a)
+    a64_cmp_imm(mut a, X21, 1); a64_b_cond(mut a, COND_NE, l_lr_s2)
+    a64_mov_imm64(mut a, X1, 0)
+    bind_label(mut a, l_lr_s2)
+    let l_lr_s3 = new_label(mut a)
+    a64_cmp_imm(mut a, X21, 2); a64_b_cond(mut a, COND_NE, l_lr_s3)
+    a64_mov_imm64(mut a, X1, 1)
+    bind_label(mut a, l_lr_s3)
+    let l_lr_s4 = new_label(mut a)
+    a64_cmn_imm(mut a, X21, 2); a64_b_cond(mut a, COND_NE, l_lr_s4)
+    a64_mov_imm64(mut a, X1, 1)
+    bind_label(mut a, l_lr_s4)
+    let l_lr_s5 = new_label(mut a)
+    a64_cmp_imm(mut a, X21, 4); a64_b_cond(mut a, COND_NE, l_lr_s5)
+    a64_mov_imm64(mut a, X1, 2)
+    bind_label(mut a, l_lr_s5)
+    let l_lr_s6 = new_label(mut a)
+    a64_cmn_imm(mut a, X21, 4); a64_b_cond(mut a, COND_NE, l_lr_s6)
+    a64_mov_imm64(mut a, X1, 2)
+    bind_label(mut a, l_lr_s6)
+    let l_lr_s7 = new_label(mut a)
+    a64_cmp_imm(mut a, X21, 5); a64_b_cond(mut a, COND_NE, l_lr_s7)
+    a64_mov_imm64(mut a, X1, 2)
+    bind_label(mut a, l_lr_s7)
+    a64_mov_rr(mut a, X0, X19)
+    a64_bl_rt(mut a, RT_LIST_NEW)
+    a64_mov_rr(mut a, X22, X0)
+    a64_str64_uoff(mut a, X19, X22, 8) // len = count
+    // Fast path: if init_val == 0, buffer is already zeroed!
+    let l_lr_done = new_label(mut a)
+    a64_cbz(mut a, X20, l_lr_done)
+    a64_ldr64_uoff(mut a, X9, X22, 0)  // data
+    a64_mov_imm64(mut a, X10, 0)       // i
+    let l_lr_lp = new_label(mut a)
+    let l_lr_w1 = new_label(mut a)
+    let l_lr_w2 = new_label(mut a)
+    let l_lr_w4 = new_label(mut a)
+    let l_lr_w8 = new_label(mut a)
+    let l_lr_nxt = new_label(mut a)
+    bind_label(mut a, l_lr_lp)
+    a64_cmp_rr(mut a, X10, X19)
+    a64_b_cond(mut a, COND_GE, l_lr_done)
+    a64_cmp_imm(mut a, X21, 1); a64_b_cond(mut a, COND_EQ, l_lr_w1)
+    a64_cmn_imm(mut a, X21, 1); a64_b_cond(mut a, COND_EQ, l_lr_w1)
+    a64_cmp_imm(mut a, X21, 2); a64_b_cond(mut a, COND_EQ, l_lr_w2)
+    a64_cmn_imm(mut a, X21, 2); a64_b_cond(mut a, COND_EQ, l_lr_w2)
+    a64_cmp_imm(mut a, X21, 4); a64_b_cond(mut a, COND_EQ, l_lr_w4)
+    a64_cmn_imm(mut a, X21, 4); a64_b_cond(mut a, COND_EQ, l_lr_w4)
+    a64_b_label(mut a, l_lr_w8)
+    bind_label(mut a, l_lr_w1)
+    a64_strb_reg(mut a, X20, X9, X10)
+    a64_b_label(mut a, l_lr_nxt)
+    bind_label(mut a, l_lr_w2)
+    a64_strh_reg_lsl1(mut a, X20, X9, X10)
+    a64_b_label(mut a, l_lr_nxt)
+    bind_label(mut a, l_lr_w4)
+    a64_str32_reg_lsl2(mut a, X20, X9, X10)
+    a64_b_label(mut a, l_lr_nxt)
+    bind_label(mut a, l_lr_w8)
+    a64_str64_reg_lsl3(mut a, X20, X9, X10)
+    bind_label(mut a, l_lr_nxt)
+    a64_add_imm(mut a, X10, X10, 1)
+    a64_b_label(mut a, l_lr_lp)
+    bind_label(mut a, l_lr_done)
+    a64_mov_rr(mut a, X0, X22)
+    a64_ldp(mut a, X21, X22, SP, 32)
+    a64_ldp(mut a, X19, X20, SP, 16)
+    a64_ldp_post(mut a, FP, LR, SP, 64)
+    a64_ret(mut a)
+    resolve_local_labels(mut a)
+
+    // --- RT_LIST_PUSH(X0 = list, X1 = val, X2 = elem_shift) ---
+    rt_offs[usize.wrap(RT_LIST_PUSH)] = here(a)
+    a64_stp_pre(mut a, FP, LR, SP, -64)
+    a64_mov_rr(mut a, FP, SP)
+    a64_stp(mut a, X19, X20, SP, 16)
+    a64_stp(mut a, X21, X22, SP, 32)
+    a64_str64_uoff(mut a, X23, SP, 48)
+    a64_mov_rr(mut a, X19, X0) // list
+    a64_mov_rr(mut a, X20, X1) // val
+    a64_mov_rr(mut a, X21, X2) // shift (0..3)
+    a64_ldr64_uoff(mut a, X9, X19, 8)  // len
+    a64_ldr64_uoff(mut a, X10, X19, 16) // cap
+    let l_lp_store = new_label(mut a)
+    a64_cmp_rr(mut a, X9, X10)
+    a64_b_cond(mut a, COND_LT, l_lp_store)
+    // Grow: new_cap = (cap == 0) ? 8 : cap * 2
+    let l_lp_nz = new_label(mut a)
+    a64_lsl_imm(mut a, X22, X10, 1)
+    a64_cbnz(mut a, X22, l_lp_nz)
+    a64_mov_imm64(mut a, X22, 8)
+    bind_label(mut a, l_lp_nz)
+    a64_lslv(mut a, X0, X22, X21)
+    a64_bl_rt(mut a, RT_ALLOC)
+    a64_mov_rr(mut a, X23, X0)         // new_data
+    a64_ldr64_uoff(mut a, X1, X19, 0)  // old_data
+    a64_ldr64_uoff(mut a, X2, X19, 8)  // len
+    a64_lslv(mut a, X2, X2, X21)       // len << shift
+    a64_bl_rt(mut a, RT_MEMCPY)
+    a64_str64_uoff(mut a, X23, X19, 0)
+    a64_str64_uoff(mut a, X22, X19, 16)
+    bind_label(mut a, l_lp_store)
+    a64_ldr64_uoff(mut a, X9, X19, 0)  // data
+    a64_ldr64_uoff(mut a, X10, X19, 8) // len
+    let l_lp_s1 = new_label(mut a)
+    let l_lp_s2 = new_label(mut a)
+    let l_lp_s4 = new_label(mut a)
+    let l_lp_done = new_label(mut a)
+    a64_cmp_imm(mut a, X21, 0); a64_b_cond(mut a, COND_EQ, l_lp_s1)
+    a64_cmp_imm(mut a, X21, 1); a64_b_cond(mut a, COND_EQ, l_lp_s2)
+    a64_cmp_imm(mut a, X21, 2); a64_b_cond(mut a, COND_EQ, l_lp_s4)
+    a64_str64_reg_lsl3(mut a, X20, X9, X10)
+    a64_b_label(mut a, l_lp_done)
+    bind_label(mut a, l_lp_s1)
+    a64_strb_reg(mut a, X20, X9, X10)
+    a64_b_label(mut a, l_lp_done)
+    bind_label(mut a, l_lp_s2)
+    a64_strh_reg_lsl1(mut a, X20, X9, X10)
+    a64_b_label(mut a, l_lp_done)
+    bind_label(mut a, l_lp_s4)
+    a64_str32_reg_lsl2(mut a, X20, X9, X10)
+    bind_label(mut a, l_lp_done)
+    a64_add_imm(mut a, X10, X10, 1)
+    a64_str64_uoff(mut a, X10, X19, 8)
+    a64_ldr64_uoff(mut a, X23, SP, 48)
+    a64_ldp(mut a, X21, X22, SP, 32)
+    a64_ldp(mut a, X19, X20, SP, 16)
+    a64_ldp_post(mut a, FP, LR, SP, 64)
+    a64_ret(mut a)
+    resolve_local_labels(mut a)
+
+    // --- RT_LIST_POP(X0 = list, X1 = elem_shift) -> X0 = Option<T> Pair(1, val) or None ---
+    rt_offs[usize.wrap(RT_LIST_POP)] = here(a)
+    let l_lpop_empty = new_label(mut a)
+    a64_ldr64_uoff(mut a, X9, X0, 8) // len
+    a64_cbz(mut a, X9, l_lpop_empty)
+    a64_sub_imm(mut a, X9, X9, 1)
+    a64_str64_uoff(mut a, X9, X0, 8)
+    a64_ldr64_uoff(mut a, X10, X0, 0) // data
+    let l_lpop_s1 = new_label(mut a)
+    let l_lpop_s2 = new_label(mut a)
+    let l_lpop_s4 = new_label(mut a)
+    let l_lpop_mk = new_label(mut a)
+    a64_cmp_imm(mut a, X1, 0); a64_b_cond(mut a, COND_EQ, l_lpop_s1)
+    a64_cmp_imm(mut a, X1, 1); a64_b_cond(mut a, COND_EQ, l_lpop_s2)
+    a64_cmp_imm(mut a, X1, 2); a64_b_cond(mut a, COND_EQ, l_lpop_s4)
+    a64_ldr64_reg_lsl3(mut a, X1, X10, X9)
+    a64_b_label(mut a, l_lpop_mk)
+    bind_label(mut a, l_lpop_s1)
+    a64_ldrb_reg(mut a, X1, X10, X9)
+    a64_b_label(mut a, l_lpop_mk)
+    bind_label(mut a, l_lpop_s2)
+    a64_ldrh_reg_lsl1(mut a, X1, X10, X9)
+    a64_b_label(mut a, l_lpop_mk)
+    bind_label(mut a, l_lpop_s4)
+    a64_ldr32_reg_lsl2(mut a, X1, X10, X9)
+    bind_label(mut a, l_lpop_mk)
+    a64_mov_imm64(mut a, X0, 1)
+    a64_b_rt(mut a, RT_PAIR_NEW)
+    bind_label(mut a, l_lpop_empty)
+    a64_lea_data(mut a, X0, DATA_NONE_PAIR)
+    a64_ret(mut a)
+    resolve_local_labels(mut a)
+
+    // --- RT_LIST_COPY(X0 = list, X1 = elem_shift) -> X0 = new List* ---
+    rt_offs[usize.wrap(RT_LIST_COPY)] = here(a)
+    a64_stp_pre(mut a, FP, LR, SP, -64)
+    a64_mov_rr(mut a, FP, SP)
+    a64_stp(mut a, X19, X20, SP, 16)
+    a64_stp(mut a, X21, X22, SP, 32)
+    a64_mov_rr(mut a, X19, X0)
+    a64_mov_rr(mut a, X20, X1)
+    a64_ldr64_uoff(mut a, X21, X19, 8) // len
+    a64_mov_rr(mut a, X0, X21)
+    a64_mov_rr(mut a, X1, X20)
+    a64_bl_rt(mut a, RT_LIST_NEW)
+    a64_mov_rr(mut a, X22, X0)
+    a64_str64_uoff(mut a, X21, X22, 8)
+    let l_lc_done = new_label(mut a)
+    a64_cbz(mut a, X21, l_lc_done)
+    a64_ldr64_uoff(mut a, X0, X22, 0)
+    a64_ldr64_uoff(mut a, X1, X19, 0)
+    a64_lslv(mut a, X2, X21, X20)
+    a64_bl_rt(mut a, RT_MEMCPY)
+    bind_label(mut a, l_lc_done)
+    a64_mov_rr(mut a, X0, X22)
+    a64_ldp(mut a, X21, X22, SP, 32)
+    a64_ldp(mut a, X19, X20, SP, 16)
+    a64_ldp_post(mut a, FP, LR, SP, 64)
+    a64_ret(mut a)
+    resolve_local_labels(mut a)
+
+    // --- RT_BYTES_APPEND(X0 = dst List<u8>*, X1 = src List<u8>*) ---
+    rt_offs[usize.wrap(RT_BYTES_APPEND)] = here(a)
+    a64_stp_pre(mut a, FP, LR, SP, -64)
+    a64_mov_rr(mut a, FP, SP)
+    a64_stp(mut a, X19, X20, SP, 16)
+    a64_stp(mut a, X21, X22, SP, 32)
+    a64_mov_rr(mut a, X19, X0)
+    a64_mov_rr(mut a, X20, X1)
+    a64_ldr64_uoff(mut a, X21, X20, 8) // slen
+    let l_ba_done = new_label(mut a)
+    a64_cbz(mut a, X21, l_ba_done)
+    a64_ldr64_uoff(mut a, X9, X19, 8)  // dlen
+    a64_add_rr(mut a, X22, X9, X21)    // need
+    a64_ldr64_uoff(mut a, X10, X19, 16) // dcap
+    let l_ba_copy = new_label(mut a)
+    a64_cmp_rr(mut a, X22, X10)
+    a64_b_cond(mut a, COND_LE, l_ba_copy)
+    a64_lsl_imm(mut a, X10, X10, 1)
+    let l_ba_m = new_label(mut a)
+    a64_cmp_rr(mut a, X10, X22)
+    a64_b_cond(mut a, COND_GE, l_ba_m)
+    a64_mov_rr(mut a, X10, X22)
+    bind_label(mut a, l_ba_m)
+    a64_str64_uoff(mut a, X10, SP, 48)
+    a64_mov_rr(mut a, X0, X10)
+    a64_bl_rt(mut a, RT_ALLOC)
+    a64_str64_uoff(mut a, X0, SP, 56)
+    a64_ldr64_uoff(mut a, X1, X19, 0)
+    a64_ldr64_uoff(mut a, X2, X19, 8)
+    a64_bl_rt(mut a, RT_MEMCPY)
+    a64_ldr64_uoff(mut a, X0, SP, 56)
+    a64_ldr64_uoff(mut a, X10, SP, 48)
+    a64_str64_uoff(mut a, X0, X19, 0)
+    a64_str64_uoff(mut a, X10, X19, 16)
+    bind_label(mut a, l_ba_copy)
+    a64_ldr64_uoff(mut a, X0, X19, 0)
+    a64_ldr64_uoff(mut a, X9, X19, 8)
+    a64_add_rr(mut a, X0, X0, X9)
+    a64_ldr64_uoff(mut a, X1, X20, 0)
+    a64_mov_rr(mut a, X2, X21)
+    a64_bl_rt(mut a, RT_MEMCPY)
+    a64_str64_uoff(mut a, X22, X19, 8)
+    bind_label(mut a, l_ba_done)
+    a64_ldp(mut a, X21, X22, SP, 32)
+    a64_ldp(mut a, X19, X20, SP, 16)
+    a64_ldp_post(mut a, FP, LR, SP, 64)
+    a64_ret(mut a)
+    resolve_local_labels(mut a)
+
+    // --- Map Runtime (Open-Addressing Linear Probing) ---
+    // Header (56B): [0]=buckets*, [8]=len, [16]=cap, [24]=key_kind(0=int,1=str,2=custom), [32]=hash_fn, [40]=eq_fn, [48]=reserved
+    // Entry (24B):  [0]=state(0=empty,1=used,2=tomb), [8]=key, [16]=val
+
+    // --- RT_MAP_NEW(X0 = key_kind) -> X0 = MapHeader* ---
+    rt_offs[usize.wrap(RT_MAP_NEW)] = here(a)
+    a64_stp_pre(mut a, FP, LR, SP, -32)
+    a64_mov_rr(mut a, FP, SP)
+    a64_str64_uoff(mut a, X19, SP, 16)
+    a64_mov_rr(mut a, X19, X0)
+    a64_mov_imm64(mut a, X0, 56)
+    a64_bl_rt(mut a, RT_ALLOC)
+    a64_str64_uoff(mut a, X19, X0, 24)
+    a64_ldr64_uoff(mut a, X19, SP, 16)
+    a64_ldp_post(mut a, FP, LR, SP, 32)
+    a64_ret(mut a)
+
+    // --- RT_MAP_INSERT(X0 = map, X1 = key, X2 = val) ---
+    rt_offs[usize.wrap(RT_MAP_INSERT)] = here(a)
+    a64_stp_pre(mut a, FP, LR, SP, -96)
+    a64_mov_rr(mut a, FP, SP)
+    a64_stp(mut a, X19, X20, SP, 16)
+    a64_stp(mut a, X21, X22, SP, 32)
+    a64_stp(mut a, X23, X24, SP, 48)
+    a64_stp(mut a, X25, X26, SP, 64)
+    a64_mov_rr(mut a, X19, X0) // map
+    a64_mov_rr(mut a, X20, X1) // key
+    a64_mov_rr(mut a, X21, X2) // val
+    // Check load factor: if (len + 1) * 4 >= cap * 3 -> grow
+    a64_ldr64_uoff(mut a, X9, X19, 8)
+    a64_add_imm(mut a, X9, X9, 1)
+    a64_lsl_imm(mut a, X9, X9, 2)
+    a64_ldr64_uoff(mut a, X10, X19, 16)
+    a64_add_lsl(mut a, X11, X10, X10, 1) // cap * 3
+    let l_mi_nogrow = new_label(mut a)
+    a64_cmp_rr(mut a, X9, X11)
+    a64_b_cond(mut a, COND_LT, l_mi_nogrow)
+    // Grow: new_cap = (cap == 0) ? 8 : cap * 2
+    a64_ldr64_uoff(mut a, X22, X19, 0)  // old_buckets
+    a64_ldr64_uoff(mut a, X23, X19, 16) // old_cap
+    a64_lsl_imm(mut a, X24, X23, 1)
+    let l_mi_nc = new_label(mut a)
+    a64_cbnz(mut a, X24, l_mi_nc)
+    a64_mov_imm64(mut a, X24, 8)
+    bind_label(mut a, l_mi_nc)
+    a64_add_lsl(mut a, X0, X24, X24, 1) // new_cap * 3
+    a64_lsl_imm(mut a, X0, X0, 3)       // * 24 bytes
+    a64_bl_rt(mut a, RT_ALLOC)
+    a64_str64_uoff(mut a, X0, X19, 0)
+    a64_str64_uoff(mut a, XZR, X19, 8)
+    a64_str64_uoff(mut a, X24, X19, 16)
+    // Reinsert old entries
+    a64_mov_imm64(mut a, X25, 0)
+    let l_mi_re = new_label(mut a)
+    let l_mi_ren = new_label(mut a)
+    bind_label(mut a, l_mi_re)
+    a64_cmp_rr(mut a, X25, X23)
+    a64_b_cond(mut a, COND_GE, l_mi_nogrow)
+    a64_add_lsl(mut a, X9, X25, X25, 1)
+    a64_lsl_imm(mut a, X9, X9, 3)
+    a64_add_rr(mut a, X9, X22, X9)
+    a64_ldr64_uoff(mut a, X10, X9, 0)
+    a64_cmp_imm(mut a, X10, 1)
+    a64_b_cond(mut a, COND_NE, l_mi_ren)
+    a64_mov_rr(mut a, X0, X19)
+    a64_ldr64_uoff(mut a, X1, X9, 8)
+    a64_ldr64_uoff(mut a, X2, X9, 16)
+    a64_bl_rt(mut a, RT_MAP_INSERT)
+    bind_label(mut a, l_mi_ren)
+    a64_add_imm(mut a, X25, X25, 1)
+    a64_b_label(mut a, l_mi_re)
+
+    bind_label(mut a, l_mi_nogrow)
+    // Compute hash of X20 into X22
+    a64_ldr64_uoff(mut a, X9, X19, 24) // key_kind
+    let l_mi_hstr = new_label(mut a)
+    let l_mi_hcust = new_label(mut a)
+    let l_mi_hdone = new_label(mut a)
+    a64_cmp_imm(mut a, X9, 1); a64_b_cond(mut a, COND_EQ, l_mi_hstr)
+    a64_cmp_imm(mut a, X9, 2); a64_b_cond(mut a, COND_EQ, l_mi_hcust)
+    // Int hash: mix64
+    a64_mov_rr(mut a, X22, X20)
+    a64_lsr_imm(mut a, X9, X22, 33)
+    a64_eor_rr(mut a, X22, X22, X9)
+    a64_mov_imm64(mut a, X9, 0x45d9f3b)
+    a64_mul(mut a, X22, X22, X9)
+    a64_lsr_imm(mut a, X9, X22, 16)
+    a64_eor_rr(mut a, X22, X22, X9)
+    a64_b_label(mut a, l_mi_hdone)
+    bind_label(mut a, l_mi_hcust)
+    a64_mov_rr(mut a, X0, X20)
+    a64_ldr64_uoff(mut a, X9, X19, 32)
+    a64_blr(mut a, X9)
+    a64_mov_rr(mut a, X22, X0)
+    a64_b_label(mut a, l_mi_hdone)
+    bind_label(mut a, l_mi_hstr)
+    // FNV-1a 64-bit string hash
+    a64_mov_imm64(mut a, X22, i64.wrap(0xCBF29CE484222325u64))
+    a64_mov_imm64(mut a, X13, 0x100000001B3)
+    a64_ldr64_uoff(mut a, X10, X20, 0)
+    a64_ldr64_uoff(mut a, X11, X20, 8)
+    a64_mov_imm64(mut a, X12, 0)
+    let l_mi_hsl = new_label(mut a)
+    bind_label(mut a, l_mi_hsl)
+    a64_cmp_rr(mut a, X12, X11)
+    a64_b_cond(mut a, COND_GE, l_mi_hdone)
+    a64_ldrb_reg(mut a, X14, X10, X12)
+    a64_eor_rr(mut a, X22, X22, X14)
+    a64_mul(mut a, X22, X22, X13)
+    a64_add_imm(mut a, X12, X12, 1)
+    a64_b_label(mut a, l_mi_hsl)
+
+    bind_label(mut a, l_mi_hdone)
+    a64_ldr64_uoff(mut a, X23, X19, 16)
+    a64_sub_imm(mut a, X23, X23, 1)    // mask = cap - 1
+    a64_and_rr(mut a, X22, X22, X23)   // idx
+    a64_mov_imm64(mut a, X24, -1)      // first_tombstone = -1
+    let l_mi_probe = new_label(mut a)
+    let l_mi_empty = new_label(mut a)
+    let l_mi_tomb = new_label(mut a)
+    let l_mi_update = new_label(mut a)
+    let l_mi_next = new_label(mut a)
+    let l_mi_done = new_label(mut a)
+    bind_label(mut a, l_mi_probe)
+    a64_add_lsl(mut a, X9, X22, X22, 1)
+    a64_lsl_imm(mut a, X9, X9, 3)
+    a64_ldr64_uoff(mut a, X10, X19, 0)
+    a64_add_rr(mut a, X25, X10, X9)    // entry*
+    a64_ldr64_uoff(mut a, X11, X25, 0) // state
+    a64_cbz(mut a, X11, l_mi_empty)
+    a64_cmp_imm(mut a, X11, 2)
+    a64_b_cond(mut a, COND_EQ, l_mi_tomb)
+    // state == 1: compare keys
+    a64_ldr64_uoff(mut a, X26, X25, 8)
+    a64_ldr64_uoff(mut a, X9, X19, 24)
+    let l_mi_eqstr = new_label(mut a)
+    let l_mi_eqcust = new_label(mut a)
+    a64_cmp_imm(mut a, X9, 1); a64_b_cond(mut a, COND_EQ, l_mi_eqstr)
+    a64_cmp_imm(mut a, X9, 2); a64_b_cond(mut a, COND_EQ, l_mi_eqcust)
+    a64_cmp_rr(mut a, X26, X20)
+    a64_b_cond(mut a, COND_EQ, l_mi_update)
+    a64_b_label(mut a, l_mi_next)
+    bind_label(mut a, l_mi_eqstr)
+    a64_mov_rr(mut a, X0, X26)
+    a64_mov_rr(mut a, X1, X20)
+    a64_bl_rt(mut a, RT_STR_EQ)
+    a64_cbnz(mut a, X0, l_mi_update)
+    a64_b_label(mut a, l_mi_next)
+    bind_label(mut a, l_mi_eqcust)
+    a64_mov_rr(mut a, X0, X26)
+    a64_mov_rr(mut a, X1, X20)
+    a64_ldr64_uoff(mut a, X9, X19, 40)
+    a64_blr(mut a, X9)
+    a64_cbnz(mut a, X0, l_mi_update)
+    a64_b_label(mut a, l_mi_next)
+
+    bind_label(mut a, l_mi_tomb)
+    let l_mi_thave = new_label(mut a)
+    a64_cmp_imm(mut a, X24, 0)
+    a64_b_cond(mut a, COND_GE, l_mi_thave)
+    a64_mov_rr(mut a, X24, X22)
+    bind_label(mut a, l_mi_thave)
+    bind_label(mut a, l_mi_next)
+    a64_add_imm(mut a, X22, X22, 1)
+    a64_and_rr(mut a, X22, X22, X23)
+    a64_b_label(mut a, l_mi_probe)
+
+    bind_label(mut a, l_mi_empty)
+    let l_mi_uset = new_label(mut a)
+    a64_cmp_imm(mut a, X24, 0)
+    a64_b_cond(mut a, COND_LT, l_mi_uset)
+    a64_add_lsl(mut a, X9, X24, X24, 1)
+    a64_lsl_imm(mut a, X9, X9, 3)
+    a64_ldr64_uoff(mut a, X10, X19, 0)
+    a64_add_rr(mut a, X25, X10, X9)
+    bind_label(mut a, l_mi_uset)
+    a64_mov_imm64(mut a, X9, 1)
+    a64_str64_uoff(mut a, X9, X25, 0)
+    a64_str64_uoff(mut a, X20, X25, 8)
+    a64_str64_uoff(mut a, X21, X25, 16)
+    a64_ldr64_uoff(mut a, X9, X19, 8)
+    a64_add_imm(mut a, X9, X9, 1)
+    a64_str64_uoff(mut a, X9, X19, 8)
+    a64_b_label(mut a, l_mi_done)
+
+    bind_label(mut a, l_mi_update)
+    a64_str64_uoff(mut a, X21, X25, 16)
+    bind_label(mut a, l_mi_done)
+    a64_ldp(mut a, X25, X26, SP, 64)
+    a64_ldp(mut a, X23, X24, SP, 48)
+    a64_ldp(mut a, X21, X22, SP, 32)
+    a64_ldp(mut a, X19, X20, SP, 16)
+    a64_ldp_post(mut a, FP, LR, SP, 96)
+    a64_ret(mut a)
+    resolve_local_labels(mut a)
+
+    // --- RT_MAP_GET / RT_MAP_CONTAINS / RT_MAP_REMOVE / RT_MAP_FIND_PTR ---
+    for mode in 0i64..4 {
+        let rt_id = if mode == 0 { RT_MAP_GET } else if mode == 1 { RT_MAP_CONTAINS } else if mode == 2 { RT_MAP_REMOVE } else { RT_MAP_FIND_PTR }
+        rt_offs[usize.wrap(rt_id)] = here(a)
+        a64_stp_pre(mut a, FP, LR, SP, -80)
+        a64_mov_rr(mut a, FP, SP)
+        a64_stp(mut a, X19, X20, SP, 16)
+        a64_stp(mut a, X21, X22, SP, 32)
+        a64_stp(mut a, X23, X24, SP, 48)
+        a64_mov_rr(mut a, X19, X0) // map
+        a64_mov_rr(mut a, X20, X1) // key
+        let l_mg_miss = new_label(mut a)
+        let l_mg_hit = new_label(mut a)
+        let l_mg_ret = new_label(mut a)
+        a64_ldr64_uoff(mut a, X22, X19, 16) // cap
+        a64_cbz(mut a, X22, l_mg_miss)
+        // Compute hash into X21
+        a64_ldr64_uoff(mut a, X9, X19, 24)
+        let l_mg_hstr = new_label(mut a)
+        let l_mg_hcust = new_label(mut a)
+        let l_mg_hdone = new_label(mut a)
+        a64_cmp_imm(mut a, X9, 1); a64_b_cond(mut a, COND_EQ, l_mg_hstr)
+        a64_cmp_imm(mut a, X9, 2); a64_b_cond(mut a, COND_EQ, l_mg_hcust)
+        a64_mov_rr(mut a, X21, X20)
+        a64_lsr_imm(mut a, X9, X21, 33)
+        a64_eor_rr(mut a, X21, X21, X9)
+        a64_mov_imm64(mut a, X9, 0x45d9f3b)
+        a64_mul(mut a, X21, X21, X9)
+        a64_lsr_imm(mut a, X9, X21, 16)
+        a64_eor_rr(mut a, X21, X21, X9)
+        a64_b_label(mut a, l_mg_hdone)
+        bind_label(mut a, l_mg_hcust)
+        a64_mov_rr(mut a, X0, X20)
+        a64_ldr64_uoff(mut a, X9, X19, 32)
+        a64_blr(mut a, X9)
+        a64_mov_rr(mut a, X21, X0)
+        a64_b_label(mut a, l_mg_hdone)
+        bind_label(mut a, l_mg_hstr)
+        a64_mov_imm64(mut a, X21, i64.wrap(0xCBF29CE484222325u64))
+        a64_mov_imm64(mut a, X13, 0x100000001B3)
+        a64_ldr64_uoff(mut a, X10, X20, 0)
+        a64_ldr64_uoff(mut a, X11, X20, 8)
+        a64_mov_imm64(mut a, X12, 0)
+        let l_mg_hsl = new_label(mut a)
+        bind_label(mut a, l_mg_hsl)
+        a64_cmp_rr(mut a, X12, X11)
+        a64_b_cond(mut a, COND_GE, l_mg_hdone)
+        a64_ldrb_reg(mut a, X14, X10, X12)
+        a64_eor_rr(mut a, X21, X21, X14)
+        a64_mul(mut a, X21, X21, X13)
+        a64_add_imm(mut a, X12, X12, 1)
+        a64_b_label(mut a, l_mg_hsl)
+
+        bind_label(mut a, l_mg_hdone)
+        a64_sub_imm(mut a, X22, X22, 1) // mask
+        a64_and_rr(mut a, X21, X21, X22)
+        let l_mg_probe = new_label(mut a)
+        let l_mg_next = new_label(mut a)
+        bind_label(mut a, l_mg_probe)
+        a64_add_lsl(mut a, X9, X21, X21, 1)
+        a64_lsl_imm(mut a, X9, X9, 3)
+        a64_ldr64_uoff(mut a, X10, X19, 0)
+        a64_add_rr(mut a, X23, X10, X9) // entry*
+        a64_ldr64_uoff(mut a, X11, X23, 0)
+        a64_cbz(mut a, X11, l_mg_miss)
+        a64_cmp_imm(mut a, X11, 2)
+        a64_b_cond(mut a, COND_EQ, l_mg_next)
+        a64_ldr64_uoff(mut a, X24, X23, 8)
+        a64_ldr64_uoff(mut a, X9, X19, 24)
+        let l_mg_es = new_label(mut a)
+        let l_mg_ec = new_label(mut a)
+        a64_cmp_imm(mut a, X9, 1); a64_b_cond(mut a, COND_EQ, l_mg_es)
+        a64_cmp_imm(mut a, X9, 2); a64_b_cond(mut a, COND_EQ, l_mg_ec)
+        a64_cmp_rr(mut a, X24, X20)
+        a64_b_cond(mut a, COND_EQ, l_mg_hit)
+        a64_b_label(mut a, l_mg_next)
+        bind_label(mut a, l_mg_es)
+        a64_mov_rr(mut a, X0, X24)
+        a64_mov_rr(mut a, X1, X20)
+        a64_bl_rt(mut a, RT_STR_EQ)
+        a64_cbnz(mut a, X0, l_mg_hit)
+        a64_b_label(mut a, l_mg_next)
+        bind_label(mut a, l_mg_ec)
+        a64_mov_rr(mut a, X0, X24)
+        a64_mov_rr(mut a, X1, X20)
+        a64_ldr64_uoff(mut a, X9, X19, 40)
+        a64_blr(mut a, X9)
+        a64_cbnz(mut a, X0, l_mg_hit)
+        bind_label(mut a, l_mg_next)
+        a64_add_imm(mut a, X21, X21, 1)
+        a64_and_rr(mut a, X21, X21, X22)
+        a64_b_label(mut a, l_mg_probe)
+
+        bind_label(mut a, l_mg_hit)
+        if mode == 0 {
+            a64_mov_imm64(mut a, X0, 1)
+            a64_ldr64_uoff(mut a, X1, X23, 16)
+            a64_bl_rt(mut a, RT_PAIR_NEW)
+        } else if mode == 1 {
+            a64_mov_imm64(mut a, X0, 1)
+        } else if mode == 2 {
+            a64_mov_imm64(mut a, X9, 2)
+            a64_str64_uoff(mut a, X9, X23, 0)
+            a64_ldr64_uoff(mut a, X9, X19, 8)
+            a64_sub_imm(mut a, X9, X9, 1)
+            a64_str64_uoff(mut a, X9, X19, 8)
+            a64_mov_imm64(mut a, X0, 1)
+            a64_ldr64_uoff(mut a, X1, X23, 16)
+            a64_bl_rt(mut a, RT_PAIR_NEW)
+        } else {
+            a64_add_imm(mut a, X0, X23, 16)
+        }
+        a64_b_label(mut a, l_mg_ret)
+
+        bind_label(mut a, l_mg_miss)
+        if mode == 0 or mode == 2 {
+            a64_lea_data(mut a, X0, DATA_NONE_PAIR)
+        } else {
+            a64_mov_imm64(mut a, X0, 0)
+        }
+        bind_label(mut a, l_mg_ret)
+        a64_ldp(mut a, X23, X24, SP, 48)
+        a64_ldp(mut a, X21, X22, SP, 32)
+        a64_ldp(mut a, X19, X20, SP, 16)
+        a64_ldp_post(mut a, FP, LR, SP, 80)
+        a64_ret(mut a)
+        resolve_local_labels(mut a)
+    }
+
+    // --- RT_MAP_COPY(X0 = map) -> X0 = new Map* ---
+    rt_offs[usize.wrap(RT_MAP_COPY)] = here(a)
+    a64_stp_pre(mut a, FP, LR, SP, -48)
+    a64_mov_rr(mut a, FP, SP)
+    a64_stp(mut a, X19, X20, SP, 16)
+    a64_str64_uoff(mut a, X21, SP, 32)
+    a64_mov_rr(mut a, X19, X0)
+    a64_ldr64_uoff(mut a, X0, X19, 24)
+    a64_bl_rt(mut a, RT_MAP_NEW)
+    a64_mov_rr(mut a, X20, X0)
+    a64_ldr64_uoff(mut a, X9, X19, 32); a64_str64_uoff(mut a, X9, X20, 32)
+    a64_ldr64_uoff(mut a, X9, X19, 40); a64_str64_uoff(mut a, X9, X20, 40)
+    a64_ldr64_uoff(mut a, X21, X19, 16) // cap
+    let l_mapc_done = new_label(mut a)
+    a64_cbz(mut a, X21, l_mapc_done)
+    a64_add_lsl(mut a, X0, X21, X21, 1)
+    a64_lsl_imm(mut a, X0, X0, 3)
+    a64_bl_rt(mut a, RT_ALLOC)
+    a64_str64_uoff(mut a, X0, X20, 0)
+    a64_ldr64_uoff(mut a, X1, X19, 0)
+    a64_add_lsl(mut a, X2, X21, X21, 1)
+    a64_lsl_imm(mut a, X2, X2, 3)
+    a64_bl_rt(mut a, RT_MEMCPY)
+    a64_ldr64_uoff(mut a, X9, X19, 8); a64_str64_uoff(mut a, X9, X20, 8)
+    a64_str64_uoff(mut a, X21, X20, 16)
+    bind_label(mut a, l_mapc_done)
+    a64_mov_rr(mut a, X0, X20)
+    a64_ldr64_uoff(mut a, X21, SP, 32)
+    a64_ldp(mut a, X19, X20, SP, 16)
+    a64_ldp_post(mut a, FP, LR, SP, 48)
+    a64_ret(mut a)
+    resolve_local_labels(mut a)
+
+    // --- RT_OS_NAME() -> X0 = StrBuf* ("linux" or "macos") ---
+    rt_offs[usize.wrap(RT_OS_NAME)] = here(a)
+    if is_darwin_os(a.os) {
+        a64_lea_str(mut a, X0, s_macos)
+    } else {
+        a64_lea_str(mut a, X0, s_linux)
+    }
+    a64_b_rt(mut a, RT_STR_FROM_LIT)
+
+    // --- RT_TIME_NOW_NS() -> X0 = i64 monotonic nanoseconds ---
+    rt_offs[usize.wrap(RT_TIME_NOW_NS)] = here(a)
+    if is_darwin_os(a.os) {
+        // Read ARMv8 virtual timer counter CNTVCT_EL0 (MRS X0, CNTVCT_EL0 = 0xD53BE040)
+        emit_u32(mut a, 0xD53BE040)
+        a64_ret(mut a)
+    } else {
+        // Linux AArch64: clock_gettime(CLOCK_MONOTONIC=1, &ts) -> syscall 113
+        a64_mov_imm64(mut a, X0, 1)
+        a64_lea_data(mut a, X1, DATA_TIMESPEC)
+        a64_syscall(mut a, 113, 113)
+        a64_lea_data(mut a, X9, DATA_TIMESPEC)
+        a64_ldr64_uoff(mut a, X0, X9, 0)  // tv_sec
+        a64_ldr64_uoff(mut a, X1, X9, 8)  // tv_nsec
+        a64_mov_imm64(mut a, X10, 1000000000)
+        a64_mul(mut a, X0, X0, X10)
+        a64_add_rr(mut a, X0, X0, X1)
+        a64_ret(mut a)
+    }
+
+    // --- RT_STDIN_READ(X0 = buf, X1 = cap) -> X0 = bytes_read ---
+    rt_offs[usize.wrap(RT_STDIN_READ)] = here(a)
+    a64_mov_rr(mut a, X2, X1)
+    a64_mov_rr(mut a, X1, X0)
+    a64_mov_imm64(mut a, X0, 0) // stdin fd
+    // Linux AArch64: read = 63; Darwin ARM64: read = 3
+    a64_syscall(mut a, 63, 3)
+    a64_ret(mut a)
+
+    // --- RT_FS_IS_FILE(X0 = path StrBuf*) -> X0 = 0/1 ---
+    rt_offs[usize.wrap(RT_FS_IS_FILE)] = here(a)
+    a64_stp_pre(mut a, FP, LR, SP, -16)
+    a64_mov_rr(mut a, FP, SP)
+    if is_darwin_os(a.os) {
+        a64_ldr64_uoff(mut a, X0, X0, 0) // path cstr
+        a64_mov_imm64(mut a, X1, 0)      // O_RDONLY
+        a64_mov_imm64(mut a, X2, 0)
+        a64_syscall(mut a, 56, 5)        // open
+    } else {
+        a64_ldr64_uoff(mut a, X1, X0, 0) // path cstr
+        a64_mov_imm64(mut a, X0, -100)   // AT_FDCWD
+        a64_mov_imm64(mut a, X2, 0)      // O_RDONLY
+        a64_mov_imm64(mut a, X3, 0)
+        a64_syscall(mut a, 56, 5)        // openat
+    }
+    let l_isf_no = new_label(mut a)
+    a64_cmp_imm(mut a, X0, 0)
+    a64_b_cond(mut a, COND_LT, l_isf_no)
+    // close(fd)
+    a64_syscall(mut a, 57, 6)
+    a64_mov_imm64(mut a, X0, 1)
+    a64_ldp_post(mut a, FP, LR, SP, 16)
+    a64_ret(mut a)
+    bind_label(mut a, l_isf_no)
+    a64_mov_imm64(mut a, X0, 0)
+    a64_ldp_post(mut a, FP, LR, SP, 16)
+    a64_ret(mut a)
+    resolve_local_labels(mut a)
+
+    // --- RT_FS_READ_TEXT(X0 = path StrBuf*) -> X0 = Result<Option<Str>, Str> ---
+    rt_offs[usize.wrap(RT_FS_READ_TEXT)] = here(a)
+    a64_stp_pre(mut a, FP, LR, SP, -48)
+    a64_mov_rr(mut a, FP, SP)
+    a64_stp(mut a, X19, X20, SP, 16)
+    a64_str64_uoff(mut a, X21, SP, 32)
+    if is_darwin_os(a.os) {
+        a64_ldr64_uoff(mut a, X0, X0, 0)
+        a64_mov_imm64(mut a, X1, 0)
+        a64_mov_imm64(mut a, X2, 0)
+        a64_syscall(mut a, 56, 5)
+    } else {
+        a64_ldr64_uoff(mut a, X1, X0, 0)
+        a64_mov_imm64(mut a, X0, -100)
+        a64_mov_imm64(mut a, X2, 0)
+        a64_mov_imm64(mut a, X3, 0)
+        a64_syscall(mut a, 56, 5)
+    }
+    let l_fr_err = new_label(mut a)
+    a64_cmp_imm(mut a, X0, 0)
+    a64_b_cond(mut a, COND_LT, l_fr_err)
+    a64_mov_rr(mut a, X19, X0) // fd
+    a64_mov_imm64(mut a, X0, 24)
+    a64_bl_rt(mut a, RT_ALLOC)
+    a64_mov_rr(mut a, X20, X0) // StrBuf*
+    a64_mov_imm64(mut a, X0, 4096)
+    a64_bl_rt(mut a, RT_ALLOC)
+    a64_mov_rr(mut a, X21, X0) // tmp 4KB buffer
+    let l_fr_lp = new_label(mut a)
+    let l_fr_eof = new_label(mut a)
+    bind_label(mut a, l_fr_lp)
+    a64_mov_rr(mut a, X0, X19)
+    a64_mov_rr(mut a, X1, X21)
+    a64_mov_imm64(mut a, X2, 4096)
+    a64_syscall(mut a, 63, 3) // read
+    a64_cmp_imm(mut a, X0, 0)
+    a64_b_cond(mut a, COND_LE, l_fr_eof)
+    // Append X0 bytes from X21 to StrBuf X20
+    a64_mov_rr(mut a, X15, X0)
+    a64_mov_rr(mut a, X0, X20)
+    a64_mov_rr(mut a, X1, X15)
+    a64_str64_uoff(mut a, X15, SP, 40)
+    a64_bl_rt(mut a, RT_STR_ENSURE)
+    a64_ldr64_uoff(mut a, X15, SP, 40)
+    a64_ldr64_uoff(mut a, X0, X20, 0)
+    a64_ldr64_uoff(mut a, X9, X20, 8)
+    a64_add_rr(mut a, X0, X0, X9)
+    a64_mov_rr(mut a, X1, X21)
+    a64_mov_rr(mut a, X2, X15)
+    a64_bl_rt(mut a, RT_MEMCPY)
+    a64_ldr64_uoff(mut a, X15, SP, 40)
+    a64_ldr64_uoff(mut a, X9, X20, 8)
+    a64_add_rr(mut a, X9, X9, X15)
+    a64_str64_uoff(mut a, X9, X20, 8)
+    a64_ldr64_uoff(mut a, X10, X20, 0)
+    a64_strb_reg(mut a, XZR, X10, X9)
+    a64_b_label(mut a, l_fr_lp)
+    bind_label(mut a, l_fr_eof)
+    a64_mov_rr(mut a, X0, X19)
+    a64_syscall(mut a, 57, 6) // close
+    // ok(some(str))
+    a64_mov_imm64(mut a, X0, 1)
+    a64_mov_rr(mut a, X1, X20)
+    a64_bl_rt(mut a, RT_PAIR_NEW)
+    a64_mov_rr(mut a, X1, X0)
+    a64_mov_imm64(mut a, X0, 0) // Result.ok tag = 0
+    a64_bl_rt(mut a, RT_PAIR_NEW)
+    let l_fr_done = new_label(mut a)
+    a64_b_label(mut a, l_fr_done)
+    bind_label(mut a, l_fr_err)
+    a64_lea_str(mut a, X0, s_io_err)
+    a64_bl_rt(mut a, RT_STR_FROM_LIT)
+    a64_mov_rr(mut a, X1, X0)
+    a64_mov_imm64(mut a, X0, 1) // Result.err tag = 1
+    a64_bl_rt(mut a, RT_PAIR_NEW)
+    bind_label(mut a, l_fr_done)
+    a64_ldr64_uoff(mut a, X21, SP, 32)
+    a64_ldp(mut a, X19, X20, SP, 16)
+    a64_ldp_post(mut a, FP, LR, SP, 48)
+    a64_ret(mut a)
+    resolve_local_labels(mut a)
+
+    // --- RT_FS_WRITE_BYTES(X0 = path StrBuf*, X1 = List<u8>*) -> X0 = Result<void, Str> ---
+    rt_offs[usize.wrap(RT_FS_WRITE_BYTES)] = here(a)
+    a64_stp_pre(mut a, FP, LR, SP, -32)
+    a64_mov_rr(mut a, FP, SP)
+    a64_stp(mut a, X19, X20, SP, 16)
+    a64_mov_rr(mut a, X19, X1) // List<u8>*
+    if is_darwin_os(a.os) {
+        a64_ldr64_uoff(mut a, X0, X0, 0)
+        a64_mov_imm64(mut a, X1, 0x0601) // O_WRONLY | O_CREAT | O_TRUNC (Darwin)
+        a64_mov_imm64(mut a, X2, 0x1A4)  // 0644
+        a64_syscall(mut a, 56, 5)
+    } else {
+        a64_ldr64_uoff(mut a, X1, X0, 0)
+        a64_mov_imm64(mut a, X0, -100)   // AT_FDCWD
+        a64_mov_imm64(mut a, X2, 0x241)  // O_WRONLY | O_CREAT | O_TRUNC (Linux)
+        a64_mov_imm64(mut a, X3, 0x1A4)  // 0644
+        a64_syscall(mut a, 56, 5)
+    }
+    let l_fw_err = new_label(mut a)
+    a64_cmp_imm(mut a, X0, 0)
+    a64_b_cond(mut a, COND_LT, l_fw_err)
+    a64_mov_rr(mut a, X20, X0) // fd
+    a64_ldr64_uoff(mut a, X1, X19, 0)
+    a64_ldr64_uoff(mut a, X2, X19, 8)
+    a64_syscall(mut a, 64, 4)  // write
+    a64_mov_rr(mut a, X0, X20)
+    a64_syscall(mut a, 57, 6)  // close
+    a64_mov_imm64(mut a, X0, 0)
+    a64_mov_imm64(mut a, X1, 0)
+    a64_bl_rt(mut a, RT_PAIR_NEW)
+    let l_fw_done = new_label(mut a)
+    a64_b_label(mut a, l_fw_done)
+    bind_label(mut a, l_fw_err)
+    a64_lea_str(mut a, X0, s_io_err)
+    a64_bl_rt(mut a, RT_STR_FROM_LIT)
+    a64_mov_rr(mut a, X1, X0)
+    a64_mov_imm64(mut a, X0, 1)
+    a64_bl_rt(mut a, RT_PAIR_NEW)
+    bind_label(mut a, l_fw_done)
+    a64_ldp(mut a, X19, X20, SP, 16)
+    a64_ldp_post(mut a, FP, LR, SP, 32)
+    a64_ret(mut a)
+    resolve_local_labels(mut a)
+
+    // --- RT_FS_REMOVE(X0 = path StrBuf*) -> X0 = Result<void, Str> ---
+    rt_offs[usize.wrap(RT_FS_REMOVE)] = here(a)
+    a64_stp_pre(mut a, FP, LR, SP, -16)
+    a64_mov_rr(mut a, FP, SP)
+    if is_darwin_os(a.os) {
+        a64_ldr64_uoff(mut a, X0, X0, 0)
+        a64_syscall(mut a, 35, 10) // unlink
+    } else {
+        a64_ldr64_uoff(mut a, X1, X0, 0)
+        a64_mov_imm64(mut a, X0, -100) // AT_FDCWD
+        a64_mov_imm64(mut a, X2, 0)
+        a64_syscall(mut a, 35, 10) // unlinkat
+    }
+    let l_rm_err = new_label(mut a)
+    a64_cmp_imm(mut a, X0, 0)
+    a64_b_cond(mut a, COND_LT, l_rm_err)
+    a64_mov_imm64(mut a, X0, 0)
+    a64_mov_imm64(mut a, X1, 0)
+    a64_bl_rt(mut a, RT_PAIR_NEW)
+    a64_ldp_post(mut a, FP, LR, SP, 16)
+    a64_ret(mut a)
+    bind_label(mut a, l_rm_err)
+    a64_lea_str(mut a, X0, s_io_err)
+    a64_bl_rt(mut a, RT_STR_FROM_LIT)
+    a64_mov_rr(mut a, X1, X0)
+    a64_mov_imm64(mut a, X0, 1)
+    a64_bl_rt(mut a, RT_PAIR_NEW)
+    a64_ldp_post(mut a, FP, LR, SP, 16)
+    a64_ret(mut a)
+    resolve_local_labels(mut a)
+
+    return (entry_off, rt_offs)
+}
+
+// =========================================================================
+// AAPCS64 IR Function Code Generation
+// =========================================================================
+
+fn is_f64_ty(t: IrType) -> bool {
+    return match t { F64 => true, _ => false }
+}
+
+struct Arm64Frame {
+    slot_offs: List<i64>   // SP-relative offset for each SSA value id
+    alloca_offs: List<i64> // SP-relative offset for Alloca storage
+    out_arg_bytes: i64
+    frame_size: i64
+}
+
+fn build_arm64_frame(f: IrFn) -> Arm64Frame {
+    // Determine max outgoing stack arguments needed by any Call / CallIndirect in f
+    var max_stk_args: i64 = 0
+    for ii in 0usize..f.insts.len() {
+        let ins = f.insts[ii].copy()
+        if ir_dead(ins) { continue }
+        if match ins.op { Call | CallIndirect => true, _ => false } {
+            var n_int: i64 = 0
+            var n_fp: i64 = 0
+            var n_stk: i64 = 0
+            for ai in 0usize..ins.args.len() {
+                let av = ins.args[ai]
+                let is_fp = av >= 0 and usize.wrap(av) < f.insts.len() and is_f64_ty(ir_ty(f.insts[usize.wrap(av)]))
+                if is_fp {
+                    if n_fp < 8 { n_fp += 1 } else { n_stk += 1 }
+                } else {
+                    if n_int < 8 { n_int += 1 } else { n_stk += 1 }
+                }
+            }
+            if n_stk > max_stk_args { max_stk_args = n_stk }
+        }
+    }
+    let out_arg_bytes = align_up(max_stk_args * 8, 16)
+    var cur = out_arg_bytes
+
+    var slot_offs: List<i64> = []
+    var alloca_offs: List<i64> = []
+    for _ in 0usize..f.insts.len() {
+        slot_offs.push(cur)
+        cur += 8
+        alloca_offs.push(-1)
+    }
+    for ii in 0usize..f.insts.len() {
+        let ins = f.insts[ii].copy()
+        if ir_dead(ins) { continue }
+        if match ins.op { Alloca => true, _ => false } {
+            let sz = align_up(if ins.imm > 0 { ins.imm } else { 8 }, 8)
+            alloca_offs[ii] = cur
+            cur += sz
+        }
+    }
+    let frame_size = align_up(cur, 16)
+    return Arm64Frame {
+        slot_offs: slot_offs,
+        alloca_offs: alloca_offs,
+        out_arg_bytes: out_arg_bytes,
+        frame_size: frame_size,
+    }
+}
+
+fn load_slot_gpr(a: mut Arm64Asm, fr: Arm64Frame, dst: i32, vid: i32) {
+    if vid < 0 or usize.wrap(vid) >= fr.slot_offs.len() {
+        a64_mov_imm64(mut a, dst, 0)
+        return
+    }
+    a64_ldr64_off(mut a, dst, SP, fr.slot_offs[usize.wrap(vid)])
+}
+
+fn store_slot_gpr(a: mut Arm64Asm, fr: Arm64Frame, vid: i32, src: i32) {
+    if vid < 0 or usize.wrap(vid) >= fr.slot_offs.len() { return }
+    a64_str64_off(mut a, src, SP, fr.slot_offs[usize.wrap(vid)])
+}
+
+fn load_slot_fpr(a: mut Arm64Asm, fr: Arm64Frame, dd: i32, vid: i32) {
+    load_slot_gpr(mut a, fr, X9, vid)
+    a64_fmov_d_x(mut a, dd, X9)
+}
+
+fn store_slot_fpr(a: mut Arm64Asm, fr: Arm64Frame, vid: i32, ds: i32) {
+    a64_fmov_x_d(mut a, X9, ds)
+    store_slot_gpr(mut a, fr, vid, X9)
+}
+
+fn emit_arm64_function(a: mut Arm64Asm, f: IrFn, fns: List<IrFn>, jts: List<List<i32>>) {
+    let fr = build_arm64_frame(f)
+
+    // Function prologue (strict 16-byte SP alignment!)
+    a64_stp_pre(mut a, FP, LR, SP, -16)
+    a64_mov_rr(mut a, FP, SP)
+    if fr.frame_size > 0 {
+        a64_sub_sp_imm(mut a, SP, SP, fr.frame_size)
+    }
+
+    // Save incoming AAPCS64 parameters (X0..X7 for int/ptr, D0..D7 for f64, [FP+16..] for stack)
+    // Pre-compute where each param index arrives so Param instructions just copy or already live in slot
+    var param_int_reg: List<i32> = []
+    var param_fp_reg: List<i32> = []
+    var param_stk_off: List<i64> = []
+    var next_int: i32 = 0
+    var next_fp: i32 = 0
+    var next_stk: i64 = 0
+    for pi in 0usize..f.param_types.len() {
+        if is_f64_ty(f.param_types[pi]) {
+            if next_fp < 8 {
+                param_int_reg.push(-1)
+                param_fp_reg.push(next_fp)
+                param_stk_off.push(-1)
+                next_fp += 1
+            } else {
+                param_int_reg.push(-1)
+                param_fp_reg.push(-1)
+                param_stk_off.push(16 + next_stk * 8)
+                next_stk += 1
+            }
+        } else {
+            if next_int < 8 {
+                param_int_reg.push(next_int)
+                param_fp_reg.push(-1)
+                param_stk_off.push(-1)
+                next_int += 1
+            } else {
+                param_int_reg.push(-1)
+                param_fp_reg.push(-1)
+                param_stk_off.push(16 + next_stk * 8)
+                next_stk += 1
+            }
+        }
+    }
+
+    // Spill all incoming Param instructions right at entry before X0..X7 / D0..D7 are clobbered!
+    for ii in 0usize..f.insts.len() {
+        let ins = f.insts[ii].copy()
+        if ir_dead(ins) { continue }
+        if match ins.op { Param => true, _ => false } {
+            let pidx = usize.wrap(ins.imm)
+            if pidx < param_int_reg.len() {
+                if param_int_reg[pidx] >= 0 {
+                    store_slot_gpr(mut a, fr, ins.id, param_int_reg[pidx])
+                } else if param_fp_reg[pidx] >= 0 {
+                    store_slot_fpr(mut a, fr, ins.id, param_fp_reg[pidx])
+                } else if param_stk_off[pidx] >= 0 {
+                    a64_ldr64_off(mut a, X9, FP, param_stk_off[pidx])
+                    store_slot_gpr(mut a, fr, ins.id, X9)
+                }
+            }
+        }
+    }
+
+    // Create labels for all basic blocks + shared epilogue + OOB panic
+    var blk_lbls: List<i32> = []
+    for _ in 0usize..f.blocks.len() {
+        blk_lbls.push(new_label(mut a))
+    }
+    let epilogue_lbl = new_label(mut a)
+    let oob_lbl = new_label(mut a)
+    var used_oob = false
+    var jt_pool_lbls: List<i32> = []
+    var jt_pool_idxs: List<usize> = []
+
+    let ret_is_f64 = is_f64_ty(f.ret_ty)
+    let fn_str_io_err = a.str_io_err
+    let fn_str_oob = a.str_oob
+
+    for bi in 0usize..f.blocks.len() {
+        bind_label(mut a, blk_lbls[bi])
+        let blk = f.blocks[bi].copy()
+        for ii in 0usize..blk.insts.len() {
+            let iid = blk.insts[ii]
+            let ins = f.insts[usize.wrap(iid)].copy()
+            if ir_dead(ins) { continue }
+            let c_id = ir_c(ins)
+
+            match ins.op {
+                Nop | Param => {},
+                Copy => {
+                    load_slot_gpr(mut a, fr, X9, ins.a)
+                    store_slot_gpr(mut a, fr, ins.id, X9)
+                },
+                ConstInt => {
+                    a64_mov_imm64(mut a, X9, ins.imm)
+                    store_slot_gpr(mut a, fr, ins.id, X9)
+                },
+                ConstF64 => {
+                    a64_mov_imm64(mut a, X9, ins.imm)
+                    store_slot_gpr(mut a, fr, ins.id, X9)
+                },
+                ConstStr => {
+                    a64_lea_str(mut a, X0, i32.wrap(ins.imm))
+                    a64_bl_rt(mut a, RT_STR_FROM_LIT)
+                    store_slot_gpr(mut a, fr, ins.id, X0)
+                },
+
+                // --- Integer Arithmetic & Bitwise ---
+                Add => {
+                    load_slot_gpr(mut a, fr, X9, ins.a)
+                    load_slot_gpr(mut a, fr, X10, ins.b)
+                    a64_add_rr(mut a, X9, X9, X10)
+                    store_slot_gpr(mut a, fr, ins.id, X9)
+                },
+                Sub => {
+                    load_slot_gpr(mut a, fr, X9, ins.a)
+                    load_slot_gpr(mut a, fr, X10, ins.b)
+                    a64_sub_rr(mut a, X9, X9, X10)
+                    store_slot_gpr(mut a, fr, ins.id, X9)
+                },
+                Mul => {
+                    load_slot_gpr(mut a, fr, X9, ins.a)
+                    load_slot_gpr(mut a, fr, X10, ins.b)
+                    a64_mul(mut a, X9, X9, X10)
+                    store_slot_gpr(mut a, fr, ins.id, X9)
+                },
+                SDiv => {
+                    load_slot_gpr(mut a, fr, X9, ins.a)
+                    load_slot_gpr(mut a, fr, X10, ins.b)
+                    a64_sdiv(mut a, X9, X9, X10)
+                    store_slot_gpr(mut a, fr, ins.id, X9)
+                },
+                SRem => {
+                    load_slot_gpr(mut a, fr, X9, ins.a)
+                    load_slot_gpr(mut a, fr, X10, ins.b)
+                    a64_sdiv(mut a, X11, X9, X10)
+                    a64_msub(mut a, X9, X11, X10, X9)
+                    store_slot_gpr(mut a, fr, ins.id, X9)
+                },
+                UDiv => {
+                    load_slot_gpr(mut a, fr, X9, ins.a)
+                    load_slot_gpr(mut a, fr, X10, ins.b)
+                    a64_udiv(mut a, X9, X9, X10)
+                    store_slot_gpr(mut a, fr, ins.id, X9)
+                },
+                URem => {
+                    load_slot_gpr(mut a, fr, X9, ins.a)
+                    load_slot_gpr(mut a, fr, X10, ins.b)
+                    a64_udiv(mut a, X11, X9, X10)
+                    a64_msub(mut a, X9, X11, X10, X9)
+                    store_slot_gpr(mut a, fr, ins.id, X9)
+                },
+                UMulHi => {
+                    load_slot_gpr(mut a, fr, X9, ins.a)
+                    load_slot_gpr(mut a, fr, X10, ins.b)
+                    a64_umulh(mut a, X9, X9, X10)
+                    store_slot_gpr(mut a, fr, ins.id, X9)
+                },
+                UDivWideQ | UDivWideR => {
+                    // 128-by-64 unsigned restoring division: (X9=hi, X10=lo) / X11=d -> X12=q, X9=r
+                    load_slot_gpr(mut a, fr, X9, ins.a)
+                    load_slot_gpr(mut a, fr, X10, ins.b)
+                    load_slot_gpr(mut a, fr, X11, c_id)
+                    a64_mov_imm64(mut a, X12, 0)  // q = 0
+                    a64_mov_imm64(mut a, X13, 64) // bit counter
+                    let l_dw_lp = new_label(mut a)
+                    let l_dw_sub = new_label(mut a)
+                    let l_dw_nxt = new_label(mut a)
+                    bind_label(mut a, l_dw_lp)
+                    // Shift (X9:X10) left by 1; X14 = top bit of X9 before shift
+                    a64_lsr_imm(mut a, X14, X9, 63)
+                    a64_lsl_imm(mut a, X9, X9, 1)
+                    a64_lsr_imm(mut a, X15, X10, 63)
+                    a64_orr_rr(mut a, X9, X9, X15)
+                    a64_lsl_imm(mut a, X10, X10, 1)
+                    a64_lsl_imm(mut a, X12, X12, 1)
+                    a64_cbnz(mut a, X14, l_dw_sub)
+                    a64_cmp_rr(mut a, X9, X11)
+                    a64_b_cond(mut a, COND_LO, l_dw_nxt)
+                    bind_label(mut a, l_dw_sub)
+                    a64_sub_rr(mut a, X9, X9, X11)
+                    a64_add_imm(mut a, X12, X12, 1)
+                    bind_label(mut a, l_dw_nxt)
+                    a64_sub_imm(mut a, X13, X13, 1)
+                    a64_cbnz(mut a, X13, l_dw_lp)
+                    if match ins.op { UDivWideQ => true, _ => false } {
+                        store_slot_gpr(mut a, fr, ins.id, X12)
+                    } else {
+                        store_slot_gpr(mut a, fr, ins.id, X9)
+                    }
+                },
+                And => {
+                    load_slot_gpr(mut a, fr, X9, ins.a)
+                    load_slot_gpr(mut a, fr, X10, ins.b)
+                    a64_and_rr(mut a, X9, X9, X10)
+                    store_slot_gpr(mut a, fr, ins.id, X9)
+                },
+                Or => {
+                    load_slot_gpr(mut a, fr, X9, ins.a)
+                    load_slot_gpr(mut a, fr, X10, ins.b)
+                    a64_orr_rr(mut a, X9, X9, X10)
+                    store_slot_gpr(mut a, fr, ins.id, X9)
+                },
+                Xor => {
+                    load_slot_gpr(mut a, fr, X9, ins.a)
+                    load_slot_gpr(mut a, fr, X10, ins.b)
+                    a64_eor_rr(mut a, X9, X9, X10)
+                    store_slot_gpr(mut a, fr, ins.id, X9)
+                },
+                Shl => {
+                    load_slot_gpr(mut a, fr, X9, ins.a)
+                    load_slot_gpr(mut a, fr, X10, ins.b)
+                    a64_lslv(mut a, X9, X9, X10)
+                    store_slot_gpr(mut a, fr, ins.id, X9)
+                },
+                Shr => {
+                    load_slot_gpr(mut a, fr, X9, ins.a)
+                    load_slot_gpr(mut a, fr, X10, ins.b)
+                    a64_asrv(mut a, X9, X9, X10)
+                    store_slot_gpr(mut a, fr, ins.id, X9)
+                },
+                UShr => {
+                    load_slot_gpr(mut a, fr, X9, ins.a)
+                    load_slot_gpr(mut a, fr, X10, ins.b)
+                    a64_lsrv(mut a, X9, X9, X10)
+                    store_slot_gpr(mut a, fr, ins.id, X9)
+                },
+                Rotr => {
+                    load_slot_gpr(mut a, fr, X9, ins.a)
+                    load_slot_gpr(mut a, fr, X10, ins.b)
+                    a64_rorv(mut a, X9, X9, X10)
+                    store_slot_gpr(mut a, fr, ins.id, X9)
+                },
+                Rotl => {
+                    load_slot_gpr(mut a, fr, X9, ins.a)
+                    load_slot_gpr(mut a, fr, X10, ins.b)
+                    a64_neg(mut a, X10, X10) // RORV uses shift mod 64, so -b == 64 - b (mod 64)
+                    a64_rorv(mut a, X9, X9, X10)
+                    store_slot_gpr(mut a, fr, ins.id, X9)
+                },
+                Neg => {
+                    load_slot_gpr(mut a, fr, X9, ins.a)
+                    a64_neg(mut a, X9, X9)
+                    store_slot_gpr(mut a, fr, ins.id, X9)
+                },
+                Not => {
+                    load_slot_gpr(mut a, fr, X9, ins.a)
+                    a64_cmp_imm(mut a, X9, 0)
+                    a64_cset(mut a, X9, COND_EQ)
+                    store_slot_gpr(mut a, fr, ins.id, X9)
+                },
+                BitNot => {
+                    load_slot_gpr(mut a, fr, X9, ins.a)
+                    a64_mvn(mut a, X9, X9)
+                    store_slot_gpr(mut a, fr, ins.id, X9)
+                },
+
+                // --- IEEE-754 f64 Floating-Point ---
+                FAdd => {
+                    load_slot_fpr(mut a, fr, D0, ins.a)
+                    load_slot_fpr(mut a, fr, D1, ins.b)
+                    a64_fadd(mut a, D0, D0, D1)
+                    store_slot_fpr(mut a, fr, ins.id, D0)
+                },
+                FSub => {
+                    load_slot_fpr(mut a, fr, D0, ins.a)
+                    load_slot_fpr(mut a, fr, D1, ins.b)
+                    a64_fsub(mut a, D0, D0, D1)
+                    store_slot_fpr(mut a, fr, ins.id, D0)
+                },
+                FMul => {
+                    load_slot_fpr(mut a, fr, D0, ins.a)
+                    load_slot_fpr(mut a, fr, D1, ins.b)
+                    a64_fmul(mut a, D0, D0, D1)
+                    store_slot_fpr(mut a, fr, ins.id, D0)
+                },
+                FDiv => {
+                    load_slot_fpr(mut a, fr, D0, ins.a)
+                    load_slot_fpr(mut a, fr, D1, ins.b)
+                    a64_fdiv(mut a, D0, D0, D1)
+                    store_slot_fpr(mut a, fr, ins.id, D0)
+                },
+                FNeg => {
+                    load_slot_fpr(mut a, fr, D0, ins.a)
+                    a64_fneg(mut a, D0, D0)
+                    store_slot_fpr(mut a, fr, ins.id, D0)
+                },
+                FSqrt => {
+                    load_slot_fpr(mut a, fr, D0, ins.a)
+                    a64_fsqrt(mut a, D0, D0)
+                    store_slot_fpr(mut a, fr, ins.id, D0)
+                },
+                FMulAdd => {
+                    load_slot_fpr(mut a, fr, D0, ins.a)
+                    load_slot_fpr(mut a, fr, D1, ins.b)
+                    load_slot_fpr(mut a, fr, D2, c_id)
+                    a64_fmadd(mut a, D0, D0, D1, D2)
+                    store_slot_fpr(mut a, fr, ins.id, D0)
+                },
+                I2F => {
+                    load_slot_gpr(mut a, fr, X9, ins.a)
+                    a64_scvtf(mut a, D0, X9)
+                    store_slot_fpr(mut a, fr, ins.id, D0)
+                },
+                F2I => {
+                    load_slot_fpr(mut a, fr, D0, ins.a)
+                    a64_fcvtzs(mut a, X9, D0)
+                    store_slot_gpr(mut a, fr, ins.id, X9)
+                },
+                F64ToBits | F64FromBits => {
+                    load_slot_gpr(mut a, fr, X9, ins.a)
+                    store_slot_gpr(mut a, fr, ins.id, X9)
+                },
+                F32ToBits => {
+                    load_slot_fpr(mut a, fr, D0, ins.a)
+                    a64_fcvt_s_d(mut a, D0, D0)
+                    a64_fmov_w_s(mut a, X9, D0)
+                    store_slot_gpr(mut a, fr, ins.id, X9)
+                },
+                F32FromBits => {
+                    load_slot_gpr(mut a, fr, X9, ins.a)
+                    a64_fmov_s_w(mut a, D0, X9)
+                    a64_fcvt_d_s(mut a, D0, D0)
+                    store_slot_fpr(mut a, fr, ins.id, D0)
+                },
+
+                // --- Integer & Floating-Point Comparisons ---
+                CmpEq | CmpNe | CmpLt | CmpLe | CmpGt | CmpGe | UCmpLt | UCmpLe | UCmpGt | UCmpGe => {
+                    load_slot_gpr(mut a, fr, X9, ins.a)
+                    load_slot_gpr(mut a, fr, X10, ins.b)
+                    a64_cmp_rr(mut a, X9, X10)
+                    let cond: i64 = match ins.op {
+                        CmpEq => COND_EQ,
+                        CmpNe => COND_NE,
+                        CmpLt => COND_LT,
+                        CmpLe => COND_LE,
+                        CmpGt => COND_GT,
+                        CmpGe => COND_GE,
+                        UCmpLt => COND_LO,
+                        UCmpLe => COND_LS,
+                        UCmpGt => COND_HI,
+                        _ => COND_HS,
+                    }
+                    a64_cset(mut a, X9, cond)
+                    store_slot_gpr(mut a, fr, ins.id, X9)
+                },
+                FCmpEq | FCmpNe | FCmpLt | FCmpLe | FCmpGt | FCmpGe => {
+                    load_slot_fpr(mut a, fr, D0, ins.a)
+                    load_slot_fpr(mut a, fr, D1, ins.b)
+                    a64_fcmp(mut a, D0, D1)
+                    // ARMv8 FCMP NZCV handles IEEE-754 NaN natively for all 6 comparisons!
+                    let cond: i64 = match ins.op {
+                        FCmpEq => COND_EQ,
+                        FCmpNe => COND_NE,
+                        FCmpLt => COND_MI,
+                        FCmpLe => COND_LS,
+                        FCmpGt => COND_GT,
+                        _ => COND_GE,
+                    }
+                    a64_cset(mut a, X9, cond)
+                    store_slot_gpr(mut a, fr, ins.id, X9)
+                },
+
+                // --- Stack Memory / Pointers ---
+                Alloca => {
+                    let aoff = fr.alloca_offs[usize.wrap(ins.id)]
+                    a64_add_sp_imm(mut a, X9, SP, aoff)
+                    store_slot_gpr(mut a, fr, ins.id, X9)
+                },
+                Load => {
+                    load_slot_gpr(mut a, fr, X9, ins.a)
+                    a64_ldr64_off(mut a, X9, X9, ins.imm)
+                    store_slot_gpr(mut a, fr, ins.id, X9)
+                },
+                Store => {
+                    load_slot_gpr(mut a, fr, X9, ins.a)
+                    load_slot_gpr(mut a, fr, X10, ins.b)
+                    a64_str64_off(mut a, X10, X9, ins.imm)
+                },
+                MemLoad => {
+                    load_slot_gpr(mut a, fr, X9, ins.a)
+                    if ins.b >= 0 {
+                        load_slot_gpr(mut a, fr, X10, ins.b)
+                        a64_add_rr(mut a, X9, X9, X10)
+                    }
+                    if ins.imm == 1 {
+                        a64_ldrb_uoff(mut a, X9, X9, 0)
+                    } else if ins.imm == 2 {
+                        a64_ldrh_uoff(mut a, X9, X9, 0)
+                    } else if ins.imm == 4 {
+                        a64_ldr32_uoff(mut a, X9, X9, 0)
+                    } else {
+                        a64_ldr64_uoff(mut a, X9, X9, 0)
+                    }
+                    store_slot_gpr(mut a, fr, ins.id, X9)
+                },
+                MemStore => {
+                    load_slot_gpr(mut a, fr, X9, ins.a)
+                    if ins.b >= 0 {
+                        load_slot_gpr(mut a, fr, X10, ins.b)
+                        a64_add_rr(mut a, X9, X9, X10)
+                    }
+                    load_slot_gpr(mut a, fr, X11, c_id)
+                    if ins.imm == 1 {
+                        a64_strb_uoff(mut a, X11, X9, 0)
+                    } else if ins.imm == 2 {
+                        a64_strh_uoff(mut a, X11, X9, 0)
+                    } else if ins.imm == 4 {
+                        a64_str32_uoff(mut a, X11, X9, 0)
+                    } else {
+                        a64_str64_uoff(mut a, X11, X9, 0)
+                    }
+                },
+                HeapAlloc => {
+                    load_slot_gpr(mut a, fr, X0, ins.a)
+                    a64_bl_rt(mut a, RT_ALLOC)
+                    store_slot_gpr(mut a, fr, ins.id, X0)
+                },
+                Free => {
+                    load_slot_gpr(mut a, fr, X0, ins.a)
+                    load_slot_gpr(mut a, fr, X1, ins.b)
+                    a64_bl_rt(mut a, RT_FREE)
+                },
+                ScratchCtrl => {},
+                StaticEmpty => {
+                    if ins.imm == 1 {
+                        a64_lea_data(mut a, X9, DATA_EMPTY_STR)
+                    } else if ins.imm == 2 {
+                        a64_lea_data(mut a, X9, DATA_NONE_PAIR)
+                    } else {
+                        a64_lea_data(mut a, X9, DATA_EMPTY_LIST)
+                    }
+                    store_slot_gpr(mut a, fr, ins.id, X9)
+                },
+
+                // --- Lists & Indexed Memory ---
+                ListNew => {
+                    a64_mov_imm64(mut a, X0, ins.imm)
+                    a64_mov_imm64(mut a, X1, elem_code_shift(ins.imm2))
+                    a64_bl_rt(mut a, RT_LIST_NEW)
+                    store_slot_gpr(mut a, fr, ins.id, X0)
+                },
+                ListRepeat => {
+                    load_slot_gpr(mut a, fr, X0, ins.a)
+                    load_slot_gpr(mut a, fr, X1, ins.b)
+                    a64_mov_imm64(mut a, X2, ins.imm)
+                    a64_bl_rt(mut a, RT_LIST_REPEAT)
+                    store_slot_gpr(mut a, fr, ins.id, X0)
+                },
+                ListPush => {
+                    load_slot_gpr(mut a, fr, X0, ins.a)
+                    load_slot_gpr(mut a, fr, X1, ins.b)
+                    if ins.imm == 5 {
+                        a64_fmov_d_x(mut a, D0, X1)
+                        a64_fcvt_s_d(mut a, D0, D0)
+                        a64_fmov_w_s(mut a, X1, D0)
+                    }
+                    a64_mov_imm64(mut a, X2, elem_code_shift(ins.imm))
+                    a64_bl_rt(mut a, RT_LIST_PUSH)
+                },
+                ListPop => {
+                    load_slot_gpr(mut a, fr, X0, ins.a)
+                    a64_mov_imm64(mut a, X1, elem_code_shift(ins.imm))
+                    a64_bl_rt(mut a, RT_LIST_POP)
+                    store_slot_gpr(mut a, fr, ins.id, X0)
+                },
+                ListLen => {
+                    load_slot_gpr(mut a, fr, X9, ins.a)
+                    a64_ldr64_uoff(mut a, X9, X9, 8)
+                    store_slot_gpr(mut a, fr, ins.id, X9)
+                },
+                ListData => {
+                    load_slot_gpr(mut a, fr, X9, ins.a)
+                    a64_ldr64_uoff(mut a, X9, X9, 0)
+                    store_slot_gpr(mut a, fr, ins.id, X9)
+                },
+                ListGet => {
+                    load_slot_gpr(mut a, fr, X9, ins.a)  // list
+                    load_slot_gpr(mut a, fr, X10, ins.b) // idx
+                    a64_ldr64_uoff(mut a, X11, X9, 8)    // len
+                    a64_cmp_rr(mut a, X10, X11)
+                    a64_b_cond(mut a, COND_HS, oob_lbl)
+                    used_oob = true
+                    a64_ldr64_uoff(mut a, X9, X9, 0)     // data
+                    a64_emit_elem_load(mut a, X9, X9, X10, ins.imm)
+                    store_slot_gpr(mut a, fr, ins.id, X9)
+                },
+                ListGetUnchecked => {
+                    load_slot_gpr(mut a, fr, X9, ins.a)
+                    load_slot_gpr(mut a, fr, X10, ins.b)
+                    a64_ldr64_uoff(mut a, X9, X9, 0)
+                    a64_emit_elem_load(mut a, X9, X9, X10, ins.imm)
+                    store_slot_gpr(mut a, fr, ins.id, X9)
+                },
+                PtrLoadIdx8 => {
+                    load_slot_gpr(mut a, fr, X9, ins.a)
+                    load_slot_gpr(mut a, fr, X10, ins.b)
+                    a64_emit_elem_load(mut a, X9, X9, X10, ins.imm)
+                    store_slot_gpr(mut a, fr, ins.id, X9)
+                },
+                PtrLoadIdx8Checked => {
+                    load_slot_gpr(mut a, fr, X9, ins.a)
+                    load_slot_gpr(mut a, fr, X10, ins.b)
+                    load_slot_gpr(mut a, fr, X11, c_id)
+                    a64_cmp_rr(mut a, X10, X11)
+                    a64_b_cond(mut a, COND_HS, oob_lbl)
+                    used_oob = true
+                    a64_emit_elem_load(mut a, X9, X9, X10, ins.imm)
+                    store_slot_gpr(mut a, fr, ins.id, X9)
+                },
+                ListSet => {
+                    load_slot_gpr(mut a, fr, X9, ins.a)
+                    load_slot_gpr(mut a, fr, X10, ins.b)
+                    load_slot_gpr(mut a, fr, X11, c_id)
+                    a64_ldr64_uoff(mut a, X12, X9, 8)
+                    a64_cmp_rr(mut a, X10, X12)
+                    a64_b_cond(mut a, COND_HS, oob_lbl)
+                    used_oob = true
+                    a64_ldr64_uoff(mut a, X9, X9, 0)
+                    a64_emit_elem_store(mut a, X11, X9, X10, ins.imm)
+                },
+                ListSetUnchecked => {
+                    load_slot_gpr(mut a, fr, X9, ins.a)
+                    load_slot_gpr(mut a, fr, X10, ins.b)
+                    load_slot_gpr(mut a, fr, X11, c_id)
+                    a64_ldr64_uoff(mut a, X9, X9, 0)
+                    a64_emit_elem_store(mut a, X11, X9, X10, ins.imm)
+                },
+                PtrStoreIdx8 => {
+                    load_slot_gpr(mut a, fr, X9, ins.a)
+                    load_slot_gpr(mut a, fr, X10, ins.b)
+                    load_slot_gpr(mut a, fr, X11, c_id)
+                    a64_emit_elem_store(mut a, X11, X9, X10, ins.imm)
+                },
+                PtrStoreIdx8Checked => {
+                    load_slot_gpr(mut a, fr, X9, ins.a)
+                    load_slot_gpr(mut a, fr, X10, ins.b)
+                    load_slot_gpr(mut a, fr, X11, c_id)
+                    if ins.args.len() > 0 {
+                        load_slot_gpr(mut a, fr, X12, ins.args[0])
+                        a64_cmp_rr(mut a, X10, X12)
+                        a64_b_cond(mut a, COND_HS, oob_lbl)
+                        used_oob = true
+                    }
+                    a64_emit_elem_store(mut a, X11, X9, X10, ins.imm)
+                },
+                ListCopy => {
+                    load_slot_gpr(mut a, fr, X0, ins.a)
+                    a64_mov_imm64(mut a, X1, elem_code_shift(ins.imm))
+                    a64_bl_rt(mut a, RT_LIST_COPY)
+                    store_slot_gpr(mut a, fr, ins.id, X0)
+                },
+                BytesAppend => {
+                    load_slot_gpr(mut a, fr, X0, ins.a)
+                    load_slot_gpr(mut a, fr, X1, ins.b)
+                    a64_bl_rt(mut a, RT_BYTES_APPEND)
+                },
+                AtomicAddIdx => {
+                    load_slot_gpr(mut a, fr, X9, ins.a)
+                    load_slot_gpr(mut a, fr, X10, ins.b)
+                    load_slot_gpr(mut a, fr, X11, c_id)
+                    a64_ldr64_uoff(mut a, X9, X9, 0)
+                    a64_add_lsl(mut a, X9, X9, X10, 3) // &data[idx]
+                    let l_at = new_label(mut a)
+                    bind_label(mut a, l_at)
+                    a64_ldaxr64(mut a, X12, X9)
+                    a64_add_rr(mut a, X13, X12, X11)
+                    a64_stlxr64(mut a, X14, X13, X9)
+                    a64_cbnz(mut a, X14, l_at)
+                    store_slot_gpr(mut a, fr, ins.id, X12)
+                },
+
+                // --- Vectorized Loop Reductions & Fills ---
+                VecListSumI64 => {
+                    load_slot_gpr(mut a, fr, X9, ins.a)
+                    a64_ldr64_uoff(mut a, X10, X9, 0)  // data
+                    a64_ldr64_uoff(mut a, X11, X9, 8)  // len
+                    a64_mov_imm64(mut a, X12, 0)       // sum
+                    a64_mov_imm64(mut a, X13, 0)       // i
+                    let l_vs = new_label(mut a)
+                    let l_vse = new_label(mut a)
+                    bind_label(mut a, l_vs)
+                    a64_cmp_rr(mut a, X13, X11)
+                    a64_b_cond(mut a, COND_GE, l_vse)
+                    a64_ldr64_reg_lsl3(mut a, X14, X10, X13)
+                    a64_add_rr(mut a, X12, X12, X14)
+                    a64_add_imm(mut a, X13, X13, 1)
+                    a64_b_label(mut a, l_vs)
+                    bind_label(mut a, l_vse)
+                    store_slot_gpr(mut a, fr, ins.id, X12)
+                },
+                VecAltRecipF64 => {
+                    load_slot_gpr(mut a, fr, X9, ins.a)   // steps
+                    load_slot_fpr(mut a, fr, D1, ins.b)   // sign
+                    a64_fmov_d_x(mut a, D0, XZR)          // acc = 0.0
+                    a64_mov_imm64(mut a, X10, 0)          // i
+                    a64_mov_imm64(mut a, X11, ins.imm)    // stride
+                    a64_mov_imm64(mut a, X12, ins.imm2)   // offset
+                    let l_vr = new_label(mut a)
+                    let l_vre = new_label(mut a)
+                    bind_label(mut a, l_vr)
+                    a64_cmp_rr(mut a, X10, X9)
+                    a64_b_cond(mut a, COND_GE, l_vre)
+                    a64_mul(mut a, X13, X10, X11)
+                    a64_add_rr(mut a, X13, X13, X12)
+                    a64_scvtf(mut a, D2, X13)
+                    a64_fdiv(mut a, D2, D1, D2)
+                    a64_fadd(mut a, D0, D0, D2)
+                    a64_fneg(mut a, D1, D1)
+                    a64_add_imm(mut a, X10, X10, 1)
+                    a64_b_label(mut a, l_vr)
+                    bind_label(mut a, l_vre)
+                    store_slot_fpr(mut a, fr, ins.id, D0)
+                },
+                VecListFillI64 => {
+                    load_slot_gpr(mut a, fr, X9, ins.a)   // list
+                    load_slot_gpr(mut a, fr, X10, ins.b)  // count
+                    load_slot_gpr(mut a, fr, X11, c_id)   // val
+                    a64_ldr64_uoff(mut a, X12, X9, 0)     // data
+                    a64_mov_imm64(mut a, X13, 0)
+                    let l_vf = new_label(mut a)
+                    let l_vfe = new_label(mut a)
+                    bind_label(mut a, l_vf)
+                    a64_cmp_rr(mut a, X13, X10)
+                    a64_b_cond(mut a, COND_GE, l_vfe)
+                    a64_str64_reg_lsl3(mut a, X11, X12, X13)
+                    a64_add_imm(mut a, X13, X13, 1)
+                    a64_b_label(mut a, l_vf)
+                    bind_label(mut a, l_vfe)
+                },
+                VecListMaskDotI64 => {
+                    load_slot_gpr(mut a, fr, X9, ins.a)   // list
+                    load_slot_gpr(mut a, fr, X10, ins.b)  // count
+                    a64_ldr64_uoff(mut a, X11, X9, 0)     // data
+                    a64_mov_imm64(mut a, X12, 0)          // sum
+                    a64_mov_imm64(mut a, X13, 0)          // i
+                    a64_mov_imm64(mut a, X14, ins.imm)    // mask
+                    a64_mov_imm64(mut a, X15, ins.imm2)   // offset
+                    let l_vm = new_label(mut a)
+                    let l_vme = new_label(mut a)
+                    bind_label(mut a, l_vm)
+                    a64_cmp_rr(mut a, X13, X10)
+                    a64_b_cond(mut a, COND_GE, l_vme)
+                    a64_ldr64_reg_lsl3(mut a, X9, X11, X13)
+                    a64_and_rr(mut a, X16, X13, X14)
+                    a64_add_rr(mut a, X16, X16, X15)
+                    a64_mul(mut a, X9, X9, X16)
+                    a64_add_rr(mut a, X12, X12, X9)
+                    a64_add_imm(mut a, X13, X13, 1)
+                    a64_b_label(mut a, l_vm)
+                    bind_label(mut a, l_vme)
+                    store_slot_gpr(mut a, fr, ins.id, X12)
+                },
+
+                // --- Pairs (Option / Result) ---
+                PairNew => {
+                    load_slot_gpr(mut a, fr, X0, ins.a)
+                    load_slot_gpr(mut a, fr, X1, ins.b)
+                    a64_bl_rt(mut a, RT_PAIR_NEW)
+                    store_slot_gpr(mut a, fr, ins.id, X0)
+                },
+                PairTag => {
+                    load_slot_gpr(mut a, fr, X9, ins.a)
+                    a64_ldr64_uoff(mut a, X9, X9, 0)
+                    store_slot_gpr(mut a, fr, ins.id, X9)
+                },
+                PairVal => {
+                    load_slot_gpr(mut a, fr, X9, ins.a)
+                    a64_ldr64_uoff(mut a, X9, X9, 8)
+                    store_slot_gpr(mut a, fr, ins.id, X9)
+                },
+
+                // --- Strings ---
+                StrLen => {
+                    load_slot_gpr(mut a, fr, X9, ins.a)
+                    a64_ldr64_uoff(mut a, X9, X9, 8)
+                    store_slot_gpr(mut a, fr, ins.id, X9)
+                },
+                StrByteAt => {
+                    load_slot_gpr(mut a, fr, X9, ins.a)
+                    load_slot_gpr(mut a, fr, X10, ins.b)
+                    a64_ldr64_uoff(mut a, X11, X9, 8)
+                    a64_cmp_rr(mut a, X10, X11)
+                    a64_b_cond(mut a, COND_HS, oob_lbl)
+                    used_oob = true
+                    a64_ldr64_uoff(mut a, X9, X9, 0)
+                    a64_ldrb_reg(mut a, X9, X9, X10)
+                    store_slot_gpr(mut a, fr, ins.id, X9)
+                },
+                StrConcat => {
+                    load_slot_gpr(mut a, fr, X0, ins.a)
+                    load_slot_gpr(mut a, fr, X1, ins.b)
+                    a64_bl_rt(mut a, RT_STR_CONCAT)
+                    store_slot_gpr(mut a, fr, ins.id, X0)
+                },
+                StrEq => {
+                    load_slot_gpr(mut a, fr, X0, ins.a)
+                    load_slot_gpr(mut a, fr, X1, ins.b)
+                    a64_bl_rt(mut a, RT_STR_EQ)
+                    store_slot_gpr(mut a, fr, ins.id, X0)
+                },
+                StrCopy => {
+                    load_slot_gpr(mut a, fr, X0, ins.a)
+                    a64_bl_rt(mut a, RT_STR_COPY)
+                    store_slot_gpr(mut a, fr, ins.id, X0)
+                },
+                StrPushByte => {
+                    load_slot_gpr(mut a, fr, X0, ins.a)
+                    load_slot_gpr(mut a, fr, X1, ins.b)
+                    a64_bl_rt(mut a, RT_STR_PUSH_BYTE)
+                },
+                StrPushStr => {
+                    load_slot_gpr(mut a, fr, X0, ins.a)
+                    load_slot_gpr(mut a, fr, X1, ins.b)
+                    a64_bl_rt(mut a, RT_STR_PUSH_STR)
+                },
+                StrSlice => {
+                    load_slot_gpr(mut a, fr, X0, ins.a)
+                    load_slot_gpr(mut a, fr, X1, ins.b)
+                    load_slot_gpr(mut a, fr, X2, c_id)
+                    a64_bl_rt(mut a, RT_STR_SLICE)
+                    store_slot_gpr(mut a, fr, ins.id, X0)
+                },
+                StrStartsWith => {
+                    load_slot_gpr(mut a, fr, X0, ins.a)
+                    load_slot_gpr(mut a, fr, X1, ins.b)
+                    a64_bl_rt(mut a, RT_STR_STARTS_WITH)
+                    store_slot_gpr(mut a, fr, ins.id, X0)
+                },
+                StrEndsWith => {
+                    load_slot_gpr(mut a, fr, X0, ins.a)
+                    load_slot_gpr(mut a, fr, X1, ins.b)
+                    a64_bl_rt(mut a, RT_STR_ENDS_WITH)
+                    store_slot_gpr(mut a, fr, ins.id, X0)
+                },
+                StrReplace => {
+                    load_slot_gpr(mut a, fr, X0, ins.a)
+                    load_slot_gpr(mut a, fr, X1, ins.b)
+                    load_slot_gpr(mut a, fr, X2, c_id)
+                    a64_bl_rt(mut a, RT_STR_REPLACE)
+                    store_slot_gpr(mut a, fr, ins.id, X0)
+                },
+                StrFromUtf8 => {
+                    load_slot_gpr(mut a, fr, X0, ins.a)
+                    a64_bl_rt(mut a, RT_STR_FROM_UTF8)
+                    store_slot_gpr(mut a, fr, ins.id, X0)
+                },
+                I64ToStr => {
+                    load_slot_gpr(mut a, fr, X0, ins.a)
+                    a64_bl_rt(mut a, RT_I64_TO_STR)
+                    store_slot_gpr(mut a, fr, ins.id, X0)
+                },
+                F64ToStr => {
+                    load_slot_fpr(mut a, fr, D0, ins.a)
+                    a64_bl_rt(mut a, RT_F64_TO_STR)
+                    store_slot_gpr(mut a, fr, ins.id, X0)
+                },
+                BoolToStr => {
+                    load_slot_gpr(mut a, fr, X0, ins.a)
+                    a64_bl_rt(mut a, RT_BOOL_TO_STR)
+                    store_slot_gpr(mut a, fr, ins.id, X0)
+                },
+                F64Parse => {
+                    load_slot_gpr(mut a, fr, X0, ins.a)
+                    a64_bl_rt(mut a, RT_F64_PARSE)
+                    store_slot_gpr(mut a, fr, ins.id, X0)
+                },
+
+                // --- Maps ---
+                MapNew => {
+                    a64_mov_imm64(mut a, X0, ins.imm)
+                    a64_bl_rt(mut a, RT_MAP_NEW)
+                    store_slot_gpr(mut a, fr, ins.id, X0)
+                },
+                MapSetCustom => {
+                    load_slot_gpr(mut a, fr, X9, ins.a)
+                    load_slot_gpr(mut a, fr, X10, ins.b)
+                    load_slot_gpr(mut a, fr, X11, c_id)
+                    a64_mov_imm64(mut a, X12, 2)
+                    a64_str64_uoff(mut a, X12, X9, 24)
+                    a64_str64_uoff(mut a, X10, X9, 32)
+                    a64_str64_uoff(mut a, X11, X9, 40)
+                },
+                MapInsert => {
+                    load_slot_gpr(mut a, fr, X0, ins.a)
+                    load_slot_gpr(mut a, fr, X1, ins.b)
+                    load_slot_gpr(mut a, fr, X2, c_id)
+                    a64_bl_rt(mut a, RT_MAP_INSERT)
+                },
+                MapGet => {
+                    load_slot_gpr(mut a, fr, X0, ins.a)
+                    load_slot_gpr(mut a, fr, X1, ins.b)
+                    a64_bl_rt(mut a, RT_MAP_GET)
+                    store_slot_gpr(mut a, fr, ins.id, X0)
+                },
+                MapFindPtr => {
+                    load_slot_gpr(mut a, fr, X0, ins.a)
+                    load_slot_gpr(mut a, fr, X1, ins.b)
+                    a64_bl_rt(mut a, RT_MAP_FIND_PTR)
+                    store_slot_gpr(mut a, fr, ins.id, X0)
+                },
+                MapContains => {
+                    load_slot_gpr(mut a, fr, X0, ins.a)
+                    load_slot_gpr(mut a, fr, X1, ins.b)
+                    a64_bl_rt(mut a, RT_MAP_CONTAINS)
+                    store_slot_gpr(mut a, fr, ins.id, X0)
+                },
+                MapRemove => {
+                    load_slot_gpr(mut a, fr, X0, ins.a)
+                    load_slot_gpr(mut a, fr, X1, ins.b)
+                    a64_bl_rt(mut a, RT_MAP_REMOVE)
+                    store_slot_gpr(mut a, fr, ins.id, X0)
+                },
+                MapLen => {
+                    load_slot_gpr(mut a, fr, X9, ins.a)
+                    a64_ldr64_uoff(mut a, X9, X9, 8)
+                    store_slot_gpr(mut a, fr, ins.id, X9)
+                },
+                MapCopy => {
+                    load_slot_gpr(mut a, fr, X0, ins.a)
+                    a64_bl_rt(mut a, RT_MAP_COPY)
+                    store_slot_gpr(mut a, fr, ins.id, X0)
+                },
+
+                // --- I/O, Printing, OS, FS, Time ---
+                PrintStr => {
+                    load_slot_gpr(mut a, fr, X0, ins.a)
+                    a64_bl_rt(mut a, RT_PRINT_STR)
+                },
+                EPrintStr => {
+                    load_slot_gpr(mut a, fr, X0, ins.a)
+                    a64_bl_rt(mut a, RT_EPRINT_STR)
+                },
+                PrintInt => {
+                    load_slot_gpr(mut a, fr, X0, ins.a)
+                    a64_bl_rt(mut a, RT_PRINT_I64)
+                },
+                EPrintInt => {
+                    load_slot_gpr(mut a, fr, X0, ins.a)
+                    a64_bl_rt(mut a, RT_EPRINT_I64)
+                },
+                PrintBool => {
+                    load_slot_gpr(mut a, fr, X0, ins.a)
+                    a64_bl_rt(mut a, RT_PRINT_BOOL)
+                },
+                PrintF64 => {
+                    load_slot_fpr(mut a, fr, D0, ins.a)
+                    a64_bl_rt(mut a, RT_PRINT_F64)
+                },
+                PrintNl => { a64_bl_rt(mut a, RT_PRINT_NL) },
+                EPrintNl => { a64_bl_rt(mut a, RT_EPRINT_NL) },
+                WriteRaw => {
+                    load_slot_gpr(mut a, fr, X1, ins.a)
+                    load_slot_gpr(mut a, fr, X2, ins.b)
+                    a64_mov_imm64(mut a, X0, 1)
+                    a64_bl_rt(mut a, RT_WRITE_RAW)
+                },
+                StdinRead => {
+                    load_slot_gpr(mut a, fr, X0, ins.a)
+                    load_slot_gpr(mut a, fr, X1, ins.b)
+                    a64_bl_rt(mut a, RT_STDIN_READ)
+                    store_slot_gpr(mut a, fr, ins.id, X0)
+                },
+                CaptureStart => {
+                    a64_load_data64(mut a, X9, DATA_CAPTURE_STR)
+                    load_slot_gpr(mut a, fr, X10, ins.a)
+                    a64_store_data64(mut a, DATA_CAPTURE_STR, X10)
+                    store_slot_gpr(mut a, fr, ins.id, X9)
+                },
+                CaptureEnd => {
+                    load_slot_gpr(mut a, fr, X9, ins.a)
+                    a64_store_data64(mut a, DATA_CAPTURE_STR, X9)
+                },
+                OsName => {
+                    a64_bl_rt(mut a, RT_OS_NAME)
+                    store_slot_gpr(mut a, fr, ins.id, X0)
+                },
+                OsExit => {
+                    load_slot_gpr(mut a, fr, X0, ins.a)
+                    a64_bl_rt(mut a, RT_OS_EXIT)
+                },
+                TimeNowNs => {
+                    a64_bl_rt(mut a, RT_TIME_NOW_NS)
+                    store_slot_gpr(mut a, fr, ins.id, X0)
+                },
+                WallClockMs => {
+                    a64_bl_rt(mut a, RT_TIME_NOW_NS)
+                    a64_mov_imm64(mut a, X9, 1000000)
+                    a64_udiv(mut a, X0, X0, X9)
+                    store_slot_gpr(mut a, fr, ins.id, X0)
+                },
+                FsIsFile | FsExists => {
+                    load_slot_gpr(mut a, fr, X0, ins.a)
+                    a64_bl_rt(mut a, RT_FS_IS_FILE)
+                    store_slot_gpr(mut a, fr, ins.id, X0)
+                },
+                FsReadText => {
+                    load_slot_gpr(mut a, fr, X0, ins.a)
+                    a64_bl_rt(mut a, RT_FS_READ_TEXT)
+                    store_slot_gpr(mut a, fr, ins.id, X0)
+                },
+                FsWriteBytes => {
+                    load_slot_gpr(mut a, fr, X0, ins.a)
+                    load_slot_gpr(mut a, fr, X1, ins.b)
+                    a64_bl_rt(mut a, RT_FS_WRITE_BYTES)
+                    store_slot_gpr(mut a, fr, ins.id, X0)
+                },
+                FsRemove => {
+                    load_slot_gpr(mut a, fr, X0, ins.a)
+                    a64_bl_rt(mut a, RT_FS_REMOVE)
+                    store_slot_gpr(mut a, fr, ins.id, X0)
+                },
+                OsArgs => {
+                    a64_lea_data(mut a, X9, DATA_EMPTY_LIST)
+                    store_slot_gpr(mut a, fr, ins.id, X9)
+                },
+                OsEnv => {
+                    a64_lea_data(mut a, X9, DATA_NONE_PAIR)
+                    store_slot_gpr(mut a, fr, ins.id, X9)
+                },
+                FsTempDir | FsMkdir | ProcRun => {
+                    a64_lea_str(mut a, X0, fn_str_io_err)
+                    a64_bl_rt(mut a, RT_STR_FROM_LIT)
+                    a64_mov_rr(mut a, X1, X0)
+                    a64_mov_imm64(mut a, X0, 1)
+                    a64_bl_rt(mut a, RT_PAIR_NEW)
+                    store_slot_gpr(mut a, fr, ins.id, X0)
+                },
+                FsIsDir | DlOpen | DlSym | ThreadSpawn => {
+                    a64_mov_imm64(mut a, X9, 0)
+                    store_slot_gpr(mut a, fr, ins.id, X9)
+                },
+                OsCurrentExe => {
+                    a64_lea_data(mut a, X9, DATA_EMPTY_STR)
+                    store_slot_gpr(mut a, fr, ins.id, X9)
+                },
+                OsSleep | DlClose | ThreadJoin | CryptoRandom => {},
+
+                Assert => {
+                    if ins.imm2 == 1 {
+                        a64_load_data64(mut a, X9, DATA_PAR_DEPTH)
+                        a64_add_imm(mut a, X9, X9, 1)
+                        a64_store_data64(mut a, DATA_PAR_DEPTH, X9)
+                    } else if ins.imm2 == 2 {
+                        a64_load_data64(mut a, X9, DATA_PAR_DEPTH)
+                        a64_sub_imm(mut a, X9, X9, 1)
+                        a64_store_data64(mut a, DATA_PAR_DEPTH, X9)
+                    } else if ins.imm2 == 3 {
+                        a64_load_data64(mut a, X9, DATA_PAR_DEPTH)
+                        let l_ok = new_label(mut a)
+                        a64_cbz(mut a, X9, l_ok)
+                        a64_lea_str(mut a, X0, i32.wrap(ins.imm))
+                        a64_bl_rt(mut a, RT_PANIC)
+                        bind_label(mut a, l_ok)
+                    } else {
+                        load_slot_gpr(mut a, fr, X9, ins.a)
+                        let l_ok = new_label(mut a)
+                        a64_cbnz(mut a, X9, l_ok)
+                        a64_lea_str(mut a, X0, i32.wrap(ins.imm))
+                        a64_bl_rt(mut a, RT_PANIC)
+                        bind_label(mut a, l_ok)
+                    }
+                },
+
+                // --- Calls & Indirect Calls (AAPCS64) ---
+                Call => {
+                    let callee_idx = usize.wrap(ins.imm)
+                    let has_callee = callee_idx < fns.len()
+                    var n_int: i32 = 0
+                    var n_fp: i32 = 0
+                    var n_stk: i64 = 0
+                    for ai in 0usize..ins.args.len() {
+                        let av = ins.args[ai]
+                        let arg_fp = if has_callee and ai < fns[callee_idx].param_types.len() {
+                            is_f64_ty(fns[callee_idx].param_types[ai])
+                        } else {
+                            av >= 0 and usize.wrap(av) < f.insts.len() and is_f64_ty(ir_ty(f.insts[usize.wrap(av)]))
+                        }
+                        if arg_fp {
+                            if n_fp < 8 {
+                                load_slot_fpr(mut a, fr, n_fp, av)
+                                n_fp += 1
+                            } else {
+                                load_slot_gpr(mut a, fr, X9, av)
+                                a64_str64_off(mut a, X9, SP, n_stk * 8)
+                                n_stk += 1
+                            }
+                        } else {
+                            if n_int < 8 {
+                                load_slot_gpr(mut a, fr, n_int, av)
+                                n_int += 1
+                            } else {
+                                load_slot_gpr(mut a, fr, X9, av)
+                                a64_str64_off(mut a, X9, SP, n_stk * 8)
+                                n_stk += 1
+                            }
+                        }
+                    }
+                    a64_bl_fn(mut a, ins.imm)
+                    let callee_ret_fp = if has_callee {
+                        is_f64_ty(fns[callee_idx].ret_ty)
+                    } else {
+                        is_f64_ty(ir_ty(ins))
+                    }
+                    if callee_ret_fp {
+                        store_slot_fpr(mut a, fr, ins.id, D0)
+                    } else {
+                        store_slot_gpr(mut a, fr, ins.id, X0)
+                    }
+                },
+                FnAddr => {
+                    a64_lea_fn(mut a, X9, ins.imm)
+                    store_slot_gpr(mut a, fr, ins.id, X9)
+                },
+                CallIndirect => {
+                    var n_int: i32 = 0
+                    var n_fp: i32 = 0
+                    var n_stk: i64 = 0
+                    for ai in 0usize..ins.args.len() {
+                        let av = ins.args[ai]
+                        let arg_fp = av >= 0 and usize.wrap(av) < f.insts.len() and is_f64_ty(ir_ty(f.insts[usize.wrap(av)]))
+                        if arg_fp {
+                            if n_fp < 8 {
+                                load_slot_fpr(mut a, fr, n_fp, av)
+                                n_fp += 1
+                            } else {
+                                load_slot_gpr(mut a, fr, X9, av)
+                                a64_str64_off(mut a, X9, SP, n_stk * 8)
+                                n_stk += 1
+                            }
+                        } else {
+                            if n_int < 8 {
+                                load_slot_gpr(mut a, fr, n_int, av)
+                                n_int += 1
+                            } else {
+                                load_slot_gpr(mut a, fr, X9, av)
+                                a64_str64_off(mut a, X9, SP, n_stk * 8)
+                                n_stk += 1
+                            }
+                        }
+                    }
+                    load_slot_gpr(mut a, fr, X16, ins.a)
+                    a64_blr(mut a, X16)
+                    if is_f64_ty(ir_ty(ins)) {
+                        store_slot_fpr(mut a, fr, ins.id, D0)
+                    } else {
+                        store_slot_gpr(mut a, fr, ins.id, X0)
+                    }
+                },
+
+                // --- Control Flow Terminators ---
+                Br => {
+                    let target = usize.wrap(ins.imm)
+                    if target != bi + 1 {
+                        a64_b_label(mut a, blk_lbls[target])
+                    }
+                },
+                CondBr => {
+                    let tb = usize.wrap(ins.imm)
+                    let eb = usize.wrap(ins.imm2)
+                    load_slot_gpr(mut a, fr, X9, ins.a)
+                    if eb == bi + 1 and tb != bi + 1 {
+                        a64_cbnz(mut a, X9, blk_lbls[tb])
+                    } else {
+                        a64_cbz(mut a, X9, blk_lbls[eb])
+                        if tb != bi + 1 {
+                            a64_b_label(mut a, blk_lbls[tb])
+                        }
+                    }
+                },
+                JumpTable => {
+                    let jti = usize.wrap(ins.imm2)
+                    let def_b = usize.wrap(jts[jti][0])
+                    let span = i64.wrap(jts[jti].len() - 1)
+                    load_slot_gpr(mut a, fr, X9, ins.a)
+                    if ins.imm != 0 {
+                        a64_mov_imm64(mut a, X10, ins.imm)
+                        a64_sub_rr(mut a, X9, X9, X10)
+                    }
+                    a64_mov_imm64(mut a, X10, span)
+                    a64_cmp_rr(mut a, X9, X10)
+                    a64_b_cond(mut a, COND_HS, blk_lbls[def_b])
+                    let tbl_lbl = new_label(mut a)
+                    a64_adr_label(mut a, X10, tbl_lbl)
+                    a64_ldrsw_reg_lsl2(mut a, X11, X10, X9)
+                    a64_add_rr(mut a, X10, X10, X11)
+                    a64_br(mut a, X10)
+                    jt_pool_lbls.push(tbl_lbl)
+                    jt_pool_idxs.push(jti)
+                },
+                Ret => {
+                    if ins.a >= 0 {
+                        if ret_is_f64 {
+                            load_slot_fpr(mut a, fr, D0, ins.a)
+                        } else {
+                            load_slot_gpr(mut a, fr, X0, ins.a)
+                        }
+                    } else {
+                        a64_mov_imm64(mut a, X0, 0)
+                    }
+                    a64_b_label(mut a, epilogue_lbl)
+                },
+            }
+        }
+    }
+
+    // Shared function epilogue
+    bind_label(mut a, epilogue_lbl)
+    a64_mov_rr(mut a, SP, FP)
+    a64_ldp_post(mut a, FP, LR, SP, 16)
+    a64_ret(mut a)
+
+    // Out-of-bounds panic tail
+    if used_oob {
+        bind_label(mut a, oob_lbl)
+        a64_lea_str(mut a, X0, fn_str_oob)
+        a64_bl_rt(mut a, RT_PANIC)
+    }
+
+    // Emit jump tables (4-byte signed PC-relative offsets relative to table base)
+    for jpi in 0usize..jt_pool_lbls.len() {
+        let base_lbl = jt_pool_lbls[jpi]
+        let jti = jt_pool_idxs[jpi]
+        bind_label(mut a, base_lbl)
+        for ti in 1usize..jts[jti].len() {
+            a.lfix_offs.push(here(a))
+            a.lfix_lbls.push(blk_lbls[usize.wrap(jts[jti][ti])])
+            a.lfix_kinds.push(LFIX_JT_REL32)
+            a.lfix_bases.push(base_lbl)
+            emit_u32(mut a, 0)
+        }
+    }
+
+    resolve_local_labels(mut a)
+}
+
+// =========================================================================
+// Public Entry Point: Compile IrModule -> Native AArch64 CodeImage
+// =========================================================================
+
+pub fn compile_arm64(m: mut IrModule, is_darwin: bool) -> CodeImage {
+    let str_true = intern_str(mut m, String("true"))
+    let str_false = intern_str(mut m, String("false"))
+    let str_nl = intern_str(mut m, String("\n"))
+    let str_oob = intern_str(mut m, String("panic: index out of bounds"))
+    let str_dot = intern_str(mut m, String("."))
+    let str_minus = intern_str(mut m, String("-"))
+    let str_nan = intern_str(mut m, String("NaN"))
+    let str_inf = intern_str(mut m, String("inf"))
+    let str_linux = intern_str(mut m, String("linux"))
+    let str_macos = intern_str(mut m, String("macos"))
+    let str_io_err = intern_str(mut m, String("io error"))
+
+    let target_os = if is_darwin { Arm64TargetOs.Darwin } else { Arm64TargetOs.Linux }
+
+    var a = Arm64Asm {
+        os: target_os,
+        buf: [],
+        fixups: [],
+        fn_call_offs: [],
+        fn_call_tgts: [],
+        fn_adr_offs: [],
+        fn_adr_tgts: [],
+        rt_call_offs: [],
+        rt_call_tgts: [],
+        lfix_offs: [],
+        lfix_lbls: [],
+        lfix_kinds: [],
+        lfix_bases: [],
+        labels: [],
+        str_true: str_true,
+        str_false: str_false,
+        str_nl: str_nl,
+        str_oob: str_oob,
+        str_dot: str_dot,
+        str_minus: str_minus,
+        str_nan: str_nan,
+        str_inf: str_inf,
+        str_linux: str_linux,
+        str_macos: str_macos,
+        str_io_err: str_io_err,
+    }
+
+    let (entry_off, rt_offs) = emit_arm64_micro_runtime(mut a, m.main_fn)
+
+    var fn_offs: List<i64> = []
+    for fi in 0usize..m.fns.len() {
+        if m.fns[fi].blocks.len() == 0 {
+            fn_offs.push(here(a))
+            continue
+        }
+        // Align each function start to 16 bytes with AArch64 NOPs
+        while (a.buf.len() & 15) != 0 {
+            a64_nop(mut a)
+        }
+        fn_offs.push(here(a))
+        emit_arm64_function(mut a, m.fns[fi], m.fns, m.jump_tables)
+    }
+
+    // Patch all B/BL calls to user functions
+    for i in 0usize..a.fn_call_offs.len() {
+        let off = a.fn_call_offs[i]
+        let tgt = fn_offs[usize.wrap(a.fn_call_tgts[i])]
+        let imm26 = ((tgt - off) >> 2) & 0x03FFFFFF
+        let orig = read_u32(a, off) & 0xFC000000
+        patch_u32(mut a, off, orig | imm26)
+    }
+
+    // Patch all ADR function-address instructions
+    for i in 0usize..a.fn_adr_offs.len() {
+        let off = a.fn_adr_offs[i]
+        let tgt = fn_offs[usize.wrap(a.fn_adr_tgts[i])]
+        let delta = tgt - off
+        let immlo = delta & 3
+        let immhi = (delta >> 2) & 0x7FFFF
+        let orig = read_u32(a, off) & 0x9F00001F
+        patch_u32(mut a, off, orig | (immlo << 29) | (immhi << 5))
+    }
+
+    // Patch all B/BL calls to micro-runtime helpers
+    for i in 0usize..a.rt_call_offs.len() {
+        let off = a.rt_call_offs[i]
+        let tgt = rt_offs[usize.wrap(a.rt_call_tgts[i])]
+        let imm26 = ((tgt - off) >> 2) & 0x03FFFFFF
+        let orig = read_u32(a, off) & 0xFC000000
+        patch_u32(mut a, off, orig | imm26)
+    }
+
+    return CodeImage {
+        code: a.buf,
+        entry_off: entry_off,
+        fn_offs: fn_offs,
+        rt_offs: rt_offs,
+        fixups: a.fixups,
+        strings: m.strings.copy(),
+        data_size: DATA_TOTAL_SIZE,
+    }
+}

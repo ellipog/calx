@@ -1,0 +1,455 @@
+// Greenfield 64-bit Mach-O (macOS Apple Silicon ARM64 & Intel x86-64)
+// and Linux AArch64 (EM_AARCH64 = 183) ELF64 Executable Emitter.
+// Synthesizes standalone Mach-O 64-bit and Linux ARM64 ELF64 executables with zero external linker.
+
+import x64.{CodeImage}
+
+// --- Binary Encoding Helpers ---
+
+fn align_up(v: i64, a: i64) -> i64 {
+    return (v + a - 1) & (~(a - 1))
+}
+
+fn push_u16(b: mut List<u8>, v: i64) {
+    b.push(u8.wrap(v & 0xFF))
+    b.push(u8.wrap((v >> 8) & 0xFF))
+}
+
+fn push_u32(b: mut List<u8>, v: i64) {
+    b.push(u8.wrap(v & 0xFF))
+    b.push(u8.wrap((v >> 8) & 0xFF))
+    b.push(u8.wrap((v >> 16) & 0xFF))
+    b.push(u8.wrap((v >> 24) & 0xFF))
+}
+
+fn push_u64(b: mut List<u8>, v: i64) {
+    push_u32(mut b, v & 0xFFFFFFFF)
+    push_u32(mut b, (v >> 32) & 0xFFFFFFFF)
+}
+
+fn push_zeros(b: mut List<u8>, n: i64) {
+    for _ in 0i64..n { b.push(0u8) }
+}
+
+fn push_ascii(b: mut List<u8>, s: String) {
+    for i in 0usize..s.len() { b.push(s.byte_at(i)) }
+}
+
+fn push_fixed16(b: mut List<u8>, s: String) {
+    for i in 0usize..16usize {
+        if i < s.len() { b.push(s.byte_at(i)) } else { b.push(0u8) }
+    }
+}
+
+fn read_u32_le(b: List<u8>, off: i64) -> i64 {
+    let u = usize.wrap(off)
+    return i64(b[u]) | (i64(b[u + 1]) << 8) | (i64(b[u + 2]) << 16) | (i64(b[u + 3]) << 24)
+}
+
+fn patch_u32(b: mut List<u8>, off: i64, v: i64) {
+    let u = usize.wrap(off)
+    b[u] = u8.wrap(v & 0xFF)
+    b[u + 1] = u8.wrap((v >> 8) & 0xFF)
+    b[u + 2] = u8.wrap((v >> 16) & 0xFF)
+    b[u + 3] = u8.wrap((v >> 24) & 0xFF)
+}
+
+// Patch an AArch64 ADRP (at code_off) + ADD imm12 (at code_off + 4) pair to reach target_vaddr.
+fn patch_arm64_adrp_add(text: mut List<u8>, code_off: i64, text_vaddr: i64, target_vaddr: i64) {
+    let pc = text_vaddr + code_off
+    let pc_page = pc & (~0xFFF)
+    let tgt_page = target_vaddr & (~0xFFF)
+    let page_delta = (tgt_page - pc_page) >> 12
+    let immlo = page_delta & 3
+    let immhi = (page_delta >> 2) & 0x7FFFF
+    let orig_adrp = read_u32_le(text, code_off) & 0x9F00001F
+    patch_u32(mut text, code_off, orig_adrp | (immlo << 29) | (immhi << 5))
+
+    let page_off = target_vaddr & 0xFFF
+    let orig_add = read_u32_le(text, code_off + 4) & 0xFFC003FF
+    patch_u32(mut text, code_off + 4, orig_add | (page_off << 10))
+}
+
+fn build_rodata(strings: List<String>, rdata_vaddr: i64) -> (List<u8>, List<i64>) {
+    var rdata: List<u8> = []
+    var str_vaddrs: List<i64> = []
+    for i in 0usize..strings.len() {
+        while (rdata.len() & 7) != 0 { rdata.push(0u8) }
+        str_vaddrs.push(rdata_vaddr + i64.wrap(rdata.len()))
+        let s = strings[i].copy()
+        push_u64(mut rdata, i64.wrap(s.len()))
+        push_ascii(mut rdata, s.copy())
+        rdata.push(0u8)
+    }
+    return (rdata, str_vaddrs)
+}
+
+fn push_macho_section64(
+    out: mut List<u8>,
+    sectname: String,
+    segname: String,
+    addr: i64,
+    size: i64,
+    offset: i64,
+    align_pow2: i64,
+    flags: i64,
+) {
+    push_fixed16(mut out, sectname)
+    push_fixed16(mut out, segname)
+    push_u64(mut out, addr)
+    push_u64(mut out, size)
+    push_u32(mut out, offset)
+    push_u32(mut out, align_pow2)
+    push_u32(mut out, 0) // reloff
+    push_u32(mut out, 0) // nreloc
+    push_u32(mut out, flags)
+    push_u32(mut out, 0) // reserved1
+    push_u32(mut out, 0) // reserved2
+    push_u32(mut out, 0) // reserved3
+}
+
+fn push_macho_segment64(
+    out: mut List<u8>,
+    cmdsize: i64,
+    segname: String,
+    vmaddr: i64,
+    vmsize: i64,
+    fileoff: i64,
+    filesize: i64,
+    maxprot: i64,
+    initprot: i64,
+    nsects: i64,
+    flags: i64,
+) {
+    push_u32(mut out, 0x19) // LC_SEGMENT_64
+    push_u32(mut out, cmdsize)
+    push_fixed16(mut out, segname)
+    push_u64(mut out, vmaddr)
+    push_u64(mut out, vmsize)
+    push_u64(mut out, fileoff)
+    push_u64(mut out, filesize)
+    push_u32(mut out, maxprot)
+    push_u32(mut out, initprot)
+    push_u32(mut out, nsects)
+    push_u32(mut out, flags)
+}
+
+// =========================================================================
+// Mach-O 64-bit Executable Emitter (macOS Apple Silicon ARM64 & Intel x86_64)
+// =========================================================================
+
+pub fn emit_macho64(img: CodeImage, is_arm64: bool) -> List<u8> {
+    let base_vaddr: i64 = 0x100000000
+    // Apple Silicon uses 16 KiB pages; x86_64 macOS uses 4 KiB pages.
+    let page_align: i64 = if is_arm64 { 0x4000 } else { 0x1000 }
+
+    let dylinker_path = String("/usr/lib/dyld")
+    let dylib_path = String("/usr/lib/libSystem.B.dylib")
+
+    let cmd_pagezero_sz: i64 = 72
+    let cmd_text_sz: i64 = 72 + 2 * 80 // __TEXT + (__text, __const)
+    let cmd_data_sz: i64 = 72 + 1 * 80 // __DATA + (__data)
+    let cmd_linkedit_sz: i64 = 72
+    let cmd_symtab_sz: i64 = 24
+    let cmd_dysymtab_sz: i64 = 80
+    let cmd_dylinker_sz: i64 = align_up(12 + i64.wrap(dylinker_path.len()) + 1, 8)
+    let cmd_dylib_sz: i64 = align_up(24 + i64.wrap(dylib_path.len()) + 1, 8)
+    let cmd_main_sz: i64 = 24
+
+    let ncmds: i64 = 9
+    let sizeofcmds: i64 = cmd_pagezero_sz + cmd_text_sz + cmd_data_sz + cmd_linkedit_sz + cmd_symtab_sz + cmd_dysymtab_sz + cmd_dylinker_sz + cmd_dylib_sz + cmd_main_sz
+    let hdr_end: i64 = 32 + sizeofcmds
+
+    // Place __text and __const inside __TEXT right after the Mach-O headers
+    let text_off: i64 = align_up(hdr_end, 16)
+    let text_vaddr: i64 = base_vaddr + text_off
+    let text_sz: i64 = i64.wrap(img.code.len())
+
+    let rdata_off: i64 = align_up(text_off + text_sz, 16)
+    let rdata_vaddr: i64 = base_vaddr + rdata_off
+    let (rdata, str_vaddrs) = build_rodata(img.strings, rdata_vaddr)
+    let rdata_sz: i64 = i64.wrap(rdata.len())
+
+    let text_seg_sz: i64 = align_up(rdata_off + rdata_sz, page_align)
+
+    // __DATA segment starts on the next page boundary
+    let data_file_off: i64 = text_seg_sz
+    let data_vaddr: i64 = base_vaddr + data_file_off
+    let data_sz: i64 = if img.data_size > 0 { img.data_size } else { 16 }
+    let data_seg_sz: i64 = align_up(data_sz, page_align)
+
+    // __LINKEDIT segment starts on the next page boundary (minimal valid 16B payload)
+    let linkedit_off: i64 = data_file_off + data_seg_sz
+    let linkedit_vaddr: i64 = data_vaddr + data_seg_sz
+    let linkedit_filesz: i64 = 16
+
+    // Patch all StrAddr / DataAddr fixups in __text
+    var text = img.code.copy()
+    for i in 0usize..img.fixups.len() {
+        let fx = img.fixups[i]
+        var target: i64 = 0
+        var apply = false
+        match fx.kind {
+            StrAddr => {
+                target = str_vaddrs[usize.wrap(fx.target)]
+                apply = true
+            },
+            DataAddr => {
+                target = data_vaddr + fx.target
+                apply = true
+            },
+            _ => {},
+        }
+        if apply {
+            if is_arm64 {
+                patch_arm64_adrp_add(mut text, fx.code_off, text_vaddr, target)
+            } else {
+                let next_rip = text_vaddr + fx.code_off + 4
+                patch_u32(mut text, fx.code_off, target - next_rip)
+            }
+        }
+    }
+
+    var out: List<u8> = []
+
+    // --- mach_header_64 (32 bytes) ---
+    push_u32(mut out, 0xFEEDFACF) // MH_MAGIC_64
+    if is_arm64 {
+        push_u32(mut out, 0x0100000C) // CPU_TYPE_ARM64
+        push_u32(mut out, 0)          // CPU_SUBTYPE_ARM64_ALL
+    } else {
+        push_u32(mut out, 0x01000007) // CPU_TYPE_X86_64
+        push_u32(mut out, 3)          // CPU_SUBTYPE_X86_64_ALL
+    }
+    push_u32(mut out, 2)          // MH_EXECUTE
+    push_u32(mut out, ncmds)
+    push_u32(mut out, sizeofcmds)
+    // MH_NOUNDEFS (0x1) | MH_DYLDLINK (0x4) | MH_TWOLEVEL (0x80) | MH_PIE (0x200000)
+    push_u32(mut out, 0x00200085)
+    push_u32(mut out, 0)          // reserved
+
+    // 1. LC_SEGMENT_64 __PAGEZERO
+    push_macho_segment64(mut out, cmd_pagezero_sz, String("__PAGEZERO"), 0, base_vaddr, 0, 0, 0, 0, 0, 0)
+
+    // 2. LC_SEGMENT_64 __TEXT (+ __text, __const)
+    push_macho_segment64(mut out, cmd_text_sz, String("__TEXT"), base_vaddr, text_seg_sz, 0, text_seg_sz, 5, 5, 2, 0)
+    push_macho_section64(mut out, String("__text"), String("__TEXT"), text_vaddr, text_sz, text_off, 4, 0x80000400)
+    push_macho_section64(mut out, String("__const"), String("__TEXT"), rdata_vaddr, rdata_sz, rdata_off, 3, 0)
+
+    // 3. LC_SEGMENT_64 __DATA (+ __data)
+    push_macho_segment64(mut out, cmd_data_sz, String("__DATA"), data_vaddr, data_seg_sz, data_file_off, data_seg_sz, 3, 3, 1, 0)
+    push_macho_section64(mut out, String("__data"), String("__DATA"), data_vaddr, data_sz, data_file_off, 3, 0)
+
+    // 4. LC_SEGMENT_64 __LINKEDIT
+    push_macho_segment64(mut out, cmd_linkedit_sz, String("__LINKEDIT"), linkedit_vaddr, page_align, linkedit_off, linkedit_filesz, 1, 1, 0, 0)
+
+    // 5. LC_SYMTAB (minimal valid empty table)
+    push_u32(mut out, 0x02) // LC_SYMTAB
+    push_u32(mut out, cmd_symtab_sz)
+    push_u32(mut out, linkedit_off) // symoff
+    push_u32(mut out, 0)            // nsyms
+    push_u32(mut out, linkedit_off) // stroff
+    push_u32(mut out, 4)            // strsize
+
+    // 6. LC_DYSYMTAB (minimal valid empty table)
+    push_u32(mut out, 0x0B) // LC_DYSYMTAB
+    push_u32(mut out, cmd_dysymtab_sz)
+    push_zeros(mut out, 72)
+
+    // 7. LC_LOAD_DYLINKER (/usr/lib/dyld)
+    push_u32(mut out, 0x0E) // LC_LOAD_DYLINKER
+    push_u32(mut out, cmd_dylinker_sz)
+    push_u32(mut out, 12)   // lc_str offset
+    push_ascii(mut out, dylinker_path.copy())
+    out.push(0u8)
+    let dylinker_pad = cmd_dylinker_sz - (12 + i64.wrap(dylinker_path.len()) + 1)
+    push_zeros(mut out, dylinker_pad)
+
+    // 8. LC_LOAD_DYLIB (/usr/lib/libSystem.B.dylib)
+    push_u32(mut out, 0x0C) // LC_LOAD_DYLIB
+    push_u32(mut out, cmd_dylib_sz)
+    push_u32(mut out, 24)         // lc_str offset
+    push_u32(mut out, 2)          // timestamp
+    push_u32(mut out, 0x05270000) // current_version (1319.0.0)
+    push_u32(mut out, 0x00010000) // compatibility_version (1.0.0)
+    push_ascii(mut out, dylib_path.copy())
+    out.push(0u8)
+    let dylib_pad = cmd_dylib_sz - (24 + i64.wrap(dylib_path.len()) + 1)
+    push_zeros(mut out, dylib_pad)
+
+    // 9. LC_MAIN
+    push_u32(mut out, 0x80000028) // LC_MAIN
+    push_u32(mut out, cmd_main_sz)
+    push_u64(mut out, text_off + img.entry_off) // entryoff (file offset in __TEXT)
+    push_u64(mut out, 0)                        // stacksize (0 = default)
+
+    // Emit __text, __const, padding to __DATA, zeroed __DATA, and __LINKEDIT
+    while i64.wrap(out.len()) < text_off { out.push(0u8) }
+    for i in 0usize..text.len() { out.push(text[i]) }
+
+    while i64.wrap(out.len()) < rdata_off { out.push(0u8) }
+    for i in 0usize..rdata.len() { out.push(rdata[i]) }
+
+    while i64.wrap(out.len()) < data_file_off { out.push(0u8) }
+    push_zeros(mut out, data_seg_sz)
+
+    while i64.wrap(out.len()) < linkedit_off { out.push(0u8) }
+    push_zeros(mut out, linkedit_filesz)
+
+    return out
+}
+
+// =========================================================================
+// Linux AArch64 (EM_AARCH64 = 183) ELF64 Static Executable Emitter
+// =========================================================================
+
+fn add_strtab(tab: mut List<u8>, s: String) -> i64 {
+    let off = i64.wrap(tab.len())
+    push_ascii(mut tab, s)
+    tab.push(0u8)
+    return off
+}
+
+fn push_elf_shdr(
+    elf: mut List<u8>,
+    sh_name: i64,
+    sh_type: i64,
+    sh_flags: i64,
+    sh_addr: i64,
+    sh_offset: i64,
+    sh_size: i64,
+    sh_link: i64,
+    sh_info: i64,
+    sh_addralign: i64,
+    sh_entsize: i64,
+) {
+    push_u32(mut elf, sh_name)
+    push_u32(mut elf, sh_type)
+    push_u64(mut elf, sh_flags)
+    push_u64(mut elf, sh_addr)
+    push_u64(mut elf, sh_offset)
+    push_u64(mut elf, sh_size)
+    push_u32(mut elf, sh_link)
+    push_u32(mut elf, sh_info)
+    push_u64(mut elf, sh_addralign)
+    push_u64(mut elf, sh_entsize)
+}
+
+pub fn emit_elf64_arm64(img: CodeImage) -> List<u8> {
+    let base_vaddr: i64 = 0x400000
+    let page_align: i64 = 0x1000
+    let ehdr_sz: i64 = 64
+    let phdr_sz: i64 = 56
+    let n_phdrs: i64 = 3 // PT_LOAD(RX), PT_LOAD(RW), PT_GNU_STACK(RW)
+    let hdr_total: i64 = ehdr_sz + n_phdrs * phdr_sz // 232 bytes
+
+    let text_off: i64 = align_up(hdr_total, 16) // 0xF0
+    let text_vaddr: i64 = base_vaddr + text_off
+    let text_sz: i64 = i64.wrap(img.code.len())
+
+    let rdata_off: i64 = align_up(text_off + text_sz, 16)
+    let rdata_vaddr: i64 = base_vaddr + rdata_off
+    let (rdata, str_vaddrs) = build_rodata(img.strings, rdata_vaddr)
+    let rdata_sz: i64 = i64.wrap(rdata.len())
+    let rx_filesz: i64 = rdata_off + rdata_sz
+
+    let data_file_off: i64 = align_up(rx_filesz, page_align)
+    let data_vaddr: i64 = base_vaddr + data_file_off
+    let data_sz: i64 = if img.data_size > 0 { img.data_size } else { 16 }
+
+    var shstrtab: List<u8> = [0u8]
+    let nm_text = add_strtab(mut shstrtab, String(".text"))
+    let nm_rodata = add_strtab(mut shstrtab, String(".rodata"))
+    let nm_data = add_strtab(mut shstrtab, String(".data"))
+    let nm_shstrtab = add_strtab(mut shstrtab, String(".shstrtab"))
+    let shstrtab_off: i64 = data_file_off + data_sz
+    let shstrtab_sz: i64 = i64.wrap(shstrtab.len())
+    let shdr_off: i64 = align_up(shstrtab_off + shstrtab_sz, 8)
+    let n_shdrs: i64 = 5 // NULL, .text, .rodata, .data, .shstrtab
+    let shstrndx: i64 = 4
+
+    // Patch all AArch64 ADRP + ADD fixups in .text
+    var text = img.code.copy()
+    for i in 0usize..img.fixups.len() {
+        let fx = img.fixups[i]
+        match fx.kind {
+            StrAddr => {
+                patch_arm64_adrp_add(mut text, fx.code_off, text_vaddr, str_vaddrs[usize.wrap(fx.target)])
+            },
+            DataAddr => {
+                patch_arm64_adrp_add(mut text, fx.code_off, text_vaddr, data_vaddr + fx.target)
+            },
+            _ => {},
+        }
+    }
+
+    var elf: List<u8> = []
+    // ELF64 Header (64 bytes)
+    elf.push(0x7Fu8); elf.push(b'E'); elf.push(b'L'); elf.push(b'F')
+    elf.push(2u8) // ELFCLASS64
+    elf.push(1u8) // ELFDATA2LSB
+    elf.push(1u8) // EV_CURRENT
+    elf.push(0u8) // ELFOSABI_NONE
+    push_zeros(mut elf, 8)
+    push_u16(mut elf, 2)   // ET_EXEC
+    push_u16(mut elf, 183) // EM_AARCH64
+    push_u32(mut elf, 1)   // EV_CURRENT
+    push_u64(mut elf, text_vaddr + img.entry_off) // e_entry
+    push_u64(mut elf, ehdr_sz)  // e_phoff
+    push_u64(mut elf, shdr_off) // e_shoff
+    push_u32(mut elf, 0)        // e_flags
+    push_u16(mut elf, ehdr_sz)
+    push_u16(mut elf, phdr_sz)
+    push_u16(mut elf, n_phdrs)
+    push_u16(mut elf, 64)       // e_shentsize
+    push_u16(mut elf, n_shdrs)
+    push_u16(mut elf, shstrndx)
+
+    // Program Header 0: PT_LOAD (RX)
+    push_u32(mut elf, 1) // PT_LOAD
+    push_u32(mut elf, 5) // PF_R | PF_X
+    push_u64(mut elf, 0)
+    push_u64(mut elf, base_vaddr)
+    push_u64(mut elf, base_vaddr)
+    push_u64(mut elf, rx_filesz)
+    push_u64(mut elf, rx_filesz)
+    push_u64(mut elf, page_align)
+
+    // Program Header 1: PT_LOAD (RW)
+    push_u32(mut elf, 1) // PT_LOAD
+    push_u32(mut elf, 6) // PF_R | PF_W
+    push_u64(mut elf, data_file_off)
+    push_u64(mut elf, data_vaddr)
+    push_u64(mut elf, data_vaddr)
+    push_u64(mut elf, data_sz)
+    push_u64(mut elf, data_sz)
+    push_u64(mut elf, page_align)
+
+    // Program Header 2: PT_GNU_STACK (RW, non-executable stack)
+    push_u32(mut elf, 0x6474E551) // PT_GNU_STACK
+    push_u32(mut elf, 6)          // PF_R | PF_W
+    push_u64(mut elf, 0)
+    push_u64(mut elf, 0)
+    push_u64(mut elf, 0)
+    push_u64(mut elf, 0)
+    push_u64(mut elf, 0)
+    push_u64(mut elf, 16)
+
+    while i64.wrap(elf.len()) < text_off { elf.push(0u8) }
+    for i in 0usize..text.len() { elf.push(text[i]) }
+    while i64.wrap(elf.len()) < rdata_off { elf.push(0u8) }
+    for i in 0usize..rdata.len() { elf.push(rdata[i]) }
+    while i64.wrap(elf.len()) < data_file_off { elf.push(0u8) }
+    push_zeros(mut elf, data_sz)
+
+    for i in 0usize..shstrtab.len() { elf.push(shstrtab[i]) }
+    while i64.wrap(elf.len()) < shdr_off { elf.push(0u8) }
+
+    push_elf_shdr(mut elf, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    push_elf_shdr(mut elf, nm_text, 1, 6, text_vaddr, text_off, text_sz, 0, 0, 16, 0)
+    push_elf_shdr(mut elf, nm_rodata, 1, 2, rdata_vaddr, rdata_off, rdata_sz, 0, 0, 16, 0)
+    push_elf_shdr(mut elf, nm_data, 1, 3, data_vaddr, data_file_off, data_sz, 0, 0, 16, 0)
+    push_elf_shdr(mut elf, nm_shstrtab, 3, 0, 0, shstrtab_off, shstrtab_sz, 0, 0, 1, 0)
+
+    return elf
+}
