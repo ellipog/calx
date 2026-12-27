@@ -457,8 +457,12 @@ fn lex_fast_flat(src: String) -> (List<TokKind>, List<i64>, List<i64>) {
             while i + hcnt < n and src.byte_at(i + hcnt) == b'#' { hcnt += 1 }
             if i + hcnt < n and src.byte_at(i + hcnt) == b'"' {
                 i += hcnt + 1; col += i64.wrap(hcnt + 1)
+                let is_block_raw = i < n and (src.byte_at(i) == b'\n' or (src.byte_at(i) == b'\r' and i + 1 < n and src.byte_at(i + 1) == b'\n'))
                 while i < n {
                     let c = src.byte_at(i)
+                    if not is_block_raw and (c == b'\n' or c == b'\r') {
+                        break
+                    }
                     if c == b'"' {
                         var mcnt: usize = 0
                         while mcnt < hcnt and i + 1 + mcnt < n and src.byte_at(i + 1 + mcnt) == b'#' { mcnt += 1 }
@@ -2073,23 +2077,49 @@ fn parse_raw_string_expr(p: mut Parser, t: usize) -> i32 {
     let n = raw.len()
     var hcnt: usize = 0
     while hcnt < n and raw.byte_at(hcnt) == b'#' { hcnt += 1 }
+    // Verify the raw string was properly closed with `"` + `hcnt` `#`s
+    var is_closed = n >= 2 * hcnt + 2 and raw.byte_at(n - hcnt - 1) == b'"'
+    if is_closed {
+        for hi in 0usize..hcnt {
+            if raw.byte_at(n - hcnt + hi) != b'#' { is_closed = false; break }
+        }
+    }
+    if not is_closed {
+        add_diag(mut p.pool, tline, tcol, String("unclosed raw string; one that spans lines starts its text on the line after `#\"`"))
+        var e = make_expr_leaf(ExprKind.StrLit, tline, tcol)
+        e.text = String()
+        return add_expr(mut p.pool, e)
+    }
     var i: usize = hcnt + 1
-    var end_i: usize = if n >= 2 * hcnt + 2 { n - hcnt - 1 } else { n }
+    var end_i: usize = n - hcnt - 1
     // Multiline block raw string dedent (D125): starts with newline right after `#"`
     var is_block = false
     var indent: List<u8> = []
+    var cur_line = tline
     if i < end_i and (raw.byte_at(i) == b'\n' or (raw.byte_at(i) == b'\r' and i + 1 < end_i and raw.byte_at(i + 1) == b'\n')) {
         is_block = true
         if raw.byte_at(i) == b'\r' { i += 1 }
         i += 1
+        cur_line += 1
         var last_nl: usize = end_i
+        var close_line = cur_line
         var scan = i
         while scan < end_i {
-            if raw.byte_at(scan) == b'\n' { last_nl = scan }
+            if raw.byte_at(scan) == b'\n' {
+                last_nl = scan
+                close_line += 1
+            }
             scan += 1
         }
         if last_nl == end_i {
-            // Only a closing indentation line (`#"\n        "#`) -> empty string!
+            // Only one line after `#"\n` before `"#`: must be whitespace only!
+            for k in i..end_i {
+                let cb = raw.byte_at(k)
+                if cb != b' ' and cb != b'\t' {
+                    add_diag(mut p.pool, close_line, 1, String("a block's closing `\"#` goes on a line of its own"))
+                    break
+                }
+            }
             var e = make_expr_leaf(ExprKind.StrLit, tline, tcol)
             e.text = String()
             return add_expr(mut p.pool, e)
@@ -2097,7 +2127,7 @@ fn parse_raw_string_expr(p: mut Parser, t: usize) -> i32 {
         for k in (last_nl + 1)..end_i {
             let cb = raw.byte_at(k)
             if cb != b' ' and cb != b'\t' {
-                add_diag(mut p.pool, tline, tcol, "a block's closing `\"#` goes on a line of its own")
+                add_diag(mut p.pool, close_line, 1, String("a block's closing `\"#` goes on a line of its own"))
                 break
             }
             indent.push(cb)
@@ -2115,12 +2145,14 @@ fn parse_raw_string_expr(p: mut Parser, t: usize) -> i32 {
             if raw.byte_at(i) == b'\r' and i + 1 < end_i and raw.byte_at(i + 1) == b'\n' {
                 cur_lit.push(b'\n')
                 i += 2
+                cur_line += 1
                 at_line_start = true
                 continue
             }
             if raw.byte_at(i) == b'\n' {
                 cur_lit.push(b'\n')
                 i += 1
+                cur_line += 1
                 at_line_start = true
                 continue
             }
@@ -2131,9 +2163,9 @@ fn parse_raw_string_expr(p: mut Parser, t: usize) -> i32 {
                         if raw.byte_at(i + k) != indent[k] { matched = false; break }
                     }
                     if matched { i += indent.len() }
-                    else { add_diag(mut p.pool, tline, tcol, "this line is indented less than the raw string's closing") }
+                    else { add_diag(mut p.pool, cur_line, 1, String("this line is indented less than the raw string's closing")) }
                 } else {
-                    add_diag(mut p.pool, tline, tcol, "this line is indented less than the raw string's closing")
+                    add_diag(mut p.pool, cur_line, 1, String("this line is indented less than the raw string's closing"))
                 }
             }
             if i >= end_i { break }
@@ -2142,6 +2174,7 @@ fn parse_raw_string_expr(p: mut Parser, t: usize) -> i32 {
         if is_block and c == b'\r' and i + 1 < end_i and raw.byte_at(i + 1) == b'\n' {
             cur_lit.push(b'\n')
             i += 2
+            cur_line += 1
             at_line_start = true
             continue
         }
@@ -2173,10 +2206,11 @@ fn parse_raw_string_expr(p: mut Parser, t: usize) -> i32 {
                     if depth > 0 { i += 1 }
                 }
                 let sub_src = raw[expr_start..i].copy()
-                if trim_ws(sub_src.copy()).is_empty() {
-                    add_diag(mut p.pool, tline, tcol, "empty `#\{\}` in a raw string")
-                }
                 if i < end_i and raw.byte_at(i) == b'}' { i += 1 }
+                if trim_ws(sub_src.copy()).is_empty() {
+                    add_diag(mut p.pool, cur_line, tcol, String("empty `#\{\}` in a raw string"))
+                    continue
+                }
                 let base_off = tstart + i64.wrap(expr_start)
                 let (sk, ssl, slc) = lex_fast_flat(sub_src)
                 let saved_tok_len = p.tok_k.len()
@@ -2187,7 +2221,7 @@ fn parse_raw_string_expr(p: mut Parser, t: usize) -> i32 {
                     let st_s = (ssl[sti] >> 32) + base_off
                     let st_l = ssl[sti] & 4294967295
                     p.tok_sl.push((st_s << 32) | st_l)
-                    p.tok_lc.push((tline << 32) | (slc[sti] & 4294967295))
+                    p.tok_lc.push((cur_line << 32) | (slc[sti] & 4294967295))
                 }
                 p.pos = saved_tok_len
                 p.gt_pending = 0
@@ -2200,7 +2234,10 @@ fn parse_raw_string_expr(p: mut Parser, t: usize) -> i32 {
             }
         }
         cur_lit.push(c)
-        if is_block and c == b'\n' { at_line_start = true }
+        if c == b'\n' {
+            cur_line += 1
+            if is_block { at_line_start = true }
+        }
         i += 1
     }
     if not has_interp {
@@ -3429,6 +3466,18 @@ fn parse_match_pat(p: mut Parser) -> MatchPat {
         mp.int_val = v1
         return mp
     }
+    if at(p, TokKind.FloatLit) {
+        skip(mut p)
+        var mp = make_pat(MatchPatKind.IdentPat)
+        mp.text = "__pat_float:{tok_text_intern(mut p, t)}"
+        return mp
+    }
+    if eat(mut p, TokKind.KwMut) {
+        let mt_p = expect_ident(mut p)
+        var mp = make_pat(MatchPatKind.IdentPat)
+        mp.text = "__pat_mut:{tok_text_intern(mut p, mt_p)}"
+        return mp
+    }
     if at(p, TokKind.StrLit) {
         skip(mut p)
         let raw = tok_text_intern(mut p, t)
@@ -3926,6 +3975,21 @@ fn parse_stmt(p: mut Parser) -> i32 {
         if not at(p, TokKind.RBrace) and not at(p, TokKind.Semi) and not at(p, TokKind.Comma) and not at(p, TokKind.Eof) {
             if tok_line(p, cur(p)) == tline {
                 s.value = parse_expr(mut p, true)
+                let end_ln = if p.pos > 0 { tok_line(p, p.pos - 1) } else { tline }
+                if not at(p, TokKind.Eof) and not at(p, TokKind.RBrace) and not at(p, TokKind.Semi) and not at(p, TokKind.Comma) and tok_line(p, cur(p)) == end_ln {
+                    let xt = cur(p)
+                    let desc = match p.tok_k[xt] {
+                        Ident => String("identifier"),
+                        IntLit => String("integer literal"),
+                        FloatLit => String("float literal"),
+                        StrLit | RawStrLit => String("string literal"),
+                        _ => "`{tok_text_at(p, xt)}`",
+                    }
+                    add_diag_tok(mut p, xt, "expected the end of the line, found {desc}")
+                    while not at(p, TokKind.Eof) and not at(p, TokKind.RBrace) and tok_line(p, cur(p)) == end_ln {
+                        skip(mut p)
+                    }
+                }
             }
         }
         return add_stmt(mut p.pool, s)
@@ -4142,6 +4206,9 @@ fn parse_stmt(p: mut Parser) -> i32 {
         if at(p, TokKind.LParen) {
             vpaths = []
             parse_tuple_pat_paths(mut p, String(), mut vpaths)
+        } else if eat(mut p, TokKind.KwMut) {
+            let vt = expect_ident(mut p)
+            vname = "__for_mut_var:{tok_text_intern(mut p, vt)}"
         } else {
             let vt = expect_ident(mut p)
             vname = tok_text_intern(mut p, vt)
@@ -4161,6 +4228,7 @@ fn parse_stmt(p: mut Parser) -> i32 {
             s.range_lo = p.pool.exprs[iu].lhs
             s.range_hi = p.pool.exprs[iu].rhs
             stmt_set_incl(mut s, expr_incl(p.pool.exprs[iu]))
+            stmt_set_mut(mut s, is_mut_iter)
             stmt_set_par(mut s, is_par)
             s.pool_expr = par_pool
             s.body = body
@@ -4430,8 +4498,16 @@ fn parse_fn_decl_ex(p: mut Parser, is_pub: bool, is_unsafe: bool, owner_type: ow
         p.fn_locals.push(__calxc_borrow_str_val(params[pi].name))
     }
     var body = __calxc_empty_i32_list()
+    var fn_attrs = attrs
     if need_body or at(p, TokKind.LBrace) {
-        if p.pool.diags.len() > diag_before_hdr and eat(mut p, TokKind.LBrace) {
+        if need_body and not at(p, TokKind.LBrace) {
+            if fn_attrs.len() == 0 { fn_attrs = [] }
+            fn_attrs.push(AttrUse { name: String("__no_body"), args: __calxc_empty_str_list() })
+        } else if not need_body and at(p, TokKind.LBrace) {
+            if fn_attrs.len() == 0 { fn_attrs = [] }
+            fn_attrs.push(AttrUse { name: String("__extern_has_body"), args: __calxc_empty_str_list() })
+            body = parse_block_stmts(mut p)
+        } else if p.pool.diags.len() > diag_before_hdr and eat(mut p, TokKind.LBrace) {
             var bd: i32 = 1
             while not at(p, TokKind.Eof) and bd > 0 {
                 if at(p, TokKind.LBrace) { bd += 1 }
@@ -4463,7 +4539,7 @@ fn parse_fn_decl_ex(p: mut Parser, is_pub: bool, is_unsafe: bool, owner_type: ow
         params: params,
         ret_type: ret_type,
         body: body,
-        attrs: attrs,
+        attrs: fn_attrs,
         doc: doc,
         line: tok_line(p, ft),
     }
@@ -5082,6 +5158,7 @@ fn validate_root_pkg_and_imports(pool: mut AstPool, file_path: String) {
             }
             if has_upper {
                 pool.diags.push(Diag { file: file_path.copy(), line: pool.imports[i].line, col: 8, msg: "there's no module `{sub_d}`" })
+                pool.imports[i].path = []
                 continue
             }
             let c1 = join(base_eff.copy(), "{sub_s}.calx")
@@ -5094,6 +5171,7 @@ fn validate_root_pkg_and_imports(pool: mut AstPool, file_path: String) {
             }
             if not found {
                 pool.diags.push(Diag { file: file_path.copy(), line: pool.imports[i].line, col: 8, msg: "there's no module `{sub_d}`; it would be the file `{sub_s}.calx`" })
+                pool.imports[i].path = []
             }
         }
         return
@@ -5773,6 +5851,18 @@ fn parse_source_append_impl(pool_in: own AstPool, file_path: own String, src: ow
         let item_doc = if item_attrs.len() > 0 { extract_doc_before(p.src, item_start) } else { __calxc_empty_str() }
         if at(p, TokKind.Eof) { break }
         if eat(mut p, TokKind.KwModule) {
+            let mt_kw = p.pos - 1
+            let mod_line = tok_line(p, mt_kw)
+            if at(p, TokKind.Eof) or tok_line(p, cur(p)) != mod_line {
+                if p.pool.diags.len() > 0 {
+                    let ld = p.pool.diags[p.pool.diags.len() - 1].copy()
+                    if ld.line == mod_line and ld.msg.contains("by its place, so its `module` line must say") {
+                        _ = p.pool.diags.pop()
+                    }
+                }
+                add_diag_tok(mut p, mt_kw, String("expected identifier in a name, found end of line"))
+                continue
+            }
             var m = String()
             let t0 = expect_ident(mut p)
             m.push_str(tok_text_intern(mut p, t0))
@@ -5780,6 +5870,20 @@ fn parse_source_append_impl(pool_in: own AstPool, file_path: own String, src: ow
                 m.push_str(".")
                 let tn = expect_ident(mut p)
                 m.push_str(tok_text_intern(mut p, tn))
+            }
+            if not at(p, TokKind.Eof) and not at(p, TokKind.Semi) and tok_line(p, cur(p)) == mod_line {
+                let xt = cur(p)
+                let desc = match p.tok_k[xt] {
+                    Ident => String("identifier"),
+                    IntLit => String("integer literal"),
+                    FloatLit => String("float literal"),
+                    StrLit | RawStrLit => String("string literal"),
+                    _ => "`{tok_text_at(p, xt)}`",
+                }
+                add_diag_tok(mut p, xt, "expected the end of the line, found {desc}")
+                while not at(p, TokKind.Eof) and tok_line(p, cur(p)) == mod_line {
+                    skip(mut p)
+                }
             }
             if is_root { p.pool.module_name = m }
             continue
@@ -5848,6 +5952,8 @@ fn parse_source_append_impl(pool_in: own AstPool, file_path: own String, src: ow
                                 let iau = item_attrs[iai].copy()
                                 if iau.name == "import_module" and iau.args.len() >= 2 {
                                     eattrs.push(AttrUse { name: String("__block_import_module"), args: iau.args.copy() })
+                                } else if iau.name == "link_name" {
+                                    eattrs.push(AttrUse { name: String("__block_link_name"), args: iau.args.copy() })
                                 } else {
                                     eattrs.push(iau)
                                 }
@@ -5978,7 +6084,9 @@ fn parse_source_append_impl(pool_in: own AstPool, file_path: own String, src: ow
                 continue
             }
             let target_tn = parse_type_name(mut p)
-            p.pool.type_aliases.insert(tname.copy(), target_tn.copy())
+            if not p.pool.type_aliases.contains(tname) {
+                p.pool.type_aliases.insert(tname.copy(), target_tn.copy())
+            }
             p.pool.type_alias_decls.push(TypeAliasDecl { name: tname, rhs: target_tn, type_params: ta_tparams, is_pub: is_pub, mod_name: __calxc_empty_str(), line: tok_line(p, nt), col: tok_col(p, nt) })
             continue
         }
@@ -6156,6 +6264,7 @@ fn parse_source_append_impl(pool_in: own AstPool, file_path: own String, src: ow
         }
     }
     if not is_root {
+        let sub_fp = p.pool.file_path.copy()
         p.pool.file_path = old_fp
         p.pool.module_name = old_mn
         let shared_mod = sub_mod.copy()
@@ -6187,6 +6296,29 @@ fn parse_source_append_impl(pool_in: own AstPool, file_path: own String, src: ow
         }
         for i in im_start..p.pool.imports.len() {
             p.pool.imports[i].mod_path = __calxc_borrow_str_val(shared_mod)
+            let plen_c = p.pool.imports[i].path.len()
+            if plen_c > 0 and p.pool.imports[i].path[0] != "std" {
+                var dst_c = p.pool.imports[i].path[0].copy()
+                for pi_c in 1usize..plen_c {
+                    dst_c.push('.')
+                    dst_c.push_str(p.pool.imports[i].path[pi_c])
+                }
+                if dst_c != shared_mod {
+                    for ji in 0usize..im_start {
+                        if p.pool.imports[ji].mod_path == dst_c and p.pool.imports[ji].path.len() > 0 {
+                            var prev_dst = p.pool.imports[ji].path[0].copy()
+                            for pj in 1usize..p.pool.imports[ji].path.len() {
+                                prev_dst.push('.')
+                                prev_dst.push_str(p.pool.imports[ji].path[pj])
+                            }
+                            if prev_dst == shared_mod {
+                                p.pool.diags.push(Diag { file: sub_fp.copy(), line: p.pool.imports[i].line, col: 1, msg: "imports can't form a cycle: `{dst_c}` imports `{shared_mod}`, which imports `{dst_c}`" })
+                                break
+                            }
+                        }
+                    }
+                }
+            }
         }
         for i in if_start..p.pool.interfaces.len() {
             for mi in 0usize..p.pool.interfaces[i].methods.len() {

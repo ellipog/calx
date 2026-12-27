@@ -1720,6 +1720,221 @@ fn find_attr_line_a(file_path: String, base_dir: String, mod_name: String, decl_
     return decl_line
 }
 
+fn attr_a_an(ty: String) -> String {
+    if ty.is_empty() { return String("a ``") }
+    let b0 = ty.byte_at(0)
+    if b0 == b'a' or b0 == b'e' or b0 == b'i' or b0 == b'o' or b0 == b'A' or b0 == b'E' or b0 == b'I' or b0 == b'O' {
+        return "an `{ty}`"
+    }
+    return "a `{ty}`"
+}
+
+fn attr_is_int_type(t: String) -> bool {
+    return t == "i8" or t == "i16" or t == "i32" or t == "i64" or t == "isize" or t == "u8" or t == "u16" or t == "u32" or t == "u64" or t == "usize"
+}
+
+fn attr_is_ident_str(s: String) -> bool {
+    if s.is_empty() { return false }
+    let b0 = s.byte_at(0)
+    if not ((b0 >= b'a' and b0 <= b'z') or (b0 >= b'A' and b0 <= b'Z') or b0 == b'_') { return false }
+    for i in 1usize..s.len() {
+        let b = s.byte_at(i)
+        if not ((b >= b'a' and b <= b'z') or (b >= b'A' and b <= b'Z') or (b >= b'0' and b <= b'9') or b == b'_') { return false }
+    }
+    return true
+}
+
+fn validate_attr_use_args(pool: AstPool, afd: FnDecl, u: PendingUse) -> String {
+    if afd.params.len() == 0 { return String() }
+    let n_ep = afd.params.len() - 1
+    var given: List<bool> = []
+    var vals: List<String> = []
+    for _ in 0usize..n_ep {
+        given.push(false)
+        vals.push(String())
+    }
+    var pos_idx: usize = 0
+    for ai in 0usize..u.attr.args.len() {
+        let raw = trim_s(u.attr.args[ai].copy())
+        if raw.is_empty() { continue }
+        var colon_pos: usize = raw.len()
+        if raw.byte_at(0) != b'"' and raw.byte_at(0) != b'#' {
+            for ci in 0usize..raw.len() {
+                let b = raw.byte_at(ci)
+                if b == b':' {
+                    if ci + 1 < raw.len() and raw.byte_at(ci + 1) == b':' { break }
+                    colon_pos = ci
+                    break
+                }
+                if b == b'(' or b == b'[' or b == b'{' or b == b'"' or b == b'.' { break }
+            }
+        }
+        var is_named = false
+        var key = String()
+        var val = raw.copy()
+        if colon_pos < raw.len() {
+            let kcand = trim_s(raw[0..colon_pos].copy())
+            if attr_is_ident_str(kcand.copy()) {
+                is_named = true
+                key = kcand
+                val = trim_s(raw[colon_pos + 1..raw.len()].copy())
+            }
+        }
+        if is_named {
+            var found_pi: i32 = -1
+            for pi in 0usize..n_ep {
+                if afd.params[pi + 1].name == key {
+                    found_pi = i32.wrap(pi)
+                    break
+                }
+            }
+            if found_pi < 0 {
+                return "`@{u.attr.name}` has no parameter `{key}`"
+            }
+            let upi = usize.wrap(found_pi)
+            if given[upi] {
+                return "`{key}` is given twice"
+            }
+            given[upi] = true
+            vals[upi] = val
+        } else {
+            if pos_idx >= n_ep {
+                let plural = if n_ep == 1 { "argument" } else { "arguments" }
+                return "`@{u.attr.name}` takes {n_ep} {plural}"
+            }
+            if given[pos_idx] {
+                return "`{afd.params[pos_idx + 1].name}` is given twice"
+            }
+            given[pos_idx] = true
+            vals[pos_idx] = val
+            pos_idx += 1
+        }
+    }
+    for pi in 0usize..n_ep {
+        let p = afd.params[pi + 1].copy()
+        if not given[pi] {
+            if p.default_expr < 0 and p.default_text.is_empty() {
+                return "`@{u.attr.name}` needs its `{p.name}` argument"
+            }
+            continue
+        }
+        var pty = trim_s(p.type_name.copy())
+        var v = vals[pi].copy()
+        if pty.ends_with("?") and pty.len() > 1 {
+            if v == "none" { continue }
+            pty = pty[0..pty.len() - 1].copy()
+            if v.starts_with("some(") and v.ends_with(")") and v.len() > 6 {
+                v = trim_s(v[5..v.len() - 1].copy())
+            }
+        }
+        if pty == "String" or pty == "str" {
+            let is_str = (v.starts_with("\"") and v.ends_with("\"")) or v.starts_with("#\"") or v.starts_with("##\"") or v.starts_with("String(\"")
+            if not is_str {
+                return "`@{u.attr.name}`'s `{p.name}` is a `{pty}`, so it takes a string literal"
+            }
+        } else if pty == "bool" {
+            if v != "true" and v != "false" {
+                return "`@{u.attr.name}`'s `{p.name}` is a `bool`, so it takes `true` or `false`"
+            }
+        } else if attr_is_int_type(pty.copy()) {
+            var idx: usize = 0
+            var is_neg = false
+            if idx < v.len() and v.byte_at(idx) == b'-' {
+                is_neg = true
+                idx += 1
+            }
+            if idx >= v.len() or v.byte_at(idx) < b'0' or v.byte_at(idx) > b'9' {
+                return "`@{u.attr.name}`'s `{p.name}` is {attr_a_an(pty)}, so it takes an integer literal"
+            }
+            var dig_end = idx
+            var is_hex = false
+            if idx + 1 < v.len() and v.byte_at(idx) == b'0' and (v.byte_at(idx + 1) == b'x' or v.byte_at(idx + 1) == b'X') {
+                is_hex = true
+                dig_end = idx + 2
+                while dig_end < v.len() {
+                    let b = v.byte_at(dig_end)
+                    if (b >= b'0' and b <= b'9') or (b >= b'a' and b <= b'f') or (b >= b'A' and b <= b'F') or b == b'_' { dig_end += 1 } else { break }
+                }
+            } else {
+                while dig_end < v.len() {
+                    let b = v.byte_at(dig_end)
+                    if (b >= b'0' and b <= b'9') or b == b'_' { dig_end += 1 } else { break }
+                }
+            }
+            let suf = if dig_end < v.len() { v[dig_end..v.len()].copy() } else { String() }
+            if not suf.is_empty() {
+                if attr_is_int_type(suf.copy()) {
+                    if suf != pty {
+                        return "`@{u.attr.name}`'s `{p.name}` is {attr_a_an(pty)}, not `{suf}`"
+                    }
+                } else {
+                    return "`@{u.attr.name}`'s `{p.name}` is {attr_a_an(pty)}, so it takes an integer literal"
+                }
+            }
+            var mag: u64 = 0
+            var ovf = false
+            let dstart = if is_hex { idx + 2 } else { idx }
+            let base_v: u64 = if is_hex { 16 } else { 10 }
+            for di in dstart..dig_end {
+                let b = v.byte_at(di)
+                if b == b'_' { continue }
+                let d: u64 = if b >= b'0' and b <= b'9' { u64(b - b'0') } else if b >= b'a' and b <= b'f' { u64(b - b'a' + 10) } else { u64(b - b'A' + 10) }
+                if mag > 1844674407370955161u64 { ovf = true } else { mag = mag * base_v + d }
+            }
+            var fits = not ovf
+            if pty == "u8" { fits = fits and not is_neg and mag <= 255u64 }
+            else if pty == "u16" { fits = fits and not is_neg and mag <= 65535u64 }
+            else if pty == "u32" { fits = fits and not is_neg and mag <= 4294967295u64 }
+            else if pty == "u64" or pty == "usize" { fits = fits and not is_neg }
+            else if pty == "i8" { fits = fits and (if is_neg { mag <= 128u64 } else { mag <= 127u64 }) }
+            else if pty == "i16" { fits = fits and (if is_neg { mag <= 32768u64 } else { mag <= 32767u64 }) }
+            else if pty == "i32" { fits = fits and (if is_neg { mag <= 2147483648u64 } else { mag <= 2147483647u64 }) }
+            else if pty == "i64" or pty == "isize" { fits = fits and (if is_neg { mag <= 9223372036854775808u64 } else { mag <= 9223372036854775807u64 }) }
+            if not fits {
+                return "{v} doesn't fit in {attr_a_an(pty)}"
+            }
+        } else {
+            let pshort = attr_short_name(pty.copy())
+            var eidx: i32 = -1
+            for ei in 0usize..pool.enums.len() {
+                let ed = __calxc_borrow_enum(pool.enums, ei)
+                if ed.name == pshort {
+                    eidx = i32.wrap(ei)
+                    if ed.mod_name == afd.mod_name { break }
+                }
+            }
+            if eidx >= 0 {
+                let ed = __calxc_borrow_enum(pool.enums, usize.wrap(eidx))
+                let prefix = "{pshort}."
+                var vname = String()
+                var matched_enum = false
+                if v.starts_with(prefix.copy()) {
+                    matched_enum = true
+                    vname = v[prefix.len()..v.len()].copy()
+                } else {
+                    let dot_p = ".{pshort}."
+                    if let dp = v.find(dot_p) {
+                        matched_enum = true
+                        vname = v[dp + dot_p.len()..v.len()].copy()
+                    }
+                }
+                if not matched_enum {
+                    let first_v = if ed.variants.len() > 0 { ed.variants[0].copy() } else { String("...") }
+                    return "`@{u.attr.name}`'s `{p.name}` is a `{pshort}`, so it takes one of its variants, such as `{pshort}.{first_v}`"
+                }
+                var has_var = false
+                for vi in 0usize..ed.variants.len() {
+                    if ed.variants[vi] == vname { has_var = true; break }
+                }
+                if not has_var {
+                    return "`{pshort}` has no variant `{vname}`"
+                }
+            }
+        }
+    }
+    return String()
+}
+
 pub fn expand_attributes(pool: AstPool, file_path: String, base_dir: String) -> (List<String>, List<String>, List<Diag>) {
     let prof = (variable("CALXC_PROFILE") ?? String()) == "1"
     let t0 = if prof { unsafe { Instant.now() } } else { unsafe { Instant.now() } }
@@ -1853,6 +2068,14 @@ pub fn expand_attributes(pool: AstPool, file_path: String, base_dir: String) -> 
             if p0 == "FnDecl" and u.decl_kind != 2 {
                 let dline = find_attr_line_a(file_path.copy(), base_dir.copy(), u.mod_name.copy(), u.line, u.attr.name.copy())
                 diags.push(Diag { file: file_path.copy(), line: dline, col: 1, msg: "`@{u.attr.name}` is for a function, since its first parameter is a `FnDecl`" })
+                is_native_use.push(true)
+                native_codes.push([])
+                continue
+            }
+            let aerr = validate_attr_use_args(pool, afd, u)
+            if not aerr.is_empty() {
+                let dline = find_attr_line_a(file_path.copy(), base_dir.copy(), u.mod_name.copy(), u.line, u.attr.name.copy())
+                diags.push(Diag { file: file_path.copy(), line: dline, col: 1, msg: aerr })
                 is_native_use.push(true)
                 native_codes.push([])
                 continue
@@ -2388,10 +2611,38 @@ pub fn expand_attributes(pool: AstPool, file_path: String, base_dir: String) -> 
             scan += 1
         }
         if found >= out_txt.len() { break }
+        let orig_ui = runner_use_idxs[ridx]
+        if found > pos {
+            let printed = out_txt[pos..found].copy()
+            let pu = uses[orig_ui].copy()
+            let pname = if pu.decl_kind == 0 {
+                pool.structs[pu.decl_idx].name.copy()
+            } else if pu.decl_kind == 1 {
+                pool.enums[pu.decl_idx].name.copy()
+            } else {
+                pool.fns[pu.decl_idx].name.copy()
+            }
+            let pline = find_attr_line_a(file_path.copy(), base_dir.copy(), pu.mod_name.copy(), pu.line, pu.attr.name.copy())
+            var pfile = file_path.copy()
+            if not pu.mod_name.is_empty() and pu.mod_name != rmod_a {
+                let mrel = pu.mod_name.replace(".", "/")
+                let c1 = path.join(base_dir.copy(), "{mrel}.calx")
+                if is_file(c1.copy()) { pfile = c1 }
+            }
+            let pbody = if printed.ends_with("\r\n") {
+                printed[0..printed.len() - 2].copy()
+            } else if printed.ends_with("\n") {
+                printed[0..printed.len() - 1].copy()
+            } else {
+                printed
+            }
+            if not pbody.starts_with("  [prof:") {
+                eprintln("`@{pu.attr.name}`, for `{pname}` at {pfile}:{pline}, printed:\n{pbody}")
+            }
+        }
         pos = found + marker.len()
         let status = read_piece(out_txt, mut pos)
         var r_items: List<String> = []
-        let orig_ui = runner_use_idxs[ridx]
         if status == "ok" {
             let n_items = parse_usize_str(read_piece(out_txt, mut pos))
             for _ in 0usize..n_items {
