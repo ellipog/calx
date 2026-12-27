@@ -972,7 +972,7 @@ pub fn expand_attributes(pool: AstPool, file_path: String, base_dir: String) -> 
     src.push_str("fn __v(n: str) -> Variant \{\n")
     src.push_str("    return Variant \{ name: String(n), payload: List<TypeRef>(), fields: List<Field>(), value: String(), doc: String() \}\n")
     src.push_str("\}\n")
-    let batch_sz: usize = 8
+    let batch_sz: usize = 6
     let n_batches = (uses.len() + batch_sz - 1) / batch_sz
     for bi in 0usize..n_batches {
         src.push_str("fn __ab_{bi}() \{\n")
@@ -1253,9 +1253,257 @@ pub fn expand_attributes(pool: AstPool, file_path: String, base_dir: String) -> 
             coal_codes.push(full)
         }
     }
+    if coal_codes.len() > 0 {
+        var need_rename = false
+        for ci in 0usize..coal_codes.len() {
+            if has_generic_fn_header(coal_codes[ci]) {
+                need_rename = true
+                break
+            }
+        }
+        if need_rename {
+            var colliding_types = Set<String>()
+            for si in 0usize..pool.structs.len() {
+                colliding_types.insert(pool.structs[si].name.copy())
+            }
+            for ei in 0usize..pool.enums.len() {
+                colliding_types.insert(pool.enums[ei].name.copy())
+            }
+            for ti in 0usize..pool.type_alias_decls.len() {
+                colliding_types.insert(pool.type_alias_decls[ti].name.copy())
+            }
+            if colliding_types.len() > 0 {
+                for ci in 0usize..coal_codes.len() {
+                    if has_generic_fn_header(coal_codes[ci]) {
+                        coal_codes[ci] = alpha_rename_colliding_gen_tparams(coal_codes[ci].copy(), colliding_types)
+                    }
+                }
+            }
+        }
+    }
     if prof {
         let t6 = unsafe { Instant.now() }
         eprintln("  [prof:attr] defs={attr_by_mod_fn.len()} uses={uses.len()} gen={gen_codes.len()}->{coal_codes.len()} scan={t1.secs_since(t0)*1000.0:.1}ms lut={t2.secs_since(t1)*1000.0:.1}ms collect={t3.secs_since(t2)*1000.0:.1}ms gen_src={t4.secs_since(t3)*1000.0:.1}ms run={t5.secs_since(t4)*1000.0:.1}ms parse_out={t6.secs_since(t5)*1000.0:.1}ms")
     }
     return (coal_mods, coal_codes, diags)
+}
+
+fn has_generic_fn_header(code: String) -> bool {
+    let n = code.len()
+    var i: usize = 0
+    while i + 5 < n {
+        if code.byte_at(i) == b'f' and code.byte_at(i + 1) == b'n' and code.byte_at(i + 2) == b' ' and (i == 0 or not attr_is_id_cont(code.byte_at(i - 1))) {
+            var j = i + 3
+            while j < n and (code.byte_at(j) == b' ' or code.byte_at(j) == b'\t') { j += 1 }
+            if j < n and attr_is_id_start(code.byte_at(j)) {
+                while j < n and attr_is_id_cont(code.byte_at(j)) { j += 1 }
+                if j < n and code.byte_at(j) == b'<' { return true }
+            }
+            i = j
+            continue
+        }
+        i += 1
+    }
+    return false
+}
+
+fn attr_is_id_start(b: u8) -> bool {
+    return (b >= b'a' and b <= b'z') or (b >= b'A' and b <= b'Z') or b == b'_'
+}
+
+fn attr_is_id_cont(b: u8) -> bool {
+    return attr_is_id_start(b) or (b >= b'0' and b <= b'9')
+}
+
+fn attr_skip_lit_or_comment(s: String, i: usize) -> usize {
+    let n = s.len()
+    if i >= n { return i }
+    let b = s.byte_at(i)
+    if b == b'/' and i + 1 < n {
+        let b1 = s.byte_at(i + 1)
+        if b1 == b'/' {
+            var j = i + 2
+            while j < n and s.byte_at(j) != b'\n' { j += 1 }
+            return j
+        }
+        if b1 == b'*' {
+            var j = i + 2
+            while j + 1 < n and not (s.byte_at(j) == b'*' and s.byte_at(j + 1) == b'/') { j += 1 }
+            return if j + 1 < n { j + 2 } else { n }
+        }
+    }
+    if b == b'#' {
+        var h: usize = 0
+        while i + h < n and s.byte_at(i + h) == b'#' { h += 1 }
+        if i + h < n and s.byte_at(i + h) == b'"' {
+            var j = i + h + 1
+            while j < n {
+                if s.byte_at(j) == b'"' {
+                    var m: usize = 0
+                    while m < h and j + 1 + m < n and s.byte_at(j + 1 + m) == b'#' { m += 1 }
+                    if m == h { return j + 1 + h }
+                }
+                j += 1
+            }
+            return n
+        }
+    }
+    if b == b'"' {
+        var j = i + 1
+        while j < n {
+            let c = s.byte_at(j)
+            if c == b'\\' { j += 2; continue }
+            if c == b'"' { return j + 1 }
+            j += 1
+        }
+        return n
+    }
+    if b == b'\'' {
+        var j = i + 1
+        if j < n and s.byte_at(j) == b'\\' { j += 2 } else if j < n { j += 1 }
+        if j < n and s.byte_at(j) == b'\'' { return j + 1 }
+        return i
+    }
+    return i
+}
+
+fn alpha_rename_colliding_gen_tparams(code: String, colliding: Set<String>) -> String {
+    let n = code.len()
+    var out = String()
+    var copied_up_to: usize = 0
+    var did_rewrite = false
+    var i: usize = 0
+    var fn_seq: i64 = 0
+    while i < n {
+        let b = code.byte_at(i)
+        if b == b'/' or b == b'"' or b == b'#' or b == b'\'' {
+            let skipped = attr_skip_lit_or_comment(code, i)
+            if skipped > i {
+                i = skipped
+                continue
+            }
+        }
+        if b == b'f' and i + 2 < n and code.byte_at(i + 1) == b'n' and not attr_is_id_cont(code.byte_at(i + 2)) and (i == 0 or not attr_is_id_cont(code.byte_at(i - 1))) {
+            var j = i + 2
+            while j < n and (code.byte_at(j) == b' ' or code.byte_at(j) == b'\t' or code.byte_at(j) == b'\r' or code.byte_at(j) == b'\n') { j += 1 }
+            if j < n and attr_is_id_start(code.byte_at(j)) {
+                while j < n and attr_is_id_cont(code.byte_at(j)) { j += 1 }
+                while j < n and (code.byte_at(j) == b' ' or code.byte_at(j) == b'\t') { j += 1 }
+                if j < n and code.byte_at(j) == b'<' {
+                    let lt_pos = j
+                    var depth: i32 = 1
+                    j += 1
+                    while j < n and depth > 0 {
+                        let c = code.byte_at(j)
+                        if c == b'<' { depth += 1 }
+                        else if c == b'>' { depth -= 1 }
+                        j += 1
+                    }
+                    let gt_end = j
+                    var renames = Map<String, String>()
+                    var k = lt_pos + 1
+                    let inner_end = if gt_end > 0 { gt_end - 1 } else { lt_pos + 1 }
+                    var d2: i32 = 0
+                    var seg_start = k
+                    while k <= inner_end {
+                        let at_end = k == inner_end
+                        let c = if at_end { b',' } else { code.byte_at(k) }
+                        if not at_end {
+                            if c == b'<' or c == b'(' or c == b'[' { d2 += 1 }
+                            else if c == b'>' or c == b')' or c == b']' { if d2 > 0 { d2 -= 1 } }
+                        }
+                        if d2 == 0 and c == b',' {
+                            let seg = trim_s(code[seg_start..k].copy())
+                            if not seg.is_empty() and not seg.starts_with("const ") {
+                                var p: usize = 0
+                                while p < seg.len() and attr_is_id_cont(seg.byte_at(p)) { p += 1 }
+                                if p > 0 {
+                                    let tp = seg[0..p].copy()
+                                    if colliding.contains(tp) {
+                                        renames.insert(tp.copy(), "__calx_gtp_{fn_seq}_{tp}")
+                                    }
+                                }
+                            }
+                            seg_start = k + 1
+                        }
+                        k += 1
+                    }
+                    if renames.len() > 0 {
+                        var p_d: i32 = 0
+                        var scan = gt_end
+                        while scan < n {
+                            let sk = attr_skip_lit_or_comment(code, scan)
+                            if sk > scan { scan = sk; continue }
+                            let c = code.byte_at(scan)
+                            if c == b'(' or c == b'[' or c == b'<' { p_d += 1 }
+                            else if c == b')' or c == b']' or c == b'>' { if p_d > 0 { p_d -= 1 } }
+                            else if p_d == 0 and c == b'{' { break }
+                            else if p_d == 0 and c == b';' { break }
+                            scan += 1
+                        }
+                        var fn_end = scan
+                        if scan < n and code.byte_at(scan) == b'{' {
+                            var bd: i32 = 1
+                            scan += 1
+                            while scan < n and bd > 0 {
+                                let sk = attr_skip_lit_or_comment(code, scan)
+                                if sk > scan { scan = sk; continue }
+                                let c = code.byte_at(scan)
+                                if c == b'{' { bd += 1 }
+                                else if c == b'}' { bd -= 1 }
+                                scan += 1
+                            }
+                            fn_end = scan
+                        }
+                        did_rewrite = true
+                        out.push_str(code[copied_up_to..lt_pos])
+                        var r = lt_pos
+                        var seg_c = lt_pos
+                        var prev_dot = false
+                        while r < fn_end {
+                            let sk = attr_skip_lit_or_comment(code, r)
+                            if sk > r {
+                                prev_dot = false
+                                r = sk
+                                continue
+                            }
+                            let c = code.byte_at(r)
+                            if attr_is_id_start(c) {
+                                var re = r + 1
+                                while re < fn_end and attr_is_id_cont(code.byte_at(re)) { re += 1 }
+                                if not prev_dot {
+                                    let id = code[r..re].copy()
+                                    if let rn = renames.find(id) {
+                                        out.push_str(code[seg_c..r])
+                                        out.push_str(rn)
+                                        seg_c = re
+                                    }
+                                }
+                                prev_dot = false
+                                r = re
+                                continue
+                            }
+                            if c == b'.' {
+                                prev_dot = true
+                            } else if c != b' ' and c != b'\t' and c != b'\r' and c != b'\n' {
+                                prev_dot = false
+                            }
+                            r += 1
+                        }
+                        if seg_c < fn_end { out.push_str(code[seg_c..fn_end]) }
+                        copied_up_to = fn_end
+                        i = fn_end
+                        fn_seq += 1
+                        continue
+                    }
+                    i = gt_end
+                    continue
+                }
+            }
+        }
+        i += 1
+    }
+    if not did_rewrite { return code.copy() }
+    if copied_up_to < n { out.push_str(code[copied_up_to..n]) }
+    return out
 }

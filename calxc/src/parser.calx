@@ -1,7 +1,11 @@
 // Greenfield recursive-descent + Pratt parser for Calx -> flat AstPool.
 
+import std.env.{args, os}
+import std.fs.{is_dir, is_file, read_text, remove_file, temp_dir, write_text}
+import std.path.{join, parent_dir}
+import std.process.{Command}
 import token.{TokKind, Token, tok_text}
-import ast.{AstPool, AttrUse, BinOp, ConstDecl, EnumDecl, Expr, ExprKind, FnDecl, ImportDecl, InterfaceDecl, MatchArm, MatchPat, MatchPatKind, ParamDecl, Stmt, StmtKind, StructDecl, StructField, TypeAliasDecl, UnOp, add_diag, add_expr, add_pat, add_stmt, expr_incl, expr_set_arg_mut, expr_set_bin_op, expr_set_bool, expr_set_f64, expr_set_incl, expr_set_pat_kind, expr_set_un_op, expr_set_unsafe, make_expr, make_expr_leaf, make_stmt, new_pool, stmt_set_assign_op, stmt_set_incl, stmt_set_mut, stmt_set_par, stmt_set_pat_kind}
+import ast.{AstPool, AttrUse, BinOp, ConstDecl, Diag, EnumDecl, Expr, ExprKind, FnDecl, ImportDecl, InterfaceDecl, MatchArm, MatchPat, MatchPatKind, ParamDecl, Stmt, StmtKind, StructDecl, StructField, TypeAliasDecl, UnOp, add_diag, add_expr, add_pat, add_stmt, expr_incl, expr_set_arg_mut, expr_set_bin_op, expr_set_bool, expr_set_f64, expr_set_incl, expr_set_pat_kind, expr_set_un_op, expr_set_unsafe, make_expr, make_expr_leaf, make_stmt, new_pool, stmt_set_assign_op, stmt_set_incl, stmt_set_mut, stmt_set_par, stmt_set_pat_kind}
 
 fn __calxc_empty_str() -> String { return String() }
 fn __calxc_empty_i32_list() -> List<i32> { return [] }
@@ -200,11 +204,18 @@ fn lex_fast(src: String) -> List<Token> {
 
     while i < n {
         let b = src.byte_at(i)
-        if b == b' ' or b == b'\t' or b == b'\r' {
-            i += 1; col += 1; continue
-        }
-        if b == b'\n' {
-            i += 1; line += 1; col = 1; continue
+        if b <= b' ' {
+            if b == b' ' {
+                i += 1; col += 1
+                while i < n and src.byte_at(i) == b' ' { i += 1; col += 1 }
+                continue
+            }
+            if b == b'\n' {
+                i += 1; line += 1; col = 1; continue
+            }
+            if b == b'\t' or b == b'\r' {
+                i += 1; col += 1; continue
+            }
         }
         if b == b'/' and i + 1 < n {
             let b1 = src.byte_at(i + 1)
@@ -2622,7 +2633,7 @@ fn parse_call_args_into(p: mut Parser, dst: mut Expr) {
         }
         return
     }
-    var args: List<i32> = []
+    var cargs: List<i32> = []
     var arg_names = __calxc_empty_str_list()
     var has_names = false
     var arg_mut_mask: i64 = 0
@@ -2637,8 +2648,8 @@ fn parse_call_args_into(p: mut Parser, dst: mut Expr) {
             is_named = true
         }
         let is_m = eat(mut p, TokKind.KwMut)
-        let a_idx = args.len()
-        args.push(parse_expr(mut p, true))
+        let a_idx = cargs.len()
+        cargs.push(parse_expr(mut p, true))
         if is_named {
             if not has_names {
                 has_names = true
@@ -2657,10 +2668,10 @@ fn parse_call_args_into(p: mut Parser, dst: mut Expr) {
     }
     expect_rparen(mut p)
     if looks_like_trailing_closure(p) {
-        args.push(parse_primary(mut p, true))
+        cargs.push(parse_primary(mut p, true))
         if has_names { arg_names.push(__calxc_empty_str()) }
     }
-    if args.len() > 0 { dst.args = args }
+    if cargs.len() > 0 { dst.args = cargs }
     if has_names { dst.field_names = arg_names }
     if arg_mut_mask != 0 { dst.flags = dst.flags | (arg_mut_mask << 18) }
 }
@@ -4078,8 +4089,644 @@ fn __calxc_scratch_begin() {}
 fn __calxc_scratch_pause() {}
 fn __calxc_scratch_end() {}
 
+struct PkgDepSpec {
+    name: String
+    path_rel: String
+    path_col: i64
+    key_line: i64
+    key_col: i64
+    has_path: bool
+    has_git: bool
+}
+
+struct PkgTomlInfo {
+    ok: bool
+    name: String
+    version: String
+    deps: List<PkgDepSpec>
+}
+
+fn pkg_trim(s: String) -> String {
+    var lo: usize = 0
+    var hi = s.len()
+    while lo < hi and (s.byte_at(lo) == b' ' or s.byte_at(lo) == b'\t' or s.byte_at(lo) == b'\r' or s.byte_at(lo) == b'\n') { lo += 1 }
+    while hi > lo and (s.byte_at(hi - 1) == b' ' or s.byte_at(hi - 1) == b'\t' or s.byte_at(hi - 1) == b'\r' or s.byte_at(hi - 1) == b'\n') { hi -= 1 }
+    return s[lo..hi].copy()
+}
+
+fn pkg_norm_path(raw: String) -> String {
+    let s = raw.replace("\\", "/")
+    let leading_slash = s.starts_with("/")
+    var parts: List<String> = []
+    var start: usize = 0
+    for i in 0usize..s.len() {
+        if s.byte_at(i) == b'/' {
+            let seg = s[start..i].copy()
+            if seg == ".." {
+                if parts.len() > 0 and parts[parts.len() - 1] != ".." and not (parts.len() == 1 and parts[0].len() == 2 and parts[0].byte_at(1) == b':') {
+                    _ = parts.pop()
+                } else {
+                    parts.push(seg)
+                }
+            } else if seg != "." and not seg.is_empty() {
+                parts.push(seg)
+            }
+            start = i + 1
+        }
+    }
+    if start < s.len() {
+        let seg = s[start..s.len()].copy()
+        if seg == ".." {
+            if parts.len() > 0 and parts[parts.len() - 1] != ".." and not (parts.len() == 1 and parts[0].len() == 2 and parts[0].byte_at(1) == b':') {
+                _ = parts.pop()
+            } else {
+                parts.push(seg)
+            }
+        } else if seg != "." and not seg.is_empty() {
+            parts.push(seg)
+        }
+    }
+    var out = if leading_slash { String("/") } else { String() }
+    for i in 0usize..parts.len() {
+        if i > 0 { out.push('/') }
+        out.push_str(parts[i])
+    }
+    if out.is_empty() { return String(".") }
+    return out
+}
+
+fn pkg_win_cmd(script_line: String) -> String {
+    let tmp = match temp_dir() {
+        ok(d) => d,
+        err(_) => String("."),
+    }
+    var h: u64 = 14695981039346656037u64
+    for i in 0usize..script_line.len() { h = (h ^ u64(script_line.byte_at(i))) * 1099511628211u64 }
+    let bat = join(tmp, "calxc_pkg_{h}.bat")
+    let body = "@echo off\r\n{script_line}\r\n"
+    if let err(_) = write_text(bat.copy(), body) {
+        return String()
+    }
+    var txt = String()
+    match Command.new(String("cmd.exe")).arg(String("/c")).arg(bat.replace("/", "\\")).output() {
+        ok(o) => {
+            if o.status.success() {
+                txt = o.text()
+            }
+        },
+        err(_) => {},
+    }
+    match remove_file(bat) { ok => {}, err(_) => {} }
+    return txt
+}
+
+fn pkg_get_cwd(cwd_cache: mut String) -> String {
+    if not cwd_cache.is_empty() { return cwd_cache.copy() }
+    if os() == "windows" {
+        cwd_cache = pkg_trim(pkg_win_cmd(String("cd"))).replace("\\", "/")
+    } else {
+        match Command.new(String("pwd")).output() {
+            ok(o) => {
+                if o.status.success() {
+                    cwd_cache = pkg_trim(o.text()).replace("\\", "/")
+                }
+            },
+            err(_) => {},
+        }
+    }
+    return cwd_cache.copy()
+}
+
+fn pkg_dir_exists_errpath(dep_fs: String) -> bool {
+    if is_file(dep_fs.copy()) { return false }
+    if os() == "windows" {
+        let wp = dep_fs.replace("/", "\\")
+        let txt = pkg_win_cmd("if exist \"{wp}\\*\" echo YES")
+        return txt.contains("YES")
+    }
+    return is_dir(dep_fs)
+}
+
+fn pkg_abs_path(p: String, cwd_cache: mut String) -> String {
+    let s = p.replace("\\", "/")
+    if s.starts_with("/") or (s.len() >= 2 and s.byte_at(1) == b':') {
+        return pkg_norm_path(s)
+    }
+    let cwd = pkg_get_cwd(mut cwd_cache)
+    if cwd.is_empty() { return pkg_norm_path(s) }
+    if s == "." or s.is_empty() { return pkg_norm_path(cwd) }
+    return pkg_norm_path("{cwd}/{s}")
+}
+
+fn pkg_is_valid_name(nm: String) -> bool {
+    if nm.is_empty() { return false }
+    let b0 = nm.byte_at(0)
+    if not (b0 >= b'a' and b0 <= b'z') { return false }
+    for i in 1usize..nm.len() {
+        let b = nm.byte_at(i)
+        if not ((b >= b'a' and b <= b'z') or (b >= b'0' and b <= b'9') or b == b'_') { return false }
+    }
+    if nm == "fn" or nm == "let" or nm == "var" or nm == "if" or nm == "else" or nm == "for" or nm == "while" or nm == "loop" or nm == "match" or nm == "return" or nm == "struct" or nm == "enum" or nm == "impl" or nm == "import" or nm == "module" or nm == "pub" or nm == "const" or nm == "type" or nm == "true" or nm == "false" or nm == "none" or nm == "and" or nm == "or" or nm == "not" or nm == "in" or nm == "as" or nm == "mut" or nm == "own" or nm == "unsafe" or nm == "extern" or nm == "interface" or nm == "break" or nm == "continue" or nm == "fail" or nm == "try" or nm == "self" {
+        return false
+    }
+    return true
+}
+
+fn pkg_strip_comment(line: String) -> String {
+    var in_q = false
+    var i: usize = 0
+    while i < line.len() {
+        let b = line.byte_at(i)
+        if b == b'"' and (i == 0 or line.byte_at(i - 1) != b'\\') {
+            in_q = not in_q
+        } else if not in_q and b == b'#' {
+            return line[0..i].copy()
+        }
+        i += 1
+    }
+    return line.copy()
+}
+
+fn pkg_classify_val(vraw: String) -> (String, String) {
+    // Returns (kind, str_val_or_err)
+    if vraw.is_empty() { return (String("invalid"), String()) }
+    let b0 = vraw.byte_at(0)
+    if b0 == b'"' {
+        if vraw.len() >= 2 and vraw.byte_at(vraw.len() - 1) == b'"' {
+            return (String("string"), vraw[1..vraw.len() - 1].copy())
+        }
+        return (String("invalid"), String())
+    }
+    if vraw == "true" or vraw == "false" { return (String("bool"), vraw.copy()) }
+    if b0 == b'[' { return (String("array"), vraw.copy()) }
+    if b0 == b'{' { return (String("table"), vraw.copy()) }
+    if (b0 >= b'0' and b0 <= b'9') or (b0 == b'-' and vraw.len() >= 2 and vraw.byte_at(1) >= b'0' and vraw.byte_at(1) <= b'9') {
+        var has_dot = false
+        var all_num = true
+        for i in 1usize..vraw.len() {
+            let c = vraw.byte_at(i)
+            if c == b'.' { has_dot = true }
+            else if not ((c >= b'0' and c <= b'9') or c == b'_') { all_num = false; break }
+        }
+        if all_num {
+            if has_dot { return (String("float"), vraw.copy()) }
+            return (String("number"), vraw.copy())
+        }
+    }
+    return (String("invalid"), vraw.copy())
+}
+
+fn pkg_parse_toml_file(disp_path: String, fs_path: String, pkg_dir_fs: String, diags: mut List<Diag>, cwd_cache: mut String) -> PkgTomlInfo {
+    var info = PkgTomlInfo { ok: false, name: String(), version: String(), deps: [] }
+    let txt = match read_text(fs_path.copy()) {
+        ok(some(t)) => t,
+        _ => return info,
+    }
+    var seen_tables = Set<String>()
+    var seen_keys = Set<String>()
+    var cur_table = String()
+    var cur_subdep_idx: i32 = -1
+    var line_no: i64 = 0
+    var ls: usize = 0
+    let n = txt.len()
+    while ls <= n {
+        var le = ls
+        while le < n and txt.byte_at(le) != b'\n' { le += 1 }
+        line_no += 1
+        var raw_line = if ls < n { txt[ls..le].copy() } else { String() }
+        if raw_line.ends_with("\r") { raw_line = raw_line[0..raw_line.len() - 1].copy() }
+        let line_nc = pkg_strip_comment(raw_line.copy())
+        var c0: usize = 0
+        while c0 < line_nc.len() and (line_nc.byte_at(c0) == b' ' or line_nc.byte_at(c0) == b'\t') { c0 += 1 }
+        var c1 = line_nc.len()
+        while c1 > c0 and (line_nc.byte_at(c1 - 1) == b' ' or line_nc.byte_at(c1 - 1) == b'\t') { c1 -= 1 }
+        if c0 < c1 {
+            let trimmed = line_nc[c0..c1].copy()
+            if trimmed.starts_with("[") and trimmed.ends_with("]") {
+                let tname = pkg_trim(trimmed[1..trimmed.len() - 1].copy())
+                let is_subdep = tname.starts_with("dependencies.") and tname.len() > 13
+                if tname != "package" and tname != "dependencies" and tname != "c" and not is_subdep {
+                    diags.push(Diag { file: disp_path.copy(), line: line_no, col: i64.wrap(c0) + 2, msg: "calx.toml has no `{tname}`; it has the tables [package], [dependencies] and [c]" })
+                    return info
+                }
+                if seen_tables.contains(tname) {
+                    diags.push(Diag { file: disp_path.copy(), line: line_no, col: i64.wrap(c0) + 1, msg: "the table `[{tname}]` is written twice; give each of its keys in one place" })
+                    return info
+                }
+                seen_tables.insert(tname.copy())
+                cur_table = tname.copy()
+                cur_subdep_idx = -1
+                if is_subdep {
+                    let dn = pkg_trim(tname[13..tname.len()].copy())
+                    cur_subdep_idx = i32.wrap(info.deps.len())
+                    info.deps.push(PkgDepSpec {
+                        name: dn,
+                        path_rel: String(),
+                        path_col: i64.wrap(c0) + 15,
+                        key_line: line_no,
+                        key_col: i64.wrap(c0) + 15,
+                        has_path: false,
+                        has_git: false,
+                    })
+                }
+            } else {
+                var eq_p: usize = c1
+                for ci in c0..c1 {
+                    if line_nc.byte_at(ci) == b'=' { eq_p = ci; break }
+                }
+                if eq_p < c1 {
+                    let kname = pkg_trim(line_nc[c0..eq_p].copy())
+                    let kcol = i64.wrap(c0) + 1
+                    var v0 = eq_p + 1
+                    while v0 < c1 and (line_nc.byte_at(v0) == b' ' or line_nc.byte_at(v0) == b'\t') { v0 += 1 }
+                    let vcol = i64.wrap(v0) + 1
+                    let vraw = if v0 < c1 { line_nc[v0..c1].copy() } else { String() }
+                    let dk = "{cur_table}::{kname}"
+                    if seen_keys.contains(dk) {
+                        diags.push(Diag { file: disp_path.copy(), line: line_no, col: kcol, msg: "the key `{kname}` is given twice" })
+                        return info
+                    }
+                    seen_keys.insert(dk)
+                    if cur_table == "package" {
+                        if kname != "name" and kname != "version" and kname != "description" and kname != "company" and kname != "copyright" and kname != "allow_unsafe_modules" {
+                            diags.push(Diag { file: disp_path.copy(), line: line_no, col: kcol, msg: "[package] has no `{kname}`; it has `name` and `version`, and may have `description`, `company`, `copyright` and `allow_unsafe_modules`" })
+                            return info
+                        }
+                        let (vk, vv) = pkg_classify_val(vraw.copy())
+                        if vk == "float" {
+                            diags.push(Diag { file: disp_path.copy(), line: line_no, col: vcol, msg: "`{vv}` isn't read here: calx.toml has whole numbers, and a version is a string, as \"1.2.0\"" })
+                            return info
+                        }
+                        if vk == "invalid" {
+                            diags.push(Diag { file: disp_path.copy(), line: line_no, col: vcol, msg: String("expected a value: a string in quotes, a number, true or false, an array or an inline table") })
+                            return info
+                        }
+                        if kname != "allow_unsafe_modules" and vk != "string" {
+                            diags.push(Diag { file: disp_path.copy(), line: line_no, col: vcol, msg: "`{kname}` must be a string, in quotes, not a {vk}" })
+                            return info
+                        }
+                        if kname == "name" {
+                            if not pkg_is_valid_name(vv.copy()) {
+                                diags.push(Diag { file: disp_path.copy(), line: line_no, col: vcol, msg: "`{vv}` can't be a package's name: a package's name is how programs import it, so it's lowercase letters, digits and `_`, starting with a letter, and not a keyword: \"spar\", \"game_util\"" })
+                                return info
+                            }
+                            info.name = vv
+                        } else if kname == "version" {
+                            info.version = vv
+                        }
+                    } else if cur_table == "dependencies" {
+                        if not (vraw.len() > 0 and vraw.byte_at(0) == b'{') {
+                            let (vk, _) = pkg_classify_val(vraw.copy())
+                            if vk == "invalid" {
+                                diags.push(Diag { file: disp_path.copy(), line: line_no, col: vcol, msg: String("expected a value: a string in quotes, a number, true or false, an array or an inline table") })
+                                return info
+                            }
+                        } else {
+                            if not (vraw.len() > 0 and vraw.byte_at(vraw.len() - 1) == b'}') {
+                                diags.push(Diag { file: disp_path.copy(), line: line_no, col: vcol, msg: String("an inline table is on one line, and this one isn't closed with `\}` on it") })
+                                return info
+                            }
+                            // Parse inline table entries inside `{ ... }`
+                            var dspec = PkgDepSpec {
+                                name: kname.copy(),
+                                path_rel: String(),
+                                path_col: vcol,
+                                key_line: line_no,
+                                key_col: kcol,
+                                has_path: false,
+                                has_git: false,
+                            }
+                            var git_opt_k = String()
+                            var git_opt_col: i64 = 0
+                            var pos = v0 + 1
+                            let end_b = c1 - 1
+                            while pos < end_b {
+                                while pos < end_b and (line_nc.byte_at(pos) == b' ' or line_nc.byte_at(pos) == b'\t' or line_nc.byte_at(pos) == b',') { pos += 1 }
+                                if pos >= end_b { break }
+                                let sk_start = pos
+                                var sk_eq = pos
+                                var in_q2 = false
+                                while sk_eq < end_b {
+                                    let cb = line_nc.byte_at(sk_eq)
+                                    if cb == b'"' { in_q2 = not in_q2 }
+                                    else if not in_q2 and cb == b'=' { break }
+                                    sk_eq += 1
+                                }
+                                if sk_eq >= end_b { break }
+                                let subk = pkg_trim(line_nc[sk_start..sk_eq].copy())
+                                let subk_col = i64.wrap(sk_start) + 1
+                                var sv0 = sk_eq + 1
+                                while sv0 < end_b and (line_nc.byte_at(sv0) == b' ' or line_nc.byte_at(sv0) == b'\t') { sv0 += 1 }
+                                let sv_col = i64.wrap(sv0) + 1
+                                var sv1 = sv0
+                                var in_q3 = false
+                                while sv1 < end_b {
+                                    let cb = line_nc.byte_at(sv1)
+                                    if cb == b'"' and (sv1 == sv0 or line_nc.byte_at(sv1 - 1) != b'\\') { in_q3 = not in_q3 }
+                                    else if not in_q3 and cb == b',' { break }
+                                    sv1 += 1
+                                }
+                                let subv_raw = pkg_trim(line_nc[sv0..sv1].copy())
+                                let (svk, svv) = pkg_classify_val(subv_raw)
+                                if subk == "version" {
+                                    diags.push(Diag { file: disp_path.copy(), line: line_no, col: subk_col, msg: String("a dependency has no `version`: versions come with the registry, Quarry; a dependency here is found by its `path` or `git` URL") })
+                                    return info
+                                } else if subk == "path" {
+                                    if svk == "string" {
+                                        dspec.has_path = true
+                                        dspec.path_rel = svv
+                                        dspec.path_col = sv_col
+                                    }
+                                } else if subk == "git" {
+                                    if svk == "string" { dspec.has_git = true }
+                                } else if subk == "tag" or subk == "branch" or subk == "rev" {
+                                    if git_opt_k.is_empty() {
+                                        git_opt_k = subk
+                                        git_opt_col = subk_col
+                                    }
+                                }
+                                pos = sv1 + 1
+                            }
+                            if not dspec.has_path and not dspec.has_git {
+                                diags.push(Diag { file: disp_path.copy(), line: line_no, col: kcol, msg: "`{kname}` needs a `path` or a `git` URL, to say where it is: {kname} = \{ path = \"../{kname}\" \}, or {kname} = \{ git = \"https://...\", tag = \"v1.0.0\" \}" })
+                                return info
+                            }
+                            if dspec.has_path and not git_opt_k.is_empty() {
+                                diags.push(Diag { file: disp_path.copy(), line: line_no, col: git_opt_col, msg: "`{git_opt_k}` is for a git dependency, and `{kname}` is found by its path" })
+                                return info
+                            }
+                            info.deps.push(dspec)
+                        }
+                    } else if cur_subdep_idx >= 0 {
+                        let ui = usize.wrap(cur_subdep_idx)
+                        let (svk, svv) = pkg_classify_val(vraw.copy())
+                        if kname == "version" {
+                            diags.push(Diag { file: disp_path.copy(), line: line_no, col: kcol, msg: String("a dependency has no `version`: versions come with the registry, Quarry; a dependency here is found by its `path` or `git` URL") })
+                            return info
+                        } else if kname == "path" and svk == "string" {
+                            info.deps[ui].has_path = true
+                            info.deps[ui].path_rel = svv
+                            info.deps[ui].path_col = vcol
+                        } else if kname == "git" and svk == "string" {
+                            info.deps[ui].has_git = true
+                        }
+                    }
+                }
+            }
+        }
+        if le >= n { break }
+        ls = le + 1
+    }
+    if not seen_tables.contains("package") {
+        diags.push(Diag { file: disp_path.copy(), line: 1, col: 1, msg: String("calx.toml needs a [package] table with the package's name and version:") })
+        return info
+    }
+    if info.name.is_empty() {
+        let abs_dir = pkg_abs_path(pkg_dir_fs.copy(), mut cwd_cache)
+        var stem = String("app")
+        var last_sl: usize = abs_dir.len()
+        for ci in 0usize..abs_dir.len() { if abs_dir.byte_at(ci) == b'/' { last_sl = ci } }
+        if last_sl + 1 < abs_dir.len() { stem = abs_dir[last_sl + 1..abs_dir.len()].copy() }
+        diags.push(Diag { file: disp_path.copy(), line: 1, col: 1, msg: "[package] has no `name`: name = \"{stem}\"" })
+        return info
+    }
+    if info.version.is_empty() {
+        diags.push(Diag { file: disp_path.copy(), line: 1, col: 1, msg: String("[package] has no `version`: version = \"0.1.0\"") })
+        return info
+    }
+    info.ok = true
+    return info
+}
+
+fn pkg_walk_deps(
+    cur_pkg_name: String,
+    cur_dir_fs: String,
+    cur_toml_disp: String,
+    deps: List<PkgDepSpec>,
+    seen_dir: mut Map<String, String>,
+    seen_ver: mut Map<String, String>,
+    seen_from: mut Map<String, String>,
+    in_stack: mut List<String>,
+    trans_names: mut Set<String>,
+    is_root_pkg: bool,
+    diags: mut List<Diag>,
+    cwd_cache: mut String
+) {
+    let cur_norm = pkg_norm_path(cur_dir_fs.copy())
+    for i in 0usize..deps.len() {
+        let d = deps[i].copy()
+        if not d.has_path { continue }
+        let dep_fs = pkg_norm_path(join(cur_dir_fs.copy(), d.path_rel.copy()))
+        let dep_toml_fs = join(dep_fs.copy(), String("calx.toml"))
+        if not is_file(dep_toml_fs.copy()) {
+            let dep_abs = pkg_abs_path(dep_fs.copy(), mut cwd_cache)
+            if not pkg_dir_exists_errpath(dep_fs) {
+                diags.push(Diag { file: cur_toml_disp.copy(), line: d.key_line, col: d.path_col, msg: "`{d.path_rel}`, the path given for `{d.name}`, isn't a folder: it's `{dep_abs}`" })
+            } else {
+                diags.push(Diag { file: cur_toml_disp.copy(), line: d.key_line, col: d.path_col, msg: "`{dep_abs}` has no calx.toml, so it isn't a package" })
+            }
+            return
+        }
+        if dep_fs == cur_norm {
+            diags.push(Diag { file: cur_toml_disp.copy(), line: d.key_line, col: d.key_col, msg: String("a package can't depend on itself") })
+            return
+        }
+        // Check cycle on stack first before re-parsing
+        for si in 0usize..in_stack.len() {
+            if in_stack[si] == d.name {
+                var cyc = "`{in_stack[si]}`"
+                var k = si + 1
+                while k < in_stack.len() {
+                    if k == si + 1 { cyc = "{cyc} depends on `{in_stack[k]}`" }
+                    else { cyc = "{cyc}, which depends on `{in_stack[k]}`" }
+                    k += 1
+                }
+                cyc = "{cyc}, which depends on `{d.name}`"
+                let disp_f = if is_root_pkg { cur_toml_disp.copy() } else { "{pkg_abs_path(cur_dir_fs.copy(), mut cwd_cache)}/calx.toml" }
+                diags.push(Diag { file: disp_f, line: d.key_line, col: d.key_col, msg: "packages can't depend on each other in a cycle: {cyc}" })
+                return
+            }
+        }
+        let dep_disp_lazy = dep_toml_fs.copy()
+        let sub = pkg_parse_toml_file(dep_disp_lazy, dep_toml_fs, dep_fs.copy(), mut diags, mut cwd_cache)
+        if not sub.ok { return }
+        if sub.name != d.name {
+            let dep_abs = pkg_abs_path(dep_fs, mut cwd_cache)
+            diags.push(Diag { file: cur_toml_disp.copy(), line: d.key_line, col: d.key_col, msg: "`{dep_abs}` is the package `{sub.name}`, so its name here is `{sub.name}`: a package is imported by its own name" })
+            return
+        }
+        if let prev_fs = seen_dir.find(d.name.copy()) {
+            if prev_fs != dep_fs {
+                let dep_abs = pkg_abs_path(dep_fs, mut cwd_cache)
+                let prev_abs = pkg_abs_path(prev_fs, mut cwd_cache)
+                let prev_ver = if let pv = seen_ver.find(d.name.copy()) { pv.copy() } else { String() }
+                let prev_from = if let pf = seen_from.find(d.name.copy()) { pf.copy() } else { String() }
+                let disp_f = if is_root_pkg { cur_toml_disp.copy() } else { "{pkg_abs_path(cur_dir_fs.copy(), mut cwd_cache)}/calx.toml" }
+                diags.push(Diag { file: disp_f, line: d.key_line, col: d.key_col, msg: "two packages are named `{d.name}`: `{dep_abs}`, from `{cur_pkg_name}`'s calx.toml, and `{prev_abs}`, from `{prev_from}`'s calx.toml, version {prev_ver}; a program has one package of each name, so point both at the same one" })
+                return
+            }
+            // Already verified this exact package
+            if not is_root_pkg { trans_names.insert(d.name.copy()) }
+            continue
+        }
+        seen_dir.insert(d.name.copy(), dep_fs.copy())
+        seen_ver.insert(d.name.copy(), sub.version.copy())
+        seen_from.insert(d.name.copy(), cur_pkg_name.copy())
+        if not is_root_pkg { trans_names.insert(d.name.copy()) }
+        in_stack.push(d.name.copy())
+        pkg_walk_deps(sub.name, dep_fs, "{dep_fs}/calx.toml", sub.deps, mut seen_dir, mut seen_ver, mut seen_from, mut in_stack, mut trans_names, false, mut diags, mut cwd_cache)
+        _ = in_stack.pop()
+        if diags.len() > 0 { return }
+    }
+}
+
+fn validate_root_pkg_and_imports(pool: mut AstPool, file_path: String) {
+    if pool.diags.len() > 0 { return }
+    if file_path.starts_with("<") or file_path.ends_with("__calxc_attr_run.calx") { return }
+    let argv = args()
+    for ai in 0usize..argv.len() {
+        if argv[ai] == "fmt" { return }
+    }
+    let base_dir = parent_dir(file_path.copy()) ?? String(".")
+    let base_eff = if base_dir.is_empty() { String(".") } else { base_dir }
+    var probe = base_eff.copy()
+    var pkg_root = String()
+    var toml_p = String()
+    for _ in 0..8 {
+        let cand = if probe == "." { String("calx.toml") } else { join(probe.copy(), String("calx.toml")) }
+        if is_file(cand.copy()) {
+            pkg_root = probe.copy()
+            toml_p = cand
+            break
+        }
+        if let par = parent_dir(probe.copy()) {
+            if par.is_empty() or par == probe { break }
+            probe = par
+        } else { break }
+    }
+    var cwd_cache = String()
+    if pkg_root.is_empty() {
+        // No calx.toml: emit precise missing-module diagnostic (with col 8 and `; it would be the file`)
+        if pool.imports.len() == 0 { return }
+        var mod_root = String()
+        if pool.module_name.contains(".") {
+            var mr = base_eff.copy()
+            for ci in 0usize..pool.module_name.len() {
+                if pool.module_name.byte_at(ci) == b'.' {
+                    if let par = parent_dir(mr.copy()) { mr = par }
+                }
+            }
+            mod_root = mr
+        }
+        for i in 0usize..pool.imports.len() {
+            let plen = pool.imports[i].path.len()
+            if plen == 0 { continue }
+            if pool.imports[i].path[0] == "std" { continue }
+            var sub_s = String()
+            var sub_d = String()
+            var has_upper = false
+            for pi in 0usize..plen {
+                let seg = pool.imports[i].path[pi].copy()
+                if pi > 0 { sub_s.push('/'); sub_d.push('.') }
+                sub_s.push_str(seg)
+                sub_d.push_str(seg)
+                for ci in 0usize..seg.len() {
+                    let b = seg.byte_at(ci)
+                    if b >= b'A' and b <= b'Z' { has_upper = true }
+                }
+            }
+            if has_upper {
+                pool.diags.push(Diag { file: file_path.copy(), line: pool.imports[i].line, col: 8, msg: "there's no module `{sub_d}`" })
+                continue
+            }
+            let c1 = join(base_eff.copy(), "{sub_s}.calx")
+            let c2 = join(base_eff.copy(), "{sub_s}/mod.calx")
+            let c3 = join(base_eff.copy(), "src/{sub_s}.calx")
+            let c4 = join(base_eff.copy(), "src/{sub_s}/mod.calx")
+            var found = is_file(c1) or is_file(c2) or is_file(c3) or is_file(c4)
+            if not found and not mod_root.is_empty() {
+                found = is_file(join(mod_root.copy(), "{sub_s}.calx")) or is_file(join(mod_root.copy(), "{sub_s}/mod.calx"))
+            }
+            if not found {
+                pool.diags.push(Diag { file: file_path.copy(), line: pool.imports[i].line, col: 8, msg: "there's no module `{sub_d}`; it would be the file `{sub_s}.calx`" })
+            }
+        }
+        return
+    }
+    let root_info = pkg_parse_toml_file(toml_p.copy(), toml_p.copy(), pkg_root.copy(), mut pool.diags, mut cwd_cache)
+    if not root_info.ok { return }
+    var direct_dirs = Map<String, String>()
+    for di in 0usize..root_info.deps.len() {
+        if root_info.deps[di].has_path {
+            direct_dirs.insert(root_info.deps[di].name.copy(), pkg_norm_path(join(pkg_root.copy(), root_info.deps[di].path_rel.copy())))
+        }
+    }
+    var seen_dir = Map<String, String>()
+    var seen_ver = Map<String, String>()
+    var seen_from = Map<String, String>()
+    seen_dir.insert(root_info.name.copy(), pkg_norm_path(pkg_root.copy()))
+    seen_ver.insert(root_info.name.copy(), root_info.version.copy())
+    seen_from.insert(root_info.name.copy(), root_info.name.copy())
+    var in_stack: List<String> = [root_info.name.copy()]
+    var trans_names = Set<String>()
+    pkg_walk_deps(root_info.name.copy(), pkg_root.copy(), toml_p.copy(), root_info.deps, mut seen_dir, mut seen_ver, mut seen_from, mut in_stack, mut trans_names, true, mut pool.diags, mut cwd_cache)
+    if pool.diags.len() > 0 { return }
+    // Check root imports against direct and transitive package dependencies
+    for i in 0usize..pool.imports.len() {
+        let plen = pool.imports[i].path.len()
+        if plen == 0 { continue }
+        let pkg = pool.imports[i].path[0].copy()
+        if pkg == "std" { continue }
+        let iline = pool.imports[i].line
+        if let ddir_fs = direct_dirs.find(pkg.copy()) {
+            if is_file(join(pkg_root.copy(), "{pkg}.calx")) {
+                pool.diags.push(Diag { file: file_path.copy(), line: iline, col: 8, msg: "`{pkg}` is both a package this package's calx.toml lists and a module of this package; rename the module" })
+                return
+            }
+            if plen >= 2 {
+                var sub_s = String()
+                var sub_d = String()
+                for pi in 1usize..plen {
+                    if pi > 1 { sub_s.push('/'); sub_d.push('.') }
+                    sub_s.push_str(pool.imports[i].path[pi])
+                    sub_d.push_str(pool.imports[i].path[pi])
+                }
+                let f1 = "{ddir_fs}/src/{sub_s}.calx"
+                let f2 = "{ddir_fs}/src/{sub_s}/mod.calx"
+                let f3 = "{ddir_fs}/{sub_s}.calx"
+                let f4 = "{ddir_fs}/{sub_s}/mod.calx"
+                if not is_file(f1) and not is_file(f2) and not is_file(f3) and not is_file(f4) {
+                    let abs_f3 = "{pkg_abs_path(ddir_fs, mut cwd_cache)}/{sub_s}.calx"
+                    pool.diags.push(Diag { file: file_path.copy(), line: iline, col: 8, msg: "the package `{pkg}` has no module `{sub_d}`; it would be the file `{abs_f3}`" })
+                    return
+                }
+            } else {
+                let r1 = "{ddir_fs}/src/{pkg}.calx"
+                let r2 = "{ddir_fs}/src/lib.calx"
+                let r3 = "{ddir_fs}/{pkg}.calx"
+                let r4 = "{ddir_fs}/lib.calx"
+                if not is_file(r1) and not is_file(r2) and not is_file(r3) and not is_file(r4) {
+                    let abs_r3 = "{pkg_abs_path(ddir_fs, mut cwd_cache)}/{pkg}.calx"
+                    pool.diags.push(Diag { file: file_path.copy(), line: iline, col: 8, msg: "the package `{pkg}` has no module of its own name, the file `{abs_r3}`; import one of its modules, as `import {pkg}.NAME`" })
+                    return
+                }
+            }
+        } else if trans_names.contains(pkg) {
+            if is_file(join(pkg_root.copy(), "{pkg}.calx")) {
+                pool.diags.push(Diag { file: file_path.copy(), line: iline, col: 8, msg: "`{pkg}` is the name of a package this program uses, so this package's modules can't use it; rename the module" })
+                return
+            } else {
+                pool.diags.push(Diag { file: file_path.copy(), line: iline, col: 8, msg: "`{pkg}` is a package this program uses, but this package's calx.toml doesn't list it; add it under [dependencies] to import it here" })
+                return
+            }
+        }
+    }
+}
+
 pub fn parse_source(file_path: own String, src: own String) -> AstPool {
-    return parse_source_append(new_pool(file_path.copy()), file_path, src, String(), true)
+    var pool = parse_source_append(new_pool(file_path.copy()), file_path.copy(), src, String(), true)
+    validate_root_pkg_and_imports(mut pool, file_path)
+    return pool
 }
 
 pub fn parse_source_append(pool_in: own AstPool, file_path: own String, src: own String, sub_mod: String, is_root: bool) -> AstPool {
@@ -4323,49 +4970,99 @@ pub fn rebase_ast_pool_in_place(src: mut AstPool, eb: i32, sb: i32, pb: i32, lin
         }
     }
     let ne = src.exprs.len()
-    for i in 0usize..ne {
-        var e = __calxc_borrow_expr(src.exprs, i)
-        if line_off != 0 { e.line += line_off }
-        if eb != 0 {
-            if e.lhs >= 0 { e.lhs += eb }
-            if e.rhs >= 0 { e.rhs += eb }
-            if e.third >= 0 { e.third += eb }
-        }
-        if e.args.len() > 0 {
-            let k = e.kind
-            if match k { BlockExpr | LoopExpr | Closure => true, _ => false } {
-                if sb != 0 {
+    if line_off == 0 {
+        for i in 0usize..ne {
+            var e = __calxc_borrow_expr(src.exprs, i)
+            if eb != 0 {
+                if e.lhs >= 0 { e.lhs += eb }
+                if e.rhs >= 0 { e.rhs += eb }
+                if e.third >= 0 { e.third += eb }
+            }
+            if e.args.len() > 0 {
+                let k = e.kind
+                if match k { BlockExpr | LoopExpr | Closure => true, _ => false } {
+                    if sb != 0 {
+                        for j in 0usize..e.args.len() {
+                            if e.args[j] >= 0 { e.args[j] += sb }
+                        }
+                    }
+                } else if eb != 0 {
                     for j in 0usize..e.args.len() {
-                        if e.args[j] >= 0 { e.args[j] += sb }
+                        if e.args[j] >= 0 { e.args[j] += eb }
                     }
                 }
-            } else if eb != 0 {
-                for j in 0usize..e.args.len() {
-                    if e.args[j] >= 0 { e.args[j] += eb }
-                }
             }
-        }
-        if pb != 0 and e.int_val > 0 and match e.kind { IfLetExpr => true, _ => false } {
-            e.int_val += i64(pb)
-        }
-        if e.arms.len() > 0 and (eb != 0 or sb != 0 or pb != 0) {
-            for ai in 0usize..e.arms.len() {
-                if pb != 0 {
-                    for pi in 0usize..e.arms[ai].pats.len() {
-                        for si in 0usize..e.arms[ai].pats[pi].sub_pats.len() {
-                            if e.arms[ai].pats[pi].sub_pats[si] >= 0 {
-                                e.arms[ai].pats[pi].sub_pats[si] += pb
+            if pb != 0 and e.int_val > 0 and match e.kind { IfLetExpr => true, _ => false } {
+                e.int_val += i64(pb)
+            }
+            if e.arms.len() > 0 and (eb != 0 or sb != 0 or pb != 0) {
+                for ai in 0usize..e.arms.len() {
+                    if pb != 0 {
+                        for pi in 0usize..e.arms[ai].pats.len() {
+                            for si in 0usize..e.arms[ai].pats[pi].sub_pats.len() {
+                                if e.arms[ai].pats[pi].sub_pats[si] >= 0 {
+                                    e.arms[ai].pats[pi].sub_pats[si] += pb
+                                }
                             }
                         }
                     }
+                    if eb != 0 {
+                        if e.arms[ai].guard_expr >= 0 { e.arms[ai].guard_expr += eb }
+                        if e.arms[ai].body_expr >= 0 { e.arms[ai].body_expr += eb }
+                    }
+                    if sb != 0 {
+                        for bi in 0usize..e.arms[ai].body_stmts.len() {
+                            if e.arms[ai].body_stmts[bi] >= 0 { e.arms[ai].body_stmts[bi] += sb }
+                        }
+                    }
                 }
-                if eb != 0 {
-                    if e.arms[ai].guard_expr >= 0 { e.arms[ai].guard_expr += eb }
-                    if e.arms[ai].body_expr >= 0 { e.arms[ai].body_expr += eb }
+            }
+        }
+    } else {
+        for i in 0usize..ne {
+            var e = __calxc_borrow_expr(src.exprs, i)
+            e.line += line_off
+            if eb != 0 {
+                if e.lhs >= 0 { e.lhs += eb }
+                if e.rhs >= 0 { e.rhs += eb }
+                if e.third >= 0 { e.third += eb }
+            }
+            if e.args.len() > 0 {
+                let k = e.kind
+                if match k { BlockExpr | LoopExpr | Closure => true, _ => false } {
+                    if sb != 0 {
+                        for j in 0usize..e.args.len() {
+                            if e.args[j] >= 0 { e.args[j] += sb }
+                        }
+                    }
+                } else if eb != 0 {
+                    for j in 0usize..e.args.len() {
+                        if e.args[j] >= 0 { e.args[j] += eb }
+                    }
                 }
-                if sb != 0 {
-                    for bi in 0usize..e.arms[ai].body_stmts.len() {
-                        if e.arms[ai].body_stmts[bi] >= 0 { e.arms[ai].body_stmts[bi] += sb }
+            }
+            if pb != 0 and e.int_val > 0 and match e.kind { IfLetExpr => true, _ => false } {
+                e.int_val += i64(pb)
+            }
+            if e.arms.len() > 0 and (eb != 0 or sb != 0 or pb != 0) {
+                for ai in 0usize..e.arms.len() {
+                    if pb != 0 {
+                        for pi in 0usize..e.arms[ai].pats.len() {
+                            for si in 0usize..e.arms[ai].pats[pi].sub_pats.len() {
+                                if e.arms[ai].pats[pi].sub_pats[si] >= 0 {
+                                    e.arms[ai].pats[pi].sub_pats[si] += pb
+                                }
+                            }
+                        }
+                    }
+                    if eb != 0 {
+                        if e.arms[ai].guard_expr >= 0 { e.arms[ai].guard_expr += eb }
+                        if e.arms[ai].body_expr >= 0 { e.arms[ai].body_expr += eb }
+                    }
+                    if sb != 0 {
+                        for bi in 0usize..e.arms[ai].body_stmts.len() {
+                            if e.arms[ai].body_stmts[bi] >= 0 { e.arms[ai].body_stmts[bi] += sb }
+                        }
                     }
                 }
             }
