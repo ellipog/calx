@@ -4295,14 +4295,15 @@ fn parse_generic_params_ex(p: mut Parser) -> (List<String>, List<String>, List<S
     var in_bound = false
     var bound_start: i64 = 0
     var bound_end: i64 = 0
+    var pd: i32 = 0
     while not at(p, TokKind.Eof) and gd > 0 {
         let before = p.pos
         let gt_before = p.gt_pending
-        if expect_name and gd == 1 and eat(mut p, TokKind.KwConst) {
+        if expect_name and gd == 1 and pd == 0 and eat(mut p, TokKind.KwConst) {
             is_const = true
             continue
         }
-        if expect_name and gd == 1 and at(p, TokKind.Ident) {
+        if expect_name and gd == 1 and pd == 0 and at(p, TokKind.Ident) {
             let tn = bump(mut p)
             let nm = tok_text_intern(mut p, tn)
             tparams.push(nm.copy())
@@ -4315,13 +4316,13 @@ fn parse_generic_params_ex(p: mut Parser) -> (List<String>, List<String>, List<S
             is_const = false
             continue
         }
-        if not expect_name and gd == 1 and not in_bound and eat(mut p, TokKind.Colon) {
+        if not expect_name and gd == 1 and pd == 0 and not in_bound and eat(mut p, TokKind.Colon) {
             in_bound = true
             bound_start = tok_start(p, cur(p))
             bound_end = bound_start
             continue
         }
-        if gd == 1 and at(p, TokKind.Comma) {
+        if gd == 1 and pd == 0 and at(p, TokKind.Comma) {
             if in_bound and tbounds.len() > 0 and bound_end > bound_start {
                 tbounds[tbounds.len() - 1] = trim_ws(p.src[usize.wrap(bound_start)..usize.wrap(bound_end)].copy())
             }
@@ -4331,7 +4332,7 @@ fn parse_generic_params_ex(p: mut Parser) -> (List<String>, List<String>, List<S
             is_const = false
             continue
         }
-        if gd == 1 and in_bound and at(p, TokKind.Eq) {
+        if gd == 1 and pd == 0 and in_bound and at(p, TokKind.Eq) {
             if tbounds.len() > 0 and bound_end > bound_start {
                 tbounds[tbounds.len() - 1] = trim_ws(p.src[usize.wrap(bound_start)..usize.wrap(bound_end)].copy())
             }
@@ -4339,11 +4340,19 @@ fn parse_generic_params_ex(p: mut Parser) -> (List<String>, List<String>, List<S
             skip(mut p)
             continue
         }
-        if at(p, TokKind.Lt) {
+        if at(p, TokKind.LParen) or at(p, TokKind.LBracket) {
+            let tk = bump(mut p)
+            if in_bound { bound_end = tok_start(p, tk) + tok_len(p, tk) }
+            pd += 1
+        } else if at(p, TokKind.RParen) or at(p, TokKind.RBracket) {
+            let tk = bump(mut p)
+            if in_bound { bound_end = tok_start(p, tk) + tok_len(p, tk) }
+            if pd > 0 { pd -= 1 }
+        } else if at(p, TokKind.Lt) {
             let tk = bump(mut p)
             if in_bound { bound_end = tok_start(p, tk) + tok_len(p, tk) }
             gd += 1
-        } else if at_type_gt(p) {
+        } else if (gd > 1 or pd == 0) and at_type_gt(p) {
             if gd == 1 {
                 if in_bound and tbounds.len() > 0 and bound_end > bound_start {
                     tbounds[tbounds.len() - 1] = trim_ws(p.src[usize.wrap(bound_start)..usize.wrap(bound_end)].copy())
@@ -6180,10 +6189,11 @@ fn parse_source_append_impl(pool_in: own AstPool, file_path: own String, src: ow
         }
         if eat(mut p, TokKind.KwImpl) {
             var impl_tparams = __calxc_empty_str_list()
+            var impl_lengths = __calxc_empty_str_list()
             var impl_tbounds = __calxc_empty_str_list()
             if at(p, TokKind.Lt) {
-                let (tp, _, tb) = parse_generic_params_ex(mut p)
-                impl_tparams = tp; impl_tbounds = tb
+                let (tp, tl, tb) = parse_generic_params_ex(mut p)
+                impl_tparams = tp; impl_lengths = tl; impl_tbounds = tb
             }
             let first_ty = parse_type_name(mut p)
             var owner = __calxc_borrow_str_val(first_ty)
@@ -6222,6 +6232,16 @@ fn parse_source_append_impl(pool_in: own AstPool, file_path: own String, src: ow
                         }
                         mfd.type_params = merged
                         mfd.type_bounds = merged_b
+                        if impl_lengths.len() > 0 {
+                            var merged_l: List<String> = []
+                            for li in 0usize..impl_lengths.len() {
+                                merged_l.push(__calxc_borrow_str_val(impl_lengths[li]))
+                            }
+                            for li in 0usize..mfd.lengths.len() {
+                                merged_l.push(__calxc_borrow_str_val(mfd.lengths[li]))
+                            }
+                            mfd.lengths = merged_l
+                        }
                     }
                     p.pool.fns.push(mfd)
                 } else if eat(mut p, TokKind.KwType) {
