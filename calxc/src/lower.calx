@@ -18246,7 +18246,16 @@ fn lower_expr_method_call(lo: mut Lowerer, e: Expr) -> i32 {
                 let ga = extract_generic_args(rname.copy())
                 if ga.len() > 0 { ga[0].copy() } else { String() }
             }
-            let bin_id = emit_cint(mut lo, IrType.I64, 1)
+            let bin_id = if lo.is_lib {
+                let bfi = get_or_emit_lib_bin_id_fn(mut lo)
+                if bfi >= 0 {
+                    lo_emit(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.FnAddr, IrType.Ptr, -1, -1, -1, i64(bfi), 0, 0.0, __calxc_empty_i32_list())
+                } else {
+                    emit_cint(mut lo, IrType.I64, 1)
+                }
+            } else {
+                emit_cint(mut lo, IrType.I64, 1)
+            }
             let sz8 = emit_cint(mut lo, IrType.I64, 8)
             let at_cs = lo_emit(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.ConstStr, IrType.Str, -1, -1, -1, i64(intern_str(mut lo.mod, String("std.memory"))), 0, 0.0, __calxc_empty_i32_list())
             let at_ptr = lo_emit(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.Load, IrType.Ptr, at_cs, -1, -1, 0, 0, 0.0, __calxc_empty_i32_list())
@@ -18325,16 +18334,26 @@ fn lower_expr_method_call(lo: mut Lowerer, e: Expr) -> i32 {
             let ok_c = lo_emit(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.CmpNe, IrType.Bool, h, z, -1, 0, 0, 0.0, __calxc_empty_i32_list())
             let slot = lo_emit(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.Alloca, IrType.Ptr, -1, -1, -1, 8, 0, 0.0, __calxc_empty_i32_list())
             let tb = lo_new_blk(mut lo.cur_fn, lo.cint_active, 0)
+            let tb_g = lo_new_blk(mut lo.cur_fn, lo.cint_active, 0)
+            let tb_d = lo_new_blk(mut lo.cur_fn, lo.cint_active, 0)
             let fb = lo_new_blk(mut lo.cur_fn, lo.cint_active, 0)
             let eb = lo_new_blk(mut lo.cur_fn, lo.cint_active, 0)
             lo_emit_v(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.CondBr, ok_c, -1, -1, i64(tb), i64(fb), __calxc_empty_i32_list())
             lo.cur_blk = tb
+            let bsym_nm = lo_emit(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.ConstStr, IrType.Str, -1, -1, -1, i64(intern_str(mut lo.mod, String("__calx_lib_bin_id"))), 0, 0.0, __calxc_empty_i32_list())
+            let bin_sym = lo_emit(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.DlSym, IrType.Ptr, h, bsym_nm, -1, 0, 0, 0.0, __calxc_empty_i32_list())
+            let has_bs = lo_emit(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.CmpNe, IrType.Bool, bin_sym, z, -1, 0, 0, 0.0, __calxc_empty_i32_list())
+            lo_emit_v(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.CondBr, has_bs, -1, -1, i64(tb_g), i64(tb_d), __calxc_empty_i32_list())
+            lo.cur_blk = tb_g
+            _ = lower_extern_dlsym_call(mut lo, String("cx_globals_opened"), String("void"), [bin_sym])
+            lo_emit_v(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.Br, -1, -1, -1, i64(tb_d), 0, __calxc_empty_i32_list())
+            lo.cur_blk = tb_d
             let c24 = emit_cint(mut lo, IrType.I64, 24)
             let rec = lo_emit(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.HeapAlloc, IrType.Ptr, c24, -1, -1, 0, 0, 0.0, __calxc_empty_i32_list())
             let pv_cp = lo_emit(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.StrCopy, IrType.Str, pv, -1, -1, 0, 0, 0.0, __calxc_empty_i32_list())
             lo_emit_v(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.Store, rec, h, -1, 0, 0, __calxc_empty_i32_list())
             lo_emit_v(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.Store, rec, pv_cp, -1, 8, 0, __calxc_empty_i32_list())
-            lo_emit_v(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.Store, rec, z, -1, 16, 0, __calxc_empty_i32_list())
+            lo_emit_v(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.Store, rec, bin_sym, -1, 16, 0, __calxc_empty_i32_list())
             let okp = lo_emit(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.PairNew, IrType.Ptr, one, rec, -1, 0, 0, 0.0, __calxc_empty_i32_list())
             lo_emit_v(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.Store, slot, okp, -1, 0, 0, __calxc_empty_i32_list())
             lo_emit_v(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.Br, -1, -1, -1, i64(eb), 0, __calxc_empty_i32_list())
@@ -19181,6 +19200,17 @@ fn lower_expr_method_call(lo: mut Lowerer, e: Expr) -> i32 {
     if r_struct == "__Library" {
         if e.text == "close" {
             let h = lo_emit(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.Load, IrType.Ptr, recv, -1, -1, 0, 0, 0.0, __calxc_empty_i32_list())
+            let bin_sym = lo_emit(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.Load, IrType.Ptr, recv, -1, -1, 16, 0, 0.0, __calxc_empty_i32_list())
+            let z = emit_cint(mut lo, IrType.I64, 0)
+            let has_bs = lo_emit(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.CmpNe, IrType.Bool, bin_sym, z, -1, 0, 0, 0.0, __calxc_empty_i32_list())
+            let b_clg = lo_new_blk(mut lo.cur_fn, lo.cint_active, 0)
+            let b_cld = lo_new_blk(mut lo.cur_fn, lo.cint_active, 0)
+            lo_emit_v(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.CondBr, has_bs, -1, -1, i64(b_clg), i64(b_cld), __calxc_empty_i32_list())
+            lo.cur_blk = b_clg
+            lo_emit_v(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.Store, recv, z, -1, 16, 0, __calxc_empty_i32_list())
+            _ = lower_extern_dlsym_call(mut lo, String("cx_globals_closed"), String("void"), [bin_sym])
+            lo_emit_v(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.Br, -1, -1, -1, i64(b_cld), 0, __calxc_empty_i32_list())
+            lo.cur_blk = b_cld
             if has_std_plugin(lo) and lo.pool.fns.len() <= 2048 {
                 let ul_fi = get_or_emit_pl_unload_traces_fn(mut lo)
                 if ul_fi >= 0 { lo_emit_v(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.Call, -1, -1, -1, i64(ul_fi), 0, __calxc_empty_i32_list()) }
@@ -19248,7 +19278,7 @@ fn lower_expr_method_call(lo: mut Lowerer, e: Expr) -> i32 {
             let has_m = lo_emit(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.CmpNe, IrType.Bool, msym, z, -1, 0, 0, 0.0, __calxc_empty_i32_list())
             lo_emit_v(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.CondBr, has_m, -1, -1, i64(b_meta), i64(b_ok), __calxc_empty_i32_list())
             lo.cur_blk = b_meta
-            let got_meta = lo_emit(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.CallIndirect, IrType.Str, msym, -1, -1, 0, 0, 0.0, [z])
+            let got_meta = lo_emit(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.CallIndirect, IrType.Str, msym, -1, -1, 0, 0, 0.0, __calxc_empty_i32_list())
             let want_mv = lo_emit(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.ConstStr, IrType.Str, -1, -1, -1, i64(intern_str(mut lo.mod, want_meta_txt)), 0, 0.0, __calxc_empty_i32_list())
             let m_eq = lo_emit(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.StrEq, IrType.Bool, got_meta, want_mv, -1, 0, 0, 0.0, __calxc_empty_i32_list())
             lo_emit_v(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.CondBr, m_eq, -1, -1, i64(b_ok), i64(b_merr), __calxc_empty_i32_list())
@@ -19263,10 +19293,12 @@ fn lower_expr_method_call(lo: mut Lowerer, e: Expr) -> i32 {
             lo_emit_v(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.Store, slot, merp, -1, 0, 0, __calxc_empty_i32_list())
             lo_emit_v(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.Br, -1, -1, -1, i64(eb), 0, __calxc_empty_i32_list())
             lo.cur_blk = b_ok
-            // main.calx already wraps every non-C --lib export in a closure-ABI trampoline `__calx_lib_cl_<name>(env, args...)`.
-            // Do NOT double-wrap with `thunk_fi`, or arguments shift left by 1!
-            let _unused_thunk_fi = thunk_fi
-            let cl = lo_emit(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.PairNew, IrType.Ptr, sym, z, -1, 0, 0, 0.0, __calxc_empty_i32_list())
+            let thunk_addr = if thunk_fi >= 0 {
+                lo_emit(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.FnAddr, IrType.I64, -1, -1, -1, i64(thunk_fi), 0, 0.0, __calxc_empty_i32_list())
+            } else {
+                sym
+            }
+            let cl = lo_emit(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.PairNew, IrType.Ptr, thunk_addr, sym, -1, 0, 0, 0.0, __calxc_empty_i32_list())
             let okp = lo_emit(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.PairNew, IrType.Ptr, one, cl, -1, 0, 0, 0.0, __calxc_empty_i32_list())
             lo_emit_v(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.Store, slot, okp, -1, 0, 0, __calxc_empty_i32_list())
             lo_emit_v(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.Br, -1, -1, -1, i64(eb), 0, __calxc_empty_i32_list())
