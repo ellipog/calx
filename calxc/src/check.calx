@@ -7176,7 +7176,14 @@ fn expr_diverges(pool: AstPool, eid: i32) -> bool {
     if eid < 0 { return false }
     let e = __calxc_borrow_expr(pool.exprs, usize.wrap(eid))
     match e.kind {
-        Call => return e.text == "panic" or e.text == "exit",
+        Call => return e.text == "panic" or e.text == "exit" or e.text == "todo" or e.text == "unreachable",
+        MethodCall => {
+            if e.text == "exit" and e.lhs >= 0 {
+                let re = __calxc_borrow_expr(pool.exprs, usize.wrap(e.lhs))
+                if re.text == "process" or re.text == "std.process" { return true }
+            }
+            return false
+        },
         BlockExpr => return stmts_diverge(pool, e.args),
         IfExpr | IfLetExpr => return e.third >= 0 and expr_diverges(pool, e.rhs) and expr_diverges(pool, e.third),
         MatchExpr => {
