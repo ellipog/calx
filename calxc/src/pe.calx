@@ -739,7 +739,7 @@ pub fn emit_pe64(img: CodeImage) -> List<u8> {
 
     // 4. Optional Header PE32+ (240 bytes)
     push_u16(mut pe, 0x020B)                  // Magic: PE32+
-    pe.push(1u8); pe.push(0u8)                // LinkerVersion 1.0
+    pe.push(14u8); pe.push(0u8)               // LinkerVersion 14.0
     push_u32(mut pe, text_raw_sz)             // SizeOfCode
     push_u32(mut pe, rdata_raw_sz + pdata_raw_sz) // SizeOfInitializedData
     push_u32(mut pe, data_uninit_sz)          // SizeOfUninitializedData
@@ -754,9 +754,10 @@ pub fn emit_pe64(img: CodeImage) -> List<u8> {
     push_u32(mut pe, 0)                       // Win32VersionValue
     push_u32(mut pe, size_of_image)           // SizeOfImage
     push_u32(mut pe, headers_raw)             // SizeOfHeaders
-    push_u32(mut pe, 0)                       // CheckSum
+    let csum_off: i64 = i64.wrap(pe.len())
+    push_u32(mut pe, 0)                       // CheckSum (patched below)
     push_u16(mut pe, 3)                       // Subsystem: IMAGE_SUBSYSTEM_WINDOWS_CUI (Console)
-    push_u16(mut pe, 0x0100)                  // DllCharacteristics: NX_COMPAT
+    push_u16(mut pe, 0x8100)                  // DllCharacteristics: NX_COMPAT | TERMINAL_SERVER_AWARE
     push_u64(mut pe, 0x1000000)               // SizeOfStackReserve (16 MiB)
     push_u64(mut pe, 0x100000)                // SizeOfStackCommit (1 MiB)
     push_u64(mut pe, 0x100000)                // SizeOfHeapReserve (1 MiB)
@@ -832,6 +833,7 @@ pub fn emit_pe64(img: CodeImage) -> List<u8> {
         __calxc_bytes_append(mut pe, pdata_buf)
         while i64.wrap(pe.len()) < pdata_raw_ptr + pdata_raw_sz { pe.push(0u8) }
     }
+    patch_pe_checksum(mut pe, csum_off)
     if prof_pe {
         let pt4 = unsafe { Instant.now() }
         eprintln("  [prof:pe] rdata+str={pt1.secs_since(pt0) * 1000.0:.1}ms hdr={pt2.secs_since(pt1) * 1000.0:.1}ms copy={pt3.secs_since(pt2) * 1000.0:.1}ms patch+fin={pt4.secs_since(pt3) * 1000.0:.1}ms | fx={img.fixups.len()} strs={n_used_s}")
@@ -1163,7 +1165,7 @@ pub fn emit_pe64_dll(
     // 4. Optional Header PE32+ (240 bytes)
     let entry_rva = if dllmain_off >= 0 { text_rva + dllmain_off } else { 0 }
     push_u16(mut pe, 0x020B)                                   // Magic: PE32+
-    pe.push(1u8); pe.push(0u8)                                 // LinkerVersion 1.0
+    pe.push(14u8); pe.push(0u8)                                // LinkerVersion 14.0
     push_u32(mut pe, text_raw_sz)                              // SizeOfCode
     push_u32(mut pe, rdata_raw_sz + pdata_raw_sz + data_raw_sz + reloc_raw_sz)// SizeOfInitializedData
     push_u32(mut pe, 0)                                        // SizeOfUninitializedData
@@ -1178,7 +1180,8 @@ pub fn emit_pe64_dll(
     push_u32(mut pe, 0)                                        // Win32VersionValue
     push_u32(mut pe, size_of_image)                            // SizeOfImage
     push_u32(mut pe, headers_raw)                              // SizeOfHeaders
-    push_u32(mut pe, 0)                                        // CheckSum
+    let dll_csum_off: i64 = i64.wrap(pe.len())
+    push_u32(mut pe, 0)                                        // CheckSum (patched below)
     push_u16(mut pe, 3)                                        // Subsystem: WINDOWS_CUI
     push_u16(mut pe, 0x0160)                                   // DllCharacteristics: HIGH_ENTROPY_VA | DYNAMIC_BASE | NX_COMPAT
     push_u64(mut pe, 0x1000000)                                // SizeOfStackReserve
@@ -1275,7 +1278,40 @@ pub fn emit_pe64_dll(
     __calxc_bytes_append(mut pe, reloc_buf)
     while i64.wrap(pe.len()) < reloc_raw_ptr + reloc_raw_sz { pe.push(0u8) }
 
+    patch_pe_checksum(mut pe, dll_csum_off)
     return pe
+}
+
+fn patch_pe_checksum(pe: mut List<u8>, csum_off: i64) {
+    // Standard Win32 PE32+ checksum (matching MapFileAndCheckSum / lld-link):
+    // 16-bit ones'-complement carry-folded sum over all 16-bit words (with CheckSum field = 0) + file length.
+    let n = pe.len()
+    patch_u32(mut pe, csum_off, 0)
+    var sum: u64 = 0
+    unsafe {
+        let p = pe.as_ptr()
+        var i: usize = 0
+        let n4 = n & (~3usize)
+        while i < n4 {
+            let w: u64 = u64(p.add(i).cast<u32>().read())
+            sum = sum + (w & 0xFFFFu64) + (w >> 16)
+            i += 4
+        }
+        while i + 1 < n {
+            let lo: u64 = u64(p.add(i).read())
+            let hi: u64 = u64(p.add(i + 1).read())
+            sum = sum + lo + (hi << 8)
+            i += 2
+        }
+        if i < n {
+            sum = sum + u64(p.add(i).read())
+        }
+    }
+    while sum > 0xFFFFu64 {
+        sum = (sum & 0xFFFFu64) + (sum >> 16)
+    }
+    let final_csum: i64 = i64.wrap((sum + u64(n)) & 0xFFFFFFFFu64)
+    patch_u32(mut pe, csum_off, final_csum)
 }
 
 // --- COFF Archive (.lib) Helpers ---
