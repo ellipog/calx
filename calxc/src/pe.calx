@@ -167,7 +167,146 @@ fn kernel32_imports() -> List<String> {
         String("CreateEventA"),            // 42
         String("SetEvent"),                // 43
         String("ResetEvent"),              // 44
+        String("GetCommandLineW"),         // 45
+        String("WideCharToMultiByte"),     // 46
     ]
+}
+
+fn push_len_str_u8(b: mut List<u8>, s: String) {
+    let n = if s.len() > 250 { 250usize } else { s.len() }
+    b.push(u8.wrap(n))
+    for i in 0usize..n { b.push(s.byte_at(i)) }
+}
+
+fn split_cv_tag(raw: String) -> (String, String) {
+    for i in 0usize..raw.len() {
+        if raw.byte_at(i) == b'|' {
+            return (raw[0..i].copy(), raw[(i + 1)..raw.len()].copy())
+        }
+    }
+    return (String(""), raw.copy())
+}
+
+fn build_nb09_cv(text_vsize: i64, sym_names: List<String>, sym_begs: List<i64>, sym_ends: List<i64>, sym_files: List<String>) -> List<u8> {
+    // 1. sstModule (0x0120, iMod=1)
+    var mod_b: List<u8> = []
+    push_u16(mut mod_b, 0); push_u16(mut mod_b, 0); push_u16(mut mod_b, 1)
+    mod_b.push(b'C'); mod_b.push(b'V')
+    push_u16(mut mod_b, 1); push_u16(mut mod_b, 0); push_u32(mut mod_b, 0); push_u32(mut mod_b, text_vsize)
+    push_len_str_u8(mut mod_b, String("app.calx"))
+    while (mod_b.len() & 3) != 0 { mod_b.push(0u8) }
+
+    // 2. Group ranges by unique .calx file for sstSrcModule (0x0127, iMod=1)
+    var file_list: List<String> = []
+    var file_ranges_beg: List<List<i64>> = []
+    var file_ranges_end: List<List<i64>> = []
+    var all_beg: List<i64> = []
+    var all_end: List<i64> = []
+    for i in 0usize..sym_names.len() {
+        let fnm = sym_files[i].copy()
+        let beg = sym_begs[i]
+        let end = sym_ends[i]
+        if fnm.len() == 0 or end <= beg { continue }
+        var fidx: i64 = -1
+        for fi in 0usize..file_list.len() {
+            if file_list[fi] == fnm { fidx = i64.wrap(fi); break }
+        }
+        if fidx < 0 {
+            fidx = i64.wrap(file_list.len())
+            file_list.push(fnm.copy())
+            file_ranges_beg.push([])
+            file_ranges_end.push([])
+        }
+        let fu = usize.wrap(fidx)
+        file_ranges_beg[fu].push(beg)
+        file_ranges_end[fu].push(end - 1)
+        all_beg.push(beg)
+        all_end.push(end - 1)
+    }
+    var src_b: List<u8> = []
+    let n_files = i64.wrap(file_list.len())
+    let n_segs = i64.wrap(all_beg.len())
+    if n_files > 0 and n_segs > 0 {
+        push_u16(mut src_b, n_files)
+        push_u16(mut src_b, n_segs)
+        let base_sf_pos = i64.wrap(src_b.len())
+        push_zeros(mut src_b, n_files * 4)
+        for si in 0usize..all_beg.len() {
+            push_u32(mut src_b, all_beg[si])
+            push_u32(mut src_b, all_end[si])
+        }
+        for _ in 0usize..all_beg.len() { push_u16(mut src_b, 1) }
+        while (src_b.len() & 3) != 0 { src_b.push(0u8) }
+        for fi in 0usize..file_list.len() {
+            let sf_off = i64.wrap(src_b.len())
+            patch_u32(mut src_b, base_sf_pos + i64.wrap(fi) * 4, sf_off)
+            let rb = file_ranges_beg[fi].copy()
+            let re = file_ranges_end[fi].copy()
+            let c_fseg = i64.wrap(rb.len())
+            push_u16(mut src_b, c_fseg)
+            push_u16(mut src_b, 0)
+            let base_ln_pos = i64.wrap(src_b.len())
+            push_zeros(mut src_b, c_fseg * 4)
+            for ri in 0usize..rb.len() {
+                push_u32(mut src_b, rb[ri])
+                push_u32(mut src_b, re[ri])
+            }
+            push_len_str_u8(mut src_b, file_list[fi].copy())
+            while (src_b.len() & 3) != 0 { src_b.push(0u8) }
+            for ri in 0usize..rb.len() {
+                let ln_off = i64.wrap(src_b.len())
+                patch_u32(mut src_b, base_ln_pos + i64.wrap(ri) * 4, ln_off)
+                push_u16(mut src_b, 1)  // Seg = 1 (.text)
+                push_u16(mut src_b, 1)  // cPair = 1
+                push_u32(mut src_b, rb[ri])
+                push_u16(mut src_b, 1)  // line 1
+                push_u16(mut src_b, 0)  // pad
+            }
+        }
+    }
+
+    // 3. sstGlobalPub (0x012A, iMod=0xFFFF) with S_PUB32 (0x0203)
+    var pub_syms: List<u8> = []
+    for i in 0usize..sym_names.len() {
+        let nm = sym_names[i].copy()
+        if nm.len() == 0 { continue }
+        let nlen = if nm.len() > 250 { 250usize } else { nm.len() }
+        var rlen: i64 = 11i64 + i64.wrap(nlen)
+        var pad: i64 = 0
+        while ((rlen + 2) & 3) != 0 { rlen += 1; pad += 1 }
+        push_u16(mut pub_syms, rlen)
+        push_u16(mut pub_syms, 0x0203) // S_PUB32
+        push_u32(mut pub_syms, sym_begs[i])
+        push_u16(mut pub_syms, 1)      // seg = 1
+        push_u16(mut pub_syms, 0)      // typind = 0
+        push_len_str_u8(mut pub_syms, nm.copy())
+        push_zeros(mut pub_syms, pad)
+    }
+    var gpub_b: List<u8> = []
+    push_u16(mut gpub_b, 0); push_u16(mut gpub_b, 0)
+    push_u32(mut gpub_b, i64.wrap(pub_syms.len()))
+    push_u32(mut gpub_b, 0); push_u32(mut gpub_b, 0)
+    __calxc_bytes_append(mut gpub_b, pub_syms)
+
+    // Assemble NB09 container
+    let has_src = src_b.len() > 0
+    let c_dir: i64 = if has_src { 3 } else { 2 }
+    var cv: List<u8> = []
+    cv.push(b'N'); cv.push(b'B'); cv.push(b'0'); cv.push(b'9')
+    push_u32(mut cv, 8) // lfoDir
+    push_u16(mut cv, 16); push_u16(mut cv, 12); push_u32(mut cv, c_dir); push_u32(mut cv, 0); push_u32(mut cv, 0)
+    var cur_o: i64 = 8 + 16 + c_dir * 12
+    push_u16(mut cv, 0x0120); push_u16(mut cv, 1); push_u32(mut cv, cur_o); push_u32(mut cv, i64.wrap(mod_b.len()))
+    cur_o += i64.wrap(mod_b.len())
+    if has_src {
+        push_u16(mut cv, 0x0127); push_u16(mut cv, 1); push_u32(mut cv, cur_o); push_u32(mut cv, i64.wrap(src_b.len()))
+        cur_o += i64.wrap(src_b.len())
+    }
+    push_u16(mut cv, 0x012A); push_u16(mut cv, 0xFFFF); push_u32(mut cv, cur_o); push_u32(mut cv, i64.wrap(gpub_b.len()))
+    __calxc_bytes_append(mut cv, mod_b)
+    if has_src { __calxc_bytes_append(mut cv, src_b) }
+    __calxc_bytes_append(mut cv, gpub_b)
+    return cv
 }
 
 // --- PE32+ Console Executable Emitter (.exe) ---
@@ -252,17 +391,13 @@ fn pack_pe_strings(
         let base_h = cur_off
         str_rvas[i] = rdata_rva + i64.wrap(base_h)
         ht_idx[slot] = i32.wrap(i)
-        cur_off = base_h + 9 + slen
+        cur_off = base_h + 5 + slen
         let sv = i64.wrap(slen)
         rdata[base_h] = u8.wrap(sv)
         rdata[base_h + 1] = u8.wrap(sv >> 8)
         rdata[base_h + 2] = u8.wrap(sv >> 16)
         rdata[base_h + 3] = u8.wrap(sv >> 24)
-        rdata[base_h + 4] = u8.wrap(sv >> 32)
-        rdata[base_h + 5] = u8.wrap(sv >> 40)
-        rdata[base_h + 6] = u8.wrap(sv >> 48)
-        rdata[base_h + 7] = u8.wrap(sv >> 56)
-        copy_str_into(mut rdata, base_h + 8, strings[i])
+        copy_str_into(mut rdata, base_h + 4, strings[i])
     }
     return cur_off
 }
@@ -296,7 +431,9 @@ pub fn emit_pe64(img: CodeImage) -> List<u8> {
     let sec_align: i64 = 0x1000
     let file_align: i64 = 0x200
     let image_base: i64 = 0x140000000
-    let headers_raw: i64 = 0x200
+    let pd_idx: usize = 153
+    let has_pdata = img.rt_offs.len() > pd_idx + 1 and img.rt_offs[pd_idx] == 0x50444154
+    let headers_raw: i64 = if has_pdata { 0x400 } else { 0x200 }
 
     // Section 1: .text
     let text_rva: i64 = 0x1000
@@ -330,7 +467,7 @@ pub fn emit_pe64(img: CodeImage) -> List<u8> {
     for i in 0usize..img.strings.len() {
         if str_used[i] {
             n_used_s += 1
-            total_str_bytes += img.strings[i].len() + 9
+            total_str_bytes += img.strings[i].len() + 5
         }
     }
     est_rdata += total_str_bytes
@@ -400,18 +537,26 @@ pub fn emit_pe64(img: CodeImage) -> List<u8> {
     unsafe { rdata.set_len(final_rdata_len) }
     let pt1 = if prof_pe { unsafe { Instant.now() } } else { pt0 }
 
-    // Optional Win64 .pdata unwind table + PE Export Directory (emitted ONLY for `std.stacks` binaries!)
-    let has_pdata = img.rt_offs.len() > 130 and img.rt_offs[129] == 0x50444154
+    // Optional Win64 .pdata unwind table + PE Export Directory + NB09 CodeView (emitted ONLY for `std.stacks` binaries!)
     var pdata_buf: List<u8> = []
     var edt_rva: i64 = 0
     var edt_size: i64 = 0
+    var dbg_rva: i64 = 0
+    var dbg_size: i64 = 0
+    var dbg_dir_off_in_rdata: i64 = -1
+    var cv_off_in_rdata: i64 = -1
+    var cv_len: i64 = 0
     if has_pdata {
-        let n_pd = usize.wrap(img.rt_offs[130])
+        let n_pd = usize.wrap(img.rt_offs[pd_idx + 1])
         var uw_keys: List<i64> = []
         var uw_rvas: List<i64> = []
         var pd_exps: List<PeExport> = []
+        var cv_names: List<String> = []
+        var cv_begs: List<i64> = []
+        var cv_ends: List<i64> = []
+        var cv_files: List<String> = []
         for pi in 0usize..n_pd {
-            let base_i = 131 + pi * 4
+            let base_i = pd_idx + 2 + pi * 4
             let f_beg = img.rt_offs[base_i]
             let f_end = img.rt_offs[base_i + 1]
             let ukey = img.rt_offs[base_i + 2]
@@ -454,10 +599,17 @@ pub fn emit_pe64(img: CodeImage) -> List<u8> {
             push_u32(mut pdata_buf, text_rva + f_end)
             push_u32(mut pdata_buf, uw_rva)
             if nsid < img.strings.len() and img.strings[nsid].len() > 0 {
-                pd_exps.push(PeExport { name: img.strings[nsid].copy(), code_off: f_beg })
+                let (cv_f, cv_s) = split_cv_tag(img.strings[nsid].copy())
+                if cv_s.len() > 0 {
+                    pd_exps.push(PeExport { name: cv_s.copy(), code_off: f_beg })
+                    cv_names.push(cv_s)
+                    cv_begs.push(f_beg)
+                    cv_ends.push(f_end)
+                    cv_files.push(cv_f)
+                }
             }
         }
-        // Emit Export Directory Table in .rdata so dbghelp.dll SymFromAddrW resolves function names!
+        // Emit Export Directory Table in .rdata
         let sorted_exps = sort_pe_exports(pd_exps)
         let n_exp = i64.wrap(sorted_exps.len())
         if n_exp > 0 {
@@ -487,11 +639,29 @@ pub fn emit_pe64(img: CodeImage) -> List<u8> {
             patch_u32(mut rdata, edt_off + 32, rdata_rva + enpt_off)
             patch_u32(mut rdata, edt_off + 36, rdata_rva + eot_off)
         }
+        // Emit IMAGE_DEBUG_DIRECTORY (28B) + NB09 CodeView directly inside .rdata (safe against .rsrc append!)
+        if cv_names.len() > 0 {
+            let cv_buf = build_nb09_cv(text_vsize, cv_names, cv_begs, cv_ends, cv_files)
+            while (rdata.len() & 3) != 0 { rdata.push(0u8) }
+            dbg_dir_off_in_rdata = i64.wrap(rdata.len())
+            dbg_rva = rdata_rva + dbg_dir_off_in_rdata
+            dbg_size = 28
+            push_zeros(mut rdata, 28)
+            cv_off_in_rdata = i64.wrap(rdata.len())
+            cv_len = i64.wrap(cv_buf.len())
+            __calxc_bytes_append(mut rdata, cv_buf)
+        }
     }
 
     let rdata_vsize: i64 = i64.wrap(rdata.len())
     let rdata_raw_sz: i64 = align_up(if rdata_vsize > 0 { rdata_vsize } else { 1 }, file_align)
     let rdata_raw_ptr: i64 = text_raw_ptr + text_raw_sz
+    if dbg_dir_off_in_rdata >= 0 {
+        patch_u32(mut rdata, dbg_dir_off_in_rdata + 12, 2) // IMAGE_DEBUG_TYPE_CODEVIEW
+        patch_u32(mut rdata, dbg_dir_off_in_rdata + 16, cv_len)
+        patch_u32(mut rdata, dbg_dir_off_in_rdata + 20, rdata_rva + cv_off_in_rdata)
+        patch_u32(mut rdata, dbg_dir_off_in_rdata + 24, rdata_raw_ptr + cv_off_in_rdata)
+    }
 
     // Optional Section 3: .pdata (Win64 RUNTIME_FUNCTION array)
     let pdata_rva: i64 = align_up(rdata_rva + (if rdata_vsize > 0 { rdata_vsize } else { 1 }), sec_align)
@@ -565,7 +735,10 @@ pub fn emit_pe64(img: CodeImage) -> List<u8> {
     push_u32(mut pe, 0); push_u32(mut pe, 0)                          // 2: Resource
     push_u32(mut pe, if has_pdata { pdata_rva } else { 0 })           // 3: Exception (.pdata)
     push_u32(mut pe, if has_pdata { pdata_vsize } else { 0 })
-    for _ in 4..12 { push_u32(mut pe, 0); push_u32(mut pe, 0) }
+    push_u32(mut pe, 0); push_u32(mut pe, 0)                          // 4: Security
+    push_u32(mut pe, 0); push_u32(mut pe, 0)                          // 5: BaseReloc
+    push_u32(mut pe, dbg_rva); push_u32(mut pe, dbg_size)             // 6: Debug (CodeView NB09)
+    for _ in 7..12 { push_u32(mut pe, 0); push_u32(mut pe, 0) }
     push_u32(mut pe, rdata_rva + iat_off); push_u32(mut pe, iat_size) // 12: IAT
     for _ in 13..16 { push_u32(mut pe, 0); push_u32(mut pe, 0) }
 
@@ -764,7 +937,7 @@ pub fn emit_pe64_dll(
         while (rdata.len() & 7) != 0 { rdata.push(0u8) }
         str_rvas.push(rdata_rva + i64.wrap(rdata.len()))
         let s = img.strings[i].copy()
-        push_u64(mut rdata, i64.wrap(s.len()))
+        push_u32(mut rdata, i64.wrap(s.len()))
         push_ascii(mut rdata, s.copy())
         rdata.push(0u8)
     }
@@ -1229,7 +1402,7 @@ pub fn emit_coff_staticlib(
         while (rdata.len() & 7) != 0 { rdata.push(0u8) }
         str_offs.push(i64.wrap(rdata.len()))
         let s = img.strings[i].copy()
-        push_u64(mut rdata, i64.wrap(s.len()))
+        push_u32(mut rdata, i64.wrap(s.len()))
         push_ascii(mut rdata, s.copy())
         rdata.push(0u8)
     }
