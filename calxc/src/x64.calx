@@ -21659,16 +21659,16 @@ pub fn compile_x64_with_cdll(m: mut IrModule, os: TargetOs, c_dll_name: String, 
             if str_io_err < 0 and m.strings[si] == "io error" { str_io_err = i32.wrap(si) }
         } else if sl == 10 {
             if str_bcrypt < 0 and m.strings[si] == "bcrypt.dll" { str_bcrypt = i32.wrap(si) }
-            else if is_win and not is_calxc_self and not has_cx_par_rt and m.strings[si] == "cx_bz2_run" { has_cx_par_rt = true }
+            else if is_win and not is_calxc_self and not has_cx_par_rt and m.strings[si].starts_with("cx_b") and m.strings[si].ends_with("z2_run") { has_cx_par_rt = true }
         } else if sl == 11 {
             if str_rt_dll < 0 and m.strings[si] == "calx_rt.dll" { str_rt_dll = i32.wrap(si) }
             else if is_win and not is_calxc_self and not has_cx_threads and m.strings[si] == "cx_parallel" { has_cx_threads = true; has_cx_par_rt = true }
         } else if sl == 12 {
-            if is_win and not is_calxc_self and not has_cx_par_rt and (m.strings[si] == "cx_xze_start" or m.strings[si] == "cx_xz_blocks") { has_cx_par_rt = true }
+            if is_win and not is_calxc_self and not has_cx_par_rt and m.strings[si].starts_with("cx_x") and (m.strings[si].ends_with("ze_start") or m.strings[si].ends_with("z_blocks")) { has_cx_par_rt = true }
         } else if sl == 13 {
-            if is_win and not is_calxc_self and not has_cx_par_rt and (m.strings[si] == "cx_xze_blocks" or m.strings[si] == "cx_zstd_frame") { has_cx_par_rt = true }
+            if is_win and not is_calxc_self and not has_cx_par_rt and ((m.strings[si].starts_with("cx_x") and m.strings[si].ends_with("ze_blocks")) or (m.strings[si].starts_with("cx_z") and m.strings[si].ends_with("std_frame"))) { has_cx_par_rt = true }
         } else if sl == 14 {
-            if is_win and not is_calxc_self and not has_cx_par_rt and (m.strings[si] == "cx_parallel_on" or m.strings[si] == "cx_zstd_blocks") { has_cx_threads = true; has_cx_par_rt = true }
+            if is_win and not is_calxc_self and not has_cx_par_rt and (m.strings[si] == "cx_parallel_on" or (m.strings[si].starts_with("cx_z") and m.strings[si].ends_with("std_blocks"))) { has_cx_threads = true; has_cx_par_rt = true }
         } else if sl == 15 {
             if str_bcrypt_fn < 0 and m.strings[si] == "BCryptGenRandom" { str_bcrypt_fn = i32.wrap(si) }
             else if is_win and not is_calxc_self and not has_cx_threads and m.strings[si] == "cx_thread_spawn" { has_cx_threads = true }
