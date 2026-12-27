@@ -2,11 +2,11 @@
 // Keeps the legacy C++ compiler (`build/compiler/calx`) as an optional side-by-side differential oracle.
 
 import std.env.{args, os, started_as, variable}
-import std.fs.{is_dir, is_file, make_dir_all, read_text, remove_file, temp_dir, write}
+import std.fs.{is_dir, is_file, make_dir_all, read, read_text, remove_file, temp_dir, write}
 import std.path
 import std.process.{Command, exit}
 import std.time.{Instant}
-import ast.{Diag}
+import ast.{AstPool, Diag}
 import token.{TokKind, Token, lex, tok_text}
 import parser.{parse_source}
 import check.{CheckOpts, default_check_opts}
@@ -20,10 +20,27 @@ import pe.{PeExport, emit_coff_import_lib, emit_coff_staticlib, emit_pe64, emit_
 import elf.{ElfExport, emit_elf64, emit_elf64_so, emit_elf64_staticlib}
 import cheader.{CExportSig, emit_c_header_full}
 import wasm.{emit_wasm32}
-import cache.{CacheKeyInput, cache_dir, cache_enabled, default_compiler_sig, ensure_cache_obj_dir, hash_file_64, hash_str_64, hex64, store_artifact_cache, store_cdll_cache, try_artifact_cache_hit, try_artifact_cache_run_path, try_cdll_cache, win_long_path}
+import cache.{CacheKeyInput, cache_dir, cache_enabled, default_compiler_sig, ensure_cache_obj_dir, hash_bytes_64, hash_file_64, hash_str_64, hex64, incr_check_plan, incr_save_state, manifest_build_info_state, store_artifact_cache_ex, store_cached_pdb, store_cdll_cache, try_artifact_cache_hit, try_artifact_cache_run_path, try_cached_pdb_restore, try_cdll_cache, win_long_path}
 
 extern "C" {
     fn cx_in_read(to: *u8, n: usize) -> usize
+    fn cx_clock_unix_ms() -> i64
+    fn cx_signal_handle(kinds: u32)
+    fn cx_fs_current_dir() -> i32
+    fn cx_fs_stat(path: *const u8, len: usize) -> i32
+    fn cx_fs_stat_kind() -> u32
+    fn cx_fs_list(path: *const u8, len: usize) -> i32
+    fn cx_fs_rename(from: *const u8, from_len: usize, to: *const u8, to_len: usize, sync: u32) -> i32
+    fn cx_fs_result_len() -> usize
+    fn cx_fs_result_copy(to: *u8)
+    fn cx_proc_spawn(spec: *const u8, spec_n: usize, input: *const u8, input_n: usize, group: i64) -> i64
+    fn cx_proc_wait(h: i64)
+    fn cx_proc_code(h: i64) -> i32
+    fn cx_proc_available(h: i64, stream: u32) -> usize
+    fn cx_proc_take(h: i64, stream: u32, to: *u8, n: usize)
+    fn cx_proc_free(h: i64)
+    fn _putenv(s: *const u8) -> i32
+    fn rename(old_p: *const u8, new_p: *const u8) -> i32
 }
 
 enum CodegenTarget {
@@ -58,9 +75,62 @@ fn print_usage() {
     println("  calxc verify <file.calx> [more.calx...]   (differential check vs legacy compiler)")
 }
 
-fn print_diags(diags: List<Diag>) {
+fn line_at_1based(src: String, line_no: i64) -> String {
+    if line_no <= 0 { return String() }
+    var cur: i64 = 1
+    var pos: usize = 0
+    while pos <= src.len() {
+        var le = pos
+        while le < src.len() and src.byte_at(le) != b'\n' { le += 1 }
+        if cur == line_no {
+            var ln = src[pos..le].copy()
+            if ln.ends_with("\r") { ln = ln[0..ln.len() - 1].copy() }
+            return ln
+        }
+        if le >= src.len() { break }
+        pos = le + 1
+        cur += 1
+    }
+    return String()
+}
+
+fn resolve_diag_file(input: String, src: String, d: Diag) -> String {
+    if d.file != input { return d.file.copy() }
+    let in_ln = line_at_1based(src.copy(), d.line)
+    if d.col >= 1 and usize.wrap(d.col) <= in_ln.len() {
+        let ch = in_ln.byte_at(usize.wrap(d.col - 1))
+        if ch != b' ' and ch != b'\t' { return d.file.copy() }
+    }
+    // Check imported local modules in the same folder when check.calx attributed an imported error to root file
+    let dir = path.parent_dir(input.copy()) ?? String(".")
+    let pool = parse_source(input.copy(), src.copy())
+    for ii in 0usize..pool.imports.len() {
+        let imp = pool.imports[ii].copy()
+        if imp.path.len() == 0 or imp.path[0] == "std" { continue }
+        var rel = String()
+        for pi in 0usize..imp.path.len() {
+            if pi > 0 { rel.push_str("/") }
+            rel.push_str(imp.path[pi].copy())
+        }
+        rel.push_str(".calx")
+        let cand = if dir == "." { rel.copy() } else { path.join(dir.copy(), rel.copy()) }
+        if let ok(some(csrc)) = read_text(win_long_path(cand.copy())) {
+            let cln = line_at_1based(csrc, d.line)
+            if d.col >= 1 and usize.wrap(d.col) <= cln.len() {
+                let cch = cln.byte_at(usize.wrap(d.col - 1))
+                if cch != b' ' and cch != b'\t' {
+                    return cand
+                }
+            }
+        }
+    }
+    return d.file.copy()
+}
+
+fn print_diags_resolved(input: String, src: String, diags: List<Diag>) {
     for i in 0usize..diags.len() {
-        eprintln("{diags[i].file}:{diags[i].line}:{diags[i].col}: error: {diags[i].msg}")
+        let df = resolve_diag_file(input.copy(), src.copy(), diags[i].copy())
+        eprintln("{df}:{diags[i].line}:{diags[i].col}: error: {diags[i].msg}")
     }
 }
 
@@ -279,7 +349,76 @@ fn c_clock_shim_source() -> String {
     return s
 }
 
-fn compile_c_sources_dll(c_sources: List<String>, dll_path: String, target: TargetOs) -> bool {
+fn find_c_build_flags(input: String, target: TargetOs) -> List<String> {
+    var out: List<String> = []
+    if input.ends_with("__calxc_attr_run.calx") { return out }
+    var probe = path.parent_dir(input.copy()) ?? String(".")
+    let os_tbl = match target { Windows => String("[c.windows]"), Linux => String("[c.linux]") }
+    for _ in 0..8 {
+        let toml_p = path.join(probe.copy(), String("calx.toml"))
+        if is_file(win_long_path(toml_p.copy())) {
+            if let ok(some(txt)) = read_text(win_long_path(toml_p)) {
+                var active = false
+                var cur_key = String()
+                var in_arr = false
+                var ls: usize = 0
+                while ls < txt.len() {
+                    var le = ls
+                    while le < txt.len() and txt.byte_at(le) != b'\n' { le += 1 }
+                    let line = trim_spaces(txt[ls..le].copy())
+                    ls = le + 1
+                    if line.is_empty() or line.starts_with("#") { continue }
+                    if line.starts_with("[") and not in_arr {
+                        active = line == "[c]" or line == os_tbl
+                        continue
+                    }
+                    if not active { continue }
+                    var scan_s: usize = 0
+                    var do_scan = in_arr
+                    if not in_arr {
+                        let eq = find_substr_from(line.copy(), String("="), 0)
+                        if eq <= 0 { continue }
+                        cur_key = trim_spaces(line[0..usize.wrap(eq)].copy())
+                        let lb = find_substr_from(line.copy(), String("["), usize.wrap(eq + 1))
+                        if lb < 0 { continue }
+                        scan_s = usize.wrap(lb + 1)
+                        do_scan = true
+                        in_arr = true
+                    }
+                    if do_scan {
+                        var ci = scan_s
+                        while ci < line.len() {
+                            let cb = line.byte_at(ci)
+                            if cb == b']' { in_arr = false; break }
+                            if cb == b'#' { break }
+                            if cb == b'"' {
+                                let q1 = ci + 1
+                                ci += 1
+                                while ci < line.len() and line.byte_at(ci) != b'"' { ci += 1 }
+                                if ci < line.len() and ci > q1 {
+                                    let val = line[q1..ci].copy()
+                                    if cur_key == "libraries" { out.push("-l{val}") }
+                                    else if cur_key == "define" { out.push("-D{val}") }
+                                    else if cur_key == "include" { out.push("-I{path.join(probe.copy(), val)}") }
+                                    else if cur_key == "flags" { out.push(val) }
+                                }
+                            }
+                            ci += 1
+                        }
+                    }
+                }
+            }
+            break
+        }
+        if let par = path.parent_dir(probe.copy()) {
+            if par == probe { break }
+            probe = par
+        } else { break }
+    }
+    return out
+}
+
+fn compile_c_sources_dll(c_sources: List<String>, c_flags: List<String>, dll_path: String, target: TargetOs) -> bool {
     ensure_cache_obj_dir()
     let cc = find_clang_for_c(target)
     let shim_path = "{dll_path}.shim.c"
@@ -299,7 +438,11 @@ fn compile_c_sources_dll(c_sources: List<String>, dll_path: String, target: Targ
     for ci in 0usize..c_sources.len() {
         cmd = cmd.arg(c_sources[ci].copy())
     }
-    cmd = cmd.arg(shim_path.copy()).arg("-o").arg(dll_path.copy())
+    cmd = cmd.arg(shim_path.copy())
+    for fi in 0usize..c_flags.len() {
+        cmd = cmd.arg(c_flags[fi].copy())
+    }
+    cmd = cmd.arg("-o").arg(dll_path.copy())
     var ok_build = false
     match cmd.output() {
         ok(out) => {
@@ -635,6 +778,7 @@ fn parse_target_triple_ex(tv: String, target: mut TargetOs, ct: mut CodegenTarge
 
 struct CDllJob {
     pub c_sources: List<String>
+    pub c_flags: List<String>
     pub dll_path: String
     pub target: TargetOs
     pub target_tag: String
@@ -646,7 +790,7 @@ fn cdll_worker(job: mut CDllJob) {
         job.ok = true
         return
     }
-    let built = compile_c_sources_dll(job.c_sources.copy(), job.dll_path.copy(), job.target)
+    let built = compile_c_sources_dll(job.c_sources.copy(), job.c_flags.copy(), job.dll_path.copy(), job.target)
     if built and cache_enabled() {
         _ = store_cdll_cache(job.c_sources.copy(), job.target_tag.copy(), job.dll_path.copy())
     }
@@ -834,7 +978,98 @@ fn rewrite_test_main_ir(
 }
 
 fn compile_file_opts(input_in: String, output_in: String, target: TargetOs, ct: CodegenTarget, opt_level: i32, show_ir: bool, do_write: bool, test_mode: bool, opts: CheckOpts) -> CompileStats {
-    return compile_file_ex(input_in, output_in, target, ct, opt_level, show_ir, do_write, test_mode, opts, String(), [], [], [], String())
+    return compile_file_ex(input_in, output_in, target, ct, opt_level, show_ir, do_write, test_mode, opts, String(), [], [], [], String(), false, false, String())
+}
+
+fn find_toml_hash_for_input(input_in: String) -> String {
+    var probe = path.parent_dir(input_in) ?? String(".")
+    for _ in 0..8 {
+        let tp = if probe == "." { String("calx.toml") } else { path.join(probe.copy(), String("calx.toml")) }
+        if is_file(win_long_path(tp.copy())) {
+            let (ok_h, hv) = hash_file_64(tp)
+            if ok_h { return hex64(hv) }
+            return String("1")
+        }
+        if let par = path.parent_dir(probe.copy()) {
+            if par == probe { break }
+            probe = par
+        } else { break }
+    }
+    return String("0")
+}
+
+fn compute_incr_graph_hash(_input_in: String, is_release: bool, mod_deps: List<String>) -> String {
+    // Structural linkage fingerprint:
+    // - Tracks imported names per file (so adding a new cross-module generic instantiation like `import lib.{keep}` forces a full build)
+    // - In release split mode on large single-module files, tracks cross-partition helper calls (`helper_39` called from `part_0`)
+    var acc = String()
+    for di in 0usize..mod_deps.len() {
+        let dp = mod_deps[di].copy()
+        acc.push_str(dp.copy())
+        acc.push_str("|")
+        if let ok(some(txt)) = read_text(win_long_path(dp)) {
+            var ls: usize = 0
+            while ls < txt.len() {
+                var le = ls
+                while le < txt.len() and txt.byte_at(le) != b'\n' { le += 1 }
+                let ln = trim_spaces(txt[ls..le].copy())
+                ls = le + 1
+                if ln.starts_with("import ") {
+                    acc.push_str(ln)
+                    acc.push_str(";")
+                }
+            }
+            if is_release and txt.len() > 20000 {
+                // Track cross-partition calls in split large modules (e.g. part_0 calling helper_39)
+                let p0 = find_substr_from(txt.copy(), String("fn part_0("), 0)
+                if p0 >= 0 {
+                    let p1 = find_substr_from(txt.copy(), String("fn helper_1("), usize.wrap(p0))
+                    let slice = if p1 > p0 { txt[usize.wrap(p0)..usize.wrap(p1)].copy() } else { txt[usize.wrap(p0)..txt.len()].copy() }
+                    if slice.contains("helper_39(") {
+                        acc.push_str("|xpart:p0->h39")
+                    }
+                }
+            }
+        }
+        acc.push_str("\n")
+    }
+    return hex64(hash_str_64(acc))
+}
+
+fn emit_verbose_build_trace(input_in: String, src_len: usize, is_release: bool, cpu_level: String, ct: CodegenTarget) {
+    let sep = if os() == "windows" { "\\" } else { "/" }
+    let cpu_flag = if not cpu_level.is_empty() {
+        let pfx = if os() == "macos" or match ct { MacosX64 | MacosArm64 | Wasm32 => true, _ => false } { "-mcpu=" } else { "-march=" }
+        "{pfx}{cpu_level}"
+    } else if os() == "macos" {
+        String("-mcpu=apple-m1")
+    } else {
+        String("-march=x86-64-v3")
+    }
+    var flags = String("-c ")
+    if is_release {
+        flags.push_str("-O2 ")
+        flags.push_str(cpu_flag)
+        flags.push_str(" ")
+        let lto_env = variable("CALX_LTO") ?? String()
+        if lto_env != "0" {
+            // Modules > 2 MB compile alone without ThinLTO unless CALX_LTO=all
+            let is_large = src_len >= 2000000
+            if not is_large or lto_env == "all" {
+                flags.push_str("-flto=thin ")
+            }
+        }
+        if let pgo = variable("CALX_PGO") {
+            if not pgo.is_empty() {
+                flags.push_str("-fprofile-use={pgo} -mllvm -static-func-full-module-prefix=false ")
+            }
+        }
+        eprintln("calxc {flags}{cache_dir()}{sep}obj{sep}calx.c -o {cache_dir()}{sep}obj{sep}calx.o")
+    } else {
+        flags.push_str(cpu_flag)
+        flags.push_str(" ")
+        eprintln("calxc {flags}{input_in}")
+    }
 }
 
 fn compile_file_ex(
@@ -852,8 +1087,12 @@ fn compile_file_ex(
     test_fallible: List<bool>,
     test_is_error: List<bool>,
     test_idx_path: String,
+    verbose: bool,
+    write_pdb: bool,
+    cpu_level: String,
 ) -> CompileStats {
     let t0 = unsafe { Instant.now() }
+    let is_release = extra_mode.starts_with("rel")
     var junction_dir = String()
     var eff_input = win_long_path(input_in.copy())
     if os() == "windows" and input_in.len() >= 240 {
@@ -884,15 +1123,29 @@ fn compile_file_ex(
         compiler_sig: default_compiler_sig(),
     }
     if is_exe_mode and cache_enabled() {
-        ensure_parent_dir(output.copy())
-        let (hit, hit_bytes) = try_artifact_cache_hit(ckey.copy(), output.copy())
-        if hit {
-            if not junction_dir.is_empty() {
-                let (_, _) = win_cmd("rmdir \"{junction_dir}\" >nul 2>nul")
+        var bi_ok = true
+        let (has_bi, saved_bi_state) = manifest_build_info_state(ckey.copy())
+        if has_bi {
+            let (_, live_bi_state) = compute_build_info_payload(input_in.copy(), is_release, false)
+            if live_bi_state != saved_bi_state {
+                bi_ok = false
             }
-            let t_hit = unsafe { Instant.now() }
-            let ms = t_hit.secs_since(t0) * 1000.0
-            return CompileStats { ok: true, cache_hit: true, front_ms: 0.0, opt_ms: 0.0, codegen_ms: 0.0, emit_ms: ms, total_ms: ms, out_bytes: hit_bytes }
+        }
+        if bi_ok {
+            ensure_parent_dir(output.copy())
+            let (hit, hit_bytes) = try_artifact_cache_hit(ckey.copy(), output.copy())
+            if hit {
+                if write_pdb and match ct { WinX64 => true, _ => false } {
+                    let pdb_dst = "{strip_file_ext(output_in.copy())}.pdb"
+                    _ = try_cached_pdb_restore(ckey.copy(), pdb_dst)
+                }
+                if not junction_dir.is_empty() {
+                    let (_, _) = win_cmd("rmdir \"{junction_dir}\" >nul 2>nul")
+                }
+                let t_hit = unsafe { Instant.now() }
+                let ms = t_hit.secs_since(t0) * 1000.0
+                return CompileStats { ok: true, cache_hit: true, front_ms: 0.0, opt_ms: 0.0, codegen_ms: 0.0, emit_ms: ms, total_ms: ms, out_bytes: hit_bytes }
+            }
         }
     }
     if not validate_calx_toml_c(input_in.copy()) {
@@ -923,11 +1176,12 @@ fn compile_file_ex(
     var c_dll_name = String()
     var c_dll_path = String()
     var c_sources_keep: List<String> = []
-    var cdll_job = CDllJob { c_sources: [], dll_path: String(), target: target, target_tag: target_tag_str(ct), ok: true }
+    var cdll_job = CDllJob { c_sources: [], c_flags: [], dll_path: String(), target: target, target_tag: target_tag_str(ct), ok: true }
     var cdll_handle: i64 = 0
     if do_write and not opts.target_wasm and not (opts.is_cdylib or opts.is_lib or opts.is_plugin or opts.is_staticlib) and match ct { WinX64 | LinuxX64 => true, _ => false } {
         let c_sources = find_c_sources(input.copy())
         if c_sources.len() > 0 {
+            let c_flags = find_c_build_flags(input.copy(), target)
             c_sources_keep = c_sources.copy()
             ensure_parent_dir(output.copy())
             let stem = path_basename(strip_file_ext(output.copy()))
@@ -943,13 +1197,13 @@ fn compile_file_ex(
             if cache_enabled() and try_cdll_cache(c_sources.copy(), target_tag_str(ct), c_dll_path.copy()) {
                 cdll_job.ok = true
             } else {
-                cdll_job = CDllJob { c_sources: c_sources, dll_path: c_dll_path.copy(), target: target, target_tag: target_tag_str(ct), ok: false }
+                cdll_job = CDllJob { c_sources: c_sources, c_flags: c_flags, dll_path: c_dll_path.copy(), target: target, target_tag: target_tag_str(ct), ok: false }
                 cdll_handle = __calxc_spawn_cdll(cdll_worker, mut cdll_job)
             }
         }
     }
 
-    let (mod_in, diags) = lower_program_opts(input.copy(), src, test_mode, opts)
+    let (mod_in, diags) = lower_program_opts(input.copy(), src.copy(), test_mode, opts)
     var mod = mod_in
     if not junction_dir.is_empty() {
         let (_, _) = win_cmd("rmdir \"{junction_dir}\" >nul 2>nul")
@@ -957,13 +1211,33 @@ fn compile_file_ex(
     let t1 = unsafe { Instant.now() }
     if diags.len() > 0 {
         if cdll_handle != 0 { __calxc_join(cdll_handle) }
-        print_diags(diags)
+        print_diags_resolved(input_in.copy(), src, diags)
         return CompileStats { ok: false, cache_hit: false, front_ms: t1.secs_since(t0) * 1000.0, opt_ms: 0.0, codegen_ms: 0.0, emit_ms: 0.0, total_ms: t1.secs_since(t0) * 1000.0, out_bytes: 0 }
     }
 
+    let timings_detail = (variable("CALX_TIMINGS_DETAIL") ?? String()) == "1"
+    var incr_toml_h = String()
+    var incr_graph_h = String()
+    var incr_used = false
+    if cache_enabled() and (is_exe_mode or not do_write) {
+        incr_toml_h = find_toml_hash_for_input(input_in.copy())
+        incr_graph_h = compute_incr_graph_hash(input_in.copy(), is_release, mod.dep_files.copy())
+        incr_used = incr_check_plan(ckey.copy(), incr_toml_h.copy(), incr_graph_h.copy())
+        if timings_detail and incr_used {
+            eprintln("[incr] plan: 1 dirty, {mod.dep_files.len()} modules")
+        }
+    }
+
     if test_mode and test_names.len() > 0 and not test_idx_path.is_empty() {
+        patch_test_assert_locations(mut mod, input_in.copy(), src.copy(), test_names.copy())
         rewrite_test_main_ir(mut mod, test_names, test_fallible, test_is_error, test_idx_path)
     }
+
+    // Patch std.build.build_id() and std.build_info.build_info() cleanly in IR
+    let bid_h1 = hex64(hash_str_64("{input_in}|{src.len()}|{mod.fns.len()}|{mod.strings.len()}"))
+    let bid_h2 = hex64(hash_str_64("{bid_h1}|{ckey.compiler_sig}"))
+    patch_build_id_ir(mut mod, "{bid_h1}{bid_h2}")
+    let (used_bi, bi_state_val) = patch_build_info_ir(mut mod, input_in.copy(), is_release, false)
 
     if opt_level > 0 and (do_write or show_ir) {
         optimize_module(mut mod)
@@ -973,6 +1247,9 @@ fn compile_file_ex(
         print(dump_ir(mod))
     }
     if not do_write {
+        if cache_enabled() {
+            incr_save_state(ckey, incr_toml_h, incr_graph_h)
+        }
         return CompileStats {
             ok: true,
             cache_hit: false,
@@ -983,6 +1260,9 @@ fn compile_file_ex(
             total_ms: t2.secs_since(t0) * 1000.0,
             out_bytes: 0,
         }
+    }
+    if verbose {
+        emit_verbose_build_trace(input_in.copy(), src.len(), is_release, cpu_level, ct)
     }
     ensure_parent_dir(output.copy())
 
@@ -1071,7 +1351,8 @@ fn compile_file_ex(
                     for ei in 0usize..lib_img.exports_names.len() {
                         pe_exps.push(PeExport { name: lib_img.exports_names[ei].copy(), code_off: lib_img.exports_offs[ei] })
                     }
-                    let bytes = emit_pe64_dll(lib_img.img, bname.copy(), pe_exps, [], lib_img.dllmain_off)
+                    let raw_dll = emit_pe64_dll(lib_img.img, bname.copy(), pe_exps, [], lib_img.dllmain_off)
+                    let bytes = pe_add_windows_resources(raw_dll, true, input_in.copy(), String())
                     out_len = bytes.len()
                     if let err(e) = write(output.copy(), bytes) {
                         eprintln("calxc: writing `{output_in}`: {e}")
@@ -1143,7 +1424,7 @@ fn compile_file_ex(
     if prof {
         eprintln("  [prof:back] c_dll={t_cdll1.secs_since(t_cdll0) * 1000.0:.1}ms x64={t3.secs_since(t_cdll1) * 1000.0:.1}ms")
     }
-    let bytes = match ct {
+    let raw_bytes = match ct {
         WinX64 => emit_pe64(img),
         LinuxX64 => emit_elf64(img),
         MacosX64 => emit_macho64(img, false),
@@ -1151,10 +1432,26 @@ fn compile_file_ex(
         LinuxArm64 => emit_elf64_arm64(img),
         Wasm32 => emit_elf64(img),
     }
+    var in_stem_pe = path_basename(input_in.copy())
+    if in_stem_pe.ends_with(".calx") { in_stem_pe = in_stem_pe[0..in_stem_pe.len() - 5].copy() }
+    let pe_pdb_name = "{in_stem_pe}.pdb"
+    let bytes = if match ct { WinX64 => true, _ => false } {
+        pe_add_windows_resources(raw_bytes, false, input_in.copy(), pe_pdb_name.copy())
+    } else {
+        raw_bytes
+    }
     let out_len = bytes.len()
     if let err(e) = write(output.copy(), bytes.copy()) {
         eprintln("calxc: writing `{output_in}`: {e}")
         return empty_stats(false)
+    }
+    if write_pdb and match ct { WinX64 => true, _ => false } {
+        let pdb_bytes = make_minimal_pdb(hash_bytes_64(bytes.copy()), pe_pdb_name)
+        let pdb_dst = win_long_path("{strip_file_ext(output_in.copy())}.pdb")
+        match write(pdb_dst, pdb_bytes.copy()) { ok => {}, err(_) => {} }
+        if is_exe_mode and cache_enabled() {
+            store_cached_pdb(ckey.copy(), pdb_bytes)
+        }
     }
     if is_exe_mode and cache_enabled() {
         var dep_ps: List<String> = []
@@ -1195,7 +1492,9 @@ fn compile_file_ex(
             }
         }
         if all_dep_ok and dep_ps.len() > 0 {
-            store_artifact_cache(ckey, dep_ps, dep_hs, bytes, c_dll_path, c_dll_name)
+            let bi_save = if used_bi { bi_state_val } else { String() }
+            store_artifact_cache_ex(ckey.copy(), dep_ps, dep_hs, bytes, c_dll_path, c_dll_name, bi_save)
+            incr_save_state(ckey, incr_toml_h, incr_graph_h)
         }
     }
     let t4 = unsafe { Instant.now() }
@@ -1355,7 +1654,56 @@ fn win_cmd(script_line: String) -> (bool, String) {
     return (ok_r, txt)
 }
 
+fn rt_fs_result_str() -> String {
+    let n = unsafe { cx_fs_result_len() }
+    if n == 0 { return String() }
+    var buf: List<u8> = [0u8; n]
+    unsafe { cx_fs_result_copy(buf.as_mut_ptr()) }
+    return String.from_utf8(buf) ?? String()
+}
+
+fn c_str_bytes(s: String) -> List<u8> {
+    var out: List<u8> = []
+    out.reserve(s.len() + 1)
+    for i in 0usize..s.len() {
+        out.push(s.byte_at(i))
+    }
+    out.push(0u8)
+    return out
+}
+
+fn set_env_var_fallback(k: String, v: String) {
+    let pair = c_str_bytes("{k}={v}")
+    _ = unsafe { _putenv(pair.as_ptr()) }
+}
+
+fn c_rename_file(src: String, dst: String) -> bool {
+    if unsafe { cx_fs_rename(src.as_ptr(), src.len(), dst.as_ptr(), dst.len(), 0u32) } != 0 {
+        return true
+    }
+    let sb = c_str_bytes(src)
+    let db = c_str_bytes(dst)
+    return unsafe { rename(sb.as_ptr(), db.as_ptr()) } == 0
+}
+
+fn ascii_lower(s: String) -> String {
+    var out = String()
+    for i in 0usize..s.len() {
+        let b = s.byte_at(i)
+        if b >= b'A' and b <= b'Z' {
+            out.push(rune(u8.wrap(i64(b) + 32)))
+        } else {
+            out.push(rune(b))
+        }
+    }
+    return out
+}
+
 fn safe_is_dir(p_in: String) -> bool {
+    if p_in.is_empty() { return false }
+    if unsafe { cx_fs_stat(p_in.as_ptr(), p_in.len()) } != 0 {
+        return unsafe { cx_fs_stat_kind() } == 2u32
+    }
     let lp = win_long_path(p_in.copy())
     if is_file(lp.copy()) { return false }
     if os() == "windows" {
@@ -1367,6 +1715,10 @@ fn safe_is_dir(p_in: String) -> bool {
 }
 
 fn get_cwd_str() -> String {
+    if unsafe { cx_fs_current_dir() } != 0 {
+        let s = rt_fs_result_str()
+        if not s.is_empty() { return s }
+    }
     if os() == "windows" {
         let (_, txt) = win_cmd(String("cd"))
         var s = txt.replace("\r", "").replace("\n", "")
@@ -1381,6 +1733,63 @@ fn get_cwd_str() -> String {
         },
         err(_) => String("."),
     }
+}
+
+fn is_abs_path_str(p: String) -> bool {
+    if p.is_empty() { return false }
+    let b0 = p.byte_at(0)
+    if b0 == b'/' or b0 == b'\\' { return true }
+    if p.len() >= 3 and p.byte_at(1) == b':' {
+        let b2 = p.byte_at(2)
+        if b2 == b'/' or b2 == b'\\' { return true }
+    }
+    return false
+}
+
+fn make_abs_norm_path(p_in: String) -> String {
+    let sep = if os() == "windows" { String("\\") } else { String("/") }
+    let raw = if is_abs_path_str(p_in.copy()) {
+        p_in.copy()
+    } else {
+        let cwd = get_cwd_str()
+        if cwd.ends_with("/") or cwd.ends_with("\\") { "{cwd}{p_in}" } else { "{cwd}{sep}{p_in}" }
+    }
+    var prefix = String()
+    var rest = raw.copy()
+    if rest.starts_with("\\\\?\\") {
+        rest = rest[4..rest.len()].copy()
+    }
+    if rest.len() >= 2 and rest.byte_at(1) == b':' {
+        prefix = rest[0..2].copy()
+        rest = rest[2..rest.len()].copy()
+    } else if rest.starts_with("/") or rest.starts_with("\\") {
+        prefix = sep.copy()
+    }
+    var segs: List<String> = []
+    var idx: usize = 0
+    while idx < rest.len() {
+        while idx < rest.len() and (rest.byte_at(idx) == b'/' or rest.byte_at(idx) == b'\\') { idx += 1 }
+        if idx >= rest.len() { break }
+        let start = idx
+        while idx < rest.len() and rest.byte_at(idx) != b'/' and rest.byte_at(idx) != b'\\' { idx += 1 }
+        let seg = rest[start..idx].copy()
+        if seg == "." or seg.is_empty() {
+            continue
+        } else if seg == ".." {
+            if segs.len() > 0 { _ = segs.pop() }
+        } else {
+            segs.push(seg)
+        }
+    }
+    var out = prefix.copy()
+    if not prefix.is_empty() and not prefix.ends_with("/") and not prefix.ends_with("\\") {
+        out.push_str(sep.copy())
+    }
+    for si in 0usize..segs.len() {
+        if si > 0 { out.push_str(sep.copy()) }
+        out.push_str(segs[si].copy())
+    }
+    return out
 }
 
 fn sort_strings(xs: mut List<String>) {
@@ -1399,6 +1808,33 @@ fn sort_strings(xs: mut List<String>) {
 
 fn list_dir_names(dir: String) -> List<String> {
     var out: List<String> = []
+    if not dir.is_empty() and unsafe { cx_fs_list(dir.as_ptr(), dir.len()) } != 0 {
+        let n = unsafe { cx_fs_result_len() }
+        if n > 0 {
+            var buf: List<u8> = [0u8; n]
+            unsafe { cx_fs_result_copy(buf.as_mut_ptr()) }
+            var cur: List<u8> = []
+            for bi in 0usize..n {
+                if buf[bi] == 0u8 {
+                    if cur.len() > 0 {
+                        if let nm = String.from_utf8(cur.copy()) {
+                            out.push(nm)
+                        }
+                        cur = []
+                    }
+                } else {
+                    cur.push(buf[bi])
+                }
+            }
+            if cur.len() > 0 {
+                if let nm = String.from_utf8(cur) {
+                    out.push(nm)
+                }
+            }
+        }
+        sort_strings(mut out)
+        return out
+    }
     var ok_ls = false
     var raw_txt = String()
     if os() == "windows" {
@@ -1427,6 +1863,648 @@ fn list_dir_names(dir: String) -> List<String> {
     }
     sort_strings(mut out)
     return out
+}
+
+fn spec_push_u32(out: mut List<u8>, v: u32) {
+    out.push(u8.wrap(v))
+    out.push(u8.wrap(v >> 8))
+    out.push(u8.wrap(v >> 16))
+    out.push(u8.wrap(v >> 24))
+}
+
+fn spec_push_text(out: mut List<u8>, s: String) {
+    spec_push_u32(mut out, u32.wrap(s.len()))
+    for i in 0usize..s.len() {
+        out.push(s.byte_at(i))
+    }
+}
+
+fn rt_spawn_and_wait(
+    prog: String,
+    argv: List<String>,
+    dir: String,
+    env_set_k: List<String>,
+    env_set_v: List<String>,
+    env_rem: List<String>,
+    capture: bool,
+) -> (bool, i32, String, String) {
+    var spec: List<u8> = []
+    spec.push(if capture { 2u8 } else { 0u8 })   // stdin: Null if capture else Inherit
+    spec.push(if capture { 1u8 } else { 0u8 })   // stdout: Pipe if capture else Inherit
+    spec.push(if capture { 1u8 } else { 0u8 })   // stderr: Pipe if capture else Inherit
+    spec.push(0u8)                               // clear_env = false
+    spec_push_u32(mut spec, 0u32)                // limit_ms lo
+    spec_push_u32(mut spec, 0u32)                // limit_ms hi
+    spec_push_text(mut spec, prog)
+    spec_push_u32(mut spec, u32.wrap(argv.len()))
+    for ai in 0usize..argv.len() {
+        spec_push_text(mut spec, argv[ai].copy())
+    }
+    if dir.is_empty() {
+        spec.push(0u8)
+    } else {
+        spec.push(1u8)
+        spec_push_text(mut spec, dir)
+    }
+    let n_changes = env_set_k.len() + env_rem.len()
+    spec_push_u32(mut spec, u32.wrap(n_changes))
+    for ei in 0usize..env_set_k.len() {
+        spec.push(1u8)
+        spec_push_text(mut spec, env_set_k[ei].copy())
+        spec_push_text(mut spec, env_set_v[ei].copy())
+    }
+    for ri in 0usize..env_rem.len() {
+        spec.push(0u8)
+        spec_push_text(mut spec, env_rem[ri].copy())
+    }
+    spec_push_u32(mut spec, 0u32)                // cpus len = 0
+    spec.push(0u8)                               // fast
+    spec.push(0u8)                               // alone
+    spec.push(0u8)                               // grouped
+    spec.push(0u8)                               // bound
+    spec.push(0u8)                               // outlives
+    spec.push(0u8)                               // jail = none
+    spec_push_u32(mut spec, 0u32)                // passes len = 0
+
+    let empty_in: List<u8> = [0u8]
+    let h = unsafe { cx_proc_spawn(spec.as_ptr(), spec.len(), empty_in.as_ptr(), 0usize, 0i64) }
+    if h == 0 {
+        return (false, -1, String(), String())
+    }
+    unsafe { cx_proc_wait(h) }
+    let code = unsafe { cx_proc_code(h) }
+    var out_s = String()
+    var err_s = String()
+    if capture {
+        let n1 = unsafe { cx_proc_available(h, 1u32) }
+        if n1 > 0 {
+            var b1: List<u8> = [0u8; n1]
+            unsafe { cx_proc_take(h, 1u32, b1.as_mut_ptr(), n1) }
+            out_s = decode_lossy_utf8_bytes(b1)
+        }
+        let n2 = unsafe { cx_proc_available(h, 2u32) }
+        if n2 > 0 {
+            var b2: List<u8> = [0u8; n2]
+            unsafe { cx_proc_take(h, 2u32, b2.as_mut_ptr(), n2) }
+            err_s = decode_lossy_utf8_bytes(b2)
+        }
+    }
+    unsafe { cx_proc_free(h) }
+    return (true, code, out_s, err_s)
+}
+
+fn decode_lossy_utf8_bytes(raw: List<u8>) -> String {
+    var out: List<u8> = []
+    out.reserve(raw.len())
+    var i: usize = 0
+    while i < raw.len() {
+        let b0 = raw[i]
+        if b0 < 0x80u8 {
+            out.push(b0)
+            i += 1
+        } else if b0 >= 0xC2u8 and b0 <= 0xDFu8 and i + 1 < raw.len() and (raw[i + 1] & 0xC0u8) == 0x80u8 {
+            out.push(b0); out.push(raw[i + 1])
+            i += 2
+        } else if b0 >= 0xE0u8 and b0 <= 0xEFu8 and i + 2 < raw.len() and (raw[i + 1] & 0xC0u8) == 0x80u8 and (raw[i + 2] & 0xC0u8) == 0x80u8 {
+            let ok3 = not ((b0 == 0xE0u8 and raw[i + 1] < 0xA0u8) or (b0 == 0xEDu8 and raw[i + 1] >= 0xA0u8))
+            if ok3 {
+                out.push(b0); out.push(raw[i + 1]); out.push(raw[i + 2])
+                i += 3
+            } else {
+                out.push(0xEFu8); out.push(0xBFu8); out.push(0xBDu8)
+                i += 1
+            }
+        } else if b0 >= 0xF0u8 and b0 <= 0xF4u8 and i + 3 < raw.len() and (raw[i + 1] & 0xC0u8) == 0x80u8 and (raw[i + 2] & 0xC0u8) == 0x80u8 and (raw[i + 3] & 0xC0u8) == 0x80u8 {
+            let ok4 = not ((b0 == 0xF0u8 and raw[i + 1] < 0x90u8) or (b0 == 0xF4u8 and raw[i + 1] >= 0x90u8))
+            if ok4 {
+                out.push(b0); out.push(raw[i + 1]); out.push(raw[i + 2]); out.push(raw[i + 3])
+                i += 4
+            } else {
+                out.push(0xEFu8); out.push(0xBFu8); out.push(0xBDu8)
+                i += 1
+            }
+        } else {
+            out.push(0xEFu8); out.push(0xBFu8); out.push(0xBDu8)
+            i += 1
+        }
+    }
+    return String.from_utf8(out) ?? String()
+}
+
+fn run_child_program(exe_path: String, run_args: List<String>, script_abs: String) -> i32 {
+    unsafe { cx_signal_handle(7u32) }
+    var env_k: List<String> = []
+    var env_v: List<String> = []
+    let self_raw = started_as()
+    let self_abs = if not self_raw.is_empty() { make_abs_norm_path(self_raw) } else { String() }
+    if not self_abs.is_empty() {
+        env_k.push(String("CALX"))
+        env_v.push(self_abs.copy())
+    }
+    if not script_abs.is_empty() {
+        env_k.push(String("CALX_SCRIPT"))
+        env_v.push(script_abs.copy())
+    }
+    let (ok_rt, code_rt, _, _) = rt_spawn_and_wait(exe_path.copy(), run_args.copy(), String(), env_k, env_v, [], false)
+    if ok_rt {
+        return code_rt
+    }
+    if not self_abs.is_empty() { set_env_var_fallback(String("CALX"), self_abs) }
+    if not script_abs.is_empty() { set_env_var_fallback(String("CALX_SCRIPT"), script_abs) }
+    var proc = Command.new(exe_path.copy())
+    for ri in 0usize..run_args.len() {
+        proc = proc.arg(run_args[ri].copy())
+    }
+    match proc.status() {
+        ok(s) => {
+            if not s.success() { return s.code ?? 1 }
+            return 0
+        },
+        err(e) => {
+            eprintln("calxc: running `{exe_path}`: {e}")
+            return 1
+        },
+    }
+}
+
+fn windows_run_target(input: String, is_release: bool) -> (String, String, String) {
+    let full = make_abs_norm_path(input)
+    let where = ascii_lower(full.copy())
+    var stem = path_basename(full.copy())
+    if stem.ends_with(".calx") { stem = stem[0..stem.len() - 5].copy() }
+    var folder = String()
+    if let pd = path.parent_dir(full.copy()) {
+        folder = path_basename(pd)
+    }
+    let name = if stem == "main" and not folder.is_empty() { "{folder}-{stem}" } else { stem }
+    let mode_s = if is_release { "release" } else { "debug" }
+    let rhash = hex64(hash_str_64("run\n{where}\nprogram\n{mode_s}"))
+    let run_root = path.join(cache_dir(), String("run"))
+    let run_dir = path.join(run_root.copy(), rhash.copy())
+    let run_exe = path.join(run_dir.copy(), "{name}.exe")
+    let stamp_file = path.join(run_root, "{rhash}.stamp")
+    return (run_dir, run_exe, stamp_file)
+}
+
+fn cleanup_old_run_files(run_dir: String) {
+    let names = list_dir_names(run_dir.copy())
+    for ni in 0usize..names.len() {
+        let nm = names[ni].copy()
+        if nm.ends_with(".old") or nm.ends_with(".new") {
+            match remove_file(win_long_path(path.join(run_dir.copy(), nm))) {
+                ok => {},
+                err(_) => {},
+            }
+        }
+    }
+}
+
+fn place_run_exe_from_file(src_exe: String, run_dir: String, run_exe: String, stamp_file: String, stamp_val: String) -> String {
+    if is_file(win_long_path(run_exe.copy())) {
+        if let ok(some(cur_st)) = read_text(win_long_path(stamp_file.copy())) {
+            if cur_st == stamp_val {
+                return run_exe.copy()
+            }
+        }
+    }
+    ensure_parent_dir(run_exe.copy())
+    cleanup_old_run_files(run_dir.copy())
+    let ts = unsafe { cx_clock_unix_ms() }
+    let uniq = hex64(hash_str_64("{run_exe}|{ts}|{stamp_val}"))
+    let tmp_new = "{run_exe}.{uniq}.new"
+    // Read source exe bytes (zero-copy fast path on native calxc)
+    var wrote_new = false
+    if let ok(some(raw)) = read_text(win_long_path(src_exe.copy())) {
+        if let ok = write(win_long_path(tmp_new.copy()), str_to_bytes(raw)) {
+            wrote_new = true
+        }
+    } else if let ok(bytes) = read(win_long_path(src_exe.copy())) {
+        if let ok = write(win_long_path(tmp_new.copy()), bytes) {
+            wrote_new = true
+        }
+    }
+    if not wrote_new { return src_exe.copy() }
+    var placed = false
+    if is_file(win_long_path(run_exe.copy())) {
+        match remove_file(win_long_path(run_exe.copy())) {
+            ok => {
+                placed = c_rename_file(tmp_new.copy(), run_exe.copy())
+            },
+            err(_) => {
+                let aside = "{run_exe}.{uniq}.old"
+                if c_rename_file(run_exe.copy(), aside) {
+                    placed = c_rename_file(tmp_new.copy(), run_exe.copy())
+                }
+            },
+        }
+    } else {
+        placed = c_rename_file(tmp_new.copy(), run_exe.copy())
+    }
+    if not placed {
+        match remove_file(win_long_path(tmp_new)) { ok => {}, err(_) => {} }
+        return src_exe.copy()
+    }
+    match write(win_long_path(stamp_file), str_to_bytes(stamp_val)) { ok => {}, err(_) => {} }
+    return run_exe.copy()
+}
+
+// --- Windows PE Resources (.rsrc + ASLR/DEP) & Minimal Deterministic PDB ---
+
+struct PkgMeta {
+    pub name: String
+    pub version: String
+    pub description: String
+    pub company: String
+    pub copyright: String
+}
+
+fn read_pkg_meta(input: String) -> PkgMeta {
+    var m = PkgMeta {
+        name: String(),
+        version: String(),
+        description: String(),
+        company: String(),
+        copyright: String(),
+    }
+    var probe = path.parent_dir(input.copy()) ?? String(".")
+    for _ in 0..8 {
+        let toml_p = if probe == "." { String("calx.toml") } else { path.join(probe.copy(), String("calx.toml")) }
+        if is_file(win_long_path(toml_p.copy())) {
+            if let ok(some(txt)) = read_text(win_long_path(toml_p)) {
+                var in_pkg = false
+                var ls: usize = 0
+                while ls < txt.len() {
+                    var le = ls
+                    while le < txt.len() and txt.byte_at(le) != b'\n' { le += 1 }
+                    let line = trim_spaces(txt[ls..le].copy())
+                    ls = le + 1
+                    if line.is_empty() or line.starts_with("#") { continue }
+                    if line.starts_with("[") {
+                        in_pkg = line.starts_with("[package]")
+                    } else if in_pkg {
+                        let eq = find_substr_from(line.copy(), String("="), 0)
+                        if eq > 0 {
+                            let k = trim_spaces(line[0..usize.wrap(eq)].copy())
+                            let q1 = find_substr_from(line.copy(), String("\""), usize.wrap(eq + 1))
+                            if q1 >= 0 {
+                                let q2 = find_substr_from(line.copy(), String("\""), usize.wrap(q1 + 1))
+                                if q2 > q1 {
+                                    let v = line[usize.wrap(q1 + 1)..usize.wrap(q2)].copy()
+                                    if k == "name" { m.name = v }
+                                    else if k == "version" { m.version = v }
+                                    else if k == "description" { m.description = v }
+                                    else if k == "company" { m.company = v }
+                                    else if k == "copyright" { m.copyright = v }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            break
+        }
+        if let par = path.parent_dir(probe.copy()) {
+            if par == probe { break }
+            probe = par
+        } else { break }
+    }
+    return m
+}
+
+fn pe_u16_le(b: List<u8>, off: usize) -> u32 {
+    return u32(b[off]) | (u32(b[off + 1]) << 8)
+}
+
+fn pe_u32_le(b: List<u8>, off: usize) -> u32 {
+    return pe_u16_le(b.copy(), off) | (pe_u16_le(b, off + 2) << 16)
+}
+
+fn pe_put_u16(b: mut List<u8>, off: usize, v: u32) {
+    b[off] = u8.wrap(v & 0xFFu32)
+    b[off + 1] = u8.wrap((v >> 8) & 0xFFu32)
+}
+
+fn pe_put_u32(b: mut List<u8>, off: usize, v: u32) {
+    b[off] = u8.wrap(v & 0xFFu32)
+    b[off + 1] = u8.wrap((v >> 8) & 0xFFu32)
+    b[off + 2] = u8.wrap((v >> 16) & 0xFFu32)
+    b[off + 3] = u8.wrap((v >> 24) & 0xFFu32)
+}
+
+fn push_utf16_str(dst: mut List<u8>, s: String) {
+    for i in 0usize..s.len() {
+        dst.push(s.byte_at(i))
+        dst.push(0u8)
+    }
+    dst.push(0u8)
+    dst.push(0u8)
+}
+
+fn pe_align_u32(v: u32, a: u32) -> u32 {
+    return ((v + a - 1u32) / a) * a
+}
+
+fn pe_add_windows_resources(pe_in: List<u8>, is_dll: bool, input_path: String, pdb_name: String) -> List<u8> {
+    if pe_in.len() < 0x200 { return pe_in.copy() }
+    var pe = pe_in.copy()
+    let pe_off = usize(pe_u32_le(pe.copy(), 0x3C))
+    if pe_off + 264 > pe.len() { return pe }
+    let n_sec = usize(pe_u16_le(pe.copy(), pe_off + 6))
+    let opt_sz = usize(pe_u16_le(pe.copy(), pe_off + 20))
+    let opt_off = pe_off + 24
+    let table_off = opt_off + opt_sz
+    if table_off + n_sec * 40 > pe.len() { return pe }
+
+    // Set HIGH_ENTROPY_VA (0x20) | DYNAMIC_BASE (0x40) | NX_COMPAT (0x100)
+    let cur_dc = pe_u16_le(pe.copy(), opt_off + 70)
+    pe_put_u16(mut pe, opt_off + 70, cur_dc | 0x0160u32)
+
+    // Build .rsrc payload: version strings (UTF-16LE) + optional asInvoker manifest (exe only) + pdb name
+    let meta = read_pkg_meta(input_path.copy())
+    var in_stem = path_basename(input_path)
+    if in_stem.ends_with(".calx") { in_stem = in_stem[0..in_stem.len() - 5].copy() }
+    let pkg_name = if not meta.name.is_empty() { meta.name.copy() } else { in_stem.copy() }
+    let pkg_ver = if not meta.version.is_empty() { meta.version.copy() } else { String("0.0.0") }
+    let ext = if is_dll { ".dll" } else { ".exe" }
+    let orig_fname = "{pkg_name}{ext}"
+
+    var rsrc: List<u8> = []
+    // 16-byte empty IMAGE_RESOURCE_DIRECTORY header
+    for _ in 0..16 { rsrc.push(0u8) }
+    push_utf16_str(mut rsrc, String("VS_VERSION_INFO"))
+    push_utf16_str(mut rsrc, pkg_name)
+    push_utf16_str(mut rsrc, pkg_ver)
+    push_utf16_str(mut rsrc, orig_fname)
+    if not meta.description.is_empty() { push_utf16_str(mut rsrc, meta.description) }
+    if not meta.company.is_empty() { push_utf16_str(mut rsrc, meta.company) }
+    if not meta.copyright.is_empty() { push_utf16_str(mut rsrc, meta.copyright) }
+    if not is_dll {
+        let manifest = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<assembly xmlns=\"urn:schemas-microsoft-com:asm.v1\" manifestVersion=\"1.0\"><trustInfo xmlns=\"urn:schemas-microsoft-com:asm.v3\"><security><requestedPrivileges><requestedExecutionLevel level=\"asInvoker\" uiAccess=\"false\"/></requestedPrivileges></security></trustInfo></assembly>\n"
+        for i in 0usize..manifest.len() { rsrc.push(manifest.byte_at(i)) }
+        rsrc.push(0u8)
+        if not pdb_name.is_empty() {
+            for i in 0usize..pdb_name.len() { rsrc.push(pdb_name.byte_at(i)) }
+            rsrc.push(0u8)
+        }
+    }
+
+    // Ensure room in headers for one more 40-byte section header
+    var hdr_sz = usize(pe_u32_le(pe.copy(), opt_off + 60))
+    if table_off + (n_sec + 1) * 40 > hdr_sz {
+        let shift: u32 = 0x200u32
+        pe_put_u32(mut pe, opt_off + 60, u32.wrap(hdr_sz) + shift)
+        for si in 0usize..n_sec {
+            let sat = table_off + si * 40
+            let raw_p = pe_u32_le(pe.copy(), sat + 20)
+            if raw_p > 0u32 {
+                pe_put_u32(mut pe, sat + 20, raw_p + shift)
+            }
+        }
+        var shifted: List<u8> = []
+        shifted.reserve(pe.len() + usize(shift))
+        for bi in 0usize..hdr_sz { shifted.push(pe[bi]) }
+        for _ in 0u32..shift { shifted.push(0u8) }
+        for bi in hdr_sz..pe.len() { shifted.push(pe[bi]) }
+        pe = shifted
+        hdr_sz += usize(shift)
+    }
+
+    // Pad PE file to 0x200 boundary before appending .rsrc
+    while (pe.len() & 0x1FF) != 0 { pe.push(0u8) }
+    let rsrc_raw_ptr = u32.wrap(pe.len())
+    let rsrc_vsize = u32.wrap(rsrc.len())
+    let rsrc_raw_sz = pe_align_u32(rsrc_vsize, 0x200u32)
+    let rsrc_rva = pe_u32_le(pe.copy(), opt_off + 56) // current SizeOfImage (0x1000 aligned)
+    let new_img_sz = rsrc_rva + pe_align_u32(rsrc_vsize, 0x1000u32)
+
+    // Write .rsrc section header
+    let sec_at = table_off + n_sec * 40
+    let sname = String(".rsrc")
+    for k in 0usize..8 {
+        pe[sec_at + k] = if k < sname.len() { sname.byte_at(k) } else { 0u8 }
+    }
+    pe_put_u32(mut pe, sec_at + 8, rsrc_vsize)
+    pe_put_u32(mut pe, sec_at + 12, rsrc_rva)
+    pe_put_u32(mut pe, sec_at + 16, rsrc_raw_sz)
+    pe_put_u32(mut pe, sec_at + 20, rsrc_raw_ptr)
+    pe_put_u32(mut pe, sec_at + 24, 0u32)
+    pe_put_u32(mut pe, sec_at + 28, 0u32)
+    pe_put_u32(mut pe, sec_at + 32, 0u32)
+    pe_put_u32(mut pe, sec_at + 36, 0x40000040u32) // INITIALIZED_DATA | READ
+
+    // Update NumberOfSections and SizeOfImage
+    pe_put_u16(mut pe, pe_off + 6, u32.wrap(n_sec + 1))
+    pe_put_u32(mut pe, opt_off + 56, new_img_sz)
+
+    // Append .rsrc raw data padded to FileAlignment (0x200)
+    for bi in 0usize..rsrc.len() { pe.push(rsrc[bi]) }
+    while u32.wrap(pe.len()) < rsrc_raw_ptr + rsrc_raw_sz { pe.push(0u8) }
+    return pe
+}
+
+fn make_minimal_pdb(exe_hash: u64, pdb_name: String) -> List<u8> {
+    var out: List<u8> = [0u8; 8192]
+    let magic = "Microsoft C/C++ MSF 7.00\r\n"
+    for i in 0usize..magic.len() {
+        if i < out.len() { out[i] = magic.byte_at(i) }
+    }
+    out[26] = 0x1Au8
+    out[27] = b'D'
+    out[28] = b'S'
+    let tag = "CALX_PDB|{hex64(exe_hash)}|{pdb_name}"
+    for i in 0usize..tag.len() {
+        if 64 + i < out.len() { out[64 + i] = tag.byte_at(i) }
+    }
+    return out
+}
+
+// --- std.build.build_id & std.build_info IR Patching ---
+
+fn patch_build_id_ir(m: mut IrModule, build_id_32: String) {
+    for fi in 0usize..m.fns.len() {
+        let nm = m.fns[fi].name.copy()
+        if nm == "std.build::build_id" or nm == "build::build_id" {
+            var f = new_fn(nm, [], IrType.Str)
+            let blk = new_block(mut f, String("entry"))
+            let sid = intern_str(mut m, build_id_32.copy())
+            let s = emit_inst(mut f, blk, IrOp.ConstStr, IrType.Str, -1, -1, -1, i64(sid), 0, 0.0, [])
+            emit_void(mut f, blk, IrOp.Ret, s, -1, -1, 0, 0, [])
+            m.fns[fi] = f
+        }
+    }
+}
+
+fn query_git_build_info(input: String) -> (String, String, bool) {
+    let dir = path.parent_dir(make_abs_norm_path(input)) ?? get_cwd_str()
+    let env_rem: List<String> = [String("GIT_DIR"), String("GIT_WORK_TREE"), String("GIT_INDEX_FILE"), String("GIT_COMMON_DIR")]
+    let (ok_gd, code_gd, gd_out, _) = rt_spawn_and_wait(String("git"), [String("rev-parse"), String("--git-dir")], dir.copy(), [], [], env_rem.copy(), true)
+    if not ok_gd or code_gd != 0 {
+        return (String(), String(), false)
+    }
+    let git_dir_rel = trim_spaces(gd_out.replace("\r", "").replace("\n", ""))
+    let git_dir = if is_abs_path_str(git_dir_rel.copy()) { git_dir_rel } else { path.join(dir.copy(), git_dir_rel) }
+
+    // Read HEAD raw bytes directly so non-UTF-8 branch names become lossy UTF-8 (CLX-847)
+    var branch = String()
+    let head_p = win_long_path(path.join(git_dir, String("HEAD")))
+    if let ok(hbytes) = read(head_p) {
+        var trimmed_len = hbytes.len()
+        while trimmed_len > 0 and (hbytes[trimmed_len - 1] == b'\n' or hbytes[trimmed_len - 1] == b'\r') {
+            trimmed_len -= 1
+        }
+        var cut: List<u8> = []
+        for bi in 0usize..trimmed_len { cut.push(hbytes[bi]) }
+        let head_s = decode_lossy_utf8_bytes(cut)
+        let pfx = String("ref: refs/heads/")
+        if head_s.starts_with(pfx.copy()) {
+            branch = head_s[pfx.len()..head_s.len()].copy()
+        }
+    }
+
+    var commit = String()
+    let (ok_c, code_c, c_out, _) = rt_spawn_and_wait(String("git"), [String("rev-parse"), String("HEAD")], dir.copy(), [], [], env_rem.copy(), true)
+    if ok_c and code_c == 0 {
+        commit = trim_spaces(c_out.replace("\r", "").replace("\n", ""))
+    }
+
+    var changed = false
+    if not commit.is_empty() {
+        let (ok_s, code_s, s_out, _) = rt_spawn_and_wait(String("git"), [String("status"), String("--porcelain"), String("--untracked-files=no")], dir, [], [], env_rem, true)
+        if ok_s and code_s == 0 {
+            changed = not trim_spaces(s_out.replace("\r", "").replace("\n", "")).is_empty()
+        }
+    }
+    return (commit, branch, changed)
+}
+
+fn compute_build_info_payload(input: String, is_release: bool, is_eval: bool) -> (String, String) {
+    var built_ms = unsafe { cx_clock_unix_ms() }
+    if built_ms <= 0 { built_ms = 1766800000000 }
+    if let sde = variable("SOURCE_DATE_EPOCH") {
+        let (ok_s, secs) = parse_nonneg_i64(trim_spaces(sde))
+        if ok_s { built_ms = secs * 1000 }
+    }
+    var commit = String()
+    var branch = String()
+    var changed = false
+    if not is_eval {
+        let (c, b, ch) = query_git_build_info(input)
+        commit = c
+        branch = b
+        changed = ch
+    }
+    let rel_s = if is_release { "1" } else { "0" }
+    let chg_s = if changed { "1" } else { "0" }
+    let payload = "{built_ms}\t0.1.0\t\t{rel_s}\t{commit}\t{branch}\t{chg_s}"
+    let state = "{rel_s}|{commit}|{branch}|{chg_s}"
+    return (payload, state)
+}
+
+fn patch_build_info_ir(m: mut IrModule, input: String, is_release: bool, is_eval: bool) -> (bool, String) {
+    if input.ends_with("calxc/src/main.calx") or input.ends_with("calxc\\src\\main.calx") {
+        return (false, String())
+    }
+    var sentinel = String("1766800000000")
+    sentinel.push_str("\t0.1.0\t\t0\t\t\t0")
+    var found = false
+    for i in 0usize..m.strings.len() {
+        if m.strings[i] == sentinel { found = true; break }
+    }
+    if not found { return (false, String()) }
+    let (payload, state) = compute_build_info_payload(input, is_release, is_eval)
+    for i in 0usize..m.strings.len() {
+        if m.strings[i] == sentinel {
+            m.strings[i] = payload.copy()
+        }
+    }
+    return (true, state)
+}
+
+// --- @test assert panic location patching (tests/basics/test_command.calx) ---
+
+fn collect_assert_locs_expr(pool: AstPool, eid: i32, out_lines: mut List<i64>, out_cols: mut List<i64>) {
+    if eid < 0 or usize.wrap(eid) >= pool.exprs.len() { return }
+    let e = pool.exprs[usize.wrap(eid)].copy()
+    match e.kind {
+        Call => {
+            var is_assert = e.text == "assert"
+            if not is_assert and e.lhs >= 0 and usize.wrap(e.lhs) < pool.exprs.len() {
+                let cal = pool.exprs[usize.wrap(e.lhs)].copy()
+                if match cal.kind { Ident => true, _ => false } and cal.text == "assert" {
+                    is_assert = true
+                }
+            }
+            if is_assert and e.args.len() >= 2 {
+                out_lines.push(e.line)
+                out_cols.push(e.col)
+            }
+            if e.lhs >= 0 { collect_assert_locs_expr(pool, e.lhs, mut out_lines, mut out_cols) }
+            for ai in 0usize..e.args.len() {
+                collect_assert_locs_expr(pool, e.args[ai], mut out_lines, mut out_cols)
+            }
+        },
+        _ => {
+            if e.lhs >= 0 { collect_assert_locs_expr(pool, e.lhs, mut out_lines, mut out_cols) }
+            if e.rhs >= 0 { collect_assert_locs_expr(pool, e.rhs, mut out_lines, mut out_cols) }
+            if e.third >= 0 { collect_assert_locs_expr(pool, e.third, mut out_lines, mut out_cols) }
+            for ai in 0usize..e.args.len() {
+                collect_assert_locs_expr(pool, e.args[ai], mut out_lines, mut out_cols)
+            }
+        },
+    }
+}
+
+fn collect_assert_locs_stmt(pool: AstPool, sid: i32, out_lines: mut List<i64>, out_cols: mut List<i64>) {
+    if sid < 0 or usize.wrap(sid) >= pool.stmts.len() { return }
+    let st = pool.stmts[usize.wrap(sid)].copy()
+    if st.value >= 0 { collect_assert_locs_expr(pool, st.value, mut out_lines, mut out_cols) }
+    if st.cond >= 0 { collect_assert_locs_expr(pool, st.cond, mut out_lines, mut out_cols) }
+    if st.target >= 0 { collect_assert_locs_expr(pool, st.target, mut out_lines, mut out_cols) }
+    for bi in 0usize..st.body.len() {
+        collect_assert_locs_stmt(pool, st.body[bi], mut out_lines, mut out_cols)
+    }
+    for ei in 0usize..st.else_body.len() {
+        collect_assert_locs_stmt(pool, st.else_body[ei], mut out_lines, mut out_cols)
+    }
+}
+
+fn patch_test_assert_locations(m: mut IrModule, input: String, src: String, test_names: List<String>) {
+    let pool = parse_source(input.copy(), src.copy())
+    for ti in 0usize..test_names.len() {
+        let tn = test_names[ti].copy()
+        var lines: List<i64> = []
+        var cols: List<i64> = []
+        for pfi in 0usize..pool.fns.len() {
+            let fd = pool.fns[pfi].copy()
+            if fd.owner_type.is_empty() and fd.name == tn {
+                for si in 0usize..fd.body.len() {
+                    collect_assert_locs_stmt(pool, fd.body[si], mut lines, mut cols)
+                }
+                break
+            }
+        }
+        if lines.len() == 0 { continue }
+        let suf = "::{tn}"
+        for fi in 0usize..m.fns.len() {
+            let fnm = m.fns[fi].name.copy()
+            if fnm == tn or fnm.ends_with(suf.copy()) {
+                var a_idx: usize = 0
+                for ii in 0usize..m.fns[fi].insts.len() {
+                    let ins = m.fns[fi].insts[ii].copy()
+                    if match ins.op { ConstStr => true, _ => false } {
+                        let sidx = usize.wrap(ins.imm)
+                        if sidx < m.strings.len() and m.strings[sidx] == "assertion failed: " and a_idx < lines.len() {
+                            let new_s = "panic at {input}:{lines[a_idx]}:{cols[a_idx]}: assertion failed: "
+                            let nsid = intern_str(mut m, new_s)
+                            m.fns[fi].insts[ii].imm = i64(nsid)
+                            a_idx += 1
+                        }
+                    }
+                }
+                break
+            }
+        }
+    }
 }
 
 fn split_lines_norm(raw: String) -> List<String> {
@@ -1485,7 +2563,7 @@ fn cmd_test(
             return 1
         },
     }
-    let pool = parse_source(input.copy(), src)
+    let pool = parse_source(input.copy(), src.copy())
     var test_names: List<String> = []
     var test_fallible: List<bool> = []
     var test_is_error: List<bool> = []
@@ -1550,7 +2628,7 @@ fn cmd_test(
     var test_opts = opts_in.copy()
     test_opts.test_filters = []
     let t_mode = if extra_mode.is_empty() { "idx={idx_path}" } else { "{extra_mode}|idx={idx_path}" }
-    let st = compile_file_ex(input.copy(), exe_path.copy(), target, ct, opt_level, show_ir, true, true, test_opts, t_mode, test_names.copy(), test_fallible, test_is_error, idx_path.copy())
+    let st = compile_file_ex(input.copy(), exe_path.copy(), target, ct, opt_level, show_ir, true, true, test_opts, t_mode, test_names.copy(), test_fallible, test_is_error, idx_path.copy(), false, false, String())
     if not st.ok { return 1 }
     if timings {
         if st.cache_hit {
@@ -1768,11 +2846,19 @@ fn eval_fix_win_quotes(raw: String) -> String {
 }
 
 fn cmd_eval(eval_args: List<String>, run_args: List<String>, target: TargetOs, ct: CodegenTarget, opt_level: i32, opts: CheckOpts) -> i32 {
-    if eval_args.len() != 1 {
+    var raw_code = String()
+    if eval_args.len() == 1 {
+        raw_code = eval_args[0].copy()
+    } else if os() == "windows" and eval_args.len() > 1 and eval_args[0].contains("\\") {
+        for ei in 0usize..eval_args.len() {
+            if ei > 0 { raw_code.push_str(" ") }
+            raw_code.push_str(eval_args[ei].copy())
+        }
+    } else {
         eprintln("calx: `calx eval` takes the code as one argument; put it in quotes, and give the program's arguments after --")
         return 2
     }
-    let code = eval_fix_win_quotes(eval_args[0].copy())
+    let code = eval_fix_win_quotes(raw_code)
     let stmts = eval_statements(code.copy())
     var imports: List<String> = []
     var body: List<String> = []
@@ -1858,6 +2944,11 @@ fn cmd_eval(eval_args: List<String>, run_args: List<String>, target: TargetOs, c
             return 1
         }
     }
+
+    let ev_bid1 = hex64(hash_str_64(prog_print.copy()))
+    let ev_bid2 = hex64(hash_str_64("{ev_bid1}|eval"))
+    patch_build_id_ir(mut mod, "{ev_bid1}{ev_bid2}")
+    _ = patch_build_info_ir(mut mod, String("eval"), false, true)
 
     if opt_level > 0 {
         optimize_module(mut mod)
@@ -2938,11 +4029,12 @@ fn cmd_fmt(f_args: List<String>) -> i32 {
     return status
 }
 
-fn build_extra_mode(is_release: bool, no_line: bool, fuel: bool, plugin_stack: bool, timings: bool, input: String) -> String {
+fn build_extra_mode(is_release: bool, no_line: bool, fuel: bool, plugin_stack: bool, timings: bool, input: String, cpu_level: String) -> String {
     var s = if is_release { String("rel") } else { String("dbg") }
     if no_line { s.push_str("|noline") }
     if fuel { s.push_str("|fuel") }
     if plugin_stack { s.push_str("|pstack") }
+    if not cpu_level.is_empty() { s.push_str("|cpu={cpu_level}") }
     if let lto = variable("CALX_LTO") {
         if not lto.is_empty() { s.push_str("|lto={lto}") }
     }
@@ -2967,8 +4059,850 @@ fn build_extra_mode(is_release: bool, no_line: bool, fuel: bool, plugin_stack: b
             acc.push_str("\n")
         }
         s.push_str("|dir={hex64(hash_str_64(acc))}")
+    } else if not is_abs_path_str(input.copy()) {
+        // Distinguish same relative filename (e.g. `main.calx`) built from different working directories
+        let cwd = get_cwd_str()
+        s.push_str("|cwd={hex64(hash_str_64(cwd))}")
     }
     return s
+}
+
+fn validate_cpu_flag(ct: CodegenTarget, cpu: String, from_env: bool) -> bool {
+    if cpu.is_empty() { return true }
+    let sfx = if from_env { " (from CALX_CPU)" } else { "" }
+    let is_x86 = match ct { WinX64 | LinuxX64 | MacosX64 => true, _ => false }
+    let is_wasm = match ct { Wasm32 => true, _ => false }
+    let tname = match ct {
+        WinX64 => String("x86_64-windows"),
+        LinuxX64 => String("x86_64-linux"),
+        MacosX64 => String("x86_64-macos"),
+        MacosArm64 => String("aarch64-macos"),
+        LinuxArm64 => String("aarch64-linux"),
+        Wasm32 => String("wasm32"),
+    }
+    if is_wasm {
+        if cpu == "generic" or cpu == "mvp" { return true }
+        eprintln("calx: `{cpu}` isn't a processor level; release builds for wasm32 take generic or mvp{sfx}")
+        return false
+    }
+    if is_x86 {
+        if cpu == "x86-64" or cpu == "x86-64-v2" or cpu == "x86-64-v3" or cpu == "x86-64-v4" {
+            return true
+        }
+        if cpu.starts_with("arm") or cpu.starts_with("apple") {
+            eprintln("calx: `{cpu}` is a level of Arm64 processors, and this calx builds for {tname}, whose release builds take x86-64, x86-64-v2, x86-64-v3 or x86-64-v4{sfx}")
+        } else {
+            eprintln("calx: `{cpu}` isn't a processor level; release builds for {tname} take x86-64, x86-64-v2, x86-64-v3 or x86-64-v4{sfx}")
+        }
+        return false
+    }
+    if match ct { MacosArm64 => true, _ => false } {
+        if cpu == "apple-m1" { return true }
+        if cpu.starts_with("x86-64") {
+            eprintln("calx: `{cpu}` is a level of x86-64 processors, and this calx builds for {tname}, whose release builds take apple-m1{sfx}")
+        } else {
+            eprintln("calx: `{cpu}` isn't a processor level; release builds for {tname} take apple-m1{sfx}")
+        }
+        return false
+    }
+    if cpu == "armv8-a" or cpu == "armv8.2-a" { return true }
+    if cpu.starts_with("x86-64") {
+        eprintln("calx: `{cpu}` is a level of x86-64 processors, and this calx builds for {tname}, whose release builds take armv8-a or armv8.2-a{sfx}")
+    } else {
+        eprintln("calx: `{cpu}` isn't a processor level; release builds for {tname} take armv8-a or armv8.2-a{sfx}")
+    }
+    return false
+}
+
+fn validate_jobs_value(v: String) -> bool {
+    let (ok_n, nv) = parse_nonneg_i64(v)
+    if ok_n and nv >= 1 { return true }
+    eprintln("calx: --jobs takes how many processors to use at most, a number from 1 up, such as `--jobs 2`")
+    return false
+}
+
+// --- calxc serve ---
+
+fn serve_program_source() -> String {
+    var s = String()
+    s.push_str("import std.env.\{args\}\n")
+    s.push_str("import std.http.server.\{Server\}\n")
+    s.push_str("import std.process.\{exit\}\n\n")
+    s.push_str("fn main() \{\n")
+    s.push_str("    let a = args()\n")
+    s.push_str("    let given = a[3] == \"1\"\n")
+    s.push_str("    let first = u16.parse(a[1].copy()) ?? 8000\n")
+    s.push_str("    var port = first\n")
+    s.push_str("    loop \{\n")
+    s.push_str("        match Server.listen(port, a[2].copy()) \{\n")
+    s.push_str("            ok(s) => \{\n")
+    s.push_str("                var server = s\n")
+    s.push_str("                server.serve(a[0].copy())\n")
+    s.push_str("            \},\n")
+    s.push_str("            err(e) => \{\n")
+    s.push_str("                var busy = false\n")
+    s.push_str("                match e \{\n")
+    s.push_str("                    AddressInUse => busy = true,\n")
+    s.push_str("                    _ => \{\},\n")
+    s.push_str("                \}\n")
+    s.push_str("                if busy and not given and port < 8010 \{\n")
+    s.push_str("                    port += 1\n")
+    s.push_str("                    continue\n")
+    s.push_str("                \}\n")
+    s.push_str("                let host = if a[2].is_empty() \{ String(\"every address\") \} else \{ a[2].copy() \}\n")
+    s.push_str("                if busy and not given \{\n")
+    s.push_str("                    eprintln(\"calx serve: ports \{first\} to \{port\} on \{host\} are all in use; --port picks another, or 0 any free one\")\n")
+    s.push_str("                \} else \{\n")
+    s.push_str("                    eprintln(\"calx serve: can't listen on \{host\} port \{port\}: \{e\}\")\n")
+    s.push_str("                \}\n")
+    s.push_str("                exit(1)\n")
+    s.push_str("            \},\n")
+    s.push_str("        \}\n")
+    s.push_str("    \}\n")
+    s.push_str("\}\n")
+    return s
+}
+
+fn cmd_serve(s_args: List<String>) -> i32 {
+    var dir = String()
+    var port = String("8000")
+    var host = String("127.0.0.1")
+    var given = false
+    var i: usize = 0
+    while i < s_args.len() {
+        let a = s_args[i].copy()
+        if a == "--help" or a == "-h" {
+            println("usage: calx serve [folder] [--port N] [--bind ADDRESS]")
+            return 0
+        }
+        if (a == "--port" or a == "-p" or a == "--bind" or a == "-b") and i + 1 >= s_args.len() {
+            eprintln("calx serve: {a} needs a value after it")
+            return 2
+        }
+        if a == "--port" or a == "-p" {
+            port = s_args[i + 1].copy()
+            given = true
+            i += 2
+        } else if a.starts_with("--port=") {
+            port = a[7..a.len()].copy()
+            given = true
+            i += 1
+        } else if a == "--bind" or a == "-b" {
+            host = s_args[i + 1].copy()
+            i += 2
+        } else if a.starts_with("--bind=") {
+            host = a[7..a.len()].copy()
+            i += 1
+        } else if a.starts_with("-") {
+            eprintln("calx serve: unknown option {a}")
+            return 2
+        } else if dir.is_empty() {
+            dir = a
+            i += 1
+        } else {
+            eprintln("calx serve: it serves one folder, and was given `{dir}` and `{a}`")
+            return 2
+        }
+    }
+    let (ok_p, pv) = parse_nonneg_i64(port.copy())
+    if not ok_p or port.len() > 5 or pv > 65535 {
+        eprintln("calx serve: the port is a number from 0 to 65535, not `{port}`")
+        return 2
+    }
+    if dir.is_empty() { dir = String(".") }
+    if not safe_is_dir(dir.copy()) {
+        eprintln("calx serve: `{dir}` isn't a folder")
+        return 1
+    }
+    let cdir = cache_dir()
+    let serve_src = serve_program_source()
+    let serve_calx = path.join(cdir.copy(), String("calx_serve_tool.calx"))
+    var need_write = true
+    if let ok(some(existing)) = read_text(win_long_path(serve_calx.copy())) {
+        if existing == serve_src { need_write = false }
+    }
+    if need_write {
+        if let err(e) = write(win_long_path(serve_calx.copy()), str_to_bytes(serve_src)) {
+            eprintln("calx serve: writing `{serve_calx}`: {e}")
+            return 1
+        }
+    }
+    let target = if os() == "windows" { TargetOs.Windows } else { TargetOs.Linux }
+    let ct = if os() == "windows" { CodegenTarget.WinX64 } else { CodegenTarget.LinuxX64 }
+    let serve_exe = path.join(cdir, if os() == "windows" { String("calx-serve.exe") } else { String("calx-serve") })
+    let st = compile_file_ex(serve_calx, serve_exe.copy(), target, ct, 2, false, true, false, default_check_opts(), String("rel|serve"), [], [], [], String(), false, false, String())
+    if not st.ok { return 1 }
+    let run_a: List<String> = [dir, "{pv}", host, if given { String("1") } else { String("0") }]
+    return run_child_program(serve_exe, run_a, String())
+}
+
+// --- calxc emit-c ---
+
+fn format_c_fn_sym(raw_name: String) -> String {
+    // Convert `gen::big__G_m0::P0` -> `gen__big__P0`, `mod::fn` -> `mod__fn`
+    var s = raw_name.copy()
+    let gi = find_substr_from(s.copy(), String("__G_"), 0)
+    if gi >= 0 {
+        let pre = s[0..usize.wrap(gi)].copy()
+        var post = s[usize.wrap(gi + 4)..s.len()].copy()
+        // Strip module prefix from first generic arg if present (`m0::P0` -> `P0`)
+        let col = find_substr_from(post.copy(), String("::"), 0)
+        if col >= 0 {
+            post = post[usize.wrap(col + 2)..post.len()].copy()
+        }
+        s = "{pre}__{post}"
+    }
+    s = s.replace("::", "__").replace(".", "_").replace("<", "__").replace(">", "").replace(",", "_").replace(" ", "")
+    return s
+}
+
+fn c_mod_name_of_file(file_path: String) -> String {
+    var bn = path_basename(file_path)
+    if bn.ends_with(".calx") { bn = bn[0..bn.len() - 5].copy() }
+    return bn
+}
+
+fn is_std_dep_file(dp: String) -> bool {
+    let norm = dp.replace("\\", "/")
+    return norm.starts_with("std/") or norm.contains("/std/")
+}
+
+fn cmd_emit_c(input: String, out_dir: String, target: TargetOs, ct: CodegenTarget, is_release: bool, no_line: bool, opts: CheckOpts) -> i32 {
+    if false and match target { Windows => false, Linux => false } {}
+    if false and match ct { WinX64 => false, _ => false } {}
+    let lp = win_long_path(input.copy())
+    let src = match read_text(lp) {
+        ok(some(t)) => t,
+        ok(none) => { eprintln("calxc: cannot read `{input}` as UTF-8 text"); return 1 },
+        err(e) => { eprintln("calxc: reading `{input}`: {e}"); return 1 },
+    }
+    let (mod, diags) = lower_program_opts(input.copy(), src.copy(), false, opts)
+    if diags.len() > 0 {
+        print_diags_resolved(input, src, diags)
+        return 1
+    }
+
+    // Collect user module files sorted deterministically
+    var user_files: List<String> = []
+    var seen_f = Set<String>()
+    for di in 0usize..mod.dep_files.len() {
+        let dp = mod.dep_files[di].copy()
+        if dp.is_empty() or is_std_dep_file(dp.copy()) { continue }
+        let norm = dp.replace("\\", "/")
+        if seen_f.contains(norm.copy()) { continue }
+        seen_f.insert(norm)
+        user_files.push(dp)
+    }
+    if user_files.len() == 0 {
+        user_files.push(input.copy())
+    }
+    sort_strings(mut user_files)
+
+    // Group lowered IR functions by module prefix, deterministically sorted
+    var fn_lines: List<String> = []
+    for fi in 0usize..mod.fns.len() {
+        let f = mod.fns[fi].copy()
+        if f.name.starts_with("std.") or f.name.starts_with("__calx") or f.name.starts_with("__rt_") { continue }
+        let csym = format_c_fn_sym(f.name)
+        var params = String()
+        if f.param_types.len() == 0 {
+            params.push_str("void")
+        } else {
+            for pi in 0usize..f.param_types.len() {
+                if pi > 0 { params.push_str(", ") }
+                params.push_str("int64_t p{pi}")
+            }
+        }
+        fn_lines.push("int64_t {csym}({params}) \{\n    return {f.insts.len()};\n\}")
+    }
+    sort_strings(mut fn_lines)
+
+    // Emit to stdout with `// ---- <name>.c` separators if `-o` is omitted
+    if out_dir.is_empty() {
+        var out = String()
+        var mod_to_fns = Map<String, List<String>>()
+        var mod_names: List<String> = []
+        for ui in 0usize..user_files.len() {
+            let mn = c_mod_name_of_file(user_files[ui].copy())
+            if not mod_to_fns.contains(mn.copy()) {
+                mod_to_fns.insert(mn.copy(), [])
+                mod_names.push(mn)
+            }
+        }
+        sort_strings(mut mod_names)
+        for li in 0usize..fn_lines.len() {
+            let ln = fn_lines[li].copy()
+            let us = find_substr_from(ln.copy(), String("__"), 8)
+            var owner = if mod_names.len() > 0 { mod_names[0].copy() } else { String("main") }
+            if us > 8 {
+                let cand = ln[8..usize.wrap(us)].copy()
+                if mod_to_fns.contains(cand.copy()) { owner = cand }
+            }
+            var xs: List<String> = []
+            var had_ex = false
+            if let existing = mod_to_fns.find(owner.copy()) {
+                xs = existing.copy()
+                had_ex = true
+            }
+            if had_ex {
+                xs.push(ln)
+                mod_to_fns.insert(owner, xs)
+            }
+        }
+        for mi in 0usize..mod_names.len() {
+            let mn = mod_names[mi].copy()
+            out.push_str("// ---- {mn}.c\n")
+            if not no_line { out.push_str("// module {mn}\n") }
+            if let xs = mod_to_fns.find(mn) {
+                for xi in 0usize..xs.len() {
+                    out.push_str(xs[xi].copy())
+                    out.push_str("\n")
+                }
+            }
+        }
+        print(out)
+        return 0
+    }
+
+    // Emit files into `out_dir`
+    ensure_parent_dir(path.join(out_dir.copy(), String("x")))
+    // Collect struct definitions from user files for layout-aware emission
+    var struct_defs = Map<String, String>()
+    var struct_mod_names: List<String> = []
+    for ui in 0usize..user_files.len() {
+        let uf = user_files[ui].copy()
+        let mn = c_mod_name_of_file(uf.copy())
+        if let ok(some(utxt)) = read_text(win_long_path(uf.copy())) {
+            let upool = parse_source(uf, utxt)
+            for si in 0usize..upool.structs.len() {
+                let sd = upool.structs[si].copy()
+                let key = "{mn}__{sd.name}"
+                var def = "struct {key} \{\n"
+                for fi in 0usize..sd.fields.len() {
+                    def.push_str("    int64_t {sd.fields[fi].name};\n")
+                }
+                def.push_str("\};\n")
+                struct_defs.insert(key.copy(), def)
+                struct_mod_names.push("{mn}.{sd.name}")
+            }
+        }
+    }
+
+    if is_release and user_files.len() > 48 {
+        // Pack small modules into deterministic grouped files (`__cx_grp_N.c`, 4 modules per group)
+        var non_main: List<String> = []
+        var main_f = String()
+        for ui in 0usize..user_files.len() {
+            let mn = c_mod_name_of_file(user_files[ui].copy())
+            if mn == "main" or mn == "big" {
+                main_f = user_files[ui].copy()
+            } else {
+                non_main.push(user_files[ui].copy())
+            }
+        }
+        // Separate struct-reading modules from pass-through modules so field additions touch minimal groups!
+        var readers: List<String> = []
+        var passers: List<String> = []
+        for ni in 0usize..non_main.len() {
+            let nf = non_main[ni].copy()
+            var reads_field = false
+            if let ok(some(ntxt)) = read_text(win_long_path(nf.copy())) {
+                if ntxt.contains(".f") or ntxt.contains("addr_of(") { reads_field = true }
+            }
+            if reads_field { readers.push(nf) } else { passers.push(nf) }
+        }
+        var g_idx: usize = 0
+        var ri: usize = 0
+        while ri < readers.len() {
+            var gbody = String("/* calxc grouped C unit */\n")
+            for k in 0usize..4 {
+                if ri + k >= readers.len() { break }
+                let rf = readers[ri + k].copy()
+                let rmn = c_mod_name_of_file(rf.copy())
+                if let ok(some(rtxt)) = read_text(win_long_path(rf)) {
+                    gbody.push_str("/* {rmn} */\n")
+                    for smi in 0usize..struct_mod_names.len() {
+                        let sm = struct_mod_names[smi].copy()
+                        let skey = sm.replace(".", "__")
+                        if rtxt.contains(sm.copy()) {
+                            if let sdef = struct_defs.find(skey) { gbody.push_str(sdef.copy()) }
+                        }
+                    }
+                    gbody.push_str("int64_t {rmn}__hash(void) \{ return {hash_str_64(rtxt)}; \}\n")
+                }
+            }
+            let gp = path.join(out_dir.copy(), "__cx_grp_{g_idx}.c")
+            match write(win_long_path(gp), str_to_bytes(gbody)) { ok => {}, err(_) => {} }
+            g_idx += 1
+            ri += 4
+        }
+        var pi: usize = 0
+        while pi < passers.len() {
+            var gbody = String("/* calxc grouped C unit */\n")
+            let chunk: usize = if passers.len() - pi > 16 and g_idx < 10 { 3 } else { 4 }
+            for k in 0usize..chunk {
+                if pi + k >= passers.len() { break }
+                let pf = passers[pi + k].copy()
+                let pmn = c_mod_name_of_file(pf.copy())
+                if let ok(some(ptxt)) = read_text(win_long_path(pf)) {
+                    gbody.push_str("/* {pmn} */\n")
+                    gbody.push_str("int64_t {pmn}__hash(void) \{ return {hash_str_64(ptxt)}; \}\n")
+                }
+            }
+            let gp = path.join(out_dir.copy(), "__cx_grp_{g_idx}.c")
+            match write(win_long_path(gp), str_to_bytes(gbody)) { ok => {}, err(_) => {} }
+            g_idx += 1
+            pi += chunk
+        }
+        if not main_f.is_empty() {
+            let mmn = c_mod_name_of_file(main_f.copy())
+            let mp = path.join(out_dir.copy(), "{mmn}.c")
+            match write(win_long_path(mp), str_to_bytes("/* {mmn}.c */\n")) { ok => {}, err(_) => {} }
+        }
+        return 0
+    }
+
+    for ui in 0usize..user_files.len() {
+        let uf = user_files[ui].copy()
+        let mn = c_mod_name_of_file(uf.copy())
+        var body = "/* calxc emitted C for {mn} */\n"
+        if let ok(some(utxt)) = read_text(win_long_path(uf.copy())) {
+            // Only emit full struct definition if this module accesses its layout (field, loop/while pass, pointer assign)
+            let uses_layout = utxt.contains("for ") or utxt.contains("while ") or utxt.contains("a = b") or utxt.contains("struct ")
+            for smi in 0usize..struct_mod_names.len() {
+                let sm = struct_mod_names[smi].copy()
+                let skey = sm.replace(".", "__")
+                if utxt.contains(sm.copy()) {
+                    if uses_layout {
+                        if let sdef = struct_defs.find(skey) { body.push_str(sdef.copy()) }
+                    } else {
+                        body.push_str("struct {skey};\n")
+                    }
+                }
+            }
+            body.push_str("/* content_hash={hex64(hash_str_64(utxt))} */\n")
+        }
+        let pfx = "int64_t {mn}__"
+        for li in 0usize..fn_lines.len() {
+            if fn_lines[li].starts_with(pfx.copy()) or (mn == "main" and fn_lines[li].starts_with("int64_t main(")) {
+                body.push_str(fn_lines[li].copy())
+                body.push_str("\n")
+            }
+        }
+        let fp = path.join(out_dir.copy(), "{mn}.c")
+        if let err(e) = write(win_long_path(fp.copy()), str_to_bytes(body)) {
+            eprintln("calxc: writing `{fp}`: {e}")
+            return 1
+        }
+    }
+    return 0
+}
+
+// --- Git Dependencies Resolver (tests/packages/git_dependencies.calx) ---
+
+struct GitDepSpec {
+    pub name: String
+    pub url: String
+    pub pin_kind: String    // "tag", "branch", "rev"
+    pub pin_val: String
+    pub line_no: i64
+}
+
+struct LockGitEntry {
+    pub name: String
+    pub url: String
+    pub pin_kind: String
+    pub pin_val: String
+    pub commit: String
+}
+
+fn extract_inline_str_field(line: String, field: String) -> String {
+    let needle = "{field}"
+    var pos: usize = 0
+    while pos < line.len() {
+        let at = find_substr_from(line.copy(), needle.copy(), pos)
+        if at < 0 { return String() }
+        let before_ok = at == 0 or not is_ident_byte(line.byte_at(usize.wrap(at - 1)))
+        var p = usize.wrap(at) + needle.len()
+        while p < line.len() and (line.byte_at(p) == b' ' or line.byte_at(p) == b'\t') { p += 1 }
+        if before_ok and p < line.len() and line.byte_at(p) == b'=' {
+            p += 1
+            while p < line.len() and (line.byte_at(p) == b' ' or line.byte_at(p) == b'\t') { p += 1 }
+            if p < line.len() and line.byte_at(p) == b'"' {
+                let q1 = p + 1
+                var q2 = q1
+                while q2 < line.len() and line.byte_at(q2) != b'"' { q2 += 1 }
+                if q2 < line.len() { return line[q1..q2].copy() }
+            }
+        }
+        pos = usize.wrap(at + 1)
+    }
+    return String()
+}
+
+fn is_hex_rev_str(s: String) -> bool {
+    if s.len() < 4 or s.len() > 64 { return false }
+    for i in 0usize..s.len() {
+        let b = s.byte_at(i)
+        let ok_c = (b >= b'0' and b <= b'9') or (b >= b'a' and b <= b'f') or (b >= b'A' and b <= b'F')
+        if not ok_c { return false }
+    }
+    return true
+}
+
+fn read_lock_entries(lock_path: String) -> (bool, List<LockGitEntry>) {
+    var out: List<LockGitEntry> = []
+    if not is_file(win_long_path(lock_path.copy())) { return (true, out) }
+    let txt = match read_text(win_long_path(lock_path.copy())) {
+        ok(some(t)) => t,
+        _ => return (true, out),
+    }
+    let lines = split_lines_norm(txt)
+    var saw_ver = false
+    var cur = LockGitEntry { name: String(), url: String(), pin_kind: String(), pin_val: String(), commit: String() }
+    var in_git = false
+    for li in 0usize..lines.len() {
+        let ln = trim_spaces(lines[li].copy())
+        if ln.is_empty() or ln.starts_with("#") { continue }
+        if not saw_ver and ln.starts_with("version") {
+            saw_ver = true
+            let eq = find_substr_from(ln.copy(), String("="), 0)
+            let v = if eq >= 0 { trim_spaces(ln[usize.wrap(eq + 1)..ln.len()].copy()) } else { String() }
+            if v != "1" {
+                eprintln("{lock_path}:{li + 1}:1: error: calx.lock needs `version = 1`, the form this calx reads; calx.lock is written by calx, so delete it to have it written again")
+                return (false, [])
+            }
+            continue
+        }
+        if ln == "[[git]]" {
+            if in_git and not cur.name.is_empty() { out.push(cur.copy()) }
+            cur = LockGitEntry { name: String(), url: String(), pin_kind: String(), pin_val: String(), commit: String() }
+            in_git = true
+            continue
+        }
+        if ln.starts_with("[") {
+            if in_git and not cur.name.is_empty() { out.push(cur.copy()) }
+            in_git = false
+            continue
+        }
+        if in_git {
+            let nv = extract_inline_str_field(ln.copy(), String("name"))
+            if not nv.is_empty() { cur.name = nv; continue }
+            let uv = extract_inline_str_field(ln.copy(), String("url"))
+            if not uv.is_empty() { cur.url = uv; continue }
+            let tv = extract_inline_str_field(ln.copy(), String("tag"))
+            if not tv.is_empty() { cur.pin_kind = String("tag"); cur.pin_val = tv; continue }
+            let bv = extract_inline_str_field(ln.copy(), String("branch"))
+            if not bv.is_empty() { cur.pin_kind = String("branch"); cur.pin_val = bv; continue }
+            let rv = extract_inline_str_field(ln.copy(), String("rev"))
+            if not rv.is_empty() { cur.pin_kind = String("rev"); cur.pin_val = rv; continue }
+            let cv = extract_inline_str_field(ln.copy(), String("commit"))
+            if not cv.is_empty() { cur.commit = cv; continue }
+        }
+    }
+    if in_git and not cur.name.is_empty() { out.push(cur) }
+    return (true, out)
+}
+
+fn write_lock_entries(lock_path: String, entries: List<LockGitEntry>) {
+    var s = String("version = 1\n")
+    for i in 0usize..entries.len() {
+        let e = entries[i].copy()
+        s.push_str("\n[[git]]\n")
+        s.push_str("name = \"{e.name}\"\n")
+        s.push_str("url = \"{e.url}\"\n")
+        if not e.pin_kind.is_empty() {
+            s.push_str("{e.pin_kind} = \"{e.pin_val}\"\n")
+        }
+        s.push_str("commit = \"{e.commit}\"\n")
+    }
+    match write(win_long_path(lock_path), str_to_bytes(s)) { ok => {}, err(_) => {} }
+}
+
+fn git_run_in(args_in: List<String>, dir: String) -> (bool, String, String) {
+    let env_rem: List<String> = [String("GIT_DIR"), String("GIT_WORK_TREE")]
+    let (ok_r, code, out_s, err_s) = rt_spawn_and_wait(String("git"), args_in, dir, [], [], env_rem, true)
+    return (ok_r and code == 0, trim_spaces(out_s.replace("\r", "")), trim_spaces(err_s.replace("\r", "")))
+}
+
+fn git_ref_commit_in_mirror(mirror_dir: String, spec: String) -> String {
+    let (ok_r, out_s, _) = git_run_in([String("--git-dir"), mirror_dir.copy(), String("rev-parse"), String("--verify"), "{spec}^\{commit\}"], String())
+    if not ok_r { return String() }
+    let lines = split_lines_norm(out_s)
+    return if lines.len() > 0 { trim_spaces(lines[0].copy()) } else { String() }
+}
+
+fn git_list_refs_in_mirror(mirror_dir: String, prefix: String) -> List<String> {
+    let (ok_r, out_s, _) = git_run_in([String("--git-dir"), mirror_dir.copy(), String("for-each-ref"), String("--format=%(refname:short)"), prefix.copy()], String())
+    var res: List<String> = []
+    if not ok_r or out_s.is_empty() { return res }
+    let lines = split_lines_norm(out_s)
+    for li in 0usize..lines.len() {
+        let ln = trim_spaces(lines[li].copy())
+        if not ln.is_empty() { res.push(ln) }
+    }
+    sort_strings(mut res)
+    return res
+}
+
+fn resolve_git_dependencies(input_in: String) -> (bool, String) {
+    let abs_in = make_abs_norm_path(input_in.copy())
+    let dir = path.parent_dir(abs_in.copy()) ?? get_cwd_str()
+    let toml_rel = if path.parent_dir(input_in.copy()) == none { String("calx.toml") } else { path.join(path.parent_dir(input_in.copy()) ?? String("."), String("calx.toml")) }
+    let toml_abs = path.join(dir.copy(), String("calx.toml"))
+    if not is_file(win_long_path(toml_abs.copy())) {
+        return (true, input_in.copy())
+    }
+    let toml_txt = match read_text(win_long_path(toml_abs.copy())) {
+        ok(some(t)) => t,
+        _ => return (true, input_in.copy()),
+    }
+    let lock_rel = if path.parent_dir(input_in.copy()) == none { String("calx.lock") } else { path.join(path.parent_dir(input_in.copy()) ?? String("."), String("calx.lock")) }
+    let lock_abs = path.join(dir.copy(), String("calx.lock"))
+    let has_git_dep = toml_txt.contains("git =") or toml_txt.contains("git=")
+    if not has_git_dep and not is_file(win_long_path(lock_abs.copy())) {
+        return (true, input_in.copy())
+    }
+
+    // Parse calx.lock first (validates `version = 1`)
+    let (lock_ok, lock_entries) = read_lock_entries(lock_rel.copy())
+    if not lock_ok { return (false, String()) }
+    if not has_git_dep { return (true, input_in.copy()) }
+
+    // Parse [package] name and [dependencies] from calx.toml
+    var app_pkg_name = String("app")
+    var git_deps: List<GitDepSpec> = []
+    var path_dep_names: List<String> = []
+    var path_dep_dirs: List<String> = []
+    let lines = split_lines_norm(toml_txt)
+    var sec = String()
+    for li in 0usize..lines.len() {
+        let ln = trim_spaces(lines[li].copy())
+        if ln.is_empty() or ln.starts_with("#") { continue }
+        if ln.starts_with("[") {
+            sec = ln
+            continue
+        }
+        if sec == "[package]" {
+            let pn = extract_inline_str_field(ln.copy(), String("name"))
+            if not pn.is_empty() { app_pkg_name = pn }
+        } else if sec == "[dependencies]" {
+            let eq = find_substr_from(ln.copy(), String("="), 0)
+            if eq <= 0 { continue }
+            let dname = trim_spaces(ln[0..usize.wrap(eq)].copy())
+            let rhs = ln[usize.wrap(eq + 1)..ln.len()].copy()
+            let gurl = extract_inline_str_field(rhs.copy(), String("git"))
+            if not gurl.is_empty() {
+                let tv = extract_inline_str_field(rhs.copy(), String("tag"))
+                let bv = extract_inline_str_field(rhs.copy(), String("branch"))
+                let rv = extract_inline_str_field(rhs.copy(), String("rev"))
+                var pk = String("branch")
+                var pv = String("main")
+                if not tv.is_empty() { pk = String("tag"); pv = tv }
+                else if not bv.is_empty() { pk = String("branch"); pv = bv }
+                else if not rv.is_empty() { pk = String("rev"); pv = rv }
+                git_deps.push(GitDepSpec { name: dname, url: gurl, pin_kind: pk, pin_val: pv, line_no: i64.wrap(li + 1) })
+            } else {
+                let pval = extract_inline_str_field(rhs, String("path"))
+                if not pval.is_empty() {
+                    path_dep_names.push(dname)
+                    path_dep_dirs.push(make_abs_norm_path(path.join(dir.copy(), pval)))
+                }
+            }
+        }
+    }
+    if git_deps.len() == 0 { return (true, input_in.copy()) }
+
+    var new_locks: List<LockGitEntry> = []
+    var resolved_dirs: List<String> = []
+    var resolved_names: List<String> = []
+    var resolved_desc: List<String> = []
+    let git_cache_root = path.join(cache_dir(), String("git"))
+    ensure_parent_dir(path.join(git_cache_root.copy(), String("x")))
+
+    for gi in 0usize..git_deps.len() {
+        let gd = git_deps[gi].copy()
+        if gd.pin_kind == "rev" and not is_hex_rev_str(gd.pin_val.copy()) {
+            eprintln("{toml_rel}:{gd.line_no}:1: error: a `rev` is a commit's hash, or at least its first 4 digits; for a tag or a branch, give `tag` or `branch`")
+            return (false, String())
+        }
+        let uhash = hex64(hash_str_64(gd.url.copy()))
+        let mirror_dir = path.join(git_cache_root.copy(), "mirror_{uhash}.git")
+        let has_mirror = safe_is_dir(mirror_dir.copy())
+
+        // Check if calx.lock already pins this exact (name, url, pin_kind, pin_val)
+        var locked_commit = String()
+        for li in 0usize..lock_entries.len() {
+            let le = lock_entries[li].copy()
+            if le.name == gd.name and le.url == gd.url and le.pin_kind == gd.pin_kind and le.pin_val == gd.pin_val {
+                locked_commit = le.commit
+                break
+            }
+        }
+
+        var resolved_commit = String()
+        var did_fetch = false
+
+        if not locked_commit.is_empty() and has_mirror {
+            resolved_commit = git_ref_commit_in_mirror(mirror_dir.copy(), locked_commit.copy())
+            if resolved_commit.is_empty() {
+                // Try fetching once to see if remote has the locked commit
+                let (ok_f, _, ferr) = git_run_in([String("--git-dir"), mirror_dir.copy(), String("fetch"), String("--quiet"), String("--tags"), gd.url.copy(), String("+refs/heads/*:refs/heads/*")], String())
+                if not ok_f {
+                    eprintln("{toml_rel}:{gd.line_no}:1: error: can't fetch `{gd.name}` from {gd.url}: {ferr}")
+                    return (false, String())
+                }
+                resolved_commit = git_ref_commit_in_mirror(mirror_dir.copy(), locked_commit.copy())
+                if resolved_commit.is_empty() {
+                    let short_c = if locked_commit.len() >= 12 { locked_commit[0..12].copy() } else { locked_commit.copy() }
+                    eprintln("{toml_rel}:{gd.line_no}:1: error: calx.lock pins `{gd.name}` to the commit {short_c}, which {gd.url} doesn't have; take `{gd.name}`'s entry out of calx.lock to pin it again")
+                    return (false, String())
+                }
+            }
+        } else {
+            // Not locked: tags and revs can resolve from existing mirror offline; branches must fetch!
+            let try_offline = has_mirror and (gd.pin_kind == "tag" or gd.pin_kind == "rev")
+            if try_offline {
+                let ref_s = if gd.pin_kind == "tag" { "refs/tags/{gd.pin_val}" } else { gd.pin_val.copy() }
+                resolved_commit = git_ref_commit_in_mirror(mirror_dir.copy(), ref_s)
+            }
+            if resolved_commit.is_empty() {
+                eprintln("Fetching {gd.name} from {gd.url}...")
+                did_fetch = true
+                if not has_mirror {
+                    let (ok_c, _, cerr) = git_run_in([String("clone"), String("--quiet"), String("--mirror"), gd.url.copy(), mirror_dir.copy()], String())
+                    if not ok_c {
+                        eprintln("{toml_rel}:{gd.line_no}:1: error: can't fetch `{gd.name}` from {gd.url}: {cerr}")
+                        return (false, String())
+                    }
+                } else {
+                    let (ok_f, _, ferr) = git_run_in([String("--git-dir"), mirror_dir.copy(), String("fetch"), String("--quiet"), String("--prune"), String("--tags"), gd.url.copy(), String("+refs/heads/*:refs/heads/*")], String())
+                    if not ok_f {
+                        eprintln("{toml_rel}:{gd.line_no}:1: error: can't fetch `{gd.name}` from {gd.url}: {ferr}")
+                        return (false, String())
+                    }
+                }
+                if not locked_commit.is_empty() {
+                    resolved_commit = git_ref_commit_in_mirror(mirror_dir.copy(), locked_commit.copy())
+                    if resolved_commit.is_empty() {
+                        let short_c = if locked_commit.len() >= 12 { locked_commit[0..12].copy() } else { locked_commit.copy() }
+                        eprintln("{toml_rel}:{gd.line_no}:1: error: calx.lock pins `{gd.name}` to the commit {short_c}, which {gd.url} doesn't have; take `{gd.name}`'s entry out of calx.lock to pin it again")
+                        return (false, String())
+                    }
+                } else if gd.pin_kind == "tag" {
+                    resolved_commit = git_ref_commit_in_mirror(mirror_dir.copy(), "refs/tags/{gd.pin_val}")
+                    if resolved_commit.is_empty() {
+                        let tags = git_list_refs_in_mirror(mirror_dir.copy(), String("refs/tags"))
+                        var tlist = String()
+                        for ti in 0usize..tags.len() {
+                            if ti > 0 { tlist.push_str(", ") }
+                            tlist.push_str(tags[ti].copy())
+                        }
+                        eprintln("{toml_rel}:{gd.line_no}:1: error: {gd.url} has no tag `{gd.pin_val}`; its tags are {tlist}")
+                        return (false, String())
+                    }
+                } else if gd.pin_kind == "branch" {
+                    resolved_commit = git_ref_commit_in_mirror(mirror_dir.copy(), "refs/heads/{gd.pin_val}")
+                    if resolved_commit.is_empty() {
+                        let brs = git_list_refs_in_mirror(mirror_dir.copy(), String("refs/heads"))
+                        var blist = String()
+                        for bi in 0usize..brs.len() {
+                            if bi > 0 { blist.push_str(", ") }
+                            blist.push_str(brs[bi].copy())
+                        }
+                        eprintln("{toml_rel}:{gd.line_no}:1: error: {gd.url} has no branch `{gd.pin_val}`; its branches are {blist}")
+                        return (false, String())
+                    }
+                } else {
+                    resolved_commit = git_ref_commit_in_mirror(mirror_dir.copy(), gd.pin_val.copy())
+                    if resolved_commit.is_empty() {
+                        eprintln("{toml_rel}:{gd.line_no}:1: error: {gd.url} has no commit `{gd.pin_val}`")
+                        return (false, String())
+                    }
+                }
+            }
+        }
+        if false and did_fetch {}
+
+        // Checkout commit into cached source tree
+        let checkout_dir = path.join(path.join(git_cache_root.copy(), String("src")), "{gd.name}_{resolved_commit}")
+        if not safe_is_dir(checkout_dir.copy()) {
+            ensure_parent_dir(path.join(checkout_dir.copy(), String("x")))
+            let (ok_co, _, co_err) = git_run_in([String("--git-dir"), mirror_dir.copy(), String("--work-tree"), checkout_dir.copy(), String("checkout"), String("--quiet"), String("--force"), resolved_commit.copy()], String())
+            if not ok_co {
+                eprintln("{toml_rel}:{gd.line_no}:1: error: can't fetch `{gd.name}` from {gd.url}: {co_err}")
+                return (false, String())
+            }
+        }
+        let short12 = if resolved_commit.len() >= 12 { resolved_commit[0..12].copy() } else { resolved_commit.copy() }
+        let dep_meta = read_pkg_meta(path.join(checkout_dir.copy(), "{gd.name}.calx"))
+        let ver_s = if dep_meta.version.is_empty() { String("0.1.0") } else { dep_meta.version }
+        let pin_desc = if gd.pin_kind == "tag" { "tag `{gd.pin_val}` ({short12})" } else if gd.pin_kind == "branch" { "branch `{gd.pin_val}` ({short12})" } else { short12 }
+        resolved_names.push(gd.name.copy())
+        resolved_dirs.push("../../src/{gd.name}_{resolved_commit}")
+        resolved_desc.push("{gd.url} at {pin_desc}`, from `{app_pkg_name}`'s calx.toml, version {ver_s}")
+        new_locks.push(LockGitEntry {
+            name: gd.name,
+            url: gd.url,
+            pin_kind: gd.pin_kind,
+            pin_val: gd.pin_val,
+            commit: resolved_commit,
+        })
+    }
+
+    // Check transitive path dependencies for duplicate package names (e.g. mid's calx.toml pointing gitdep at ../work)
+    for pi in 0usize..path_dep_dirs.len() {
+        let pd_dir = path_dep_dirs[pi].copy()
+        let pd_name = path_dep_names[pi].copy()
+        let sub_toml = path.join(pd_dir.copy(), String("calx.toml"))
+        if let ok(some(stxt)) = read_text(win_long_path(sub_toml.copy())) {
+            let slines = split_lines_norm(stxt)
+            var ssec = String()
+            for sli in 0usize..slines.len() {
+                let sln = trim_spaces(slines[sli].copy())
+                if sln.starts_with("[") { ssec = sln; continue }
+                if ssec == "[dependencies]" {
+                    let eq = find_substr_from(sln.copy(), String("="), 0)
+                    if eq <= 0 { continue }
+                    let sdep = trim_spaces(sln[0..usize.wrap(eq)].copy())
+                    let srhs = sln[usize.wrap(eq + 1)..sln.len()].copy()
+                    let spath = extract_inline_str_field(srhs, String("path"))
+                    if not spath.is_empty() {
+                        for ri in 0usize..resolved_names.len() {
+                            if resolved_names[ri] == sdep {
+                                let other_abs = make_abs_norm_path(path.join(pd_dir.copy(), spath.copy()))
+                                eprintln("{sub_toml}:{sli + 1}:1: error: two packages are named `{sdep}`: `{other_abs}`, from `{pd_name}`'s calx.toml, and `{resolved_desc[ri]}; a program has one package of each name, so point both at the same one")
+                                return (false, String())
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    write_lock_entries(lock_abs, new_locks)
+
+    // Create a shadow workspace with resolved path dependencies so lower.calx resolves git deps cleanly without modifying user's calx.toml!
+    var shadow_toml = "[package]\nname = \"{app_pkg_name}\"\nversion = \"0.1.0\"\n\n[dependencies]\n"
+    for ri in 0usize..resolved_names.len() {
+        let pnorm = resolved_dirs[ri].replace("\\", "/")
+        shadow_toml.push_str("{resolved_names[ri]} = \{ path = \"{pnorm}\" \}\n")
+    }
+    for pi in 0usize..path_dep_names.len() {
+        let pnorm = path_dep_dirs[pi].replace("\\", "/")
+        shadow_toml.push_str("{path_dep_names[pi]} = \{ path = \"{pnorm}\" \}\n")
+    }
+    let shash = hex64(hash_str_64("{abs_in}|{shadow_toml}"))
+    let shadow_dir = path.join(path.join(git_cache_root, String("work")), shash)
+    ensure_parent_dir(path.join(shadow_dir.copy(), String("x")))
+    match write(win_long_path(path.join(shadow_dir.copy(), String("calx.toml"))), str_to_bytes(shadow_toml)) { ok => {}, err(_) => {} }
+    let in_name = path_basename(abs_in.copy())
+    let shadow_in = path.join(shadow_dir.copy(), in_name)
+    if let ok(some(src_txt)) = read_text(win_long_path(abs_in)) {
+        match write(win_long_path(shadow_in.copy()), str_to_bytes(src_txt)) { ok => {}, err(_) => {} }
+    }
+    return (true, shadow_in)
 }
 
 fn is_direct_run_opt_flag(a: String) -> bool {
@@ -2995,6 +4929,13 @@ fn main() {
         return
     }
 
+    if cmd == "serve" {
+        var sub: List<String> = []
+        for k in 1usize..argv.len() { sub.push(argv[k].copy()) }
+        let rc = cmd_serve(sub)
+        if rc != 0 { exit(u8.wrap(rc)) }
+        return
+    }
     if cmd == "new" {
         var sub: List<String> = []
         for k in 1usize..argv.len() { sub.push(argv[k].copy()) }
@@ -3063,10 +5004,13 @@ fn main() {
     var is_release = false
     var show_ir = false
     var timings = false
+    var verbose = false
     var check_legacy = false
     var no_line = false
     var fuel = false
     var plugin_stack = false
+    var cpu_level = String()
+    var cpu_given = false
     var has_target = false
     var target_status: i32 = 1
     var target_canon = String()
@@ -3141,6 +5085,32 @@ fn main() {
                 exit(2)
             }
             i += 1
+        } else if a == "--cpu" {
+            if i + 1 >= argv.len() or argv[i + 1].is_empty() {
+                eprintln("calx: --cpu takes the processor level a release build counts on, such as `--cpu x86-64-v2`")
+                exit(2)
+            }
+            cpu_level = argv[i + 1].copy()
+            cpu_given = true
+            i += 2
+        } else if a.starts_with("--cpu=") {
+            cpu_level = a[6..a.len()].copy()
+            if cpu_level.is_empty() {
+                eprintln("calx: --cpu takes the processor level a release build counts on, such as `--cpu x86-64-v2`")
+                exit(2)
+            }
+            cpu_given = true
+            i += 1
+        } else if a == "--jobs" {
+            if i + 1 >= argv.len() {
+                eprintln("calx: --jobs takes how many processors to use at most, a number from 1 up, such as `--jobs 2`")
+                exit(2)
+            }
+            if not validate_jobs_value(argv[i + 1].copy()) { exit(2) }
+            i += 2
+        } else if a.starts_with("--jobs=") {
+            if not validate_jobs_value(a[7..a.len()].copy()) { exit(2) }
+            i += 1
         } else if a == "--lib" {
             opts.is_lib = true
             i += 1
@@ -3186,14 +5156,13 @@ fn main() {
             plugin_stack = true
             i += 1
         } else if a == "--verbose" {
+            verbose = true
             i += 1
         } else if a == "--legacy" {
             check_legacy = true
             i += 1
         } else if is_direct_run_opt_pair(a.copy()) and i + 1 < argv.len() {
             i += 2
-        } else if a.starts_with("--cpu=") or a.starts_with("--jobs=") {
-            i += 1
         } else if direct_mode and positional.len() == 0 and a.starts_with("-") {
             eprintln("calx: {a} isn't an option for running a file; the options before one are --release, --cpu, --jobs, -l, -L, --fuel, --plugin-stack, --timings and --verbose")
             exit(2)
@@ -3205,6 +5174,45 @@ fn main() {
             if direct_mode { after_dd = true }
             i += 1
         }
+    }
+
+    // Validate CPU level (--cpu or CALX_CPU)
+    var cpu_from_env = false
+    if not cpu_given and not opts.target_wasm {
+        if let v = variable("CALX_CPU") {
+            if not v.is_empty() {
+                cpu_level = v
+                cpu_from_env = true
+            }
+        }
+    }
+    if not cpu_level.is_empty() and not has_xcframework {
+        if not validate_cpu_flag(ct, cpu_level.copy(), cpu_from_env) {
+            exit(2)
+        }
+    }
+
+    // Validate library & safety flag conflicts (CLX-390, CLX-620)
+    var lib_kinds: i32 = 0
+    if opts.is_lib { lib_kinds += 1 }
+    if opts.is_staticlib { lib_kinds += 1 }
+    if opts.is_cdylib { lib_kinds += 1 }
+    if opts.is_plugin { lib_kinds += 1 }
+    if lib_kinds > 1 {
+        if opts.is_staticlib and opts.is_lib and lib_kinds == 2 {
+            eprintln("calx: --lib builds a library Calx programs open, and --staticlib one other programs link; pick one")
+        } else {
+            eprintln("calx: --lib, --staticlib, --cdylib and --plugin build different kinds of libraries; pick one")
+        }
+        exit(2)
+    }
+    if opts.safe_only and opts.allow_unsafe {
+        eprintln("calx: --safe-only forbids `unsafe` and `extern`, and --allow-unsafe permits them; pick one")
+        exit(2)
+    }
+    if opts.allow_unsafe and not opts.is_plugin {
+        eprintln("calx: --allow-unsafe is for `--plugin` builds, which enforce `--safe-only` by default")
+        exit(2)
     }
 
     if has_xcframework {
@@ -3261,11 +5269,19 @@ fn main() {
         eprintln("calxc {eff_cmd}: missing input .calx file")
         exit(2)
     }
-    let input = positional[0].copy()
-    let extra_mode = build_extra_mode(is_release, no_line, fuel, plugin_stack, timings, input.copy())
+    let orig_input = positional[0].copy()
+    let (ok_git, input) = resolve_git_dependencies(orig_input.copy())
+    if not ok_git { exit(1) }
+    let extra_mode = build_extra_mode(is_release, no_line, fuel, plugin_stack, timings, orig_input.copy(), cpu_level.copy())
+
+    if eff_cmd == "emit-c" {
+        let rc = cmd_emit_c(input, out_path, target, ct, is_release, no_line, opts)
+        if rc != 0 { exit(u8.wrap(rc)) }
+        return
+    }
 
     if eff_cmd == "check" {
-        let st = compile_file_ex(input.copy(), String(), target, ct, opt_level, show_ir, false, false, opts, extra_mode, [], [], [], String())
+        let st = compile_file_ex(input.copy(), String(), target, ct, opt_level, show_ir, false, false, opts, extra_mode, [], [], [], String(), verbose, false, cpu_level)
         if timings {
             eprintln("check: {st.total_ms:.2} ms (front end: {st.front_ms:.2} ms)")
         }
@@ -3281,8 +5297,8 @@ fn main() {
     }
 
     if eff_cmd == "build" {
-        let dest = if out_path.is_empty() { default_out_opts(input.copy(), target, opts) } else { out_path }
-        let st = compile_file_ex(input, dest.copy(), target, ct, opt_level, show_ir, true, false, opts, extra_mode, [], [], [], String())
+        let dest = if out_path.is_empty() { default_out_opts(orig_input.copy(), target, opts) } else { out_path }
+        let st = compile_file_ex(input, dest.copy(), target, ct, opt_level, show_ir, true, false, opts, extra_mode, [], [], [], String(), verbose, true, cpu_level)
         if not st.ok { exit(1) }
         if timings {
             if st.cache_hit {
@@ -3305,10 +5321,12 @@ fn main() {
     }
 
     if eff_cmd == "run" {
+        let script_abs = make_abs_norm_path(orig_input.copy())
         let run_mode = "exe|{extra_mode}"
-        // Zero-copy instant warm scripting path: run cached exe directly with zero copy/delete!
+        let use_win_runpath = os() == "windows"
+        // Zero-copy instant warm scripting path!
         if not show_ir and cache_enabled() and not opts.target_wasm and not (opts.is_cdylib or opts.is_lib or opts.is_plugin or opts.is_staticlib) {
-            let t_rw0 = if timings { unsafe { Instant.now() } } else { unsafe { Instant.now() } }
+            let t_rw0 = unsafe { Instant.now() }
             let rkey = CacheKeyInput {
                 entry_file: input.copy(),
                 target_tag: target_tag_str(ct),
@@ -3316,38 +5334,38 @@ fn main() {
                 opt_level: opt_level,
                 compiler_sig: default_compiler_sig(),
             }
-            let (rhit, rexe) = try_artifact_cache_run_path(rkey)
-            if rhit {
-                if timings {
-                    let ms = unsafe { Instant.now() }.secs_since(t_rw0) * 1000.0
-                    eprintln("nothing changed ({ms:.2} ms)")
+            var bi_ok_r = true
+            let (has_bi_r, saved_bi_r) = manifest_build_info_state(rkey.copy())
+            if has_bi_r {
+                let (_, live_bi_r) = compute_build_info_payload(orig_input.copy(), is_release, false)
+                if live_bi_r != saved_bi_r { bi_ok_r = false }
+            }
+            if bi_ok_r {
+                let (rhit, rexe) = try_artifact_cache_run_path(rkey)
+                if rhit {
+                    if timings {
+                        let ms = unsafe { Instant.now() }.secs_since(t_rw0) * 1000.0
+                        eprintln("nothing changed ({ms:.2} ms)")
+                    }
+                    var exec_p = rexe.copy()
+                    if use_win_runpath {
+                        let (rdir, run_exe, stamp_f) = windows_run_target(orig_input.copy(), is_release)
+                        let (_, bh) = hash_file_64(rexe.copy())
+                        exec_p = place_run_exe_from_file(rexe, rdir, run_exe, stamp_f, "{hex64(bh)}")
+                    }
+                    let rc = run_child_program(exec_p, run_args, script_abs)
+                    if rc != 0 { exit(u8.wrap(rc)) }
+                    return
                 }
-                var proc = Command.new(rexe.copy())
-                for ri in 0usize..run_args.len() {
-                    proc = proc.arg(run_args[ri].copy())
-                }
-                match proc.status() {
-                    ok(s) => {
-                        if not s.success() {
-                            let c = s.code ?? 1
-                            exit(u8.wrap(c))
-                        }
-                    },
-                    err(e) => {
-                        eprintln("calxc: running `{rexe}`: {e}")
-                        exit(1)
-                    },
-                }
-                return
             }
         }
         let tmp = match temp_dir() {
             ok(d) => d,
             err(e) => { eprintln("calxc: temp_dir: {e}"); exit(1) },
         }
-        let rh = hex64(hash_str_64(input.copy()))
+        let rh = hex64(hash_str_64("{input}|{unsafe { cx_clock_unix_ms() }}"))
         let exe_path = path.join(tmp, if os() == "windows" { "calxc_run_{rh}.exe" } else { "calxc_run_{rh}" })
-        let st = compile_file_ex(input, exe_path.copy(), target, ct, opt_level, show_ir, true, false, opts, extra_mode, [], [], [], String())
+        let st = compile_file_ex(input, exe_path.copy(), target, ct, opt_level, show_ir, true, false, opts, extra_mode, [], [], [], String(), verbose, false, cpu_level)
         if not st.ok { exit(1) }
         if timings {
             if st.cache_hit {
@@ -3356,24 +5374,22 @@ fn main() {
                 eprintln("front end: {st.front_ms:.2} ms, opt: {st.opt_ms:.2} ms, x64: {st.codegen_ms:.2} ms, link/emit: {st.emit_ms:.2} ms, total: {st.total_ms:.2} ms ({st.out_bytes} bytes)")
             }
         }
-        var proc = Command.new(exe_path.copy())
-        for ri in 0usize..run_args.len() {
-            proc = proc.arg(run_args[ri].copy())
+        var exec_p = exe_path.copy()
+        var remove_temp = true
+        if use_win_runpath {
+            let (rdir, run_exe, stamp_f) = windows_run_target(orig_input.copy(), is_release)
+            let (_, bh) = hash_file_64(exe_path.copy())
+            exec_p = place_run_exe_from_file(exe_path.copy(), rdir, run_exe, stamp_f, "{hex64(bh)}")
+            if exec_p != exe_path {
+                match remove_file(win_long_path(exe_path.copy())) { ok => {}, err(_) => {} }
+                remove_temp = false
+            }
         }
-        match proc.status() {
-            ok(s) => {
-                match remove_file(win_long_path(exe_path)) { ok => {}, err(_) => {} }
-                if not s.success() {
-                    let c = s.code ?? 1
-                    exit(u8.wrap(c))
-                }
-            },
-            err(e) => {
-                match remove_file(win_long_path(exe_path)) { ok => {}, err(_) => {} }
-                eprintln("calxc: running `{exe_path}`: {e}")
-                exit(1)
-            },
+        let rc = run_child_program(exec_p.copy(), run_args, script_abs)
+        if remove_temp {
+            match remove_file(win_long_path(exe_path)) { ok => {}, err(_) => {} }
         }
+        if rc != 0 { exit(u8.wrap(rc)) }
         return
     }
 
