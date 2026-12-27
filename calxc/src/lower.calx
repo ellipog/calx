@@ -17298,15 +17298,43 @@ fn lower_expr_method_call(lo: mut Lowerer, e: Expr) -> i32 {
                 if lex >= 0 { return lex }
             }
         }
+        let saved_exp_m = lo.expected_type.copy()
         let base_owner = strip_generic_args(r_owner.copy())
         let mname = "{base_owner}__{e.text}"
-        var (fidx, fkey) = resolve_fn_name(lo, mname)
+        var fidx: i32 = -1
+        var fkey = String()
+        if not saved_exp_m.is_empty() {
+            let (rfi, rfk) = resolve_fn_name(lo, "{mname}__ret_{saved_exp_m}")
+            if rfi >= 0 { fidx = rfi; fkey = rfk }
+            if fidx < 0 and saved_exp_m.starts_with("List<") and saved_exp_m.ends_with(">") {
+                let inner_e = saved_exp_m[5..saved_exp_m.len() - 1].copy()
+                let (rfi2, rfk2) = resolve_fn_name(lo, "{mname}__ret_List<{inner_e}>")
+                if rfi2 >= 0 { fidx = rfi2; fkey = rfk2 }
+            }
+        }
+        if fidx < 0 {
+            let (dfi, dfk) = resolve_fn_name(lo, mname)
+            fidx = dfi
+            fkey = dfk
+        }
         if fidx < 0 and base_owner == "i64" {
-            let (fi32, fk32) = resolve_fn_name(lo, "i32__{e.text}")
-            if fi32 >= 0 { fidx = fi32; fkey = fk32 }
+            if not saved_exp_m.is_empty() {
+                let (rfi32, rfk32) = resolve_fn_name(lo, "i32__{e.text}__ret_{saved_exp_m}")
+                if rfi32 >= 0 { fidx = rfi32; fkey = rfk32 }
+            }
+            if fidx < 0 {
+                let (fi32, fk32) = resolve_fn_name(lo, "i32__{e.text}")
+                if fi32 >= 0 { fidx = fi32; fkey = fk32 }
+            }
         } else if fidx < 0 and base_owner == "i32" {
-            let (fi64, fk64) = resolve_fn_name(lo, "i64__{e.text}")
-            if fi64 >= 0 { fidx = fi64; fkey = fk64 }
+            if not saved_exp_m.is_empty() {
+                let (rfi64, rfk64) = resolve_fn_name(lo, "i64__{e.text}__ret_{saved_exp_m}")
+                if rfi64 >= 0 { fidx = rfi64; fkey = rfk64 }
+            }
+            if fidx < 0 {
+                let (fi64, fk64) = resolve_fn_name(lo, "i64__{e.text}")
+                if fi64 >= 0 { fidx = fi64; fkey = fk64 }
+            }
         }
         if fidx < 0 and (match rt { List => true, _ => false } or base_owner.starts_with("[")) {
             if let afi = lo.array_method_map.get(e.text.copy()) {
@@ -17334,6 +17362,17 @@ fn lower_expr_method_call(lo: mut Lowerer, e: Expr) -> i32 {
             }
             lo.expected_type = String()
             var cargs = lower_ordered_call_args(mut lo, ast_fidx, fidx, e.args.copy(), e.field_names.copy(), recv)
+            if e.args.len() == 1 and cargs.len() >= 2 {
+                let a0_tn = strip_generic_args(val_full_type_desc(lo, cargs[1]))
+                if not a0_tn.is_empty() {
+                    var (afi_ov, afk_ov) = resolve_fn_name(lo, "{mname}__arg_{a0_tn}")
+                    if afi_ov < 0 and a0_tn == "i64" {
+                        let (afi32, afk32) = resolve_fn_name(lo, "{mname}__arg_i32")
+                        if afi32 >= 0 { afi_ov = afi32; afk_ov = afk32 }
+                    }
+                    if afi_ov >= 0 { fidx = afi_ov; fkey = afk_ov }
+                }
+            }
             if usize.wrap(ast_fidx) < lo.pool.fns.len() and __calxc_borrow_fn(lo.pool.fns, usize.wrap(ast_fidx)).type_params.len() > 0 {
                 let mfd = __calxc_borrow_fn(lo.pool.fns, usize.wrap(ast_fidx))
                 let full_rt = find_i32_str(lo.val_type_name, recv) ?? r_owner.copy()
@@ -24468,12 +24507,13 @@ fn lower_stmt(lo: mut Lowerer, sid: i32) {
             if s.name == "ok" or s.name == "err" or s.name == "some" or s.name == "none" {
                 err_at(mut lo, s.line, s.col, "`{s.name}` is a built-in name")
             }
-            let exp_let = resolve_alias(lo, s.type_name.copy())
+            let sub_let_tn = if not s.type_name.is_empty() { subst_type_name(s.type_name.copy(), lo.tparam_subst) } else { String() }
+            let exp_let = resolve_alias(lo, sub_let_tn.copy())
             var v = lower_expr_with_expected(mut lo, s.value, exp_let.copy())
-            if not exp_let.is_empty() { v = repack_list_if_needed(mut lo, v, exp_let) }
+            if not exp_let.is_empty() { v = repack_list_if_needed(mut lo, v, exp_let.copy()) }
             mark_expr_moved(mut lo, s.value)
-            if not s.type_name.is_empty() {
-                let dtn = resolve_alias(lo, s.type_name.copy())
+            if not s.type_name.contains(".") and not exp_let.is_empty() and not exp_let.contains(".") {
+                let dtn = exp_let.copy()
                 let dst_t = parse_ir_type(dtn.copy(), lo.struct_map)
                 let src_t = val_type(lo, v)
                 let bad_str = (is_str_ty(dst_t) and not is_str_ty(src_t) and match src_t { I64 | F64 | Bool => true, _ => false }) or (is_str_ty(src_t) and match dst_t { I64 | F64 | Bool => true, _ => false })
@@ -24482,7 +24522,7 @@ fn lower_stmt(lo: mut Lowerer, sid: i32) {
                     err_at(mut lo, s.line, s.col, "expected `{s.type_name}`, found incompatible value")
                 }
             }
-            bind_local_from_type_name(mut lo, s.name.copy(), v, s.type_name.copy())
+            bind_local_from_type_name(mut lo, s.name.copy(), v, if not exp_let.is_empty() { exp_let } else { s.type_name.copy() })
             if match s.kind { Let => true, _ => false } and s.name != "_" and lo.locals.len() > 0 {
                 lo.immutable_slots.insert(lo.locals[lo.locals.len() - 1].slot)
             }
@@ -27245,6 +27285,27 @@ pub fn lower_program_opts(file_path: String, src: own String, test_mode: bool, o
             let t_key = fresh_main_str("{strip_generic_args(fd.trait_name.copy())}::{fd.owner_type}__{fd.name}")
             lo.fn_map.insert(t_key.copy(), fidx)
             lo.fn_ret_type_name.insert(t_key, m_ret.copy())
+            if fd.trait_name.contains("<") {
+                if not eff_ret.is_empty() {
+                    let rk_f = fresh_main_str("{full_name}__ret_{eff_ret}")
+                    let rk_s = fresh_main_str("{scoped_name}__ret_{eff_ret}")
+                    lo.fn_map.insert(rk_s.copy(), fidx)
+                    lo.fn_ret_type_name.insert(rk_s, m_ret.copy())
+                    lo.fn_map.insert(rk_f.copy(), fidx)
+                    lo.fn_ret_type_name.insert(rk_f, m_ret.copy())
+                }
+                if fd.params.len() == 2 {
+                    let p1_ov = strip_generic_args(resolve_alias(lo, fd.params[1].type_name.copy()))
+                    if not p1_ov.is_empty() {
+                        let ak_f = fresh_main_str("{full_name}__arg_{p1_ov}")
+                        let ak_s = fresh_main_str("{scoped_name}__arg_{p1_ov}")
+                        lo.fn_map.insert(ak_s.copy(), fidx)
+                        lo.fn_ret_type_name.insert(ak_s, m_ret.copy())
+                        lo.fn_map.insert(ak_f.copy(), fidx)
+                        lo.fn_ret_type_name.insert(ak_f, m_ret.copy())
+                    }
+                }
+            }
         }
         if not ov_from.is_empty() {
             let m_of = fresh_main_str(ov_from.copy())
