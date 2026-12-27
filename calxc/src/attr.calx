@@ -2,8 +2,8 @@
 // Supports ALL stdlib attributes (@json, @json_enum, @toml, @toml_enum, @cli, @choices, @yaml)
 // AND arbitrary user-defined `@attribute` functions via `std.meta` + native self-invocation.
 
-import std.env.{started_as, variable}
-import std.fs.{remove_dir_all, remove_file, temp_dir, write}
+import std.env.{args, started_as, variable}
+import std.fs.{is_file, read_text, remove_dir_all, remove_file, temp_dir, write}
 import std.path
 import std.process.{Command}
 import std.time.{Instant}
@@ -16,8 +16,20 @@ fn __calxc_borrow_struct(xs: List<StructDecl>, idx: usize) -> StructDecl { retur
 fn __calxc_borrow_enum(xs: List<EnumDecl>, idx: usize) -> EnumDecl { return xs[idx].copy() }
 
 fn calx_str_lit(s: String) -> String {
+    let n = s.len()
+    var needs_esc = false
+    for i in 0usize..n {
+        let c = s.byte_at(i)
+        if c == b'\\' or c == b'"' or c == b'\n' or c == b'\r' or c == b'\t' or c == b'{' or c == b'}' or c == 0u8 {
+            needs_esc = true
+            break
+        }
+    }
+    if not needs_esc {
+        return "\"{s}\""
+    }
     var out: List<u8> = [b'"']
-    for i in 0usize..s.len() {
+    for i in 0usize..n {
         let c = s.byte_at(i)
         if c == b'\\' { out.push(b'\\'); out.push(b'\\') }
         else if c == b'"' { out.push(b'\\'); out.push(b'"') }
@@ -209,8 +221,8 @@ fn list_has_str_attr(xs: List<String>, needle: String) -> bool {
     return false
 }
 
-fn subst_type_params_attr(rhs: String, params: List<String>, args: List<String>) -> String {
-    if params.len() == 0 or params.len() != args.len() { return rhs.copy() }
+fn subst_type_params_attr(rhs: String, params: List<String>, targs: List<String>) -> String {
+    if params.len() == 0 or params.len() != targs.len() { return rhs.copy() }
     var out = String()
     var i: usize = 0
     while i < rhs.len() {
@@ -225,7 +237,7 @@ fn subst_type_params_attr(rhs: String, params: List<String>, args: List<String>)
             if not prev_dot {
                 for pi in 0usize..params.len() {
                     if params[pi] == tok {
-                        out.push_str(args[pi])
+                        out.push_str(targs[pi])
                         replaced = true
                         break
                     }
@@ -254,7 +266,7 @@ fn norm_mod_attr(m: String, root_mod: String) -> String {
     return m.copy()
 }
 
-fn build_attr_lookup(pool: AstPool) -> AttrLookup {
+fn build_attr_lookup(pool: AstPool, active_mods: Set<String>) -> AttrLookup {
     let root_mod = pool.module_name.copy()
     let n_imp = pool.imports.len()
     var mod_imp_map = Map<String, String>()
@@ -267,6 +279,7 @@ fn build_attr_lookup(pool: AstPool) -> AttrLookup {
         let plen = pool.imports[ii].path.len()
         if plen == 0 { continue }
         let imod = if pool.imports[ii].mod_path.is_empty() { __calxc_borrow_str_val(root_mod) } else { __calxc_borrow_str_val(pool.imports[ii].mod_path) }
+        if not active_mods.contains(imod) { continue }
         var tmod = String()
         for pi in 0usize..plen {
             if pi > 0 { tmod.push('.') }
@@ -446,16 +459,16 @@ fn emit_type_ref_expanded(raw: String) -> String {
     if s.starts_with("(") and s.ends_with(")") and s.len() >= 2 {
         let inside = s[1..s.len() - 1].copy()
         let parts = split_top_level(inside, b',')
-        var args = String("List<TypeRef>()")
+        var targs_s = String("List<TypeRef>()")
         if parts.len() > 0 {
-            args = String("[")
+            targs_s = String("[")
             for i in 0usize..parts.len() {
-                if i > 0 { args.push_str(", ") }
-                args.push_str(emit_type_ref_expanded(parts[i].copy()))
+                if i > 0 { targs_s.push_str(", ") }
+                targs_s.push_str(emit_type_ref_expanded(parts[i].copy()))
             }
-            args.push(']')
+            targs_s.push(']')
         }
-        return "__tr(TypeKind.Tuple, String({calx_str_lit(s)}), String(), String(), {args})"
+        return "__tr(TypeKind.Tuple, String({calx_str_lit(s)}), String(), String(), {targs_s})"
     }
     if s.starts_with("*const ") {
         let inn = s[7..s.len()].copy()
@@ -490,21 +503,43 @@ fn emit_type_ref_expanded(raw: String) -> String {
         if bname == "List" and parts.len() == 1 {
             return "__tl({emit_type_ref_expanded(parts[0].copy())})"
         }
-        var args = String("List<TypeRef>()")
+        var targs_s = String("List<TypeRef>()")
         if parts.len() > 0 {
-            args = String("[")
+            targs_s = String("[")
             for i in 0usize..parts.len() {
-                if i > 0 { args.push_str(", ") }
-                args.push_str(emit_type_ref_expanded(parts[i].copy()))
+                if i > 0 { targs_s.push_str(", ") }
+                targs_s.push_str(emit_type_ref_expanded(parts[i].copy()))
             }
-            args.push(']')
+            targs_s.push(']')
         }
-        return "__tr(TypeKind.Named, String({calx_str_lit(s)}), String({calx_str_lit(bname)}), String(), {args})"
+        return "__tr(TypeKind.Named, String({calx_str_lit(s)}), String({calx_str_lit(bname)}), String(), {targs_s})"
     }
     return "__tn({calx_str_lit(s)})"
 }
 
+fn is_prim_type_fast_a(s: String) -> bool {
+    let n = s.len()
+    if n < 2 or n > 6 { return false }
+    let b0 = s.byte_at(0)
+    if b0 == b'S' { return s == "String" }
+    if b0 == b'i' { return s == "i32" or s == "i64" or s == "i16" or s == "i8" or s == "isize" }
+    if b0 == b'u' { return s == "u8" or s == "u16" or s == "u32" or s == "u64" or s == "usize" }
+    if b0 == b'b' { return s == "bool" }
+    if b0 == b'f' { return s == "f32" or s == "f64" }
+    if b0 == b's' { return s == "str" }
+    if b0 == b'c' { return s == "char" }
+    return false
+}
+
 fn emit_type_ref(pool: AstPool, lut: AttrLookup, cur_mod: String, own_tparams: List<String>, raw: String) -> String {
+    if is_prim_type_fast_a(raw) { return "__tn(\"{raw}\")" }
+    if raw.ends_with("?") and raw.len() > 2 {
+        let inn = raw[0..raw.len() - 1].copy()
+        if is_prim_type_fast_a(inn) { return "__to(__tn(\"{inn}\"))" }
+    } else if raw.starts_with("List<") and raw.ends_with(">") and raw.len() > 6 {
+        let inn = raw[5..raw.len() - 1].copy()
+        if is_prim_type_fast_a(inn) { return "__tl(__tn(\"{inn}\"))" }
+    }
     let expanded = expand_type_alias(pool, lut, cur_mod, own_tparams, raw, 0)
     return emit_type_ref_expanded(expanded)
 }
@@ -515,7 +550,11 @@ fn emit_attr_uses(attrs: List<AttrUse>) -> String {
     for i in 0usize..attrs.len() {
         if i > 0 { out.push_str(", ") }
         let a = attrs[i].copy()
-        out.push_str("AttributeUse \{ name: String({calx_str_lit(a.name)}), args: {str_list_expr(a.args)} \}")
+        if a.args.len() == 0 {
+            out.push_str("__au0(\"{a.name}\")")
+        } else {
+            out.push_str("__au(\"{a.name}\", {str_list_expr(a.args)})")
+        }
     }
     out.push(']')
     return out
@@ -530,9 +569,13 @@ fn emit_fields(pool: AstPool, lut: AttrLookup, cur_mod: String, own_tparams: Lis
         let pb = if f.is_pub { "true" } else { "false" }
         let ty_e = emit_type_ref(pool, lut, cur_mod.copy(), own_tparams.copy(), f.type_name)
         if f.default_text.is_empty() and f.attrs.len() == 0 and f.doc.is_empty() {
-            out.push_str("__f({calx_str_lit(f.name)}, {ty_e}, {pb})")
+            out.push_str("__f(\"{f.name}\", {ty_e}, {pb})")
+        } else if f.attrs.len() == 0 and f.doc.is_empty() {
+            out.push_str("__fd(\"{f.name}\", {ty_e}, {pb}, {calx_str_lit(f.default_text)})")
+        } else if f.default_text.is_empty() and f.doc.is_empty() {
+            out.push_str("__fa(\"{f.name}\", {ty_e}, {pb}, {emit_attr_uses(f.attrs)})")
         } else {
-            out.push_str("Field \{ name: String({calx_str_lit(f.name)}), ty: {ty_e}, is_pub: {pb}, default: String({calx_str_lit(f.default_text)}), attributes: {emit_attr_uses(f.attrs)}, doc: String({calx_str_lit(f.doc)}) \}")
+            out.push_str("Field \{ name: String(\"{f.name}\"), ty: {ty_e}, is_pub: {pb}, default: String({calx_str_lit(f.default_text)}), attributes: {emit_attr_uses(f.attrs)}, doc: String({calx_str_lit(f.doc)}) \}")
         }
     }
     out.push(']')
@@ -543,9 +586,9 @@ fn emit_struct_decl(pool: AstPool, lut: AttrLookup, sd: StructDecl) -> String {
     let pb = if sd.is_pub { "true" } else { "false" }
     let fs = emit_fields(pool, lut, sd.mod_name.copy(), sd.type_params.copy(), sd.fields)
     if sd.type_params.len() == 0 and sd.lengths.len() == 0 and sd.doc.is_empty() {
-        return "__sd({calx_str_lit(sd.name)}, {pb}, {fs})"
+        return "__sd(\"{sd.name}\", {pb}, {fs})"
     }
-    return "StructDecl \{ name: String({calx_str_lit(sd.name)}), is_pub: {pb}, generics: {str_list_expr(sd.type_params.copy())}, lengths: {str_list_expr(sd.lengths)}, fields: {fs}, doc: String({calx_str_lit(sd.doc)}) \}"
+    return "StructDecl \{ name: String(\"{sd.name}\"), is_pub: {pb}, generics: {str_list_expr(sd.type_params.copy())}, lengths: {str_list_expr(sd.lengths)}, fields: {fs}, doc: String({calx_str_lit(sd.doc)}) \}"
 }
 
 fn emit_enum_decl(pool: AstPool, lut: AttrLookup, ed: EnumDecl) -> String {
@@ -584,11 +627,16 @@ fn emit_enum_decl(pool: AstPool, lut: AttrLookup, ed: EnumDecl) -> String {
             }
             if pt_csv.is_empty() and vval.is_empty() and vdoc.is_empty() {
                 vars.push_str("__v({calx_str_lit(vn)})")
+            } else if pf_csv.is_empty() and vval.is_empty() and vdoc.is_empty() {
+                vars.push_str("__vp({calx_str_lit(vn)}, {pay})")
             } else {
                 vars.push_str("Variant \{ name: String({calx_str_lit(vn)}), payload: {pay}, fields: {flds}, value: String({calx_str_lit(vval)}), doc: String({calx_str_lit(vdoc)}) \}")
             }
         }
         vars.push(']')
+    }
+    if ed.type_params.len() == 0 and ed.lengths.len() == 0 and ed.repr_type.is_empty() and ed.doc.is_empty() {
+        return "__ed({calx_str_lit(ed.name)}, {pb}, {vars})"
     }
     return "EnumDecl \{ name: String({calx_str_lit(ed.name)}), is_pub: {pb}, generics: {str_list_expr(ed.type_params)}, lengths: {str_list_expr(ed.lengths)}, variants: {vars}, repr: String({calx_str_lit(ed.repr_type)}), doc: String({calx_str_lit(ed.doc)}) \}"
 }
@@ -701,14 +749,47 @@ fn is_builtin_attr_name_a(name: String) -> bool {
     return name == "test" or name == "export" or name == "export_c" or name == "on_load" or name == "target" or name == "track_caller" or name == "handle" or name == "attribute" or name == "repr" or name == "link" or name == "link_name" or name == "import_module" or name == "inline" or name == "cold" or name == "deprecated" or name == "allow" or name == "cfg" or name == "doc" or name == "no_mangle"
 }
 
-fn fn_has_raw_target_wasm(attrs: List<AttrUse>) -> bool {
+fn cli_is_target_wasm() -> bool {
+    let argv = args()
+    var i: usize = 0
+    while i < argv.len() {
+        let a = argv[i].copy()
+        if a == "--target" and i + 1 < argv.len() {
+            let tv = argv[i + 1].copy()
+            if tv == "wasm32" or tv == "wasm" { return true }
+            return false
+        } else if a == "--target=wasm32" or a == "--target=wasm" {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+fn fn_has_target_val(attrs: List<AttrUse>, want: str) -> bool {
+    let quoted = "\"{want}\""
     for ai in 0usize..attrs.len() {
         if attrs[ai].name == "target" and attrs[ai].args.len() > 0 {
             let a0 = trim_s(attrs[ai].args[0].copy())
-            if a0 == "\"wasm32\"" or a0 == "wasm32" { return true }
+            if a0 == quoted or a0 == want { return true }
         }
     }
     return false
+}
+
+fn fn_excluded_by_target(attrs: List<AttrUse>, target_wasm: bool) -> bool {
+    if target_wasm {
+        return fn_has_target_val(attrs, "native")
+    }
+    return fn_has_target_val(attrs, "wasm32")
+}
+
+fn swap_target_attrs_for_wasm(src: String) -> String {
+    let ph = "__CALXC_TGT_PH__"
+    var s = src.replace("@target(\"wasm32\")", ph)
+    s = s.replace("@target(\"native\")", "@target(\"wasm32\")")
+    s = s.replace(ph, "@target(\"native\")")
+    return s
 }
 
 fn pkg_root_of(mod_name: String) -> String {
@@ -784,6 +865,8 @@ pub fn expand_attributes(pool: AstPool, file_path: String, base_dir: String) -> 
     var gen_codes: List<String> = []
     var diags: List<Diag> = []
 
+    let target_wasm = cli_is_target_wasm()
+
     // 1. Discover all active `@attribute` functions in the loaded AST (zero-copy fast skip when attrs is empty!)
     var attr_by_mod_fn = Map<String, usize>()
     var attr_unqual = Map<String, usize>()
@@ -791,7 +874,7 @@ pub fn expand_attributes(pool: AstPool, file_path: String, base_dir: String) -> 
         let fd = __calxc_borrow_fn(pool.fns, fi)
         if fd.attrs.len() == 0 { continue }
         if fd.owner_type.is_empty() and has_attr(fd.attrs, String("attribute")) {
-            if fn_has_raw_target_wasm(fd.attrs) { continue }
+            if fn_excluded_by_target(fd.attrs, target_wasm) { continue }
             attr_by_mod_fn.insert("{fd.mod_name}::{fd.name}", fi)
             attr_unqual.insert(fd.name.copy(), fi)
         }
@@ -800,7 +883,30 @@ pub fn expand_attributes(pool: AstPool, file_path: String, base_dir: String) -> 
     if attr_by_mod_fn.len() == 0 {
         return (gen_mods, gen_codes, diags)
     }
-    let lut = build_attr_lookup(pool)
+    let rmod_a = pool.module_name.copy()
+    var active_mods = Set<String>()
+    for si in 0usize..pool.structs.len() {
+        let sd = __calxc_borrow_struct(pool.structs, si)
+        if sd.attrs.len() > 0 {
+            let am = if sd.mod_name.is_empty() { rmod_a.copy() } else { sd.mod_name.copy() }
+            if not active_mods.contains(am) { active_mods.insert(am) }
+        }
+    }
+    for ei in 0usize..pool.enums.len() {
+        let ed = __calxc_borrow_enum(pool.enums, ei)
+        if ed.attrs.len() > 0 {
+            let am = if ed.mod_name.is_empty() { rmod_a.copy() } else { ed.mod_name.copy() }
+            if not active_mods.contains(am) { active_mods.insert(am) }
+        }
+    }
+    for fi in 0usize..pool.fns.len() {
+        let fd = __calxc_borrow_fn(pool.fns, fi)
+        if fd.attrs.len() > 0 {
+            let am = if fd.mod_name.is_empty() { rmod_a.copy() } else { fd.mod_name.copy() }
+            if not active_mods.contains(am) { active_mods.insert(am) }
+        }
+    }
+    let lut = build_attr_lookup(pool, active_mods)
     let t2 = if prof { unsafe { Instant.now() } } else { t0 }
 
     // 2. Collect all attribute uses on structs, enums, and active functions in O(1) per attribute!
@@ -808,6 +914,9 @@ pub fn expand_attributes(pool: AstPool, file_path: String, base_dir: String) -> 
     for si in 0usize..pool.structs.len() {
         let sd = __calxc_borrow_struct(pool.structs, si)
         if sd.attrs.len() == 0 { continue }
+        if fn_excluded_by_target(sd.attrs, target_wasm) and resolve_attr_use_fn(lut, __calxc_borrow_str_val(sd.mod_name), String("target"), attr_by_mod_fn, attr_unqual) < 0 {
+            continue
+        }
         for ai in 0usize..sd.attrs.len() {
             let an = __calxc_borrow_str_val(sd.attrs[ai].name)
             if an == "attribute" { continue }
@@ -820,6 +929,9 @@ pub fn expand_attributes(pool: AstPool, file_path: String, base_dir: String) -> 
     for ei in 0usize..pool.enums.len() {
         let ed = __calxc_borrow_enum(pool.enums, ei)
         if ed.attrs.len() == 0 { continue }
+        if fn_excluded_by_target(ed.attrs, target_wasm) and resolve_attr_use_fn(lut, __calxc_borrow_str_val(ed.mod_name), String("target"), attr_by_mod_fn, attr_unqual) < 0 {
+            continue
+        }
         for ai in 0usize..ed.attrs.len() {
             let an = __calxc_borrow_str_val(ed.attrs[ai].name)
             if an == "attribute" { continue }
@@ -832,7 +944,7 @@ pub fn expand_attributes(pool: AstPool, file_path: String, base_dir: String) -> 
     for fi in 0usize..pool.fns.len() {
         let fd = __calxc_borrow_fn(pool.fns, fi)
         if fd.attrs.len() == 0 { continue }
-        if fn_has_raw_target_wasm(fd.attrs) and resolve_attr_use_fn(lut, __calxc_borrow_str_val(fd.mod_name), String("target"), attr_by_mod_fn, attr_unqual) < 0 {
+        if fn_excluded_by_target(fd.attrs, target_wasm) and resolve_attr_use_fn(lut, __calxc_borrow_str_val(fd.mod_name), String("target"), attr_by_mod_fn, attr_unqual) < 0 {
             continue
         }
         for ai in 0usize..fd.attrs.len() {
@@ -863,6 +975,32 @@ pub fn expand_attributes(pool: AstPool, file_path: String, base_dir: String) -> 
     src.push_str("import std.meta.\{TypeKind, TypeRef, AttributeUse, Field, StructDecl, Variant, EnumDecl, Decl, Mode, Param, FnDecl, Generated, answer, refuse\}\n")
     var seen_imp = Set<String>()
     var has_local_import = false
+    var wasm_mod_remap = Map<String, String>()
+    var tmp_mod_files: List<String> = []
+    if target_wasm {
+        let fh = hash_path_hex(file_path.copy())
+        for ui in 0usize..uses.len() {
+            let afd = pool.fns[uses[ui].fn_idx].copy()
+            if not afd.mod_name.is_empty() and not afd.mod_name.starts_with("std.") and afd.mod_name != "std" and fn_has_target_val(afd.attrs, "wasm32") {
+                if not wasm_mod_remap.contains(afd.mod_name) {
+                    let mod_rel = afd.mod_name.replace(".", "/")
+                    let cand1 = path.join(base_dir.copy(), "{mod_rel}.calx")
+                    if is_file(cand1.copy()) {
+                        if let ok(some(orig_txt)) = read_text(cand1.copy()) {
+                            let tmp_m = "__calxc_wtgt_{fh}_{tmp_mod_files.len()}"
+                            let tmp_p = path.join(base_dir.copy(), "{tmp_m}.calx")
+                            var swapped = swap_target_attrs_for_wasm(orig_txt)
+                            swapped = swapped.replace("module {afd.mod_name}", "module {tmp_m}")
+                            if let ok = write(tmp_p.copy(), swapped.to_bytes()) {
+                                wasm_mod_remap.insert(afd.mod_name.copy(), tmp_m)
+                                tmp_mod_files.push(tmp_p)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     for ui in 0usize..uses.len() {
         let afd = pool.fns[uses[ui].fn_idx].copy()
         if not afd.mod_name.is_empty() {
@@ -870,7 +1008,8 @@ pub fn expand_attributes(pool: AstPool, file_path: String, base_dir: String) -> 
             if not afd.mod_name.starts_with("std.") and afd.mod_name != "std" {
                 has_local_import = true
             }
-            let imp_line = "import {afd.mod_name}.\{ {afd.name} as __attr_fn_{uses[ui].fn_idx} \}"
+            let eff_mod = if let rm = wasm_mod_remap.find(afd.mod_name.copy()) { rm.copy() } else { afd.mod_name.copy() }
+            let imp_line = "import {eff_mod}.\{ {afd.name} as __attr_fn_{uses[ui].fn_idx} \}"
             if not seen_imp.contains(imp_line) {
                 seen_imp.insert(imp_line.copy())
                 src.push_str(imp_line)
@@ -963,8 +1102,16 @@ pub fn expand_attributes(pool: AstPool, file_path: String, base_dir: String) -> 
     src.push_str("    let tx = \"List<\{t.text\}>\"\n")
     src.push_str("    return TypeRef \{ kind: TypeKind.Named, text: tx, name: String(\"List\"), args: [t], len: String() \}\n")
     src.push_str("\}\n")
+    src.push_str("fn __au(n: str, a: List<String>) -> AttributeUse \{ return AttributeUse \{ name: String(n), args: a \} \}\n")
+    src.push_str("fn __au0(n: str) -> AttributeUse \{ return AttributeUse \{ name: String(n), args: List<String>() \} \}\n")
     src.push_str("fn __f(n: str, ty: TypeRef, p: bool) -> Field \{\n")
     src.push_str("    return Field \{ name: String(n), ty: ty, is_pub: p, default: String(), attributes: List<AttributeUse>(), doc: String() \}\n")
+    src.push_str("\}\n")
+    src.push_str("fn __fd(n: str, ty: TypeRef, p: bool, d: str) -> Field \{\n")
+    src.push_str("    return Field \{ name: String(n), ty: ty, is_pub: p, default: String(d), attributes: List<AttributeUse>(), doc: String() \}\n")
+    src.push_str("\}\n")
+    src.push_str("fn __fa(n: str, ty: TypeRef, p: bool, a: List<AttributeUse>) -> Field \{\n")
+    src.push_str("    return Field \{ name: String(n), ty: ty, is_pub: p, default: String(), attributes: a, doc: String() \}\n")
     src.push_str("\}\n")
     src.push_str("fn __sd(n: str, p: bool, fs: List<Field>) -> StructDecl \{\n")
     src.push_str("    return StructDecl \{ name: String(n), is_pub: p, generics: List<String>(), lengths: List<String>(), fields: fs, doc: String() \}\n")
@@ -972,7 +1119,13 @@ pub fn expand_attributes(pool: AstPool, file_path: String, base_dir: String) -> 
     src.push_str("fn __v(n: str) -> Variant \{\n")
     src.push_str("    return Variant \{ name: String(n), payload: List<TypeRef>(), fields: List<Field>(), value: String(), doc: String() \}\n")
     src.push_str("\}\n")
-    let batch_sz: usize = 6
+    src.push_str("fn __vp(n: str, ps: List<TypeRef>) -> Variant \{\n")
+    src.push_str("    return Variant \{ name: String(n), payload: ps, fields: List<Field>(), value: String(), doc: String() \}\n")
+    src.push_str("\}\n")
+    src.push_str("fn __ed(n: str, p: bool, vs: List<Variant>) -> EnumDecl \{\n")
+    src.push_str("    return EnumDecl \{ name: String(n), is_pub: p, generics: List<String>(), lengths: List<String>(), variants: vs, repr: String(), doc: String() \}\n")
+    src.push_str("\}\n")
+    let batch_sz: usize = 12
     let n_batches = (uses.len() + batch_sz - 1) / batch_sz
     for bi in 0usize..n_batches {
         src.push_str("fn __ab_{bi}() \{\n")
@@ -1058,17 +1211,23 @@ pub fn expand_attributes(pool: AstPool, file_path: String, base_dir: String) -> 
         }
     }
     if not wrote_ok {
+        for ti in 0usize..tmp_mod_files.len() {
+            match remove_file(tmp_mod_files[ti].copy()) { ok => {}, err(_) => {} }
+        }
         diags.push(Diag { file: file_path.copy(), line: 1, col: 1, msg: "cannot write attribute runner: {write_err_msg}" })
         return (gen_mods, gen_codes, diags)
     }
     let t4 = if prof { unsafe { Instant.now() } } else { t0 }
     let self_exe = started_as()
-    let out_txt = match Command.new(self_exe).arg("run").arg("-O0").arg(runner_path.copy()).env("CALXC_PROFILE", "0").output() {
+    let out_txt = match Command.new(self_exe).arg("run").arg("-O0").arg("--no-line").arg(runner_path.copy()).env("CALXC_PROFILE", "0").output() {
         ok(o) => {
             if not cleanup_dir.is_empty() {
                 match remove_dir_all(cleanup_dir) { ok => {}, err(_) => {} }
             } else {
                 match remove_file(runner_path) { ok => {}, err(_) => {} }
+            }
+            for ti in 0usize..tmp_mod_files.len() {
+                match remove_file(tmp_mod_files[ti].copy()) { ok => {}, err(_) => {} }
             }
             if not o.status.success() {
                 let err_txt = trim_s(o.error_text())
@@ -1094,6 +1253,9 @@ pub fn expand_attributes(pool: AstPool, file_path: String, base_dir: String) -> 
                 match remove_dir_all(cleanup_dir) { ok => {}, err(_) => {} }
             } else {
                 match remove_file(runner_path) { ok => {}, err(_) => {} }
+            }
+            for ti in 0usize..tmp_mod_files.len() {
+                match remove_file(tmp_mod_files[ti].copy()) { ok => {}, err(_) => {} }
             }
             diags.push(Diag { file: file_path.copy(), line: 1, col: 1, msg: "cannot run attribute expander: {e}" })
             return (gen_mods, gen_codes, diags)
