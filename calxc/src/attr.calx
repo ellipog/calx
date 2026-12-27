@@ -7,7 +7,7 @@ import std.fs.{remove_dir_all, remove_file, temp_dir, write}
 import std.path
 import std.process.{Command}
 import ast.{AstPool, AttrUse, Diag, EnumDecl, FnDecl, ImportDecl, StructDecl, StructField}
-import parser.{parse_source}
+import parser.{parse_source_standalone}
 
 fn calx_str_lit(s: String) -> String {
     var out: List<u8> = [b'"']
@@ -97,7 +97,7 @@ fn text_mentions_ident(hay: String, needle: String) -> bool {
 
 fn generated_defines_name(codes: List<String>, name: String) -> bool {
     for ci in 0usize..codes.len() {
-        let sub = parse_source(String("<attr_gen>"), codes[ci].copy())
+        let sub = parse_source_standalone(String("<attr_gen>"), codes[ci].copy(), String())
         for i in 0usize..sub.structs.len() {
             if sub.structs[i].name == name { return true }
         }
@@ -192,20 +192,223 @@ fn is_all_digits(s: String) -> bool {
     return true
 }
 
-fn emit_type_ref(raw: String) -> String {
+fn is_ident_start_byte(c: u8) -> bool {
+    return (c >= b'a' and c <= b'z') or (c >= b'A' and c <= b'Z') or c == b'_'
+}
+
+fn join_dot_attr(parts: List<String>) -> String {
+    var out = String()
+    for i in 0usize..parts.len() {
+        if i > 0 { out.push('.') }
+        out.push_str(parts[i])
+    }
+    return out
+}
+
+fn mod_matches_attr(a: String, b: String, root_mod: String) -> bool {
+    if a == b { return true }
+    if a.is_empty() and b == root_mod { return true }
+    if b.is_empty() and a == root_mod { return true }
+    return false
+}
+
+fn list_has_str_attr(xs: List<String>, needle: String) -> bool {
+    for i in 0usize..xs.len() {
+        if xs[i] == needle { return true }
+    }
+    return false
+}
+
+fn subst_type_params_attr(rhs: String, params: List<String>, args: List<String>) -> String {
+    if params.len() == 0 or params.len() != args.len() { return rhs.copy() }
+    var out = String()
+    var i: usize = 0
+    while i < rhs.len() {
+        let c = rhs.byte_at(i)
+        if is_ident_start_byte(c) {
+            let prev_dot = i > 0 and rhs.byte_at(i - 1) == b'.'
+            let start = i
+            i += 1
+            while i < rhs.len() and is_ident_byte(rhs.byte_at(i)) { i += 1 }
+            let tok = rhs[start..i].copy()
+            var replaced = false
+            if not prev_dot {
+                for pi in 0usize..params.len() {
+                    if params[pi] == tok {
+                        out.push_str(args[pi])
+                        replaced = true
+                        break
+                    }
+                }
+            }
+            if not replaced { out.push_str(tok) }
+        } else {
+            out.push(rune(c))
+            i += 1
+        }
+    }
+    return out
+}
+
+fn find_type_alias_idx(pool: AstPool, cur_mod: String, raw_base: String) -> i32 {
+    if pool.type_alias_decls.len() == 0 or raw_base.is_empty() { return -1 }
+    var dot: usize = raw_base.len()
+    for i in 0usize..raw_base.len() {
+        if raw_base.byte_at(i) == b'.' { dot = i; break }
+    }
+    if dot < raw_base.len() and dot > 0 and dot + 1 < raw_base.len() {
+        let mp = raw_base[0..dot].copy()
+        let aname = raw_base[dot + 1..raw_base.len()].copy()
+        for ii in 0usize..pool.imports.len() {
+            let imp = pool.imports[ii].copy()
+            if imp.path.len() == 0 or imp.items.len() > 0 { continue }
+            if not mod_matches_attr(imp.mod_path.copy(), cur_mod.copy(), pool.module_name.copy()) { continue }
+            let mkey = if not imp.alias.is_empty() { imp.alias.copy() } else { imp.path[imp.path.len() - 1].copy() }
+            if mkey == mp {
+                let tmod = join_dot_attr(imp.path)
+                for ti in 0usize..pool.type_alias_decls.len() {
+                    if pool.type_alias_decls[ti].name == aname and mod_matches_attr(pool.type_alias_decls[ti].mod_name.copy(), tmod.copy(), pool.module_name.copy()) {
+                        return i32.wrap(ti)
+                    }
+                }
+            }
+        }
+        return -1
+    }
+    // 1. Same module
+    for ti in 0usize..pool.type_alias_decls.len() {
+        if pool.type_alias_decls[ti].name == raw_base and mod_matches_attr(pool.type_alias_decls[ti].mod_name.copy(), cur_mod.copy(), pool.module_name.copy()) {
+            return i32.wrap(ti)
+        }
+    }
+    // 2. Imported item (with optional alias)
+    for ii in 0usize..pool.imports.len() {
+        let imp = pool.imports[ii].copy()
+        if imp.path.len() == 0 or imp.items.len() == 0 { continue }
+        if not mod_matches_attr(imp.mod_path.copy(), cur_mod.copy(), pool.module_name.copy()) { continue }
+        for k in 0usize..imp.items.len() {
+            let orig = imp.items[k].copy()
+            let loc = if k < imp.item_aliases.len() and not imp.item_aliases[k].is_empty() { imp.item_aliases[k].copy() } else { orig.copy() }
+            if loc == raw_base {
+                let tmod = join_dot_attr(imp.path)
+                for ti in 0usize..pool.type_alias_decls.len() {
+                    if pool.type_alias_decls[ti].name == orig and mod_matches_attr(pool.type_alias_decls[ti].mod_name.copy(), tmod.copy(), pool.module_name.copy()) {
+                        return i32.wrap(ti)
+                    }
+                }
+            }
+        }
+    }
+    // 3. Unique fallback by name
+    var found: i32 = -1
+    var cnt: i32 = 0
+    for ti in 0usize..pool.type_alias_decls.len() {
+        if pool.type_alias_decls[ti].name == raw_base {
+            found = i32.wrap(ti)
+            cnt += 1
+        }
+    }
+    if cnt == 1 { return found }
+    return -1
+}
+
+fn expand_type_alias(pool: AstPool, cur_mod: String, own_tparams: List<String>, raw: String, depth: i32) -> String {
+    let s = trim_s(raw)
+    if depth > 16 or pool.type_alias_decls.len() == 0 or s.is_empty() or s == "void" or s == "()" {
+        return s
+    }
+    if s.ends_with("?") and s.len() > 1 {
+        let inn = expand_type_alias(pool, cur_mod, own_tparams, s[0..s.len() - 1].copy(), depth + 1)
+        return "{inn}?"
+    }
+    if s.starts_with("[") and s.ends_with("]") and s.len() >= 2 {
+        let inside = s[1..s.len() - 1].copy()
+        let parts = split_top_level(inside, b';')
+        if parts.len() == 2 {
+            let elem = expand_type_alias(pool, cur_mod, own_tparams, parts[0].copy(), depth + 1)
+            return "[{elem}; {parts[1]}]"
+        }
+        return s
+    }
+    if s.starts_with("(") and s.ends_with(")") and s.len() >= 2 {
+        let inside = s[1..s.len() - 1].copy()
+        let parts = split_top_level(inside, b',')
+        var out = String("(")
+        for i in 0usize..parts.len() {
+            if i > 0 { out.push_str(", ") }
+            out.push_str(expand_type_alias(pool, cur_mod.copy(), own_tparams.copy(), parts[i].copy(), depth + 1))
+        }
+        out.push(')')
+        return out
+    }
+    if s.starts_with("*const ") {
+        let inn = expand_type_alias(pool, cur_mod, own_tparams, s[7..s.len()].copy(), depth + 1)
+        return "*const {inn}"
+    }
+    if s.starts_with("*") and s.len() > 1 {
+        let inn = expand_type_alias(pool, cur_mod, own_tparams, s[1..s.len()].copy(), depth + 1)
+        return "*{inn}"
+    }
+    if s.starts_with("dyn ") or s.starts_with("fn(") or s.starts_with("unsafe fn(") or s.starts_with("extern ") or s == "Self" or is_all_digits(s.copy()) {
+        return s
+    }
+    var lt: usize = s.len()
+    for i in 0usize..s.len() {
+        if s.byte_at(i) == b'<' { lt = i; break }
+    }
+    if lt < s.len() and s.ends_with(">") {
+        let bname = trim_s(s[0..lt].copy())
+        let inside = s[lt + 1..s.len() - 1].copy()
+        let parts = split_top_level(inside, b',')
+        var exp_args: List<String> = []
+        for i in 0usize..parts.len() {
+            exp_args.push(expand_type_alias(pool, cur_mod.copy(), own_tparams.copy(), parts[i].copy(), depth + 1))
+        }
+        if not list_has_str_attr(own_tparams.copy(), bname.copy()) {
+            let aidx = find_type_alias_idx(pool, cur_mod.copy(), bname.copy())
+            if aidx >= 0 {
+                let tad = pool.type_alias_decls[usize.wrap(aidx)].copy()
+                if tad.type_params.len() == exp_args.len() {
+                    let sub = subst_type_params_attr(tad.rhs.copy(), tad.type_params.copy(), exp_args)
+                    return expand_type_alias(pool, tad.mod_name.copy(), List<String>(), sub, depth + 1)
+                }
+            }
+        }
+        var out = bname
+        out.push('<')
+        for i in 0usize..exp_args.len() {
+            if i > 0 { out.push_str(", ") }
+            out.push_str(exp_args[i])
+        }
+        out.push('>')
+        return out
+    }
+    if not list_has_str_attr(own_tparams.copy(), s.copy()) {
+        let aidx = find_type_alias_idx(pool, cur_mod.copy(), s.copy())
+        if aidx >= 0 {
+            let tad = pool.type_alias_decls[usize.wrap(aidx)].copy()
+            if tad.type_params.len() == 0 {
+                return expand_type_alias(pool, tad.mod_name.copy(), List<String>(), tad.rhs.copy(), depth + 1)
+            }
+        }
+    }
+    return s
+}
+
+fn emit_type_ref_expanded(raw: String) -> String {
     let s = trim_s(raw)
     if s.is_empty() or s == "void" or s == "()" {
         return String("__tr(TypeKind.Tuple, String(\"()\"), String(), String(), List<TypeRef>())")
     }
     if s.ends_with("?") and s.len() > 1 {
         let inn = s[0..s.len() - 1].copy()
-        return "__tr(TypeKind.Optional, String({calx_str_lit(s)}), String(), String(), [{emit_type_ref(inn)}])"
+        return "__tr(TypeKind.Optional, String({calx_str_lit(s)}), String(), String(), [{emit_type_ref_expanded(inn)}])"
     }
     if s.starts_with("[") and s.ends_with("]") and s.len() >= 2 {
         let inside = s[1..s.len() - 1].copy()
         let parts = split_top_level(inside, b';')
         if parts.len() == 2 {
-            return "__tr(TypeKind.Array, String({calx_str_lit(s)}), String(), String({calx_str_lit(parts[1].copy())}), [{emit_type_ref(parts[0].copy())}])"
+            return "__tr(TypeKind.Array, String({calx_str_lit(s)}), String(), String({calx_str_lit(parts[1].copy())}), [{emit_type_ref_expanded(parts[0].copy())}])"
         }
     }
     if s.starts_with("(") and s.ends_with(")") and s.len() >= 2 {
@@ -216,7 +419,7 @@ fn emit_type_ref(raw: String) -> String {
             args = String("[")
             for i in 0usize..parts.len() {
                 if i > 0 { args.push_str(", ") }
-                args.push_str(emit_type_ref(parts[i].copy()))
+                args.push_str(emit_type_ref_expanded(parts[i].copy()))
             }
             args.push(']')
         }
@@ -224,11 +427,11 @@ fn emit_type_ref(raw: String) -> String {
     }
     if s.starts_with("*const ") {
         let inn = s[7..s.len()].copy()
-        return "__tr(TypeKind.Pointer, String({calx_str_lit(s)}), String(), String(), [{emit_type_ref(inn)}])"
+        return "__tr(TypeKind.Pointer, String({calx_str_lit(s)}), String(), String(), [{emit_type_ref_expanded(inn)}])"
     }
     if s.starts_with("*") and s.len() > 1 {
         let inn = s[1..s.len()].copy()
-        return "__tr(TypeKind.Pointer, String({calx_str_lit(s)}), String(), String(), [{emit_type_ref(inn)}])"
+        return "__tr(TypeKind.Pointer, String({calx_str_lit(s)}), String(), String(), [{emit_type_ref_expanded(inn)}])"
     }
     if s.starts_with("dyn ") {
         let inm = trim_s(s[4..s.len()].copy())
@@ -257,13 +460,18 @@ fn emit_type_ref(raw: String) -> String {
             args = String("[")
             for i in 0usize..parts.len() {
                 if i > 0 { args.push_str(", ") }
-                args.push_str(emit_type_ref(parts[i].copy()))
+                args.push_str(emit_type_ref_expanded(parts[i].copy()))
             }
             args.push(']')
         }
         return "__tr(TypeKind.Named, String({calx_str_lit(s)}), String({calx_str_lit(bname)}), String(), {args})"
     }
     return "__tr(TypeKind.Named, String({calx_str_lit(s.copy())}), String({calx_str_lit(s)}), String(), List<TypeRef>())"
+}
+
+fn emit_type_ref(pool: AstPool, cur_mod: String, own_tparams: List<String>, raw: String) -> String {
+    let expanded = expand_type_alias(pool, cur_mod, own_tparams, raw, 0)
+    return emit_type_ref_expanded(expanded)
 }
 
 fn emit_attr_uses(attrs: List<AttrUse>) -> String {
@@ -278,25 +486,25 @@ fn emit_attr_uses(attrs: List<AttrUse>) -> String {
     return out
 }
 
-fn emit_fields(fields: List<StructField>) -> String {
+fn emit_fields(pool: AstPool, cur_mod: String, own_tparams: List<String>, fields: List<StructField>) -> String {
     if fields.len() == 0 { return String("List<Field>()") }
     var out = String("[")
     for i in 0usize..fields.len() {
         if i > 0 { out.push_str(", ") }
         let f = fields[i].copy()
         let pb = if f.is_pub { "true" } else { "false" }
-        out.push_str("Field \{ name: String({calx_str_lit(f.name)}), ty: {emit_type_ref(f.type_name)}, is_pub: {pb}, default: String({calx_str_lit(f.default_text)}), attributes: {emit_attr_uses(f.attrs)}, doc: String({calx_str_lit(f.doc)}) \}")
+        out.push_str("Field \{ name: String({calx_str_lit(f.name)}), ty: {emit_type_ref(pool, cur_mod.copy(), own_tparams.copy(), f.type_name)}, is_pub: {pb}, default: String({calx_str_lit(f.default_text)}), attributes: {emit_attr_uses(f.attrs)}, doc: String({calx_str_lit(f.doc)}) \}")
     }
     out.push(']')
     return out
 }
 
-fn emit_struct_decl(sd: StructDecl) -> String {
+fn emit_struct_decl(pool: AstPool, sd: StructDecl) -> String {
     let pb = if sd.is_pub { "true" } else { "false" }
-    return "StructDecl \{ name: String({calx_str_lit(sd.name)}), is_pub: {pb}, generics: {str_list_expr(sd.type_params)}, lengths: {str_list_expr(sd.lengths)}, fields: {emit_fields(sd.fields)}, doc: String({calx_str_lit(sd.doc)}) \}"
+    return "StructDecl \{ name: String({calx_str_lit(sd.name)}), is_pub: {pb}, generics: {str_list_expr(sd.type_params.copy())}, lengths: {str_list_expr(sd.lengths)}, fields: {emit_fields(pool, sd.mod_name.copy(), sd.type_params, sd.fields)}, doc: String({calx_str_lit(sd.doc)}) \}"
 }
 
-fn emit_enum_decl(ed: EnumDecl) -> String {
+fn emit_enum_decl(pool: AstPool, ed: EnumDecl) -> String {
     let pb = if ed.is_pub { "true" } else { "false" }
     var vars = String("List<Variant>()")
     if ed.variants.len() > 0 {
@@ -316,7 +524,7 @@ fn emit_enum_decl(ed: EnumDecl) -> String {
                     pay = String("[")
                     for pi in 0usize..ptypes.len() {
                         if pi > 0 { pay.push_str(", ") }
-                        pay.push_str(emit_type_ref(ptypes[pi].copy()))
+                        pay.push_str(emit_type_ref(pool, ed.mod_name.copy(), ed.type_params.copy(), ptypes[pi].copy()))
                     }
                     pay.push(']')
                 } else {
@@ -325,7 +533,7 @@ fn emit_enum_decl(ed: EnumDecl) -> String {
                     for pi in 0usize..ptypes.len() {
                         if pi > 0 { flds.push_str(", ") }
                         let fnm = if pi < fnames.len() { fnames[pi].copy() } else { "f{pi}" }
-                        flds.push_str("Field \{ name: String({calx_str_lit(fnm)}), ty: {emit_type_ref(ptypes[pi].copy())}, is_pub: true, default: String(), attributes: List<AttributeUse>(), doc: String() \}")
+                        flds.push_str("Field \{ name: String({calx_str_lit(fnm)}), ty: {emit_type_ref(pool, ed.mod_name.copy(), ed.type_params.copy(), ptypes[pi].copy())}, is_pub: true, default: String(), attributes: List<AttributeUse>(), doc: String() \}")
                     }
                     flds.push(']')
                 }
@@ -337,7 +545,7 @@ fn emit_enum_decl(ed: EnumDecl) -> String {
     return "EnumDecl \{ name: String({calx_str_lit(ed.name)}), is_pub: {pb}, generics: {str_list_expr(ed.type_params)}, lengths: {str_list_expr(ed.lengths)}, variants: {vars}, repr: String({calx_str_lit(ed.repr_type)}), doc: String({calx_str_lit(ed.doc)}) \}"
 }
 
-fn emit_fn_decl(fd: FnDecl) -> String {
+fn emit_fn_decl(pool: AstPool, fd: FnDecl) -> String {
     let pb = if fd.is_pub { "true" } else { "false" }
     let uns = if fd.is_unsafe { "true" } else { "false" }
     var params = String("List<Param>()")
@@ -349,7 +557,7 @@ fn emit_fn_decl(fd: FnDecl) -> String {
             let md = if pr.is_mut { "Mode.Mut" } else if pr.is_own { "Mode.Own" } else { "Mode.Read" }
             let isf = if pr.is_self { "true" } else { "false" }
             let pty = if pr.is_self and pr.type_name.is_empty() { String("Self") } else { pr.type_name.copy() }
-            params.push_str("Param \{ name: String({calx_str_lit(pr.name)}), mode: {md}, is_self: {isf}, ty: {emit_type_ref(pty)}, default: String({calx_str_lit(pr.default_text)}) \}")
+            params.push_str("Param \{ name: String({calx_str_lit(pr.name)}), mode: {md}, is_self: {isf}, ty: {emit_type_ref(pool, fd.mod_name.copy(), fd.type_params.copy(), pty)}, default: String({calx_str_lit(pr.default_text)}) \}")
         }
         params.push(']')
     }
@@ -365,7 +573,7 @@ fn emit_fn_decl(fd: FnDecl) -> String {
         }
     }
     let cf = if can_fail { "true" } else { "false" }
-    return "FnDecl \{ name: String({calx_str_lit(fd.name)}), is_pub: {pb}, is_unsafe: {uns}, generics: {str_list_expr(fd.type_params)}, lengths: {str_list_expr(fd.lengths)}, params: {params}, result: {emit_type_ref(res_tn)}, error: {emit_type_ref(err_tn)}, can_fail: {cf}, doc: String({calx_str_lit(fd.doc)}) \}"
+    return "FnDecl \{ name: String({calx_str_lit(fd.name)}), is_pub: {pb}, is_unsafe: {uns}, generics: {str_list_expr(fd.type_params.copy())}, lengths: {str_list_expr(fd.lengths)}, params: {params}, result: {emit_type_ref(pool, fd.mod_name.copy(), fd.type_params.copy(), res_tn)}, error: {emit_type_ref(pool, fd.mod_name.copy(), fd.type_params, err_tn)}, can_fail: {cf}, doc: String({calx_str_lit(fd.doc)}) \}"
 }
 
 fn format_import(imp: ImportDecl) -> String {
@@ -441,38 +649,129 @@ fn parse_usize_str(s: String) -> usize {
     return n
 }
 
+fn is_builtin_attr_name_a(name: String) -> bool {
+    return name == "test" or name == "export" or name == "export_c" or name == "on_load" or name == "target" or name == "track_caller" or name == "handle" or name == "attribute" or name == "repr" or name == "link" or name == "link_name" or name == "import_module" or name == "inline" or name == "cold" or name == "deprecated" or name == "allow" or name == "cfg" or name == "doc" or name == "no_mangle"
+}
+
+fn fn_has_raw_target_wasm(attrs: List<AttrUse>) -> bool {
+    for ai in 0usize..attrs.len() {
+        if attrs[ai].name == "target" and attrs[ai].args.len() > 0 {
+            let a0 = trim_s(attrs[ai].args[0].copy())
+            if a0 == "\"wasm32\"" or a0 == "wasm32" { return true }
+        }
+    }
+    return false
+}
+
+fn pkg_root_of(mod_name: String) -> String {
+    for i in 0usize..mod_name.len() {
+        if mod_name.byte_at(i) == b'.' { return mod_name[0..i].copy() }
+    }
+    return mod_name.copy()
+}
+
+fn lookup_attr_by_import_mod(attr_by_mod_fn: Map<String, usize>, use_mod: String, tmod: String, orig: String) -> i64 {
+    if let fidx = attr_by_mod_fn.get("{tmod}::{orig}") {
+        return i64.wrap(fidx)
+    }
+    if not use_mod.is_empty() {
+        if let fidx = attr_by_mod_fn.get("{use_mod}.{tmod}::{orig}") {
+            return i64.wrap(fidx)
+        }
+        let pkg = pkg_root_of(use_mod)
+        if not pkg.is_empty() {
+            if let fidx = attr_by_mod_fn.get("{pkg}.{tmod}::{orig}") {
+                return i64.wrap(fidx)
+            }
+        }
+    }
+    return -1
+}
+
+fn resolve_attr_use_fn(pool: AstPool, use_mod: String, attr_name: String, attr_by_mod_fn: Map<String, usize>, attr_unqual: Map<String, usize>) -> i64 {
+    var dot: usize = attr_name.len()
+    for i in 0usize..attr_name.len() {
+        if attr_name.byte_at(i) == b'.' { dot = i; break }
+    }
+    if dot < attr_name.len() and dot > 0 and dot + 1 < attr_name.len() {
+        let mp = attr_name[0..dot].copy()
+        let fn_nm = attr_name[dot + 1..attr_name.len()].copy()
+        for ii in 0usize..pool.imports.len() {
+            let imp = pool.imports[ii].copy()
+            if imp.path.len() == 0 or imp.items.len() > 0 { continue }
+            if not mod_matches_attr(imp.mod_path.copy(), use_mod.copy(), pool.module_name.copy()) { continue }
+            let mkey = if not imp.alias.is_empty() { imp.alias.copy() } else { imp.path[imp.path.len() - 1].copy() }
+            if mkey == mp {
+                let tmod = join_dot_attr(imp.path)
+                let fidx = lookup_attr_by_import_mod(attr_by_mod_fn, use_mod.copy(), tmod, fn_nm.copy())
+                if fidx >= 0 { return fidx }
+            }
+        }
+        if let fidx = attr_by_mod_fn.get("{mp}::{fn_nm}") {
+            return i64.wrap(fidx)
+        }
+        return -1
+    }
+    // Check explicit item imports in `use_mod` first (honors `import m.{a as b}` and non-attribute shadows!)
+    for ii in 0usize..pool.imports.len() {
+        let imp = pool.imports[ii].copy()
+        if imp.path.len() == 0 or imp.items.len() == 0 { continue }
+        if not mod_matches_attr(imp.mod_path.copy(), use_mod.copy(), pool.module_name.copy()) { continue }
+        for k in 0usize..imp.items.len() {
+            let orig = imp.items[k].copy()
+            let loc = if k < imp.item_aliases.len() and not imp.item_aliases[k].is_empty() { imp.item_aliases[k].copy() } else { orig.copy() }
+            if loc == attr_name {
+                let tmod = join_dot_attr(imp.path)
+                let fidx = lookup_attr_by_import_mod(attr_by_mod_fn, use_mod.copy(), tmod, orig)
+                if fidx >= 0 { return fidx }
+                return -1
+            }
+        }
+    }
+    // Check same-module definition
+    if let fidx = attr_by_mod_fn.get("{use_mod}::{attr_name}") {
+        return i64.wrap(fidx)
+    }
+    // Built-in attribute names (like `@target`) are ONLY user attributes if explicitly imported or defined in `use_mod`
+    if is_builtin_attr_name_a(attr_name.copy()) {
+        return -1
+    }
+    if let fidx = attr_unqual.get(attr_name) {
+        return i64.wrap(fidx)
+    }
+    return -1
+}
+
 pub fn expand_attributes(pool: AstPool, file_path: String, base_dir: String) -> (List<String>, List<String>, List<Diag>) {
     var gen_mods: List<String> = []
     var gen_codes: List<String> = []
     var diags: List<Diag> = []
 
-    // 1. Discover all `@attribute` functions in the loaded AST
-    var attr_fn_map = Map<String, usize>()
+    // 1. Discover all active `@attribute` functions in the loaded AST
+    var attr_by_mod_fn = Map<String, usize>()
+    var attr_unqual = Map<String, usize>()
     for fi in 0usize..pool.fns.len() {
         let fd = pool.fns[fi].copy()
         if fd.owner_type.is_empty() and has_attr(fd.attrs, String("attribute")) {
-            attr_fn_map.insert(fd.name.copy(), fi)
-            if not fd.mod_name.is_empty() {
-                attr_fn_map.insert("{fd.mod_name}.{fd.name}", fi)
-            }
+            if fn_has_raw_target_wasm(fd.attrs) { continue }
+            attr_by_mod_fn.insert("{fd.mod_name}::{fd.name}", fi)
+            attr_unqual.insert(fd.name.copy(), fi)
         }
     }
-    if attr_fn_map.len() == 0 {
+    if attr_by_mod_fn.len() == 0 {
         return (gen_mods, gen_codes, diags)
     }
 
-    // 2. Collect all attribute uses on structs, enums, and functions
+    // 2. Collect all attribute uses on structs, enums, and active functions
     var uses: List<PendingUse> = []
     for si in 0usize..pool.structs.len() {
         let sd = pool.structs[si].copy()
         for ai in 0usize..sd.attrs.len() {
             let au = sd.attrs[ai].copy()
             if au.name == "attribute" { continue }
-            let sn = attr_short_name(au.name.copy())
-            if let fidx = attr_fn_map.get(au.name.copy()) {
-                uses.push(PendingUse { decl_kind: 0, decl_idx: si, mod_name: sd.mod_name.copy(), line: sd.line, attr: au, fn_idx: fidx })
-            } else if let fidx = attr_fn_map.get(sn) {
-                uses.push(PendingUse { decl_kind: 0, decl_idx: si, mod_name: sd.mod_name.copy(), line: sd.line, attr: au, fn_idx: fidx })
+            let fidx = resolve_attr_use_fn(pool, sd.mod_name.copy(), au.name.copy(), attr_by_mod_fn, attr_unqual)
+            if fidx >= 0 {
+                uses.push(PendingUse { decl_kind: 0, decl_idx: si, mod_name: sd.mod_name.copy(), line: sd.line, attr: au, fn_idx: usize.wrap(fidx) })
             }
         }
     }
@@ -481,24 +780,23 @@ pub fn expand_attributes(pool: AstPool, file_path: String, base_dir: String) -> 
         for ai in 0usize..ed.attrs.len() {
             let au = ed.attrs[ai].copy()
             if au.name == "attribute" { continue }
-            let sn = attr_short_name(au.name.copy())
-            if let fidx = attr_fn_map.get(au.name.copy()) {
-                uses.push(PendingUse { decl_kind: 1, decl_idx: ei, mod_name: ed.mod_name.copy(), line: ed.line, attr: au, fn_idx: fidx })
-            } else if let fidx = attr_fn_map.get(sn) {
-                uses.push(PendingUse { decl_kind: 1, decl_idx: ei, mod_name: ed.mod_name.copy(), line: ed.line, attr: au, fn_idx: fidx })
+            let fidx = resolve_attr_use_fn(pool, ed.mod_name.copy(), au.name.copy(), attr_by_mod_fn, attr_unqual)
+            if fidx >= 0 {
+                uses.push(PendingUse { decl_kind: 1, decl_idx: ei, mod_name: ed.mod_name.copy(), line: ed.line, attr: au, fn_idx: usize.wrap(fidx) })
             }
         }
     }
     for fi in 0usize..pool.fns.len() {
         let fd = pool.fns[fi].copy()
+        if fn_has_raw_target_wasm(fd.attrs) and resolve_attr_use_fn(pool, fd.mod_name.copy(), String("target"), attr_by_mod_fn, attr_unqual) < 0 {
+            continue
+        }
         for ai in 0usize..fd.attrs.len() {
             let au = fd.attrs[ai].copy()
             if au.name == "attribute" { continue }
-            let sn = attr_short_name(au.name.copy())
-            if let fidx = attr_fn_map.get(au.name.copy()) {
-                uses.push(PendingUse { decl_kind: 2, decl_idx: fi, mod_name: fd.mod_name.copy(), line: fd.line, attr: au, fn_idx: fidx })
-            } else if let fidx = attr_fn_map.get(sn) {
-                uses.push(PendingUse { decl_kind: 2, decl_idx: fi, mod_name: fd.mod_name.copy(), line: fd.line, attr: au, fn_idx: fidx })
+            let fidx = resolve_attr_use_fn(pool, fd.mod_name.copy(), au.name.copy(), attr_by_mod_fn, attr_unqual)
+            if fidx >= 0 {
+                uses.push(PendingUse { decl_kind: 2, decl_idx: fi, mod_name: fd.mod_name.copy(), line: fd.line, attr: au, fn_idx: usize.wrap(fidx) })
             }
         }
     }
@@ -524,16 +822,14 @@ pub fn expand_attributes(pool: AstPool, file_path: String, base_dir: String) -> 
             if not afd.mod_name.starts_with("std.") and afd.mod_name != "std" {
                 has_local_import = true
             }
-            let imp_line = "import {afd.mod_name}.\{ {afd.name} \}"
+            let imp_line = "import {afd.mod_name}.\{ {afd.name} as __attr_fn_{uses[ui].fn_idx} \}"
             if not seen_imp.contains(imp_line) {
                 seen_imp.insert(imp_line.copy())
                 src.push_str(imp_line)
                 src.push('\n')
             }
         }
-        if not uses[ui].mod_name.is_empty() {
-            used_decl_mods.insert(uses[ui].mod_name.copy())
-        }
+        used_decl_mods.insert(uses[ui].mod_name.copy())
         for ai in 0usize..uses[ui].attr.args.len() {
             needed_arg_texts.push(uses[ui].attr.args[ai].copy())
         }
@@ -614,11 +910,11 @@ pub fn expand_attributes(pool: AstPool, file_path: String, base_dir: String) -> 
         let takes_decl = afd.params.len() > 0 and (afd.params[0].type_name == "Decl" or afd.params[0].type_name.ends_with(".Decl"))
         let can_fail = afd.ret_type.contains("!")
         var d_expr = if u.decl_kind == 0 {
-            emit_struct_decl(pool.structs[u.decl_idx].copy())
+            emit_struct_decl(pool, pool.structs[u.decl_idx].copy())
         } else if u.decl_kind == 1 {
-            emit_enum_decl(pool.enums[u.decl_idx].copy())
+            emit_enum_decl(pool, pool.enums[u.decl_idx].copy())
         } else {
-            emit_fn_decl(pool.fns[u.decl_idx].copy())
+            emit_fn_decl(pool, pool.fns[u.decl_idx].copy())
         }
         if takes_decl {
             d_expr = if u.decl_kind == 0 { "Decl.Struct({d_expr})" }
@@ -629,7 +925,7 @@ pub fn expand_attributes(pool: AstPool, file_path: String, base_dir: String) -> 
         for ai in 0usize..u.attr.args.len() {
             call_args.push_str(", {u.attr.args[ai]}")
         }
-        let call_name = attr_short_name(u.attr.name.copy())
+        let call_name = if not afd.mod_name.is_empty() { "__attr_fn_{u.fn_idx}" } else { afd.name.copy() }
         if can_fail {
             src.push_str("    match {call_name}({call_args}) \{\n")
             src.push_str("        ok(g) => answer(g),\n")

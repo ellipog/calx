@@ -553,7 +553,8 @@ fn lookup_method_idx_base(t: CheckTables, c: Checker, base: String, mname: Strin
 }
 
 fn lookup_method_idx(t: CheckTables, c: Checker, owner: String, mname: String) -> i32 {
-    if owner.is_empty() or owner == "__any" or is_prim_copy_type(owner) { return -1 }
+    if owner.is_empty() or owner == "__any" { return -1 }
+    if is_prim_copy_type(owner) and not t.method_owners.contains(owner) { return -1 }
     let lt = find_top_char(owner, b'<')
     if lt >= owner.len() {
         return lookup_method_idx_base(t, c, owner, mname)
@@ -1754,7 +1755,22 @@ fn check_imports_wasm(pool: AstPool, c: mut Checker) {
     }
 }
 
-fn check_target_attr_on_item(c: mut Checker, attrs: List<AttrUse>, line: i64, is_top_level_calx_fn: bool) {
+fn is_imported_attr_in_mod(pool: AstPool, t: CheckTables, use_mod: String, attr_name: String) -> bool {
+    if let imp_t = t.item_imports.find("{use_mod}::{attr_name}") {
+        if let fidx = t.fn_map.get(imp_t.copy()) {
+            let fd = __calxc_borrow_fn(pool.fns, fidx)
+            if has_attr(fd.attrs, String("attribute")) {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+fn check_target_attr_on_item(pool: AstPool, t: CheckTables, c: mut Checker, use_mod: String, attrs: List<AttrUse>, line: i64, is_top_level_calx_fn: bool) {
+    if is_imported_attr_in_mod(pool, t, use_mod, String("target")) {
+        return
+    }
     var count: i32 = 0
     for i in 0usize..attrs.len() {
         let au = attrs[i].copy()
@@ -1876,7 +1892,7 @@ fn check_non_fn_attrs(pool: AstPool, t: CheckTables, c: mut Checker) {
                 emit(mut c, sd.line, 1, "`@handle` takes no arguments")
             }
         }
-        check_target_attr_on_item(mut c, sd.attrs, sd.line, false)
+        check_target_attr_on_item(pool, t, mut c, decl_mod_key(sd.mod_name, sd.mod_path), sd.attrs, sd.line, false)
         // Check non-builtin struct attrs and field attrs on root structs
         if is_root {
             var lib_attrs: List<String> = []
@@ -1952,7 +1968,7 @@ fn check_non_fn_attrs(pool: AstPool, t: CheckTables, c: mut Checker) {
         if has_attr(ed.attrs, String("import_module")) {
             emit(mut c, ed.line, 1, "`@import_module` goes on an `extern \"C\"` block or a C function")
         }
-        check_target_attr_on_item(mut c, ed.attrs, ed.line, false)
+        check_target_attr_on_item(pool, t, mut c, decl_mod_key(ed.mod_name, ed.mod_path), ed.attrs, ed.line, false)
     }
     for i in 0usize..pool.interfaces.len() {
         let id = pool.interfaces[i].copy()
@@ -2121,7 +2137,7 @@ fn check_extern_fns(pool: AstPool, t: CheckTables, c: mut Checker) {
                 emit(mut c, fd.line, 1, "`calx_panic` must have signature `fn calx_panic(msg: *const u8, len: usize)`")
             }
         }
-        check_target_attr_on_item(mut c, fd.attrs, fd.line, false)
+        check_target_attr_on_item(pool, t, mut c, decl_mod_key(fd.mod_name, fd.mod_path), fd.attrs, fd.line, false)
         for pi in 0usize..fd.params.len() {
             let p = fd.params[pi].copy()
             if p.is_mut or p.is_own {
@@ -2292,7 +2308,7 @@ fn check_fn_decls_and_build_kind(pool: AstPool, t: CheckTables, c: mut Checker, 
             check_type_bounds_list(mut c, fd.line, fd.type_params, fd.type_bounds)
         }
         if has_attrs {
-            check_target_attr_on_item(mut c, fd.attrs, fd.line, is_top)
+            check_target_attr_on_item(pool, t, mut c, decl_mod_key(fd.mod_name, fd.mod_path), fd.attrs, fd.line, is_top)
         }
 
         if not skip_fn_sigs {
@@ -5690,7 +5706,13 @@ fn check_modules_and_imports(pool: AstPool, t: CheckTables, c: mut Checker) {
 fn check_attr_use_mod_rules(t: CheckTables, c: mut Checker, use_mod: String, attrs: List<AttrUse>, line: i64, attr_fn_mods: Map<String, String>, attr_needed_mods: Set<String>) {
     for ai in 0usize..attrs.len() {
         let an = attrs[ai].name.copy()
-        if is_builtin_attr_name(an.copy()) { continue }
+        var is_shadowed_builtin = false
+        if is_builtin_attr_name(an.copy()) {
+            if let imp_t = t.item_imports.find("{use_mod}::{an}") {
+                if attr_fn_mods.contains(imp_t.copy()) { is_shadowed_builtin = true }
+            }
+            if not is_shadowed_builtin { continue }
+        }
         var def_mod = String()
         let dot_p = find_top_char(an.copy(), b'.')
         if dot_p < an.len() and dot_p > 0 and dot_p + 1 < an.len() {
