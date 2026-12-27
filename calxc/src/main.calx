@@ -7,7 +7,7 @@ import std.fs.{is_dir, is_file, make_dir_all, read, read_text, remove_dir_all, r
 import std.path
 import std.process.{Command, exit}
 import std.time.{Instant}
-import ast.{AstPool, Diag}
+import ast.{Diag}
 import token.{TokKind, Token, lex, tok_text}
 import parser.{parse_source}
 import check.{CheckOpts, default_check_opts}
@@ -197,6 +197,34 @@ fn utf16_col_and_end(line_text: String, col_1based: i64) -> (i64, i64) {
     return (u16c, end_c)
 }
 
+fn sanitize_diag_msg(msg_in: String) -> String {
+    var s = msg_in.replace("\r\n", "\n").replace("\r", "\n")
+    while s.ends_with("\n") { s = s[0..s.len() - 1].copy() }
+    if s.contains("\n") {
+        s = s.replace("\n", "; ")
+    }
+    if s.starts_with("attribute expansion failed: ") {
+        if s.contains("\\.\\") { s = s.replace("\\.\\", "\\") }
+        if s.contains("/./") { s = s.replace("/./", "/") }
+        let marker = String("___calxc_attr_run.calx")
+        var pos: usize = 0
+        while pos < s.len() {
+            let at = find_substr_from(s.copy(), marker.copy(), pos)
+            if at < 0 { break }
+            let mpos = usize.wrap(at)
+            if mpos >= 14 and s[mpos - 14..mpos - 8] == "calxc_" {
+                let pfx = s[0..mpos - 14].copy()
+                let sfx = s[mpos + marker.len()..s.len()].copy()
+                s = "{pfx}calxc_attr_run.calx{sfx}"
+                pos = (mpos - 14) + 19
+            } else {
+                pos = mpos + marker.len()
+            }
+        }
+    }
+    return s
+}
+
 fn format_diags_text_and_json(
     input_in: String,
     eff_input: String,
@@ -213,6 +241,9 @@ fn format_diags_text_and_json(
         if d.file == lower_input or d.file == eff_input {
             d.file = input_in.copy()
         }
+        if d.file.contains("\\.\\") { d.file = d.file.replace("\\.\\", "\\") }
+        if d.file.contains("/./") { d.file = d.file.replace("/./", "/") }
+        d.msg = sanitize_diag_msg(d.msg.copy())
         let df = resolve_diag_file(input_in.copy(), src.copy(), d.copy())
         text_out.push_str("{df}:{d.line}:{d.col}: error: {d.msg}\n")
         if want_json {
@@ -305,7 +336,14 @@ fn run_check_once(
         set_proc_env_var(String("TMP"), attr_tmp_dir.copy())
         set_proc_env_var(String("TEMP"), attr_tmp_dir.copy())
     }
-    let (mod0, diags0) = lower_program_opts(shadow_map.lower_input.copy(), src.copy(), false, opts)
+    var lower_in = shadow_map.lower_input.copy()
+    if use_stdin and src.contains("@") {
+        if let par = path.parent_dir(lower_in.copy()) {
+            let bn = path_basename(lower_in.copy())
+            lower_in = path.join(path.join(par, String(".")), bn)
+        }
+    }
+    let (mod0, diags0) = lower_program_opts(lower_in.copy(), src.copy(), false, opts)
     var mod = mod0
     var diags = diags0
     if need_attr_iso {
@@ -324,7 +362,7 @@ fn run_check_once(
         _ = check_unused_private_fns_single_ex(orig_input.copy(), src.copy(), mut diags)
     }
     if diags.len() > 0 {
-        let (text_out, json_out) = format_diags_text_and_json(orig_input, eff_input, shadow_map.lower_input, src, diags, want_json)
+        let (text_out, json_out) = format_diags_text_and_json(orig_input, eff_input, lower_in, src, diags, want_json)
         return (false, text_out, json_out)
     }
     if not use_stdin and not want_json and cache_enabled() {
@@ -2528,8 +2566,26 @@ fn compile_file_ex(
     }
 
     if test_mode and test_names.len() > 0 and not test_idx_path.is_empty() {
-        patch_test_assert_locations(mut mod, input_in.copy(), src.copy(), test_names.copy())
         rewrite_test_main_ir(mut mod, test_names, test_fallible, test_is_error, test_idx_path)
+    }
+
+    // Ensure Windows binaries always have an absolute calx_rt.dll fallback path in mod.strings
+    // so x64.calx's RT_ALLOC / thread / stacks helpers find calx_rt.dll from any working directory.
+    if do_write and not opts.target_wasm and match target { Windows => true, Linux => false } and not (input_in.ends_with("calxc/src/main.calx") or input_in.ends_with("calxc\\src\\main.calx")) {
+        var has_abs_rt_str = false
+        for rsi in 0usize..mod.strings.len() {
+            let rs = mod.strings[rsi].copy()
+            if rs.len() > 11 and rs.ends_with("calx_rt.dll") and is_abs_path_str(rs) {
+                has_abs_rt_str = true
+                break
+            }
+        }
+        if not has_abs_rt_str {
+            let rt_abs = resolve_calx_rt_dll_abs()
+            if rt_abs.len() > 11 and rt_abs.ends_with("calx_rt.dll") {
+                _ = intern_str(mut mod, rt_abs)
+            }
+        }
     }
 
     // Patch std.build.build_id() and std.build_info.build_info() ONLY when actually imported (O(1) skip on Calcite!)
@@ -3700,13 +3756,8 @@ fn place_run_exe_from_file(src_exe: String, run_dir: String, run_exe: String, st
     let ts = unsafe { cx_clock_unix_ms() }
     let uniq = hex64(hash_str_64("{run_exe}|{ts}|{stamp_val}"))
     let tmp_new = "{run_exe}.{uniq}.new"
-    // Read source exe bytes (zero-copy fast path on native calxc)
     var wrote_new = false
-    if let ok(some(raw)) = read_text(win_long_path(src_exe.copy())) {
-        if let ok = write(win_long_path(tmp_new.copy()), str_to_bytes(raw)) {
-            wrote_new = true
-        }
-    } else if let ok(bytes) = read(win_long_path(src_exe.copy())) {
+    if let ok(bytes) = read(win_long_path(src_exe.copy())) {
         if let ok = write(win_long_path(tmp_new.copy()), bytes) {
             wrote_new = true
         }
@@ -4173,19 +4224,99 @@ fn ir_dlsym_win(m: mut IrModule, f: mut IrFn, blk: i32, dll: String, sym: String
     return emit_inst(mut f, blk, IrOp.DlSym, IrType.Ptr, h, n_s, -1, 0, 0, 0.0, [])
 }
 
-fn find_rt_dll_path_for_ir() -> String {
+fn resolve_calx_rt_dll_abs() -> String {
+    if os() != "windows" { return String() }
+    if let ev = variable("CALX_RT_DLL") {
+        if not ev.is_empty() and is_file(win_long_path(ev.copy())) {
+            return make_abs_norm_path(ev).replace("/", "\\")
+        }
+    }
     let self_exe = started_as()
-    if let pd = path.parent_dir(self_exe) {
+    if let pd = path.parent_dir(self_exe.copy()) {
         let cand = path.join(pd, String("calx_rt.dll"))
-        if is_file(win_long_path(cand.copy())) { return cand }
+        if is_file(win_long_path(cand.copy())) {
+            return make_abs_norm_path(cand).replace("/", "\\")
+        }
     }
     if is_file(String("build\\calxc\\calx_rt.dll")) {
         return make_abs_norm_path(String("build\\calxc\\calx_rt.dll")).replace("/", "\\")
     }
-    if let up = variable("USERPROFILE") {
-        let cand = path.join(up, String(".calx\\runtime\\calx_rt.dll"))
-        if is_file(win_long_path(cand.copy())) { return cand }
+    // Check the calx_rt.dll already loaded inside this calxc process (works even when calx.exe was
+    // copied to a temp folder and invoked from an unrelated working directory).
+    // Calling cx_fs_current_dir() triggers calxc's own embedded calx_rt.dll DlOpen fallback.
+    _ = unsafe { cx_fs_current_dir() }
+    if let ok(k32) = unsafe { CLibrary.open(String("kernel32.dll")) } {
+        let gmh = unsafe { k32.symbol(String("GetModuleHandleA")).to_fn<extern "C" fn(*const u8) -> usize>() }
+        let gmf = unsafe { k32.symbol(String("GetModuleFileNameA")).to_fn<extern "C" fn(usize, *u8, u32) -> u32>() }
+        let dll_nm = String("calx_rt.dll")
+        let hmod = unsafe { gmh(dll_nm.as_ptr()) }
+        var loaded_p = String()
+        if hmod != 0usize {
+            var buf: List<u8> = []
+            for _ in 0usize..1024usize { buf.push(0u8) }
+            let n = unsafe { gmf(hmod, buf.as_mut_ptr(), 1024u32) }
+            if n > 0u32 and usize(n) < buf.len() {
+                var cut: List<u8> = []
+                for bi in 0usize..usize(n) {
+                    if buf[bi] == 0u8 { break }
+                    cut.push(buf[bi])
+                }
+                loaded_p = decode_lossy_utf8_bytes(cut).replace("/", "\\")
+            }
+        }
+        unsafe { k32.close() }
+        if not loaded_p.is_empty() and is_file(win_long_path(loaded_p.copy())) {
+            return loaded_p
+        }
     }
+    // Walk up parent dirs of started_as() and cwd looking for build\calxc\calx_rt.dll
+    var probe = path.parent_dir(self_exe) ?? String()
+    for _ in 0..6 {
+        if probe.is_empty() { break }
+        let cand = path.join(probe.copy(), String("build\\calxc\\calx_rt.dll"))
+        if is_file(win_long_path(cand.copy())) {
+            return make_abs_norm_path(cand).replace("/", "\\")
+        }
+        let up = path.parent_dir(probe.copy()) ?? String()
+        if up == probe { break }
+        probe = up
+    }
+    var cprobe = get_cwd_str()
+    for _ in 0..6 {
+        if cprobe.is_empty() { break }
+        let cand = path.join(cprobe.copy(), String("build\\calxc\\calx_rt.dll"))
+        if is_file(win_long_path(cand.copy())) {
+            return make_abs_norm_path(cand).replace("/", "\\")
+        }
+        let up = path.parent_dir(cprobe.copy()) ?? String()
+        if up == cprobe { break }
+        cprobe = up
+    }
+    if let up = variable("USERPROFILE") {
+        let cand1 = path.join(up.copy(), String(".calx\\runtime\\calx_rt.dll"))
+        if is_file(win_long_path(cand1.copy())) { return cand1.replace("/", "\\") }
+        let cand2 = path.join(up, String(".calx\\bin\\calx_rt.dll"))
+        if is_file(win_long_path(cand2.copy())) { return cand2.replace("/", "\\") }
+    }
+    return String()
+}
+
+fn ensure_calx_rt_dll_env() {
+    if os() != "windows" { return }
+    if let cur = variable("CALX_RT_DLL") {
+        if not cur.is_empty() and is_abs_path_str(cur.copy()) and is_file(win_long_path(cur.copy())) {
+            return
+        }
+    }
+    let found = resolve_calx_rt_dll_abs()
+    if not found.is_empty() {
+        set_proc_env_var(String("CALX_RT_DLL"), found)
+    }
+}
+
+fn find_rt_dll_path_for_ir() -> String {
+    let p = resolve_calx_rt_dll_abs()
+    if not p.is_empty() { return p }
     return String("calx_rt.dll")
 }
 
@@ -6316,91 +6447,6 @@ fn patch_build_info_ir(m: mut IrModule, input: String, is_release: bool, is_eval
 
 // --- @test assert panic location patching (tests/basics/test_command.calx) ---
 
-fn collect_assert_locs_expr(pool: AstPool, eid: i32, out_lines: mut List<i64>, out_cols: mut List<i64>) {
-    if eid < 0 or usize.wrap(eid) >= pool.exprs.len() { return }
-    let e = pool.exprs[usize.wrap(eid)].copy()
-    match e.kind {
-        Call => {
-            var is_assert = e.text == "assert"
-            if not is_assert and e.lhs >= 0 and usize.wrap(e.lhs) < pool.exprs.len() {
-                let cal = pool.exprs[usize.wrap(e.lhs)].copy()
-                if match cal.kind { Ident => true, _ => false } and cal.text == "assert" {
-                    is_assert = true
-                }
-            }
-            if is_assert and e.args.len() >= 2 {
-                out_lines.push(e.line)
-                out_cols.push(e.col)
-            }
-            if e.lhs >= 0 { collect_assert_locs_expr(pool, e.lhs, mut out_lines, mut out_cols) }
-            for ai in 0usize..e.args.len() {
-                collect_assert_locs_expr(pool, e.args[ai], mut out_lines, mut out_cols)
-            }
-        },
-        _ => {
-            if e.lhs >= 0 { collect_assert_locs_expr(pool, e.lhs, mut out_lines, mut out_cols) }
-            if e.rhs >= 0 { collect_assert_locs_expr(pool, e.rhs, mut out_lines, mut out_cols) }
-            if e.third >= 0 { collect_assert_locs_expr(pool, e.third, mut out_lines, mut out_cols) }
-            for ai in 0usize..e.args.len() {
-                collect_assert_locs_expr(pool, e.args[ai], mut out_lines, mut out_cols)
-            }
-        },
-    }
-}
-
-fn collect_assert_locs_stmt(pool: AstPool, sid: i32, out_lines: mut List<i64>, out_cols: mut List<i64>) {
-    if sid < 0 or usize.wrap(sid) >= pool.stmts.len() { return }
-    let st = pool.stmts[usize.wrap(sid)].copy()
-    if st.value >= 0 { collect_assert_locs_expr(pool, st.value, mut out_lines, mut out_cols) }
-    if st.cond >= 0 { collect_assert_locs_expr(pool, st.cond, mut out_lines, mut out_cols) }
-    if st.target >= 0 { collect_assert_locs_expr(pool, st.target, mut out_lines, mut out_cols) }
-    for bi in 0usize..st.body.len() {
-        collect_assert_locs_stmt(pool, st.body[bi], mut out_lines, mut out_cols)
-    }
-    for ei in 0usize..st.else_body.len() {
-        collect_assert_locs_stmt(pool, st.else_body[ei], mut out_lines, mut out_cols)
-    }
-}
-
-fn patch_test_assert_locations(m: mut IrModule, input: String, src: String, test_names: List<String>) {
-    let pool = parse_source(input.copy(), src.copy())
-    for ti in 0usize..test_names.len() {
-        let tn = test_names[ti].copy()
-        var lines: List<i64> = []
-        var cols: List<i64> = []
-        for pfi in 0usize..pool.fns.len() {
-            let fd = pool.fns[pfi].copy()
-            if fd.owner_type.is_empty() and fd.name == tn {
-                for si in 0usize..fd.body.len() {
-                    collect_assert_locs_stmt(pool, fd.body[si], mut lines, mut cols)
-                }
-                break
-            }
-        }
-        if lines.len() == 0 { continue }
-        let suf = "::{tn}"
-        for fi in 0usize..m.fns.len() {
-            let fnm = m.fns[fi].name.copy()
-            if fnm == tn or fnm.ends_with(suf.copy()) {
-                var a_idx: usize = 0
-                for ii in 0usize..m.fns[fi].insts.len() {
-                    let ins = m.fns[fi].insts[ii].copy()
-                    if match ins.op { ConstStr => true, _ => false } {
-                        let sidx = usize.wrap(ins.imm)
-                        if sidx < m.strings.len() and m.strings[sidx] == "assertion failed: " and a_idx < lines.len() {
-                            let new_s = "panic at {input}:{lines[a_idx]}:{cols[a_idx]}: assertion failed: "
-                            let nsid = intern_str(mut m, new_s)
-                            m.fns[fi].insts[ii].imm = i64(nsid)
-                            a_idx += 1
-                        }
-                    }
-                }
-                break
-            }
-        }
-    }
-}
-
 fn split_lines_norm(raw: String) -> List<String> {
     let s = raw.replace("\r\n", "\n")
     var out: List<String> = []
@@ -6513,11 +6559,25 @@ fn cmd_test(
     var base = input.copy()
     if base.ends_with(".calx") { base = base[0..base.len() - 5].copy() }
     let stem = path_basename(base)
-    let rhash = hex64(hash_str_64("{input}|test"))
+    let abs_test_in = ascii_lower(make_abs_norm_path(input.copy()))
+    let rhash = hex64(hash_str_64("{abs_test_in}|test"))
     let run_dir = path.join(path.join(cache_dir(), String("run")), rhash)
     ensure_parent_dir(path.join(run_dir.copy(), String("x")))
-    let exe_path = path.join(run_dir, if os() == "windows" { "{stem}.exe" } else { "{stem}" })
+    let exe_path = path.join(run_dir.copy(), if os() == "windows" { "{stem}.exe" } else { "{stem}" })
     let idx_path = "{exe_path}.idx"
+    if os() == "windows" {
+        cleanup_old_run_files(run_dir)
+        if is_file(win_long_path(exe_path.copy())) {
+            match remove_file(win_long_path(exe_path.copy())) {
+                ok => {},
+                err(_) => {
+                    let ts = unsafe { cx_clock_unix_ms() }
+                    let aside = "{exe_path}.{ts}.old"
+                    _ = c_rename_file(exe_path.copy(), aside)
+                },
+            }
+        }
+    }
 
     var test_opts = opts_in.copy()
     test_opts.test_filters = []
@@ -11027,6 +11087,7 @@ fn main() {
         println("calxc 0.1.0 (greenfield native x86-64, zero LLVM)")
         return
     }
+    ensure_calx_rt_dll_env()
 
     if cmd == "lsp" {
         let rc = cmd_lsp()
