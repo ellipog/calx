@@ -18,7 +18,7 @@ import pe.{PeExport, emit_coff_import_lib, emit_coff_staticlib, emit_pe64, emit_
 import elf.{ElfExport, emit_elf64, emit_elf64_so, emit_elf64_staticlib}
 import cheader.{CExportSig, emit_c_header}
 import wasm.{emit_wasm32}
-import cache.{CacheKeyInput, cache_enabled, default_compiler_sig, hash_file_64, store_artifact_cache, store_cdll_cache, try_artifact_cache_hit, try_cdll_cache}
+import cache.{CacheKeyInput, cache_enabled, default_compiler_sig, hash_file_64, store_artifact_cache, store_cdll_cache, try_artifact_cache_hit, try_artifact_cache_run_path, try_cdll_cache}
 
 enum CodegenTarget {
     WinX64
@@ -967,6 +967,41 @@ fn main() {
         if is_test and positional.len() > 1 {
             for fi in 1usize..positional.len() {
                 opts.test_filters.push(positional[fi].copy())
+            }
+        }
+        // Zero-copy instant warm scripting path: run cached exe directly with zero copy/delete!
+        if not is_test and not show_ir and cache_enabled() and not opts.target_wasm and not (opts.is_cdylib or opts.is_lib or opts.is_plugin or opts.is_staticlib) {
+            let t_rw0 = if timings { unsafe { Instant.now() } } else { unsafe { Instant.now() } }
+            let rkey = CacheKeyInput {
+                entry_file: input.copy(),
+                target_tag: target_tag_str(ct),
+                mode_tag: String("exe"),
+                opt_level: opt_level,
+                compiler_sig: default_compiler_sig(),
+            }
+            let (rhit, rexe) = try_artifact_cache_run_path(rkey)
+            if rhit {
+                if timings {
+                    let ms = unsafe { Instant.now() }.secs_since(t_rw0) * 1000.0
+                    eprintln("build: {ms:.2} ms (warm cache zero-copy hit)")
+                }
+                var proc = Command.new(rexe.copy())
+                for ri in 0usize..run_args.len() {
+                    proc = proc.arg(run_args[ri].copy())
+                }
+                match proc.status() {
+                    ok(s) => {
+                        if not s.success() {
+                            let c = s.code ?? 1
+                            exit(u8.wrap(c))
+                        }
+                    },
+                    err(e) => {
+                        eprintln("calxc: running `{rexe}`: {e}")
+                        exit(1)
+                    },
+                }
+                return
             }
         }
         let tmp = match temp_dir() {

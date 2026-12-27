@@ -391,15 +391,15 @@ fn fast_copy_cached_file(src_path: String, dst_path: String) -> (bool, usize) {
     return (true, n)
 }
 
-pub fn try_artifact_cache_hit(key: CacheKeyInput, out_path: String) -> (bool, usize) {
-    if not cache_enabled() { return (false, 0) }
+fn verify_manifest_and_deps(key: CacheKeyInput) -> (bool, String, String, String) {
+    if not cache_enabled() { return (false, __calxc_empty_str(), __calxc_empty_str(), __calxc_empty_str()) }
     let cdir = resolve_cache_dir_raw()
     let khex = artifact_key_hex(key.copy())
     let man_path = path.join(cdir, "art_{khex}.manifest")
 
     let txt = match read_text(man_path) {
         ok(some(t)) => t,
-        _ => return (false, 0),
+        _ => return (false, __calxc_empty_str(), __calxc_empty_str(), __calxc_empty_str()),
     }
 
     var saw_magic = false
@@ -423,7 +423,7 @@ pub fn try_artifact_cache_hit(key: CacheKeyInput, out_path: String) -> (bool, us
         ls = le + 1
         if line.is_empty() { continue }
         if not saw_magic {
-            if line != "CXM1" { return (false, 0) }
+            if line != "CXM1" { return (false, __calxc_empty_str(), __calxc_empty_str(), __calxc_empty_str()) }
             saw_magic = true
             continue
         }
@@ -435,7 +435,7 @@ pub fn try_artifact_cache_hit(key: CacheKeyInput, out_path: String) -> (bool, us
             m_mode = line[9..line.len()].copy()
         } else if line.starts_with("opt_level=") {
             let (ok_o, ov) = parse_i32_str(line[10..line.len()].copy())
-            if not ok_o { return (false, 0) }
+            if not ok_o { return (false, __calxc_empty_str(), __calxc_empty_str(), __calxc_empty_str()) }
             m_opt = ov
         } else if line.starts_with("out_bin=") {
             m_out_bin = line[8..line.len()].copy()
@@ -445,7 +445,7 @@ pub fn try_artifact_cache_hit(key: CacheKeyInput, out_path: String) -> (bool, us
             m_cdll_name = line[11..line.len()].copy()
         } else if line.starts_with("dep_count=") {
             let (ok_c, cv) = parse_i32_str(line[10..line.len()].copy())
-            if not ok_c or cv < 0 { return (false, 0) }
+            if not ok_c or cv < 0 { return (false, __calxc_empty_str(), __calxc_empty_str(), __calxc_empty_str()) }
             expected_deps = cv
             dep_paths.reserve(usize.wrap(cv))
             dep_hashes.reserve(usize.wrap(cv))
@@ -458,28 +458,41 @@ pub fn try_artifact_cache_hit(key: CacheKeyInput, out_path: String) -> (bool, us
                     break
                 }
             }
-            if tab_idx <= 0 { return (false, 0) }
+            if tab_idx <= 0 { return (false, __calxc_empty_str(), __calxc_empty_str(), __calxc_empty_str()) }
             let h_str = rest[0..usize.wrap(tab_idx)].copy()
             let p_str = rest[usize.wrap(tab_idx + 1)..rest.len()].copy()
             let (ok_h, hv) = parse_hex64(h_str)
-            if not ok_h or p_str.is_empty() { return (false, 0) }
+            if not ok_h or p_str.is_empty() { return (false, __calxc_empty_str(), __calxc_empty_str(), __calxc_empty_str()) }
             dep_hashes.push(hv)
             dep_paths.push(p_str)
         }
     }
 
-    if not saw_magic { return (false, 0) }
-    if m_sig != sanitize_line_val(key.compiler_sig.copy()) { return (false, 0) }
-    if m_target != sanitize_line_val(key.target_tag.copy()) { return (false, 0) }
-    if m_mode != sanitize_line_val(key.mode_tag.copy()) { return (false, 0) }
-    if m_opt != key.opt_level { return (false, 0) }
-    if expected_deps < 0 or dep_paths.len() != usize.wrap(expected_deps) { return (false, 0) }
-    if m_out_bin.is_empty() { return (false, 0) }
+    if not saw_magic { return (false, __calxc_empty_str(), __calxc_empty_str(), __calxc_empty_str()) }
+    if m_sig != sanitize_line_val(key.compiler_sig.copy()) { return (false, __calxc_empty_str(), __calxc_empty_str(), __calxc_empty_str()) }
+    if m_target != sanitize_line_val(key.target_tag.copy()) { return (false, __calxc_empty_str(), __calxc_empty_str(), __calxc_empty_str()) }
+    if m_mode != sanitize_line_val(key.mode_tag.copy()) { return (false, __calxc_empty_str(), __calxc_empty_str(), __calxc_empty_str()) }
+    if m_opt != key.opt_level { return (false, __calxc_empty_str(), __calxc_empty_str(), __calxc_empty_str()) }
+    if expected_deps < 0 or dep_paths.len() != usize.wrap(expected_deps) { return (false, __calxc_empty_str(), __calxc_empty_str(), __calxc_empty_str()) }
+    if m_out_bin.is_empty() { return (false, __calxc_empty_str(), __calxc_empty_str(), __calxc_empty_str()) }
 
     // Verify EVERY dependency file still exists and matches its exact content hash
     if not verify_deps_parallel(dep_paths, dep_hashes) {
-        return (false, 0)
+        return (false, __calxc_empty_str(), __calxc_empty_str(), __calxc_empty_str())
     }
+    return (true, m_out_bin, m_cdll_cache, m_cdll_name)
+}
+
+pub fn try_artifact_cache_run_path(key: CacheKeyInput) -> (bool, String) {
+    let (ok_v, m_out_bin, m_cdll_cache, _) = verify_manifest_and_deps(key)
+    if not ok_v or not m_cdll_cache.is_empty() { return (false, __calxc_empty_str()) }
+    if not is_file(m_out_bin.copy()) { return (false, __calxc_empty_str()) }
+    return (true, m_out_bin)
+}
+
+pub fn try_artifact_cache_hit(key: CacheKeyInput, out_path: String) -> (bool, usize) {
+    let (ok_v, m_out_bin, m_cdll_cache, m_cdll_name) = verify_manifest_and_deps(key)
+    if not ok_v { return (false, 0) }
 
     // Copy optional companion `[c]` DLL next to `out_path`
     if not out_path.is_empty() and not m_cdll_cache.is_empty() and not m_cdll_name.is_empty() {
@@ -509,7 +522,8 @@ pub fn store_artifact_cache(
     if not cache_enabled() { return }
     let cdir = cache_dir()
     let khex = artifact_key_hex(key.copy())
-    let bin_cache_path = path.join(cdir.copy(), "art_{khex}.bin")
+    let bin_ext = if key.target_tag == "win-x64" and key.mode_tag == "exe" { ".exe" } else { ".bin" }
+    let bin_cache_path = path.join(cdir.copy(), "art_{khex}{bin_ext}")
     let man_path = path.join(cdir.copy(), "art_{khex}.manifest")
 
     if let err(_) = write(bin_cache_path.copy(), out_bytes) {
