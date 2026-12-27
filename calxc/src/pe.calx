@@ -316,18 +316,42 @@ fn build_nb09_cv(text_vsize: i64, sym_names: List<String>, sym_begs: List<i64>, 
 fn hash_str_pe(s: String) -> i64 {
     let slen = s.len()
     var h: i64 = (2166136261 ^ i64.wrap(slen)) * 16777619
-    let head_n: usize = if slen < 12 { slen } else { 12 }
-    for si in 0usize..head_n {
-        h = ((h ^ i64(s.byte_at(si))) * 16777619) & 0x7FFFFFFF
-    }
-    if slen > 12 {
-        let tail_s = slen - 8
-        for si in tail_s..slen {
-            h = ((h ^ i64(s.byte_at(si))) * 16777619) & 0x7FFFFFFF
+    unsafe {
+        let p = s.as_ptr()
+        let head_n: usize = if slen < 12 { slen } else { 12 }
+        var si: usize = 0
+        while si < head_n {
+            h = ((h ^ i64(p.add(si).read())) * 16777619) & 0x7FFFFFFF
+            si += 1
         }
-        h = ((h ^ i64(s.byte_at(slen >> 1))) * 16777619) & 0x7FFFFFFF
+        if slen > 12 {
+            var ti = slen - 8
+            while ti < slen {
+                h = ((h ^ i64(p.add(ti).read())) * 16777619) & 0x7FFFFFFF
+                ti += 1
+            }
+            h = ((h ^ i64(p.add(slen >> 1).read())) * 16777619) & 0x7FFFFFFF
+        }
     }
     return h
+}
+
+fn str_eq_fast_pe(a: String, b: String, slen: usize) -> bool {
+    unsafe {
+        let pa = a.as_ptr()
+        let pb = b.as_ptr()
+        var si: usize = 0
+        let end8 = slen & (~7usize)
+        while si < end8 {
+            if pa.add(si).cast<u64>().read() != pb.add(si).cast<u64>().read() { return false }
+            si += 8
+        }
+        while si < slen {
+            if pa.add(si).read() != pb.add(si).read() { return false }
+            si += 1
+        }
+    }
+    return true
 }
 
 fn copy_str_into(rdata: mut List<u8>, base_s: usize, s: String) {
@@ -391,7 +415,7 @@ fn pack_pe_strings(
             let cand = ht_idx[slot]
             if cand < 0 { break }
             let cu = usize.wrap(cand)
-            if strings[cu].len() == slen and strings[cu] == strings[i] {
+            if strings[cu].len() == slen and str_eq_fast_pe(strings[cu], strings[i], slen) {
                 found_idx = cand
                 break
             }

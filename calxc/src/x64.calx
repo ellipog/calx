@@ -428,7 +428,54 @@ const RT_Z3_LIST_W2_STK88: i64 = 261
 const RT_Z2_LIST_W2_STK88: i64 = 262
 const RT_M1_Z3_LIST_W2_STK88: i64 = 263
 const RT_M2_Z3_LIST_W2_STK88: i64 = 264
-pub const RT_COUNT: usize = 265
+const RT_PAIR_0_RAX: i64 = 265
+const RT_PAIR_1_RAX: i64 = 266
+const RT_STR_FROM_LIT_IMM: i64 = 267
+const RT_STR_FROM_LIT_RDX_IMM: i64 = 268
+const RT_STR_FROM_LIT_R8_IMM: i64 = 269
+const RT_STR_FROM_LIT_2_IMM: i64 = 270
+const RT_STR_FROM_LIT_2_RDX_R8_IMM: i64 = 271
+const RT_STR_EQ_LIT_IMM: i64 = 272
+const RT_STR_SW_LIT_IMM: i64 = 273
+const RT_STR_EW_LIT_IMM: i64 = 274
+const RT_STR_PUSH_LIT_IMM: i64 = 275
+const RT_STR_CONCAT_LIT_R_IMM: i64 = 276
+const RT_STR_CONCAT_LIT_L_IMM: i64 = 277
+const RT_MAP_GET_SLIT_IMM: i64 = 278
+const RT_MAP_CONTAINS_SLIT_IMM: i64 = 279
+const RT_MAP_INSERT_SLIT_IMM: i64 = 280
+const RT_PAIR_0_SLIT_IMM: i64 = 281
+const RT_PAIR_1_SLIT_IMM: i64 = 282
+const RT_STORE_SLIT_24_IMM: i64 = 283
+const RT_STORE_SLIT_32_IMM: i64 = 284
+const RT_STORE_SLIT_40_IMM: i64 = 285
+const RT_STORE_SLIT_48_IMM: i64 = 286
+const RT_STORE_SLIT_56_IMM: i64 = 287
+const RT_STORE_SLIT_64_IMM: i64 = 288
+const RT_STORE_SLIT_72_IMM: i64 = 289
+const RT_STORE_SLIT_80_IMM: i64 = 290
+const RT_PROLOG_7_SUB40: i64 = 291
+const RT_PROLOG_7_SUB56: i64 = 292
+const RT_PROLOG_7_SUB72: i64 = 293
+const RT_PROLOG_7_SUB88: i64 = 294
+const RT_PROLOG_7_SUB104: i64 = 295
+const RT_PROLOG_7_SUB120: i64 = 296
+const RT_PROLOG_6_SUB48: i64 = 297
+const RT_PROLOG_6_SUB64: i64 = 298
+const RT_PROLOG_5_SUB40: i64 = 299
+const RT_PROLOG_5_SUB56: i64 = 300
+const RT_PROLOG_4_SUB48: i64 = 301
+const RT_PROLOG_BIAS_7_SUB136: i64 = 302
+const RT_PROLOG_BIAS_7_SUB152: i64 = 303
+const RT_PROLOG_BIAS_7_SUB168: i64 = 304
+const RT_PROLOG_BIAS_7_SUB184: i64 = 305
+const RT_PROLOG_BIAS_7_SUB200: i64 = 306
+const RT_PROLOG_BIAS_7_SUB216: i64 = 307
+const RT_PROLOG_BIAS_7_SUB232: i64 = 308
+const RT_PROLOG_BIAS_7_SUB248: i64 = 309
+const RT_PROLOG_BIAS_7_SUB264: i64 = 310
+const RT_PROLOG_BIAS_7_SUB280: i64 = 311
+pub const RT_COUNT: usize = 312
 const RSP_SLOT_TAG: i64 = 1073741824
 
 struct Asm {
@@ -5415,6 +5462,61 @@ fn emit_core_runtime(a: mut Asm, rt_offs: mut List<i64>, rt_used: List<bool>, ha
     mov_ri64(mut a, RCX, 1)
     jmp_rt(mut a, RT_PAIR)
     }
+    if rt_need(a, mut rt_offs, rt_used, RT_PAIR_0_RAX) {
+    mov_rr(mut a, RDX, RAX)
+    mov_ri64(mut a, RCX, 0)
+    jmp_rt(mut a, RT_PAIR)
+    }
+    if rt_need(a, mut rt_offs, rt_used, RT_PAIR_1_RAX) {
+    mov_rr(mut a, RDX, RAX)
+    mov_ri64(mut a, RCX, 1)
+    jmp_rt(mut a, RT_PAIR)
+    }
+    if rt_need(a, mut rt_offs, rt_used, RT_STR_FROM_LIT_IMM) { emit_rt_slit_imm_tramp(mut a, RCX, RT_STR_FROM_LIT) }
+    if rt_need(a, mut rt_offs, rt_used, RT_STR_FROM_LIT_RDX_IMM) { emit_rt_slit_imm_tramp(mut a, RCX, RT_STR_FROM_LIT_RDX) }
+    if rt_need(a, mut rt_offs, rt_used, RT_STR_FROM_LIT_R8_IMM) { emit_rt_slit_imm_tramp(mut a, RCX, RT_STR_FROM_LIT_R8) }
+    if rt_need(a, mut rt_offs, rt_used, RT_STR_FROM_LIT_2_IMM) { emit_rt_slit2_imm_tramp(mut a, RT_STR_FROM_LIT_2) }
+    if rt_need(a, mut rt_offs, rt_used, RT_STR_FROM_LIT_2_RDX_R8_IMM) { emit_rt_slit2_imm_tramp(mut a, RT_STR_FROM_LIT_2_RDX_R8) }
+    if rt_need(a, mut rt_offs, rt_used, RT_STR_EQ_LIT_IMM) { emit_rt_slit_imm_tramp(mut a, RDX, RT_STR_EQ_LIT) }
+    if rt_need(a, mut rt_offs, rt_used, RT_STR_SW_LIT_IMM) { emit_rt_slit_imm_tramp(mut a, RDX, RT_STR_SW_LIT) }
+    if rt_need(a, mut rt_offs, rt_used, RT_STR_EW_LIT_IMM) { emit_rt_slit_imm_tramp(mut a, RDX, RT_STR_EW_LIT) }
+    if rt_need(a, mut rt_offs, rt_used, RT_STR_PUSH_LIT_IMM) { emit_rt_slit_imm_tramp(mut a, RDX, RT_STR_PUSH_LIT) }
+    if rt_need(a, mut rt_offs, rt_used, RT_STR_CONCAT_LIT_R_IMM) { emit_rt_slit_imm_tramp(mut a, RDX, RT_STR_CONCAT_LIT_R) }
+    if rt_need(a, mut rt_offs, rt_used, RT_STR_CONCAT_LIT_L_IMM) { emit_rt_slit_imm_tramp(mut a, RCX, RT_STR_CONCAT_LIT_L) }
+    if rt_need(a, mut rt_offs, rt_used, RT_MAP_GET_SLIT_IMM) { emit_rt_slit_imm_tramp(mut a, RDX, RT_MAP_GET_SLIT) }
+    if rt_need(a, mut rt_offs, rt_used, RT_MAP_CONTAINS_SLIT_IMM) { emit_rt_slit_imm_tramp(mut a, RDX, RT_MAP_CONTAINS_SLIT) }
+    if rt_need(a, mut rt_offs, rt_used, RT_MAP_INSERT_SLIT_IMM) { emit_rt_slit_imm_tramp(mut a, RDX, RT_MAP_INSERT_SLIT) }
+    if rt_need(a, mut rt_offs, rt_used, RT_PAIR_0_SLIT_IMM) { emit_rt_slit_imm_tramp(mut a, RCX, RT_PAIR_0_SLIT) }
+    if rt_need(a, mut rt_offs, rt_used, RT_PAIR_1_SLIT_IMM) { emit_rt_slit_imm_tramp(mut a, RCX, RT_PAIR_1_SLIT) }
+    if rt_need(a, mut rt_offs, rt_used, RT_STORE_SLIT_24_IMM) { emit_rt_slit_imm_tramp(mut a, RDX, RT_STORE_SLIT_24) }
+    if rt_need(a, mut rt_offs, rt_used, RT_STORE_SLIT_32_IMM) { emit_rt_slit_imm_tramp(mut a, RDX, RT_STORE_SLIT_32) }
+    if rt_need(a, mut rt_offs, rt_used, RT_STORE_SLIT_40_IMM) { emit_rt_slit_imm_tramp(mut a, RDX, RT_STORE_SLIT_40) }
+    if rt_need(a, mut rt_offs, rt_used, RT_STORE_SLIT_48_IMM) { emit_rt_slit_imm_tramp(mut a, RDX, RT_STORE_SLIT_48) }
+    if rt_need(a, mut rt_offs, rt_used, RT_STORE_SLIT_56_IMM) { emit_rt_slit_imm_tramp(mut a, RDX, RT_STORE_SLIT_56) }
+    if rt_need(a, mut rt_offs, rt_used, RT_STORE_SLIT_64_IMM) { emit_rt_slit_imm_tramp(mut a, RDX, RT_STORE_SLIT_64) }
+    if rt_need(a, mut rt_offs, rt_used, RT_STORE_SLIT_72_IMM) { emit_rt_slit_imm_tramp(mut a, RDX, RT_STORE_SLIT_72) }
+    if rt_need(a, mut rt_offs, rt_used, RT_STORE_SLIT_80_IMM) { emit_rt_slit_imm_tramp(mut a, RDX, RT_STORE_SLIT_80) }
+    if rt_need(a, mut rt_offs, rt_used, RT_PROLOG_7_SUB40) { emit_rt_prolog_sub(mut a, 7, 0, 40) }
+    if rt_need(a, mut rt_offs, rt_used, RT_PROLOG_7_SUB56) { emit_rt_prolog_sub(mut a, 7, 0, 56) }
+    if rt_need(a, mut rt_offs, rt_used, RT_PROLOG_7_SUB72) { emit_rt_prolog_sub(mut a, 7, 0, 72) }
+    if rt_need(a, mut rt_offs, rt_used, RT_PROLOG_7_SUB88) { emit_rt_prolog_sub(mut a, 7, 0, 88) }
+    if rt_need(a, mut rt_offs, rt_used, RT_PROLOG_7_SUB104) { emit_rt_prolog_sub(mut a, 7, 0, 104) }
+    if rt_need(a, mut rt_offs, rt_used, RT_PROLOG_7_SUB120) { emit_rt_prolog_sub(mut a, 7, 0, 120) }
+    if rt_need(a, mut rt_offs, rt_used, RT_PROLOG_6_SUB48) { emit_rt_prolog_sub(mut a, 6, 0, 48) }
+    if rt_need(a, mut rt_offs, rt_used, RT_PROLOG_6_SUB64) { emit_rt_prolog_sub(mut a, 6, 0, 64) }
+    if rt_need(a, mut rt_offs, rt_used, RT_PROLOG_5_SUB40) { emit_rt_prolog_sub(mut a, 5, 0, 40) }
+    if rt_need(a, mut rt_offs, rt_used, RT_PROLOG_5_SUB56) { emit_rt_prolog_sub(mut a, 5, 0, 56) }
+    if rt_need(a, mut rt_offs, rt_used, RT_PROLOG_4_SUB48) { emit_rt_prolog_sub(mut a, 4, 0, 48) }
+    if rt_need(a, mut rt_offs, rt_used, RT_PROLOG_BIAS_7_SUB136) { emit_rt_prolog_sub(mut a, 7, 124, 136) }
+    if rt_need(a, mut rt_offs, rt_used, RT_PROLOG_BIAS_7_SUB152) { emit_rt_prolog_sub(mut a, 7, 124, 152) }
+    if rt_need(a, mut rt_offs, rt_used, RT_PROLOG_BIAS_7_SUB168) { emit_rt_prolog_sub(mut a, 7, 124, 168) }
+    if rt_need(a, mut rt_offs, rt_used, RT_PROLOG_BIAS_7_SUB184) { emit_rt_prolog_sub(mut a, 7, 124, 184) }
+    if rt_need(a, mut rt_offs, rt_used, RT_PROLOG_BIAS_7_SUB200) { emit_rt_prolog_sub(mut a, 7, 124, 200) }
+    if rt_need(a, mut rt_offs, rt_used, RT_PROLOG_BIAS_7_SUB216) { emit_rt_prolog_sub(mut a, 7, 124, 216) }
+    if rt_need(a, mut rt_offs, rt_used, RT_PROLOG_BIAS_7_SUB232) { emit_rt_prolog_sub(mut a, 7, 124, 232) }
+    if rt_need(a, mut rt_offs, rt_used, RT_PROLOG_BIAS_7_SUB248) { emit_rt_prolog_sub(mut a, 7, 124, 248) }
+    if rt_need(a, mut rt_offs, rt_used, RT_PROLOG_BIAS_7_SUB264) { emit_rt_prolog_sub(mut a, 7, 124, 264) }
+    if rt_need(a, mut rt_offs, rt_used, RT_PROLOG_BIAS_7_SUB280) { emit_rt_prolog_sub(mut a, 7, 124, 280) }
     if rt_need(a, mut rt_offs, rt_used, RT_MAP_NEW0) {
     mov_ri64(mut a, RCX, 0)
     jmp_rt(mut a, RT_MAP_NEW)
@@ -10531,6 +10633,10 @@ fn load_val(a: mut Asm, f: IrFn, fa: FnAlloc, reg: i32, v: i32) {
         let dx = fa.val_xmm[cu]
         if dx >= 0 { movq_r_x(mut a, reg, dx); return }
     }
+    if cu < fa.temp_xmm.len() {
+        let dx = fa.temp_xmm[cu]
+        if dx >= 0 { movq_r_x(mut a, reg, dx); return }
+    }
     if cu < fa.skip_flags.len() and fa.skip_flags[cu] == 2u8 {
         let ba = resolve_id(f, ins_l.a)
         let c = const_i64_of(f, ins_l.b) ?? 0
@@ -12876,6 +12982,31 @@ fn plan_fn_alloc(f: IrFn, cur_fn_idx: i64, jts: List<List<i32>>, compact_align: 
         while next_x < es.p_xmm_pool.len() {
             free_xmms.push(es.p_xmm_pool[next_x])
             next_x += 1
+        }
+    } else if has_f64_op and (not large_x64) and be_lo.len() > 0 and es.arg_regs[0] == RCX and es.p_xmm_pool.len() >= 14 {
+        // Non-leaf hot float loop on Win64: promote f64 scalar allocas to callee-saved XMM6..XMM15
+        // and expose volatile XMM2..XMM5 for intra-block call-free temp_xmm!
+        var next_x: usize = 4
+        if has_sc {
+            while next_x < es.p_xmm_pool.len() {
+                var best_id: i32 = -1
+                var best_sc: i64 = 0
+                for i in 0usize..n_insts {
+                    if is_f64_alloca[i] != 0u8 {
+                        if (not has_alloca_xmm or alloca_xmm[i] < 0) and scores[i] > best_sc {
+                            best_sc = scores[i]
+                            best_id = f.insts[i].id
+                        }
+                    }
+                }
+                if best_id < 0 { break }
+                if not has_alloca_xmm { alloca_xmm = [-1; n_insts]; has_alloca_xmm = true }
+                alloca_xmm[usize.wrap(best_id)] = es.p_xmm_pool[next_x]
+                next_x += 1
+            }
+        }
+        for vi_x in 0usize..4usize {
+            free_xmms.push(es.p_xmm_pool[vi_x])
         }
     }
 
@@ -16095,19 +16226,77 @@ fn emit_vec_maskdot_i64(a: mut Asm, f: IrFn, fa: FnAlloc, id: i32, list_v: i32, 
     store_val(mut a, fa, id, RAX)
 }
 
-fn emit_str_cmp_op(a: mut Asm, f: IrFn, fa: FnAlloc, op: IrOp, id: i32, ia: i32, ib: i32, last_rcx_id: mut i32) {
+fn emit_rt_slit_imm_tramp(a: mut Asm, dst_reg: i32, tgt_rt: i64) {
+    load64(mut a, RAX, RSP, 0)
+    emit3(mut a, 0x4C, 0x63, 0x18) // movsxd r11, dword [rax]
+    add_ri32(mut a, RAX, 4)
+    store64(mut a, RSP, 0, RAX)
+    lea_sib_scale(mut a, dst_reg, RAX, R11, 0)
+    jmp_rt(mut a, tgt_rt)
+}
+
+fn emit_rt_slit2_imm_tramp(a: mut Asm, tgt_rt: i64) {
+    load64(mut a, RAX, RSP, 0)
+    emit3(mut a, 0x4C, 0x63, 0x18) // movsxd r11, dword [rax]
+    add_ri32(mut a, RAX, 4)
+    lea_sib_scale(mut a, RCX, RAX, R11, 0)
+    emit3(mut a, 0x4C, 0x63, 0x18) // movsxd r11, dword [rax]
+    add_ri32(mut a, RAX, 4)
+    store64(mut a, RSP, 0, RAX)
+    lea_sib_scale(mut a, RDX, RAX, R11, 0)
+    jmp_rt(mut a, tgt_rt)
+}
+
+fn emit_rt_prolog_sub(a: mut Asm, n_sg: i32, bias: i64, sub_n: i64) {
+    pop_r(mut a, RAX)
+    push_r(mut a, RBX)
+    if n_sg >= 2 { push_r(mut a, RSI) }
+    if n_sg >= 3 { push_r(mut a, RDI) }
+    if n_sg >= 4 { push_r(mut a, R14) }
+    if n_sg >= 5 { push_r(mut a, R15) }
+    if n_sg >= 6 { push_r(mut a, R12) }
+    if n_sg >= 7 { push_r(mut a, R13) }
+    push_r(mut a, RBP)
+    mov_rr(mut a, RBP, RSP)
+    if sub_n > 0 { sub_ri32(mut a, RSP, sub_n) }
+    if bias != 0 { add_ri32(mut a, RBP, -bias) }
+    mov_rr(mut a, RBX, RCX)
+    if n_sg >= 2 { mov_rr(mut a, RSI, RDX) }
+    if n_sg >= 3 { mov_rr(mut a, RDI, R8) }
+    if n_sg >= 4 { mov_rr(mut a, R14, R9) }
+    jmp_rax(mut a)
+}
+
+fn call_rt_slit(a: mut Asm, rt_id: i64, sid: i32) {
+    call_rt(mut a, rt_id)
+    let off = here(a)
+    emit32(mut a, 0)
+    a.fixups.push(Fixup { code_off: off, kind: FixKind.StrAddr, target: i64(sid) })
+}
+
+fn call_rt_slit2(a: mut Asm, rt_id: i64, sid1: i32, sid2: i32) {
+    call_rt(mut a, rt_id)
+    let off1 = here(a)
+    emit32(mut a, 0)
+    a.fixups.push(Fixup { code_off: off1, kind: FixKind.StrAddr, target: i64(sid1) })
+    let off2 = here(a)
+    emit32(mut a, 0)
+    a.fixups.push(Fixup { code_off: off2, kind: FixKind.StrAddr, target: i64(sid2) })
+}
+
+fn emit_str_cmp_op(a: mut Asm, f: IrFn, fa: FnAlloc, op: IrOp, id: i32, ia: i32, ib: i32, last_rcx_id: mut i32, use_slit_imm: bool) {
     let ra_eq = resolve_id(f, ia)
     let rb_eq = resolve_id(f, ib)
     if match op { StrEq => true, _ => false } {
         if rb_eq >= 0 and fa.skip_flags[usize.wrap(rb_eq)] != 0u8 and match f.insts[usize.wrap(rb_eq)].op { ConstStr => true, _ => false } {
             if ra_eq < 0 or ra_eq != last_rcx_id { load_val(mut a, f, fa, RCX, ia) }
-            lea_str(mut a, RDX, i32.wrap(f.insts[usize.wrap(rb_eq)].imm))
-            call_rt(mut a, RT_STR_EQ_LIT)
+            let sid = i32.wrap(f.insts[usize.wrap(rb_eq)].imm)
+            if use_slit_imm { call_rt_slit(mut a, RT_STR_EQ_LIT_IMM, sid) } else { lea_str(mut a, RDX, sid); call_rt(mut a, RT_STR_EQ_LIT) }
             last_rcx_id = ra_eq
         } else if ra_eq >= 0 and fa.skip_flags[usize.wrap(ra_eq)] != 0u8 and match f.insts[usize.wrap(ra_eq)].op { ConstStr => true, _ => false } {
             if rb_eq < 0 or rb_eq != last_rcx_id { load_val(mut a, f, fa, RCX, ib) }
-            lea_str(mut a, RDX, i32.wrap(f.insts[usize.wrap(ra_eq)].imm))
-            call_rt(mut a, RT_STR_EQ_LIT)
+            let sid = i32.wrap(f.insts[usize.wrap(ra_eq)].imm)
+            if use_slit_imm { call_rt_slit(mut a, RT_STR_EQ_LIT_IMM, sid) } else { lea_str(mut a, RDX, sid); call_rt(mut a, RT_STR_EQ_LIT) }
             last_rcx_id = rb_eq
         } else {
             load_val(mut a, f, fa, RCX, ia)
@@ -16118,8 +16307,8 @@ fn emit_str_cmp_op(a: mut Asm, f: IrFn, fa: FnAlloc, op: IrOp, id: i32, ia: i32,
     } else if match op { StrStartsWith => true, _ => false } {
         if rb_eq >= 0 and fa.skip_flags[usize.wrap(rb_eq)] != 0u8 and match f.insts[usize.wrap(rb_eq)].op { ConstStr => true, _ => false } {
             if ra_eq < 0 or ra_eq != last_rcx_id { load_val(mut a, f, fa, RCX, ia) }
-            lea_str(mut a, RDX, i32.wrap(f.insts[usize.wrap(rb_eq)].imm))
-            call_rt(mut a, RT_STR_SW_LIT)
+            let sid = i32.wrap(f.insts[usize.wrap(rb_eq)].imm)
+            if use_slit_imm { call_rt_slit(mut a, RT_STR_SW_LIT_IMM, sid) } else { lea_str(mut a, RDX, sid); call_rt(mut a, RT_STR_SW_LIT) }
             last_rcx_id = ra_eq
         } else {
             load_val(mut a, f, fa, RCX, ia)
@@ -16130,8 +16319,8 @@ fn emit_str_cmp_op(a: mut Asm, f: IrFn, fa: FnAlloc, op: IrOp, id: i32, ia: i32,
     } else {
         if rb_eq >= 0 and fa.skip_flags[usize.wrap(rb_eq)] != 0u8 and match f.insts[usize.wrap(rb_eq)].op { ConstStr => true, _ => false } {
             if ra_eq < 0 or ra_eq != last_rcx_id { load_val(mut a, f, fa, RCX, ia) }
-            lea_str(mut a, RDX, i32.wrap(f.insts[usize.wrap(rb_eq)].imm))
-            call_rt(mut a, RT_STR_EW_LIT)
+            let sid = i32.wrap(f.insts[usize.wrap(rb_eq)].imm)
+            if use_slit_imm { call_rt_slit(mut a, RT_STR_EW_LIT_IMM, sid) } else { lea_str(mut a, RDX, sid); call_rt(mut a, RT_STR_EW_LIT) }
             last_rcx_id = ra_eq
         } else {
             load_val(mut a, f, fa, RCX, ia)
@@ -16408,7 +16597,7 @@ fn emit_function(a: mut Asm, f: IrFn, cur_fn_idx: i64, jts: List<List<i32>>, com
     var prolog_saved_n: usize = 0
     if fa.omit_rbp {
         var did_out_p = false
-        if compact_align and not force_fp {
+        if compact_align and not force_fp and es.arg_regs[0] == RCX {
             let n_sg = fa.saved_gprs.len()
             if n_sg >= 3 and n_sg <= 7 and es.p_gpr_pool.len() >= 7 and es.p_gpr_pool[0] == RBX {
                 var is_pref = true
@@ -16435,20 +16624,54 @@ fn emit_function(a: mut Asm, f: IrFn, cur_fn_idx: i64, jts: List<List<i32>>, com
     } else if not fa.omit_frame {
         let n_sg = fa.saved_gprs.len()
         var did_out_fp = false
-        if compact_align and not force_fp and fa.saved_xmms.len() == 0 and fa.frame_sz < 4096 and n_sg >= 1 and n_sg <= 7 and es.p_gpr_pool.len() >= 7 and es.p_gpr_pool[0] == RBX {
+        if compact_align and not force_fp and es.arg_regs[0] == RCX and fa.saved_xmms.len() == 0 and fa.frame_sz < 4096 and n_sg >= 1 and n_sg <= 7 and es.p_gpr_pool.len() >= 7 and es.p_gpr_pool[0] == RBX {
             var is_pref = true
             for j in 0usize..n_sg {
                 if fa.saved_gprs[j] != es.p_gpr_pool[j] { is_pref = false; break }
             }
             if is_pref {
                 if fa.rbp_bias == 0 and n_sg >= 3 {
-                    call_rt(mut a, RT_PROLOG_3 + i64.wrap(n_sg - 3))
-                    if fa.frame_sz > 0 { sub_ri32(mut a, RSP, fa.frame_sz) }
+                    var did_sub = false
+                    if n_sg == 7 {
+                        if fa.frame_sz == 40 { call_rt(mut a, RT_PROLOG_7_SUB40); did_sub = true }
+                        else if fa.frame_sz == 56 { call_rt(mut a, RT_PROLOG_7_SUB56); did_sub = true }
+                        else if fa.frame_sz == 72 { call_rt(mut a, RT_PROLOG_7_SUB72); did_sub = true }
+                        else if fa.frame_sz == 88 { call_rt(mut a, RT_PROLOG_7_SUB88); did_sub = true }
+                        else if fa.frame_sz == 104 { call_rt(mut a, RT_PROLOG_7_SUB104); did_sub = true }
+                        else if fa.frame_sz == 120 { call_rt(mut a, RT_PROLOG_7_SUB120); did_sub = true }
+                    } else if n_sg == 6 {
+                        if fa.frame_sz == 48 { call_rt(mut a, RT_PROLOG_6_SUB48); did_sub = true }
+                        else if fa.frame_sz == 64 { call_rt(mut a, RT_PROLOG_6_SUB64); did_sub = true }
+                    } else if n_sg == 5 {
+                        if fa.frame_sz == 40 { call_rt(mut a, RT_PROLOG_5_SUB40); did_sub = true }
+                        else if fa.frame_sz == 56 { call_rt(mut a, RT_PROLOG_5_SUB56); did_sub = true }
+                    } else if n_sg == 4 and fa.frame_sz == 48 {
+                        call_rt(mut a, RT_PROLOG_4_SUB48); did_sub = true
+                    }
+                    if not did_sub {
+                        call_rt(mut a, RT_PROLOG_3 + i64.wrap(n_sg - 3))
+                        if fa.frame_sz > 0 { sub_ri32(mut a, RSP, fa.frame_sz) }
+                    }
                     did_out_fp = true
                     prolog_saved_n = if n_sg < 4 { n_sg } else { 4 }
                 } else if fa.rbp_bias == 124 {
-                    call_rt(mut a, RT_PROLOG_BIAS_1 + i64.wrap(n_sg - 1))
-                    if fa.frame_sz > 0 { sub_ri32(mut a, RSP, fa.frame_sz) }
+                    var did_bsub = false
+                    if n_sg == 7 {
+                        if fa.frame_sz == 136 { call_rt(mut a, RT_PROLOG_BIAS_7_SUB136); did_bsub = true }
+                        else if fa.frame_sz == 152 { call_rt(mut a, RT_PROLOG_BIAS_7_SUB152); did_bsub = true }
+                        else if fa.frame_sz == 168 { call_rt(mut a, RT_PROLOG_BIAS_7_SUB168); did_bsub = true }
+                        else if fa.frame_sz == 184 { call_rt(mut a, RT_PROLOG_BIAS_7_SUB184); did_bsub = true }
+                        else if fa.frame_sz == 200 { call_rt(mut a, RT_PROLOG_BIAS_7_SUB200); did_bsub = true }
+                        else if fa.frame_sz == 216 { call_rt(mut a, RT_PROLOG_BIAS_7_SUB216); did_bsub = true }
+                        else if fa.frame_sz == 232 { call_rt(mut a, RT_PROLOG_BIAS_7_SUB232); did_bsub = true }
+                        else if fa.frame_sz == 248 { call_rt(mut a, RT_PROLOG_BIAS_7_SUB248); did_bsub = true }
+                        else if fa.frame_sz == 264 { call_rt(mut a, RT_PROLOG_BIAS_7_SUB264); did_bsub = true }
+                        else if fa.frame_sz == 280 { call_rt(mut a, RT_PROLOG_BIAS_7_SUB280); did_bsub = true }
+                    }
+                    if not did_bsub {
+                        call_rt(mut a, RT_PROLOG_BIAS_1 + i64.wrap(n_sg - 1))
+                        if fa.frame_sz > 0 { sub_ri32(mut a, RSP, fa.frame_sz) }
+                    }
                     did_out_fp = true
                     prolog_saved_n = if n_sg < 4 { n_sg } else { 4 }
                 }
@@ -16709,6 +16932,8 @@ fn emit_function(a: mut Asm, f: IrFn, cur_fn_idx: i64, jts: List<List<i32>>, com
                 ConstStr => {
                     if a.str_empty >= 0 and ins.imm == i64(a.str_empty) {
                         call_rt(mut a, RT_STR_EMPTY)
+                    } else if compact_align and not force_fp {
+                        call_rt_slit(mut a, RT_STR_FROM_LIT_IMM, i32.wrap(ins.imm))
                     } else {
                         lea_str(mut a, RCX, i32.wrap(ins.imm))
                         call_rt(mut a, RT_STR_FROM_LIT)
@@ -16825,16 +17050,21 @@ fn emit_function(a: mut Asm, f: IrFn, cur_fn_idx: i64, jts: List<List<i32>>, com
                         if la_st < 0 or la_st != last_rcx_list_id {
                             load_val(mut a, f, fa, RCX, ins.a)
                         }
-                        lea_str(mut a, RDX, i32.wrap(f.insts[usize.wrap(sb_st)].imm))
-                        if ins.imm == 24 { call_rt(mut a, RT_STORE_SLIT_24) }
-                        else if ins.imm == 32 { call_rt(mut a, RT_STORE_SLIT_32) }
-                        else if ins.imm == 40 { call_rt(mut a, RT_STORE_SLIT_40) }
-                        else if ins.imm == 48 { call_rt(mut a, RT_STORE_SLIT_48) }
-                        else if ins.imm == 56 { call_rt(mut a, RT_STORE_SLIT_56) }
-                        else if ins.imm == 64 { call_rt(mut a, RT_STORE_SLIT_64) }
-                        else if ins.imm == 72 { call_rt(mut a, RT_STORE_SLIT_72) }
-                        else if ins.imm == 80 { call_rt(mut a, RT_STORE_SLIT_80) }
-                        else { mov_ri64(mut a, R8, ins.imm); call_rt(mut a, RT_STORE_SLIT) }
+                        let sid_fs = i32.wrap(f.insts[usize.wrap(sb_st)].imm)
+                        if compact_align and not force_fp and ins.imm >= 24 and ins.imm <= 80 and (ins.imm & 7) == 0 {
+                            call_rt_slit(mut a, RT_STORE_SLIT_24_IMM + ((ins.imm - 24) >> 3), sid_fs)
+                        } else {
+                            lea_str(mut a, RDX, sid_fs)
+                            if ins.imm == 24 { call_rt(mut a, RT_STORE_SLIT_24) }
+                            else if ins.imm == 32 { call_rt(mut a, RT_STORE_SLIT_32) }
+                            else if ins.imm == 40 { call_rt(mut a, RT_STORE_SLIT_40) }
+                            else if ins.imm == 48 { call_rt(mut a, RT_STORE_SLIT_48) }
+                            else if ins.imm == 56 { call_rt(mut a, RT_STORE_SLIT_56) }
+                            else if ins.imm == 64 { call_rt(mut a, RT_STORE_SLIT_64) }
+                            else if ins.imm == 72 { call_rt(mut a, RT_STORE_SLIT_72) }
+                            else if ins.imm == 80 { call_rt(mut a, RT_STORE_SLIT_80) }
+                            else { mov_ri64(mut a, R8, ins.imm); call_rt(mut a, RT_STORE_SLIT) }
+                        }
                         last_rcx_list_id = la_st
                         last_r10_list_id = -1
                         last_r10_raw_id = -1
@@ -16845,6 +17075,8 @@ fn emit_function(a: mut Asm, f: IrFn, cur_fn_idx: i64, jts: List<List<i32>>, com
                             let sid_st = i32.wrap(f.insts[sbu_st].imm)
                             if a.str_empty >= 0 and i64(sid_st) == i64(a.str_empty) {
                                 call_rt(mut a, RT_STR_EMPTY)
+                            } else if compact_align and not force_fp {
+                                call_rt_slit(mut a, RT_STR_FROM_LIT_IMM, sid_st)
                             } else {
                                 lea_str(mut a, RCX, sid_st)
                                 call_rt(mut a, RT_STR_FROM_LIT)
@@ -18316,8 +18548,10 @@ fn emit_function(a: mut Asm, f: IrFn, cur_fn_idx: i64, jts: List<List<i32>>, com
                     } else if tai >= 0 and f.insts[usize.wrap(tai)].imm == 0 {
                         let sb_p = resolve_id(f, ins.b)
                         if sb_p >= 0 and fa.skip_flags[usize.wrap(sb_p)] != 0u8 and match f.insts[usize.wrap(sb_p)].op { ConstStr => true, _ => false } {
-                            lea_str(mut a, RCX, i32.wrap(f.insts[usize.wrap(sb_p)].imm))
-                            call_rt(mut a, RT_PAIR_0_SLIT)
+                            let sid = i32.wrap(f.insts[usize.wrap(sb_p)].imm)
+                            if compact_align and not force_fp { call_rt_slit(mut a, RT_PAIR_0_SLIT_IMM, sid) } else { lea_str(mut a, RCX, sid); call_rt(mut a, RT_PAIR_0_SLIT) }
+                        } else if compact_align and direct_gpr(f, fa, ins.b) == RAX {
+                            call_rt(mut a, RT_PAIR_0_RAX)
                         } else {
                             load_val(mut a, f, fa, RCX, ins.b)
                             call_rt(mut a, RT_PAIR_0)
@@ -18326,8 +18560,10 @@ fn emit_function(a: mut Asm, f: IrFn, cur_fn_idx: i64, jts: List<List<i32>>, com
                     } else if tai >= 0 and f.insts[usize.wrap(tai)].imm == 1 {
                         let sb_p = resolve_id(f, ins.b)
                         if sb_p >= 0 and fa.skip_flags[usize.wrap(sb_p)] != 0u8 and match f.insts[usize.wrap(sb_p)].op { ConstStr => true, _ => false } {
-                            lea_str(mut a, RCX, i32.wrap(f.insts[usize.wrap(sb_p)].imm))
-                            call_rt(mut a, RT_PAIR_1_SLIT)
+                            let sid = i32.wrap(f.insts[usize.wrap(sb_p)].imm)
+                            if compact_align and not force_fp { call_rt_slit(mut a, RT_PAIR_1_SLIT_IMM, sid) } else { lea_str(mut a, RCX, sid); call_rt(mut a, RT_PAIR_1_SLIT) }
+                        } else if compact_align and direct_gpr(f, fa, ins.b) == RAX {
+                            call_rt(mut a, RT_PAIR_1_RAX)
                         } else {
                             load_val(mut a, f, fa, RCX, ins.b)
                             call_rt(mut a, RT_PAIR_1)
@@ -18528,12 +18764,12 @@ fn emit_function(a: mut Asm, f: IrFn, cur_fn_idx: i64, jts: List<List<i32>>, com
                     let sa_sc = resolve_id(f, ins.a)
                     if sb_sc >= 0 and fa.skip_flags[usize.wrap(sb_sc)] != 0u8 and match f.insts[usize.wrap(sb_sc)].op { ConstStr => true, _ => false } {
                         load_val(mut a, f, fa, RCX, ins.a)
-                        lea_str(mut a, RDX, i32.wrap(f.insts[usize.wrap(sb_sc)].imm))
-                        call_rt(mut a, RT_STR_CONCAT_LIT_R)
+                        let sid = i32.wrap(f.insts[usize.wrap(sb_sc)].imm)
+                        if compact_align and not force_fp { call_rt_slit(mut a, RT_STR_CONCAT_LIT_R_IMM, sid) } else { lea_str(mut a, RDX, sid); call_rt(mut a, RT_STR_CONCAT_LIT_R) }
                     } else if sa_sc >= 0 and fa.skip_flags[usize.wrap(sa_sc)] != 0u8 and match f.insts[usize.wrap(sa_sc)].op { ConstStr => true, _ => false } {
-                        lea_str(mut a, RCX, i32.wrap(f.insts[usize.wrap(sa_sc)].imm))
                         load_val(mut a, f, fa, RDX, ins.b)
-                        call_rt(mut a, RT_STR_CONCAT_LIT_L)
+                        let sid = i32.wrap(f.insts[usize.wrap(sa_sc)].imm)
+                        if compact_align and not force_fp { call_rt_slit(mut a, RT_STR_CONCAT_LIT_L_IMM, sid) } else { lea_str(mut a, RCX, sid); call_rt(mut a, RT_STR_CONCAT_LIT_L) }
                     } else {
                         load_val(mut a, f, fa, RCX, ins.a)
                         load_val(mut a, f, fa, RDX, ins.b)
@@ -18542,7 +18778,7 @@ fn emit_function(a: mut Asm, f: IrFn, cur_fn_idx: i64, jts: List<List<i32>>, com
                     store_val(mut a, fa, ins.id, RAX)
                 },
                 StrEq | StrStartsWith | StrEndsWith => {
-                    emit_str_cmp_op(mut a, f, fa, ins.op, ins.id, ins.a, ins.b, mut last_rcx_list_id)
+                    emit_str_cmp_op(mut a, f, fa, ins.op, ins.id, ins.a, ins.b, mut last_rcx_list_id, compact_align and not force_fp)
                 },
                 StrCopy => {
                     load_val(mut a, f, fa, RCX, ins.a)
@@ -18558,8 +18794,8 @@ fn emit_function(a: mut Asm, f: IrFn, cur_fn_idx: i64, jts: List<List<i32>>, com
                     let sb_sp = resolve_id(f, ins.b)
                     load_val(mut a, f, fa, RCX, ins.a)
                     if sb_sp >= 0 and fa.skip_flags[usize.wrap(sb_sp)] != 0u8 and match f.insts[usize.wrap(sb_sp)].op { ConstStr => true, _ => false } {
-                        lea_str(mut a, RDX, i32.wrap(f.insts[usize.wrap(sb_sp)].imm))
-                        call_rt(mut a, RT_STR_PUSH_LIT)
+                        let sid = i32.wrap(f.insts[usize.wrap(sb_sp)].imm)
+                        if compact_align and not force_fp { call_rt_slit(mut a, RT_STR_PUSH_LIT_IMM, sid) } else { lea_str(mut a, RDX, sid); call_rt(mut a, RT_STR_PUSH_LIT) }
                     } else {
                         load_val(mut a, f, fa, RDX, ins.b)
                         call_rt(mut a, RT_STR_PUSH_STR)
@@ -18620,7 +18856,7 @@ fn emit_function(a: mut Asm, f: IrFn, cur_fn_idx: i64, jts: List<List<i32>>, com
                 F32ToBits => {
                     // Fuse consecutive `F32ToBits(x) -> F32FromBits(b)` into 1 single `call RT_F32_ROUND`!
                     var did_f32_round = false
-                    if compact_align and fa.val_slot[cur_u] == 0 and (fa.val_gpr.len() == 0 or fa.val_gpr[cur_u] <= 0) and ii + 1 < n_inst {
+                    if compact_align and fa.val_slot[cur_u] == 0 and fa.val_gpr.len() > 0 and fa.val_gpr[cur_u] == RAX and ii + 1 < n_inst {
                         var nk = ii + 1
                         while nk < n_inst and ((f.insts[usize.wrap(f.blocks[bi].insts[nk])].c_ty & 1) != 0 or fa.skip_flags[usize.wrap(f.blocks[bi].insts[nk])] != 0u8) { nk += 1 }
                         if nk < n_inst {
@@ -18630,7 +18866,7 @@ fn emit_function(a: mut Asm, f: IrFn, cur_fn_idx: i64, jts: List<List<i32>>, com
                                 load_val(mut a, f, fa, RAX, ins.a)
                                 call_rt(mut a, RT_F32_ROUND)
                                 store_val(mut a, fa, nid, RAX)
-                                skip_until_ii = nk
+                                skip_until_ii = nk + 1
                                 did_f32_round = true
                             }
                         }
@@ -18690,9 +18926,9 @@ fn emit_function(a: mut Asm, f: IrFn, cur_fn_idx: i64, jts: List<List<i32>>, com
                     let sb_mi = resolve_id(f, ins.b)
                     load_val(mut a, f, fa, RCX, ins.a)
                     if ins.imm == 1 and sb_mi >= 0 and fa.skip_flags[usize.wrap(sb_mi)] != 0u8 and match f.insts[usize.wrap(sb_mi)].op { ConstStr => true, _ => false } {
-                        lea_str(mut a, RDX, i32.wrap(f.insts[usize.wrap(sb_mi)].imm))
                         load_val(mut a, f, fa, R8, i32.wrap(ins.c_ty >> 32))
-                        call_rt(mut a, RT_MAP_INSERT_SLIT)
+                        let sid = i32.wrap(f.insts[usize.wrap(sb_mi)].imm)
+                        if compact_align and not force_fp { call_rt_slit(mut a, RT_MAP_INSERT_SLIT_IMM, sid) } else { lea_str(mut a, RDX, sid); call_rt(mut a, RT_MAP_INSERT_SLIT) }
                     } else {
                         load_val(mut a, f, fa, RDX, ins.b)
                         load_val(mut a, f, fa, R8, i32.wrap(ins.c_ty >> 32))
@@ -18703,8 +18939,8 @@ fn emit_function(a: mut Asm, f: IrFn, cur_fn_idx: i64, jts: List<List<i32>>, com
                     let sb_mg = resolve_id(f, ins.b)
                     load_val(mut a, f, fa, RCX, ins.a)
                     if ins.imm == 1 and sb_mg >= 0 and fa.skip_flags[usize.wrap(sb_mg)] != 0u8 and match f.insts[usize.wrap(sb_mg)].op { ConstStr => true, _ => false } {
-                        lea_str(mut a, RDX, i32.wrap(f.insts[usize.wrap(sb_mg)].imm))
-                        call_rt(mut a, RT_MAP_GET_SLIT)
+                        let sid = i32.wrap(f.insts[usize.wrap(sb_mg)].imm)
+                        if compact_align and not force_fp { call_rt_slit(mut a, RT_MAP_GET_SLIT_IMM, sid) } else { lea_str(mut a, RDX, sid); call_rt(mut a, RT_MAP_GET_SLIT) }
                     } else {
                         load_val(mut a, f, fa, RDX, ins.b)
                         call_rt(mut a, if ins.imm == 1 { RT_MAP_GET_STR } else { RT_MAP_GET })
@@ -18721,8 +18957,8 @@ fn emit_function(a: mut Asm, f: IrFn, cur_fn_idx: i64, jts: List<List<i32>>, com
                     let sb_mc = resolve_id(f, ins.b)
                     load_val(mut a, f, fa, RCX, ins.a)
                     if ins.imm == 1 and sb_mc >= 0 and fa.skip_flags[usize.wrap(sb_mc)] != 0u8 and match f.insts[usize.wrap(sb_mc)].op { ConstStr => true, _ => false } {
-                        lea_str(mut a, RDX, i32.wrap(f.insts[usize.wrap(sb_mc)].imm))
-                        call_rt(mut a, RT_MAP_CONTAINS_SLIT)
+                        let sid = i32.wrap(f.insts[usize.wrap(sb_mc)].imm)
+                        if compact_align and not force_fp { call_rt_slit(mut a, RT_MAP_CONTAINS_SLIT_IMM, sid) } else { lea_str(mut a, RDX, sid); call_rt(mut a, RT_MAP_CONTAINS_SLIT) }
                     } else {
                         load_val(mut a, f, fa, RDX, ins.b)
                         call_rt(mut a, if ins.imm == 1 { RT_MAP_CONTAINS_STR } else { RT_MAP_CONTAINS })
@@ -19124,9 +19360,15 @@ fn emit_function(a: mut Asm, f: IrFn, cur_fn_idx: i64, jts: List<List<i32>>, com
                                         if ai + 1 < ins.args.len() {
                                             let ra_s2 = resolve_id(f, ins.args[ai + 1])
                                             if ra_s2 >= 0 and fa.skip_flags[usize.wrap(ra_s2)] != 0u8 and match f.insts[usize.wrap(ra_s2)].op { ConstStr => true, _ => false } {
-                                                lea_str(mut a, RCX, i32.wrap(f.insts[ru_s].imm))
-                                                lea_str(mut a, RDX, i32.wrap(f.insts[usize.wrap(ra_s2)].imm))
-                                                call_rt(mut a, RT_STR_FROM_LIT_2)
+                                                let sid1 = i32.wrap(f.insts[ru_s].imm)
+                                                let sid2 = i32.wrap(f.insts[usize.wrap(ra_s2)].imm)
+                                                if compact_align and not force_fp {
+                                                    call_rt_slit2(mut a, RT_STR_FROM_LIT_2_IMM, sid1, sid2)
+                                                } else {
+                                                    lea_str(mut a, RCX, sid1)
+                                                    lea_str(mut a, RDX, sid2)
+                                                    call_rt(mut a, RT_STR_FROM_LIT_2)
+                                                }
                                                 store64(mut a, RSP, s_off, RCX)
                                                 store64(mut a, RSP, s_off + 8, RDX)
                                                 ai += 2
@@ -19136,6 +19378,8 @@ fn emit_function(a: mut Asm, f: IrFn, cur_fn_idx: i64, jts: List<List<i32>>, com
                                         let sid_sa = i32.wrap(f.insts[ru_s].imm)
                                         if a.str_empty >= 0 and i64(sid_sa) == i64(a.str_empty) {
                                             call_rt(mut a, RT_STR_EMPTY)
+                                        } else if compact_align and not force_fp {
+                                            call_rt_slit(mut a, RT_STR_FROM_LIT_IMM, sid_sa)
                                         } else {
                                             lea_str(mut a, RCX, sid_sa)
                                             call_rt(mut a, RT_STR_FROM_LIT)
@@ -19327,16 +19571,30 @@ fn emit_function(a: mut Asm, f: IrFn, cur_fn_idx: i64, jts: List<List<i32>>, com
                                 let k2_s = usize.wrap(pk & 3)
                                 let u1_s = usize.wrap(resolve_id(f, ins.args[k1_s]))
                                 let u2_s = usize.wrap(resolve_id(f, ins.args[k2_s]))
-                                lea_str(mut a, RCX, i32.wrap(f.insts[u1_s].imm))
-                                lea_str(mut a, RDX, i32.wrap(f.insts[u2_s].imm))
-                                if k1_s == 0 and k2_s == 1 {
-                                    call_rt(mut a, RT_STR_FROM_LIT_2)
-                                } else if k1_s == 1 and k2_s == 2 {
-                                    call_rt(mut a, RT_STR_FROM_LIT_2_RDX_R8)
+                                let sid1 = i32.wrap(f.insts[u1_s].imm)
+                                let sid2 = i32.wrap(f.insts[u2_s].imm)
+                                if compact_align and not force_fp {
+                                    if k1_s == 0 and k2_s == 1 {
+                                        call_rt_slit2(mut a, RT_STR_FROM_LIT_2_IMM, sid1, sid2)
+                                    } else if k1_s == 1 and k2_s == 2 {
+                                        call_rt_slit2(mut a, RT_STR_FROM_LIT_2_RDX_R8_IMM, sid1, sid2)
+                                    } else {
+                                        call_rt_slit2(mut a, RT_STR_FROM_LIT_2_IMM, sid1, sid2)
+                                        mov_rr(mut a, es.arg_regs[k2_s], RDX)
+                                        if k1_s != 0 { mov_rr(mut a, es.arg_regs[k1_s], RCX) }
+                                    }
                                 } else {
-                                    call_rt(mut a, RT_STR_FROM_LIT_2)
-                                    mov_rr(mut a, es.arg_regs[k2_s], RDX)
-                                    if k1_s != 0 { mov_rr(mut a, es.arg_regs[k1_s], RCX) }
+                                    lea_str(mut a, RCX, sid1)
+                                    lea_str(mut a, RDX, sid2)
+                                    if k1_s == 0 and k2_s == 1 {
+                                        call_rt(mut a, RT_STR_FROM_LIT_2)
+                                    } else if k1_s == 1 and k2_s == 2 {
+                                        call_rt(mut a, RT_STR_FROM_LIT_2_RDX_R8)
+                                    } else {
+                                        call_rt(mut a, RT_STR_FROM_LIT_2)
+                                        mov_rr(mut a, es.arg_regs[k2_s], RDX)
+                                        if k1_s != 0 { mov_rr(mut a, es.arg_regs[k1_s], RCX) }
+                                    }
                                 }
                                 for ai_r in 0usize..nreg {
                                     if ai_r != k1_s and ai_r != k2_s {
@@ -19349,6 +19607,16 @@ fn emit_function(a: mut Asm, f: IrFn, cur_fn_idx: i64, jts: List<List<i32>>, com
                                 if a.str_empty >= 0 and f.insts[uk_s].imm == i64(a.str_empty) {
                                     call_rt(mut a, RT_STR_EMPTY)
                                     if k_s != 0 { mov_rr(mut a, es.arg_regs[k_s], RAX) }
+                                } else if compact_align and not force_fp {
+                                    let sid_k = i32.wrap(f.insts[uk_s].imm)
+                                    if k_s == 1 {
+                                        call_rt_slit(mut a, RT_STR_FROM_LIT_RDX_IMM, sid_k)
+                                    } else if k_s == 2 {
+                                        call_rt_slit(mut a, RT_STR_FROM_LIT_R8_IMM, sid_k)
+                                    } else {
+                                        call_rt_slit(mut a, RT_STR_FROM_LIT_IMM, sid_k)
+                                        if k_s != 0 { mov_rr(mut a, es.arg_regs[k_s], RAX) }
+                                    }
                                 } else {
                                     lea_str(mut a, RCX, i32.wrap(f.insts[uk_s].imm))
                                     if compact_align and k_s == 1 {
@@ -20491,7 +20759,7 @@ fn stitch_with_icf(a: mut Asm, chunks: own List<X64Chunk>, strings: List<String>
     let ht_mask = ht_cap - 1
     // Single packed 64-bit table: high 40 bits = hash & ~0xFFFFFF, low 24 bits = fi + 1 (0 = empty). 1 cache miss per probe!
     var ht_pack: List<i64> = [0; ht_cap]
-    let max_icf_passes: i32 = if n_fns > 3000 { 1 } else { 2 }
+    let max_icf_passes: i32 = 2
     var newly_folded: List<u8> = if max_icf_passes > 1 { [0u8; n_fns] } else { [] }
 
     // 1-pass ICF on huge modules (>3000 fns), 2-pass transitive ICF on small/medium modules!

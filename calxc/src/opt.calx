@@ -1231,7 +1231,7 @@ fn opt_const_fold(f: mut IrFn) -> bool {
             if not a_const and match op { Not => true, _ => false } {
                 if match ia_op { Not => true, _ => false } {
                     let inner_x = resolve(f, f.insts[au].a)
-                    if inner_x >= 0 and ((f.insts[usize.wrap(inner_x)].c_ty >> 1) & 7) == 2 {
+                    if inner_x >= 0 and ((f.insts[usize.wrap(inner_x)].c_ty >> 1) & 7) == 1 {
                         f.insts[id].op = IrOp.Copy
                         f.insts[id].a = inner_x
                         did_fold = true
@@ -7735,10 +7735,12 @@ fn opt_worker_post(ctx: mut OptParCtx) {
     __calxc_scratch_free()
 }
 
-// Re-fuse Wave 13 explicit OOB-check diamonds (`ListLen` + `UCmpLt` + `CondBr(ok, bad)` + `Call(__calx_panic_oob[_loc])`
-// + `ListGetUnchecked`/`ListSetUnchecked`) back into `ListGet`/`ListSet` carrying `imm2 = loc_sid + 1` (or 0).
-// Restores ALL 9 BCE + AVX2 vectorization + loop unrolling passes while preserving 100% exact `panic at file:line:col`!
-fn opt_fuse_oob_checks_fn(f: mut IrFn, oob_loc_fi: i64, oob_plain_fi: i64) {
+// Re-fuse Wave 13/14 explicit OOB-check diamonds (`ListLen` + `UCmpLt` + `CondBr(ok, bad)` +
+// optional `Call(__calx_pl_trace_line)` + `Call(__calx_panic_oob[_loc])` + `ListGetUnchecked`/`ListSetUnchecked`)
+// back into `ListGet`/`ListSet` carrying bit-62 rich-OOB metadata in `imm2`.
+// Restores ALL 9 BCE + AVX2 vectorization + loop unrolling passes; any check NOT eliminated by BCE
+// is faithfully unfolded back to the exact rich-OOB + trace_line diamond in `opt_unfold_rich_oob_fn`!
+fn opt_fuse_oob_checks_fn(f: mut IrFn, oob_loc_fi: i64, oob_plain_fi: i64, trace_line_fi: i64) {
     let n_blks = f.blocks.len()
     let n_insts = f.insts.len()
     if n_blks < 3 or n_insts < 6 { return }
@@ -7792,6 +7794,8 @@ fn opt_fuse_oob_checks_fn(f: mut IrFn, oob_loc_fi: i64, oob_plain_fi: i64) {
         }
     }
 
+    let rich_tag: i64 = 1i64 << 62
+    let rich_loc_bit: i64 = 1i64 << 61
     var changed = true
     while changed {
         changed = false
@@ -7806,12 +7810,15 @@ fn opt_fuse_oob_checks_fn(f: mut IrFn, oob_loc_fi: i64, oob_plain_fi: i64) {
                 let bad_bb = usize.wrap(f.insts[tu].imm2)
                 if ok_bb >= n_blks or bad_bb >= n_blks or ok_bb == bi or bad_bb == bi or ok_bb == bad_bb { break }
                 if pred_cnt[bad_bb] != 1 or pred_cnt[ok_bb] != 2 { break }
+                if f.blocks[ok_bb].tag != 0 or f.blocks[bad_bb].tag != 0 { break }
 
-                // Inspect bad_bb: must be [optional ConstStr(loc_sid), Call(oob_fn, [idx, len, (loc)]), Br(ok_bb)]
+                // Inspect bad_bb: [optional ConstStr(loc_sid), optional (ConstInt(line) + Call(trace_line_fi)), Call(oob_fn), Br(ok_bb)]
                 let bad_len = f.blocks[bad_bb].insts.len()
-                if bad_len < 2 or bad_len > 4 { break }
+                if bad_len < 2 or bad_len > 6 { break }
                 var bad_call_id: i32 = -1
                 var bad_loc_id: i32 = -1
+                var bad_ln_id: i32 = -1
+                var bad_tl_id: i32 = -1
                 var bad_br_ok = false
                 var bad_valid = true
                 for ki in 0usize..bad_len {
@@ -7821,6 +7828,10 @@ fn opt_fuse_oob_checks_fn(f: mut IrFn, oob_loc_fi: i64, oob_plain_fi: i64) {
                     let kop = f.insts[ku].op
                     if match kop { ConstStr => true, _ => false } and bad_loc_id < 0 and bad_call_id < 0 {
                         bad_loc_id = kid
+                    } else if match kop { ConstInt => true, _ => false } and bad_ln_id < 0 and bad_tl_id < 0 and bad_call_id < 0 {
+                        bad_ln_id = kid
+                    } else if match kop { Call => true, _ => false } and trace_line_fi >= 0 and f.insts[ku].imm == trace_line_fi and bad_tl_id < 0 and bad_call_id < 0 {
+                        bad_tl_id = kid
                     } else if match kop { Call => true, _ => false } and bad_call_id < 0 {
                         bad_call_id = kid
                     } else if match kop { Br => usize.wrap(f.insts[ku].imm) == ok_bb, _ => false } and bad_call_id >= 0 and not bad_br_ok {
@@ -7830,6 +7841,16 @@ fn opt_fuse_oob_checks_fn(f: mut IrFn, oob_loc_fi: i64, oob_plain_fi: i64) {
                     }
                 }
                 if not bad_valid or bad_call_id < 0 or not bad_br_ok { break }
+                var line_val: i64 = 0
+                if bad_tl_id >= 0 {
+                    let tlu = usize.wrap(bad_tl_id)
+                    if bad_ln_id < 0 or f.insts[tlu].args.len() != 1 { break }
+                    if resolve(f, f.insts[tlu].args[0]) != bad_ln_id or use_cnt[usize.wrap(bad_ln_id)] != 1 { break }
+                    line_val = f.insts[usize.wrap(bad_ln_id)].imm
+                    if line_val <= 0 or line_val > 0xFFFFFF { break }
+                } else if bad_ln_id >= 0 {
+                    break
+                }
                 let bcu = usize.wrap(bad_call_id)
                 let is_loc = oob_loc_fi >= 0 and f.insts[bcu].imm == oob_loc_fi
                 let is_plain = oob_plain_fi >= 0 and f.insts[bcu].imm == oob_plain_fi
@@ -7838,7 +7859,9 @@ fn opt_fuse_oob_checks_fn(f: mut IrFn, oob_loc_fi: i64, oob_plain_fi: i64) {
                 if is_loc {
                     if f.insts[bcu].args.len() != 3 or bad_loc_id < 0 { break }
                     if resolve(f, f.insts[bcu].args[2]) != bad_loc_id or use_cnt[usize.wrap(bad_loc_id)] != 1 { break }
-                    loc_imm2 = f.insts[usize.wrap(bad_loc_id)].imm + 1
+                    let lsid = f.insts[usize.wrap(bad_loc_id)].imm
+                    if lsid < 0 or lsid >= 0x3FFFFFFF { break }
+                    loc_imm2 = lsid + 1
                 } else {
                     if f.insts[bcu].args.len() != 2 or bad_loc_id >= 0 { break }
                 }
@@ -7878,9 +7901,10 @@ fn opt_fuse_oob_checks_fn(f: mut IrFn, oob_loc_fi: i64, oob_plain_fi: i64) {
                 if not is_lgu and not is_lsu { break }
                 if resolve(f, f.insts[opu].a) != list_v or resolve(f, f.insts[opu].b) != idx_v { break }
 
-                // Fuse! Upgrade ListGetUnchecked/ListSetUnchecked -> ListGet/ListSet(imm2 = loc_imm2)
+                // Fuse! Upgrade ListGetUnchecked/ListSetUnchecked -> ListGet/ListSet carrying bit-62 rich metadata
+                let packed_imm2: i64 = rich_tag | (if is_loc { rich_loc_bit } else { 0i64 }) | ((line_val & 0xFFFFFF) << 32) | loc_imm2
                 f.insts[opu].op = if is_lgu { IrOp.ListGet } else { IrOp.ListSet }
-                f.insts[opu].imm2 = loc_imm2
+                f.insts[opu].imm2 = packed_imm2
 
                 // Mark dead: len_v, ok_id, term_id, and all insts in bad_bb
                 f.insts[lenu].c_ty = f.insts[lenu].c_ty | 1
@@ -7906,6 +7930,177 @@ fn opt_fuse_oob_checks_fn(f: mut IrFn, oob_loc_fi: i64, oob_plain_fi: i64) {
                 use_cnt[usize.wrap(idx_v)] -= 2
                 use_cnt[usize.wrap(list_v)] -= 1
                 changed = true
+            }
+        }
+    }
+}
+
+// Re-expand any remaining bit-62 rich-OOB checked list ops that survived BCE back into exact
+// `__calx_pl_trace_line` + `__calx_panic_oob[_loc]` diamonds (preserving panic.isolate & line numbers 100%!).
+fn opt_unfold_rich_oob_fn(f: mut IrFn, oob_loc_fi: i64, oob_plain_fi: i64, trace_line_fi: i64) {
+    let rich_tag: i64 = 1i64 << 62
+    let rich_loc_bit: i64 = 1i64 << 61
+    var has_checked_rich = false
+    for ii in 0usize..f.insts.len() {
+        let im2 = f.insts[ii].imm2
+        if im2 <= 0 or (im2 & rich_tag) == 0 { continue }
+        let op = f.insts[ii].op
+        if (f.insts[ii].c_ty & 1) == 0 and match op { ListGet | ListSet | PtrLoadIdx8Checked | PtrStoreIdx8Checked => true, _ => false } {
+            has_checked_rich = true
+        } else if match op { ListGet | ListSet | ListGetUnchecked | ListSetUnchecked | PtrLoadIdx8 | PtrStoreIdx8 | PtrLoadIdx8Checked | PtrStoreIdx8Checked => true, _ => false } {
+            f.insts[ii].imm2 = 0
+        }
+    }
+    if not has_checked_rich { return }
+
+    let orig_n_blks = f.blocks.len()
+    var next_ok: List<i32> = [-1; orig_n_blks]
+    var is_bad: List<u8> = [0u8; orig_n_blks]
+    var did_split = false
+
+    var bi: usize = 0
+    while bi < f.blocks.len() {
+        let bl = f.blocks[bi].insts.len()
+        var hit_k: usize = bl
+        for k in 0usize..bl {
+            let u = usize.wrap(f.blocks[bi].insts[k])
+            if (f.insts[u].c_ty & 1) != 0 { continue }
+            if f.insts[u].imm2 > 0 and (f.insts[u].imm2 & rich_tag) != 0 and match f.insts[u].op { ListGet | ListSet | PtrLoadIdx8Checked | PtrStoreIdx8Checked => true, _ => false } {
+                hit_k = k
+                break
+            }
+        }
+        if hit_k >= bl {
+            bi += 1
+            continue
+        }
+        let op_id = f.blocks[bi].insts[hit_k]
+        let opu = usize.wrap(op_id)
+        let packed = f.insts[opu].imm2
+        let is_loc = (packed & rich_loc_bit) != 0
+        let line_val = (packed >> 32) & 0xFFFFFF
+        let loc_sid = (packed & 0xFFFFFFFF) - 1
+        let op = f.insts[opu].op
+        let a_val = f.insts[opu].a
+        let idx_val = f.insts[opu].b
+        let c_val = i32.wrap(f.insts[opu].c_ty >> 32)
+        let args_copy = f.insts[opu].args.copy()
+
+        // Downgrade op_id to its unchecked counterpart and clear imm2
+        f.insts[opu].imm2 = 0
+        var existing_len_id: i32 = -1
+        if match op { ListGet => true, _ => false } {
+            f.insts[opu].op = IrOp.ListGetUnchecked
+        } else if match op { ListSet => true, _ => false } {
+            f.insts[opu].op = IrOp.ListSetUnchecked
+        } else if match op { PtrLoadIdx8Checked => true, _ => false } {
+            f.insts[opu].op = IrOp.PtrLoadIdx8
+            f.insts[opu].c_ty = (i64(-1) << 32) | (f.insts[opu].c_ty & 15)
+            existing_len_id = c_val
+        } else {
+            f.insts[opu].op = IrOp.PtrStoreIdx8
+            f.insts[opu].args = __calxc_empty_i32_list()
+            if args_copy.len() > 0 { existing_len_id = args_copy[0] }
+        }
+
+        // Split bi at hit_k into: bi (prefix + check) -> ok_bb (op_id + suffix) / bad_bb (trace_line + oob_panic + br ok_bb)
+        let ok_bi32 = new_block(mut f, String(""))
+        let bad_bi32 = new_block(mut f, String(""))
+        next_ok.push(-1); next_ok.push(-1)
+        is_bad.push(0u8); is_bad.push(1u8)
+        next_ok[bi] = ok_bi32
+        did_split = true
+        let ok_bi = usize.wrap(ok_bi32)
+        let bad_bi = usize.wrap(bad_bi32)
+        for k in hit_k..bl {
+            f.blocks[ok_bi].insts.push(f.blocks[bi].insts[k])
+        }
+        unsafe { f.blocks[bi].insts.set_len(hit_k) }
+
+        var len_id = existing_len_id
+        if len_id < 0 {
+            len_id = i32.wrap(f.insts.len())
+            f.insts.push(IrInst { id: len_id, op: IrOp.ListLen, a: a_val, b: -1, c_ty: ir_pack_ctd(-1, IrType.I64), imm: 0, imm2: 0, args: __calxc_empty_i32_list() })
+            f.blocks[bi].insts.push(len_id)
+        }
+        let cmp_id = i32.wrap(f.insts.len())
+        f.insts.push(IrInst { id: cmp_id, op: IrOp.UCmpLt, a: idx_val, b: len_id, c_ty: ir_pack_ctd(-1, IrType.Bool), imm: 0, imm2: 0, args: __calxc_empty_i32_list() })
+        f.blocks[bi].insts.push(cmp_id)
+        let br_id = i32.wrap(f.insts.len())
+        f.insts.push(IrInst { id: br_id, op: IrOp.CondBr, a: cmp_id, b: -1, c_ty: ir_pack_ctd(-1, IrType.Void), imm: i64(ok_bi32), imm2: i64(bad_bi32), args: __calxc_empty_i32_list() })
+        f.blocks[bi].insts.push(br_id)
+
+        var loc_id: i32 = -1
+        if is_loc and oob_loc_fi >= 0 {
+            loc_id = i32.wrap(f.insts.len())
+            f.insts.push(IrInst { id: loc_id, op: IrOp.ConstStr, a: -1, b: -1, c_ty: ir_pack_ctd(-1, IrType.Str), imm: loc_sid, imm2: 0, args: __calxc_empty_i32_list() })
+            f.blocks[bad_bi].insts.push(loc_id)
+        }
+        if line_val > 0 and trace_line_fi >= 0 {
+            let ln_id = i32.wrap(f.insts.len())
+            f.insts.push(IrInst { id: ln_id, op: IrOp.ConstInt, a: -1, b: -1, c_ty: ir_pack_ctd(-1, IrType.I64), imm: line_val, imm2: 0, args: __calxc_empty_i32_list() })
+            f.blocks[bad_bi].insts.push(ln_id)
+            let tl_id = i32.wrap(f.insts.len())
+            f.insts.push(IrInst { id: tl_id, op: IrOp.Call, a: -1, b: -1, c_ty: ir_pack_ctd(-1, IrType.Void), imm: trace_line_fi, imm2: 0, args: [ln_id] })
+            f.blocks[bad_bi].insts.push(tl_id)
+        }
+        let call_id = i32.wrap(f.insts.len())
+        if is_loc and oob_loc_fi >= 0 {
+            f.insts.push(IrInst { id: call_id, op: IrOp.Call, a: -1, b: -1, c_ty: ir_pack_ctd(-1, IrType.Void), imm: oob_loc_fi, imm2: 0, args: [idx_val, len_id, loc_id] })
+        } else {
+            f.insts.push(IrInst { id: call_id, op: IrOp.Call, a: -1, b: -1, c_ty: ir_pack_ctd(-1, IrType.Void), imm: oob_plain_fi, imm2: 0, args: [idx_val, len_id] })
+        }
+        f.blocks[bad_bi].insts.push(call_id)
+        let jmp_id = i32.wrap(f.insts.len())
+        f.insts.push(IrInst { id: jmp_id, op: IrOp.Br, a: -1, b: -1, c_ty: ir_pack_ctd(-1, IrType.Void), imm: i64(ok_bi32), imm2: 0, args: __calxc_empty_i32_list() })
+        f.blocks[bad_bi].insts.push(jmp_id)
+        bi += 1
+    }
+
+    // Reorder blocks so each `ok_bi` immediately follows its parent `bi` (preserving topological def-before-use
+    // and loop backedge order for x64 linear scan!), with all cold `bad_bi` blocks grouped at the end.
+    if did_split {
+        let total_b = f.blocks.len()
+        var new_order: List<usize> = []
+        new_order.reserve(total_b)
+        var old_to_new: List<i64> = [-1; total_b]
+        for ob in 0usize..orig_n_blks {
+            var cur: i32 = i32.wrap(ob)
+            while cur >= 0 {
+                let cu = usize.wrap(cur)
+                old_to_new[cu] = i64.wrap(new_order.len())
+                new_order.push(cu)
+                cur = next_ok[cu]
+            }
+        }
+        for ob in orig_n_blks..total_b {
+            if is_bad[ob] != 0u8 {
+                old_to_new[ob] = i64.wrap(new_order.len())
+                new_order.push(ob)
+            }
+        }
+        var new_blks: List<IrBlock> = []
+        new_blks.reserve(new_order.len())
+        for ni in 0usize..new_order.len() {
+            var nb = f.blocks[new_order[ni]].copy()
+            nb.id = i32.wrap(ni)
+            new_blks.push(nb)
+        }
+        f.blocks = new_blks
+        for ii in 0usize..f.insts.len() {
+            if (f.insts[ii].c_ty & 1) != 0 { continue }
+            match f.insts[ii].op {
+                Br => {
+                    let t = usize.wrap(f.insts[ii].imm)
+                    if t < total_b and old_to_new[t] >= 0 { f.insts[ii].imm = old_to_new[t] }
+                },
+                CondBr => {
+                    let t1 = usize.wrap(f.insts[ii].imm)
+                    let t2 = usize.wrap(f.insts[ii].imm2)
+                    if t1 < total_b and old_to_new[t1] >= 0 { f.insts[ii].imm = old_to_new[t1] }
+                    if t2 < total_b and old_to_new[t2] >= 0 { f.insts[ii].imm2 = old_to_new[t2] }
+                },
+                _ => {},
             }
         }
     }
@@ -8200,6 +8395,267 @@ fn opt_ro_str_copy_elision(m: mut IrModule) {
     }
 }
 
+fn op_is_strictly_nopanic(op: IrOp, imm: i64) -> bool {
+    return match op {
+        Nop | Copy | Param | ConstInt | ConstF64 | ConstStr | StaticEmpty | FnAddr => true,
+        Add | Sub | Mul | UMulHi | And | Or | Xor | Shl | Shr | UShr | Rotl | Rotr | Neg | Not | BitNot => true,
+        FAdd | FSub | FMul | FDiv | FNeg | FSqrt | FMulAdd | I2F | F2I => true,
+        CmpEq | CmpNe | CmpLt | CmpLe | CmpGt | CmpGe | UCmpLt | UCmpLe | UCmpGt | UCmpGe => true,
+        FCmpEq | FCmpNe | FCmpLt | FCmpLe | FCmpGt | FCmpGe => true,
+        Alloca => imm <= 1024,
+        Load | Store => true,
+        ListNew | ListPush | ListLen | ListData | ListGetUnchecked | ListSetUnchecked | PtrLoadIdx8 | PtrStoreIdx8 | ListCopy | BytesAppend => true,
+        VecListSumI64 | VecAltRecipF64 | VecListFillI64 | VecListMaskDotI64 => true,
+        PairNew | PairTag | PairVal => true,
+        StrLen | StrConcat | StrEq | StrCopy | StrPushByte | StrPushStr | StrStartsWith | StrEndsWith | StrReplace | StrFromUtf8 => true,
+        I64ToStr | F64ToStr | BoolToStr | F64Parse | F64ToBits | F64FromBits | F32ToBits | F32FromBits => true,
+        MapNew | MapLen | MapCopy => true,
+        HeapAlloc | Free => true,
+        Br | CondBr | JumpTable | Ret => true,
+        _ => false,
+    }
+}
+
+fn inst_is_safe_div_insts(insts: List<IrInst>, ins: IrInst) -> bool {
+    var cur = ins.b
+    var steps: i32 = 0
+    while cur >= 0 and steps < 16 {
+        let ci = __calxc_borrow_inst(insts, usize.wrap(cur))
+        if match ci.op { Copy => true, _ => false } { cur = ci.a; steps += 1 }
+        else { break }
+    }
+    if cur < 0 { return false }
+    let bi = __calxc_borrow_inst(insts, usize.wrap(cur))
+    if not match bi.op { ConstInt => true, _ => false } { return false }
+    if bi.imm == 0 { return false }
+    if match ins.op { SDiv | SRem => bi.imm == -1, _ => false } { return false }
+    return true
+}
+
+fn elide_dead_trace_lines_fn(f: mut IrFn, no_panic: List<u8>, tp_push: i64, tp_pop: i64, tp_line: i64, tp_top: i64) {
+    let nb = f.blocks.len()
+    let ni = f.insts.len()
+    if nb == 0 or ni == 0 or tp_line < 0 { return }
+    var has_tl = false
+    for ii in 0usize..ni {
+        let ins = __calxc_borrow_inst(f.insts, ii)
+        if (ins.c_ty & 1) == 0 and match ins.op { Call => ins.imm == tp_line, _ => false } {
+            has_tl = true
+            break
+        }
+    }
+    if not has_tl { return }
+    let nf = no_panic.len()
+    var gen: List<u8> = [0u8; nb]
+    var kill: List<u8> = [0u8; nb]
+    for bi in 0usize..nb {
+        let blk = __calxc_borrow_blk(f.blocks, bi).insts
+        let bl = blk.len()
+        var seen_kill = false
+        for k in 0usize..bl {
+            let u = usize.wrap(blk[k])
+            let ins = __calxc_borrow_inst(f.insts, u)
+            if (ins.c_ty & 1) != 0 { continue }
+            let op = ins.op
+            if match op { Ret => true, _ => false } {
+                seen_kill = true
+                break
+            }
+            if match op { Call => true, _ => false } {
+                let cal = ins.imm
+                if cal == tp_line or cal == tp_pop {
+                    seen_kill = true
+                    break
+                }
+                if cal == tp_push or cal == tp_top {
+                    gen[bi] = 1u8
+                    break
+                }
+                if cal >= 0 and usize.wrap(cal) < nf and no_panic[usize.wrap(cal)] != 0u8 {
+                    continue
+                }
+                gen[bi] = 1u8
+                break
+            }
+            if op_is_strictly_nopanic(op, ins.imm) { continue }
+            if match op { SDiv | SRem | UDiv | URem => inst_is_safe_div_insts(f.insts, ins), _ => false } { continue }
+            gen[bi] = 1u8
+            break
+        }
+        if gen[bi] == 0u8 and seen_kill {
+            kill[bi] = 1u8
+        }
+    }
+    var live_in: List<u8> = gen.copy()
+    var changed = true
+    var iter: i32 = 0
+    while changed and iter < 64 {
+        changed = false
+        iter += 1
+        var bi = nb
+        while bi > 0 {
+            bi -= 1
+            if live_in[bi] != 0u8 or kill[bi] != 0u8 { continue }
+            let blk = __calxc_borrow_blk(f.blocks, bi).insts
+            let bl = blk.len()
+            if bl == 0 { continue }
+            var out_need = false
+            var k = bl
+            while k > 0 {
+                k -= 1
+                let ins = __calxc_borrow_inst(f.insts, usize.wrap(blk[k]))
+                if (ins.c_ty & 1) != 0 { continue }
+                let op = ins.op
+                if match op { Br => true, _ => false } {
+                    let t = usize.wrap(ins.imm)
+                    if t < nb and live_in[t] != 0u8 { out_need = true }
+                } else if match op { CondBr => true, _ => false } {
+                    let t1 = usize.wrap(ins.imm)
+                    let t2 = usize.wrap(ins.imm2)
+                    if (t1 < nb and live_in[t1] != 0u8) or (t2 < nb and live_in[t2] != 0u8) { out_need = true }
+                } else if match op { JumpTable => true, _ => false } {
+                    out_need = true
+                }
+                break
+            }
+            if out_need {
+                live_in[bi] = 1u8
+                changed = true
+            }
+        }
+    }
+    for bi in 0usize..nb {
+        let blk = __calxc_borrow_blk(f.blocks, bi).insts
+        let bl = blk.len()
+        if bl == 0 { continue }
+        var need = false
+        var k = bl
+        while k > 0 {
+            k -= 1
+            let u = usize.wrap(blk[k])
+            let ins = __calxc_borrow_inst(f.insts, u)
+            if (ins.c_ty & 1) != 0 { continue }
+            let op = ins.op
+            if match op { Ret => true, _ => false } {
+                need = false
+            } else if match op { Br => true, _ => false } {
+                let t = usize.wrap(ins.imm)
+                need = t < nb and live_in[t] != 0u8
+            } else if match op { CondBr => true, _ => false } {
+                let t1 = usize.wrap(ins.imm)
+                let t2 = usize.wrap(ins.imm2)
+                need = (t1 < nb and live_in[t1] != 0u8) or (t2 < nb and live_in[t2] != 0u8)
+            } else if match op { JumpTable => true, _ => false } {
+                need = true
+            } else if match op { Call => true, _ => false } {
+                let cal = ins.imm
+                if cal == tp_pop {
+                    need = false
+                } else if cal == tp_line {
+                    if not need {
+                        f.insts[u].c_ty = f.insts[u].c_ty | 1
+                    }
+                    need = false
+                } else if cal == tp_push or cal == tp_top {
+                    need = true
+                } else if cal >= 0 and usize.wrap(cal) < nf and no_panic[usize.wrap(cal)] != 0u8 {
+                    // non-panicking callee cannot observe trace_line
+                } else {
+                    need = true
+                }
+            } else if not op_is_strictly_nopanic(op, ins.imm) {
+                if not match op { SDiv | SRem | UDiv | URem => inst_is_safe_div_insts(f.insts, ins), _ => false } {
+                    need = true
+                }
+            }
+        }
+    }
+}
+
+fn opt_elide_nopanic_traces(m: mut IrModule) {
+    let nf = m.fns.len()
+    var tp_push: i64 = -1
+    var tp_pop: i64 = -1
+    var tp_line: i64 = -1
+    var tp_top: i64 = -1
+    for fi in 0usize..nf {
+        if m.fns[fi].blocks.len() == 0 { continue }
+        if m.fns[fi].name == "__calx_pl_trace_push" { tp_push = i64.wrap(fi) }
+        else if m.fns[fi].name == "__calx_pl_trace_pop" { tp_pop = i64.wrap(fi) }
+        else if m.fns[fi].name == "__calx_pl_trace_line" { tp_line = i64.wrap(fi) }
+        else if m.fns[fi].name == "__calx_pl_trace_set_top" { tp_top = i64.wrap(fi) }
+    }
+    if tp_push < 0 and tp_pop < 0 and tp_line < 0 and tp_top < 0 { return }
+    var no_panic: List<u8> = [0u8; nf]
+    var never_np: List<u8> = [0u8; nf]
+    for fi in 0usize..nf {
+        let fi64 = i64.wrap(fi)
+        if m.fns[fi].blocks.len() == 0 or fi64 == tp_push or fi64 == tp_pop or fi64 == tp_line or fi64 == tp_top {
+            never_np[fi] = 1u8
+            continue
+        }
+        if m.fns[fi].name.starts_with("__calx_panic") or m.fns[fi].name.starts_with("__calx_iso_") or m.fns[fi].name.starts_with("__calx_trace_") or m.fns[fi].name.starts_with("__calx_pl_trace_") {
+            never_np[fi] = 1u8
+        }
+    }
+    // Strictly-layered 4-round bottom-up DAG fixed point (recursive cycles can NEVER become no_panic!)
+    for _ in 0..4 {
+        var next_np: List<u8> = no_panic.copy()
+        var added = false
+        for fi in 0usize..nf {
+            if no_panic[fi] != 0u8 or never_np[fi] != 0u8 { continue }
+            let ni = m.fns[fi].insts.len()
+            var alloca_b: i64 = 0
+            var is_np = true
+            for ii in 0usize..ni {
+                let ins = __calxc_borrow_inst(m.fns[fi].insts, ii)
+                if (ins.c_ty & 1) != 0 { continue }
+                let op = ins.op
+                if match op { Alloca => true, _ => false } {
+                    alloca_b += ins.imm
+                    if alloca_b > 1024 { never_np[fi] = 1u8; is_np = false; break }
+                } else if match op { Call => true, _ => false } {
+                    let cal = ins.imm
+                    if cal == tp_push or cal == tp_pop or cal == tp_line or cal == tp_top { continue }
+                    if cal == i64.wrap(fi) or cal < 0 or usize.wrap(cal) >= nf {
+                        never_np[fi] = 1u8; is_np = false; break
+                    }
+                    let cu = usize.wrap(cal)
+                    if never_np[cu] != 0u8 { never_np[fi] = 1u8; is_np = false; break }
+                    if no_panic[cu] == 0u8 { is_np = false }
+                } else if match op { SDiv | SRem | UDiv | URem => true, _ => false } {
+                    if not inst_is_safe_div_insts(m.fns[fi].insts, ins) { never_np[fi] = 1u8; is_np = false; break }
+                } else if not op_is_strictly_nopanic(op, ins.imm) {
+                    never_np[fi] = 1u8; is_np = false; break
+                }
+            }
+            if is_np {
+                next_np[fi] = 1u8
+                added = true
+            }
+        }
+        no_panic = next_np
+        if not added { break }
+    }
+    for fi in 0usize..nf {
+        if m.fns[fi].blocks.len() == 0 { continue }
+        if no_panic[fi] != 0u8 {
+            let ni = m.fns[fi].insts.len()
+            for ii in 0usize..ni {
+                let ins = __calxc_borrow_inst(m.fns[fi].insts, ii)
+                if (ins.c_ty & 1) == 0 and match ins.op { Call => true, _ => false } {
+                    let cal = ins.imm
+                    if cal == tp_push or cal == tp_pop or cal == tp_line or cal == tp_top {
+                        m.fns[fi].insts[ii].c_ty = m.fns[fi].insts[ii].c_ty | 1
+                    }
+                }
+            }
+        } else {
+            elide_dead_trace_lines_fn(mut m.fns[fi], no_panic, tp_push, tp_pop, tp_line, tp_top)
+        }
+    }
+}
+
 pub fn optimize_module(m: mut IrModule) {
     let prof = (variable("CALXC_PROFILE") ?? String()) == "1"
     let pt0 = if prof { unsafe { Instant.now() } } else { unsafe { Instant.now() } }
@@ -8213,20 +8669,25 @@ pub fn optimize_module(m: mut IrModule) {
         opt_prune_dead_fns(mut m)
     }
     let pt_p1 = if prof { unsafe { Instant.now() } } else { pt0 }
-    // Re-fuse Wave 13 OOB check diamonds back into ListGet/ListSet(imm2 = loc_sid + 1) BEFORE inlining & BCE!
     if nf0 <= 4096 {
-        var oob_loc_fi: i64 = -1
-        var oob_plain_fi: i64 = -1
+        opt_elide_nopanic_traces(mut m)
+    }
+    var rich_oob_loc_fi: i64 = -1
+    var rich_oob_plain_fi: i64 = -1
+    var rich_tl_fi: i64 = -1
+    // Re-fuse Wave 13/14 OOB check diamonds back into ListGet/ListSet BEFORE inlining & BCE!
+    if nf0 <= 4096 {
         for fi in 0usize..m.fns.len() {
             if m.fns[fi].blocks.len() == 0 { continue }
-            if m.fns[fi].name == "__calx_panic_oob_loc" { oob_loc_fi = i64.wrap(fi) }
-            else if m.fns[fi].name == "__calx_panic_oob" { oob_plain_fi = i64.wrap(fi) }
+            if m.fns[fi].name == "__calx_panic_oob_loc" { rich_oob_loc_fi = i64.wrap(fi) }
+            else if m.fns[fi].name == "__calx_panic_oob" { rich_oob_plain_fi = i64.wrap(fi) }
+            else if m.fns[fi].name == "__calx_pl_trace_line" { rich_tl_fi = i64.wrap(fi) }
         }
-        if oob_loc_fi >= 0 or oob_plain_fi >= 0 {
+        if rich_oob_loc_fi >= 0 or rich_oob_plain_fi >= 0 {
             for fi in 0usize..m.fns.len() {
-                if i64.wrap(fi) == oob_loc_fi or i64.wrap(fi) == oob_plain_fi { continue }
+                if i64.wrap(fi) == rich_oob_loc_fi or i64.wrap(fi) == rich_oob_plain_fi { continue }
                 if m.fns[fi].blocks.len() >= 3 {
-                    opt_fuse_oob_checks_fn(mut m.fns[fi], oob_loc_fi, oob_plain_fi)
+                    opt_fuse_oob_checks_fn(mut m.fns[fi], rich_oob_loc_fi, rich_oob_plain_fi, rich_tl_fi)
                 }
             }
         }
@@ -8321,7 +8782,7 @@ pub fn optimize_module(m: mut IrModule) {
         }
     }
     let pt3 = if prof { unsafe { Instant.now() } } else { pt0 }
-    if not large_mod {
+    if not large_mod and rich_oob_loc_fi < 0 and rich_oob_plain_fi < 0 {
         if use_par {
             _ = opt_prune_dead_fns_par(mut m, n_jobs, [])
         } else {
@@ -8399,6 +8860,22 @@ pub fn optimize_module(m: mut IrModule) {
             opt_fn_post_pass(mut m.fns[i], i, mut m.jump_tables, der_copy_fns, mut sc, oob_sid, large_mod, compact_opt, run_pre, true)
         }
         __calxc_scratch_free()
+    }
+    if nf0 <= 4096 {
+        if rich_oob_loc_fi >= 0 or rich_oob_plain_fi >= 0 {
+            for fi in 0usize..m.fns.len() {
+                if m.fns[fi].blocks.len() == 0 { continue }
+                opt_unfold_rich_oob_fn(mut m.fns[fi], rich_oob_loc_fi, rich_oob_plain_fi, rich_tl_fi)
+            }
+        }
+        opt_elide_nopanic_traces(mut m)
+        if not large_mod and (rich_oob_loc_fi >= 0 or rich_oob_plain_fi >= 0) {
+            if use_par {
+                _ = opt_prune_dead_fns_par(mut m, n_jobs, [])
+            } else {
+                opt_prune_dead_fns(mut m)
+            }
+        }
     }
     if prof {
         let pt5 = unsafe { Instant.now() }
