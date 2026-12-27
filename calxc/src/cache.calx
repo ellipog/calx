@@ -166,8 +166,10 @@ pub fn cache_enabled() -> bool {
 }
 
 pub fn win_long_path(p: String) -> String {
+    if p.starts_with("\\\\?\\") or p.starts_with("\\\\.\\") {
+        return p.replace("/", "\\")
+    }
     if p.len() < 240 { return p.copy() }
-    if p.starts_with("\\\\?\\") or p.starts_with("\\\\.\\") { return p.copy() }
     if p.len() >= 3 and p.byte_at(1) == b':' {
         let sep = p.byte_at(2)
         if sep == b'\\' or sep == b'/' {
