@@ -12,19 +12,43 @@ import ir.{IrModule, dump_ir}
 import lower.{lower_program_opts}
 import opt.{optimize_module}
 import x64.{ExportEntry, TargetOs, compile_x64, compile_x64_lib, compile_x64_with_cdll}
+import arm64.{compile_arm64}
+import macho.{emit_elf64_arm64, emit_macho64}
 import pe.{PeExport, emit_coff_import_lib, emit_coff_staticlib, emit_pe64, emit_pe64_dll}
 import elf.{ElfExport, emit_elf64, emit_elf64_so, emit_elf64_staticlib}
 import cheader.{CExportSig, emit_c_header}
 import wasm.{emit_wasm32}
+import cache.{CacheKeyInput, cache_enabled, default_compiler_sig, hash_file_64, store_artifact_cache, store_cdll_cache, try_artifact_cache_hit, try_cdll_cache}
+
+enum CodegenTarget {
+    WinX64
+    LinuxX64
+    MacosX64
+    MacosArm64
+    LinuxArm64
+    Wasm32
+}
+
+fn target_tag_str(ct: CodegenTarget) -> String {
+    return match ct {
+        WinX64 => String("win-x64"),
+        LinuxX64 => String("linux-x64"),
+        MacosX64 => String("macos-x64"),
+        MacosArm64 => String("macos-arm64"),
+        LinuxArm64 => String("linux-arm64"),
+        Wasm32 => String("wasm32"),
+    }
+}
 
 fn print_usage() {
     println("calxc 0.1.0 — Greenfield Self-Hosted Native Calx Compiler (zero LLVM/Clang/linker)")
     println("")
     println("Usage:")
-    println("  calxc build <file.calx> [-o out] [--target windows-x64|linux-x64|wasm32] [--lib|--staticlib|--cdylib|--plugin] [--safe-only|--allow-unsafe] [-O0|-O2] [--emit-ir] [--timings]")
-    println("  calxc run <file.calx> [-O0|-O2] [--timings] [-- args...]")
+    println("  calxc build <file.calx> [-o out] [--target windows-x64|linux-x64|macos-x64|macos-arm64|linux-arm64|wasm32] [--lib|--staticlib|--cdylib|--plugin] [--safe-only|--allow-unsafe] [-O0|-O2|--release] [--emit-ir] [--timings]")
+    println("  calxc run <file.calx> [-O0|-O2|--release] [--timings] [-- args...]")
+    println("  calxc <file.calx> [args...]   (direct native script execution)")
     println("  calxc test <file.calx> [filter...] [-O0|-O2] [--timings]")
-    println("  calxc check <file.calx> [--target windows-x64|linux-x64|wasm32] [--lib|--staticlib|--cdylib|--plugin] [--safe-only|--allow-unsafe] [--legacy]")
+    println("  calxc check <file.calx> [--target ...] [--lib|--staticlib|--cdylib|--plugin] [--safe-only|--allow-unsafe] [--legacy]")
     println("  calxc verify <file.calx> [more.calx...]   (differential check vs legacy compiler)")
 }
 
@@ -322,18 +346,39 @@ fn ensure_parent_dir(out_path: String) {
     }
 }
 
-fn parse_target_triple(tv: String, target: mut TargetOs, opts: mut CheckOpts) -> bool {
+fn parse_target_triple(tv: String, target: mut TargetOs, ct: mut CodegenTarget, opts: mut CheckOpts) -> bool {
     if tv == "linux-x64" or tv == "x86_64-linux" or tv == "x86_64-unknown-linux-gnu" or tv == "x86_64-unknown-linux-musl" {
         target = TargetOs.Linux
+        ct = CodegenTarget.LinuxX64
         opts.target_wasm = false
         return true
     }
     if tv == "windows-x64" or tv == "x86_64-windows" or tv == "x86_64-pc-windows-msvc" or tv == "x86_64-w64-windows-gnu" {
         target = TargetOs.Windows
+        ct = CodegenTarget.WinX64
+        opts.target_wasm = false
+        return true
+    }
+    if tv == "macos-x64" or tv == "x86_64-macos" or tv == "x86_64-apple-darwin" {
+        target = TargetOs.Linux
+        ct = CodegenTarget.MacosX64
+        opts.target_wasm = false
+        return true
+    }
+    if tv == "macos-arm64" or tv == "arm64-macos" or tv == "aarch64-macos" or tv == "aarch64-apple-darwin" or tv == "arm64-apple-darwin" {
+        target = TargetOs.Linux
+        ct = CodegenTarget.MacosArm64
+        opts.target_wasm = false
+        return true
+    }
+    if tv == "linux-arm64" or tv == "arm64-linux" or tv == "aarch64-linux" or tv == "aarch64-unknown-linux-gnu" or tv == "aarch64-unknown-linux-musl" {
+        target = TargetOs.Linux
+        ct = CodegenTarget.LinuxArm64
         opts.target_wasm = false
         return true
     }
     if tv == "wasm32" or tv == "wasm32-unknown-unknown" or tv == "wasm32-wasi" {
+        ct = CodegenTarget.Wasm32
         opts.target_wasm = true
         return true
     }
@@ -344,22 +389,50 @@ struct CDllJob {
     pub c_sources: List<String>
     pub dll_path: String
     pub target: TargetOs
+    pub target_tag: String
     pub ok: bool
 }
 
 fn cdll_worker(job: mut CDllJob) {
-    job.ok = compile_c_sources_dll(job.c_sources.copy(), job.dll_path.copy(), job.target)
+    if cache_enabled() and try_cdll_cache(job.c_sources.copy(), job.target_tag.copy(), job.dll_path.copy()) {
+        job.ok = true
+        return
+    }
+    let built = compile_c_sources_dll(job.c_sources.copy(), job.dll_path.copy(), job.target)
+    if built and cache_enabled() {
+        _ = store_cdll_cache(job.c_sources.copy(), job.target_tag.copy(), job.dll_path.copy())
+    }
+    job.ok = built
 }
 
 fn __calxc_spawn_cdll(f: fn(mut CDllJob), job: mut CDllJob) -> i64 { f(mut job); return 0 }
 fn __calxc_join(_h: i64) {}
 
 fn compile_file(input: String, output: String, target: TargetOs, opt_level: i32, show_ir: bool, do_write: bool) -> CompileStats {
-    return compile_file_opts(input, output, target, opt_level, show_ir, do_write, false, default_check_opts())
+    let ct = match target { Windows => CodegenTarget.WinX64, Linux => CodegenTarget.LinuxX64 }
+    return compile_file_opts(input, output, target, ct, opt_level, show_ir, do_write, false, default_check_opts())
 }
 
-fn compile_file_opts(input: String, output: String, target: TargetOs, opt_level: i32, show_ir: bool, do_write: bool, test_mode: bool, opts: CheckOpts) -> CompileStats {
+fn compile_file_opts(input: String, output: String, target: TargetOs, ct: CodegenTarget, opt_level: i32, show_ir: bool, do_write: bool, test_mode: bool, opts: CheckOpts) -> CompileStats {
     let t0 = unsafe { Instant.now() }
+    let is_exe_mode = do_write and not show_ir and not opts.target_wasm and not (opts.is_cdylib or opts.is_lib or opts.is_plugin or opts.is_staticlib)
+    let mode_tag = if test_mode { String("test") } else if opts.is_cdylib { String("cdylib") } else if opts.is_staticlib { String("staticlib") } else if opts.is_plugin { String("plugin") } else if opts.is_lib { String("lib") } else { String("exe") }
+    let ckey = CacheKeyInput {
+        entry_file: input.copy(),
+        target_tag: target_tag_str(ct),
+        mode_tag: mode_tag,
+        opt_level: opt_level,
+        compiler_sig: default_compiler_sig(),
+    }
+    if is_exe_mode and cache_enabled() and not test_mode {
+        ensure_parent_dir(output.copy())
+        let (hit, hit_bytes) = try_artifact_cache_hit(ckey.copy(), output.copy())
+        if hit {
+            let t_hit = unsafe { Instant.now() }
+            let ms = t_hit.secs_since(t0) * 1000.0
+            return CompileStats { ok: true, front_ms: 0.0, opt_ms: 0.0, codegen_ms: 0.0, emit_ms: ms, total_ms: ms, out_bytes: hit_bytes }
+        }
+    }
     let src = match read_text(input.copy()) {
         ok(some(t)) => t,
         ok(none) => {
@@ -372,14 +445,16 @@ fn compile_file_opts(input: String, output: String, target: TargetOs, opt_level:
         },
     }
 
-    // Launch external `[c]` sources companion DLL build asynchronously right at t0 so its latency is 100% hidden!
+    // Launch external `[c]` sources companion DLL build asynchronously right at t0 (with Level 3 cache!)
     var c_dll_name = String()
     var c_dll_path = String()
-    var cdll_job = CDllJob { c_sources: [], dll_path: String(), target: target, ok: true }
+    var c_sources_keep: List<String> = []
+    var cdll_job = CDllJob { c_sources: [], dll_path: String(), target: target, target_tag: target_tag_str(ct), ok: true }
     var cdll_handle: i64 = 0
-    if do_write and not opts.target_wasm and not (opts.is_cdylib or opts.is_lib or opts.is_plugin or opts.is_staticlib) {
+    if do_write and not opts.target_wasm and not (opts.is_cdylib or opts.is_lib or opts.is_plugin or opts.is_staticlib) and match ct { WinX64 | LinuxX64 => true, _ => false } {
         let c_sources = find_c_sources(input.copy())
         if c_sources.len() > 0 {
+            c_sources_keep = c_sources.copy()
             ensure_parent_dir(output.copy())
             let stem = path_basename(strip_file_ext(output.copy()))
             c_dll_name = match target {
@@ -391,8 +466,12 @@ fn compile_file_opts(input: String, output: String, target: TargetOs, opt_level:
             } else {
                 c_dll_name.copy()
             }
-            cdll_job = CDllJob { c_sources: c_sources, dll_path: c_dll_path.copy(), target: target, ok: false }
-            cdll_handle = __calxc_spawn_cdll(cdll_worker, mut cdll_job)
+            if cache_enabled() and try_cdll_cache(c_sources.copy(), target_tag_str(ct), c_dll_path.copy()) {
+                cdll_job.ok = true
+            } else {
+                cdll_job = CDllJob { c_sources: c_sources, dll_path: c_dll_path.copy(), target: target, target_tag: target_tag_str(ct), ok: false }
+                cdll_handle = __calxc_spawn_cdll(cdll_worker, mut cdll_job)
+            }
         }
     }
 
@@ -562,23 +641,48 @@ fn compile_file_opts(input: String, output: String, target: TargetOs, opt_level:
         return CompileStats { ok: false, front_ms: 0.0, opt_ms: 0.0, codegen_ms: 0.0, emit_ms: 0.0, total_ms: 0.0, out_bytes: 0 }
     }
     let t_cdll1 = if prof { unsafe { Instant.now() } } else { t2 }
-    let img = if not c_dll_name.is_empty() {
-        compile_x64_with_cdll(mut mod, target, c_dll_name, c_dll_path)
-    } else {
-        compile_x64(mut mod, target)
+    let img = match ct {
+        MacosArm64 => compile_arm64(mut mod, true),
+        LinuxArm64 => compile_arm64(mut mod, false),
+        MacosX64 => compile_x64(mut mod, TargetOs.Linux),
+        _ => if not c_dll_name.is_empty() {
+            compile_x64_with_cdll(mut mod, target, c_dll_name.copy(), c_dll_path.copy())
+        } else {
+            compile_x64(mut mod, target)
+        },
     }
     let t3 = unsafe { Instant.now() }
     if prof {
         eprintln("  [prof:back] c_dll={t_cdll1.secs_since(t_cdll0) * 1000.0:.1}ms x64={t3.secs_since(t_cdll1) * 1000.0:.1}ms")
     }
-    let bytes = match target {
-        Windows => emit_pe64(img),
-        Linux => emit_elf64(img),
+    let bytes = match ct {
+        WinX64 => emit_pe64(img),
+        LinuxX64 => emit_elf64(img),
+        MacosX64 => emit_macho64(img, false),
+        MacosArm64 => emit_macho64(img, true),
+        LinuxArm64 => emit_elf64_arm64(img),
+        Wasm32 => emit_elf64(img),
     }
     let out_len = bytes.len()
-    if let err(e) = write(output.copy(), bytes) {
+    if let err(e) = write(output.copy(), bytes.copy()) {
         eprintln("calxc: writing `{output}`: {e}")
         return CompileStats { ok: false, front_ms: 0.0, opt_ms: 0.0, codegen_ms: 0.0, emit_ms: 0.0, total_ms: 0.0, out_bytes: 0 }
+    }
+    if is_exe_mode and cache_enabled() and not test_mode and mod.fns.len() <= 200 {
+        var dep_ps: List<String> = [input.copy()]
+        var dep_hs: List<u64> = []
+        let (ok_h, hv) = hash_file_64(input.copy())
+        if ok_h {
+            dep_hs.push(hv)
+            var all_c_ok = true
+            for ci in 0usize..c_sources_keep.len() {
+                let (ok_ch, chv) = hash_file_64(c_sources_keep[ci].copy())
+                if ok_ch { dep_ps.push(c_sources_keep[ci].copy()); dep_hs.push(chv) } else { all_c_ok = false }
+            }
+            if all_c_ok {
+                store_artifact_cache(ckey, dep_ps, dep_hs, bytes, c_dll_path, c_dll_name)
+            }
+        }
     }
     let t4 = unsafe { Instant.now() }
     return CompileStats {
@@ -708,6 +812,7 @@ fn main() {
     }
 
     var target = if os() == "windows" { TargetOs.Windows } else { TargetOs.Linux }
+    var ct = if os() == "windows" { CodegenTarget.WinX64 } else { CodegenTarget.LinuxX64 }
     var opts = default_check_opts()
     var opt_level: i32 = 2
     var show_ir = false
@@ -718,7 +823,18 @@ fn main() {
     var run_args: List<String> = []
     var after_dd = false
 
+    var eff_cmd = cmd.copy()
     var i: usize = 1
+    if cmd != "build" and cmd != "run" and cmd != "test" and cmd != "check" and cmd != "verify" {
+        if cmd.ends_with(".calx") or is_file(cmd.copy()) {
+            eff_cmd = String("run")
+            positional.push(cmd.copy())
+            after_dd = true
+        } else if cmd == "--release" or cmd == "-O2" or cmd == "-O0" or cmd == "--timings" {
+            eff_cmd = String("run")
+            i = 0
+        }
+    }
     while i < argv.len() {
         let a = argv[i].copy()
         if after_dd {
@@ -726,7 +842,7 @@ fn main() {
             i += 1
             continue
         }
-        if cmd == "run" and a == "--" {
+        if eff_cmd == "run" and a == "--" {
             after_dd = true
             i += 1
             continue
@@ -736,15 +852,15 @@ fn main() {
             i += 2
         } else if a == "--target" and i + 1 < argv.len() {
             let tv = argv[i + 1].copy()
-            if not parse_target_triple(tv.copy(), mut target, mut opts) {
-                eprintln("calxc: unknown target `{tv}` (expected windows-x64, linux-x64, wasm32, or standard target triple)")
+            if not parse_target_triple(tv.copy(), mut target, mut ct, mut opts) {
+                eprintln("calxc: unknown target `{tv}` (expected windows-x64, linux-x64, macos-x64, macos-arm64, linux-arm64, wasm32, or standard target triple)")
                 exit(2)
             }
             i += 2
         } else if a.starts_with("--target=") {
             let tv = a[9..a.len()].copy()
-            if not parse_target_triple(tv.copy(), mut target, mut opts) {
-                eprintln("calxc: unknown target `{tv}` (expected windows-x64, linux-x64, wasm32, or standard target triple)")
+            if not parse_target_triple(tv.copy(), mut target, mut ct, mut opts) {
+                eprintln("calxc: unknown target `{tv}` (expected windows-x64, linux-x64, macos-x64, macos-arm64, linux-arm64, wasm32, or standard target triple)")
                 exit(2)
             }
             i += 1
@@ -781,7 +897,7 @@ fn main() {
         } else if a == "--legacy" {
             check_legacy = true
             i += 1
-        } else if cmd == "run" and positional.len() >= 1 {
+        } else if eff_cmd == "run" and positional.len() >= 1 {
             run_args.push(a.copy())
             i += 1
         } else {
@@ -790,7 +906,7 @@ fn main() {
         }
     }
 
-    if cmd == "verify" {
+    if eff_cmd == "verify" {
         if positional.len() == 0 {
             eprintln("calxc verify: pass one or more .calx files")
             exit(2)
@@ -801,13 +917,13 @@ fn main() {
     }
 
     if positional.len() == 0 {
-        eprintln("calxc {cmd}: missing input .calx file")
+        eprintln("calxc {eff_cmd}: missing input .calx file")
         exit(2)
     }
     let input = positional[0].copy()
 
-    if cmd == "check" {
-        let st = compile_file_opts(input.copy(), String(), target, opt_level, show_ir, false, false, opts)
+    if eff_cmd == "check" {
+        let st = compile_file_opts(input.copy(), String(), target, ct, opt_level, show_ir, false, false, opts)
         if timings {
             eprintln("front end: {st.front_ms:.2} ms, opt: {st.opt_ms:.2} ms, total: {st.total_ms:.2} ms")
         }
@@ -822,9 +938,9 @@ fn main() {
         return
     }
 
-    if cmd == "build" {
+    if eff_cmd == "build" {
         let dest = if out_path.is_empty() { default_out_opts(input.copy(), target, opts) } else { out_path }
-        let st = compile_file_opts(input, dest.copy(), target, opt_level, show_ir, true, false, opts)
+        let st = compile_file_opts(input, dest.copy(), target, ct, opt_level, show_ir, true, false, opts)
         if not st.ok { exit(1) }
         if timings {
             eprintln("front end: {st.front_ms:.2} ms, opt: {st.opt_ms:.2} ms, x64: {st.codegen_ms:.2} ms, link/emit: {st.emit_ms:.2} ms, total: {st.total_ms:.2} ms ({st.out_bytes} bytes)")
@@ -832,8 +948,8 @@ fn main() {
         return
     }
 
-    if cmd == "run" or cmd == "test" {
-        let is_test = cmd == "test"
+    if eff_cmd == "run" or eff_cmd == "test" {
+        let is_test = eff_cmd == "test"
         if is_test and positional.len() > 1 {
             for fi in 1usize..positional.len() {
                 opts.test_filters.push(positional[fi].copy())
@@ -848,7 +964,7 @@ fn main() {
             h = ((h * 33) + u64(input.byte_at(hi))) & 0xFFFFFFFF
         }
         let exe_path = path.join(tmp, if os() == "windows" { "calxc_run_{h}.exe" } else { "calxc_run_{h}" })
-        let st = compile_file_opts(input, exe_path.copy(), target, opt_level, show_ir, true, is_test, opts)
+        let st = compile_file_opts(input, exe_path.copy(), target, ct, opt_level, show_ir, true, is_test, opts)
         if not st.ok { exit(1) }
         if timings {
             eprintln("build: {st.total_ms:.2} ms (fe={st.front_ms:.2}ms opt={st.opt_ms:.2}ms x64={st.codegen_ms:.2}ms pe={st.emit_ms:.2}ms, {st.out_bytes} bytes)")
