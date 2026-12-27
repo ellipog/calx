@@ -332,10 +332,21 @@ fn hash_str_pe(s: String) -> i64 {
 
 fn copy_str_into(rdata: mut List<u8>, base_s: usize, s: String) {
     let slen = s.len()
-    for si in 0usize..slen {
-        rdata[base_s + si] = s.byte_at(si)
+    unsafe {
+        let dst = rdata.as_mut_ptr().add(base_s)
+        let src = s.as_ptr()
+        var si: usize = 0
+        let end8 = slen & (~7usize)
+        while si < end8 {
+            dst.add(si).cast<u64>().write(src.add(si).cast<u64>().read())
+            si += 8
+        }
+        while si < slen {
+            dst.add(si).write(src.add(si).read())
+            si += 1
+        }
+        dst.add(slen).write(0u8)
     }
-    rdata[base_s + slen] = 0u8
 }
 
 fn scan_pe_fixups(fixups: List<Fixup>, imp_used: mut List<bool>, str_used: mut List<bool>) {
@@ -394,11 +405,9 @@ fn pack_pe_strings(
         str_rvas[i] = rdata_rva + i64.wrap(base_h)
         ht_idx[slot] = i32.wrap(i)
         cur_off = base_h + 5 + slen
-        let sv = i64.wrap(slen)
-        rdata[base_h] = u8.wrap(sv)
-        rdata[base_h + 1] = u8.wrap(sv >> 8)
-        rdata[base_h + 2] = u8.wrap(sv >> 16)
-        rdata[base_h + 3] = u8.wrap(sv >> 24)
+        unsafe {
+            rdata.as_mut_ptr().add(base_h).cast<u32>().write(u32.wrap(slen))
+        }
         copy_str_into(mut rdata, base_h + 4, strings[i])
     }
     return cur_off
@@ -407,23 +416,23 @@ fn pack_pe_strings(
 fn patch_pe_fixups(pe: mut List<u8>, fixups: List<Fixup>, imp_slot_map: List<i64>, str_rvas: List<i64>, text_rva: i64, text_raw_ptr: i64, rdata_rva: i64, iat_off: i64, data_rva: i64) {
     let n_fx = fixups.len()
     let iat_base = rdata_rva + iat_off
-    for i in 0usize..n_fx {
-        let fx = fixups[i]
-        let coff = fx.code_off
-        let next_rip_rva = text_rva + coff + 4
-        var target_rva: i64 = 0
-        match fx.kind {
-            IatCall => { target_rva = iat_base + imp_slot_map[usize.wrap(fx.target)] * 8 },
-            StrAddr => { target_rva = str_rvas[usize.wrap(fx.target)] },
-            DataAddr => { target_rva = data_rva + fx.target },
-            _ => {},
+    unsafe {
+        let pe_p = pe.as_mut_ptr()
+        for i in 0usize..n_fx {
+            let fx = fixups[i]
+            let coff = fx.code_off
+            let next_rip_rva = text_rva + coff + 4
+            var target_rva: i64 = 0
+            match fx.kind {
+                IatCall => { target_rva = iat_base + imp_slot_map[usize.wrap(fx.target)] * 8 },
+                StrAddr => { target_rva = str_rvas[usize.wrap(fx.target)] },
+                DataAddr => { target_rva = data_rva + fx.target },
+                _ => {},
+            }
+            let v = target_rva - next_rip_rva
+            let u = usize.wrap(text_raw_ptr + coff)
+            pe_p.add(u).cast<u32>().write(u32.wrap(v))
         }
-        let v = target_rva - next_rip_rva
-        let u = usize.wrap(text_raw_ptr + coff)
-        pe[u] = u8.wrap(v)
-        pe[u + 1] = u8.wrap(v >> 8)
-        pe[u + 2] = u8.wrap(v >> 16)
-        pe[u + 3] = u8.wrap(v >> 24)
     }
 }
 
@@ -473,8 +482,8 @@ pub fn emit_pe64(img: CodeImage) -> List<u8> {
         }
     }
     est_rdata += total_str_bytes
-    var rdata: List<u8> = [0u8; est_rdata]
-    unsafe { rdata.set_len(0) }
+    var rdata: List<u8> = []
+    rdata.reserve(est_rdata)
 
     // Layout inside .rdata:
     // [0 .. (n_imp+1)*8): IAT (Import Address Table)
@@ -684,8 +693,8 @@ pub fn emit_pe64(img: CodeImage) -> List<u8> {
 
     // --- Assemble Complete PE32+ File (single pre-sized allocation, ZERO img.code.copy()!) ---
     let total_pe_sz = usize.wrap(pdata_raw_ptr + pdata_raw_sz)
-    var pe: List<u8> = [0u8; total_pe_sz]
-    unsafe { pe.set_len(0) }
+    var pe: List<u8> = []
+    pe.reserve(total_pe_sz)
 
     // 1. DOS Header (64 bytes, e_lfanew = 0x40)
     pe.push(b'M'); pe.push(b'Z')
@@ -1107,8 +1116,8 @@ pub fn emit_pe64_dll(
 
     // --- Assemble Complete PE32+ DLL (pre-sized, ZERO img.code.copy()) ---
     let total_dll_sz = usize.wrap(reloc_raw_ptr + reloc_raw_sz)
-    var pe: List<u8> = [0u8; total_dll_sz]
-    unsafe { pe.set_len(0) }
+    var pe: List<u8> = []
+    pe.reserve(total_dll_sz)
 
     // 1. DOS Header (64 bytes)
     pe.push(b'M'); pe.push(b'Z')
