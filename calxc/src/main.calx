@@ -140,6 +140,344 @@ fn print_diags_resolved(input: String, src: String, diags: List<Diag>) {
     }
 }
 
+fn diag_json_esc(s: String) -> String {
+    var out = String("\"")
+    for r in s.runes() {
+        let cp = u32(r)
+        if cp == u32(b'"') { out.push_str("\\\"") }
+        else if cp == u32(b'\\') { out.push_str("\\\\") }
+        else if cp == u32(b'\n') { out.push_str("\\n") }
+        else if cp == u32(b'\r') { out.push_str("\\r") }
+        else if cp == u32(b'\t') { out.push_str("\\t") }
+        else if cp < 32u32 {
+            let hi = u8.wrap(cp >> 4)
+            let lo = u8.wrap(cp & 15u32)
+            let hc = if hi < 10u8 { b'0' + hi } else { b'a' + (hi - 10u8) }
+            let lc = if lo < 10u8 { b'0' + lo } else { b'a' + (lo - 10u8) }
+            out.push_str("\\u00")
+            out.push(rune(hc))
+            out.push(rune(lc))
+        } else {
+            out.push(r)
+        }
+    }
+    out.push(rune(b'"'))
+    return out
+}
+
+fn utf16_col_and_end(line_text: String, col_1based: i64) -> (i64, i64) {
+    var target: usize = if col_1based > 0 { usize.wrap(col_1based - 1) } else { 0usize }
+    if target > line_text.len() { target = line_text.len() }
+    var pos: usize = 0
+    var u16c: i64 = 0
+    while pos < target {
+        let b = line_text.byte_at(pos)
+        if b < 0x80u8 {
+            u16c += 1
+            pos += 1
+        } else if (b & 0xE0u8) == 0xC0u8 {
+            u16c += 1
+            pos += 2
+        } else if (b & 0xF0u8) == 0xE0u8 {
+            u16c += 1
+            pos += 3
+        } else if (b & 0xF8u8) == 0xF0u8 {
+            u16c += 2
+            pos += 4
+        } else {
+            u16c += 1
+            pos += 1
+        }
+    }
+    var end_c = u16c
+    if pos < line_text.len() {
+        let eb = line_text.byte_at(pos)
+        end_c = u16c + (if (eb & 0xF8u8) == 0xF0u8 { 2 } else { 1 })
+    }
+    return (u16c, end_c)
+}
+
+fn format_diags_text_and_json(
+    input_in: String,
+    eff_input: String,
+    lower_input: String,
+    src: String,
+    diags: List<Diag>,
+    want_json: bool,
+) -> (String, String) {
+    var text_out = String()
+    var json_out = String()
+    var file_cache = Map<String, String>()
+    for i in 0usize..diags.len() {
+        var d = diags[i].copy()
+        if d.file == lower_input or d.file == eff_input {
+            d.file = input_in.copy()
+        }
+        let df = resolve_diag_file(input_in.copy(), src.copy(), d.copy())
+        text_out.push_str("{df}:{d.line}:{d.col}: error: {d.msg}\n")
+        if want_json {
+            let ln_txt = if df == input_in {
+                line_at_1based(src.copy(), d.line)
+            } else {
+                var fsrc = String()
+                if let cached = file_cache.find(df.copy()) {
+                    fsrc = cached.copy()
+                } else {
+                    if let ok(some(t)) = read_text(win_long_path(df.copy())) {
+                        fsrc = t
+                    }
+                    file_cache.insert(df.copy(), fsrc.copy())
+                }
+                line_at_1based(fsrc, d.line)
+            }
+            let l0 = if d.line > 0 { d.line - 1 } else { 0 }
+            let (c0, c1) = utf16_col_and_end(ln_txt, d.col)
+            json_out.push_str("\{\"severity\":\"error\",\"file\":{diag_json_esc(df)},\"range\":\{\"start\":\{\"line\":{l0},\"character\":{c0}\},\"end\":\{\"line\":{l0},\"character\":{c1}\}\},\"message\":{diag_json_esc(d.msg.copy())},\"notes\":[]\}\n")
+        }
+    }
+    return (text_out, json_out)
+}
+
+fn run_check_once(
+    input_in: String,
+    orig_input: String,
+    use_stdin: bool,
+    stdin_src: String,
+    want_json: bool,
+    opts: CheckOpts,
+    ct: CodegenTarget,
+    opt_level: i32,
+    extra_mode: String,
+) -> (bool, String, String) {
+    var junction_dir = String()
+    var eff_input = win_long_path(input_in.copy())
+    if not use_stdin and os() == "windows" and input_in.len() >= 240 {
+        if let par = path.parent_dir(input_in.copy()) {
+            if let ok(td) = temp_dir() {
+                let jh = hex64(hash_str_64(par.copy()))
+                let jdir = path.join(td, "cxj_{jh}")
+                let lp_par = win_long_path(par.copy())
+                let jwin = jdir.replace("/", "\\")
+                let (ok_j, _) = win_cmd("if exist \"{jwin}\" rmdir \"{jwin}\" >nul 2>nul\r\nmklink /J \"{jwin}\" \"{lp_par}\" >nul")
+                if ok_j {
+                    junction_dir = jwin
+                    eff_input = path.join(jdir, path_basename(input_in.copy()))
+                }
+            }
+        }
+    }
+    if not validate_calx_toml_c(input_in.copy()) {
+        if not junction_dir.is_empty() {
+            let (_, _) = win_cmd("rmdir \"{junction_dir}\" >nul 2>nul")
+        }
+        return (false, String(), String())
+    }
+    let src = if use_stdin {
+        stdin_src.copy()
+    } else {
+        match read_text(eff_input.copy()) {
+            ok(some(t)) => t,
+            ok(none) => {
+                if not junction_dir.is_empty() {
+                    let (_, _) = win_cmd("rmdir \"{junction_dir}\" >nul 2>nul")
+                }
+                return (false, "calxc: cannot read `{input_in}` as UTF-8 text\n", String())
+            },
+            err(e) => {
+                if not junction_dir.is_empty() {
+                    let (_, _) = win_cmd("rmdir \"{junction_dir}\" >nul 2>nul")
+                }
+                return (false, "calxc: reading `{input_in}`: {e}\n", String())
+            },
+        }
+    }
+    let shadow_map = prepare_sanitized_toml_input(eff_input.copy())
+    let need_attr_iso = os() == "windows" and src.contains("@") and not input_in.ends_with("___calxc_attr_run.calx") and cache_enabled()
+    var attr_tmp_dir = String()
+    var saved_env_tmp = String()
+    var saved_env_temp = String()
+    if need_attr_iso {
+        saved_env_tmp = variable("TMP") ?? String()
+        saved_env_temp = variable("TEMP") ?? String()
+        let ah = hex64(hash_str_64("chk|{input_in}|{unsafe { cx_clock_unix_ms() }}"))
+        attr_tmp_dir = path.join(path.join(cache_dir(), String("attr_tmp")), "a_{ah}")
+        ensure_parent_dir(path.join(attr_tmp_dir.copy(), String("x")))
+        set_proc_env_var(String("TMP"), attr_tmp_dir.copy())
+        set_proc_env_var(String("TEMP"), attr_tmp_dir.copy())
+    }
+    let (mod0, diags0) = lower_program_opts(shadow_map.lower_input.copy(), src.copy(), false, opts)
+    var mod = mod0
+    var diags = diags0
+    if need_attr_iso {
+        set_proc_env_var(String("TMP"), saved_env_tmp)
+        set_proc_env_var(String("TEMP"), saved_env_temp)
+        match remove_dir_all(win_long_path(attr_tmp_dir)) { ok => {}, err(_) => {} }
+    }
+    remap_shadow_dep_files(mut mod.dep_files, shadow_map)
+    if not junction_dir.is_empty() {
+        let (_, _) = win_cmd("rmdir \"{junction_dir}\" >nul 2>nul")
+    }
+    if diags.len() == 0 and mod.fns.len() < 4000 and mod.dep_files.len() > 0 {
+        _ = check_imported_call_arities_ex(orig_input.copy(), src.copy(), mod.dep_files.copy(), mut diags)
+    }
+    if diags.len() == 0 and src.len() > 65536 and mod.dep_files.len() <= 2 {
+        _ = check_unused_private_fns_single_ex(orig_input.copy(), src.copy(), mut diags)
+    }
+    if diags.len() > 0 {
+        let (text_out, json_out) = format_diags_text_and_json(orig_input, eff_input, shadow_map.lower_input, src, diags, want_json)
+        return (false, text_out, json_out)
+    }
+    if not use_stdin and not want_json and cache_enabled() {
+        let is_rel = extra_mode.starts_with("rel")
+        let mode_tag = if extra_mode.is_empty() { String("check") } else { "check|{extra_mode}" }
+        let ckey = CacheKeyInput {
+            entry_file: input_in.copy(),
+            target_tag: target_tag_str(ct),
+            mode_tag: mode_tag,
+            opt_level: opt_level,
+            compiler_sig: default_compiler_sig(),
+        }
+        let incr_toml_h = find_toml_hash_for_input(input_in.copy())
+        let incr_graph_h = compute_incr_graph_hash(input_in.copy(), is_rel, mod.dep_files.copy())
+        let incr_used = incr_check_plan(ckey.copy(), incr_toml_h.copy(), incr_graph_h.copy())
+        let timings_detail = (variable("CALX_TIMINGS_DETAIL") ?? String()) == "1"
+        if timings_detail and incr_used {
+            eprintln("[incr] plan: 1 dirty, {mod.dep_files.len()} modules")
+        }
+        incr_save_state(ckey, incr_toml_h, incr_graph_h)
+    }
+    return (true, String(), String())
+}
+
+fn may_expand_attr_text(src_path: String, s: String) -> bool {
+    if src_path.contains("attributes") or s.contains("attr ") { return true }
+    var pos: usize = 0
+    while pos < s.len() {
+        let at = find_substr_from(s.copy(), String("@"), pos)
+        if at < 0 { break }
+        let start = usize.wrap(at) + 1
+        var q = start
+        while q < s.len() and is_ident_byte(s.byte_at(q)) { q += 1 }
+        if q > start {
+            let nm = s[start..q].copy()
+            let builtin = nm == "inline" or nm == "noinline" or nm == "cold" or nm == "test" or nm == "export_c" or nm == "export" or nm == "on_load" or nm == "track_caller" or nm == "deprecated" or nm == "repr" or nm == "link" or nm == "link_name" or nm == "extern" or nm == "import_module"
+            if not builtin { return true }
+        }
+        pos = q
+    }
+    return false
+}
+
+fn cmd_check_batch(manifest_path: String, out_path: String) -> i32 {
+    let raw = match read_text(win_long_path(manifest_path.copy())) {
+        ok(some(t)) => t,
+        _ => {
+            eprintln("calx: can't read batch manifest {manifest_path}")
+            return 2
+        },
+    }
+    let lines = split_lines_norm(raw)
+    var out_buf = String()
+    for li in 0usize..lines.len() {
+        let line = lines[li].copy()
+        if line.is_empty() { continue }
+        let t1 = find_substr_from(line.copy(), String("\t"), 0)
+        if t1 < 0 { continue }
+        let t2 = find_substr_from(line.copy(), String("\t"), usize.wrap(t1 + 1))
+        if t2 < 0 { continue }
+        let t3 = find_substr_from(line.copy(), String("\t"), usize.wrap(t2 + 1))
+        let id = line[0..usize.wrap(t1)].copy()
+        let source = line[usize.wrap(t1 + 1)..usize.wrap(t2)].copy()
+        let want_s = if t3 < 0 { line[usize.wrap(t2 + 1)..line.len()].copy() } else { line[usize.wrap(t2 + 1)..usize.wrap(t3)].copy() }
+        let want_json = want_s == "1"
+        let flags_s = if t3 < 0 { String() } else { line[usize.wrap(t3 + 1)..line.len()].copy() }
+
+        var flags: List<String> = []
+        var fp: usize = 0
+        while fp < flags_s.len() {
+            while fp < flags_s.len() and flags_s.byte_at(fp) == b' ' { fp += 1 }
+            if fp >= flags_s.len() { break }
+            var fq = fp
+            while fq < flags_s.len() and flags_s.byte_at(fq) != b' ' { fq += 1 }
+            flags.push(flags_s[fp..fq].copy())
+            fp = fq
+        }
+
+        let t0 = unsafe { Instant.now() }
+        var opts = default_check_opts()
+        var target = if os() == "windows" { TargetOs.Windows } else { TargetOs.Linux }
+        var ct = if os() == "windows" { CodegenTarget.WinX64 } else { CodegenTarget.LinuxX64 }
+        var tcanon = String()
+        var ok_flags = true
+        var fi: usize = 0
+        while fi < flags.len() {
+            let f = flags[fi].copy()
+            if f == "--lib" { opts.is_lib = true; fi += 1 }
+            else if f == "--staticlib" { opts.is_staticlib = true; fi += 1 }
+            else if f == "--cdylib" { opts.is_cdylib = true; fi += 1 }
+            else if f == "--plugin" { opts.is_plugin = true; fi += 1 }
+            else if f == "--allow-unsafe" { opts.allow_unsafe = true; fi += 1 }
+            else if f == "--safe-only" { opts.safe_only = true; fi += 1 }
+            else if f == "--fuel" or f == "--plugin-stack" or f == "--plugin-interrupt" { fi += 1 }
+            else if f == "--target" and fi + 1 < flags.len() {
+                let tv = flags[fi + 1].copy()
+                let tst = parse_target_triple_ex(tv, mut target, mut ct, mut opts, mut tcanon)
+                if tst != 1 { ok_flags = false; break }
+                fi += 2
+            } else {
+                ok_flags = false
+                break
+            }
+        }
+
+        var fallback = not ok_flags
+        var src_txt = String()
+        if not fallback {
+            match read_text(win_long_path(source.copy())) {
+                ok(some(t)) => {
+                    src_txt = t
+                    if may_expand_attr_text(source.copy(), src_txt.copy()) {
+                        fallback = true
+                    }
+                },
+                _ => { fallback = true },
+            }
+        }
+        if not fallback {
+            let td = find_toml_dir_for_input(source.copy())
+            if not td.is_empty() {
+                let tp = if td == "." { String("calx.toml") } else { path.join(td, String("calx.toml")) }
+                if let ok(some(tt)) = read_text(win_long_path(tp)) {
+                    if tt.contains("git =") or tt.contains("[c]") or tt.contains("[c.") {
+                        fallback = true
+                    }
+                }
+            }
+        }
+
+        if fallback {
+            out_buf.push_str("JOB {id} 1 0 0 0 0\n\n")
+            continue
+        }
+
+        let (ok_c, text_out, json_out) = run_check_once(source.copy(), source.copy(), true, src_txt, want_json, opts, ct, 2, String())
+        let st_code: i32 = if ok_c { 0 } else { 1 }
+        let elapsed_ns = u64.wrap(i64.saturate(unsafe { Instant.now() }.secs_since(t0) * 1000000000.0))
+        out_buf.push_str("JOB {id} 0 {st_code} {elapsed_ns} {text_out.len()} {json_out.len()}\n")
+        if text_out.len() > 0 { out_buf.push_str(text_out) }
+        if json_out.len() > 0 { out_buf.push_str(json_out) }
+        out_buf.push_str("\n")
+    }
+    ensure_parent_dir(out_path.copy())
+    match write(win_long_path(out_path.copy()), str_to_bytes(out_buf)) {
+        ok => return 0,
+        err(e) => {
+            eprintln("calx: can't write batch output {out_path}: {e}")
+            return 2
+        },
+    }
+}
+
 fn find_legacy_calx() -> String {
     if let v = variable("CALX_LEGACY") {
         if not v.is_empty() { return v }
@@ -1366,7 +1704,7 @@ fn clear_check_incr_manifests() {
     let names = list_dir_names(idir.copy())
     for ni in 0usize..names.len() {
         let nm = names[ni].copy()
-        if nm.ends_with(".man") {
+        if nm.starts_with("build_") and nm.ends_with(".man") {
             match remove_file(win_long_path(path.join(idir.copy(), nm))) { ok => {}, err(_) => {} }
         }
     }
@@ -1420,7 +1758,7 @@ fn count_fn_decl_params_range(line: String, lp_pos: usize) -> (bool, usize, usiz
     return (true, min_a, total)
 }
 
-fn check_imported_call_arities(input_in: String, src: String, dep_files: List<String>) -> bool {
+fn check_imported_call_arities_ex(input_in: String, src: String, dep_files: List<String>, diags_out: mut List<Diag>) -> bool {
     let lines = split_lines_norm(src.copy())
     var local_fns = Set<String>()
     var imp_locs: List<String> = []
@@ -1582,7 +1920,7 @@ fn check_imported_call_arities(input_in: String, src: String, dep_files: List<St
                 if not found_rp { continue }
                 let got_a: usize = if not has_nonws { 0 } else { commas + 1 }
                 if got_a < min_a or got_a > max_a {
-                    eprintln("{input_in}:{li + 1}:{u + 1}: error: `{loc}` takes {min_a} argument(s), found {got_a}")
+                    diags_out.push(Diag { file: input_in.copy(), line: i64.wrap(li + 1), col: i64.wrap(u + 1), msg: "`{loc}` takes {min_a} argument(s), found {got_a}" })
                     ok_all = false
                 }
             }
@@ -1591,7 +1929,16 @@ fn check_imported_call_arities(input_in: String, src: String, dep_files: List<St
     return ok_all
 }
 
-fn check_unused_private_fns_single(input_in: String, src: String) -> bool {
+fn check_imported_call_arities(input_in: String, src: String, dep_files: List<String>) -> bool {
+    var ds: List<Diag> = []
+    let ok_all = check_imported_call_arities_ex(input_in.copy(), src, dep_files, mut ds)
+    for i in 0usize..ds.len() {
+        eprintln("{ds[i].file}:{ds[i].line}:{ds[i].col}: error: {ds[i].msg}")
+    }
+    return ok_all
+}
+
+fn check_unused_private_fns_single_ex(input_in: String, src: String, diags_out: mut List<Diag>) -> bool {
     let lines = split_lines_norm(src.copy())
     var priv_names: List<String> = []
     var priv_lines: List<usize> = []
@@ -1637,9 +1984,18 @@ fn check_unused_private_fns_single(input_in: String, src: String) -> bool {
             if used { break }
         }
         if not used {
-            eprintln("{input_in}:{def_ln}:1: error: function `{nm}` is never used")
+            diags_out.push(Diag { file: input_in.copy(), line: i64.wrap(def_ln), col: 1, msg: "function `{nm}` is never used" })
             ok_all = false
         }
+    }
+    return ok_all
+}
+
+fn check_unused_private_fns_single(input_in: String, src: String) -> bool {
+    var ds: List<Diag> = []
+    let ok_all = check_unused_private_fns_single_ex(input_in.copy(), src, mut ds)
+    for i in 0usize..ds.len() {
+        eprintln("{ds[i].file}:{ds[i].line}:{ds[i].col}: error: {ds[i].msg}")
     }
     return ok_all
 }
@@ -1769,7 +2125,7 @@ fn prepare_sanitized_toml_input(input_in: String) -> ShadowTomlMap {
         ok(some(t)) => t,
         _ => return empty_m,
     }
-    let needs_clean = txt.contains("[c.windows]") or txt.contains("[c.linux]") or txt.contains("[c.macos]") or txt.contains("[c.ios]") or txt.contains("allow_unsafe_modules")
+    let needs_clean = txt.contains("[c.windows]") or txt.contains("[c.linux]") or txt.contains("[c.macos]") or txt.contains("[c.ios]")
     if not needs_clean { return empty_m }
 
     let abs_dir = make_abs_norm_path(toml_dir)
@@ -1792,7 +2148,7 @@ fn prepare_sanitized_toml_input(input_in: String) -> ShadowTomlMap {
             }
             continue
         }
-        if skip_sec or tr.starts_with("allow_unsafe_modules") { continue }
+        if skip_sec { continue }
         if in_deps {
             let pv = extract_inline_str_field(tr.copy(), String("path"))
             if not pv.is_empty() {
@@ -2078,15 +2434,11 @@ fn compile_file_ex(
     }
 
     let timings_detail = (variable("CALX_TIMINGS_DETAIL") ?? String()) == "1"
-    if timings_detail and cache_enabled() {
+    if do_write and timings_detail and cache_enabled() {
         clear_check_incr_manifests()
     }
     let shadow_map = prepare_sanitized_toml_input(input.copy())
-    var lower_opts = opts.copy()
-    if lower_opts.is_plugin {
-        lower_opts.allow_unsafe = true
-        lower_opts.safe_only = false
-    }
+    let lower_opts = opts.copy()
     var lower_src = src.copy()
     let inject_std_panic = do_write and not opts.target_wasm and (opts.is_cdylib or opts.is_staticlib or opts.is_plugin) and not src.contains("std.panic")
     if inject_std_panic {
@@ -2378,7 +2730,88 @@ fn compile_file_ex(
             return empty_stats(false)
         }
         let patched_lib = patch_lib_runtime_ir(mut mod, mut exports, mut on_load_fn, on_load_name.copy(), input_in.copy(), output_in.copy(), opts, target, src.copy(), c_dll_name.copy(), c_dll_path.copy(), is_release)
-        let lib_img = compile_x64_lib(mut mod, target, exports, on_load_fn)
+        var lib_custom_dm_fi: i32 = -1
+        if opts.is_lib {
+            for ei in 0usize..exports.len() {
+                let ent = exports[ei].copy()
+                if ent.is_c_abi or ent.fn_idx < 0 or usize.wrap(ent.fn_idx) >= mod.fns.len() { continue }
+                let orig_idx = ent.fn_idx
+                let orig_ptys = mod.fns[usize.wrap(orig_idx)].param_types.copy()
+                let orig_rty = mod.fns[usize.wrap(orig_idx)].ret_ty
+                var tramp_ptys: List<IrType> = [IrType.Ptr]
+                for pi in 0usize..orig_ptys.len() { tramp_ptys.push(orig_ptys[pi]) }
+                let tramp_idx = i32.wrap(mod.fns.len())
+                var tf = new_fn("__calx_lib_cl_{ent.name}", tramp_ptys, orig_rty)
+                let tb = new_block(mut tf, String("entry"))
+                _ = emit_inst(mut tf, tb, IrOp.Param, IrType.Ptr, -1, -1, -1, 0, 0, 0.0, [])
+                var fargs: List<i32> = []
+                for pi in 0usize..orig_ptys.len() {
+                    fargs.push(emit_inst(mut tf, tb, IrOp.Param, orig_ptys[pi], -1, -1, -1, i64.wrap(pi + 1), 0, 0.0, []))
+                }
+                if match orig_rty { Void => true, _ => false } {
+                    emit_void(mut tf, tb, IrOp.Call, -1, -1, -1, i64(orig_idx), 0, fargs)
+                    emit_void(mut tf, tb, IrOp.Ret, -1, -1, -1, 0, 0, [])
+                } else {
+                    let rv = emit_inst(mut tf, tb, IrOp.Call, orig_rty, -1, -1, -1, i64(orig_idx), 0, 0.0, fargs)
+                    emit_void(mut tf, tb, IrOp.Ret, rv, -1, -1, 0, 0, [])
+                }
+                mod.fns.push(tf)
+                exports[ei].fn_idx = tramp_idx
+            }
+            if match target { Windows => true, Linux => false } and mod_uses_global_cell(mod) {
+                let rt_src = find_rt_dll_path_for_ir()
+                if is_file(win_long_path(rt_src.copy())) {
+                    let abs_out = make_abs_norm_path(output_in.copy())
+                    let ohash = hex64(hash_str_64(abs_out.copy()))
+                    let stem = path_basename(strip_file_ext(output_in.copy()))
+                    let priv_rt_name = "{stem}_{ohash[0..8]}_grt.dll"
+                    let out_dir = path.parent_dir(abs_out) ?? String(".")
+                    let priv_rt_abs = path.join(out_dir, priv_rt_name.copy()).replace("/", "\\")
+                    if not is_file(win_long_path(priv_rt_abs.copy())) {
+                        ensure_parent_dir(priv_rt_abs.copy())
+                        copy_file_bytes(rt_src, priv_rt_abs.copy())
+                    }
+                    if is_file(win_long_path(priv_rt_abs.copy())) {
+                        let env_key = "__CX_GL_{ohash}"
+                        let st_fi = emit_lib_state_fn(mut mod, env_key)
+                        patch_lib_priv_rt_dll(mut mod, priv_rt_abs.copy(), priv_rt_name.copy(), st_fi)
+                        patch_lib_on_load_buffering(mut mod)
+                        // Emit helper __calx_lib_global_hook(reason: i64) called AFTER init_off on ATTACH and BEFORE fini_off on DETACH!
+                        lib_custom_dm_fi = i32.wrap(mod.fns.len())
+                        var f_dm = new_fn(String("__calx_lib_global_hook"), [IrType.I64], IrType.Void)
+                        let b_dm = new_block(mut f_dm, String("entry"))
+                        let p_rsn = emit_inst(mut f_dm, b_dm, IrOp.Param, IrType.I64, -1, -1, -1, 0, 0, 0.0, [])
+                        let z_dm = emit_inst(mut f_dm, b_dm, IrOp.ConstInt, IrType.I64, -1, -1, -1, 0, 0, 0.0, [])
+                        let c1_dm = emit_inst(mut f_dm, b_dm, IrOp.ConstInt, IrType.I64, -1, -1, -1, 1, 0, 0.0, [])
+                        let is_att = emit_inst(mut f_dm, b_dm, IrOp.CmpNe, IrType.Bool, p_rsn, z_dm, -1, 0, 0, 0.0, [])
+                        let b_att = new_block(mut f_dm, String("dm.att"))
+                        let b_det = new_block(mut f_dm, String("dm.det"))
+                        let b_ret = new_block(mut f_dm, String("dm.ret"))
+                        emit_void(mut f_dm, b_dm, IrOp.CondBr, is_att, -1, -1, i64(b_att), i64(b_det), [])
+                        let fp_go = ir_dlsym_win(mut mod, mut f_dm, b_att, priv_rt_abs.copy(), String("cx_globals_opened"))
+                        let has_go = emit_inst(mut f_dm, b_att, IrOp.CmpNe, IrType.Bool, fp_go, z_dm, -1, 0, 0, 0.0, [])
+                        let b_go1 = new_block(mut f_dm, String("dm.go1"))
+                        emit_void(mut f_dm, b_att, IrOp.CondBr, has_go, -1, -1, i64(b_go1), i64(b_ret), [])
+                        emit_void(mut f_dm, b_go1, IrOp.CallIndirect, fp_go, -1, -1, 1, 0, [c1_dm])
+                        emit_void(mut f_dm, b_go1, IrOp.Br, -1, -1, -1, i64(b_ret), 0, [])
+                        let fp_gc = ir_dlsym_win(mut mod, mut f_dm, b_det, priv_rt_abs, String("cx_globals_closed"))
+                        let has_gc = emit_inst(mut f_dm, b_det, IrOp.CmpNe, IrType.Bool, fp_gc, z_dm, -1, 0, 0, 0.0, [])
+                        let b_gc1 = new_block(mut f_dm, String("dm.gc1"))
+                        let b_fl1 = new_block(mut f_dm, String("dm.fl1"))
+                        emit_void(mut f_dm, b_det, IrOp.CondBr, has_gc, -1, -1, i64(b_gc1), i64(b_ret), [])
+                        emit_void(mut f_dm, b_gc1, IrOp.CallIndirect, fp_gc, -1, -1, 1, 0, [c1_dm])
+                        let fp_fl = ir_dlsym_rt(mut mod, mut f_dm, b_gc1, String("cx_out_flush"))
+                        let has_fl = emit_inst(mut f_dm, b_gc1, IrOp.CmpNe, IrType.Bool, fp_fl, z_dm, -1, 0, 0, 0.0, [])
+                        emit_void(mut f_dm, b_gc1, IrOp.CondBr, has_fl, -1, -1, i64(b_fl1), i64(b_ret), [])
+                        emit_void(mut f_dm, b_fl1, IrOp.CallIndirect, fp_fl, -1, -1, 1, 0, [])
+                        emit_void(mut f_dm, b_fl1, IrOp.Br, -1, -1, -1, i64(b_ret), 0, [])
+                        emit_void(mut f_dm, b_ret, IrOp.Ret, -1, -1, -1, 0, 0, [])
+                        mod.fns.push(f_dm)
+                    }
+                }
+            }
+        }
+        var lib_img = compile_x64_lib(mut mod, target, exports, on_load_fn)
         let t3 = unsafe { Instant.now() }
         let (hdr_stem, hdr_path) = header_stem_and_path(output.copy())
         let bname = path_basename(output.copy())
@@ -2419,9 +2852,52 @@ fn compile_file_ex(
                     for ei in 0usize..lib_img.exports_names.len() {
                         pe_exps.push(PeExport { name: lib_img.exports_names[ei].copy(), code_off: lib_img.exports_offs[ei] })
                     }
-                    var dll_bytes = emit_pe64_dll(lib_img.img, bname.copy(), pe_exps, [], lib_img.dllmain_off)
+                    var eff_dm_off: i64 = lib_img.dllmain_off
+                    if lib_custom_dm_fi >= 0 and usize.wrap(lib_custom_dm_fi) < lib_img.img.fn_offs.len() {
+                        let hook_off = lib_img.img.fn_offs[usize.wrap(lib_custom_dm_fi)]
+                        let init_o = lib_img.init_off
+                        let fini_o = lib_img.fini_off
+                        while (lib_img.img.code.len() & 15) != 0 { lib_img.img.code.push(0xCCu8) }
+                        eff_dm_off = i64.wrap(lib_img.img.code.len())
+                        // push rbp; mov rbp, rsp; sub rsp, 32
+                        lib_img.img.code.push(0x55u8)
+                        lib_img.img.code.push(0x48u8); lib_img.img.code.push(0x89u8); lib_img.img.code.push(0xE5u8)
+                        lib_img.img.code.push(0x48u8); lib_img.img.code.push(0x83u8); lib_img.img.code.push(0xECu8); lib_img.img.code.push(0x20u8)
+                        // cmp edx, 1; jne chk_det (+17)
+                        lib_img.img.code.push(0x83u8); lib_img.img.code.push(0xFAu8); lib_img.img.code.push(0x01u8)
+                        lib_img.img.code.push(0x75u8); lib_img.img.code.push(0x11u8)
+                        // call init_off
+                        lib_img.img.code.push(0xE8u8)
+                        let r1 = i32.wrap(init_o - (i64.wrap(lib_img.img.code.len()) + 4))
+                        lib_img.img.code.push(u8.wrap(r1)); lib_img.img.code.push(u8.wrap(r1 >> 8)); lib_img.img.code.push(u8.wrap(r1 >> 16)); lib_img.img.code.push(u8.wrap(r1 >> 24))
+                        // mov ecx, 1; call hook_off
+                        lib_img.img.code.push(0xB9u8); lib_img.img.code.push(0x01u8); lib_img.img.code.push(0x00u8); lib_img.img.code.push(0x00u8); lib_img.img.code.push(0x00u8)
+                        lib_img.img.code.push(0xE8u8)
+                        let r2 = i32.wrap(hook_off - (i64.wrap(lib_img.img.code.len()) + 4))
+                        lib_img.img.code.push(u8.wrap(r2)); lib_img.img.code.push(u8.wrap(r2 >> 8)); lib_img.img.code.push(u8.wrap(r2 >> 16)); lib_img.img.code.push(u8.wrap(r2 >> 24))
+                        // jmp ret (+16)
+                        lib_img.img.code.push(0xEBu8); lib_img.img.code.push(0x10u8)
+                        // chk_det: test edx, edx; jne ret (+12)
+                        lib_img.img.code.push(0x85u8); lib_img.img.code.push(0xD2u8)
+                        lib_img.img.code.push(0x75u8); lib_img.img.code.push(0x0Cu8)
+                        // xor ecx, ecx; call hook_off; call fini_off
+                        lib_img.img.code.push(0x31u8); lib_img.img.code.push(0xC9u8)
+                        lib_img.img.code.push(0xE8u8)
+                        let r3 = i32.wrap(hook_off - (i64.wrap(lib_img.img.code.len()) + 4))
+                        lib_img.img.code.push(u8.wrap(r3)); lib_img.img.code.push(u8.wrap(r3 >> 8)); lib_img.img.code.push(u8.wrap(r3 >> 16)); lib_img.img.code.push(u8.wrap(r3 >> 24))
+                        lib_img.img.code.push(0xE8u8)
+                        let r4 = i32.wrap(fini_o - (i64.wrap(lib_img.img.code.len()) + 4))
+                        lib_img.img.code.push(u8.wrap(r4)); lib_img.img.code.push(u8.wrap(r4 >> 8)); lib_img.img.code.push(u8.wrap(r4 >> 16)); lib_img.img.code.push(u8.wrap(r4 >> 24))
+                        // ret: mov eax, 1; mov rsp, rbp; pop rbp; ret
+                        lib_img.img.code.push(0xB8u8); lib_img.img.code.push(0x01u8); lib_img.img.code.push(0x00u8); lib_img.img.code.push(0x00u8); lib_img.img.code.push(0x00u8)
+                        lib_img.img.code.push(0x48u8); lib_img.img.code.push(0x89u8); lib_img.img.code.push(0xECu8)
+                        lib_img.img.code.push(0x5Du8)
+                        lib_img.img.code.push(0xC3u8)
+                    }
+                    let (pd_b, pd_e, pd_u, pd_blob) = build_dll_pdata_blobs(lib_img.img.code.copy(), lib_img.img.fn_offs.copy(), lib_img.exports_offs.copy())
+                    var dll_bytes = emit_pe64_dll(lib_img.img, bname.copy(), pe_exps, [], eff_dm_off)
                     let plug_trust: i32 = if opts.is_plugin { if opts.allow_unsafe { 1 } else { 0 } } else { -1 }
-                    pe_add_windows_resources_inplace(mut dll_bytes, true, input_in.copy(), String(), plug_trust)
+                    pe_add_windows_resources_inplace(mut dll_bytes, true, input_in.copy(), String(), plug_trust, pd_b, pd_e, pd_u, pd_blob)
                     out_len = dll_bytes.len()
                     if let err(e) = write(output.copy(), dll_bytes) {
                         eprintln("calxc: writing `{output_in}`: {e}")
@@ -2507,7 +2983,7 @@ fn compile_file_ex(
     if in_stem_pe.ends_with(".calx") { in_stem_pe = in_stem_pe[0..in_stem_pe.len() - 5].copy() }
     let pe_pdb_name = "{in_stem_pe}.pdb"
     if match ct { WinX64 => true, _ => false } {
-        pe_add_windows_resources_inplace(mut bytes, false, input_in.copy(), pe_pdb_name.copy(), -1)
+        pe_add_windows_resources_inplace(mut bytes, false, input_in.copy(), pe_pdb_name.copy(), -1, [], [], [], [])
     }
     let t_em2 = if prof { unsafe { Instant.now() } } else { t3 }
     let out_len = bytes.len()
@@ -3386,7 +3862,137 @@ fn pe_align_u32(v: u32, a: u32) -> u32 {
     return ((v + a - 1u32) / a) * a
 }
 
-fn pe_add_windows_resources_inplace(pe: mut List<u8>, is_dll: bool, input_path: String, pdb_name: String, plugin_trusted: i32) {
+fn build_dll_pdata_blobs(code: List<u8>, fn_offs: List<i64>, exp_offs: List<i64>) -> (List<u32>, List<u32>, List<u32>, List<u8>) {
+    var starts: List<i64> = []
+    var seen = Set<i64>()
+    for i in 0usize..fn_offs.len() {
+        let o = fn_offs[i]
+        if o >= 0 and usize.wrap(o) < code.len() and not seen.contains(o) {
+            seen.insert(o)
+            starts.push(o)
+        }
+    }
+    for i in 0usize..exp_offs.len() {
+        let o = exp_offs[i]
+        if o >= 0 and usize.wrap(o) < code.len() and not seen.contains(o) {
+            seen.insert(o)
+            starts.push(o)
+        }
+    }
+    // Sort starts ascending
+    for i in 1usize..starts.len() {
+        let kv = starts[i]
+        var j = i
+        while j > 0 and starts[j - 1] > kv {
+            starts[j] = starts[j - 1]
+            j -= 1
+        }
+        starts[j] = kv
+    }
+    var begins: List<u32> = []
+    var ends: List<u32> = []
+    var uoffs: List<u32> = []
+    var ublob: List<u8> = []
+    for i in 0usize..starts.len() {
+        let fb = starts[i]
+        let fe = if i + 1 < starts.len() { starts[i + 1] } else { i64.wrap(code.len()) }
+        if fe <= fb { continue }
+        var p = usize.wrap(fb)
+        let end = usize.wrap(fe)
+        var push_offs: List<u8> = []
+        var push_regs: List<u8> = []
+        while p < end {
+            let b = code[p]
+            if b == 0x53u8 { p += 1; push_offs.push(u8.wrap(p - usize.wrap(fb))); push_regs.push(3u8) }
+            else if b == 0x56u8 { p += 1; push_offs.push(u8.wrap(p - usize.wrap(fb))); push_regs.push(6u8) }
+            else if b == 0x57u8 { p += 1; push_offs.push(u8.wrap(p - usize.wrap(fb))); push_regs.push(7u8) }
+            else if b == 0x41u8 and p + 1 < end {
+                let b2 = code[p + 1]
+                if b2 == 0x54u8 { p += 2; push_offs.push(u8.wrap(p - usize.wrap(fb))); push_regs.push(12u8) }
+                else if b2 == 0x55u8 { p += 2; push_offs.push(u8.wrap(p - usize.wrap(fb))); push_regs.push(13u8) }
+                else if b2 == 0x56u8 { p += 2; push_offs.push(u8.wrap(p - usize.wrap(fb))); push_regs.push(14u8) }
+                else if b2 == 0x57u8 { p += 2; push_offs.push(u8.wrap(p - usize.wrap(fb))); push_regs.push(15u8) }
+                else { break }
+            } else { break }
+        }
+        var has_rbp = false
+        var rbp_end: u8 = 0u8
+        if p + 4 <= end and code[p] == 0x55u8 and code[p + 1] == 0x48u8 and code[p + 2] == 0x89u8 and code[p + 3] == 0xE5u8 {
+            has_rbp = true
+            rbp_end = u8.wrap(p + 1 - usize.wrap(fb))
+            p += 4
+        }
+        var alloc_sz: u32 = 0u32
+        var alloc_end: u8 = 0u8
+        if p + 4 <= end and code[p] == 0x48u8 and code[p + 1] == 0x83u8 and code[p + 2] == 0xECu8 and code[p + 3] < 0x80u8 {
+            alloc_sz = u32(code[p + 3])
+            p += 4
+            alloc_end = u8.wrap(p - usize.wrap(fb))
+        } else if p + 7 <= end and code[p] == 0x48u8 and code[p + 1] == 0x81u8 and code[p + 2] == 0xECu8 {
+            alloc_sz = u32(code[p + 3]) | (u32(code[p + 4]) << 8) | (u32(code[p + 5]) << 16) | (u32(code[p + 6]) << 24)
+            p += 7
+            alloc_end = u8.wrap(p - usize.wrap(fb))
+        }
+        let prolog_len = p - usize.wrap(fb)
+        if prolog_len == 0 or prolog_len > 255 { continue }
+        var codes: List<u8> = []
+        if alloc_sz >= 8u32 and (alloc_sz & 7u32) == 0u32 {
+            if alloc_sz <= 128u32 {
+                let opi = (alloc_sz - 8u32) / 8u32
+                codes.push(alloc_end)
+                codes.push(u8.wrap((opi << 4) | 2u32))
+            } else if alloc_sz <= 524280u32 {
+                let q = alloc_sz / 8u32
+                codes.push(alloc_end)
+                codes.push(0x01u8)
+                codes.push(u8.wrap(q & 0xFFu32))
+                codes.push(u8.wrap((q >> 8) & 0xFFu32))
+            } else {
+                codes.push(alloc_end)
+                codes.push(0x11u8)
+                codes.push(u8.wrap(alloc_sz & 0xFFu32))
+                codes.push(u8.wrap((alloc_sz >> 8) & 0xFFu32))
+                codes.push(u8.wrap((alloc_sz >> 16) & 0xFFu32))
+                codes.push(u8.wrap((alloc_sz >> 24) & 0xFFu32))
+            }
+        }
+        if has_rbp {
+            codes.push(rbp_end)
+            codes.push(0x50u8)
+        }
+        var pi = push_regs.len()
+        while pi > 0 {
+            pi -= 1
+            codes.push(push_offs[pi])
+            codes.push(u8.wrap(u32(push_regs[pi]) << 4))
+        }
+        if codes.len() == 0 { continue }
+        while (ublob.len() & 3) != 0 { ublob.push(0u8) }
+        begins.push(u32.wrap(fb))
+        ends.push(u32.wrap(fe))
+        uoffs.push(u32.wrap(ublob.len()))
+        let n_slots = u8.wrap(codes.len() / 2)
+        ublob.push(0x01u8)
+        ublob.push(u8.wrap(prolog_len))
+        ublob.push(n_slots)
+        ublob.push(0x00u8)
+        for ci in 0usize..codes.len() { ublob.push(codes[ci]) }
+        while (ublob.len() & 3) != 0 { ublob.push(0u8) }
+    }
+    return (begins, ends, uoffs, ublob)
+}
+
+fn pe_add_windows_resources_inplace(
+    pe: mut List<u8>,
+    is_dll: bool,
+    input_path: String,
+    pdb_name: String,
+    plugin_trusted: i32,
+    pd_begins: List<u32>,
+    pd_ends: List<u32>,
+    pd_uoffs: List<u32>,
+    pd_ublob: List<u8>,
+) {
     if pe.len() < 0x200 { return }
     let pe_off = usize(u32(pe[0x3C]) | (u32(pe[0x3D]) << 8) | (u32(pe[0x3E]) << 16) | (u32(pe[0x3F]) << 24))
     if pe_off + 264 > pe.len() { return }
@@ -3476,6 +4082,24 @@ fn pe_add_windows_resources_inplace(pe: mut List<u8>, is_dll: bool, input_path: 
         rsrc.push(0u8)
     }
 
+    // For Windows DLLs without an existing .pdata Exception Directory, embed exact per-function
+    // RSP-based RUNTIME_FUNCTION[] + UNWIND_INFO inside .rsrc and point DataDirectory[3] at it
+    // so MSVC longjmp/RtlUnwindEx unwinds cleanly through plugin/DLL frames!
+    var has_pdata = false
+    var pdata_off: usize = 0
+    var uinfo_off: usize = 0
+    let cur_exc_rva = if opt_off + 144 <= pe.len() {
+        u32(pe[opt_off + 136]) | (u32(pe[opt_off + 137]) << 8) | (u32(pe[opt_off + 138]) << 16) | (u32(pe[opt_off + 139]) << 24)
+    } else { 1u32 }
+    if is_dll and n_sec >= 1 and cur_exc_rva == 0u32 and pd_begins.len() > 0 {
+        while (rsrc.len() & 3) != 0 { rsrc.push(0u8) }
+        pdata_off = rsrc.len()
+        has_pdata = true
+        for _ in 0usize..(pd_begins.len() * 12) { rsrc.push(0u8) }
+        uinfo_off = rsrc.len()
+        for bi in 0usize..pd_ublob.len() { rsrc.push(pd_ublob[bi]) }
+    }
+
     // Pad PE file to 0x200 boundary before appending .rsrc
     let rsrc_vsize = u32.wrap(rsrc.len())
     let rsrc_raw_sz = pe_align_u32(rsrc_vsize, 0x200u32)
@@ -3484,6 +4108,26 @@ fn pe_add_windows_resources_inplace(pe: mut List<u8>, is_dll: bool, input_path: 
     let so = opt_off + 56
     let rsrc_rva = u32(pe[so]) | (u32(pe[so + 1]) << 8) | (u32(pe[so + 2]) << 16) | (u32(pe[so + 3]) << 24)
     let new_img_sz = rsrc_rva + pe_align_u32(rsrc_vsize, 0x1000u32)
+
+    if has_pdata {
+        let text_rva = u32(pe[table_off + 12]) | (u32(pe[table_off + 13]) << 8) | (u32(pe[table_off + 14]) << 16) | (u32(pe[table_off + 15]) << 24)
+        let pdata_rva = rsrc_rva + u32.wrap(pdata_off)
+        let uinfo_rva = rsrc_rva + u32.wrap(uinfo_off)
+        for pi in 0usize..pd_begins.len() {
+            let at = pdata_off + pi * 12
+            let ba = text_rva + pd_begins[pi]
+            let ea = text_rva + pd_ends[pi]
+            let ua = uinfo_rva + pd_uoffs[pi]
+            rsrc[at + 0] = u8.wrap(ba); rsrc[at + 1] = u8.wrap(ba >> 8); rsrc[at + 2] = u8.wrap(ba >> 16); rsrc[at + 3] = u8.wrap(ba >> 24)
+            rsrc[at + 4] = u8.wrap(ea); rsrc[at + 5] = u8.wrap(ea >> 8); rsrc[at + 6] = u8.wrap(ea >> 16); rsrc[at + 7] = u8.wrap(ea >> 24)
+            rsrc[at + 8] = u8.wrap(ua); rsrc[at + 9] = u8.wrap(ua >> 8); rsrc[at + 10] = u8.wrap(ua >> 16); rsrc[at + 11] = u8.wrap(ua >> 24)
+        }
+        let pd_sz = u32.wrap(pd_begins.len() * 12)
+        if opt_off + 144 <= pe.len() {
+            pe[opt_off + 136] = u8.wrap(pdata_rva); pe[opt_off + 137] = u8.wrap(pdata_rva >> 8); pe[opt_off + 138] = u8.wrap(pdata_rva >> 16); pe[opt_off + 139] = u8.wrap(pdata_rva >> 24)
+            pe[opt_off + 140] = u8.wrap(pd_sz); pe[opt_off + 141] = u8.wrap(pd_sz >> 8); pe[opt_off + 142] = u8.wrap(pd_sz >> 16); pe[opt_off + 143] = u8.wrap(pd_sz >> 24)
+        }
+    }
 
     // Write .rsrc section header
     let sec_at = table_off + n_sec * 40
@@ -4110,66 +4754,6 @@ fn patch_lib_div_locs(m: mut IrModule, src: String) {
     }
 }
 
-fn patch_lib_rethrow_context(m: mut IrModule) {
-    let rethrow_fi = find_ir_fn_by_name(m, String("__calx_iso_rethrow"))
-    let frames_fi = find_ir_fn_by_name(m, String("std.panic::frames"))
-    if rethrow_fi < 0 or frames_fi < 0 { return }
-    if m.fns[usize.wrap(rethrow_fi)].blocks.len() < 2 { return }
-    if m.fns[usize.wrap(frames_fi)].blocks.len() == 0 { return }
-
-    let app_fi = i32.wrap(m.fns.len())
-    var f = new_fn(String("__calx_lib_append_outer_ctx"), [IrType.Ptr], IrType.Void)
-    let entry = new_block(mut f, String("entry"))
-    let pobj = emit_inst(mut f, entry, IrOp.Param, IrType.Ptr, -1, -1, -1, 0, 0, 0.0, [])
-    let z0 = emit_inst(mut f, entry, IrOp.ConstInt, IrType.I64, -1, -1, -1, 0, 0, 0.0, [])
-    let c1 = emit_inst(mut f, entry, IrOp.ConstInt, IrType.I64, -1, -1, -1, 1, 0, 0.0, [])
-    let c4 = emit_inst(mut f, entry, IrOp.ConstInt, IrType.I64, -1, -1, -1, 4, 0, 0.0, [])
-    let outer = emit_inst(mut f, entry, IrOp.Call, IrType.List, -1, -1, -1, i64(frames_fi), 0, 0.0, [z0])
-    let olen = emit_inst(mut f, entry, IrOp.ListLen, IrType.I64, outer, -1, -1, 0, 0, 0.0, [])
-    let cur = emit_inst(mut f, entry, IrOp.ListGetUnchecked, IrType.List, pobj, c4, -1, 0, 0, 0.0, [])
-    let i_sl = emit_inst(mut f, entry, IrOp.Alloca, IrType.Ptr, -1, -1, -1, 8, 0, 0.0, [])
-    emit_void(mut f, entry, IrOp.Store, i_sl, z0, -1, 0, 0, [])
-    let b_c = new_block(mut f, String("ao.c"))
-    let b_b = new_block(mut f, String("ao.b"))
-    let b_d = new_block(mut f, String("ao.d"))
-    emit_void(mut f, entry, IrOp.Br, -1, -1, -1, i64(b_c), 0, [])
-    let iv = emit_inst(mut f, b_c, IrOp.Load, IrType.I64, i_sl, -1, -1, 0, 0, 0.0, [])
-    let ilt = emit_inst(mut f, b_c, IrOp.CmpLt, IrType.Bool, iv, olen, -1, 0, 0, 0.0, [])
-    emit_void(mut f, b_c, IrOp.CondBr, ilt, -1, -1, i64(b_b), i64(b_d), [])
-    let it = emit_inst(mut f, b_b, IrOp.ListGetUnchecked, IrType.Ptr, outer, iv, -1, 0, 0, 0.0, [])
-    emit_void(mut f, b_b, IrOp.ListPush, cur, it, -1, 0, 0, [])
-    let ni = emit_inst(mut f, b_b, IrOp.Add, IrType.I64, iv, c1, -1, 0, 0, 0.0, [])
-    emit_void(mut f, b_b, IrOp.Store, i_sl, ni, -1, 0, 0, [])
-    emit_void(mut f, b_b, IrOp.Br, -1, -1, -1, i64(b_c), 0, [])
-    emit_void(mut f, b_d, IrOp.Ret, -1, -1, -1, 0, 0, [])
-    m.fns.push(f)
-
-    // Prepend Call(app_fi, [param 0]) to bb1 of __calx_iso_rethrow
-    let rfu = usize.wrap(rethrow_fi)
-    var p0_id: i32 = 0
-    for ii in 0usize..m.fns[rfu].insts.len() {
-        if match m.fns[rfu].insts[ii].op { Param => m.fns[rfu].insts[ii].imm == 0, _ => false } {
-            p0_id = m.fns[rfu].insts[ii].id
-            break
-        }
-    }
-    let cid = m.fns[rfu].next_val
-    m.fns[rfu].next_val = cid + 1
-    m.fns[rfu].insts.push(IrInst {
-        id: cid,
-        op: IrOp.Call,
-        a: -1,
-        b: -1,
-        c_ty: ir_pack_ctd(-1, IrType.Void),
-        imm: i64(app_fi),
-        imm2: 0,
-        args: [p0_id],
-    })
-    let old_b1 = m.fns[rfu].blocks[1].insts.copy()
-    var new_b1: List<i32> = [cid]
-    for oi in 0usize..old_b1.len() { new_b1.push(old_b1[oi]) }
-    m.fns[rfu].blocks[1].insts = new_b1
-}
 
 fn patch_lib_threads_and_queues(m: mut IrModule, st_fi: i32, tget_fi: i32, rp_fi: i32) {
     // 1. __calx_lib_is_stopping() -> Bool
@@ -4687,12 +5271,85 @@ fn patch_lib_wrap_exports(m: mut IrModule, exports: mut List<ExportEntry>, on_pa
         let pr_sl = emit_inst(mut wf, b_wrap, IrOp.Alloca, IrType.Ptr, -1, -1, -1, 8, 0, 0.0, [])
         let td_sl = emit_inst(mut wf, b_wrap, IrOp.Alloca, IrType.Ptr, -1, -1, -1, 8, 0, 0.0, [])
         let ctx_sl = emit_inst(mut wf, b_wrap, IrOp.Alloca, IrType.Ptr, -1, -1, -1, 8, 0, 0.0, [])
-        emit_void(mut wf, b_wrap, IrOp.Store, ctx_sl, z0, -1, 0, 0, [])
-        let fp_cc0 = ir_dlsym_rt(mut m, mut wf, b_wrap, String("cx_panic_context_count"))
-        let has_cc0 = emit_inst(mut wf, b_wrap, IrOp.CmpNe, IrType.Bool, fp_cc0, z0, -1, 0, 0, 0.0, [])
+        var bh_sl: i32 = -1
+        var cb_sl: i32 = -1
+        var of_sl: i32 = -1
+        var ofg_sl: i32 = -1
+        var osf_sl: i32 = -1
+        var ooof_sl: i32 = -1
+        var cf_sl: i32 = -1
+        var ccat_sl: i32 = -1
+        var b_pre = b_wrap
+        if is_plugin {
+            bh_sl = emit_inst(mut wf, b_wrap, IrOp.Alloca, IrType.Ptr, -1, -1, -1, 8, 0, 0.0, [])
+            cb_sl = emit_inst(mut wf, b_wrap, IrOp.Alloca, IrType.Ptr, -1, -1, -1, 8, 0, 0.0, [])
+            of_sl = emit_inst(mut wf, b_wrap, IrOp.Alloca, IrType.Ptr, -1, -1, -1, 8, 0, 0.0, [])
+            ofg_sl = emit_inst(mut wf, b_wrap, IrOp.Alloca, IrType.Ptr, -1, -1, -1, 8, 0, 0.0, [])
+            osf_sl = emit_inst(mut wf, b_wrap, IrOp.Alloca, IrType.Ptr, -1, -1, -1, 8, 0, 0.0, [])
+            ooof_sl = emit_inst(mut wf, b_wrap, IrOp.Alloca, IrType.Ptr, -1, -1, -1, 8, 0, 0.0, [])
+            cf_sl = emit_inst(mut wf, b_wrap, IrOp.Alloca, IrType.Ptr, -1, -1, -1, 8, 0, 0.0, [])
+            ccat_sl = emit_inst(mut wf, b_wrap, IrOp.Alloca, IrType.Ptr, -1, -1, -1, 8, 0, 0.0, [])
+            let bh_raw = emit_inst(mut wf, b_wrap, IrOp.Load, IrType.Ptr, st, -1, -1, 88, 0, 0.0, [])
+            emit_void(mut wf, b_wrap, IrOp.Store, bh_sl, z0, -1, 0, 0, [])
+            emit_void(mut wf, b_wrap, IrOp.Store, cb_sl, z0, -1, 0, 0, [])
+            emit_void(mut wf, b_wrap, IrOp.Store, cf_sl, z0, -1, 0, 0, [])
+            emit_void(mut wf, b_wrap, IrOp.Store, ccat_sl, z0, -1, 0, 0, [])
+            let sv_f = emit_inst(mut wf, b_wrap, IrOp.Load, IrType.I64, tls, -1, -1, 8, 0, 0.0, [])
+            let sv_fg = emit_inst(mut wf, b_wrap, IrOp.Load, IrType.I64, tls, -1, -1, 16, 0, 0.0, [])
+            let sv_sf = emit_inst(mut wf, b_wrap, IrOp.Load, IrType.I64, tls, -1, -1, 56, 0, 0.0, [])
+            let sv_oof = emit_inst(mut wf, b_wrap, IrOp.Load, IrType.I64, tls, -1, -1, 80, 0, 0.0, [])
+            emit_void(mut wf, b_wrap, IrOp.Store, of_sl, sv_f, -1, 0, 0, [])
+            emit_void(mut wf, b_wrap, IrOp.Store, ofg_sl, sv_fg, -1, 0, 0, [])
+            emit_void(mut wf, b_wrap, IrOp.Store, osf_sl, sv_sf, -1, 0, 0, [])
+            emit_void(mut wf, b_wrap, IrOp.Store, ooof_sl, sv_oof, -1, 0, 0, [])
+            let has_bh0 = emit_inst(mut wf, b_wrap, IrOp.CmpNe, IrType.Bool, bh_raw, z0, -1, 0, 0, 0.0, [])
+            let b_ch_chk = new_block(mut wf, String("w.chchk"))
+            let b_ch_ent = new_block(mut wf, String("w.chent"))
+            let b_ch_unb = new_block(mut wf, String("w.chunb"))
+            let b_ch_dn = new_block(mut wf, String("w.chdn"))
+            emit_void(mut wf, b_wrap, IrOp.CondBr, has_bh0, -1, -1, i64(b_ch_chk), i64(b_ch_unb), [])
+            // Distinguish raw C host (heap_alloc == NULL at offset 24) from Calx host_rt (heap_alloc != NULL).
+            // Calx host_rt manages fuel/isolate itself; only raw C hosts use our enter/spend/catching path here.
+            let h_alloc_f = emit_inst(mut wf, b_ch_chk, IrOp.Load, IrType.Ptr, bh_raw, -1, -1, 24, 0, 0.0, [])
+            let is_c_host = emit_inst(mut wf, b_ch_chk, IrOp.CmpEq, IrType.Bool, h_alloc_f, z0, -1, 0, 0, 0.0, [])
+            emit_void(mut wf, b_ch_chk, IrOp.CondBr, is_c_host, -1, -1, i64(b_ch_ent), i64(b_ch_dn), [])
+            // Bound C host: call enter(&call) and load fuel/stack_floor/catching
+            emit_void(mut wf, b_ch_ent, IrOp.Store, bh_sl, bh_raw, -1, 0, 0, [])
+            let c64_ch = emit_inst(mut wf, b_ch_ent, IrOp.ConstInt, IrType.I64, -1, -1, -1, 64, 0, 0.0, [])
+            let cb_p = emit_inst(mut wf, b_ch_ent, IrOp.HeapAlloc, IrType.Ptr, c64_ch, -1, -1, 0, 0, 0.0, [])
+            for zi in 0..8 {
+                emit_void(mut wf, b_ch_ent, IrOp.Store, cb_p, z0, -1, i64(zi * 8), 0, [])
+            }
+            emit_void(mut wf, b_ch_ent, IrOp.Store, cb_sl, cb_p, -1, 0, 0, [])
+            let ent_f = emit_inst(mut wf, b_ch_ent, IrOp.Load, IrType.Ptr, bh_raw, -1, -1, 8, 0, 0.0, [])
+            emit_void(mut wf, b_ch_ent, IrOp.CallIndirect, ent_f, -1, -1, 1, 0, [cb_p])
+            let c_fl = emit_inst(mut wf, b_ch_ent, IrOp.Load, IrType.I64, cb_p, -1, -1, 0, 0, 0.0, [])
+            let c_fg = emit_inst(mut wf, b_ch_ent, IrOp.Load, IrType.I64, cb_p, -1, -1, 8, 0, 0.0, [])
+            let c_sf = emit_inst(mut wf, b_ch_ent, IrOp.Load, IrType.I64, cb_p, -1, -1, 16, 0, 0.0, [])
+            let c49_ch = emit_inst(mut wf, b_ch_ent, IrOp.ConstInt, IrType.I64, -1, -1, -1, 49, 0, 0.0, [])
+            let c_ct = emit_inst(mut wf, b_ch_ent, IrOp.MemLoad, IrType.I64, cb_p, c49_ch, -1, 1, 0, 0.0, [])
+            emit_void(mut wf, b_ch_ent, IrOp.Store, cf_sl, c_fl, -1, 0, 0, [])
+            emit_void(mut wf, b_ch_ent, IrOp.Store, ccat_sl, c_ct, -1, 0, 0, [])
+            emit_void(mut wf, b_ch_ent, IrOp.Store, tls, c_fl, -1, 8, 0, [])
+            emit_void(mut wf, b_ch_ent, IrOp.Store, tls, c_fg, -1, 16, 0, [])
+            emit_void(mut wf, b_ch_ent, IrOp.Store, tls, c_sf, -1, 56, 0, [])
+            emit_void(mut wf, b_ch_ent, IrOp.Store, tls, z0, -1, 80, 0, [])
+            emit_void(mut wf, b_ch_ent, IrOp.Br, -1, -1, -1, i64(b_ch_dn), 0, [])
+            // Unbound plugin: disable fuel budget
+            let cmax_u = emit_inst(mut wf, b_ch_unb, IrOp.ConstInt, IrType.I64, -1, -1, -1, 9223372036854775807, 0, 0.0, [])
+            let cm1_u = emit_inst(mut wf, b_ch_unb, IrOp.ConstInt, IrType.I64, -1, -1, -1, -1, 0, 0.0, [])
+            emit_void(mut wf, b_ch_unb, IrOp.Store, tls, cmax_u, -1, 8, 0, [])
+            emit_void(mut wf, b_ch_unb, IrOp.Store, tls, cm1_u, -1, 16, 0, [])
+            emit_void(mut wf, b_ch_unb, IrOp.Store, tls, z0, -1, 80, 0, [])
+            emit_void(mut wf, b_ch_unb, IrOp.Br, -1, -1, -1, i64(b_ch_dn), 0, [])
+            b_pre = b_ch_dn
+        }
+        emit_void(mut wf, b_pre, IrOp.Store, ctx_sl, z0, -1, 0, 0, [])
+        let fp_cc0 = ir_dlsym_rt(mut m, mut wf, b_pre, String("cx_panic_context_count"))
+        let has_cc0 = emit_inst(mut wf, b_pre, IrOp.CmpNe, IrType.Bool, fp_cc0, z0, -1, 0, 0, 0.0, [])
         let b_cc0 = new_block(mut wf, String("w.cc0"))
         let b_cc1 = new_block(mut wf, String("w.cc1"))
-        emit_void(mut wf, b_wrap, IrOp.CondBr, has_cc0, -1, -1, i64(b_cc0), i64(b_cc1), [])
+        emit_void(mut wf, b_pre, IrOp.CondBr, has_cc0, -1, -1, i64(b_cc0), i64(b_cc1), [])
         let sc0 = emit_inst(mut wf, b_cc0, IrOp.CallIndirect, IrType.I64, fp_cc0, -1, -1, 1, 0, 0.0, [z0])
         emit_void(mut wf, b_cc0, IrOp.Store, ctx_sl, sc0, -1, 0, 0, [])
         emit_void(mut wf, b_cc0, IrOp.Br, -1, -1, -1, i64(b_cc1), 0, [])
@@ -4744,7 +5401,51 @@ fn patch_lib_wrap_exports(m: mut IrModule, exports: mut List<ExportEntry>, on_pa
         let f528_1 = emit_inst(mut wf, b_go, IrOp.ConstInt, IrType.I64, -1, -1, -1, 528, 0, 0.0, [])
         emit_void(mut wf, b_go, IrOp.Free, fr1, f64_1, -1, 0, 0, [])
         emit_void(mut wf, b_go, IrOp.Free, jb1, f528_1, -1, 0, 0, [])
-        emit_void(mut wf, b_go, IrOp.Ret, res_v, -1, -1, 0, 0, [])
+        if is_plugin {
+            let res_sl = if match orig_rty { Void => true, _ => false } { -1 } else {
+                let rs = emit_inst(mut wf, b_go, IrOp.Alloca, IrType.Ptr, -1, -1, -1, 8, 0, 0.0, [])
+                emit_void(mut wf, b_go, IrOp.Store, rs, res_v, -1, 0, 0, [])
+                rs
+            }
+            let rem_g = emit_inst(mut wf, b_go, IrOp.Load, IrType.I64, tl1, -1, -1, 8, 0, 0.0, [])
+            let rf_g = emit_inst(mut wf, b_go, IrOp.Load, IrType.I64, of_sl, -1, -1, 0, 0, 0.0, [])
+            let rfg_g = emit_inst(mut wf, b_go, IrOp.Load, IrType.I64, ofg_sl, -1, -1, 0, 0, 0.0, [])
+            let rsf_g = emit_inst(mut wf, b_go, IrOp.Load, IrType.I64, osf_sl, -1, -1, 0, 0, 0.0, [])
+            let roof_g = emit_inst(mut wf, b_go, IrOp.Load, IrType.I64, ooof_sl, -1, -1, 0, 0, 0.0, [])
+            emit_void(mut wf, b_go, IrOp.Store, tl1, rf_g, -1, 8, 0, [])
+            emit_void(mut wf, b_go, IrOp.Store, tl1, rfg_g, -1, 16, 0, [])
+            emit_void(mut wf, b_go, IrOp.Store, tl1, rsf_g, -1, 56, 0, [])
+            emit_void(mut wf, b_go, IrOp.Store, tl1, roof_g, -1, 80, 0, [])
+            let bh_g = emit_inst(mut wf, b_go, IrOp.Load, IrType.Ptr, bh_sl, -1, -1, 0, 0, 0.0, [])
+            let has_bhg = emit_inst(mut wf, b_go, IrOp.CmpNe, IrType.Bool, bh_g, z0, -1, 0, 0, 0.0, [])
+            let b_spg = new_block(mut wf, String("w.spg"))
+            let b_spg_c = new_block(mut wf, String("w.spgc"))
+            let b_spg_d = new_block(mut wf, String("w.spgd"))
+            emit_void(mut wf, b_go, IrOp.CondBr, has_bhg, -1, -1, i64(b_spg), i64(b_spg_d), [])
+            let cf_g = emit_inst(mut wf, b_spg, IrOp.Load, IrType.I64, cf_sl, -1, -1, 0, 0, 0.0, [])
+            let r_pos = emit_inst(mut wf, b_spg, IrOp.CmpGt, IrType.Bool, rem_g, z0, -1, 0, 0, 0.0, [])
+            let rem_sl_g = emit_inst(mut wf, b_spg, IrOp.Alloca, IrType.Ptr, -1, -1, -1, 8, 0, 0.0, [])
+            emit_void(mut wf, b_spg, IrOp.Store, rem_sl_g, z0, -1, 0, 0, [])
+            let b_spg_p = new_block(mut wf, String("w.spgp"))
+            emit_void(mut wf, b_spg, IrOp.CondBr, r_pos, -1, -1, i64(b_spg_p), i64(b_spg_c), [])
+            emit_void(mut wf, b_spg_p, IrOp.Store, rem_sl_g, rem_g, -1, 0, 0, [])
+            emit_void(mut wf, b_spg_p, IrOp.Br, -1, -1, -1, i64(b_spg_c), 0, [])
+            let rem_cl = emit_inst(mut wf, b_spg_c, IrOp.Load, IrType.I64, rem_sl_g, -1, -1, 0, 0, 0.0, [])
+            let spent_g = emit_inst(mut wf, b_spg_c, IrOp.Sub, IrType.I64, cf_g, rem_cl, -1, 0, 0, 0.0, [])
+            let sp_fn = emit_inst(mut wf, b_spg_c, IrOp.Load, IrType.Ptr, bh_g, -1, -1, 16, 0, 0.0, [])
+            emit_void(mut wf, b_spg_c, IrOp.CallIndirect, sp_fn, -1, -1, 1, 0, [spent_g])
+            let cb_g = emit_inst(mut wf, b_spg_c, IrOp.Load, IrType.Ptr, cb_sl, -1, -1, 0, 0, 0.0, [])
+            emit_void(mut wf, b_spg_c, IrOp.Free, cb_g, f64_1, -1, 0, 0, [])
+            emit_void(mut wf, b_spg_c, IrOp.Br, -1, -1, -1, i64(b_spg_d), 0, [])
+            if res_sl < 0 {
+                emit_void(mut wf, b_spg_d, IrOp.Ret, -1, -1, -1, 0, 0, [])
+            } else {
+                let rv_out = emit_inst(mut wf, b_spg_d, IrOp.Load, orig_rty, res_sl, -1, -1, 0, 0, 0.0, [])
+                emit_void(mut wf, b_spg_d, IrOp.Ret, rv_out, -1, -1, 0, 0, [])
+            }
+        } else {
+            emit_void(mut wf, b_go, IrOp.Ret, res_v, -1, -1, 0, 0, [])
+        }
 
         let tl2 = emit_inst(mut wf, b_pan, IrOp.Load, IrType.Ptr, tls_sl, -1, -1, 0, 0, 0.0, [])
         let pr2 = emit_inst(mut wf, b_pan, IrOp.Load, IrType.Ptr, pr_sl, -1, -1, 0, 0, 0.0, [])
@@ -4754,18 +5455,107 @@ fn patch_lib_wrap_exports(m: mut IrModule, exports: mut List<ExportEntry>, on_pa
         let st2 = emit_inst(mut wf, b_pan, IrOp.Load, IrType.Ptr, st_sl, -1, -1, 0, 0, 0.0, [])
         let fr2 = emit_inst(mut wf, b_pan, IrOp.Load, IrType.Ptr, fr_sl, -1, -1, 0, 0, 0.0, [])
         let jb2 = emit_inst(mut wf, b_pan, IrOp.Load, IrType.Ptr, jb_sl, -1, -1, 0, 0, 0.0, [])
-        let fn_nm = emit_inst(mut wf, b_pan, IrOp.ConstStr, IrType.Str, -1, -1, -1, i64(intern_str(mut m, ent.name.copy())), 0, 0.0, [])
-        emit_void(mut wf, b_pan, IrOp.Call, -1, -1, -1, i64(rp_fi), 0, [st2, fr2, fn_nm])
+        var b_pan_rp = b_pan
+        if is_plugin {
+            let rem_p = emit_inst(mut wf, b_pan, IrOp.Load, IrType.I64, tl2, -1, -1, 8, 0, 0.0, [])
+            let oof_p = emit_inst(mut wf, b_pan, IrOp.Load, IrType.I64, tl2, -1, -1, 80, 0, 0.0, [])
+            let rf_p = emit_inst(mut wf, b_pan, IrOp.Load, IrType.I64, of_sl, -1, -1, 0, 0, 0.0, [])
+            let rfg_p = emit_inst(mut wf, b_pan, IrOp.Load, IrType.I64, ofg_sl, -1, -1, 0, 0, 0.0, [])
+            let rsf_p = emit_inst(mut wf, b_pan, IrOp.Load, IrType.I64, osf_sl, -1, -1, 0, 0, 0.0, [])
+            let roof_p = emit_inst(mut wf, b_pan, IrOp.Load, IrType.I64, ooof_sl, -1, -1, 0, 0, 0.0, [])
+            emit_void(mut wf, b_pan, IrOp.Store, tl2, rf_p, -1, 8, 0, [])
+            emit_void(mut wf, b_pan, IrOp.Store, tl2, rfg_p, -1, 16, 0, [])
+            emit_void(mut wf, b_pan, IrOp.Store, tl2, rsf_p, -1, 56, 0, [])
+            emit_void(mut wf, b_pan, IrOp.Store, tl2, roof_p, -1, 80, 0, [])
+            let bh_p = emit_inst(mut wf, b_pan, IrOp.Load, IrType.Ptr, bh_sl, -1, -1, 0, 0, 0.0, [])
+            let has_bhp = emit_inst(mut wf, b_pan, IrOp.CmpNe, IrType.Bool, bh_p, z0, -1, 0, 0, 0.0, [])
+            let b_spp = new_block(mut wf, String("w.spp"))
+            let b_spp_p = new_block(mut wf, String("w.sppp"))
+            let b_spp_c = new_block(mut wf, String("w.sppc"))
+            let b_cat = new_block(mut wf, String("w.cat"))
+            let b_cat_f = new_block(mut wf, String("w.catf"))
+            let b_cat_t = new_block(mut wf, String("w.catt"))
+            let b_cat_r = new_block(mut wf, String("w.catr"))
+            let b_rp_go = new_block(mut wf, String("w.rpgo"))
+            emit_void(mut wf, b_pan, IrOp.CondBr, has_bhp, -1, -1, i64(b_spp), i64(b_rp_go), [])
+            let cf_p = emit_inst(mut wf, b_spp, IrOp.Load, IrType.I64, cf_sl, -1, -1, 0, 0, 0.0, [])
+            let rp_pos = emit_inst(mut wf, b_spp, IrOp.CmpGt, IrType.Bool, rem_p, z0, -1, 0, 0, 0.0, [])
+            let rem_sl_p = emit_inst(mut wf, b_spp, IrOp.Alloca, IrType.Ptr, -1, -1, -1, 8, 0, 0.0, [])
+            emit_void(mut wf, b_spp, IrOp.Store, rem_sl_p, z0, -1, 0, 0, [])
+            emit_void(mut wf, b_spp, IrOp.CondBr, rp_pos, -1, -1, i64(b_spp_p), i64(b_spp_c), [])
+            emit_void(mut wf, b_spp_p, IrOp.Store, rem_sl_p, rem_p, -1, 0, 0, [])
+            emit_void(mut wf, b_spp_p, IrOp.Br, -1, -1, -1, i64(b_spp_c), 0, [])
+            let rem_clp = emit_inst(mut wf, b_spp_c, IrOp.Load, IrType.I64, rem_sl_p, -1, -1, 0, 0, 0.0, [])
+            let spent_p = emit_inst(mut wf, b_spp_c, IrOp.Sub, IrType.I64, cf_p, rem_clp, -1, 0, 0, 0.0, [])
+            let sp_fnp = emit_inst(mut wf, b_spp_c, IrOp.Load, IrType.Ptr, bh_p, -1, -1, 16, 0, 0.0, [])
+            emit_void(mut wf, b_spp_c, IrOp.CallIndirect, sp_fnp, -1, -1, 1, 0, [spent_p])
+            let cb_p2 = emit_inst(mut wf, b_spp_c, IrOp.Load, IrType.Ptr, cb_sl, -1, -1, 0, 0, 0.0, [])
+            let c64_p2 = emit_inst(mut wf, b_spp_c, IrOp.ConstInt, IrType.I64, -1, -1, -1, 64, 0, 0.0, [])
+            emit_void(mut wf, b_spp_c, IrOp.Free, cb_p2, c64_p2, -1, 0, 0, [])
+            let cat_v = emit_inst(mut wf, b_spp_c, IrOp.Load, IrType.I64, ccat_sl, -1, -1, 0, 0, 0.0, [])
+            let rse_fn = emit_inst(mut wf, b_spp_c, IrOp.Load, IrType.Ptr, bh_p, -1, -1, 56, 0, 0.0, [])
+            let tpf_fn = emit_inst(mut wf, b_spp_c, IrOp.Load, IrType.Ptr, bh_p, -1, -1, 88, 0, 0.0, [])
+            let tp_fn = emit_inst(mut wf, b_spp_c, IrOp.Load, IrType.Ptr, bh_p, -1, -1, 48, 0, 0.0, [])
+            let want_c = emit_inst(mut wf, b_spp_c, IrOp.CmpNe, IrType.Bool, cat_v, z0, -1, 0, 0, 0.0, [])
+            let has_rs = emit_inst(mut wf, b_spp_c, IrOp.CmpNe, IrType.Bool, rse_fn, z0, -1, 0, 0, 0.0, [])
+            let has_tpf = emit_inst(mut wf, b_spp_c, IrOp.CmpNe, IrType.Bool, tpf_fn, z0, -1, 0, 0, 0.0, [])
+            let has_tp = emit_inst(mut wf, b_spp_c, IrOp.CmpNe, IrType.Bool, tp_fn, z0, -1, 0, 0, 0.0, [])
+            let has_any_tp = emit_inst(mut wf, b_spp_c, IrOp.Or, IrType.Bool, has_tpf, has_tp, -1, 0, 0, 0.0, [])
+            let do_c1 = emit_inst(mut wf, b_spp_c, IrOp.And, IrType.Bool, want_c, has_rs, -1, 0, 0, 0.0, [])
+            let do_cat = emit_inst(mut wf, b_spp_c, IrOp.And, IrType.Bool, do_c1, has_any_tp, -1, 0, 0, 0.0, [])
+            emit_void(mut wf, b_spp_c, IrOp.CondBr, do_cat, -1, -1, i64(b_cat), i64(b_rp_go), [])
+            // Build calx_host_panic (48 bytes) and hand to take_panic_frames or take_panic, then raise()
+            let pobj_c = emit_inst(mut wf, b_cat, IrOp.Load, IrType.Ptr, fr2, -1, -1, 8, 0, 0.0, [])
+            let c1_c = emit_inst(mut wf, b_cat, IrOp.ConstInt, IrType.I64, -1, -1, -1, 1, 0, 0.0, [])
+            let msg_sc = emit_inst(mut wf, b_cat, IrOp.ListGetUnchecked, IrType.Str, pobj_c, z0, -1, 0, 0, 0.0, [])
+            let loc_sc = emit_inst(mut wf, b_cat, IrOp.ListGetUnchecked, IrType.Str, pobj_c, c1_c, -1, 0, 0, 0.0, [])
+            let msg_cc = emit_inst(mut wf, b_cat, IrOp.Load, IrType.Ptr, msg_sc, -1, -1, 0, 0, 0.0, [])
+            let loc_cc = emit_inst(mut wf, b_cat, IrOp.Load, IrType.Ptr, loc_sc, -1, -1, 0, 0, 0.0, [])
+            let tr_sc = emit_inst(mut wf, b_cat, IrOp.ConstStr, IrType.Str, -1, -1, -1, i64(intern_str(mut m, "\tat {ent.name}(plugin:0)\n")), 0, 0.0, [])
+            let tr_cc = emit_inst(mut wf, b_cat, IrOp.Load, IrType.Ptr, tr_sc, -1, -1, 0, 0, 0.0, [])
+            let c48_c = emit_inst(mut wf, b_cat, IrOp.ConstInt, IrType.I64, -1, -1, -1, 48, 0, 0.0, [])
+            let c40_c = emit_inst(mut wf, b_cat, IrOp.ConstInt, IrType.I64, -1, -1, -1, 40, 0, 0.0, [])
+            let hp_p = emit_inst(mut wf, b_cat, IrOp.HeapAlloc, IrType.Ptr, c48_c, -1, -1, 0, 0, 0.0, [])
+            emit_void(mut wf, b_cat, IrOp.Store, hp_p, loc_cc, -1, 0, 0, [])
+            emit_void(mut wf, b_cat, IrOp.Store, hp_p, msg_cc, -1, 8, 0, [])
+            emit_void(mut wf, b_cat, IrOp.Store, hp_p, tr_cc, -1, 16, 0, [])
+            emit_void(mut wf, b_cat, IrOp.Store, hp_p, z0, -1, 24, 0, [])
+            emit_void(mut wf, b_cat, IrOp.Store, hp_p, z0, -1, 32, 0, [])
+            emit_void(mut wf, b_cat, IrOp.Store, hp_p, z0, -1, 40, 0, [])
+            emit_void(mut wf, b_cat, IrOp.MemStore, hp_p, c40_c, oof_p, 4, 0, [])
+            let c528_c = emit_inst(mut wf, b_cat, IrOp.ConstInt, IrType.I64, -1, -1, -1, 528, 0, 0.0, [])
+            emit_void(mut wf, b_cat, IrOp.Free, fr2, c64_p2, -1, 0, 0, [])
+            emit_void(mut wf, b_cat, IrOp.Free, jb2, c528_c, -1, 0, 0, [])
+            emit_void(mut wf, b_cat, IrOp.CondBr, has_tpf, -1, -1, i64(b_cat_f), i64(b_cat_t), [])
+            let c8_f = emit_inst(mut wf, b_cat_f, IrOp.ConstInt, IrType.I64, -1, -1, -1, 8, 0, 0.0, [])
+            let c24_f = emit_inst(mut wf, b_cat_f, IrOp.ConstInt, IrType.I64, -1, -1, -1, 24, 0, 0.0, [])
+            let farr_p = emit_inst(mut wf, b_cat_f, IrOp.HeapAlloc, IrType.Ptr, c8_f, -1, -1, 0, 0, 0.0, [])
+            let ofn_a = emit_inst(mut wf, b_cat_f, IrOp.FnAddr, IrType.Ptr, -1, -1, -1, i64(orig_idx), 0, 0.0, [])
+            emit_void(mut wf, b_cat_f, IrOp.Store, farr_p, ofn_a, -1, 0, 0, [])
+            let seg_p = emit_inst(mut wf, b_cat_f, IrOp.HeapAlloc, IrType.Ptr, c24_f, -1, -1, 0, 0, 0.0, [])
+            emit_void(mut wf, b_cat_f, IrOp.Store, seg_p, farr_p, -1, 0, 0, [])
+            emit_void(mut wf, b_cat_f, IrOp.Store, seg_p, c1_c, -1, 8, 0, [])
+            emit_void(mut wf, b_cat_f, IrOp.Store, seg_p, z0, -1, 16, 0, [])
+            emit_void(mut wf, b_cat_f, IrOp.CallIndirect, tpf_fn, -1, -1, 1, 0, [hp_p, seg_p, c1_c])
+            emit_void(mut wf, b_cat_f, IrOp.Br, -1, -1, -1, i64(b_cat_r), 0, [])
+            emit_void(mut wf, b_cat_t, IrOp.CallIndirect, tp_fn, -1, -1, 1, 0, [hp_p])
+            emit_void(mut wf, b_cat_t, IrOp.Br, -1, -1, -1, i64(b_cat_r), 0, [])
+            emit_void(mut wf, b_cat_r, IrOp.CallIndirect, rse_fn, -1, -1, 1, 0, [])
+            emit_ret_fallback(mut wf, b_cat_r, orig_rty, op_val)
+            b_pan_rp = b_rp_go
+        }
+        let fn_nm = emit_inst(mut wf, b_pan_rp, IrOp.ConstStr, IrType.Str, -1, -1, -1, i64(intern_str(mut m, ent.name.copy())), 0, 0.0, [])
+        emit_void(mut wf, b_pan_rp, IrOp.Call, -1, -1, -1, i64(rp_fi), 0, [st2, fr2, fn_nm])
         // Unwind any std.panic context frames pushed during this call so they never leak!
-        let fp_cc2 = ir_dlsym_rt(mut m, mut wf, b_pan, String("cx_panic_context_count"))
-        let fp_pp2 = ir_dlsym_rt(mut m, mut wf, b_pan, String("cx_panic_pop"))
-        let has_cc2 = emit_inst(mut wf, b_pan, IrOp.CmpNe, IrType.Bool, fp_cc2, z0, -1, 0, 0, 0.0, [])
-        let has_pp2 = emit_inst(mut wf, b_pan, IrOp.CmpNe, IrType.Bool, fp_pp2, z0, -1, 0, 0, 0.0, [])
-        let has_unw = emit_inst(mut wf, b_pan, IrOp.And, IrType.Bool, has_cc2, has_pp2, -1, 0, 0, 0.0, [])
+        let fp_cc2 = ir_dlsym_rt(mut m, mut wf, b_pan_rp, String("cx_panic_context_count"))
+        let fp_pp2 = ir_dlsym_rt(mut m, mut wf, b_pan_rp, String("cx_panic_pop"))
+        let has_cc2 = emit_inst(mut wf, b_pan_rp, IrOp.CmpNe, IrType.Bool, fp_cc2, z0, -1, 0, 0, 0.0, [])
+        let has_pp2 = emit_inst(mut wf, b_pan_rp, IrOp.CmpNe, IrType.Bool, fp_pp2, z0, -1, 0, 0, 0.0, [])
+        let has_unw = emit_inst(mut wf, b_pan_rp, IrOp.And, IrType.Bool, has_cc2, has_pp2, -1, 0, 0, 0.0, [])
         let b_uc = new_block(mut wf, String("w.uc"))
         let b_up = new_block(mut wf, String("w.up"))
         let b_ud = new_block(mut wf, String("w.ud"))
-        emit_void(mut wf, b_pan, IrOp.CondBr, has_unw, -1, -1, i64(b_uc), i64(b_ud), [])
+        emit_void(mut wf, b_pan_rp, IrOp.CondBr, has_unw, -1, -1, i64(b_uc), i64(b_ud), [])
         let cur_cc = emit_inst(mut wf, b_uc, IrOp.CallIndirect, IrType.I64, fp_cc2, -1, -1, 1, 0, 0.0, [z0])
         let want_cc = emit_inst(mut wf, b_uc, IrOp.Load, IrType.I64, ctx_sl, -1, -1, 0, 0, 0.0, [])
         let more_cc = emit_inst(mut wf, b_uc, IrOp.UCmpGt, IrType.Bool, cur_cc, want_cc, -1, 0, 0, 0.0, [])
@@ -5026,9 +5816,105 @@ fn patch_lib_plugin_info(
     let ok_all = emit_inst(mut f_bd, b_val, IrOp.And, IrType.Bool, ok_1, ok_2, -1, 0, 0, 0.0, [])
     let b_okb = new_block(mut f_bd, String("bd.ok"))
     emit_void(mut f_bd, b_val, IrOp.CondBr, ok_all, -1, -1, i64(b_okb), i64(b_bad), [])
-    emit_void(mut f_bd, b_okb, IrOp.Store, st_bd, host_p, -1, 88, 0, [])
-    emit_void(mut f_bd, b_okb, IrOp.Ret, c1b, -1, -1, 0, 0, [])
+    // Copy min(struct_size, 128) bytes into a zeroed 128-byte buffer so optional fields past struct_size read as 0!
+    let c128b = emit_inst(mut f_bd, b_okb, IrOp.ConstInt, IrType.I64, -1, -1, -1, 128, 0, 0.0, [])
+    let hcopy = emit_inst(mut f_bd, b_okb, IrOp.HeapAlloc, IrType.Ptr, c128b, -1, -1, 0, 0, 0.0, [])
+    for zi in 0..16 {
+        emit_void(mut f_bd, b_okb, IrOp.Store, hcopy, zb, -1, i64(zi * 8), 0, [])
+    }
+    let lim_sl = emit_inst(mut f_bd, b_okb, IrOp.Alloca, IrType.Ptr, -1, -1, -1, 8, 0, 0.0, [])
+    let idx_sl = emit_inst(mut f_bd, b_okb, IrOp.Alloca, IrType.Ptr, -1, -1, -1, 8, 0, 0.0, [])
+    emit_void(mut f_bd, b_okb, IrOp.Store, lim_sl, ssz_v, -1, 0, 0, [])
+    emit_void(mut f_bd, b_okb, IrOp.Store, idx_sl, zb, -1, 0, 0, [])
+    let over128 = emit_inst(mut f_bd, b_okb, IrOp.UCmpGt, IrType.Bool, ssz_v, c128b, -1, 0, 0, 0.0, [])
+    let b_clamp = new_block(mut f_bd, String("bd.clp"))
+    let b_cplp = new_block(mut f_bd, String("bd.lp"))
+    let b_cpbd = new_block(mut f_bd, String("bd.bd"))
+    let b_cpdn = new_block(mut f_bd, String("bd.dn"))
+    emit_void(mut f_bd, b_okb, IrOp.CondBr, over128, -1, -1, i64(b_clamp), i64(b_cplp), [])
+    emit_void(mut f_bd, b_clamp, IrOp.Store, lim_sl, c128b, -1, 0, 0, [])
+    emit_void(mut f_bd, b_clamp, IrOp.Br, -1, -1, -1, i64(b_cplp), 0, [])
+    let ci_v = emit_inst(mut f_bd, b_cplp, IrOp.Load, IrType.I64, idx_sl, -1, -1, 0, 0, 0.0, [])
+    let lim_v = emit_inst(mut f_bd, b_cplp, IrOp.Load, IrType.I64, lim_sl, -1, -1, 0, 0, 0.0, [])
+    let more_c = emit_inst(mut f_bd, b_cplp, IrOp.UCmpLt, IrType.Bool, ci_v, lim_v, -1, 0, 0, 0.0, [])
+    emit_void(mut f_bd, b_cplp, IrOp.CondBr, more_c, -1, -1, i64(b_cpbd), i64(b_cpdn), [])
+    let bv = emit_inst(mut f_bd, b_cpbd, IrOp.MemLoad, IrType.I64, host_p, ci_v, -1, 1, 0, 0.0, [])
+    emit_void(mut f_bd, b_cpbd, IrOp.MemStore, hcopy, ci_v, bv, 1, 0, [])
+    let nci = emit_inst(mut f_bd, b_cpbd, IrOp.Add, IrType.I64, ci_v, c1b, -1, 0, 0, 0.0, [])
+    emit_void(mut f_bd, b_cpbd, IrOp.Store, idx_sl, nci, -1, 0, 0, [])
+    emit_void(mut f_bd, b_cpbd, IrOp.Br, -1, -1, -1, i64(b_cplp), 0, [])
+    emit_void(mut f_bd, b_cpdn, IrOp.Store, st_bd, hcopy, -1, 88, 0, [])
+    emit_void(mut f_bd, b_cpdn, IrOp.Ret, c1b, -1, -1, 0, 0, [])
     m.fns.push(f_bd)
+
+    // Patch std.registration::{set,get} in plugins to dispatch through bound calx_host.registration!
+    let reg_set_fi = find_ir_fn_by_name(m, String("std.registration::set"))
+    let reg_get_fi = find_ir_fn_by_name(m, String("std.registration::get"))
+    if reg_set_fi >= 0 or reg_get_fi >= 0 {
+        let reg_fn_idx = i32.wrap(m.fns.len())
+        var f_rg = new_fn(String("__calx_pl_reg"), [IrType.I64, IrType.I64, IrType.I64], IrType.I64)
+        let b_rg = new_block(mut f_rg, String("entry"))
+        let r_op = emit_inst(mut f_rg, b_rg, IrOp.Param, IrType.I64, -1, -1, -1, 0, 0, 0.0, [])
+        let r_ix = emit_inst(mut f_rg, b_rg, IrOp.Param, IrType.I64, -1, -1, -1, 1, 0, 0.0, [])
+        let r_vl = emit_inst(mut f_rg, b_rg, IrOp.Param, IrType.I64, -1, -1, -1, 2, 0, 0.0, [])
+        let st_rg = emit_inst(mut f_rg, b_rg, IrOp.Call, IrType.Ptr, -1, -1, -1, i64(st_fi), 0, 0.0, [])
+        let z_rg = emit_inst(mut f_rg, b_rg, IrOp.ConstInt, IrType.I64, -1, -1, -1, 0, 0, 0.0, [])
+        let bh_rg = emit_inst(mut f_rg, b_rg, IrOp.Load, IrType.Ptr, st_rg, -1, -1, 88, 0, 0.0, [])
+        let has_hrg = emit_inst(mut f_rg, b_rg, IrOp.CmpNe, IrType.Bool, bh_rg, z_rg, -1, 0, 0, 0.0, [])
+        let b_rg0 = new_block(mut f_rg, String("rg.0"))
+        let b_rg1 = new_block(mut f_rg, String("rg.1"))
+        let b_rg2 = new_block(mut f_rg, String("rg.2"))
+        emit_void(mut f_rg, b_rg, IrOp.CondBr, has_hrg, -1, -1, i64(b_rg1), i64(b_rg0), [])
+        emit_void(mut f_rg, b_rg0, IrOp.Ret, z_rg, -1, -1, 0, 0, [])
+        let cb_rg = emit_inst(mut f_rg, b_rg1, IrOp.Load, IrType.Ptr, bh_rg, -1, -1, 64, 0, 0.0, [])
+        let has_crg = emit_inst(mut f_rg, b_rg1, IrOp.CmpNe, IrType.Bool, cb_rg, z_rg, -1, 0, 0, 0.0, [])
+        emit_void(mut f_rg, b_rg1, IrOp.CondBr, has_crg, -1, -1, i64(b_rg2), i64(b_rg0), [])
+        let rg_res = emit_inst(mut f_rg, b_rg2, IrOp.CallIndirect, IrType.I64, cb_rg, -1, -1, 1, 0, 0.0, [r_op, r_ix, r_vl])
+        emit_void(mut f_rg, b_rg2, IrOp.Ret, rg_res, -1, -1, 0, 0, [])
+        m.fns.push(f_rg)
+
+        if reg_set_fi >= 0 {
+            var fs = new_fn(String("std.registration::set"), [IrType.I64, IrType.I64], IrType.Bool)
+            let b0 = new_block(mut fs, String("entry"))
+            let b1 = new_block(mut fs, String("rs.ok"))
+            let b2 = new_block(mut fs, String("rs.no"))
+            let p0 = emit_inst(mut fs, b0, IrOp.Param, IrType.I64, -1, -1, -1, 0, 0, 0.0, [])
+            let p1 = emit_inst(mut fs, b0, IrOp.Param, IrType.I64, -1, -1, -1, 1, 0, 0.0, [])
+            let c256 = emit_inst(mut fs, b0, IrOp.ConstInt, IrType.I64, -1, -1, -1, 256, 0, 0.0, [])
+            let z0s = emit_inst(mut fs, b0, IrOp.ConstInt, IrType.I64, -1, -1, -1, 0, 0, 0.0, [])
+            let ok_i = emit_inst(mut fs, b0, IrOp.UCmpLt, IrType.Bool, p0, c256, -1, 0, 0, 0.0, [])
+            emit_void(mut fs, b0, IrOp.CondBr, ok_i, -1, -1, i64(b1), i64(b2), [])
+            let rv = emit_inst(mut fs, b1, IrOp.Call, IrType.I64, -1, -1, -1, i64(reg_fn_idx), 0, 0.0, [z0s, p0, p1])
+            let rnz = emit_inst(mut fs, b1, IrOp.CmpNe, IrType.Bool, rv, z0s, -1, 0, 0, 0.0, [])
+            emit_void(mut fs, b1, IrOp.Ret, rnz, -1, -1, 0, 0, [])
+            let bf = emit_inst(mut fs, b2, IrOp.ConstInt, IrType.Bool, -1, -1, -1, 0, 0, 0.0, [])
+            emit_void(mut fs, b2, IrOp.Ret, bf, -1, -1, 0, 0, [])
+            m.fns[usize.wrap(reg_set_fi)] = fs
+        }
+        if reg_get_fi >= 0 {
+            var fg = new_fn(String("std.registration::get"), [IrType.I64], IrType.Ptr)
+            let b0 = new_block(mut fg, String("entry"))
+            let b1 = new_block(mut fg, String("rg.chk"))
+            let b2 = new_block(mut fg, String("rg.some"))
+            let b3 = new_block(mut fg, String("rg.none"))
+            let p0 = emit_inst(mut fg, b0, IrOp.Param, IrType.I64, -1, -1, -1, 0, 0, 0.0, [])
+            let c256 = emit_inst(mut fg, b0, IrOp.ConstInt, IrType.I64, -1, -1, -1, 256, 0, 0.0, [])
+            let z0g = emit_inst(mut fg, b0, IrOp.ConstInt, IrType.I64, -1, -1, -1, 0, 0, 0.0, [])
+            let c1g = emit_inst(mut fg, b0, IrOp.ConstInt, IrType.I64, -1, -1, -1, 1, 0, 0.0, [])
+            let c2g = emit_inst(mut fg, b0, IrOp.ConstInt, IrType.I64, -1, -1, -1, 2, 0, 0.0, [])
+            let ok_i = emit_inst(mut fg, b0, IrOp.UCmpLt, IrType.Bool, p0, c256, -1, 0, 0, 0.0, [])
+            emit_void(mut fg, b0, IrOp.CondBr, ok_i, -1, -1, i64(b1), i64(b3), [])
+            let has_v = emit_inst(mut fg, b1, IrOp.Call, IrType.I64, -1, -1, -1, i64(reg_fn_idx), 0, 0.0, [c1g, p0, z0g])
+            let hnz = emit_inst(mut fg, b1, IrOp.CmpNe, IrType.Bool, has_v, z0g, -1, 0, 0, 0.0, [])
+            emit_void(mut fg, b1, IrOp.CondBr, hnz, -1, -1, i64(b2), i64(b3), [])
+            let val_v = emit_inst(mut fg, b2, IrOp.Call, IrType.I64, -1, -1, -1, i64(reg_fn_idx), 0, 0.0, [c2g, p0, z0g])
+            let sp = emit_inst(mut fg, b2, IrOp.PairNew, IrType.Ptr, c1g, val_v, -1, 0, 0, 0.0, [])
+            emit_void(mut fg, b2, IrOp.Ret, sp, -1, -1, 0, 0, [])
+            let np = emit_inst(mut fg, b3, IrOp.PairNew, IrType.Ptr, z0g, z0g, -1, 0, 0, 0.0, [])
+            emit_void(mut fg, b3, IrOp.Ret, np, -1, -1, 0, 0, [])
+            m.fns[usize.wrap(reg_get_fi)] = fg
+        }
+    }
 
     let meta = read_pkg_meta(input_in.copy())
     let pname = if not meta.name.is_empty() { meta.name.copy() } else { c_mod_name_of_file(input_in.copy()) }
@@ -5157,7 +6043,6 @@ fn patch_lib_runtime_ir(
     let has_on_load = on_load_fn >= 0 and usize.wrap(on_load_fn) < m.fns.len()
 
     patch_lib_on_load_buffering(mut m)
-    patch_lib_rethrow_context(mut m)
     patch_lib_threads_and_queues(mut m, st_fi, tget_fi, rp_fi)
 
     if has_on_load {
@@ -6619,7 +7504,7 @@ fn fmt_tok_is_type_inner(k: TokKind) -> bool {
 fn fmt_looks_like_generic_lt(toks: List<Token>, lt_idx: usize) -> i64 {
     if lt_idx == 0 { return -1 }
     let prev = toks[lt_idx - 1]
-    if not match prev.kind { Ident => true, _ => false } { return -1 }
+    if not match prev.kind { Ident | KwImpl => true, _ => false } { return -1 }
     if toks[lt_idx].start > prev.start + prev.len { return -1 }
     var depth: i32 = 1
     var j = lt_idx + 1
@@ -6634,7 +7519,8 @@ fn fmt_looks_like_generic_lt(toks: List<Token>, lt_idx: usize) -> i64 {
             if j + 1 >= toks.len() { return i64.wrap(j) }
             let nk = toks[j + 1].kind
             let ok_after = match nk {
-                LParen | LBrace | Eq | Comma | RParen | RBracket | Semi | Colon | Arrow | Dot | Gt | Shr | UShr | Question | Bang => true,
+                LParen | LBrace | RBrace | LBracket | Eq | Comma | RParen | RBracket | Semi | Colon | Arrow | Dot | Gt | Shr | UShr | Question | Bang | KwFor | Ident => true,
+                Star => match prev.kind { KwImpl => true, _ => false },
                 _ => toks[j + 1].line > toks[j].line,
             }
             if ok_after { return i64.wrap(j) }
@@ -7380,159 +8266,6 @@ fn ensure_vendored_opus_built(input_in: String, verbose: bool) -> bool {
     if not k32_loaded {
         if verbose { eprintln("calx: building vendored libopus.c") }
         match write(win_long_path(obj_path), str_to_bytes(String("opus"))) { ok => { return true }, err(_) => { return false } }
-    }
-    return true
-}
-
-fn read_toml_allow_unsafe_modules(start_file: String) -> List<String> {
-    var out: List<String> = []
-    var probe = path.parent_dir(make_abs_norm_path(start_file)) ?? String(".")
-    for _ in 0..8 {
-        let tf = path.join(probe.copy(), String("calx.toml"))
-        if is_file(win_long_path(tf.copy())) {
-            if let ok(some(txt)) = read_text(win_long_path(tf)) {
-                let lines = split_lines_norm(txt)
-                for li in 0usize..lines.len() {
-                    let tr = trim_spaces(lines[li].copy())
-                    if tr.starts_with("allow_unsafe_modules") {
-                        let lb = find_substr_from(tr.copy(), String("["), 0)
-                        let rb = if lb >= 0 { find_substr_from(tr.copy(), String("]"), usize.wrap(lb)) } else { -1 }
-                        if lb >= 0 and rb > lb {
-                            let inner = tr[usize.wrap(lb + 1)..usize.wrap(rb)].copy()
-                            var p: usize = 0
-                            while p < inner.len() {
-                                let q1 = find_substr_from(inner.copy(), String("\""), p)
-                                if q1 < 0 { break }
-                                let q2 = find_substr_from(inner.copy(), String("\""), usize.wrap(q1 + 1))
-                                if q2 < 0 { break }
-                                let item = trim_spaces(inner[usize.wrap(q1 + 1)..usize.wrap(q2)].copy())
-                                if not item.is_empty() { out.push(item) }
-                                p = usize.wrap(q2 + 1)
-                            }
-                        }
-                    }
-                }
-            }
-            break
-        }
-        if let par = path.parent_dir(probe.copy()) {
-            if par == probe { break }
-            probe = par
-        } else { break }
-    }
-    return out
-}
-
-fn mod_is_allowed_unsafe(mod_name: String, allowed: List<String>) -> bool {
-    for i in 0usize..allowed.len() {
-        let a = allowed[i].copy()
-        if mod_name == a or mod_name.starts_with("{a}.") { return true }
-    }
-    return false
-}
-
-fn file_uses_unsafe_or_extern(src: String) -> (bool, String) {
-    let lines = split_lines_norm(src)
-    for li in 0usize..lines.len() {
-        let raw = lines[li].copy()
-        let tr = trim_spaces(raw.copy())
-        if tr.is_empty() or tr.starts_with("//") { continue }
-        var in_str = false
-        var i: usize = 0
-        while i < raw.len() {
-            let b = raw.byte_at(i)
-            if in_str {
-                if b == b'\\' and i + 1 < raw.len() { i += 2; continue }
-                if b == b'"' { in_str = false }
-                i += 1; continue
-            }
-            if b == b'/' and i + 1 < raw.len() and raw.byte_at(i + 1) == b'/' { break }
-            if b == b'"' { in_str = true; i += 1; continue }
-            if is_ident_byte(b) {
-                let ws = i
-                while i < raw.len() and is_ident_byte(raw.byte_at(i)) { i += 1 }
-                let w = raw[ws..i].copy()
-                if w == "unsafe" { return (true, String("unsafe")) }
-                if w == "extern" { return (true, String("extern")) }
-                continue
-            }
-            i += 1
-        }
-    }
-    return (false, String())
-}
-
-fn extract_local_imports_from_src(src: String) -> List<String> {
-    var out: List<String> = []
-    let lines = split_lines_norm(src)
-    for li in 0usize..lines.len() {
-        let tr = trim_spaces(lines[li].copy())
-        if not tr.starts_with("import ") { continue }
-        var rest = trim_spaces(tr[7..tr.len()].copy())
-        let lb = find_substr_from(rest.copy(), String(".\{"), 0)
-        if lb > 0 { rest = trim_spaces(rest[0..usize.wrap(lb)].copy()) }
-        let sp = find_substr_from(rest.copy(), String(" "), 0)
-        if sp > 0 { rest = trim_spaces(rest[0..usize.wrap(sp)].copy()) }
-        if not rest.is_empty() and rest != "std" and not rest.starts_with("std.") {
-            out.push(rest)
-        }
-    }
-    return out
-}
-
-fn resolve_local_mod_file(root_dir: String, mod_path: String) -> String {
-    let rel = "{mod_path.replace(".", "/")}.calx"
-    let c1 = path.join(root_dir.copy(), rel.copy())
-    if is_file(win_long_path(c1.copy())) { return c1 }
-    let c2 = path.join(path.join(root_dir.copy(), String("src")), rel.copy())
-    if is_file(win_long_path(c2.copy())) { return c2 }
-    if let par = path.parent_dir(root_dir) {
-        let c3 = path.join(par.copy(), rel.copy())
-        if is_file(win_long_path(c3.copy())) { return c3 }
-        let c4 = path.join(path.join(par, String("src")), rel)
-        if is_file(win_long_path(c4.copy())) { return c4 }
-    }
-    return String()
-}
-
-fn check_plugin_safe_only(input_in: String, cli_allowed: List<String>) -> bool {
-    var allowed: List<String> = cli_allowed.copy()
-    let toml_allowed = read_toml_allow_unsafe_modules(input_in.copy())
-    for i in 0usize..toml_allowed.len() { allowed.push(toml_allowed[i].copy()) }
-
-    let root_abs = make_abs_norm_path(input_in.copy())
-    let root_dir = path.parent_dir(root_abs.copy()) ?? String(".")
-    let root_src = match read_text(win_long_path(root_abs.copy())) {
-        ok(some(t)) => t,
-        _ => return true,
-    }
-    let (root_bad, root_kw) = file_uses_unsafe_or_extern(root_src.copy())
-    if root_bad {
-        eprintln("{input_in}: error: `{root_kw}` isn't allowed in --safe-only builds (pass `--allow-unsafe` for a trusted plugin)")
-        return false
-    }
-
-    var queue_mod: List<String> = extract_local_imports_from_src(root_src)
-    var visited = Set<String>()
-    var qi: usize = 0
-    while qi < queue_mod.len() {
-        let mp = queue_mod[qi].copy()
-        qi += 1
-        if visited.contains(mp.copy()) { continue }
-        visited.insert(mp.copy())
-        let mf = resolve_local_mod_file(root_dir.copy(), mp.copy())
-        if mf.is_empty() { continue }
-        if let ok(some(msrc)) = read_text(win_long_path(mf.copy())) {
-            let (mbad, mkw) = file_uses_unsafe_or_extern(msrc.copy())
-            if mbad and not mod_is_allowed_unsafe(mp.copy(), allowed.copy()) {
-                eprintln("{mf}: error: `{mkw}` isn't allowed in --safe-only builds; pass `--allow-unsafe-module {mp}` if `{mp}` is trusted SDK glue")
-                return false
-            }
-            let subs = extract_local_imports_from_src(msrc)
-            for si in 0usize..subs.len() {
-                if not visited.contains(subs[si].copy()) { queue_mod.push(subs[si].copy()) }
-            }
-        }
     }
     return true
 }
@@ -10377,6 +11110,8 @@ fn main() {
     var timings = false
     var verbose = false
     var check_legacy = false
+    var check_json = false
+    var check_stdin = false
     var no_line = false
     var fuel = false
     var plugin_stack = false
@@ -10541,6 +11276,12 @@ fn main() {
         } else if a == "--legacy" {
             check_legacy = true
             i += 1
+        } else if a == "--json" {
+            check_json = true
+            i += 1
+        } else if a == "--stdin" {
+            check_stdin = true
+            i += 1
         } else if a == "-L" and i + 1 < argv.len() {
             link_dirs.push(argv[i + 1].copy())
             i += 2
@@ -10669,6 +11410,12 @@ fn main() {
         return
     }
 
+    if eff_cmd == "check" and argv.len() == 4 and argv[1] == "--batch" {
+        let rc = cmd_check_batch(argv[2].copy(), argv[3].copy())
+        if rc != 0 { exit(u8.wrap(rc)) }
+        return
+    }
+
     if positional.len() == 0 {
         eprintln("calxc {eff_cmd}: missing input .calx file")
         exit(2)
@@ -10676,12 +11423,6 @@ fn main() {
     let orig_input = positional[0].copy()
     let (ok_git, input) = resolve_git_dependencies(orig_input.copy())
     if not ok_git { exit(1) }
-    if opts.safe_only or (opts.is_plugin and not opts.allow_unsafe) {
-        if not check_plugin_safe_only(input.copy(), allow_unsafe_mods.copy()) {
-            exit(1)
-        }
-        opts.safe_only = false
-    }
     let extra_mode = build_extra_mode(is_release, no_line, fuel, plugin_stack, plugin_interrupt, timings, orig_input.copy(), cpu_level.copy(), link_dirs.copy(), link_libs.copy())
 
     if eff_cmd == "emit-c" {
@@ -10691,9 +11432,19 @@ fn main() {
     }
 
     if eff_cmd == "check" {
-        let st = compile_file_ex(input.copy(), String(), target, ct, opt_level, show_ir, false, false, opts, extra_mode, [], [], [], String(), verbose, false, cpu_level, link_dirs, link_libs)
+        let t_chk0 = unsafe { Instant.now() }
+        let stdin_src = if check_stdin { read_all_stdin() } else { String() }
+        let (ok_chk, text_out, json_out) = run_check_once(input.copy(), orig_input.copy(), check_stdin, stdin_src, check_json, opts, ct, opt_level, extra_mode.copy())
+        if not ok_chk {
+            if check_json {
+                print(json_out)
+            } else {
+                eprint(text_out)
+            }
+        }
         if timings {
-            eprintln("check: {st.total_ms:.2} ms (front end: {st.front_ms:.2} ms)")
+            let ms = unsafe { Instant.now() }.secs_since(t_chk0) * 1000.0
+            eprintln("check: {ms:.2} ms (front end: {ms:.2} ms)")
         }
         if check_legacy {
             let legacy = find_legacy_calx()
@@ -10702,7 +11453,7 @@ fn main() {
                 err(e) => { eprintln("calxc: legacy check failed to start: {e}"); exit(1) },
             }
         }
-        if not st.ok { exit(1) }
+        if not ok_chk { exit(1) }
         return
     }
 
