@@ -5979,7 +5979,7 @@ fn new_worker_checker(ctx: CheckParCtx) -> Checker {
         in_for_iter_expr: false,
         in_const_embed: false,
         has_owning_var: false,
-        par_mode: true,
+        par_mode: false,
     }
 }
 
@@ -6002,11 +6002,17 @@ fn check_worker(ctx: mut CheckParCtx) {
         var i = lo
         while i < hi {
             let fd = __calxc_borrow_fn(ctx.pool.fns, i)
+            __calxc_scratch_begin()
+            wc.cur_mod = decl_mod_key(fd.mod_name, fd.mod_path)
+            wc.cur_type_params = Set<String>()
+            wc.cur_type_param_bounds = Map<String, String>()
+            wc.cur_lengths = Set<String>()
             check_fn_sig_and_pub(ctx.pool, ctx.tables, mut wc, fd)
             if fn_matches_cur_target(fd, target_wasm) {
                 let is_r = i < root_fn_end
                 check_fn_body(ctx.pool, ctx.tables, mut wc, fd, is_r)
             }
+            __calxc_scratch_end()
             i += 1
         }
         if wc.diags.len() > 0 {
@@ -6014,6 +6020,7 @@ fn check_worker(ctx: mut CheckParCtx) {
             wc.diags = []
         }
     }
+    __calxc_scratch_free()
 }
 
 pub fn check_ast(pool: AstPool, opts: CheckOpts) -> List<Diag> {

@@ -3385,7 +3385,7 @@ pub fn parse_source_standalone(file_path: own String, src: own String, sub_mod: 
 }
 
 pub fn parse_source_standalone_ex(file_path: own String, src: own String, sub_mod: String, tok_intern_in: own List<String>) -> (AstPool, List<String>) {
-    return parse_source_append_impl(new_pool(file_path.copy()), file_path, src, sub_mod, false, false, false, tok_intern_in)
+    return parse_source_append_impl(new_pool(file_path.copy()), file_path, src, sub_mod, false, false, true, tok_intern_in)
 }
 
 pub fn merge_ast_pool(dst: mut AstPool, src: AstPool) {

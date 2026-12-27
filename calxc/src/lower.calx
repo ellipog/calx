@@ -9,6 +9,7 @@ import std.time.{Instant}
 import ast.{AstPool, AttrUse, Diag, EnumDecl, Expr, FnDecl, MatchPat, Stmt, StructDecl, expr_bin_op, expr_bool, expr_f64, expr_incl, expr_pat_kind, expr_un_op, new_pool, stmt_assign_op, stmt_incl, stmt_is_mut, stmt_is_par, stmt_pat_kind}
 import parser.{append_rebased_ast_pool, merge_ast_pool_line_off, new_tok_intern, parse_source, parse_source_append, parse_source_append_scratch_ex, parse_source_append_scratch_src, parse_source_standalone_ex, rebase_ast_pool_in_place}
 import attr.{expand_attributes}
+import cache.{cache_enabled, hash_str_64, load_cached_ast, save_cached_ast}
 import check.{CheckOpts, check_ast, default_check_opts}
 import rt_float.{rt_float_source}
 import ir.{IrFn, IrModule, IrOp, IrType, add_jump_table, block_terminated, emit_inst, emit_void, intern_str, new_block, new_fn, new_module}
@@ -154,9 +155,12 @@ struct Lowerer {
 
 fn par_intern_ext_sym(lo: mut Lowerer, key: String) -> i32 {
     if let ex = lo.par_ext_sym_map.get(key.copy()) { return ex }
+    __calxc_main_enter()
+    let mk = fresh_main_str(key.copy())
     let pid = -(100000 + i32.wrap(lo.par_ext_syms.len()))
-    lo.par_ext_syms.push(key.copy())
-    lo.par_ext_sym_map.insert(key.copy(), pid)
+    lo.par_ext_syms.push(mk.copy())
+    lo.par_ext_sym_map.insert(mk, pid)
+    __calxc_main_exit()
     return pid
 }
 
@@ -634,8 +638,10 @@ fn get_or_emit_drop_glue(lo: mut Lowerer, tn: String) -> i32 {
     if let existing = lo.fn_map.get(key.copy()) { return existing }
     if lo.par_mode {
         if not lo.par_seen_reqs.contains(key) {
-            lo.par_seen_reqs.insert(key.copy())
-            lo.par_drop_reqs.push(ParTypeReq { full_tn: tn.copy(), cur_mod: lo.cur_mod.copy() })
+            __calxc_main_enter()
+            lo.par_seen_reqs.insert(fresh_main_str(key.copy()))
+            lo.par_drop_reqs.push(ParTypeReq { full_tn: fresh_main_str(tn.copy()), cur_mod: fresh_main_str(lo.cur_mod.copy()) })
+            __calxc_main_exit()
         }
         if lo.par_allow_defer { return par_intern_ext_sym(mut lo, key) }
         lo.par_bail = true
@@ -5240,8 +5246,10 @@ fn get_or_emit_derived_disp(lo: mut Lowerer, full_tn: String) -> i32 {
     if si < 0 and not is_en { return -1 }
     if lo.par_mode {
         if not lo.par_seen_reqs.contains(key) {
-            lo.par_seen_reqs.insert(key.copy())
-            lo.par_disp_reqs.push(ParTypeReq { full_tn: full_tn.copy(), cur_mod: lo.cur_mod.copy() })
+            __calxc_main_enter()
+            lo.par_seen_reqs.insert(fresh_main_str(key.copy()))
+            lo.par_disp_reqs.push(ParTypeReq { full_tn: fresh_main_str(full_tn.copy()), cur_mod: fresh_main_str(lo.cur_mod.copy()) })
+            __calxc_main_exit()
         }
         if lo.par_allow_defer { return par_intern_ext_sym(mut lo, key) }
         lo.par_bail = true
@@ -5445,8 +5453,10 @@ fn get_or_emit_derived_eq(lo: mut Lowerer, full_tn: String) -> i32 {
     if si < 0 and not is_en and not is_tup and not is_lst and not is_opt { return -1 }
     if lo.par_mode {
         if not lo.par_seen_reqs.contains(key) {
-            lo.par_seen_reqs.insert(key.copy())
-            lo.par_eq_reqs.push(ParTypeReq { full_tn: full_tn.copy(), cur_mod: lo.cur_mod.copy() })
+            __calxc_main_enter()
+            lo.par_seen_reqs.insert(fresh_main_str(key.copy()))
+            lo.par_eq_reqs.push(ParTypeReq { full_tn: fresh_main_str(full_tn.copy()), cur_mod: fresh_main_str(lo.cur_mod.copy()) })
+            __calxc_main_exit()
         }
         if lo.par_allow_defer { return par_intern_ext_sym(mut lo, key) }
         lo.par_bail = true
@@ -5606,8 +5616,10 @@ fn get_or_emit_derived_copy(lo: mut Lowerer, full_tn: String) -> i32 {
     if let existing = lo.fn_map.get(key.copy()) { return existing }
     if lo.par_mode {
         if not lo.par_seen_reqs.contains(key) {
-            lo.par_seen_reqs.insert(key.copy())
-            lo.par_copy_reqs.push(ParTypeReq { full_tn: full_tn.copy(), cur_mod: lo.cur_mod.copy() })
+            __calxc_main_enter()
+            lo.par_seen_reqs.insert(fresh_main_str(key.copy()))
+            lo.par_copy_reqs.push(ParTypeReq { full_tn: fresh_main_str(full_tn.copy()), cur_mod: fresh_main_str(lo.cur_mod.copy()) })
+            __calxc_main_exit()
         }
         if lo.par_allow_defer { return par_intern_ext_sym(mut lo, key) }
         lo.par_bail = true
@@ -6095,8 +6107,10 @@ fn get_or_emit_derived_hash(lo: mut Lowerer, full_tn: String) -> i32 {
     if si < 0 and not is_en and not is_tup and not is_lst and not is_opt and uh < 0 { return -1 }
     if lo.par_mode {
         if not lo.par_seen_reqs.contains(key) {
-            lo.par_seen_reqs.insert(key.copy())
-            lo.par_hash_reqs.push(ParTypeReq { full_tn: full_tn.copy(), cur_mod: lo.cur_mod.copy() })
+            __calxc_main_enter()
+            lo.par_seen_reqs.insert(fresh_main_str(key.copy()))
+            lo.par_hash_reqs.push(ParTypeReq { full_tn: fresh_main_str(full_tn.copy()), cur_mod: fresh_main_str(lo.cur_mod.copy()) })
+            __calxc_main_exit()
         }
         if lo.par_allow_defer { return par_intern_ext_sym(mut lo, key) }
         lo.par_bail = true
@@ -8184,8 +8198,10 @@ fn get_or_make_fn_thunk(lo: mut Lowerer, target_fidx: i32, fkey: String) -> i32 
             } else {
                 let tkey = "__calx_thunk__{target_fidx}"
                 if not lo.par_seen_reqs.contains(tkey) {
-                    lo.par_seen_reqs.insert(tkey.copy())
+                    __calxc_main_enter()
+                    lo.par_seen_reqs.insert(fresh_main_str(tkey.copy()))
                     lo.par_thunk_reqs.push(target_fidx)
+                    __calxc_main_exit()
                 }
                 if lo.par_allow_defer {
                     thunk_idx = par_intern_ext_sym(mut lo, tkey)
@@ -8387,11 +8403,13 @@ fn lower_closure_expr(lo: mut Lowerer, eid: i32, hint_param_tys: List<String>) -
     }
     var cl_fidx: i32 = 0
     if lo.par_mode {
+        __calxc_main_enter()
         let lid = i32.wrap(lo.par_local_fns.len())
         cl_fidx = -(lid + 100)
         var cl_fn = new_fn(String(), [], IrType.Void)
         __calxc_steal_fn(mut cl_fn, mut lo.cur_fn)
         lo.par_local_fns.push(cl_fn)
+        __calxc_main_exit()
     } else {
         __calxc_main_enter()
         cl_fidx = i32.wrap(lo.mod.fns.len())
@@ -8492,21 +8510,24 @@ fn get_or_instantiate_generic_fn(lo: mut Lowerer, base_fidx: i32, subst: Map<Str
     }
     if lo.par_mode {
         if not lo.par_seen_reqs.contains(spec_key) {
-            lo.par_seen_reqs.insert(spec_key.copy())
+            __calxc_main_enter()
+            let m_skey = fresh_main_str(spec_key.copy())
+            lo.par_seen_reqs.insert(m_skey.copy())
             var sks: List<String> = []
             var svs: List<String> = []
             for ti in 0usize..fd.type_params.len() {
                 let tp = fd.type_params[ti].copy()
                 if let tv = find_str_str(subst, tp.copy()) {
-                    sks.push(tp)
-                    svs.push(tv)
+                    sks.push(fresh_main_str(tp))
+                    svs.push(fresh_main_str(tv))
                 }
             }
             if let sfv = find_str_str(subst, String("Self")) {
-                sks.push(String("Self"))
-                svs.push(sfv)
+                sks.push(fresh_main_str(String("Self")))
+                svs.push(fresh_main_str(sfv))
             }
-            lo.par_gen_reqs.push(ParGenReq { base_fidx: base_fidx, spec_key: spec_key.copy(), sub_keys: sks, sub_vals: svs })
+            lo.par_gen_reqs.push(ParGenReq { base_fidx: base_fidx, spec_key: m_skey.copy(), sub_keys: sks, sub_vals: svs })
+            __calxc_main_exit()
             if not fd.ret_type.is_empty() {
                 var prt = String()
                 if fd.ret_type.contains("Self") and not fd.owner_type.is_empty() and not subst.contains("Self") {
@@ -8534,7 +8555,9 @@ fn get_or_instantiate_generic_fn(lo: mut Lowerer, base_fidx: i32, subst: Map<Str
                     prt = subst_type_name(fd.ret_type.copy(), subst)
                 }
                 let qprt = if not fd.mod_name.is_empty() { resolve_alias_in_mod(lo, prt, fd.mod_name.copy()) } else { resolve_alias(lo, prt) }
-                lo.par_ret_types.insert(spec_key.copy(), qprt)
+                __calxc_main_enter()
+                lo.par_ret_types.insert(m_skey, fresh_main_str(qprt))
+                __calxc_main_exit()
             }
         }
         if lo.par_allow_defer {
@@ -16839,45 +16862,22 @@ fn pre_reg_generic_fn(lo: mut Lowerer, req: ParGenReq, out_tasks: mut List<ParSy
 fn reset_worker_fn_state(wlo: mut Lowerer) {
     wlo.par_bail = false
     wlo.par_bail_reason = 0
-    if wlo.par_local_fns.len() > 0 { wlo.par_local_fns.clear() }
-    if wlo.tparam_subst.len() > 0 {
-        if wlo.tparam_subst.len() <= 32 { wlo.tparam_subst.clear() } else { wlo.tparam_subst = Map<String, String>() }
-    }
-    wlo.locals.clear()
+    wlo.tparam_subst = Map<String, String>()
+    wlo.locals = []
     wlo.scope_depth = 0
-    wlo.loops.clear()
-    if wlo.val_struct.len() > 0 {
-        if wlo.val_struct.len() <= 32 { wlo.val_struct.clear() } else { wlo.val_struct = Map<i32, String>() }
-    }
-    if wlo.val_enum.len() > 0 {
-        if wlo.val_enum.len() <= 32 { wlo.val_enum.clear() } else { wlo.val_enum = Map<i32, String>() }
-    }
-    if wlo.val_elem.len() > 0 {
-        if wlo.val_elem.len() <= 32 { wlo.val_elem.clear() } else { wlo.val_elem = Map<i32, IrType>() }
-    }
-    if wlo.val_elem_struct.len() > 0 {
-        if wlo.val_elem_struct.len() <= 32 { wlo.val_elem_struct.clear() } else { wlo.val_elem_struct = Map<i32, String>() }
-    }
-    if wlo.val_inner_ty.len() > 0 {
-        if wlo.val_inner_ty.len() <= 32 { wlo.val_inner_ty.clear() } else { wlo.val_inner_ty = Map<i32, String>() }
-    }
-    if wlo.val_err_ty.len() > 0 {
-        if wlo.val_err_ty.len() <= 32 { wlo.val_err_ty.clear() } else { wlo.val_err_ty = Map<i32, String>() }
-    }
-    wlo.val_flags.clear()
-    if wlo.val_tuple_tn.len() > 0 {
-        if wlo.val_tuple_tn.len() <= 32 { wlo.val_tuple_tn.clear() } else { wlo.val_tuple_tn = Map<i32, String>() }
-    }
-    if wlo.val_type_name.len() > 0 {
-        if wlo.val_type_name.len() <= 48 { wlo.val_type_name.clear() } else { wlo.val_type_name = Map<i32, String>() }
-    }
-    if wlo.immutable_slots.len() > 0 {
-        if wlo.immutable_slots.len() <= 32 { wlo.immutable_slots.clear() } else { wlo.immutable_slots = Set<i32>() }
-    }
-    if wlo.mut_param_slots.len() > 0 {
-        if wlo.mut_param_slots.len() <= 32 { wlo.mut_param_slots.clear() } else { wlo.mut_param_slots = Set<i32>() }
-    }
-    wlo.active_iter_vars.clear()
+    wlo.loops = []
+    wlo.val_struct = Map<i32, String>()
+    wlo.val_enum = Map<i32, String>()
+    wlo.val_elem = Map<i32, IrType>()
+    wlo.val_elem_struct = Map<i32, String>()
+    wlo.val_inner_ty = Map<i32, String>()
+    wlo.val_err_ty = Map<i32, String>()
+    wlo.val_flags = []
+    wlo.val_tuple_tn = Map<i32, String>()
+    wlo.val_type_name = Map<i32, String>()
+    wlo.immutable_slots = Set<i32>()
+    wlo.mut_param_slots = Set<i32>()
+    wlo.active_iter_vars = []
     wlo.expected_type = String()
     wlo.cur_const_type = String()
     wlo.cur_const_mod = String()
@@ -16951,7 +16951,7 @@ fn par_lower_worker(ctx: mut ParLowerCtx) {
         var bail_cnt: i64 = 0
         var b_reasons: List<i64> = [0i64; 13]
         for k in cs..ce {
-            reset_worker_fn_state(mut wlo)
+            if wlo.par_local_fns.len() > 0 { wlo.par_local_fns.clear() }
             var fi: i32 = -1
             if k < n_cands {
                 fi = ctx.cands[k]
@@ -16964,6 +16964,8 @@ fn par_lower_worker(ctx: mut ParLowerCtx) {
                 wlo.cur_fn.blocks.clear()
                 wlo.cur_fn.insts.clear()
                 wlo.cur_fn.next_val = 0
+                __calxc_scratch_begin()
+                reset_worker_fn_state(mut wlo)
                 wlo.cur_mod = __calxc_borrow_str_val(fd.mod_name)
                 wlo.cur_fn_display_name = __calxc_borrow_str_val(fd.name)
                 if not fd.owner_type.is_empty() { wlo.tparam_subst.insert(String("Self"), __calxc_borrow_str_val(fd.owner_type)) }
@@ -17025,6 +17027,8 @@ fn par_lower_worker(ctx: mut ParLowerCtx) {
                 wlo.cur_fn.blocks.clear()
                 wlo.cur_fn.insts.clear()
                 wlo.cur_fn.next_val = 0
+                __calxc_scratch_begin()
+                reset_worker_fn_state(mut wlo)
                 wlo.cur_mod = st.cur_mod.copy()
                 wlo.fn_has_closure = false
                 if st.kind == 1 {
@@ -17035,6 +17039,7 @@ fn par_lower_worker(ctx: mut ParLowerCtx) {
                     lower_generic_task_body_into_cur(mut wlo, st)
                 }
             }
+            __calxc_scratch_end()
             if not wlo.par_bail {
                 var done_fn = new_fn(String(), [], IrType.Void)
                 __calxc_steal_fn(mut done_fn, mut wlo.cur_fn)
@@ -17097,10 +17102,18 @@ fn par_lower_worker(ctx: mut ParLowerCtx) {
             bail_reasons: b_reasons,
         }
     }
+    __calxc_scratch_free()
 }
 
 fn run_par_lower_wave(base: own Lowerer, cands: own List<i32>, synth_tasks: own List<ParSynthTask>, n_jobs: usize) -> (Lowerer, List<ParLowerChunkOut>) {
     let nc = cands.len() + synth_tasks.len()
+    var eff_jobs = n_jobs
+    if nc < 64 {
+        eff_jobs = 1
+    } else if nc / 32 < eff_jobs {
+        eff_jobs = nc / 32
+        if eff_jobs < 1 { eff_jobs = 1 }
+    }
     let k_chunks: usize = if nc < 768 { nc } else { 768 }
     var ch_starts: List<usize> = []
     var ch_ends: List<usize> = []
@@ -17121,15 +17134,16 @@ fn run_par_lower_wave(base: own Lowerer, cands: own List<i32>, synth_tasks: own 
         chunk_out: ch_out,
         next_chunk: [0i64],
     }
-    if nc <= 8 {
+    if eff_jobs <= 1 or nc <= 8 {
         par_lower_worker(mut pctx)
         return (pctx.base, pctx.chunk_out)
     }
-    let nw = if n_jobs < k_chunks { n_jobs } else { k_chunks }
+    let nw = if eff_jobs < k_chunks { eff_jobs } else { k_chunks }
     var handles: List<i64> = []
-    for _ in 0usize..nw {
+    for _ in 1usize..nw {
         handles.push(__calxc_spawn_lower(par_lower_worker, mut pctx))
     }
+    par_lower_worker(mut pctx)
     for hi in 0usize..handles.len() {
         __calxc_join(handles[hi])
     }
@@ -17705,6 +17719,7 @@ fn split_large_calx_source(src: String, target_chunks: usize) -> (List<String>, 
 
 fn wave_read_worker(ctx: mut WaveReadCtx) {
     let n = ctx.items.len()
+    let use_ast_cache = cache_enabled()
     var tok_intern = new_tok_intern()
     loop {
         let ki = __calxc_atomic_add(mut ctx.next_idx, 0usize, 1)
@@ -17738,27 +17753,41 @@ fn wave_read_worker(ctx: mut WaveReadCtx) {
             var ch_extras: List<i64> = []
             var is_parsed = false
             var is_fast_sp = false
-            let slen = sub_src.len()
-            if slen >= 98304 {
-                let nj = ctx.n_jobs
-                var want_ch = slen / 98304 + 1
-                if want_ch > nj * 3 { want_ch = nj * 3 }
-                if not sub_src.contains("/*") {
-                    let (cs_out, cp_out, ce_out) = split_large_calx_source_fast(__calxc_borrow_str_val(sub_src), want_ch)
-                    ch_srcs = cs_out
-                    ch_loffs = cp_out
-                    ch_extras = ce_out
-                    is_fast_sp = true
-                } else {
-                    let (cs_out, cl_out) = split_large_calx_source(__calxc_borrow_str_val(sub_src), want_ch)
-                    ch_srcs = cs_out
-                    ch_loffs = cl_out
+            var ast_key: u64 = 0
+            if use_ast_cache {
+                ast_key = hash_str_64(sub_src) ^ hash_str_64(sub_mod)
+                let (c_hit, c_pool) = load_cached_ast(full_path.copy(), ast_key)
+                if c_hit {
+                    ctx.pools[k] = c_pool
+                    is_parsed = true
                 }
-            } else {
-                let (sp, ret_intern) = parse_source_standalone_ex(full_path.copy(), sub_src, sub_mod.copy(), tok_intern)
-                tok_intern = ret_intern
-                ctx.pools[k] = sp
-                is_parsed = true
+            }
+            if not is_parsed {
+                let slen = sub_src.len()
+                if slen >= 98304 {
+                    let nj = ctx.n_jobs
+                    var want_ch = slen / 98304 + 1
+                    if want_ch > nj * 3 { want_ch = nj * 3 }
+                    if not sub_src.contains("/*") {
+                        let (cs_out, cp_out, ce_out) = split_large_calx_source_fast(__calxc_borrow_str_val(sub_src), want_ch)
+                        ch_srcs = cs_out
+                        ch_loffs = cp_out
+                        ch_extras = ce_out
+                        is_fast_sp = true
+                    } else {
+                        let (cs_out, cl_out) = split_large_calx_source(__calxc_borrow_str_val(sub_src), want_ch)
+                        ch_srcs = cs_out
+                        ch_loffs = cl_out
+                    }
+                } else {
+                    let (sp, ret_intern) = parse_source_standalone_ex(full_path.copy(), sub_src, sub_mod.copy(), tok_intern)
+                    tok_intern = ret_intern
+                    if use_ast_cache and sp.diags.len() == 0 {
+                        save_cached_ast(full_path.copy(), ast_key, sp)
+                    }
+                    ctx.pools[k] = sp
+                    is_parsed = true
+                }
             }
             ctx.res[k] = WaveReadRes {
                 ok: true,
@@ -17777,6 +17806,7 @@ fn wave_read_worker(ctx: mut WaveReadCtx) {
             }
         }
     }
+    __calxc_scratch_free()
 }
 
 fn wave_rebase_worker(ctx: mut WaveRebaseCtx) {
@@ -17814,6 +17844,7 @@ fn wave_parse_worker(ctx: mut WaveParseCtx) {
         tok_intern = ret_intern
         ctx.pools[tid] = sub_pool
     }
+    __calxc_scratch_free()
 }
 
 fn calxc_jobs_count() -> usize {
@@ -18553,29 +18584,10 @@ fn lower_expr_call(lo: mut Lowerer, e: Expr) -> i32 {
     if cname == "write_text" and e.args.len() == 2 and use_native_os {
         let pv = lower_expr(mut lo, e.args[0])
         let sv = lower_expr(mut lo, e.args[1])
-        // Convert string to List<u8> and call FsWriteBytes
-        let ln = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.StrLen, IrType.I64, sv, -1, -1, 0, 0, 0.0, [])
-        let z = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.ConstInt, IrType.I64, -1, -1, -1, 0, 0, 0.0, [])
-        let one = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.ConstInt, IrType.I64, -1, -1, -1, 1, 0, 0.0, [])
-        let bl = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.ListRepeat, IrType.List, ln, z, -1, 1, 0, 0.0, [])
-        let islot = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.Alloca, IrType.Ptr, -1, -1, -1, 8, 0, 0.0, [])
-        emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.Store, islot, z, -1, 0, 0, [])
-        let cb = new_block(mut lo.cur_fn, String("wt.c"))
-        let bb = new_block(mut lo.cur_fn, String("wt.b"))
-        let eb = new_block(mut lo.cur_fn, String("wt.e"))
-        emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.Br, -1, -1, -1, i64(cb), 0, [])
-        lo.cur_blk = cb
-        let iv = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.Load, IrType.I64, islot, -1, -1, 0, 0, 0.0, [])
-        let lt = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.CmpLt, IrType.Bool, iv, ln, -1, 0, 0, 0.0, [])
-        emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.CondBr, lt, -1, -1, i64(bb), i64(eb), [])
-        lo.cur_blk = bb
-        let ch = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.StrByteAt, IrType.I64, sv, iv, -1, 0, 0, 0.0, [])
-        emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.ListSetUnchecked, bl, iv, ch, 1, 0, [])
-        let ni = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.Add, IrType.I64, iv, one, -1, 0, 0, 0.0, [])
-        emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.Store, islot, ni, -1, 0, 0, [])
-        emit_void(mut lo.cur_fn, lo.cur_blk, IrOp.Br, -1, -1, -1, i64(cb), 0, [])
-        lo.cur_blk = eb
-        return emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.FsWriteBytes, IrType.Ptr, pv, bl, -1, 0, 0, 0.0, [])
+        // StrBuf* shares the exact [0]=u8* data, [8]=i64 len layout as packed List<u8> -> direct zero-copy WriteFile!
+        let r = emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.FsWriteBytes, IrType.Ptr, pv, sv, -1, 0, 0, 0.0, [])
+        lo.val_err_ty.insert(r, String("String"))
+        return r
     }
     if cname == "cx_env_os" {
         return emit_inst(mut lo.cur_fn, lo.cur_blk, IrOp.ConstInt, IrType.I64, -1, -1, -1, 1, 0, 0.0, [])
@@ -24684,7 +24696,6 @@ pub fn lower_program_opts(file_path: String, src: own String, test_mode: bool, o
         if wave_items.len() >= 4 and __calxc_is_native() and n_jobs_wave > 1 {
             let wt_par0 = if prof { unsafe { Instant.now() } } else { pt0 }
             wave_par_files += wave_items.len()
-            __calxc_ast_pause()
             var read_res: List<WaveReadRes> = []
             var read_pools: List<AstPool> = []
             for _ in 0usize..wave_items.len() {
@@ -24868,7 +24879,6 @@ pub fn lower_program_opts(file_path: String, src: own String, test_mode: bool, o
                 all_loffs = rb_ctx.loffs
                 did_par_rebase = true
             }
-            __calxc_ast_begin()
             var ti_cur: usize = 0
             for wi in 0usize..rctx.items.len() {
                 if not rctx.res[wi].ok { continue }
@@ -26199,6 +26209,12 @@ pub fn lower_program_opts(file_path: String, src: own String, test_mode: bool, o
             }
         }
         eprintln("  [prof:front] load+parse={pt_parse.secs_since(pt0) * 1000.0:.1}ms attr={pt_attr.secs_since(pt_parse) * 1000.0:.1}ms check={pt_check.secs_since(pt_attr) * 1000.0:.1}ms reg={pt_reg.secs_since(pt_check) * 1000.0:.1}ms lower={pt_low.secs_since(pt_reg) * 1000.0:.1}ms | mods={lo.mod_files.len()} pool_fns={n_orig_fns} lowered={non_empty_fns}/{lo.mod.fns.len()} insts={total_insts}")
+    }
+    lo.mod.dep_files.push(fresh_main_str(file_path.copy()))
+    for mf in lo.mod_files.values() {
+        if not mf.is_empty() and mf != file_path {
+            lo.mod.dep_files.push(fresh_main_str(mf.copy()))
+        }
     }
     if lo.diags.len() == 0 {
         __calxc_ast_free()

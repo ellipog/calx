@@ -275,6 +275,7 @@ pub struct IrModule {
     pub export_param_types: List<List<String>>
     pub on_load_fn: i32
     pub jump_tables: List<List<i32>>
+    pub dep_files: List<String>
 }
 
 pub fn new_module() -> IrModule {
@@ -291,6 +292,7 @@ pub fn new_module() -> IrModule {
         export_param_types: [],
         on_load_fn: -1,
         jump_tables: [],
+        dep_files: [],
     }
 }
 

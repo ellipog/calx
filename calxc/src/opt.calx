@@ -6172,10 +6172,11 @@ fn opt_worker_post(ctx: mut OptParCtx) {
         var fi = start
         while fi < end {
             let run_pre = fi < tlen and ctx.touched[fi]
-            opt_fn_post_pass(mut ctx.m.fns[fi], fi, mut ctx.m.jump_tables, ctx.der_copy_fns, mut sc, ctx.oob_sid, ctx.large_mod, run_pre, false)
+            opt_fn_post_pass(mut ctx.m.fns[fi], fi, mut ctx.m.jump_tables, ctx.der_copy_fns, mut sc, ctx.oob_sid, ctx.large_mod, run_pre, true)
             fi += 1
         }
     }
+    __calxc_scratch_free()
 }
 
 pub fn optimize_module(m: mut IrModule) {

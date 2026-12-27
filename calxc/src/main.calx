@@ -668,20 +668,34 @@ fn compile_file_opts(input: String, output: String, target: TargetOs, ct: Codege
         eprintln("calxc: writing `{output}`: {e}")
         return CompileStats { ok: false, front_ms: 0.0, opt_ms: 0.0, codegen_ms: 0.0, emit_ms: 0.0, total_ms: 0.0, out_bytes: 0 }
     }
-    if is_exe_mode and cache_enabled() and not test_mode and mod.fns.len() <= 200 {
-        var dep_ps: List<String> = [input.copy()]
+    if is_exe_mode and cache_enabled() and not test_mode {
+        var dep_ps: List<String> = []
         var dep_hs: List<u64> = []
-        let (ok_h, hv) = hash_file_64(input.copy())
-        if ok_h {
-            dep_hs.push(hv)
-            var all_c_ok = true
+        var seen_dep = Map<String, bool>()
+        var all_dep_ok = true
+        if mod.dep_files.len() > 0 {
+            for di in 0usize..mod.dep_files.len() {
+                let dp = mod.dep_files[di].copy()
+                if dp.is_empty() or seen_dep.contains(dp) { continue }
+                seen_dep.insert(dp.copy(), true)
+                let (ok_h, hv) = hash_file_64(dp.copy())
+                if ok_h { dep_ps.push(dp); dep_hs.push(hv) } else { all_dep_ok = false; break }
+            }
+        } else {
+            let (ok_h, hv) = hash_file_64(input.copy())
+            if ok_h { dep_ps.push(input.copy()); dep_hs.push(hv) } else { all_dep_ok = false }
+        }
+        if all_dep_ok {
             for ci in 0usize..c_sources_keep.len() {
-                let (ok_ch, chv) = hash_file_64(c_sources_keep[ci].copy())
-                if ok_ch { dep_ps.push(c_sources_keep[ci].copy()); dep_hs.push(chv) } else { all_c_ok = false }
+                let cp = c_sources_keep[ci].copy()
+                if seen_dep.contains(cp) { continue }
+                seen_dep.insert(cp.copy(), true)
+                let (ok_ch, chv) = hash_file_64(cp.copy())
+                if ok_ch { dep_ps.push(cp); dep_hs.push(chv) } else { all_dep_ok = false; break }
             }
-            if all_c_ok {
-                store_artifact_cache(ckey, dep_ps, dep_hs, bytes, c_dll_path, c_dll_name)
-            }
+        }
+        if all_dep_ok and dep_ps.len() > 0 {
+            store_artifact_cache(ckey, dep_ps, dep_hs, bytes, c_dll_path, c_dll_name)
         }
     }
     let t4 = unsafe { Instant.now() }

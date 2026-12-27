@@ -13,7 +13,7 @@
 //          invoked when a C file actually changes.
 
 import std.env.{started_as, variable}
-import std.fs.{is_file, make_dir_all, read, read_text, temp_dir, write}
+import std.fs.{is_file, make_dir_all, read, read_text, temp_dir, write, write_text}
 import std.path
 import ast.{AstPool, AttrUse, ConstDecl, Diag, EnumDecl, Expr, ExprKind, FnDecl, ImportDecl, InterfaceDecl, MatchArm, MatchPat, MatchPatKind, ParamDecl, Stmt, StmtKind, StructDecl, StructField, TypeAliasDecl, new_pool}
 
@@ -292,10 +292,9 @@ fn read_file_bytes(p: String) -> (bool, List<u8>) {
 pub fn default_compiler_sig() -> String {
     let exe = started_as()
     if not exe.is_empty() {
-        let (is_ok, bytes) = read_file_bytes(exe.copy())
+        let (is_ok, h) = hash_file_64(exe.copy())
         if is_ok {
-            let h = hash_bytes_64(bytes)
-            return "{normalize_path_key(exe)}|{bytes.len()}|{hex64(h)}"
+            return "{normalize_path_key(exe)}|{hex64(h)}"
         }
         return normalize_path_key(exe)
     }
@@ -337,39 +336,59 @@ fn verify_deps_parallel(dep_paths: List<String>, dep_hashes: List<u64>) -> bool 
         return true
     }
 
-    // 4-way parallel verification: shard 0 on main thread, shards 1..3 on worker threads
-    let q1 = n / 4
-    let q2 = (n * 2) / 4
-    let q3 = (n * 3) / 4
+    // 12-way parallel verification across multi-core CPUs
+    let n_shards: usize = if n >= 128 { 12 } else { 4 }
+    var jobs: List<DepCheckJob> = []
+    for s in 0usize..n_shards {
+        let lo = (n * s) / n_shards
+        let hi = (n * (s + 1)) / n_shards
+        var ps: List<String> = []
+        var hs: List<u64> = []
+        ps.reserve(hi - lo)
+        hs.reserve(hi - lo)
+        for i in lo..hi {
+            ps.push(__calxc_borrow_str(dep_paths, i))
+            hs.push(dep_hashes[i])
+        }
+        jobs.push(DepCheckJob { paths: ps, hashes: hs, ok: false })
+    }
+    var handles: List<i64> = []
+    for s in 1usize..n_shards {
+        handles.push(__calxc_spawn_depcheck(dep_check_worker, mut jobs[s]))
+    }
+    dep_check_worker(mut jobs[0])
+    for hi in 0usize..handles.len() {
+        if handles[hi] != 0 { __calxc_join(handles[hi]) }
+    }
+    for s in 0usize..n_shards {
+        if not jobs[s].ok { return false }
+    }
+    return true
+}
 
-    var p0: List<String> = []; var h0: List<u64> = []
-    var p1: List<String> = []; var h1: List<u64> = []
-    var p2: List<String> = []; var h2: List<u64> = []
-    var p3: List<String> = []; var h3: List<u64> = []
-    p0.reserve(q1); h0.reserve(q1)
-    p1.reserve(q2 - q1); h1.reserve(q2 - q1)
-    p2.reserve(q3 - q2); h2.reserve(q3 - q2)
-    p3.reserve(n - q3); h3.reserve(n - q3)
-
-    for i in 0usize..q1 { p0.push(__calxc_borrow_str(dep_paths, i)); h0.push(dep_hashes[i]) }
-    for i in q1..q2 { p1.push(__calxc_borrow_str(dep_paths, i)); h1.push(dep_hashes[i]) }
-    for i in q2..q3 { p2.push(__calxc_borrow_str(dep_paths, i)); h2.push(dep_hashes[i]) }
-    for i in q3..n { p3.push(__calxc_borrow_str(dep_paths, i)); h3.push(dep_hashes[i]) }
-
-    var j0 = DepCheckJob { paths: p0, hashes: h0, ok: false }
-    var j1 = DepCheckJob { paths: p1, hashes: h1, ok: false }
-    var j2 = DepCheckJob { paths: p2, hashes: h2, ok: false }
-    var j3 = DepCheckJob { paths: p3, hashes: h3, ok: false }
-
-    let t1 = __calxc_spawn_depcheck(dep_check_worker, mut j1)
-    let t2 = __calxc_spawn_depcheck(dep_check_worker, mut j2)
-    let t3 = __calxc_spawn_depcheck(dep_check_worker, mut j3)
-    dep_check_worker(mut j0)
-    if t1 != 0 { __calxc_join(t1) }
-    if t2 != 0 { __calxc_join(t2) }
-    if t3 != 0 { __calxc_join(t3) }
-
-    return j0.ok and j1.ok and j2.ok and j3.ok
+fn fast_copy_cached_file(src_path: String, dst_path: String) -> (bool, usize) {
+    // Fast zero-copy path on native calxc: read_text returns raw bytes in StrBuf and write_text writes in 1 syscall!
+    if let ok(some(raw)) = read_text(src_path.copy()) {
+        let n = raw.len()
+        if not dst_path.is_empty() {
+            ensure_parent_dir_for(dst_path.copy())
+            if let err(_) = write_text(dst_path, raw) {
+                return (false, 0)
+            }
+        }
+        return (true, n)
+    }
+    // Stage-0 fallback for binary files (where read_text returns ok(none) on non-UTF-8)
+    let (ok_b, bytes) = read_file_bytes(src_path)
+    if not ok_b { return (false, 0) }
+    let n = bytes.len()
+    if not dst_path.is_empty() {
+        ensure_parent_dir_for(dst_path.copy())
+        if let err(_) = write(dst_path, bytes) {
+            return (false, 0)
+        }
+    }
+    return (true, n)
 }
 
 pub fn try_artifact_cache_hit(key: CacheKeyInput, out_path: String) -> (bool, usize) {
@@ -462,33 +481,20 @@ pub fn try_artifact_cache_hit(key: CacheKeyInput, out_path: String) -> (bool, us
         return (false, 0)
     }
 
-    // Read cached binary
-    let (ok_bin, bin_bytes) = read_file_bytes(m_out_bin)
-    if not ok_bin { return (false, 0) }
-    let out_len = bin_bytes.len()
-
     // Copy optional companion `[c]` DLL next to `out_path`
     if not out_path.is_empty() and not m_cdll_cache.is_empty() and not m_cdll_name.is_empty() {
-        let (ok_cdll, cdll_bytes) = read_file_bytes(m_cdll_cache)
-        if not ok_cdll { return (false, 0) }
-        ensure_parent_dir_for(out_path.copy())
         let cdll_dst = if let out_dir = path.parent_dir(out_path.copy()) {
             path.join(out_dir, m_cdll_name)
         } else {
             m_cdll_name
         }
-        if let err(_) = write(cdll_dst, cdll_bytes) {
-            return (false, 0)
-        }
+        let (ok_cdll, _) = fast_copy_cached_file(m_cdll_cache, cdll_dst)
+        if not ok_cdll { return (false, 0) }
     }
 
     // Copy cached binary to `out_path`
-    if not out_path.is_empty() {
-        ensure_parent_dir_for(out_path.copy())
-        if let err(_) = write(out_path, bin_bytes) {
-            return (false, 0)
-        }
-    }
+    let (ok_bin, out_len) = fast_copy_cached_file(m_out_bin, out_path)
+    if not ok_bin { return (false, 0) }
     return (true, out_len)
 }
 
