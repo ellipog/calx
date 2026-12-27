@@ -58,7 +58,11 @@ fn run(cases: List<Case>, checked_cache: String?, expect_trap: bool = false) -> 
     }
     var said: List<String> = []
     for o in output_all(cmds, 4)! {
-        assert(not o.status.timed_out, "{cases[said.len()].path} timed out")
+        if o.status.timed_out {
+            let i = said.len()
+            let mode = if cases[i].release { "release" } else { "debug" }
+            panic("{cases[i].path} ({mode}) timed out: {o.error_text()}")
+        }
         if expect_trap {
             // A failed build or a runtime panic isn't evidence of a sanitizer trap.
             let code = o.status.code ?? 0
@@ -69,9 +73,9 @@ fn run(cases: List<Case>, checked_cache: String?, expect_trap: bool = false) -> 
             } else if arch() == "x86_64" {
                 code == 83
             } else {
-                code == 83 or code == 133
+                code == 83 or code == 85
             }
-            assert(trapped, "expected a sanitizer trap, got {o.status}: {o.error_text()}")
+            assert(trapped and o.error_text().contains("checking the unaligned read"), "expected a sanitizer trap, got {o.status}: {o.error_text()}")
         }
         var text = String()
         for line in "{o.text()}{o.error_text()}".lines() {
@@ -119,7 +123,7 @@ fn main() {
     // compilers can each build a copy of the runtime from an empty cache.
     var odd: List<Case> = []
     for release in [false, true] {
-        odd.push(Case { path: "{dir}/odd.calx", release: release, right: String("3978425819141910832\n") })
+        odd.push(Case { path: "{dir}/odd/odd.calx", release: release, right: String("3978425819141910832\n") })
     }
     let stopped = run(odd, some(cache.copy()), true)
     let said = run(cases, some(cache))
@@ -141,27 +145,45 @@ fn main() {
     // out: true false true
 }
 
-// file: odd.calx
-import std.env.{os}
-import std.panic.{Panic, PanicHook, on_panic}
-import std.process.{exit}
+// file: odd/calx.toml
+[package]
+name = "odd"
+version = "0.1.0"
 
-// A trap on Linux can otherwise involve the host's core collector.
-struct Trap {}
+[c]
+sources = ["trap.c"]
 
-impl PanicHook for Trap {
-    fn run(own self, p: Panic) {
-        if p.location == "<signal>" and p.message.contains("illegal instruction") {
-            exit(83)
-        }
-        exit(84)
-    }
+// file: odd/trap.c
+// On Linux clang can use SIGILL or, on Arm, SIGTRAP. The latter bypasses
+// the panic hook. Catch both in this process so neither starts a core dump.
+#ifdef __linux__
+#define _POSIX_C_SOURCE 200809L
+#include <signal.h>
+#include <stdlib.h>
+
+static void caught(int sig, siginfo_t *info, void *context) {
+    (void)context;
+    if (info->si_code <= 0) _Exit(84); // Reject signals sent by another thread or process.
+    _Exit(sig == SIGILL ? 83 : 85);
 }
 
+void catch_trap(void) {
+    struct sigaction a = {0};
+    a.sa_sigaction = caught;
+    a.sa_flags = SA_SIGINFO;
+    sigemptyset(&a.sa_mask);
+    if (sigaction(SIGILL, &a, NULL) || sigaction(SIGTRAP, &a, NULL)) _Exit(84);
+}
+#else
+void catch_trap(void) {}
+#endif
+
+// file: odd/odd.calx
+import std.env.{variable}
+
+extern "C" fn catch_trap()
+
 fn main() {
-    if os() == "linux" {
-        unsafe { on_panic(Trap {}) }
-    }
     let text = "0123456789abcdefghijklmnopqrstuvwxyz"
     var bytes = text.to_bytes()
     unsafe {
@@ -170,6 +192,10 @@ fn main() {
         let at = p.add(9 - p.addr() % 8)
         for i in 0usize..8 {
             at.add(i).write(u8.wrap(48 + i))
+        }
+        if variable("CCC_OVERRIDE_OPTIONS") != none {
+            catch_trap()
+            eprintln("checking the unaligned read")
         }
         println("{at.cast<i64>().read()}")
     }
