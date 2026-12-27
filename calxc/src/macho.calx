@@ -154,10 +154,11 @@ pub fn emit_macho64(img: CodeImage, is_arm64: bool) -> List<u8> {
     let cmd_dysymtab_sz: i64 = 80
     let cmd_dylinker_sz: i64 = align_up(12 + i64.wrap(dylinker_path.len()) + 1, 8)
     let cmd_dylib_sz: i64 = align_up(24 + i64.wrap(dylib_path.len()) + 1, 8)
+    let cmd_build_ver_sz: i64 = 24
     let cmd_main_sz: i64 = 24
 
-    let ncmds: i64 = 9
-    let sizeofcmds: i64 = cmd_pagezero_sz + cmd_text_sz + cmd_data_sz + cmd_linkedit_sz + cmd_symtab_sz + cmd_dysymtab_sz + cmd_dylinker_sz + cmd_dylib_sz + cmd_main_sz
+    let ncmds: i64 = 10
+    let sizeofcmds: i64 = cmd_pagezero_sz + cmd_text_sz + cmd_data_sz + cmd_linkedit_sz + cmd_symtab_sz + cmd_dysymtab_sz + cmd_dylinker_sz + cmd_dylib_sz + cmd_build_ver_sz + cmd_main_sz
     let hdr_end: i64 = 32 + sizeofcmds
 
     // Place __text and __const inside __TEXT right after the Mach-O headers
@@ -277,7 +278,15 @@ pub fn emit_macho64(img: CodeImage, is_arm64: bool) -> List<u8> {
     let dylib_pad = cmd_dylib_sz - (24 + i64.wrap(dylib_path.len()) + 1)
     push_zeros(mut out, dylib_pad)
 
-    // 9. LC_MAIN
+    // 9. LC_BUILD_VERSION (PLATFORM_MACOS = 1, minos 11.0.0, sdk 14.0.0)
+    push_u32(mut out, 0x32) // LC_BUILD_VERSION
+    push_u32(mut out, cmd_build_ver_sz)
+    push_u32(mut out, 1)          // platform: PLATFORM_MACOS
+    push_u32(mut out, 0x000B0000) // minos: 11.0.0
+    push_u32(mut out, 0x000E0000) // sdk: 14.0.0
+    push_u32(mut out, 0)          // ntools
+
+    // 10. LC_MAIN
     push_u32(mut out, 0x80000028) // LC_MAIN
     push_u32(mut out, cmd_main_sz)
     push_u64(mut out, text_off + img.entry_off) // entryoff (file offset in __TEXT)

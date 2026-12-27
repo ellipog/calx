@@ -2623,8 +2623,12 @@ fn emit_arm64_micro_runtime(a: mut Arm64Asm, main_fn: i32) -> (i64, List<i64>) {
         a64_syscall(mut a, 56, 5)        // openat
     }
     let l_isf_no = new_label(mut a)
-    a64_cmp_imm(mut a, X0, 0)
-    a64_b_cond(mut a, COND_LT, l_isf_no)
+    if is_darwin_os(a.os) {
+        a64_b_cond(mut a, COND_HS, l_isf_no)
+    } else {
+        a64_cmp_imm(mut a, X0, 0)
+        a64_b_cond(mut a, COND_LT, l_isf_no)
+    }
     // close(fd)
     a64_syscall(mut a, 57, 6)
     a64_mov_imm64(mut a, X0, 1)
@@ -2655,8 +2659,12 @@ fn emit_arm64_micro_runtime(a: mut Arm64Asm, main_fn: i32) -> (i64, List<i64>) {
         a64_syscall(mut a, 56, 5)
     }
     let l_fr_err = new_label(mut a)
-    a64_cmp_imm(mut a, X0, 0)
-    a64_b_cond(mut a, COND_LT, l_fr_err)
+    if is_darwin_os(a.os) {
+        a64_b_cond(mut a, COND_HS, l_fr_err)
+    } else {
+        a64_cmp_imm(mut a, X0, 0)
+        a64_b_cond(mut a, COND_LT, l_fr_err)
+    }
     a64_mov_rr(mut a, X19, X0) // fd
     a64_mov_imm64(mut a, X0, 24)
     a64_bl_rt(mut a, RT_ALLOC)
@@ -2671,6 +2679,9 @@ fn emit_arm64_micro_runtime(a: mut Arm64Asm, main_fn: i32) -> (i64, List<i64>) {
     a64_mov_rr(mut a, X1, X21)
     a64_mov_imm64(mut a, X2, 4096)
     a64_syscall(mut a, 63, 3) // read
+    if is_darwin_os(a.os) {
+        a64_b_cond(mut a, COND_HS, l_fr_eof)
+    }
     a64_cmp_imm(mut a, X0, 0)
     a64_b_cond(mut a, COND_LE, l_fr_eof)
     // Append X0 bytes from X21 to StrBuf X20
@@ -2737,8 +2748,12 @@ fn emit_arm64_micro_runtime(a: mut Arm64Asm, main_fn: i32) -> (i64, List<i64>) {
         a64_syscall(mut a, 56, 5)
     }
     let l_fw_err = new_label(mut a)
-    a64_cmp_imm(mut a, X0, 0)
-    a64_b_cond(mut a, COND_LT, l_fw_err)
+    if is_darwin_os(a.os) {
+        a64_b_cond(mut a, COND_HS, l_fw_err)
+    } else {
+        a64_cmp_imm(mut a, X0, 0)
+        a64_b_cond(mut a, COND_LT, l_fw_err)
+    }
     a64_mov_rr(mut a, X20, X0) // fd
     a64_ldr64_uoff(mut a, X1, X19, 0)
     a64_ldr64_uoff(mut a, X2, X19, 8)
@@ -2776,8 +2791,12 @@ fn emit_arm64_micro_runtime(a: mut Arm64Asm, main_fn: i32) -> (i64, List<i64>) {
         a64_syscall(mut a, 35, 10) // unlinkat
     }
     let l_rm_err = new_label(mut a)
-    a64_cmp_imm(mut a, X0, 0)
-    a64_b_cond(mut a, COND_LT, l_rm_err)
+    if is_darwin_os(a.os) {
+        a64_b_cond(mut a, COND_HS, l_rm_err)
+    } else {
+        a64_cmp_imm(mut a, X0, 0)
+        a64_b_cond(mut a, COND_LT, l_rm_err)
+    }
     a64_mov_imm64(mut a, X0, 0)
     a64_mov_imm64(mut a, X1, 0)
     a64_bl_rt(mut a, RT_PAIR_NEW)

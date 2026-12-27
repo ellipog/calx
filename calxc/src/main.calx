@@ -21,7 +21,7 @@ import pe.{PeExport, emit_coff_import_lib, emit_coff_staticlib, emit_pe64, emit_
 import elf.{ElfExport, emit_elf64, emit_elf64_so, emit_elf64_staticlib}
 import cheader.{CExportSig, emit_c_header_full}
 import wasm.{emit_wasm32}
-import cache.{CacheKeyInput, cache_dir, cache_enabled, default_compiler_sig, ensure_cache_obj_dir, hash_bytes_64_sampled_mut, hash_file_64, hash_str_64, hex64, incr_check_plan, incr_save_state, manifest_build_info_state, store_artifact_cache_ex, store_cached_pdb, store_cdll_cache_ex, try_artifact_cache_hit, try_artifact_cache_run_path, try_cached_pdb_restore, try_cdll_cache_ex, win_long_path}
+import cache.{CacheKeyInput, cache_dir, cache_dir_raw, cache_enabled, complete_artifact_cache_hit, default_compiler_sig, ensure_cache_obj_dir, fast_stat_size_mtime, fast_write_bytes_mut, hash_bytes_64_sampled_mut, hash_deps_parallel_for_store, hash_file_64, hash_str_64, hex64, incr_check_plan, incr_save_state, probe_artifact_manifest, store_artifact_cache_ex, store_artifact_cache_v2, store_cached_pdb, store_cdll_cache_ex, try_artifact_cache_run_path, try_cached_pdb_restore_probe, try_cdll_cache_ex, verify_manifest_deps_fast, win_long_path}
 
 fn __calxc_bytes_append(dst: mut List<u8>, src: List<u8>) {
     dst.reserve(dst.len() + src.len())
@@ -893,7 +893,7 @@ fn ensure_clang_toolbin_path(cc: String) -> String {
     let lld_gnu = path.join(cc_dir.copy(), String("ld.lld.exe"))
     let lld_lnk = path.join(cc_dir.copy(), String("lld-link.exe"))
     if is_file(win_long_path(lld_gnu.copy())) and not is_file(win_long_path(lld_lnk)) {
-        let tbin = path.join(cache_dir(), String("toolbin"))
+        let tbin = path.join(cache_dir_raw(), String("toolbin"))
         let shim_lld = path.join(tbin.copy(), String("lld-link.exe"))
         if not is_file(win_long_path(shim_lld.copy())) {
             ensure_parent_dir(shim_lld.copy())
@@ -1170,39 +1170,6 @@ fn validate_calx_toml_c(input: String) -> bool {
         } else { break }
     }
     return true
-}
-
-fn scan_embed_deps_in_file(file_path: String, out: mut List<String>) {
-    let lp = win_long_path(file_path.copy())
-    let txt = match read_text(lp) {
-        ok(some(t)) => t,
-        _ => return,
-    }
-    let dir = path.parent_dir(file_path.copy()) ?? String(".")
-    let needle = String("embed(\"")
-    if txt.len() < needle.len() + 2 { return }
-    var i: usize = 0
-    while i + needle.len() < txt.len() {
-        var matched = true
-        for j in 0usize..needle.len() {
-            if txt.byte_at(i + j) != needle.byte_at(j) { matched = false; break }
-        }
-        if matched {
-            let s0 = i + needle.len()
-            var s1 = s0
-            while s1 < txt.len() and txt.byte_at(s1) != b'"' and txt.byte_at(s1) != b'\n' { s1 += 1 }
-            if s1 < txt.len() and txt.byte_at(s1) == b'"' and s1 > s0 {
-                let rel = txt[s0..s1].copy()
-                let full = if dir == "." { rel } else { path.join(dir.copy(), rel) }
-                if is_file(win_long_path(full.copy())) {
-                    out.push(full)
-                }
-            }
-            i = s1 + 1
-        } else {
-            i += 1
-        }
-    }
 }
 
 fn host_target_name() -> String {
@@ -2381,31 +2348,41 @@ fn compile_file_ex(
         compiler_sig: if cache_enabled() { default_compiler_sig() } else { String("calxc-0.1.0") },
     }
     if is_exe_mode and cache_enabled() {
-        var bi_ok = true
-        let (has_bi, saved_bi_state) = manifest_build_info_state(ckey.copy())
-        if has_bi {
-            let (_, live_bi_state) = compute_build_info_payload(input_in.copy(), is_release, false)
-            if live_bi_state != saved_bi_state {
-                bi_ok = false
+        let prof_w = (variable("CALXC_PROFILE") ?? String()) == "1"
+        let probe = probe_artifact_manifest(ckey.copy())
+        let tw1 = if prof_w { unsafe { Instant.now() } } else { t0 }
+        if probe.ok {
+            var bi_ok = true
+            if not probe.bi_state.is_empty() {
+                let live_bi_state = compute_build_info_state_only(input_in.copy(), is_release)
+                if live_bi_state != probe.bi_state {
+                    bi_ok = false
+                }
             }
-        }
-        if bi_ok {
-            ensure_parent_dir(output.copy())
-            let (hit, hit_bytes) = try_artifact_cache_hit(ckey.copy(), output.copy())
-            if hit {
-                if write_pdb and match ct { WinX64 => true, _ => false } {
-                    let pdb_dst = "{strip_file_ext(output_in.copy())}.pdb"
-                    _ = try_cached_pdb_restore(ckey.copy(), pdb_dst)
+            let tw2 = if prof_w { unsafe { Instant.now() } } else { t0 }
+            if bi_ok and verify_manifest_deps_fast(probe.raw.copy(), probe.deps_pos, probe.expected_deps) {
+                let tw3 = if prof_w { unsafe { Instant.now() } } else { t0 }
+                let (hit, hit_bytes) = complete_artifact_cache_hit(probe.copy(), output.copy())
+                let tw4 = if prof_w { unsafe { Instant.now() } } else { t0 }
+                if hit {
+                    if write_pdb and match ct { WinX64 => true, _ => false } {
+                        let pdb_dst = "{strip_file_ext(output_in.copy())}.pdb"
+                        _ = try_cached_pdb_restore_probe(ckey.copy(), probe, pdb_dst)
+                    }
+                    if not junction_dir.is_empty() {
+                        let (_, _) = win_cmd("rmdir \"{junction_dir}\" >nul 2>nul")
+                    }
+                    let t_hit = unsafe { Instant.now() }
+                    if prof_w {
+                        eprintln("  [prof:warm] probe={tw1.secs_since(t0) * 1000.0:.2}ms bi={tw2.secs_since(tw1) * 1000.0:.2}ms deps={tw3.secs_since(tw2) * 1000.0:.2}ms copy={tw4.secs_since(tw3) * 1000.0:.2}ms pdb={t_hit.secs_since(tw4) * 1000.0:.2}ms")
+                    }
+                    let ms = t_hit.secs_since(t0) * 1000.0
+                    return CompileStats { ok: true, cache_hit: true, front_ms: 0.0, opt_ms: 0.0, codegen_ms: 0.0, emit_ms: ms, total_ms: ms, out_bytes: hit_bytes }
                 }
-                if not junction_dir.is_empty() {
-                    let (_, _) = win_cmd("rmdir \"{junction_dir}\" >nul 2>nul")
-                }
-                let t_hit = unsafe { Instant.now() }
-                let ms = t_hit.secs_since(t0) * 1000.0
-                return CompileStats { ok: true, cache_hit: true, front_ms: 0.0, opt_ms: 0.0, codegen_ms: 0.0, emit_ms: ms, total_ms: ms, out_bytes: hit_bytes }
             }
         }
     }
+    ensure_calx_rt_dll_env()
     if not validate_calx_toml_c(input_in.copy()) {
         if not junction_dir.is_empty() {
             let (_, _) = win_cmd("rmdir \"{junction_dir}\" >nul 2>nul")
@@ -3009,30 +2986,33 @@ fn compile_file_ex(
     let t_em2 = if prof { unsafe { Instant.now() } } else { t3 }
     let out_len = bytes.len()
     let need_cache_store = is_exe_mode and cache_enabled()
-    let pdb_hash: u64 = if write_pdb and match ct { WinX64 => true, _ => false } {
+    let pdb_hash: u64 = if (write_pdb and match ct { WinX64 => true, _ => false }) or need_cache_store {
         hash_bytes_64_sampled_mut(mut bytes)
     } else {
         0u64
     }
     let t_em3 = if prof { unsafe { Instant.now() } } else { t3 }
-    if need_cache_store {
-        if let err(e) = write(output.copy(), bytes.copy()) {
-            eprintln("calxc: writing `{output_in}`: {e}")
-            return empty_stats(false)
-        }
-    } else {
-        if let err(e) = write(output.copy(), bytes) {
-            eprintln("calxc: writing `{output_in}`: {e}")
-            return empty_stats(false)
-        }
+    if not fast_write_bytes_mut(output.copy(), mut bytes) {
+        eprintln("calxc: writing `{output_in}` failed")
+        return empty_stats(false)
     }
     let t_em4 = if prof { unsafe { Instant.now() } } else { t3 }
+    var pdb_dst_saved = String()
+    var pdb_sz_saved: i64 = -1
+    var pdb_mt_saved: i64 = 0
     if write_pdb and match ct { WinX64 => true, _ => false } {
         let pdb_bytes = make_minimal_pdb(pdb_hash, pe_pdb_name)
-        let pdb_dst = win_long_path("{strip_file_ext(output_in.copy())}.pdb")
-        match write(pdb_dst, pdb_bytes.copy()) { ok => {}, err(_) => {} }
+        let pdb_dst_raw = "{strip_file_ext(output_in.copy())}.pdb"
+        let pdb_dst = win_long_path(pdb_dst_raw.copy())
+        match write(pdb_dst.copy(), pdb_bytes.copy()) { ok => {}, err(_) => {} }
         if need_cache_store {
             store_cached_pdb(ckey.copy(), pdb_bytes)
+            let (ok_ps, psz, pmt) = fast_stat_size_mtime(pdb_dst_raw.copy())
+            if ok_ps {
+                pdb_dst_saved = pdb_dst_raw
+                pdb_sz_saved = psz
+                pdb_mt_saved = pmt
+            }
         }
     }
     if prof {
@@ -3040,64 +3020,89 @@ fn compile_file_ex(
         eprintln("  [prof:emit] pe={t_em1.secs_since(t_em0) * 1000.0:.1}ms rsrc={t_em2.secs_since(t_em1) * 1000.0:.1}ms pdbh={t_em3.secs_since(t_em2) * 1000.0:.1}ms write={t_em4.secs_since(t_em3) * 1000.0:.1}ms pdbw={t_em5.secs_since(t_em4) * 1000.0:.1}ms")
     }
     if need_cache_store {
-        var dep_ps: List<String> = []
-        var dep_hs: List<u64> = []
+        var base_ps: List<String> = []
         var seen_dep = Map<String, bool>()
-        var all_dep_ok = true
-        var embed_extra: List<String> = []
         if mod.dep_files.len() > 0 {
+            base_ps.reserve(mod.dep_files.len())
             for di in 0usize..mod.dep_files.len() {
                 let dp = mod.dep_files[di].copy()
                 if dp.is_empty() or seen_dep.contains(dp) { continue }
                 seen_dep.insert(dp.copy(), true)
-                scan_embed_deps_in_file(dp.copy(), mut embed_extra)
-                let (ok_h, hv) = hash_file_64(dp.copy())
-                if ok_h { dep_ps.push(dp); dep_hs.push(hv) } else { all_dep_ok = false; break }
+                base_ps.push(dp)
             }
         } else {
-            scan_embed_deps_in_file(input.copy(), mut embed_extra)
-            let (ok_h, hv) = hash_file_64(input.copy())
-            if ok_h { dep_ps.push(input.copy()); dep_hs.push(hv) } else { all_dep_ok = false }
+            seen_dep.insert(input.copy(), true)
+            base_ps.push(input.copy())
         }
+        let (ok_base, base_hs, base_szs, base_mts, embed_extra) = hash_deps_parallel_for_store(base_ps.copy(), true)
+        var all_dep_ok = ok_base
+        var dep_ps = base_ps
+        var dep_hs = base_hs
+        var dep_szs = base_szs
+        var dep_mts = base_mts
         if all_dep_ok {
+            var extra_ps: List<String> = []
             for ei in 0usize..embed_extra.len() {
                 let ep = embed_extra[ei].copy()
                 if seen_dep.contains(ep) { continue }
                 seen_dep.insert(ep.copy(), true)
-                let (ok_eh, ehv) = hash_file_64(ep.copy())
-                if ok_eh { dep_ps.push(ep); dep_hs.push(ehv) } else { all_dep_ok = false; break }
+                extra_ps.push(ep)
             }
-        }
-        if all_dep_ok {
             for ci in 0usize..c_sources_keep.len() {
                 let cp = c_sources_keep[ci].copy()
                 if seen_dep.contains(cp) { continue }
                 seen_dep.insert(cp.copy(), true)
-                let (ok_ch, chv) = hash_file_64(cp.copy())
-                if ok_ch { dep_ps.push(cp); dep_hs.push(chv) } else { all_dep_ok = false; break }
+                extra_ps.push(cp)
             }
-        }
-        if all_dep_ok {
             for ei in 0usize..c_extra_deps.len() {
                 let cp = c_extra_deps[ei].copy()
                 if seen_dep.contains(cp) { continue }
                 seen_dep.insert(cp.copy(), true)
-                let (ok_ch, chv) = hash_file_64(cp.copy())
-                if ok_ch { dep_ps.push(cp); dep_hs.push(chv) }
+                extra_ps.push(cp)
             }
             let tdirs = collect_all_toml_dirs(input_in.copy())
             for ti in 0usize..tdirs.len() {
                 let td = tdirs[ti].copy()
                 let tp = if td == "." { String("calx.toml") } else { path.join(td, String("calx.toml")) }
-                if seen_dep.contains(tp.copy()) { continue }
+                if seen_dep.contains(tp.copy()) or not is_file(win_long_path(tp.copy())) { continue }
                 seen_dep.insert(tp.copy(), true)
-                let (ok_th, thv) = hash_file_64(tp.copy())
-                if ok_th { dep_ps.push(tp); dep_hs.push(thv) }
+                extra_ps.push(tp)
+            }
+            if extra_ps.len() > 0 {
+                let (ok_ex, ex_hs, ex_szs, ex_mts, _) = hash_deps_parallel_for_store(extra_ps.copy(), false)
+                if ok_ex {
+                    for k in 0usize..extra_ps.len() {
+                        dep_ps.push(extra_ps[k].copy())
+                        dep_hs.push(ex_hs[k])
+                        dep_szs.push(ex_szs[k])
+                        dep_mts.push(ex_mts[k])
+                    }
+                } else {
+                    all_dep_ok = false
+                }
             }
         }
         if all_dep_ok and dep_ps.len() > 0 {
+            let (ok_out_st, out_dst_sz, out_dst_mt) = fast_stat_size_mtime(output.copy())
             let bi_save = if used_bi { bi_state_val } else { String() }
-            store_artifact_cache_ex(ckey.copy(), dep_ps, dep_hs, bytes, c_dll_path, c_dll_name, bi_save)
+            store_artifact_cache_v2(
+                ckey.copy(),
+                dep_ps,
+                dep_hs,
+                dep_szs,
+                dep_mts,
+                mut bytes,
+                pdb_hash,
+                output.copy(),
+                if ok_out_st { out_dst_sz } else { -1 },
+                if ok_out_st { out_dst_mt } else { 0 },
+                pdb_dst_saved,
+                pdb_sz_saved,
+                pdb_mt_saved,
+                c_dll_path,
+                c_dll_name,
+                bi_save,
+            )
             incr_save_state(ckey, incr_toml_h, incr_graph_h)
         }
     }
@@ -3330,6 +3335,22 @@ fn safe_is_dir(p_in: String) -> bool {
 }
 
 fn get_cwd_str() -> String {
+    if os() == "windows" {
+        if let ok(k32) = unsafe { CLibrary.open(String("kernel32.dll")) } {
+            let gcd = unsafe { k32.symbol(String("GetCurrentDirectoryA")).to_fn<extern "C" fn(u32, *u8) -> u32>() }
+            var buf: List<u8> = [0u8; 1024]
+            let n = unsafe { gcd(1024u32, buf.as_mut_ptr()) }
+            unsafe { k32.close() }
+            if n > 0u32 and usize(n) < 1024usize {
+                var cut: List<u8> = []
+                cut.reserve(usize(n))
+                for bi in 0usize..usize(n) { cut.push(buf[bi]) }
+                if let s = String.from_utf8(cut) {
+                    if not s.is_empty() { return s }
+                }
+            }
+        }
+    }
     if unsafe { cx_fs_current_dir() } != 0 {
         let s = rt_fs_result_str()
         if not s.is_empty() { return s }
@@ -3362,6 +3383,17 @@ fn is_abs_path_str(p: String) -> bool {
 }
 
 fn make_abs_norm_path(p_in: String) -> String {
+    if is_abs_path_str(p_in.copy()) and not p_in.starts_with("\\\\?\\") and not p_in.contains("..") and not p_in.contains("/./") and not p_in.contains("\\.\\") and not p_in.contains("//") and not p_in.ends_with(".") and not p_in.ends_with("/") and not p_in.ends_with("\\") {
+        if os() == "windows" {
+            if not p_in.contains("/") and not p_in.contains("\\\\") {
+                return p_in.copy()
+            }
+            let norm = p_in.replace("/", "\\")
+            if not norm.contains("\\\\") { return norm }
+        } else if not p_in.contains("\\") {
+            return p_in.copy()
+        }
+    }
     let sep = if os() == "windows" { String("\\") } else { String("/") }
     let raw = if is_abs_path_str(p_in.copy()) {
         p_in.copy()
@@ -3423,6 +3455,39 @@ fn sort_strings(xs: mut List<String>) {
 
 fn list_dir_names(dir: String) -> List<String> {
     var out: List<String> = []
+    if not dir.is_empty() and os() == "windows" {
+        if let ok(k32) = unsafe { CLibrary.open(String("kernel32.dll")) } {
+            let fff = unsafe { k32.symbol(String("FindFirstFileA")).to_fn<extern "C" fn(*const u8, *u8) -> i64>() }
+            let fnf = unsafe { k32.symbol(String("FindNextFileA")).to_fn<extern "C" fn(i64, *u8) -> i32>() }
+            let fcl = unsafe { k32.symbol(String("FindClose")).to_fn<extern "C" fn(i64) -> i32>() }
+            let dwin = win_long_path(dir.copy()).replace("/", "\\")
+            let pat = if dwin.ends_with("\\") { "{dwin}*" } else { "{dwin}\\*" }
+            var fdata: List<u8> = [0u8; 320]
+            let h = unsafe { fff(pat.as_ptr(), fdata.as_mut_ptr()) }
+            if h != -1i64 and h != 0i64 {
+                loop {
+                    var nlen: usize = 0
+                    while nlen < 260usize and fdata[44usize + nlen] != 0u8 { nlen += 1 }
+                    if nlen > 0 {
+                        let is_dot = nlen == 1 and fdata[44] == b'.'
+                        let is_dotdot = nlen == 2 and fdata[44] == b'.' and fdata[45] == b'.'
+                        if not is_dot and not is_dotdot {
+                            var nb: List<u8> = []
+                            nb.reserve(nlen)
+                            for bi in 0usize..nlen { nb.push(fdata[44usize + bi]) }
+                            if let nm = String.from_utf8(nb) { out.push(nm) }
+                        }
+                    }
+                    if unsafe { fnf(h, fdata.as_mut_ptr()) } == 0 { break }
+                }
+                _ = unsafe { fcl(h) }
+                unsafe { k32.close() }
+                sort_strings(mut out)
+                return out
+            }
+            unsafe { k32.close() }
+        }
+    }
     if not dir.is_empty() and unsafe { cx_fs_list(dir.as_ptr(), dir.len()) } != 0 {
         let n = unsafe { cx_fs_result_len() }
         if n > 0 {
@@ -3606,8 +3671,80 @@ fn decode_lossy_utf8_bytes(raw: List<u8>) -> String {
     return String.from_utf8(out) ?? String()
 }
 
+fn win_quote_arg(s: String) -> String {
+    if not s.is_empty() and not s.contains(" ") and not s.contains("\t") and not s.contains("\"") {
+        return s.copy()
+    }
+    var out = String("\"")
+    var bs: usize = 0
+    for i in 0usize..s.len() {
+        let b = s.byte_at(i)
+        if b == b'\\' {
+            bs += 1
+        } else if b == b'"' {
+            for _ in 0usize..(bs * 2 + 1) { out.push(rune(b'\\')) }
+            out.push(rune(b'"'))
+            bs = 0
+        } else {
+            for _ in 0usize..bs { out.push(rune(b'\\')) }
+            bs = 0
+            out.push(rune(b))
+        }
+    }
+    for _ in 0usize..(bs * 2) { out.push(rune(b'\\')) }
+    out.push(rune(b'"'))
+    return out
+}
+
+fn win_spawn_inherit_wait(exe_path: String, run_args: List<String>, env_k: List<String>, env_v: List<String>) -> (bool, i32) {
+    if os() != "windows" { return (false, 1) }
+    if let ok(k32) = unsafe { CLibrary.open(String("kernel32.dll")) } {
+        let sev = unsafe { k32.symbol(String("SetEnvironmentVariableA")).to_fn<extern "C" fn(*const u8, *const u8) -> i32>() }
+        let scch = unsafe { k32.symbol(String("SetConsoleCtrlHandler")).to_fn<extern "C" fn(i64, i32) -> i32>() }
+        let cpa = unsafe { k32.symbol(String("CreateProcessA")).to_fn<extern "C" fn(*const u8, *u8, i64, i64, i32, u32, i64, i64, *u8, *u8) -> i32>() }
+        let wfso = unsafe { k32.symbol(String("WaitForSingleObject")).to_fn<extern "C" fn(i64, u32) -> u32>() }
+        let gecp = unsafe { k32.symbol(String("GetExitCodeProcess")).to_fn<extern "C" fn(i64, *u32) -> i32>() }
+        let ch = unsafe { k32.symbol(String("CloseHandle")).to_fn<extern "C" fn(i64) -> i32>() }
+
+        for ei in 0usize..env_k.len() {
+            let ek = env_k[ei].copy()
+            let ev = env_v[ei].copy()
+            _ = unsafe { sev(ek.as_ptr(), ev.as_ptr()) }
+        }
+        _ = unsafe { scch(0i64, 1) }
+
+        var cmd = win_quote_arg(exe_path.copy())
+        for ri in 0usize..run_args.len() {
+            cmd.push_str(" ")
+            cmd.push_str(win_quote_arg(run_args[ri].copy()))
+        }
+        var cmd_buf: List<u8> = []
+        cmd_buf.reserve(cmd.len() + 1)
+        for ci in 0usize..cmd.len() { cmd_buf.push(cmd.byte_at(ci)) }
+        cmd_buf.push(0u8)
+
+        var si: List<u8> = [0u8; 104]
+        si[0] = 104u8 // sizeof(STARTUPINFOA) on x64
+        var pi: List<u8> = [0u8; 24]
+        let ok_cp = unsafe { cpa(exe_path.as_ptr(), cmd_buf.as_mut_ptr(), 0i64, 0i64, 1, 0u32, 0i64, 0i64, si.as_mut_ptr(), pi.as_mut_ptr()) }
+        if ok_cp != 0 {
+            let hp = i64.wrap(u64(pi[0]) | (u64(pi[1]) << 8) | (u64(pi[2]) << 16) | (u64(pi[3]) << 24) | (u64(pi[4]) << 32) | (u64(pi[5]) << 40) | (u64(pi[6]) << 48) | (u64(pi[7]) << 56))
+            let ht = i64.wrap(u64(pi[8]) | (u64(pi[9]) << 8) | (u64(pi[10]) << 16) | (u64(pi[11]) << 24) | (u64(pi[12]) << 32) | (u64(pi[13]) << 40) | (u64(pi[14]) << 48) | (u64(pi[15]) << 56))
+            _ = unsafe { wfso(hp, 0xFFFFFFFFu32) }
+            var ecode: List<u32> = [0u32]
+            _ = unsafe { gecp(hp, ecode.as_mut_ptr()) }
+            _ = unsafe { ch(ht) }
+            _ = unsafe { ch(hp) }
+            unsafe { k32.close() }
+            return (true, i32.wrap(ecode[0]))
+        }
+        unsafe { k32.close() }
+    }
+    return (false, 1)
+}
+
 fn run_child_program(exe_path: String, run_args: List<String>, script_abs: String, extra_path_dirs: List<String>) -> i32 {
-    unsafe { cx_signal_handle(7u32) }
+    ensure_calx_rt_dll_env_fast()
     var env_k: List<String> = []
     var env_v: List<String> = []
     let self_raw = started_as()
@@ -3651,6 +3788,13 @@ fn run_child_program(exe_path: String, run_args: List<String>, script_abs: Strin
             env_v.push(final_v)
         }
     }
+    if os() == "windows" {
+        let (ok_w, rc_w) = win_spawn_inherit_wait(exe_path.copy(), run_args.copy(), env_k.copy(), env_v.copy())
+        if ok_w {
+            return rc_w
+        }
+    }
+    unsafe { cx_signal_handle(7u32) }
     let (ok_rt, code_rt, _, _) = rt_spawn_and_wait(exe_path.copy(), run_args.copy(), String(), env_k.copy(), env_v.copy(), [], false)
     if ok_rt {
         return code_rt
@@ -3688,7 +3832,7 @@ fn windows_run_target(input: String, is_release: bool) -> (String, String, Strin
     let name = if stem == "main" and not folder.is_empty() { "{folder}-{stem}" } else { stem }
     let mode_s = if is_release { "release" } else { "debug" }
     let rhash = hex64(hash_str_64("run\n{where}\nprogram\n{mode_s}"))
-    let run_root = path.join(cache_dir(), String("run"))
+    let run_root = path.join(cache_dir_raw(), String("run"))
     let run_dir = path.join(run_root.copy(), rhash.copy())
     let run_exe = path.join(run_dir.copy(), "{name}.exe")
     let stamp_file = path.join(run_root, "{rhash}.stamp")
@@ -4249,31 +4393,61 @@ fn pe_add_windows_resources_inplace(
         }
     }
 
-    // Ensure room in headers for one more 40-byte section header
+    // Ensure room in headers for one more 40-byte section header.
+    // Fast path: if pe_off > 0x40 and relocating the tiny (~400B) PE header down to 0x40 gives room
+    // within existing hdr_sz (0x200), relocate the header in-place (ZERO bytes of .text/.rdata shifted!).
     let h0 = opt_off + 60
     var hdr_sz = usize(u32(pe[h0]) | (u32(pe[h0 + 1]) << 8) | (u32(pe[h0 + 2]) << 16) | (u32(pe[h0 + 3]) << 24))
-    if table_off + (n_sec + 1) * 40 > hdr_sz {
-        let shift: u32 = 0x200u32
-        let shift_u = usize(shift)
-        let nhs = u32.wrap(hdr_sz) + shift
-        pe[h0] = u8.wrap(nhs); pe[h0 + 1] = u8.wrap(nhs >> 8); pe[h0 + 2] = u8.wrap(nhs >> 16); pe[h0 + 3] = u8.wrap(nhs >> 24)
-        for si in 0usize..n_sec {
-            let sat = table_off + si * 40 + 20
-            let raw_p = u32(pe[sat]) | (u32(pe[sat + 1]) << 8) | (u32(pe[sat + 2]) << 16) | (u32(pe[sat + 3]) << 24)
-            if raw_p > 0u32 {
-                let np = raw_p + shift
-                pe[sat] = u8.wrap(np); pe[sat + 1] = u8.wrap(np >> 8); pe[sat + 2] = u8.wrap(np >> 16); pe[sat + 3] = u8.wrap(np >> 24)
+    var cur_pe_off = pe_off
+    var cur_opt_off = opt_off
+    var cur_table_off = table_off
+    if cur_table_off + (n_sec + 1) * 40 > hdr_sz {
+        let pe_hdr_total = (cur_table_off - cur_pe_off) + n_sec * 40
+        if cur_pe_off > 0x40usize and 0x40usize + pe_hdr_total + 40usize <= hdr_sz {
+            for bi in 0usize..pe_hdr_total {
+                pe[0x40usize + bi] = pe[cur_pe_off + bi]
             }
+            for zi in (0x40usize + pe_hdr_total)..(cur_pe_off + pe_hdr_total) {
+                pe[zi] = 0u8
+            }
+            pe[0x3C] = 0x40u8; pe[0x3D] = 0u8; pe[0x3E] = 0u8; pe[0x3F] = 0u8
+            cur_pe_off = 0x40usize
+            cur_opt_off = 0x40usize + 24usize
+            cur_table_off = cur_opt_off + opt_sz
+        } else {
+            let shift: u32 = 0x200u32
+            let shift_u = usize(shift)
+            let nhs = u32.wrap(hdr_sz) + shift
+            pe[h0] = u8.wrap(nhs); pe[h0 + 1] = u8.wrap(nhs >> 8); pe[h0 + 2] = u8.wrap(nhs >> 16); pe[h0 + 3] = u8.wrap(nhs >> 24)
+            for si in 0usize..n_sec {
+                let sat = cur_table_off + si * 40 + 20
+                let raw_p = u32(pe[sat]) | (u32(pe[sat + 1]) << 8) | (u32(pe[sat + 2]) << 16) | (u32(pe[sat + 3]) << 24)
+                if raw_p > 0u32 {
+                    let np = raw_p + shift
+                    pe[sat] = u8.wrap(np); pe[sat + 1] = u8.wrap(np >> 8); pe[sat + 2] = u8.wrap(np >> 16); pe[sat + 3] = u8.wrap(np >> 24)
+                }
+            }
+            let old_len = pe.len()
+            for _ in 0usize..shift_u { pe.push(0u8) }
+            var shifted_fast = false
+            if os() == "windows" and old_len > hdr_sz {
+                if let ok(k32) = unsafe { CLibrary.open(String("ntdll.dll")) } {
+                    let rmm = unsafe { k32.symbol(String("RtlMoveMemory")).to_fn<extern "C" fn(*u8, *const u8, usize)>() }
+                    unsafe { rmm(pe.as_mut_ptr().add(hdr_sz + shift_u), pe.as_ptr().add(hdr_sz), old_len - hdr_sz) }
+                    unsafe { k32.close() }
+                    shifted_fast = true
+                }
+            }
+            if not shifted_fast {
+                var k = old_len
+                while k > hdr_sz {
+                    k -= 1
+                    pe[k + shift_u] = pe[k]
+                }
+            }
+            for zi in hdr_sz..hdr_sz + shift_u { pe[zi] = 0u8 }
+            hdr_sz += shift_u
         }
-        let old_len = pe.len()
-        for _ in 0usize..shift_u { pe.push(0u8) }
-        var k = old_len
-        while k > hdr_sz {
-            k -= 1
-            pe[k + shift_u] = pe[k]
-        }
-        for zi in hdr_sz..hdr_sz + shift_u { pe[zi] = 0u8 }
-        hdr_sz += shift_u
     }
 
     // Embed 32-byte CLX-662 plugin descriptor head inside .rsrc for --plugin DLLs
@@ -4299,8 +4473,8 @@ fn pe_add_windows_resources_inplace(
     var has_pdata = false
     var pdata_off: usize = 0
     var uinfo_off: usize = 0
-    let cur_exc_rva = if opt_off + 144 <= pe.len() {
-        u32(pe[opt_off + 136]) | (u32(pe[opt_off + 137]) << 8) | (u32(pe[opt_off + 138]) << 16) | (u32(pe[opt_off + 139]) << 24)
+    let cur_exc_rva = if cur_opt_off + 144 <= pe.len() {
+        u32(pe[cur_opt_off + 136]) | (u32(pe[cur_opt_off + 137]) << 8) | (u32(pe[cur_opt_off + 138]) << 16) | (u32(pe[cur_opt_off + 139]) << 24)
     } else { 1u32 }
     if is_dll and n_sec >= 1 and cur_exc_rva == 0u32 and pd_begins.len() > 0 {
         while (rsrc.len() & 3) != 0 { rsrc.push(0u8) }
@@ -4329,7 +4503,7 @@ fn pe_add_windows_resources_inplace(
     let rsrc_raw_sz = pe_align_u32(rsrc_vsize, 0x200u32)
     while (pe.len() & 0x1FF) != 0 { pe.push(0u8) }
     let rsrc_raw_ptr = u32.wrap(pe.len())
-    let so = opt_off + 56
+    let so = cur_opt_off + 56
     let rsrc_rva = u32(pe[so]) | (u32(pe[so + 1]) << 8) | (u32(pe[so + 2]) << 16) | (u32(pe[so + 3]) << 24)
     let new_img_sz = rsrc_rva + pe_align_u32(rsrc_vsize, 0x1000u32)
 
@@ -4342,14 +4516,14 @@ fn pe_add_windows_resources_inplace(
         rsrc[dbg_dir_off + 16] = u8.wrap(cv_sz); rsrc[dbg_dir_off + 17] = u8.wrap(cv_sz >> 8); rsrc[dbg_dir_off + 18] = u8.wrap(cv_sz >> 16); rsrc[dbg_dir_off + 19] = u8.wrap(cv_sz >> 24)
         rsrc[dbg_dir_off + 20] = u8.wrap(cv_rva); rsrc[dbg_dir_off + 21] = u8.wrap(cv_rva >> 8); rsrc[dbg_dir_off + 22] = u8.wrap(cv_rva >> 16); rsrc[dbg_dir_off + 23] = u8.wrap(cv_rva >> 24)
         rsrc[dbg_dir_off + 24] = u8.wrap(cv_raw); rsrc[dbg_dir_off + 25] = u8.wrap(cv_raw >> 8); rsrc[dbg_dir_off + 26] = u8.wrap(cv_raw >> 16); rsrc[dbg_dir_off + 27] = u8.wrap(cv_raw >> 24)
-        if opt_off + 168 <= pe.len() {
-            pe[opt_off + 160] = u8.wrap(dbg_rva); pe[opt_off + 161] = u8.wrap(dbg_rva >> 8); pe[opt_off + 162] = u8.wrap(dbg_rva >> 16); pe[opt_off + 163] = u8.wrap(dbg_rva >> 24)
-            pe[opt_off + 164] = 28u8; pe[opt_off + 165] = 0u8; pe[opt_off + 166] = 0u8; pe[opt_off + 167] = 0u8
+        if cur_opt_off + 168 <= pe.len() {
+            pe[cur_opt_off + 160] = u8.wrap(dbg_rva); pe[cur_opt_off + 161] = u8.wrap(dbg_rva >> 8); pe[cur_opt_off + 162] = u8.wrap(dbg_rva >> 16); pe[cur_opt_off + 163] = u8.wrap(dbg_rva >> 24)
+            pe[cur_opt_off + 164] = 28u8; pe[cur_opt_off + 165] = 0u8; pe[cur_opt_off + 166] = 0u8; pe[cur_opt_off + 167] = 0u8
         }
     }
 
     if has_pdata {
-        let text_rva = u32(pe[table_off + 12]) | (u32(pe[table_off + 13]) << 8) | (u32(pe[table_off + 14]) << 16) | (u32(pe[table_off + 15]) << 24)
+        let text_rva = u32(pe[cur_table_off + 12]) | (u32(pe[cur_table_off + 13]) << 8) | (u32(pe[cur_table_off + 14]) << 16) | (u32(pe[cur_table_off + 15]) << 24)
         let pdata_rva = rsrc_rva + u32.wrap(pdata_off)
         let uinfo_rva = rsrc_rva + u32.wrap(uinfo_off)
         for pi in 0usize..pd_begins.len() {
@@ -4362,14 +4536,14 @@ fn pe_add_windows_resources_inplace(
             rsrc[at + 8] = u8.wrap(ua); rsrc[at + 9] = u8.wrap(ua >> 8); rsrc[at + 10] = u8.wrap(ua >> 16); rsrc[at + 11] = u8.wrap(ua >> 24)
         }
         let pd_sz = u32.wrap(pd_begins.len() * 12)
-        if opt_off + 144 <= pe.len() {
-            pe[opt_off + 136] = u8.wrap(pdata_rva); pe[opt_off + 137] = u8.wrap(pdata_rva >> 8); pe[opt_off + 138] = u8.wrap(pdata_rva >> 16); pe[opt_off + 139] = u8.wrap(pdata_rva >> 24)
-            pe[opt_off + 140] = u8.wrap(pd_sz); pe[opt_off + 141] = u8.wrap(pd_sz >> 8); pe[opt_off + 142] = u8.wrap(pd_sz >> 16); pe[opt_off + 143] = u8.wrap(pd_sz >> 24)
+        if cur_opt_off + 144 <= pe.len() {
+            pe[cur_opt_off + 136] = u8.wrap(pdata_rva); pe[cur_opt_off + 137] = u8.wrap(pdata_rva >> 8); pe[cur_opt_off + 138] = u8.wrap(pdata_rva >> 16); pe[cur_opt_off + 139] = u8.wrap(pdata_rva >> 24)
+            pe[cur_opt_off + 140] = u8.wrap(pd_sz); pe[cur_opt_off + 141] = u8.wrap(pd_sz >> 8); pe[cur_opt_off + 142] = u8.wrap(pd_sz >> 16); pe[cur_opt_off + 143] = u8.wrap(pd_sz >> 24)
         }
     }
 
     // Write .rsrc section header
-    let sec_at = table_off + n_sec * 40
+    let sec_at = cur_table_off + n_sec * 40
     pe[sec_at] = b'.'; pe[sec_at + 1] = b'r'; pe[sec_at + 2] = b's'; pe[sec_at + 3] = b'r'; pe[sec_at + 4] = b'c'
     pe[sec_at + 5] = 0u8; pe[sec_at + 6] = 0u8; pe[sec_at + 7] = 0u8
     pe[sec_at + 8] = u8.wrap(rsrc_vsize); pe[sec_at + 9] = u8.wrap(rsrc_vsize >> 8); pe[sec_at + 10] = u8.wrap(rsrc_vsize >> 16); pe[sec_at + 11] = u8.wrap(rsrc_vsize >> 24)
@@ -4381,12 +4555,57 @@ fn pe_add_windows_resources_inplace(
 
     // Update NumberOfSections and SizeOfImage
     let n_sec_new = u32.wrap(n_sec + 1)
-    pe[pe_off + 6] = u8.wrap(n_sec_new); pe[pe_off + 7] = u8.wrap(n_sec_new >> 8)
+    pe[cur_pe_off + 6] = u8.wrap(n_sec_new); pe[cur_pe_off + 7] = u8.wrap(n_sec_new >> 8)
     pe[so] = u8.wrap(new_img_sz); pe[so + 1] = u8.wrap(new_img_sz >> 8); pe[so + 2] = u8.wrap(new_img_sz >> 16); pe[so + 3] = u8.wrap(new_img_sz >> 24)
 
     // Pad rsrc to FileAlignment (0x200) and append via single bulk append!
     while u32.wrap(rsrc.len()) < rsrc_raw_sz { rsrc.push(0u8) }
     __calxc_bytes_append(mut pe, rsrc)
+
+    // Recompute standard Win32 PE32+ CheckSum (cur_opt_off + 64) after adding .rsrc / header updates!
+    // Uses 4x-unrolled u32 (16 bytes/iter) modulo-(2^16-1) accumulation (mathematically exact since 2^32 == 1 mod 65535).
+    let csum_at = cur_opt_off + 64
+    if csum_at + 4 <= pe.len() {
+        pe[csum_at] = 0u8; pe[csum_at + 1] = 0u8; pe[csum_at + 2] = 0u8; pe[csum_at + 3] = 0u8
+        let n_pe = pe.len()
+        var csum: u64 = 0u64
+        unsafe {
+            let pp = pe.as_ptr()
+            var ci: usize = 0
+            let n16 = n_pe & (~15usize)
+            while ci < n16 {
+                let w0: u64 = u64(pp.add(ci).cast<u32>().read())
+                let w1: u64 = u64(pp.add(ci + 4).cast<u32>().read())
+                let w2: u64 = u64(pp.add(ci + 8).cast<u32>().read())
+                let w3: u64 = u64(pp.add(ci + 12).cast<u32>().read())
+                csum = csum + w0 + w1 + w2 + w3
+                ci += 16
+            }
+            let n4 = n_pe & (~3usize)
+            while ci < n4 {
+                let w: u64 = u64(pp.add(ci).cast<u32>().read())
+                csum = csum + w
+                ci += 4
+            }
+            while ci + 1 < n_pe {
+                let lo: u64 = u64(pp.add(ci).read())
+                let hi: u64 = u64(pp.add(ci + 1).read())
+                csum = csum + lo + (hi << 8)
+                ci += 2
+            }
+            if ci < n_pe {
+                csum = csum + u64(pp.add(ci).read())
+            }
+            while (csum >> 16) != 0u64 {
+                csum = (csum & 0xFFFFu64) + (csum >> 16)
+            }
+        }
+        let fcs = u32.wrap((csum + u64(n_pe)) & 0xFFFFFFFFu64)
+        pe[csum_at] = u8.wrap(fcs)
+        pe[csum_at + 1] = u8.wrap(fcs >> 8)
+        pe[csum_at + 2] = u8.wrap(fcs >> 16)
+        pe[csum_at + 3] = u8.wrap(fcs >> 24)
+    }
 }
 
 fn make_minimal_pdb(exe_hash: u64, pdb_name: String) -> List<u8> {
@@ -4429,35 +4648,7 @@ fn resolve_calx_rt_dll_abs() -> String {
     if is_file(String("build\\calxc\\calx_rt.dll")) {
         return make_abs_norm_path(String("build\\calxc\\calx_rt.dll")).replace("/", "\\")
     }
-    // Check the calx_rt.dll already loaded inside this calxc process (works even when calx.exe was
-    // copied to a temp folder and invoked from an unrelated working directory).
-    // Calling cx_fs_current_dir() triggers calxc's own embedded calx_rt.dll DlOpen fallback.
-    _ = unsafe { cx_fs_current_dir() }
-    if let ok(k32) = unsafe { CLibrary.open(String("kernel32.dll")) } {
-        let gmh = unsafe { k32.symbol(String("GetModuleHandleA")).to_fn<extern "C" fn(*const u8) -> usize>() }
-        let gmf = unsafe { k32.symbol(String("GetModuleFileNameA")).to_fn<extern "C" fn(usize, *u8, u32) -> u32>() }
-        let dll_nm = String("calx_rt.dll")
-        let hmod = unsafe { gmh(dll_nm.as_ptr()) }
-        var loaded_p = String()
-        if hmod != 0usize {
-            var buf: List<u8> = []
-            for _ in 0usize..1024usize { buf.push(0u8) }
-            let n = unsafe { gmf(hmod, buf.as_mut_ptr(), 1024u32) }
-            if n > 0u32 and usize(n) < buf.len() {
-                var cut: List<u8> = []
-                for bi in 0usize..usize(n) {
-                    if buf[bi] == 0u8 { break }
-                    cut.push(buf[bi])
-                }
-                loaded_p = decode_lossy_utf8_bytes(cut).replace("/", "\\")
-            }
-        }
-        unsafe { k32.close() }
-        if not loaded_p.is_empty() and is_file(win_long_path(loaded_p.copy())) {
-            return loaded_p
-        }
-    }
-    // Walk up parent dirs of started_as() and cwd looking for build\calxc\calx_rt.dll
+    // Walk up parent dirs of started_as() and cwd looking for build\calxc\calx_rt.dll (no calx_rt.dll load!)
     var probe = path.parent_dir(self_exe) ?? String()
     for _ in 0..6 {
         if probe.is_empty() { break }
@@ -4486,7 +4677,65 @@ fn resolve_calx_rt_dll_abs() -> String {
         let cand2 = path.join(up, String(".calx\\bin\\calx_rt.dll"))
         if is_file(win_long_path(cand2.copy())) { return cand2.replace("/", "\\") }
     }
+    // Last-resort fallback: check calx_rt.dll already loaded inside this calxc process
+    _ = unsafe { cx_fs_current_dir() }
+    if let ok(k32) = unsafe { CLibrary.open(String("kernel32.dll")) } {
+        let gmh = unsafe { k32.symbol(String("GetModuleHandleA")).to_fn<extern "C" fn(*const u8) -> usize>() }
+        let gmf = unsafe { k32.symbol(String("GetModuleFileNameA")).to_fn<extern "C" fn(usize, *u8, u32) -> u32>() }
+        let dll_nm = String("calx_rt.dll")
+        let hmod = unsafe { gmh(dll_nm.as_ptr()) }
+        var loaded_p = String()
+        if hmod != 0usize {
+            var buf: List<u8> = [0u8; 1024]
+            let n = unsafe { gmf(hmod, buf.as_mut_ptr(), 1024u32) }
+            if n > 0u32 and usize(n) < buf.len() {
+                var cut: List<u8> = []
+                for bi in 0usize..usize(n) {
+                    if buf[bi] == 0u8 { break }
+                    cut.push(buf[bi])
+                }
+                loaded_p = decode_lossy_utf8_bytes(cut).replace("/", "\\")
+            }
+        }
+        unsafe { k32.close() }
+        if not loaded_p.is_empty() and is_file(win_long_path(loaded_p.copy())) {
+            return loaded_p
+        }
+    }
     return String()
+}
+
+fn ensure_calx_rt_dll_env_fast() {
+    if os() != "windows" { return }
+    if let cur = variable("CALX_RT_DLL") {
+        if not cur.is_empty() and is_abs_path_str(cur.copy()) {
+            return
+        }
+    }
+    let self_exe = started_as()
+    if let pd = path.parent_dir(self_exe.copy()) {
+        let cand = path.join(pd, String("calx_rt.dll"))
+        if is_file(win_long_path(cand.copy())) {
+            set_proc_env_var(String("CALX_RT_DLL"), make_abs_norm_path(cand).replace("/", "\\"))
+            return
+        }
+    }
+    if is_file(String("build\\calxc\\calx_rt.dll")) {
+        set_proc_env_var(String("CALX_RT_DLL"), make_abs_norm_path(String("build\\calxc\\calx_rt.dll")).replace("/", "\\"))
+        return
+    }
+    if let up = variable("USERPROFILE") {
+        let cand1 = path.join(up.copy(), String(".calx\\runtime\\calx_rt.dll"))
+        if is_file(win_long_path(cand1.copy())) {
+            set_proc_env_var(String("CALX_RT_DLL"), cand1.replace("/", "\\"))
+            return
+        }
+        let cand2 = path.join(up, String(".calx\\bin\\calx_rt.dll"))
+        if is_file(win_long_path(cand2.copy())) {
+            set_proc_env_var(String("CALX_RT_DLL"), cand2.replace("/", "\\"))
+            return
+        }
+    }
 }
 
 fn ensure_calx_rt_dll_env() {
@@ -6664,6 +6913,13 @@ fn query_git_build_info(input: String) -> (String, String, bool) {
         }
     }
     return (commit, branch, changed)
+}
+
+fn compute_build_info_state_only(input: String, is_release: bool) -> String {
+    let (commit, branch, changed) = query_git_build_info(input)
+    let rel_s = if is_release { "1" } else { "0" }
+    let chg_s = if changed { "1" } else { "0" }
+    return "{rel_s}|{commit}|{branch}|{chg_s}"
 }
 
 fn compute_build_info_payload(input: String, is_release: bool, is_eval: bool) -> (String, String) {
@@ -9039,13 +9295,14 @@ fn git_list_refs_in_mirror(mirror_dir: String, prefix: String) -> List<String> {
 }
 
 fn resolve_git_dependencies(input_in: String) -> (bool, String) {
-    let abs_in = make_abs_norm_path(input_in.copy())
-    let dir = path.parent_dir(abs_in.copy()) ?? get_cwd_str()
-    let toml_rel = if path.parent_dir(input_in.copy()) == none { String("calx.toml") } else { path.join(path.parent_dir(input_in.copy()) ?? String("."), String("calx.toml")) }
-    let toml_abs = path.join(dir.copy(), String("calx.toml"))
-    if not is_file(win_long_path(toml_abs.copy())) {
+    let par_in = path.parent_dir(input_in.copy())
+    let toml_rel = if let p = par_in { path.join(p, String("calx.toml")) } else { String("calx.toml") }
+    if not is_file(win_long_path(toml_rel.copy())) {
         return (true, input_in.copy())
     }
+    let abs_in = make_abs_norm_path(input_in.copy())
+    let dir = path.parent_dir(abs_in.copy()) ?? get_cwd_str()
+    let toml_abs = path.join(dir.copy(), String("calx.toml"))
     let toml_txt = match read_text(win_long_path(toml_abs.copy())) {
         ok(some(t)) => t,
         _ => return (true, input_in.copy()),
@@ -11370,7 +11627,9 @@ fn main() {
         println("calxc 0.1.0 (greenfield native x86-64, zero LLVM)")
         return
     }
-    ensure_calx_rt_dll_env()
+    if cmd != "build" and cmd != "run" and not cmd.ends_with(".calx") {
+        ensure_calx_rt_dll_env()
+    }
 
     if cmd == "lsp" {
         let rc = cmd_lsp()
@@ -11839,36 +12098,43 @@ fn main() {
                 opt_level: opt_level,
                 compiler_sig: default_compiler_sig(),
             }
-            var bi_ok_r = true
-            let (has_bi_r, saved_bi_r) = manifest_build_info_state(rkey.copy())
-            if has_bi_r {
-                let (_, live_bi_r) = compute_build_info_payload(orig_input.copy(), is_release, false)
-                if live_bi_r != saved_bi_r { bi_ok_r = false }
-            }
-            if bi_ok_r {
-                let (rhit, rexe) = try_artifact_cache_run_path(rkey)
-                if rhit {
-                    if timings {
-                        let ms = unsafe { Instant.now() }.secs_since(t_rw0) * 1000.0
-                        eprintln("nothing changed ({ms:.2} ms)")
-                    }
-                    var exec_p = rexe.copy()
-                    var short_cleanup = String()
-                    if use_win_runpath {
-                        let (rdir, run_exe, stamp_f) = windows_run_target(orig_input.copy(), is_release)
-                        if run_exe.len() >= 240 or run_exe.starts_with("\\\\?\\") {
-                            let (sp, sc) = place_short_run_exe(rexe, String())
-                            exec_p = sp
-                            short_cleanup = sc
-                        } else {
-                            let (_, bh) = hash_file_64(rexe.copy())
-                            exec_p = place_run_exe_from_file(rexe, rdir, run_exe, stamp_f, "{hex64(bh)}")
+            let rprobe = probe_artifact_manifest(rkey)
+            if rprobe.ok and rprobe.cdll_cache.is_empty() {
+                var bi_ok_r = true
+                if not rprobe.bi_state.is_empty() {
+                    let live_bi_r = compute_build_info_state_only(orig_input.copy(), is_release)
+                    if live_bi_r != rprobe.bi_state { bi_ok_r = false }
+                }
+                if bi_ok_r and verify_manifest_deps_fast(rprobe.raw.copy(), rprobe.deps_pos, rprobe.expected_deps) {
+                    let rexe = rprobe.out_bin.copy()
+                    if is_file(win_long_path(rexe.copy())) {
+                        if timings {
+                            let ms = unsafe { Instant.now() }.secs_since(t_rw0) * 1000.0
+                            eprintln("nothing changed ({ms:.2} ms)")
                         }
+                        var exec_p = rexe.copy()
+                        var short_cleanup = String()
+                        if use_win_runpath {
+                            let (rdir, run_exe, stamp_f) = windows_run_target(orig_input.copy(), is_release)
+                            if run_exe.len() >= 240 or run_exe.starts_with("\\\\?\\") {
+                                let (sp, sc) = place_short_run_exe(rexe, String())
+                                exec_p = sp
+                                short_cleanup = sc
+                            } else {
+                                let stamp_v = if not rprobe.out_hash.is_empty() {
+                                    rprobe.out_hash.copy()
+                                } else {
+                                    let (_, bh) = hash_file_64(rexe.copy())
+                                    hex64(bh)
+                                }
+                                exec_p = place_run_exe_from_file(rexe, rdir, run_exe, stamp_f, stamp_v)
+                            }
+                        }
+                        let rc = run_child_program(exec_p, run_args, script_abs, link_dirs)
+                        cleanup_short_run_dir(short_cleanup)
+                        if rc != 0 { exit(u8.wrap(rc)) }
+                        return
                     }
-                    let rc = run_child_program(exec_p, run_args, script_abs, link_dirs)
-                    cleanup_short_run_dir(short_cleanup)
-                    if rc != 0 { exit(u8.wrap(rc)) }
-                    return
                 }
             }
         }
@@ -11900,8 +12166,25 @@ fn main() {
                 exec_p = sp
                 short_cleanup = sc
             } else {
-                let (_, bh) = hash_file_64(exe_path.copy())
-                exec_p = place_run_exe_from_file(exe_path.copy(), rdir.copy(), run_exe, stamp_f, "{hex64(bh)}")
+                var cold_stamp = String()
+                if cache_enabled() {
+                    let rkey_c = CacheKeyInput {
+                        entry_file: input.copy(),
+                        target_tag: target_tag_str(ct),
+                        mode_tag: run_mode.copy(),
+                        opt_level: opt_level,
+                        compiler_sig: default_compiler_sig(),
+                    }
+                    let cp = probe_artifact_manifest(rkey_c)
+                    if cp.ok and not cp.out_hash.is_empty() {
+                        cold_stamp = cp.out_hash
+                    }
+                }
+                if cold_stamp.is_empty() {
+                    let (_, bh) = hash_file_64(exe_path.copy())
+                    cold_stamp = hex64(bh)
+                }
+                exec_p = place_run_exe_from_file(exe_path.copy(), rdir.copy(), run_exe, stamp_f, cold_stamp)
                 // Copy any companion *_c.dll into rdir so the exe finds it next to itself too
                 let scratch_entries = list_dir_names(run_scratch_dir.copy())
                 for si in 0usize..scratch_entries.len() {

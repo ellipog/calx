@@ -65,6 +65,694 @@ struct DepCheckJob {
     pub ok: bool
 }
 
+struct DepChunkJob {
+    pub chunk: String
+    pub ok: bool
+}
+
+struct DepGroupJob {
+    pub chunk: String
+    pub ok: bool
+}
+
+fn hash_name_ci_64(s: String, start: usize, end: usize) -> u64 {
+    var h: u64 = 14695981039346656037u64
+    var i = start
+    while i < end {
+        var b = s.byte_at(i)
+        if b >= b'A' and b <= b'Z' { b = b | 32u8 }
+        h = (h ^ u64(b)).wrapping_mul(1099511628211u64)
+        i += 1
+    }
+    return if h == 0u64 { 1u64 } else { h }
+}
+
+fn hash_cstr_ci_64(buf: List<u8>, start: usize, max_len: usize) -> u64 {
+    var h: u64 = 14695981039346656037u64
+    var i: usize = 0
+    while i < max_len {
+        var b = buf[start + i]
+        if b == 0u8 { break }
+        if b >= b'A' and b <= b'Z' { b = b | 32u8 }
+        h = (h ^ u64(b)).wrapping_mul(1099511628211u64)
+        i += 1
+    }
+    return if h == 0u64 { 1u64 } else { h }
+}
+
+fn copy_win_dir_glob_into(dst: mut List<u8>, src: String, start: usize, end: usize) -> usize {
+    let plen = end - start
+    let already_unc = plen >= 4 and src.byte_at(start) == b'\\' and src.byte_at(start + 1) == b'\\' and (src.byte_at(start + 2) == b'?' or src.byte_at(start + 2) == b'.') and src.byte_at(start + 3) == b'\\'
+    let need_long = not already_unc and plen >= 238 and plen >= 3 and src.byte_at(start + 1) == b':' and (src.byte_at(start + 2) == b'\\' or src.byte_at(start + 2) == b'/')
+    let need_cap = plen + (if need_long { 8usize } else { 4usize })
+    while dst.len() < need_cap { dst.push(0u8) }
+    var out_n: usize = 0
+    if need_long {
+        dst[0] = b'\\'; dst[1] = b'\\'; dst[2] = b'?'; dst[3] = b'\\'
+        out_n = 4
+    }
+    var i = start
+    while i < end {
+        let b = src.byte_at(i)
+        dst[out_n] = if b == b'/' { b'\\' } else { b }
+        out_n += 1
+        i += 1
+    }
+    if out_n > 0 and dst[out_n - 1] != b'\\' {
+        dst[out_n] = b'\\'
+        out_n += 1
+    }
+    dst[out_n] = b'*'
+    out_n += 1
+    dst[out_n] = 0u8
+    return out_n
+}
+
+fn dep_group_worker(job: mut DepGroupJob) {
+    let txt = __calxc_borrow_str_val(job.chunk)
+    let tlen = txt.len()
+    let is_win = os() == "windows"
+    if is_win {
+        if let ok(k32) = unsafe { CLibrary.open(String("kernel32.dll")) } {
+            let ffe = unsafe { k32.symbol(String("FindFirstFileExA")).to_fn<extern "C" fn(*const u8, i32, *u8, i32, i64, u32) -> i64>() }
+            let fnf = unsafe { k32.symbol(String("FindNextFileA")).to_fn<extern "C" fn(i64, *u8) -> i32>() }
+            let fcl = unsafe { k32.symbol(String("FindClose")).to_fn<extern "C" fn(i64) -> i32>() }
+            var fdata: List<u8> = [0u8; 320]
+            var pbuf: List<u8> = [0u8; 1024]
+
+            // Reusable generation-stamped flat open-addressed hash table (O(1) clear per dir!)
+            var ht_cap: usize = 256
+            var ht_hash: List<u64> = [0u64; 256]
+            var ht_sz: List<i64> = [0; 256]
+            var ht_mt: List<i64> = [0; 256]
+            var ht_gen: List<i32> = [0; 256]
+            var cur_gen: i32 = 0
+            var cur_dir_s: usize = 0
+            var cur_dir_e: usize = 0
+            var cur_dir_ok = false
+
+            var ls: usize = 0
+            while ls < tlen {
+                var le = ls
+                while le < tlen and txt.byte_at(le) != b'\n' { le += 1 }
+                var line_end = le
+                if line_end > ls and txt.byte_at(line_end - 1) == b'\r' { line_end -= 1 }
+                let next_ls = le + 1
+                if line_end - ls >= 2 and txt.byte_at(ls) == b'g' and txt.byte_at(ls + 1) == b'=' {
+                    cur_dir_s = ls + 2
+                    cur_dir_e = line_end
+                    cur_dir_ok = false
+                    cur_gen += 1
+                    _ = copy_win_dir_glob_into(mut pbuf, txt, cur_dir_s, cur_dir_e)
+                    // FindExInfoBasic = 1, FindExSearchNameMatch = 0, FIND_FIRST_EX_LARGE_FETCH = 2
+                    let h = unsafe { ffe(pbuf.as_ptr(), 1, fdata.as_mut_ptr(), 0, 0i64, 2u32) }
+                    if h != -1i64 and h != 0i64 {
+                        cur_dir_ok = true
+                        var cnt: usize = 0
+                        loop {
+                            let nh = hash_cstr_ci_64(fdata, 44usize, 260usize)
+                            let mt_lo = u64(fdata[20]) | (u64(fdata[21]) << 8) | (u64(fdata[22]) << 16) | (u64(fdata[23]) << 24)
+                            let mt_hi = u64(fdata[24]) | (u64(fdata[25]) << 8) | (u64(fdata[26]) << 16) | (u64(fdata[27]) << 24)
+                            let sz_hi = u64(fdata[28]) | (u64(fdata[29]) << 8) | (u64(fdata[30]) << 16) | (u64(fdata[31]) << 24)
+                            let sz_lo = u64(fdata[32]) | (u64(fdata[33]) << 8) | (u64(fdata[34]) << 16) | (u64(fdata[35]) << 24)
+                            let fsz = i64.wrap((sz_hi << 32) | sz_lo)
+                            let fmt = i64.wrap((mt_hi << 32) | mt_lo)
+                            if (cnt + 1) * 2 >= ht_cap {
+                                let new_cap = ht_cap * 2
+                                var nh_a: List<u64> = [0u64; new_cap]
+                                var nsz_a: List<i64> = [0; new_cap]
+                                var nmt_a: List<i64> = [0; new_cap]
+                                var ngen_a: List<i32> = [0; new_cap]
+                                let nmask = new_cap - 1
+                                for oi in 0usize..ht_cap {
+                                    if ht_gen[oi] == cur_gen {
+                                        var ns = usize.wrap(ht_hash[oi]) & nmask
+                                        while ngen_a[ns] == cur_gen { ns = (ns + 1) & nmask }
+                                        nh_a[ns] = ht_hash[oi]
+                                        nsz_a[ns] = ht_sz[oi]
+                                        nmt_a[ns] = ht_mt[oi]
+                                        ngen_a[ns] = cur_gen
+                                    }
+                                }
+                                ht_cap = new_cap
+                                ht_hash = nh_a
+                                ht_sz = nsz_a
+                                ht_mt = nmt_a
+                                ht_gen = ngen_a
+                            }
+                            let mask = ht_cap - 1
+                            var slot = usize.wrap(nh) & mask
+                            while ht_gen[slot] == cur_gen {
+                                if ht_hash[slot] == nh {
+                                    // Rare hash collision: mark -2 to force exact content-hash fallback
+                                    ht_sz[slot] = -2
+                                    break
+                                }
+                                slot = (slot + 1) & mask
+                            }
+                            if ht_gen[slot] != cur_gen {
+                                ht_hash[slot] = nh
+                                ht_sz[slot] = fsz
+                                ht_mt[slot] = fmt
+                                ht_gen[slot] = cur_gen
+                                cnt += 1
+                            }
+                            if unsafe { fnf(h, fdata.as_mut_ptr()) } == 0 { break }
+                        }
+                        _ = unsafe { fcl(h) }
+                    }
+                } else if line_end - ls > 2 and txt.byte_at(ls) == b'f' and txt.byte_at(ls + 1) == b'=' {
+                    let rs = ls + 2
+                    var t1: i64 = -1
+                    var t2: i64 = -1
+                    var t3: i64 = -1
+                    var ci = rs
+                    while ci < line_end {
+                        if txt.byte_at(ci) == b'\t' {
+                            if t1 < 0 { t1 = i64.wrap(ci) }
+                            else if t2 < 0 { t2 = i64.wrap(ci) }
+                            else if t3 < 0 { t3 = i64.wrap(ci); break }
+                        }
+                        ci += 1
+                    }
+                    if t1 <= i64.wrap(rs) or t2 <= t1 or t3 <= t2 {
+                        unsafe { k32.close() }
+                        job.ok = false
+                        return
+                    }
+                    let u1 = usize.wrap(t1)
+                    let u2 = usize.wrap(t2)
+                    let u3 = usize.wrap(t3)
+                    let ps = u3 + 1
+                    if ps >= line_end {
+                        unsafe { k32.close() }
+                        job.ok = false
+                        return
+                    }
+                    let (ok_sz, dsz) = parse_i64_slice(txt, u1 + 1, u2)
+                    let (ok_mt, dmt) = parse_i64_slice(txt, u2 + 1, u3)
+                    if cur_dir_ok and ok_sz and ok_mt and dsz >= 0 and dmt != 0 {
+                        let bh = hash_name_ci_64(txt, ps, line_end)
+                        let mask = ht_cap - 1
+                        var slot = usize.wrap(bh) & mask
+                        var matched = false
+                        while ht_gen[slot] == cur_gen {
+                            if ht_hash[slot] == bh {
+                                if ht_sz[slot] == dsz and ht_mt[slot] == dmt {
+                                    matched = true
+                                }
+                                break
+                            }
+                            slot = (slot + 1) & mask
+                        }
+                        if matched {
+                            ls = next_ls
+                            continue
+                        }
+                    }
+                    // Slow fallback: exact content hash check!
+                    let (ok_h, expected_h) = parse_hex64_slice(txt, rs, u1)
+                    if not ok_h {
+                        unsafe { k32.close() }
+                        job.ok = false
+                        return
+                    }
+                    let dir_s = txt[cur_dir_s..cur_dir_e].copy()
+                    let base_s = txt[ps..line_end].copy()
+                    let full_p = if dir_s.is_empty() or dir_s == "." { base_s } else { path.join(dir_s, base_s) }
+                    let (is_ok, h) = hash_file_64(full_p)
+                    if not is_ok or h != expected_h {
+                        unsafe { k32.close() }
+                        job.ok = false
+                        return
+                    }
+                }
+                ls = next_ls
+            }
+            unsafe { k32.close() }
+            job.ok = true
+            return
+        }
+    }
+    // Non-Windows fallback: cx_fs_stat + hash_file_64
+    var cur_dir = __calxc_empty_str()
+    var ls: usize = 0
+    while ls < tlen {
+        var le = ls
+        while le < tlen and txt.byte_at(le) != b'\n' { le += 1 }
+        var line_end = le
+        if line_end > ls and txt.byte_at(line_end - 1) == b'\r' { line_end -= 1 }
+        let next_ls = le + 1
+        if line_end - ls >= 2 and txt.byte_at(ls) == b'g' and txt.byte_at(ls + 1) == b'=' {
+            cur_dir = txt[ls + 2..line_end].copy()
+        } else if line_end - ls > 2 and txt.byte_at(ls) == b'f' and txt.byte_at(ls + 1) == b'=' {
+            let rs = ls + 2
+            var t1: i64 = -1
+            var t2: i64 = -1
+            var t3: i64 = -1
+            var ci = rs
+            while ci < line_end {
+                if txt.byte_at(ci) == b'\t' {
+                    if t1 < 0 { t1 = i64.wrap(ci) }
+                    else if t2 < 0 { t2 = i64.wrap(ci) }
+                    else if t3 < 0 { t3 = i64.wrap(ci); break }
+                }
+                ci += 1
+            }
+            if t1 <= i64.wrap(rs) or t2 <= t1 or t3 <= t2 { job.ok = false; return }
+            let u1 = usize.wrap(t1)
+            let u2 = usize.wrap(t2)
+            let u3 = usize.wrap(t3)
+            let ps = u3 + 1
+            if ps >= line_end { job.ok = false; return }
+            let base_s = txt[ps..line_end].copy()
+            let full_p = if cur_dir.is_empty() or cur_dir == "." { base_s } else { path.join(cur_dir.copy(), base_s) }
+            let (ok_sz, dsz) = parse_i64_slice(txt, u1 + 1, u2)
+            let (ok_mt, dmt) = parse_i64_slice(txt, u2 + 1, u3)
+            if ok_sz and ok_mt and dsz >= 0 and dmt != 0 {
+                let lp = win_long_path(full_p.copy())
+                if unsafe { cx_fs_stat(lp.as_ptr(), lp.len()) } != 0 {
+                    if unsafe { cx_fs_stat_size() } == dsz and unsafe { cx_fs_stat_modified() } == dmt {
+                        ls = next_ls
+                        continue
+                    }
+                }
+            }
+            let (ok_h, expected_h) = parse_hex64_slice(txt, rs, u1)
+            if not ok_h { job.ok = false; return }
+            let (is_ok, h) = hash_file_64(full_p)
+            if not is_ok or h != expected_h { job.ok = false; return }
+        }
+        ls = next_ls
+    }
+    job.ok = true
+}
+
+fn __calxc_spawn_depgroup(f: fn(mut DepGroupJob), job: mut DepGroupJob) -> i64 {
+    f(mut job)
+    return 0
+}
+
+struct DepStoreJob {
+    pub paths: List<String>
+    pub hashes: List<u64>
+    pub sizes: List<i64>
+    pub mtimes: List<i64>
+    pub embeds: List<String>
+    pub scan_embeds: bool
+    pub ok: bool
+}
+
+fn parse_hex64_slice(s: String, start: usize, end: usize) -> (bool, u64) {
+    if end <= start or end - start > 16 { return (false, 0u64) }
+    var v: u64 = 0
+    var i = start
+    while i < end {
+        let b = s.byte_at(i)
+        var d: u64 = 0
+        if b >= b'0' and b <= b'9' {
+            d = u64(b - b'0')
+        } else if b >= b'a' and b <= b'f' {
+            d = u64(b - b'a') + 10u64
+        } else if b >= b'A' and b <= b'F' {
+            d = u64(b - b'A') + 10u64
+        } else {
+            return (false, 0u64)
+        }
+        v = (v << 4) | d
+        i += 1
+    }
+    return (true, v)
+}
+
+fn parse_i64_slice(s: String, start: usize, end: usize) -> (bool, i64) {
+    if end <= start { return (false, 0) }
+    var neg = false
+    var i = start
+    if s.byte_at(i) == b'-' {
+        neg = true
+        i += 1
+        if i >= end { return (false, 0) }
+    }
+    var acc: i64 = 0
+    while i < end {
+        let b = s.byte_at(i)
+        if b < b'0' or b > b'9' { return (false, 0) }
+        acc = acc * 10 + i64(b - b'0')
+        i += 1
+    }
+    if neg { acc = 0 - acc }
+    return (true, acc)
+}
+
+fn copy_cstr_win_path_into(dst: mut List<u8>, src: String, start: usize, end: usize) -> usize {
+    let plen = end - start
+    let already_unc = plen >= 4 and src.byte_at(start) == b'\\' and src.byte_at(start + 1) == b'\\' and (src.byte_at(start + 2) == b'?' or src.byte_at(start + 2) == b'.') and src.byte_at(start + 3) == b'\\'
+    let need_long = not already_unc and plen >= 240 and plen >= 3 and src.byte_at(start + 1) == b':' and (src.byte_at(start + 2) == b'\\' or src.byte_at(start + 2) == b'/')
+    let need_cap = plen + (if need_long { 5usize } else { 1usize })
+    while dst.len() < need_cap { dst.push(0u8) }
+    var out_n: usize = 0
+    if need_long {
+        dst[0] = b'\\'; dst[1] = b'\\'; dst[2] = b'?'; dst[3] = b'\\'
+        out_n = 4
+    }
+    var i = start
+    if need_long or already_unc {
+        while i < end {
+            let b = src.byte_at(i)
+            dst[out_n] = if b == b'/' { b'\\' } else { b }
+            out_n += 1
+            i += 1
+        }
+    } else {
+        while i < end {
+            dst[out_n] = src.byte_at(i)
+            out_n += 1
+            i += 1
+        }
+    }
+    dst[out_n] = 0u8
+    return out_n
+}
+
+fn dep_chunk_worker(job: mut DepChunkJob) {
+    let txt = __calxc_borrow_str_val(job.chunk)
+    let tlen = txt.len()
+    let is_win = os() == "windows"
+    var sbuf: List<u8> = [0u8; 40]
+    var pbuf: List<u8> = [0u8; 1024]
+    if is_win {
+        if let ok(k32) = unsafe { CLibrary.open(String("kernel32.dll")) } {
+            let gfa = unsafe { k32.symbol(String("GetFileAttributesExA")).to_fn<extern "C" fn(*const u8, i32, *u8) -> i32>() }
+            var ls: usize = 0
+            while ls < tlen {
+                var le = ls
+                while le < tlen and txt.byte_at(le) != b'\n' { le += 1 }
+                var line_end = le
+                if line_end > ls and txt.byte_at(line_end - 1) == b'\r' { line_end -= 1 }
+                let next_ls = le + 1
+                if line_end - ls > 4 and txt.byte_at(ls) == b'd' and txt.byte_at(ls + 1) == b'e' and txt.byte_at(ls + 2) == b'p' and txt.byte_at(ls + 3) == b'=' {
+                    let rs = ls + 4
+                    var t1: i64 = -1
+                    var t2: i64 = -1
+                    var t3: i64 = -1
+                    var ci = rs
+                    while ci < line_end {
+                        if txt.byte_at(ci) == b'\t' {
+                            if t1 < 0 { t1 = i64.wrap(ci) }
+                            else if t2 < 0 { t2 = i64.wrap(ci) }
+                            else if t3 < 0 { t3 = i64.wrap(ci); break }
+                        }
+                        ci += 1
+                    }
+                    if t1 <= i64.wrap(rs) {
+                        unsafe { k32.close() }
+                        job.ok = false
+                        return
+                    }
+                    let u1 = usize.wrap(t1)
+                    var dsz: i64 = -1
+                    var dmt: i64 = 0
+                    var ps: usize = u1 + 1
+                    if t2 > t1 and t3 > t2 {
+                        let u2 = usize.wrap(t2)
+                        let u3 = usize.wrap(t3)
+                        let (ok_sz, sv) = parse_i64_slice(txt, u1 + 1, u2)
+                        let (ok_mt, mv) = parse_i64_slice(txt, u2 + 1, u3)
+                        if ok_sz and ok_mt { dsz = sv; dmt = mv }
+                        ps = u3 + 1
+                    }
+                    if ps >= line_end {
+                        unsafe { k32.close() }
+                        job.ok = false
+                        return
+                    }
+                    if dsz >= 0 and dmt != 0 {
+                        _ = copy_cstr_win_path_into(mut pbuf, txt, ps, line_end)
+                        let r = unsafe { gfa(pbuf.as_ptr(), 0, sbuf.as_mut_ptr()) }
+                        if r != 0 {
+                            let mt_lo = u64(sbuf[20]) | (u64(sbuf[21]) << 8) | (u64(sbuf[22]) << 16) | (u64(sbuf[23]) << 24)
+                            let mt_hi = u64(sbuf[24]) | (u64(sbuf[25]) << 8) | (u64(sbuf[26]) << 16) | (u64(sbuf[27]) << 24)
+                            let sz_hi = u64(sbuf[28]) | (u64(sbuf[29]) << 8) | (u64(sbuf[30]) << 16) | (u64(sbuf[31]) << 24)
+                            let sz_lo = u64(sbuf[32]) | (u64(sbuf[33]) << 8) | (u64(sbuf[34]) << 16) | (u64(sbuf[35]) << 24)
+                            let sz = i64.wrap((sz_hi << 32) | sz_lo)
+                            let mt = i64.wrap((mt_hi << 32) | mt_lo)
+                            if sz == dsz and mt == dmt {
+                                ls = next_ls
+                                continue
+                            }
+                        }
+                    }
+                    let (ok_h, expected_h) = parse_hex64_slice(txt, rs, u1)
+                    if not ok_h {
+                        unsafe { k32.close() }
+                        job.ok = false
+                        return
+                    }
+                    let p_str = txt[ps..line_end].copy()
+                    let (is_ok, h) = hash_file_64(p_str)
+                    if not is_ok or h != expected_h {
+                        unsafe { k32.close() }
+                        job.ok = false
+                        return
+                    }
+                }
+                ls = next_ls
+            }
+            unsafe { k32.close() }
+            job.ok = true
+            return
+        }
+    }
+    var ls: usize = 0
+    while ls < tlen {
+        var le = ls
+        while le < tlen and txt.byte_at(le) != b'\n' { le += 1 }
+        var line_end = le
+        if line_end > ls and txt.byte_at(line_end - 1) == b'\r' { line_end -= 1 }
+        let next_ls = le + 1
+        if line_end - ls > 4 and txt.byte_at(ls) == b'd' and txt.byte_at(ls + 1) == b'e' and txt.byte_at(ls + 2) == b'p' and txt.byte_at(ls + 3) == b'=' {
+            let rs = ls + 4
+            var t1: i64 = -1
+            var t2: i64 = -1
+            var t3: i64 = -1
+            var ci = rs
+            while ci < line_end {
+                if txt.byte_at(ci) == b'\t' {
+                    if t1 < 0 { t1 = i64.wrap(ci) }
+                    else if t2 < 0 { t2 = i64.wrap(ci) }
+                    else if t3 < 0 { t3 = i64.wrap(ci); break }
+                }
+                ci += 1
+            }
+            if t1 <= i64.wrap(rs) { job.ok = false; return }
+            let u1 = usize.wrap(t1)
+            let (ok_h, expected_h) = parse_hex64_slice(txt, rs, u1)
+            if not ok_h { job.ok = false; return }
+            var dsz: i64 = -1
+            var dmt: i64 = 0
+            var ps: usize = u1 + 1
+            if t2 > t1 and t3 > t2 {
+                let u2 = usize.wrap(t2)
+                let u3 = usize.wrap(t3)
+                let (ok_sz, sv) = parse_i64_slice(txt, u1 + 1, u2)
+                let (ok_mt, mv) = parse_i64_slice(txt, u2 + 1, u3)
+                if ok_sz and ok_mt { dsz = sv; dmt = mv }
+                ps = u3 + 1
+            }
+            if ps >= line_end { job.ok = false; return }
+            let p_str = txt[ps..line_end].copy()
+            if dsz >= 0 and dmt != 0 {
+                let lp = win_long_path(p_str.copy())
+                if unsafe { cx_fs_stat(lp.as_ptr(), lp.len()) } != 0 {
+                    if unsafe { cx_fs_stat_size() } == dsz and unsafe { cx_fs_stat_modified() } == dmt {
+                        ls = next_ls
+                        continue
+                    }
+                }
+            }
+            let (is_ok, h) = hash_file_64(p_str)
+            if not is_ok or h != expected_h { job.ok = false; return }
+        }
+        ls = next_ls
+    }
+    job.ok = true
+}
+
+fn __calxc_spawn_depchunk(f: fn(mut DepChunkJob), job: mut DepChunkJob) -> i64 {
+    f(mut job)
+    return 0
+}
+
+fn scan_embeds_in_text(txt: String, file_path: String, out: mut List<String>) {
+    if not txt.contains("embed(\"") { return }
+    let dir = path.parent_dir(file_path.copy()) ?? String(".")
+    let needle = String("embed(\"")
+    if txt.len() < needle.len() + 2 { return }
+    var i: usize = 0
+    while i + needle.len() < txt.len() {
+        if txt.byte_at(i) == b'e' and txt.byte_at(i + 1) == b'm' and txt.byte_at(i + 2) == b'b' and txt.byte_at(i + 3) == b'e' and txt.byte_at(i + 4) == b'd' and txt.byte_at(i + 5) == b'(' and txt.byte_at(i + 6) == b'"' {
+            let s0 = i + 7
+            var s1 = s0
+            while s1 < txt.len() and txt.byte_at(s1) != b'"' and txt.byte_at(s1) != b'\n' { s1 += 1 }
+            if s1 < txt.len() and txt.byte_at(s1) == b'"' and s1 > s0 {
+                let rel = txt[s0..s1].copy()
+                let full = if dir == "." { rel } else { path.join(dir.copy(), rel) }
+                if is_file(win_long_path(full.copy())) {
+                    out.push(full)
+                }
+            }
+            i = s1 + 1
+        } else {
+            i += 1
+        }
+    }
+}
+
+fn dep_store_worker(job: mut DepStoreJob) {
+    let n = job.paths.len()
+    job.hashes.reserve(n)
+    job.sizes.reserve(n)
+    job.mtimes.reserve(n)
+    let is_win = os() == "windows"
+    var sbuf: List<u8> = [0u8; 40]
+    if is_win {
+        if let ok(k32) = unsafe { CLibrary.open(String("kernel32.dll")) } {
+            let gfa = unsafe { k32.symbol(String("GetFileAttributesExA")).to_fn<extern "C" fn(*const u8, i32, *u8) -> i32>() }
+            for i in 0usize..n {
+                let fp = __calxc_borrow_str(job.paths, i)
+                let lp = win_long_path(fp.copy())
+                var dsz: i64 = -1
+                var dmt: i64 = 0
+                if unsafe { gfa(lp.as_ptr(), 0, sbuf.as_mut_ptr()) } != 0 {
+                    let mt_lo = u64(sbuf[20]) | (u64(sbuf[21]) << 8) | (u64(sbuf[22]) << 16) | (u64(sbuf[23]) << 24)
+                    let mt_hi = u64(sbuf[24]) | (u64(sbuf[25]) << 8) | (u64(sbuf[26]) << 16) | (u64(sbuf[27]) << 24)
+                    let sz_hi = u64(sbuf[28]) | (u64(sbuf[29]) << 8) | (u64(sbuf[30]) << 16) | (u64(sbuf[31]) << 24)
+                    let sz_lo = u64(sbuf[32]) | (u64(sbuf[33]) << 8) | (u64(sbuf[34]) << 16) | (u64(sbuf[35]) << 24)
+                    dsz = i64.wrap((sz_hi << 32) | sz_lo)
+                    dmt = i64.wrap((mt_hi << 32) | mt_lo)
+                }
+                match read_text(lp.copy()) {
+                    ok(some(txt)) => {
+                        if job.scan_embeds {
+                            scan_embeds_in_text(txt, fp, mut job.embeds)
+                        }
+                        job.hashes.push(hash_str_64(txt))
+                        job.sizes.push(dsz)
+                        job.mtimes.push(dmt)
+                    },
+                    ok(none) => {
+                        match read(lp) {
+                            ok(bytes) => {
+                                job.hashes.push(hash_bytes_64(bytes))
+                                job.sizes.push(dsz)
+                                job.mtimes.push(dmt)
+                            },
+                            err(_) => {
+                                unsafe { k32.close() }
+                                job.ok = false
+                                return
+                            },
+                        }
+                    },
+                    err(_) => {
+                        unsafe { k32.close() }
+                        job.ok = false
+                        return
+                    },
+                }
+            }
+            unsafe { k32.close() }
+            job.ok = true
+            return
+        }
+    }
+    for i in 0usize..n {
+        let fp = __calxc_borrow_str(job.paths, i)
+        let lp = win_long_path(fp.copy())
+        var dsz: i64 = -1
+        var dmt: i64 = 0
+        if unsafe { cx_fs_stat(lp.as_ptr(), lp.len()) } != 0 {
+            dsz = unsafe { cx_fs_stat_size() }
+            dmt = unsafe { cx_fs_stat_modified() }
+        }
+        match read_text(lp.copy()) {
+            ok(some(txt)) => {
+                if job.scan_embeds {
+                    scan_embeds_in_text(txt, fp, mut job.embeds)
+                }
+                job.hashes.push(hash_str_64(txt))
+                job.sizes.push(dsz)
+                job.mtimes.push(dmt)
+            },
+            ok(none) => {
+                match read(lp) {
+                    ok(bytes) => {
+                        job.hashes.push(hash_bytes_64(bytes))
+                        job.sizes.push(dsz)
+                        job.mtimes.push(dmt)
+                    },
+                    err(_) => { job.ok = false; return },
+                }
+            },
+            err(_) => { job.ok = false; return },
+        }
+    }
+    job.ok = true
+}
+
+fn __calxc_spawn_depstore(f: fn(mut DepStoreJob), job: mut DepStoreJob) -> i64 {
+    f(mut job)
+    return 0
+}
+
+pub fn hash_deps_parallel_for_store(dep_paths: List<String>, scan_embeds: bool) -> (bool, List<u64>, List<i64>, List<i64>, List<String>) {
+    let n = dep_paths.len()
+    if n == 0 { return (true, [], [], [], []) }
+    if n < 24 {
+        var job = DepStoreJob { paths: dep_paths.copy(), hashes: [], sizes: [], mtimes: [], embeds: [], scan_embeds: scan_embeds, ok: false }
+        dep_store_worker(mut job)
+        return (job.ok, job.hashes, job.sizes, job.mtimes, job.embeds)
+    }
+    let n_shards: usize = if n >= 128 { 8 } else { 4 }
+    var jobs: List<DepStoreJob> = []
+    for s in 0usize..n_shards {
+        let lo = (n * s) / n_shards
+        let hi = (n * (s + 1)) / n_shards
+        var ps: List<String> = []
+        ps.reserve(hi - lo)
+        for i in lo..hi { ps.push(__calxc_borrow_str(dep_paths, i)) }
+        jobs.push(DepStoreJob { paths: ps, hashes: [], sizes: [], mtimes: [], embeds: [], scan_embeds: scan_embeds, ok: false })
+    }
+    var handles: List<i64> = []
+    for s in 1usize..n_shards {
+        handles.push(__calxc_spawn_depstore(dep_store_worker, mut jobs[s]))
+    }
+    dep_store_worker(mut jobs[0])
+    for hi in 0usize..handles.len() {
+        if handles[hi] != 0 { __calxc_join(handles[hi]) }
+    }
+    var all_h: List<u64> = []
+    var all_sz: List<i64> = []
+    var all_mt: List<i64> = []
+    var all_em: List<String> = []
+    all_h.reserve(n)
+    all_sz.reserve(n)
+    all_mt.reserve(n)
+    for s in 0usize..n_shards {
+        if not jobs[s].ok { return (false, [], [], [], []) }
+        for k in 0usize..jobs[s].hashes.len() {
+            all_h.push(jobs[s].hashes[k])
+            all_sz.push(jobs[s].sizes[k])
+            all_mt.push(jobs[s].mtimes[k])
+        }
+        for ek in 0usize..jobs[s].embeds.len() {
+            all_em.push(jobs[s].embeds[ek].copy())
+        }
+    }
+    return (true, all_h, all_sz, all_mt, all_em)
+}
+
 fn decode_win32_fad_size_mtime(buf: List<u8>) -> (i64, i64) {
     let mt_lo = u64(buf[20]) | (u64(buf[21]) << 8) | (u64(buf[22]) << 16) | (u64(buf[23]) << 24)
     let mt_hi = u64(buf[24]) | (u64(buf[25]) << 8) | (u64(buf[26]) << 16) | (u64(buf[27]) << 24)
@@ -240,10 +928,54 @@ fn resolve_cache_dir_raw() -> String {
     }
 }
 
+pub fn cache_dir_raw() -> String {
+    return resolve_cache_dir_raw()
+}
+
 pub fn cache_dir() -> String {
     let dir = resolve_cache_dir_raw()
     ensure_dir_all(dir.copy())
     return dir
+}
+
+pub fn fast_write_bytes_mut(dst_in: String, data: mut List<u8>) -> bool {
+    if data.len() == 0x7FFFFFFFusize { data.push(0u8) }
+    let dst = win_long_path(dst_in)
+    if os() == "windows" {
+        if let ok(k32) = unsafe { CLibrary.open(String("kernel32.dll")) } {
+            let cf = unsafe { k32.symbol(String("CreateFileA")).to_fn<extern "C" fn(*const u8, u32, u32, i64, u32, u32, i64) -> i64>() }
+            let wf = unsafe { k32.symbol(String("WriteFile")).to_fn<extern "C" fn(i64, *const u8, u32, *u32, i64) -> i32>() }
+            let ch = unsafe { k32.symbol(String("CloseHandle")).to_fn<extern "C" fn(i64) -> i32>() }
+            // GENERIC_WRITE (0x40000000), FILE_SHARE_READ (1), CREATE_ALWAYS (2), FILE_ATTRIBUTE_NORMAL (0x80)
+            let h = unsafe { cf(dst.as_ptr(), 0x40000000u32, 1u32, 0i64, 2u32, 0x80u32, 0i64) }
+            if h != -1i64 and h != 0i64 {
+                let total = data.len()
+                var written_all = true
+                var off: usize = 0
+                var nw: List<u32> = [0u32]
+                while off < total {
+                    let rem = total - off
+                    let chunk: u32 = if rem > 0x1000000usize { 0x1000000u32 } else { u32.wrap(rem) }
+                    nw[0] = 0u32
+                    let ok_w = unsafe { wf(h, data.as_ptr().add(off), chunk, nw.as_mut_ptr(), 0i64) }
+                    if ok_w == 0 or nw[0] == 0u32 {
+                        written_all = false
+                        break
+                    }
+                    off += usize(nw[0])
+                }
+                _ = unsafe { ch(h) }
+                unsafe { k32.close() }
+                if written_all { return true }
+                return false
+            }
+            unsafe { k32.close() }
+        }
+    }
+    return match write(dst, data.copy()) {
+        ok => true,
+        err(_) => false,
+    }
 }
 
 pub fn ensure_cache_obj_dir() {
@@ -656,12 +1388,12 @@ fn verify_deps_parallel(dep_paths: List<String>, dep_hashes: List<u64>, dep_size
 fn fast_copy_cached_file(src_path_in: String, dst_path_in: String) -> (bool, usize) {
     let src_path = win_long_path(src_path_in)
     let dst_path = win_long_path(dst_path_in)
-    // Zero-read fast path for large (>1 MiB) already-up-to-date output binaries (e.g. 38 MiB Calcite)
+    // Zero-read fast path when dst already has exact matching size and timestamp (e.g. CopyFileA)
     if not dst_path.is_empty() {
         let (ok_src, src_sz, src_mt) = fast_stat_size_mtime(src_path.copy())
-        if ok_src and src_sz > 1048576 {
+        if ok_src and src_sz > 0 and src_mt != 0 {
             let (ok_dst, dst_sz, dst_mt) = fast_stat_size_mtime(dst_path.copy())
-            if ok_dst and dst_sz == src_sz and dst_mt + 50000000 >= src_mt {
+            if ok_dst and dst_sz == src_sz and dst_mt == src_mt {
                 return (true, usize.wrap(src_sz))
             }
         }
@@ -839,6 +1571,591 @@ pub fn incr_save_state(key: CacheKeyInput, toml_hash: String, graph_hash: String
     match write(inc_path, str_to_utf8_bytes(body)) { ok => {}, err(_) => {} }
     if not is_file(obj_path.copy()) {
         match write(obj_path, str_to_utf8_bytes(String("CXO1"))) { ok => {}, err(_) => {} }
+    }
+}
+
+pub struct ManifestProbe {
+    pub ok: bool
+    pub raw: String
+    pub deps_pos: usize
+    pub expected_deps: i32
+    pub out_bin: String
+    pub out_hash: String
+    pub cdll_cache: String
+    pub cdll_name: String
+    pub bi_state: String
+    pub last_out_sz: i64
+    pub last_out_mt: i64
+    pub last_out_path: String
+    pub last_pdb_sz: i64
+    pub last_pdb_mt: i64
+    pub last_pdb_path: String
+    pub last_cdll_sz: i64
+    pub last_cdll_mt: i64
+    pub last_cdll_path: String
+}
+
+fn empty_manifest_probe() -> ManifestProbe {
+    return ManifestProbe {
+        ok: false,
+        raw: __calxc_empty_str(),
+        deps_pos: 0,
+        expected_deps: -1,
+        out_bin: __calxc_empty_str(),
+        out_hash: __calxc_empty_str(),
+        cdll_cache: __calxc_empty_str(),
+        cdll_name: __calxc_empty_str(),
+        bi_state: __calxc_empty_str(),
+        last_out_sz: -1,
+        last_out_mt: 0,
+        last_out_path: __calxc_empty_str(),
+        last_pdb_sz: -1,
+        last_pdb_mt: 0,
+        last_pdb_path: __calxc_empty_str(),
+        last_cdll_sz: -1,
+        last_cdll_mt: 0,
+        last_cdll_path: __calxc_empty_str(),
+    }
+}
+
+fn parse_stamp_triple(rest: String) -> (i64, i64, String) {
+    var t1: i64 = -1
+    var t2: i64 = -1
+    for ci in 0usize..rest.len() {
+        if rest.byte_at(ci) == b'\t' {
+            if t1 < 0 { t1 = i64.wrap(ci) }
+            else if t2 < 0 { t2 = i64.wrap(ci); break }
+        }
+    }
+    if t1 <= 0 or t2 <= t1 { return (-1, 0, __calxc_empty_str()) }
+    let (ok_sz, sv) = parse_i64_slice(rest, 0, usize.wrap(t1))
+    let (ok_mt, mv) = parse_i64_slice(rest, usize.wrap(t1 + 1), usize.wrap(t2))
+    if not ok_sz or not ok_mt { return (-1, 0, __calxc_empty_str()) }
+    return (sv, mv, rest[usize.wrap(t2 + 1)..rest.len()].copy())
+}
+
+pub fn probe_artifact_manifest(key: CacheKeyInput) -> ManifestProbe {
+    if not cache_enabled() { return empty_manifest_probe() }
+    let cdir = resolve_cache_dir_raw()
+    let khex = artifact_key_hex(key.copy())
+    let man_path = win_long_path(path.join(cdir, "art_{khex}.manifest"))
+    let txt = match read_text(man_path) {
+        ok(some(t)) => t,
+        _ => return empty_manifest_probe(),
+    }
+
+    var saw_magic = false
+    var m_sig = __calxc_empty_str()
+    var m_target = __calxc_empty_str()
+    var m_mode = __calxc_empty_str()
+    var m_opt: i32 = -1
+    var m_out_bin = __calxc_empty_str()
+    var m_out_hash = __calxc_empty_str()
+    var m_cdll_cache = __calxc_empty_str()
+    var m_cdll_name = __calxc_empty_str()
+    var m_bi_state = __calxc_empty_str()
+    var last_out_sz: i64 = -1
+    var last_out_mt: i64 = 0
+    var last_out_path = __calxc_empty_str()
+    var last_pdb_sz: i64 = -1
+    var last_pdb_mt: i64 = 0
+    var last_pdb_path = __calxc_empty_str()
+    var last_cdll_sz: i64 = -1
+    var last_cdll_mt: i64 = 0
+    var last_cdll_path = __calxc_empty_str()
+    var expected_deps: i32 = -1
+    var deps_pos: usize = txt.len()
+
+    var ls: usize = 0
+    while ls < txt.len() {
+        var le = ls
+        while le < txt.len() and txt.byte_at(le) != b'\n' { le += 1 }
+        var line = txt[ls..le].copy()
+        if line.ends_with("\r") { line = line[0..line.len() - 1].copy() }
+        ls = le + 1
+        if line.is_empty() { continue }
+        if not saw_magic {
+            if line != "CXM1" { return empty_manifest_probe() }
+            saw_magic = true
+            continue
+        }
+        if line.starts_with("compiler_sig=") {
+            m_sig = line[13..line.len()].copy()
+        } else if line.starts_with("target_tag=") {
+            m_target = line[11..line.len()].copy()
+        } else if line.starts_with("mode_tag=") {
+            m_mode = line[9..line.len()].copy()
+        } else if line.starts_with("opt_level=") {
+            let (ok_o, ov) = parse_i32_str(line[10..line.len()].copy())
+            if not ok_o { return empty_manifest_probe() }
+            m_opt = ov
+        } else if line.starts_with("out_bin=") {
+            m_out_bin = line[8..line.len()].copy()
+        } else if line.starts_with("out_hash=") {
+            m_out_hash = line[9..line.len()].copy()
+        } else if line.starts_with("c_dll_cache=") {
+            m_cdll_cache = line[12..line.len()].copy()
+        } else if line.starts_with("c_dll_name=") {
+            m_cdll_name = line[11..line.len()].copy()
+        } else if line.starts_with("bi_state=") {
+            m_bi_state = line[9..line.len()].copy()
+        } else if line.starts_with("last_out=") {
+            let (sz, mt, lp) = parse_stamp_triple(line[9..line.len()].copy())
+            last_out_sz = sz
+            last_out_mt = mt
+            last_out_path = lp
+        } else if line.starts_with("last_pdb=") {
+            let (sz, mt, lp) = parse_stamp_triple(line[9..line.len()].copy())
+            last_pdb_sz = sz
+            last_pdb_mt = mt
+            last_pdb_path = lp
+        } else if line.starts_with("last_cdll=") {
+            let (sz, mt, lp) = parse_stamp_triple(line[10..line.len()].copy())
+            last_cdll_sz = sz
+            last_cdll_mt = mt
+            last_cdll_path = lp
+        } else if line.starts_with("dep_count=") {
+            let (ok_c, cv) = parse_i32_str(line[10..line.len()].copy())
+            if not ok_c or cv < 0 { return empty_manifest_probe() }
+            expected_deps = cv
+            deps_pos = ls
+            break
+        }
+    }
+
+    if not saw_magic { return empty_manifest_probe() }
+    if m_sig != sanitize_line_val(key.compiler_sig.copy()) { return empty_manifest_probe() }
+    if m_target != sanitize_line_val(key.target_tag.copy()) { return empty_manifest_probe() }
+    if m_mode != sanitize_line_val(key.mode_tag.copy()) { return empty_manifest_probe() }
+    if m_opt != key.opt_level { return empty_manifest_probe() }
+    if expected_deps < 0 or m_out_bin.is_empty() { return empty_manifest_probe() }
+
+    return ManifestProbe {
+        ok: true,
+        raw: txt,
+        deps_pos: deps_pos,
+        expected_deps: expected_deps,
+        out_bin: m_out_bin,
+        out_hash: m_out_hash,
+        cdll_cache: m_cdll_cache,
+        cdll_name: m_cdll_name,
+        bi_state: m_bi_state,
+        last_out_sz: last_out_sz,
+        last_out_mt: last_out_mt,
+        last_out_path: last_out_path,
+        last_pdb_sz: last_pdb_sz,
+        last_pdb_mt: last_pdb_mt,
+        last_pdb_path: last_pdb_path,
+        last_cdll_sz: last_cdll_sz,
+        last_cdll_mt: last_cdll_mt,
+        last_cdll_path: last_cdll_path,
+    }
+}
+
+pub fn verify_manifest_deps_fast(raw: String, deps_pos: usize, expected_deps: i32) -> bool {
+    if expected_deps < 0 { return false }
+    let tlen = raw.len()
+    if expected_deps == 0 { return true }
+
+    // Check if grouped directory format (`g=<dir>` + `f=<hash>\t<sz>\t<mt>\t<file>`)
+    if deps_pos + 2 < tlen and raw.byte_at(deps_pos) == b'g' and raw.byte_at(deps_pos + 1) == b'=' {
+        var grp_starts: List<usize> = []
+        var f_count: i32 = 0
+        var ls = deps_pos
+        while ls < tlen {
+            var le = ls
+            while le < tlen and raw.byte_at(le) != b'\n' { le += 1 }
+            if le - ls >= 2 and raw.byte_at(ls) == b'g' and raw.byte_at(ls + 1) == b'=' {
+                grp_starts.push(ls)
+            } else if le - ls > 2 and raw.byte_at(ls) == b'f' and raw.byte_at(ls + 1) == b'=' {
+                f_count += 1
+            }
+            ls = le + 1
+        }
+        if f_count != expected_deps or grp_starts.len() == 0 { return false }
+        let ng = grp_starts.len()
+        if ng <= 4 {
+            var job = DepGroupJob { chunk: raw[deps_pos..tlen].copy(), ok: false }
+            dep_group_worker(mut job)
+            return job.ok
+        }
+        let n_shards: usize = if ng >= 24 { 8 } else { 4 }
+        // Byte-balanced sharding so large directories (e.g. src/world 192 files, src/server 110 files)
+        // are distributed evenly across worker threads instead of clustering in shard 0!
+        var grp_ends: List<usize> = []
+        grp_ends.reserve(ng)
+        for gi in 0usize..ng {
+            grp_ends.push(if gi + 1 < ng { grp_starts[gi + 1] } else { tlen })
+        }
+        var shard_bufs: List<String> = []
+        var shard_loads: List<usize> = []
+        for _ in 0usize..n_shards {
+            shard_bufs.push(String())
+            shard_loads.push(0usize)
+        }
+        for gi in 0usize..ng {
+            let gs = grp_starts[gi]
+            let ge = grp_ends[gi]
+            let gsz = ge - gs
+            var best_s: usize = 0
+            var best_ld = shard_loads[0]
+            for s in 1usize..n_shards {
+                if shard_loads[s] < best_ld {
+                    best_ld = shard_loads[s]
+                    best_s = s
+                }
+            }
+            shard_bufs[best_s].push_str(raw[gs..ge].copy())
+            shard_loads[best_s] += gsz
+        }
+        var jobs: List<DepGroupJob> = []
+        for s in 0usize..n_shards {
+            if not shard_bufs[s].is_empty() {
+                jobs.push(DepGroupJob { chunk: shard_bufs[s].copy(), ok: false })
+            }
+        }
+        let active_n = jobs.len()
+        var handles: List<i64> = []
+        for s in 1usize..active_n {
+            handles.push(__calxc_spawn_depgroup(dep_group_worker, mut jobs[s]))
+        }
+        dep_group_worker(mut jobs[0])
+        for hi in 0usize..handles.len() {
+            if handles[hi] != 0 { __calxc_join(handles[hi]) }
+        }
+        for s in 0usize..active_n {
+            if not jobs[s].ok { return false }
+        }
+        return true
+    }
+
+    var dep_line_starts: List<usize> = []
+    dep_line_starts.reserve(usize.wrap(expected_deps))
+    var ls = deps_pos
+    while ls < tlen {
+        var le = ls
+        while le < tlen and raw.byte_at(le) != b'\n' { le += 1 }
+        if le - ls > 4 and raw.byte_at(ls) == b'd' and raw.byte_at(ls + 1) == b'e' and raw.byte_at(ls + 2) == b'p' and raw.byte_at(ls + 3) == b'=' {
+            dep_line_starts.push(ls)
+        }
+        ls = le + 1
+    }
+    let n = dep_line_starts.len()
+    if n != usize.wrap(expected_deps) { return false }
+    if n == 0 { return true }
+
+    // Small dep sets (< 32): exact content hash (zero mtime ambiguity, < 0.1ms for 1-5 files)
+    if n < 32 {
+        for i in 0usize..n {
+            let s0 = dep_line_starts[i]
+            var le = s0
+            while le < tlen and raw.byte_at(le) != b'\n' { le += 1 }
+            if le > s0 and raw.byte_at(le - 1) == b'\r' { le -= 1 }
+            let rs = s0 + 4
+            var t1: i64 = -1
+            var t2: i64 = -1
+            var t3: i64 = -1
+            var ci = rs
+            while ci < le {
+                if raw.byte_at(ci) == b'\t' {
+                    if t1 < 0 { t1 = i64.wrap(ci) }
+                    else if t2 < 0 { t2 = i64.wrap(ci) }
+                    else if t3 < 0 { t3 = i64.wrap(ci); break }
+                }
+                ci += 1
+            }
+            if t1 <= i64.wrap(rs) { return false }
+            let (ok_h, hv) = parse_hex64_slice(raw, rs, usize.wrap(t1))
+            if not ok_h { return false }
+            let ps = if t2 > t1 and t3 > t2 { usize.wrap(t3 + 1) } else { usize.wrap(t1 + 1) }
+            if ps >= le { return false }
+            let (is_ok, h) = hash_file_64(raw[ps..le].copy())
+            if not is_ok or h != hv { return false }
+        }
+        return true
+    }
+
+    // Large dep sets (>= 32, e.g. 705-file Calcite): 8-way parallel zero-alloc stat verification!
+    let n_shards: usize = if n >= 256 { 8 } else if n >= 128 { 6 } else { 4 }
+    var jobs: List<DepChunkJob> = []
+    for s in 0usize..n_shards {
+        let lo_idx = (n * s) / n_shards
+        let hi_idx = (n * (s + 1)) / n_shards
+        let byte_lo = dep_line_starts[lo_idx]
+        let byte_hi = if hi_idx < n { dep_line_starts[hi_idx] } else { tlen }
+        jobs.push(DepChunkJob { chunk: raw[byte_lo..byte_hi].copy(), ok: false })
+    }
+    var handles: List<i64> = []
+    for s in 1usize..n_shards {
+        handles.push(__calxc_spawn_depchunk(dep_chunk_worker, mut jobs[s]))
+    }
+    dep_chunk_worker(mut jobs[0])
+    for hi in 0usize..handles.len() {
+        if handles[hi] != 0 { __calxc_join(handles[hi]) }
+    }
+    for s in 0usize..n_shards {
+        if not jobs[s].ok { return false }
+    }
+    return true
+}
+
+pub fn complete_artifact_cache_hit(probe: ManifestProbe, out_path: String) -> (bool, usize) {
+    let has_cdll = not out_path.is_empty() and not probe.cdll_cache.is_empty() and not probe.cdll_name.is_empty()
+    let cdll_dst = if has_cdll {
+        if let out_dir = path.parent_dir(out_path.copy()) {
+            path.join(out_dir, probe.cdll_name.copy())
+        } else {
+            probe.cdll_name.copy()
+        }
+    } else {
+        __calxc_empty_str()
+    }
+
+    let src_path = win_long_path(probe.out_bin.copy())
+    let dst_path = win_long_path(out_path.copy())
+    if not dst_path.is_empty() and os() == "windows" {
+        if let ok(k32) = unsafe { CLibrary.open(String("kernel32.dll")) } {
+            let gfa = unsafe { k32.symbol(String("GetFileAttributesExA")).to_fn<extern "C" fn(*const u8, i32, *u8) -> i32>() }
+            var sb1: List<u8> = [0u8; 40]
+            var sb2: List<u8> = [0u8; 40]
+
+            // Handle companion [c] DLL using the same open kernel32 handle (zero-read skip when unmodified!)
+            if has_cdll {
+                let c_src = win_long_path(probe.cdll_cache.copy())
+                let c_dst = win_long_path(cdll_dst.copy())
+                let cr1 = unsafe { gfa(c_src.as_ptr(), 0, sb1.as_mut_ptr()) }
+                if cr1 == 0 {
+                    unsafe { k32.close() }
+                    return (false, 0)
+                }
+                let (cs_sz, cs_mt) = decode_win32_fad_size_mtime(sb1)
+                let cr2 = unsafe { gfa(c_dst.as_ptr(), 0, sb2.as_mut_ptr()) }
+                var cdll_up_to_date = false
+                if cr2 != 0 {
+                    let (cd_sz, cd_mt) = decode_win32_fad_size_mtime(sb2)
+                    if cd_sz == cs_sz {
+                        if cd_mt == cs_mt {
+                            cdll_up_to_date = true
+                        } else if probe.last_cdll_sz == cs_sz and probe.last_cdll_mt != 0 and cd_mt == probe.last_cdll_mt {
+                            if normalize_path_key(cdll_dst.copy()) == probe.last_cdll_path {
+                                cdll_up_to_date = true
+                            }
+                        }
+                    }
+                }
+                if not cdll_up_to_date {
+                    let cf = unsafe { k32.symbol(String("CopyFileA")).to_fn<extern "C" fn(*const u8, *const u8, i32) -> i32>() }
+                    if cr2 == 0 { ensure_parent_dir_for(c_dst.copy()) }
+                    if unsafe { cf(c_src.as_ptr(), c_dst.as_ptr(), 0) } == 0 {
+                        unsafe { k32.close() }
+                        return (false, 0)
+                    }
+                }
+            }
+
+            let r1 = unsafe { gfa(src_path.as_ptr(), 0, sb1.as_mut_ptr()) }
+            if r1 == 0 {
+                unsafe { k32.close() }
+                return (false, 0)
+            }
+            let (src_sz, src_mt) = decode_win32_fad_size_mtime(sb1)
+            let r2 = unsafe { gfa(dst_path.as_ptr(), 0, sb2.as_mut_ptr()) }
+            if r2 != 0 {
+                let (dst_sz, dst_mt) = decode_win32_fad_size_mtime(sb2)
+                if dst_sz == src_sz {
+                    // Sound exact-match skip: either dst was CopyFileA'd from src (exact mtime match)
+                    // OR dst is the exact unmodified output written by the build that populated this manifest!
+                    if dst_mt == src_mt {
+                        unsafe { k32.close() }
+                        return (true, usize.wrap(src_sz))
+                    }
+                    if probe.last_out_sz == src_sz and probe.last_out_mt != 0 and dst_mt == probe.last_out_mt {
+                        if normalize_path_key(out_path.copy()) == probe.last_out_path {
+                            unsafe { k32.close() }
+                            return (true, usize.wrap(src_sz))
+                        }
+                    }
+                }
+            }
+            // Fast CopyFileA when dst doesn't exist or differs in size (preserves src_mt so next warm hit skips copy!)
+            if r2 == 0 or src_sz > 262144 {
+                let cf = unsafe { k32.symbol(String("CopyFileA")).to_fn<extern "C" fn(*const u8, *const u8, i32) -> i32>() }
+                if r2 == 0 { ensure_parent_dir_for(dst_path.copy()) }
+                let rc = unsafe { cf(src_path.as_ptr(), dst_path.as_ptr(), 0) }
+                unsafe { k32.close() }
+                if rc != 0 {
+                    return (true, usize.wrap(src_sz))
+                }
+            } else {
+                unsafe { k32.close() }
+            }
+        }
+    } else if has_cdll {
+        let (ok_cdll, _) = fast_copy_cached_file(probe.cdll_cache.copy(), cdll_dst)
+        if not ok_cdll { return (false, 0) }
+    }
+
+    let (ok_bin, out_len) = fast_copy_cached_file(probe.out_bin, out_path)
+    if not ok_bin { return (false, 0) }
+    return (true, out_len)
+}
+
+pub fn try_cached_pdb_restore_probe(key: CacheKeyInput, probe: ManifestProbe, out_pdb_path: String) -> bool {
+    if not cache_enabled() or out_pdb_path.is_empty() { return false }
+    if probe.last_pdb_sz >= 0 and probe.last_pdb_mt != 0 and normalize_path_key(out_pdb_path.copy()) == probe.last_pdb_path {
+        let (ok_st, sz, mt) = fast_stat_size_mtime(out_pdb_path.copy())
+        if ok_st and sz == probe.last_pdb_sz and mt == probe.last_pdb_mt {
+            return true
+        }
+    }
+    return try_cached_pdb_restore(key, out_pdb_path)
+}
+
+pub fn store_artifact_cache_v2(
+    key: CacheKeyInput,
+    dep_paths: List<String>,
+    dep_hashes: List<u64>,
+    dep_sizes: List<i64>,
+    dep_mtimes: List<i64>,
+    out_bytes: mut List<u8>,
+    out_hash_u64: u64,
+    out_dst_path: String,
+    out_dst_sz: i64,
+    out_dst_mt: i64,
+    pdb_dst_path: String,
+    pdb_dst_sz: i64,
+    pdb_dst_mt: i64,
+    c_dll_path: String,
+    c_dll_name: String,
+    bi_state: String,
+) {
+    if not cache_enabled() { return }
+    let cdir = cache_dir()
+    let khex = artifact_key_hex(key.copy())
+    let bin_ext = if key.target_tag == "win-x64" and (key.mode_tag == "exe" or key.mode_tag.starts_with("exe|") or key.mode_tag.starts_with("test")) { ".exe" } else { ".bin" }
+    let bin_cache_path = win_long_path(path.join(cdir.copy(), "art_{khex}{bin_ext}"))
+    let man_path = win_long_path(path.join(cdir.copy(), "art_{khex}.manifest"))
+
+    if not fast_write_bytes_mut(bin_cache_path.copy(), mut out_bytes) {
+        return
+    }
+
+    var cdll_cache_path = __calxc_empty_str()
+    var saved_cdll_name = __calxc_empty_str()
+    var cdll_st_sz: i64 = -1
+    var cdll_st_mt: i64 = 0
+    if not c_dll_path.is_empty() and not c_dll_name.is_empty() and is_file(c_dll_path.copy()) {
+        let (ok_cs, csz, cmt) = fast_stat_size_mtime(c_dll_path.copy())
+        if ok_cs { cdll_st_sz = csz; cdll_st_mt = cmt }
+        let (ok_cdll, cdll_bytes) = read_file_bytes(c_dll_path.copy())
+        if ok_cdll {
+            let cp = path.join(cdir.copy(), "art_{khex}_cdll.bin")
+            if let ok = write(cp.copy(), cdll_bytes) {
+                cdll_cache_path = cp
+                saved_cdll_name = sanitize_line_val(c_dll_name)
+            }
+        }
+    }
+
+    var man = String()
+    man.push_str("CXM1")
+    man.push_str("\ncompiler_sig=")
+    man.push_str(sanitize_line_val(key.compiler_sig.copy()))
+    man.push_str("\ntarget_tag=")
+    man.push_str(sanitize_line_val(key.target_tag.copy()))
+    man.push_str("\nmode_tag=")
+    man.push_str(sanitize_line_val(key.mode_tag.copy()))
+    man.push_str("\nopt_level={key.opt_level}")
+    man.push_str("\nout_bin=")
+    man.push_str(sanitize_line_val(bin_cache_path))
+    if out_hash_u64 != 0u64 {
+        man.push_str("\nout_hash=")
+        man.push_str(hex64(out_hash_u64))
+    }
+    man.push_str("\nc_dll_cache=")
+    man.push_str(sanitize_line_val(cdll_cache_path))
+    man.push_str("\nc_dll_name=")
+    man.push_str(saved_cdll_name)
+    if not bi_state.is_empty() {
+        man.push_str("\nbi_state=")
+        man.push_str(sanitize_line_val(bi_state))
+    }
+    if not out_dst_path.is_empty() and out_dst_sz >= 0 and out_dst_mt != 0 {
+        man.push_str("\nlast_out={out_dst_sz}\t{out_dst_mt}\t")
+        man.push_str(sanitize_line_val(normalize_path_key(out_dst_path)))
+    }
+    if not pdb_dst_path.is_empty() and pdb_dst_sz >= 0 and pdb_dst_mt != 0 {
+        man.push_str("\nlast_pdb={pdb_dst_sz}\t{pdb_dst_mt}\t")
+        man.push_str(sanitize_line_val(normalize_path_key(pdb_dst_path)))
+    }
+    if not cdll_cache_path.is_empty() and cdll_st_sz >= 0 and cdll_st_mt != 0 {
+        man.push_str("\nlast_cdll={cdll_st_sz}\t{cdll_st_mt}\t")
+        man.push_str(sanitize_line_val(normalize_path_key(c_dll_path)))
+    }
+
+    man.push_str("\ndep_count={dep_paths.len()}\n")
+    let save_stats = dep_paths.len() >= 32
+    if save_stats {
+        // Group dependencies by parent directory (`g=<dir>` + `f=<hash>\t<sz>\t<mt>\t<basename>`)
+        // Shrinks 739-file Calcite manifest 5x and enables 39-syscall FindFirstFileExA verification!
+        var dir_order: List<String> = []
+        var dir_map = Map<String, usize>()
+        var dir_items: List<List<usize>> = []
+        for i in 0usize..dep_paths.len() {
+            let fp = __calxc_borrow_str(dep_paths, i)
+            var last_sep: i64 = -1
+            for ci in 0usize..fp.len() {
+                let b = fp.byte_at(ci)
+                if b == b'/' or b == b'\\' { last_sep = i64.wrap(ci) }
+            }
+            let dkey = if last_sep > 0 { normalize_path_key(fp[0..usize.wrap(last_sep)].copy()) } else { String(".") }
+            if let gidx = dir_map.get(dkey.copy()) {
+                dir_items[gidx].push(i)
+            } else {
+                let gidx = dir_order.len()
+                dir_order.push(dkey.copy())
+                dir_map.insert(dkey, gidx)
+                let bucket: List<usize> = [i]
+                dir_items.push(bucket)
+            }
+        }
+        for gi in 0usize..dir_order.len() {
+            man.push_str("g=")
+            man.push_str(sanitize_line_val(dir_order[gi].copy()))
+            man.push_str("\n")
+            let bkt = dir_items[gi].copy()
+            for bi in 0usize..bkt.len() {
+                let i = bkt[bi]
+                let fp = __calxc_borrow_str(dep_paths, i)
+                var last_sep: i64 = -1
+                for ci in 0usize..fp.len() {
+                    let b = fp.byte_at(ci)
+                    if b == b'/' or b == b'\\' { last_sep = i64.wrap(ci) }
+                }
+                let base = if last_sep >= 0 { fp[usize.wrap(last_sep + 1)..fp.len()].copy() } else { fp.copy() }
+                let dsz = if i < dep_sizes.len() { dep_sizes[i] } else { -1 }
+                let dmt = if i < dep_mtimes.len() { dep_mtimes[i] } else { 0 }
+                man.push_str("f=")
+                man.push_str(hex64(dep_hashes[i]))
+                man.push_str("\t{dsz}\t{dmt}\t")
+                man.push_str(sanitize_line_val(base))
+                man.push_str("\n")
+            }
+        }
+    } else {
+        for i in 0usize..dep_paths.len() {
+            let fp = __calxc_borrow_str(dep_paths, i)
+            man.push_str("dep=")
+            man.push_str(hex64(dep_hashes[i]))
+            man.push_str("\t")
+            man.push_str(sanitize_line_val(fp))
+            man.push_str("\n")
+        }
+    }
+
+    match write_text(man_path, man) {
+        ok => {},
+        err(_) => {},
     }
 }
 
