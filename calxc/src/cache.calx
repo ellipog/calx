@@ -1,0 +1,2079 @@
+// Blazing-fast 3-level Warm / Incremental Build Cache Engine for calxc.
+// Pure Calx, zero external dependencies, compatible with both Stage-0 (`calx`) and self-hosted (`calxc`).
+//
+// Level 1: Whole-program artifact cache (`try_artifact_cache_hit` / `store_artifact_cache`)
+//          Hashes all transitive dependencies (4-way parallel when >= 32 deps) and copies cached
+//          binary (+ optional companion `[c]` DLL) directly to output in ~5-25ms.
+// Level 2: Per-file binary AST cache (`load_cached_ast` / `save_cached_ast`)
+//          Compact deduplicated-string-table + varint binary serialization (`CXA1`) of standalone
+//          `AstPool` with zero-copy native decoding so 1-file edits skip lexing & parsing all
+//          unchanged modules.
+// Level 3: Companion `[c]` DLL cache (`try_cdll_cache` / `store_cdll_cache`)
+//          Keys `[c]` companion DLL/SO by content hashes of C sources + target so clang is only
+//          invoked when a C file actually changes.
+
+import std.env.{started_as, variable}
+import std.fs.{is_file, make_dir_all, read, read_text, temp_dir, write}
+import std.path
+import ast.{AstPool, AttrUse, ConstDecl, Diag, EnumDecl, Expr, ExprKind, FnDecl, ImportDecl, InterfaceDecl, MatchArm, MatchPat, MatchPatKind, ParamDecl, Stmt, StmtKind, StructDecl, StructField, TypeAliasDecl, new_pool}
+
+const AST_BIN_VERSION: u32 = 1u32
+
+const HASH_SEED1: u64 = 0x9E3779B97F4A7C15u64
+const HASH_SEED2: u64 = 0xBF58476D1CE4E5B9u64
+const HASH_PRIME1: u64 = 0x94D049BB133111EBu64
+const HASH_PRIME2: u64 = 0xD6E8FEB86659FD93u64
+
+// -----------------------------------------------------------------------------
+// Native intrinsic shims (intercepted by calxc `lower.calx`, fallback in Stage-0)
+// -----------------------------------------------------------------------------
+
+fn __calxc_empty_str() -> String { return String() }
+fn __calxc_empty_i32_list() -> List<i32> { return [] }
+fn __calxc_empty_str_list() -> List<String> { return [] }
+fn __calxc_empty_arm_list() -> List<MatchArm> { return [] }
+fn __calxc_empty_attr_list() -> List<AttrUse> { return [] }
+fn __calxc_empty_param_list() -> List<ParamDecl> { return [] }
+fn __calxc_borrow_str(xs: List<String>, idx: usize) -> String { return xs[idx].copy() }
+fn __calxc_borrow_str_val(s: String) -> String { return s.copy() }
+fn __calxc_borrow_expr(xs: List<Expr>, idx: usize) -> Expr { return xs[idx].copy() }
+fn __calxc_borrow_stmt(xs: List<Stmt>, idx: usize) -> Stmt { return xs[idx].copy() }
+fn __calxc_borrow_fn(xs: List<FnDecl>, idx: usize) -> FnDecl { return xs[idx].copy() }
+fn __calxc_borrow_struct(xs: List<StructDecl>, idx: usize) -> StructDecl { return xs[idx].copy() }
+fn __calxc_borrow_enum(xs: List<EnumDecl>, idx: usize) -> EnumDecl { return xs[idx].copy() }
+
+fn __calxc_bytes_append(dst: mut List<u8>, src: List<u8>) {
+    dst.reserve(dst.len() + src.len())
+    for i in 0usize..src.len() {
+        dst.push(src[i])
+    }
+}
+
+struct DepCheckJob {
+    pub paths: List<String>
+    pub hashes: List<u64>
+    pub ok: bool
+}
+
+fn dep_check_worker(job: mut DepCheckJob) {
+    for i in 0usize..job.paths.len() {
+        let (is_ok, h) = hash_file_64(__calxc_borrow_str(job.paths, i))
+        if not is_ok or h != job.hashes[i] {
+            job.ok = false
+            return
+        }
+    }
+    job.ok = true
+}
+
+fn __calxc_spawn_depcheck(f: fn(mut DepCheckJob), job: mut DepCheckJob) -> i64 {
+    f(mut job)
+    return 0
+}
+
+fn __calxc_join(_h: i64) {}
+
+// -----------------------------------------------------------------------------
+// 1. Cache Directory Resolution & Opt-Out
+// -----------------------------------------------------------------------------
+
+pub fn cache_enabled() -> bool {
+    if let v = variable("CALXC_NO_CACHE") {
+        if v == "1" or v == "true" or v == "TRUE" or v == "yes" {
+            return false
+        }
+    }
+    return true
+}
+
+fn ensure_dir_all(dir: String) {
+    if dir.is_empty() or dir == "." { return }
+    for i in 1usize..dir.len() {
+        let b = dir.byte_at(i)
+        if b == b'/' or b == b'\\' {
+            let sub = dir[0..i].copy()
+            if not sub.is_empty() and not sub.ends_with(":") {
+                match make_dir_all(sub) {
+                    ok => {},
+                    err(_) => {},
+                }
+            }
+        }
+    }
+    match make_dir_all(dir) {
+        ok => {},
+        err(_) => {},
+    }
+}
+
+fn ensure_parent_dir_for(file_path: String) {
+    if let dir = path.parent_dir(file_path) {
+        ensure_dir_all(dir)
+    }
+}
+
+fn resolve_cache_dir_raw() -> String {
+    if let env_dir = variable("CALX_CACHE") {
+        if not env_dir.is_empty() {
+            return env_dir
+        }
+    }
+    return match temp_dir() {
+        ok(td) => path.join(td, String("calxc-cache")),
+        err(_) => String(".calxc-cache"),
+    }
+}
+
+pub fn cache_dir() -> String {
+    let dir = resolve_cache_dir_raw()
+    ensure_dir_all(dir.copy())
+    return dir
+}
+
+// -----------------------------------------------------------------------------
+// 2. Fast 64-bit Content & Metadata Hashing (8-byte word-at-a-time 128-bit mix)
+// -----------------------------------------------------------------------------
+
+fn hash_finalize_64(h1: u64, h2: u64) -> u64 {
+    var h = h1 ^ ((h2 << 13) | (h2 >> 51))
+    h = (h ^ (h >> 30)).wrapping_mul(0xBF58476D1CE4E5B9u64)
+    h = (h ^ (h >> 27)).wrapping_mul(0x94D049BB133111EBu64)
+    return h ^ (h >> 31)
+}
+
+pub fn hash_bytes_64(b: List<u8>) -> u64 {
+    let n = b.len()
+    let nu = u64(n)
+    var h1: u64 = HASH_SEED1 ^ nu
+    var h2: u64 = HASH_SEED2.wrapping_add(nu.wrapping_mul(HASH_PRIME1))
+    var i: usize = 0
+    while i + 8 <= n {
+        let w = u64(b[i]) | (u64(b[i + 1]) << 8) | (u64(b[i + 2]) << 16) | (u64(b[i + 3]) << 24) | (u64(b[i + 4]) << 32) | (u64(b[i + 5]) << 40) | (u64(b[i + 6]) << 48) | (u64(b[i + 7]) << 56)
+        h1 = (h1 ^ w).wrapping_mul(HASH_PRIME1)
+        h1 = h1 ^ (h1 >> 31)
+        h2 = h2.wrapping_add(w ^ (h1 >> 17)).wrapping_mul(HASH_PRIME2)
+        i += 8
+    }
+    if i < n {
+        var tail: u64 = 0
+        var shift: u64 = 0
+        while i < n {
+            tail = tail | (u64(b[i]) << shift)
+            shift += 8
+            i += 1
+        }
+        h1 = (h1 ^ tail).wrapping_mul(HASH_PRIME1)
+        h2 = (h2 ^ tail).wrapping_mul(HASH_PRIME2)
+    }
+    return hash_finalize_64(h1, h2)
+}
+
+pub fn hash_str_64(s: String) -> u64 {
+    let n = s.len()
+    let nu = u64(n)
+    var h1: u64 = HASH_SEED1 ^ nu
+    var h2: u64 = HASH_SEED2.wrapping_add(nu.wrapping_mul(HASH_PRIME1))
+    var i: usize = 0
+    while i + 8 <= n {
+        let w = u64(s.byte_at(i)) | (u64(s.byte_at(i + 1)) << 8) | (u64(s.byte_at(i + 2)) << 16) | (u64(s.byte_at(i + 3)) << 24) | (u64(s.byte_at(i + 4)) << 32) | (u64(s.byte_at(i + 5)) << 40) | (u64(s.byte_at(i + 6)) << 48) | (u64(s.byte_at(i + 7)) << 56)
+        h1 = (h1 ^ w).wrapping_mul(HASH_PRIME1)
+        h1 = h1 ^ (h1 >> 31)
+        h2 = h2.wrapping_add(w ^ (h1 >> 17)).wrapping_mul(HASH_PRIME2)
+        i += 8
+    }
+    if i < n {
+        var tail: u64 = 0
+        var shift: u64 = 0
+        while i < n {
+            tail = tail | (u64(s.byte_at(i)) << shift)
+            shift += 8
+            i += 1
+        }
+        h1 = (h1 ^ tail).wrapping_mul(HASH_PRIME1)
+        h2 = (h2 ^ tail).wrapping_mul(HASH_PRIME2)
+    }
+    return hash_finalize_64(h1, h2)
+}
+
+pub fn hex64(v: u64) -> String {
+    var out = String()
+    var k: usize = 0
+    while k < 16 {
+        let shift = u64((15 - k) * 4)
+        let nib = u8.wrap((v >> shift) & 15u64)
+        let ch: u8 = if nib < 10u8 { b'0' + nib } else { b'a' + (nib - 10u8) }
+        out.push(rune(ch))
+        k += 1
+    }
+    return out
+}
+
+pub fn parse_hex64(s: String) -> (bool, u64) {
+    if s.is_empty() or s.len() > 16 { return (false, 0u64) }
+    var v: u64 = 0
+    for i in 0usize..s.len() {
+        let b = s.byte_at(i)
+        var d: u64 = 0
+        if b >= b'0' and b <= b'9' {
+            d = u64(b - b'0')
+        } else if b >= b'a' and b <= b'f' {
+            d = u64(b - b'a') + 10u64
+        } else if b >= b'A' and b <= b'F' {
+            d = u64(b - b'A') + 10u64
+        } else {
+            return (false, 0u64)
+        }
+        v = (v << 4) | d
+    }
+    return (true, v)
+}
+
+fn parse_i32_str(s: String) -> (bool, i32) {
+    if s.is_empty() { return (false, 0) }
+    var neg = false
+    var i: usize = 0
+    if s.byte_at(0) == b'-' {
+        neg = true
+        i = 1
+        if s.len() == 1 { return (false, 0) }
+    }
+    var acc: i64 = 0
+    while i < s.len() {
+        let b = s.byte_at(i)
+        if b < b'0' or b > b'9' { return (false, 0) }
+        acc = acc * 10 + i64(b - b'0')
+        if acc > 2147483648 { return (false, 0) }
+        i += 1
+    }
+    if neg { acc = 0 - acc }
+    return (true, i32.wrap(acc))
+}
+
+fn str_to_utf8_bytes(s: String) -> List<u8> {
+    var out: List<u8> = []
+    out.reserve(s.len())
+    for i in 0usize..s.len() {
+        out.push(s.byte_at(i))
+    }
+    return out
+}
+
+fn normalize_path_key(p: String) -> String {
+    return p.replace("\\", "/")
+}
+
+pub fn hash_file_64(file_path: String) -> (bool, u64) {
+    // Fast path: `read_text` avoids a byte-by-byte copy on native calxc for UTF-8 and binary files!
+    match read_text(file_path.copy()) {
+        ok(some(txt)) => return (true, hash_str_64(txt)),
+        ok(none) => {
+            match read(file_path) {
+                ok(bytes) => return (true, hash_bytes_64(bytes)),
+                err(_) => return (false, 0u64),
+            }
+        },
+        err(_) => return (false, 0u64),
+    }
+}
+
+fn read_file_bytes(p: String) -> (bool, List<u8>) {
+    match read_text(p.copy()) {
+        ok(some(raw)) => return (true, str_to_utf8_bytes(raw)),
+        ok(none) => {
+            match read(p) {
+                ok(b) => return (true, b),
+                err(_) => return (false, []),
+            }
+        },
+        err(_) => return (false, []),
+    }
+}
+
+pub fn default_compiler_sig() -> String {
+    let exe = started_as()
+    if not exe.is_empty() {
+        let (is_ok, bytes) = read_file_bytes(exe.copy())
+        if is_ok {
+            let h = hash_bytes_64(bytes)
+            return "{normalize_path_key(exe)}|{bytes.len()}|{hex64(h)}"
+        }
+        return normalize_path_key(exe)
+    }
+    return String("calxc-0.1.0")
+}
+
+// -----------------------------------------------------------------------------
+// 3. Level 1 — Whole-Program Artifact Cache
+// -----------------------------------------------------------------------------
+
+pub struct CacheKeyInput {
+    pub entry_file: String
+    pub target_tag: String
+    pub mode_tag: String
+    pub opt_level: i32
+    pub compiler_sig: String
+}
+
+fn sanitize_line_val(s: String) -> String {
+    var out = s.replace("\r", " ")
+    out = out.replace("\n", " ")
+    return out
+}
+
+pub fn artifact_key_hex(key: CacheKeyInput) -> String {
+    let norm_entry = normalize_path_key(key.entry_file.copy())
+    let raw = "{norm_entry}\n{key.target_tag}\n{key.mode_tag}\n{key.opt_level}"
+    return hex64(hash_str_64(raw))
+}
+
+fn verify_deps_parallel(dep_paths: List<String>, dep_hashes: List<u64>) -> bool {
+    let n = dep_paths.len()
+    if n != dep_hashes.len() { return false }
+    if n < 32 {
+        for i in 0usize..n {
+            let (is_ok, h) = hash_file_64(__calxc_borrow_str(dep_paths, i))
+            if not is_ok or h != dep_hashes[i] { return false }
+        }
+        return true
+    }
+
+    // 4-way parallel verification: shard 0 on main thread, shards 1..3 on worker threads
+    let q1 = n / 4
+    let q2 = (n * 2) / 4
+    let q3 = (n * 3) / 4
+
+    var p0: List<String> = []; var h0: List<u64> = []
+    var p1: List<String> = []; var h1: List<u64> = []
+    var p2: List<String> = []; var h2: List<u64> = []
+    var p3: List<String> = []; var h3: List<u64> = []
+    p0.reserve(q1); h0.reserve(q1)
+    p1.reserve(q2 - q1); h1.reserve(q2 - q1)
+    p2.reserve(q3 - q2); h2.reserve(q3 - q2)
+    p3.reserve(n - q3); h3.reserve(n - q3)
+
+    for i in 0usize..q1 { p0.push(__calxc_borrow_str(dep_paths, i)); h0.push(dep_hashes[i]) }
+    for i in q1..q2 { p1.push(__calxc_borrow_str(dep_paths, i)); h1.push(dep_hashes[i]) }
+    for i in q2..q3 { p2.push(__calxc_borrow_str(dep_paths, i)); h2.push(dep_hashes[i]) }
+    for i in q3..n { p3.push(__calxc_borrow_str(dep_paths, i)); h3.push(dep_hashes[i]) }
+
+    var j0 = DepCheckJob { paths: p0, hashes: h0, ok: false }
+    var j1 = DepCheckJob { paths: p1, hashes: h1, ok: false }
+    var j2 = DepCheckJob { paths: p2, hashes: h2, ok: false }
+    var j3 = DepCheckJob { paths: p3, hashes: h3, ok: false }
+
+    let t1 = __calxc_spawn_depcheck(dep_check_worker, mut j1)
+    let t2 = __calxc_spawn_depcheck(dep_check_worker, mut j2)
+    let t3 = __calxc_spawn_depcheck(dep_check_worker, mut j3)
+    dep_check_worker(mut j0)
+    if t1 != 0 { __calxc_join(t1) }
+    if t2 != 0 { __calxc_join(t2) }
+    if t3 != 0 { __calxc_join(t3) }
+
+    return j0.ok and j1.ok and j2.ok and j3.ok
+}
+
+pub fn try_artifact_cache_hit(key: CacheKeyInput, out_path: String) -> (bool, usize) {
+    if not cache_enabled() { return (false, 0) }
+    let cdir = resolve_cache_dir_raw()
+    let khex = artifact_key_hex(key.copy())
+    let man_path = path.join(cdir, "art_{khex}.manifest")
+
+    let txt = match read_text(man_path) {
+        ok(some(t)) => t,
+        _ => return (false, 0),
+    }
+
+    var saw_magic = false
+    var m_sig = __calxc_empty_str()
+    var m_target = __calxc_empty_str()
+    var m_mode = __calxc_empty_str()
+    var m_opt: i32 = -1
+    var m_out_bin = __calxc_empty_str()
+    var m_cdll_cache = __calxc_empty_str()
+    var m_cdll_name = __calxc_empty_str()
+    var expected_deps: i32 = -1
+    var dep_paths: List<String> = []
+    var dep_hashes: List<u64> = []
+
+    var ls: usize = 0
+    while ls < txt.len() {
+        var le = ls
+        while le < txt.len() and txt.byte_at(le) != b'\n' { le += 1 }
+        var line = txt[ls..le].copy()
+        if line.ends_with("\r") { line = line[0..line.len() - 1].copy() }
+        ls = le + 1
+        if line.is_empty() { continue }
+        if not saw_magic {
+            if line != "CXM1" { return (false, 0) }
+            saw_magic = true
+            continue
+        }
+        if line.starts_with("compiler_sig=") {
+            m_sig = line[13..line.len()].copy()
+        } else if line.starts_with("target_tag=") {
+            m_target = line[11..line.len()].copy()
+        } else if line.starts_with("mode_tag=") {
+            m_mode = line[9..line.len()].copy()
+        } else if line.starts_with("opt_level=") {
+            let (ok_o, ov) = parse_i32_str(line[10..line.len()].copy())
+            if not ok_o { return (false, 0) }
+            m_opt = ov
+        } else if line.starts_with("out_bin=") {
+            m_out_bin = line[8..line.len()].copy()
+        } else if line.starts_with("c_dll_cache=") {
+            m_cdll_cache = line[12..line.len()].copy()
+        } else if line.starts_with("c_dll_name=") {
+            m_cdll_name = line[11..line.len()].copy()
+        } else if line.starts_with("dep_count=") {
+            let (ok_c, cv) = parse_i32_str(line[10..line.len()].copy())
+            if not ok_c or cv < 0 { return (false, 0) }
+            expected_deps = cv
+            dep_paths.reserve(usize.wrap(cv))
+            dep_hashes.reserve(usize.wrap(cv))
+        } else if line.starts_with("dep=") {
+            let rest = line[4..line.len()].copy()
+            var tab_idx: i64 = -1
+            for ci in 0usize..rest.len() {
+                if rest.byte_at(ci) == b'\t' {
+                    tab_idx = i64.wrap(ci)
+                    break
+                }
+            }
+            if tab_idx <= 0 { return (false, 0) }
+            let h_str = rest[0..usize.wrap(tab_idx)].copy()
+            let p_str = rest[usize.wrap(tab_idx + 1)..rest.len()].copy()
+            let (ok_h, hv) = parse_hex64(h_str)
+            if not ok_h or p_str.is_empty() { return (false, 0) }
+            dep_hashes.push(hv)
+            dep_paths.push(p_str)
+        }
+    }
+
+    if not saw_magic { return (false, 0) }
+    if m_sig != sanitize_line_val(key.compiler_sig.copy()) { return (false, 0) }
+    if m_target != sanitize_line_val(key.target_tag.copy()) { return (false, 0) }
+    if m_mode != sanitize_line_val(key.mode_tag.copy()) { return (false, 0) }
+    if m_opt != key.opt_level { return (false, 0) }
+    if expected_deps < 0 or dep_paths.len() != usize.wrap(expected_deps) { return (false, 0) }
+    if m_out_bin.is_empty() { return (false, 0) }
+
+    // Verify EVERY dependency file still exists and matches its exact content hash
+    if not verify_deps_parallel(dep_paths, dep_hashes) {
+        return (false, 0)
+    }
+
+    // Read cached binary
+    let (ok_bin, bin_bytes) = read_file_bytes(m_out_bin)
+    if not ok_bin { return (false, 0) }
+    let out_len = bin_bytes.len()
+
+    // Copy optional companion `[c]` DLL next to `out_path`
+    if not out_path.is_empty() and not m_cdll_cache.is_empty() and not m_cdll_name.is_empty() {
+        let (ok_cdll, cdll_bytes) = read_file_bytes(m_cdll_cache)
+        if not ok_cdll { return (false, 0) }
+        ensure_parent_dir_for(out_path.copy())
+        let cdll_dst = if let out_dir = path.parent_dir(out_path.copy()) {
+            path.join(out_dir, m_cdll_name)
+        } else {
+            m_cdll_name
+        }
+        if let err(_) = write(cdll_dst, cdll_bytes) {
+            return (false, 0)
+        }
+    }
+
+    // Copy cached binary to `out_path`
+    if not out_path.is_empty() {
+        ensure_parent_dir_for(out_path.copy())
+        if let err(_) = write(out_path, bin_bytes) {
+            return (false, 0)
+        }
+    }
+    return (true, out_len)
+}
+
+pub fn store_artifact_cache(
+    key: CacheKeyInput,
+    dep_paths: List<String>,
+    dep_hashes: List<u64>,
+    out_bytes: List<u8>,
+    c_dll_path: String,
+    c_dll_name: String,
+) {
+    if not cache_enabled() { return }
+    let cdir = cache_dir()
+    let khex = artifact_key_hex(key.copy())
+    let bin_cache_path = path.join(cdir.copy(), "art_{khex}.bin")
+    let man_path = path.join(cdir.copy(), "art_{khex}.manifest")
+
+    if let err(_) = write(bin_cache_path.copy(), out_bytes) {
+        return
+    }
+
+    var cdll_cache_path = __calxc_empty_str()
+    var saved_cdll_name = __calxc_empty_str()
+    if not c_dll_path.is_empty() and not c_dll_name.is_empty() and is_file(c_dll_path.copy()) {
+        let (ok_cdll, cdll_bytes) = read_file_bytes(c_dll_path)
+        if ok_cdll {
+            let cp = path.join(cdir.copy(), "art_{khex}_cdll.bin")
+            if let ok = write(cp.copy(), cdll_bytes) {
+                cdll_cache_path = cp
+                saved_cdll_name = sanitize_line_val(c_dll_name)
+            }
+        }
+    }
+
+    // Build manifest text (written last so readers never observe a partial cache entry)
+    var man = String()
+    man.push_str("CXM1")
+    man.push_str("\ncompiler_sig=")
+    man.push_str(sanitize_line_val(key.compiler_sig.copy()))
+    man.push_str("\ntarget_tag=")
+    man.push_str(sanitize_line_val(key.target_tag.copy()))
+    man.push_str("\nmode_tag=")
+    man.push_str(sanitize_line_val(key.mode_tag.copy()))
+    man.push_str("\nopt_level={key.opt_level}")
+    man.push_str("\nout_bin=")
+    man.push_str(sanitize_line_val(bin_cache_path))
+    man.push_str("\nc_dll_cache=")
+    man.push_str(sanitize_line_val(cdll_cache_path))
+    man.push_str("\nc_dll_name=")
+    man.push_str(saved_cdll_name)
+
+    // Collect valid dep entries
+    var final_paths: List<String> = []
+    var final_hashes: List<u64> = []
+    final_paths.reserve(dep_paths.len())
+    final_hashes.reserve(dep_paths.len())
+    for i in 0usize..dep_paths.len() {
+        let dp = __calxc_borrow_str(dep_paths, i)
+        if i < dep_hashes.len() {
+            final_paths.push(dp)
+            final_hashes.push(dep_hashes[i])
+        } else {
+            let (ok_h, hv) = hash_file_64(dp.copy())
+            if not ok_h { return }
+            final_paths.push(dp)
+            final_hashes.push(hv)
+        }
+    }
+
+    man.push_str("\ndep_count={final_paths.len()}\n")
+    for i in 0usize..final_paths.len() {
+        man.push_str("dep=")
+        man.push_str(hex64(final_hashes[i]))
+        man.push_str("\t")
+        man.push_str(sanitize_line_val(__calxc_borrow_str(final_paths, i)))
+        man.push_str("\n")
+    }
+
+    match write(man_path, str_to_utf8_bytes(man)) {
+        ok => {},
+        err(_) => {},
+    }
+}
+
+// -----------------------------------------------------------------------------
+// 4. Level 2 — Compact Binary Serializer / Deserializer for Per-File `AstPool`
+// -----------------------------------------------------------------------------
+
+struct BinWriter {
+    pub buf: List<u8>
+    pub strs: List<String>
+    pub str_map: Map<String, i32>
+}
+
+// Lightweight cursor over either a raw `String` buffer (zero-copy on native calxc) or `List<u8>`.
+struct BinCursor {
+    pub use_str: bool
+    pub raw_str: String
+    pub raw_bytes: List<u8>
+    pub end_pos: usize
+    pub pos: usize
+    pub strs: List<String>
+    pub ok: bool
+}
+
+fn new_bin_writer() -> BinWriter {
+    var strs: List<String> = []
+    strs.push(__calxc_empty_str())
+    var m = Map<String, i32>()
+    m.insert(__calxc_empty_str(), 0)
+    return BinWriter { buf: [], strs: strs, str_map: m }
+}
+
+fn bw_u8(w: mut BinWriter, v: u8) {
+    w.buf.push(v)
+}
+
+fn bw_u32_le(dst: mut List<u8>, v: u32) {
+    dst.push(u8.wrap(v & 0xFFu32))
+    dst.push(u8.wrap((v >> 8) & 0xFFu32))
+    dst.push(u8.wrap((v >> 16) & 0xFFu32))
+    dst.push(u8.wrap((v >> 24) & 0xFFu32))
+}
+
+fn bw_u64_le(dst: mut List<u8>, v: u64) {
+    dst.push(u8.wrap(v & 0xFFu64))
+    dst.push(u8.wrap((v >> 8) & 0xFFu64))
+    dst.push(u8.wrap((v >> 16) & 0xFFu64))
+    dst.push(u8.wrap((v >> 24) & 0xFFu64))
+    dst.push(u8.wrap((v >> 32) & 0xFFu64))
+    dst.push(u8.wrap((v >> 40) & 0xFFu64))
+    dst.push(u8.wrap((v >> 48) & 0xFFu64))
+    dst.push(u8.wrap((v >> 56) & 0xFFu64))
+}
+
+fn push_varu64(dst: mut List<u8>, v_in: u64) {
+    var v = v_in
+    while v >= 0x80u64 {
+        dst.push(u8.wrap((v & 0x7Fu64) | 0x80u64))
+        v = v >> 7
+    }
+    dst.push(u8.wrap(v))
+}
+
+fn zigzag_encode(v: i64) -> u64 {
+    let u = u64.wrap(v)
+    let mask = if v < 0 { 0xFFFFFFFFFFFFFFFFu64 } else { 0u64 }
+    return (u << 1) ^ mask
+}
+
+fn zigzag_decode(z: u64) -> i64 {
+    let mask = if (z & 1u64) != 0u64 { 0xFFFFFFFFFFFFFFFFu64 } else { 0u64 }
+    return i64.wrap((z >> 1) ^ mask)
+}
+
+fn bw_i64(w: mut BinWriter, v: i64) {
+    push_varu64(mut w.buf, zigzag_encode(v))
+}
+
+fn bw_id(w: mut BinWriter, v: i32) {
+    // AST IDs are almost always >= -1; bias by +1 so -1 encodes as 0 (1 byte)
+    push_varu64(mut w.buf, zigzag_encode(i64(v) + 1))
+}
+
+fn bw_usize(w: mut BinWriter, v: usize) {
+    push_varu64(mut w.buf, u64(v))
+}
+
+fn bw_str(w: mut BinWriter, s: String) {
+    if s.is_empty() {
+        w.buf.push(0u8)
+        return
+    }
+    if let existing = w.str_map.get(__calxc_borrow_str_val(s)) {
+        push_varu64(mut w.buf, u64.wrap(existing))
+        return
+    }
+    let idx = i32.wrap(w.strs.len())
+    w.strs.push(s.copy())
+    w.str_map.insert(s.copy(), idx)
+    push_varu64(mut w.buf, u64.wrap(idx))
+}
+
+fn bw_str_list(w: mut BinWriter, xs: List<String>) {
+    bw_usize(mut w, xs.len())
+    for i in 0usize..xs.len() {
+        bw_str(mut w, __calxc_borrow_str(xs, i))
+    }
+}
+
+fn bw_i32_list(w: mut BinWriter, xs: List<i32>) {
+    bw_usize(mut w, xs.len())
+    for i in 0usize..xs.len() {
+        bw_id(mut w, xs[i])
+    }
+}
+
+fn bw_i64_list(w: mut BinWriter, xs: List<i64>) {
+    bw_usize(mut w, xs.len())
+    for i in 0usize..xs.len() {
+        bw_i64(mut w, xs[i])
+    }
+}
+
+fn br_byte_at(r: BinCursor, idx: usize) -> u8 {
+    if r.use_str {
+        return r.raw_str.byte_at(idx)
+    }
+    return r.raw_bytes[idx]
+}
+
+fn br_u8(r: mut BinCursor) -> u8 {
+    if r.pos >= r.end_pos {
+        r.ok = false
+        return 0u8
+    }
+    let b = br_byte_at(r, r.pos)
+    r.pos += 1
+    return b
+}
+
+fn br_u32_le(r: mut BinCursor) -> u32 {
+    if r.pos + 4 > r.end_pos {
+        r.ok = false
+        return 0u32
+    }
+    let p = r.pos
+    let v = u32(br_byte_at(r, p)) | (u32(br_byte_at(r, p + 1)) << 8) | (u32(br_byte_at(r, p + 2)) << 16) | (u32(br_byte_at(r, p + 3)) << 24)
+    r.pos = p + 4
+    return v
+}
+
+fn br_u64_le(r: mut BinCursor) -> u64 {
+    if r.pos + 8 > r.end_pos {
+        r.ok = false
+        return 0u64
+    }
+    let p = r.pos
+    let v = u64(br_byte_at(r, p)) | (u64(br_byte_at(r, p + 1)) << 8) | (u64(br_byte_at(r, p + 2)) << 16) | (u64(br_byte_at(r, p + 3)) << 24) | (u64(br_byte_at(r, p + 4)) << 32) | (u64(br_byte_at(r, p + 5)) << 40) | (u64(br_byte_at(r, p + 6)) << 48) | (u64(br_byte_at(r, p + 7)) << 56)
+    r.pos = p + 8
+    return v
+}
+
+fn br_varu64(r: mut BinCursor) -> u64 {
+    // Fast 1-byte common case (values 0..127 cover >90% of AST indices, lengths, and string IDs!)
+    if r.pos < r.end_pos {
+        let b0 = br_byte_at(r, r.pos)
+        r.pos += 1
+        if (b0 & 0x80u8) == 0u8 {
+            return u64(b0)
+        }
+        var out: u64 = u64(b0 & 0x7Fu8)
+        var shift: u64 = 7
+        while r.pos < r.end_pos {
+            let b = br_byte_at(r, r.pos)
+            r.pos += 1
+            out = out | (u64(b & 0x7Fu8) << shift)
+            if (b & 0x80u8) == 0u8 {
+                return out
+            }
+            shift += 7
+            if shift >= 64 {
+                r.ok = false
+                return 0u64
+            }
+        }
+    }
+    r.ok = false
+    return 0u64
+}
+
+fn br_i64(r: mut BinCursor) -> i64 {
+    return zigzag_decode(br_varu64(mut r))
+}
+
+fn br_id(r: mut BinCursor) -> i32 {
+    return i32.wrap(zigzag_decode(br_varu64(mut r)) - 1)
+}
+
+fn br_usize(r: mut BinCursor) -> usize {
+    return usize.wrap(br_varu64(mut r))
+}
+
+fn br_str(r: mut BinCursor) -> String {
+    let idx = br_usize(mut r)
+    if not r.ok or idx >= r.strs.len() {
+        r.ok = false
+        return __calxc_empty_str()
+    }
+    if idx == 0 { return __calxc_empty_str() }
+    return __calxc_borrow_str(r.strs, idx)
+}
+
+fn br_str_list(r: mut BinCursor) -> List<String> {
+    let n = br_usize(mut r)
+    if n == 0 or not r.ok { return __calxc_empty_str_list() }
+    var out: List<String> = []
+    out.reserve(n)
+    for _ in 0usize..n {
+        out.push(br_str(mut r))
+        if not r.ok { return out }
+    }
+    return out
+}
+
+fn br_i32_list(r: mut BinCursor) -> List<i32> {
+    let n = br_usize(mut r)
+    if n == 0 or not r.ok { return __calxc_empty_i32_list() }
+    var out: List<i32> = []
+    out.reserve(n)
+    for _ in 0usize..n {
+        out.push(br_id(mut r))
+        if not r.ok { return out }
+    }
+    return out
+}
+
+fn br_i64_list(r: mut BinCursor) -> List<i64> {
+    let n = br_usize(mut r)
+    if n == 0 or not r.ok { return [] }
+    var out: List<i64> = []
+    out.reserve(n)
+    for _ in 0usize..n {
+        out.push(br_i64(mut r))
+        if not r.ok { return out }
+    }
+    return out
+}
+
+// --- Enum tag codecs ---
+
+fn expr_kind_to_u8(k: ExprKind) -> u8 {
+    return match k {
+        IntLit => 0u8,
+        CharLit => 1u8,
+        FloatLit => 2u8,
+        BoolLit => 3u8,
+        StrLit => 4u8,
+        NoneLit => 5u8,
+        Ident => 6u8,
+        Unary => 7u8,
+        Binary => 8u8,
+        Call => 9u8,
+        MethodCall => 10u8,
+        Field => 11u8,
+        OptField => 12u8,
+        TupleIndex => 13u8,
+        Unwrap => 14u8,
+        Index => 15u8,
+        Slice => 16u8,
+        ListLit => 17u8,
+        TupleLit => 18u8,
+        StructLit => 19u8,
+        IfExpr => 20u8,
+        IfLetExpr => 21u8,
+        LoopExpr => 22u8,
+        BlockExpr => 23u8,
+        MatchExpr => 24u8,
+        MapNew => 25u8,
+        SetNew => 26u8,
+        Range => 27u8,
+        TryExpr => 28u8,
+        Closure => 29u8,
+        Cast => 30u8,
+    }
+}
+
+fn u8_to_expr_kind(tag: u8, valid: mut bool) -> ExprKind {
+    if tag == 0u8 { return ExprKind.IntLit }
+    if tag == 1u8 { return ExprKind.CharLit }
+    if tag == 2u8 { return ExprKind.FloatLit }
+    if tag == 3u8 { return ExprKind.BoolLit }
+    if tag == 4u8 { return ExprKind.StrLit }
+    if tag == 5u8 { return ExprKind.NoneLit }
+    if tag == 6u8 { return ExprKind.Ident }
+    if tag == 7u8 { return ExprKind.Unary }
+    if tag == 8u8 { return ExprKind.Binary }
+    if tag == 9u8 { return ExprKind.Call }
+    if tag == 10u8 { return ExprKind.MethodCall }
+    if tag == 11u8 { return ExprKind.Field }
+    if tag == 12u8 { return ExprKind.OptField }
+    if tag == 13u8 { return ExprKind.TupleIndex }
+    if tag == 14u8 { return ExprKind.Unwrap }
+    if tag == 15u8 { return ExprKind.Index }
+    if tag == 16u8 { return ExprKind.Slice }
+    if tag == 17u8 { return ExprKind.ListLit }
+    if tag == 18u8 { return ExprKind.TupleLit }
+    if tag == 19u8 { return ExprKind.StructLit }
+    if tag == 20u8 { return ExprKind.IfExpr }
+    if tag == 21u8 { return ExprKind.IfLetExpr }
+    if tag == 22u8 { return ExprKind.LoopExpr }
+    if tag == 23u8 { return ExprKind.BlockExpr }
+    if tag == 24u8 { return ExprKind.MatchExpr }
+    if tag == 25u8 { return ExprKind.MapNew }
+    if tag == 26u8 { return ExprKind.SetNew }
+    if tag == 27u8 { return ExprKind.Range }
+    if tag == 28u8 { return ExprKind.TryExpr }
+    if tag == 29u8 { return ExprKind.Closure }
+    if tag == 30u8 { return ExprKind.Cast }
+    valid = false
+    return ExprKind.IntLit
+}
+
+fn match_pat_kind_to_u8(k: MatchPatKind) -> u8 {
+    return match k {
+        Wild => 0u8,
+        IntPat => 1u8,
+        RangePat => 2u8,
+        BoolPat => 3u8,
+        StrPat => 4u8,
+        IdentPat => 5u8,
+        SomePat => 6u8,
+        NonePat => 7u8,
+        OkPat => 8u8,
+        OkUnit => 9u8,
+        ErrPat => 10u8,
+        OkSomePat => 11u8,
+        OkNonePat => 12u8,
+        Tuple2Pat => 13u8,
+    }
+}
+
+fn u8_to_match_pat_kind(tag: u8, valid: mut bool) -> MatchPatKind {
+    if tag == 0u8 { return MatchPatKind.Wild }
+    if tag == 1u8 { return MatchPatKind.IntPat }
+    if tag == 2u8 { return MatchPatKind.RangePat }
+    if tag == 3u8 { return MatchPatKind.BoolPat }
+    if tag == 4u8 { return MatchPatKind.StrPat }
+    if tag == 5u8 { return MatchPatKind.IdentPat }
+    if tag == 6u8 { return MatchPatKind.SomePat }
+    if tag == 7u8 { return MatchPatKind.NonePat }
+    if tag == 8u8 { return MatchPatKind.OkPat }
+    if tag == 9u8 { return MatchPatKind.OkUnit }
+    if tag == 10u8 { return MatchPatKind.ErrPat }
+    if tag == 11u8 { return MatchPatKind.OkSomePat }
+    if tag == 12u8 { return MatchPatKind.OkNonePat }
+    if tag == 13u8 { return MatchPatKind.Tuple2Pat }
+    valid = false
+    return MatchPatKind.Wild
+}
+
+fn stmt_kind_to_u8(k: StmtKind) -> u8 {
+    return match k {
+        Let => 0u8,
+        LetTuple => 1u8,
+        LetStruct => 2u8,
+        LetElse => 3u8,
+        Var => 4u8,
+        Assign => 5u8,
+        ExprStmt => 6u8,
+        Return => 7u8,
+        Fail => 8u8,
+        IfStmt => 9u8,
+        IfLet => 10u8,
+        WhileStmt => 11u8,
+        WhileLet => 12u8,
+        ForRange => 13u8,
+        ForEach => 14u8,
+        LoopStmt => 15u8,
+        Break => 16u8,
+        Continue => 17u8,
+    }
+}
+
+fn u8_to_stmt_kind(tag: u8, valid: mut bool) -> StmtKind {
+    if tag == 0u8 { return StmtKind.Let }
+    if tag == 1u8 { return StmtKind.LetTuple }
+    if tag == 2u8 { return StmtKind.LetStruct }
+    if tag == 3u8 { return StmtKind.LetElse }
+    if tag == 4u8 { return StmtKind.Var }
+    if tag == 5u8 { return StmtKind.Assign }
+    if tag == 6u8 { return StmtKind.ExprStmt }
+    if tag == 7u8 { return StmtKind.Return }
+    if tag == 8u8 { return StmtKind.Fail }
+    if tag == 9u8 { return StmtKind.IfStmt }
+    if tag == 10u8 { return StmtKind.IfLet }
+    if tag == 11u8 { return StmtKind.WhileStmt }
+    if tag == 12u8 { return StmtKind.WhileLet }
+    if tag == 13u8 { return StmtKind.ForRange }
+    if tag == 14u8 { return StmtKind.ForEach }
+    if tag == 15u8 { return StmtKind.LoopStmt }
+    if tag == 16u8 { return StmtKind.Break }
+    if tag == 17u8 { return StmtKind.Continue }
+    valid = false
+    return StmtKind.ExprStmt
+}
+
+// --- AST struct writers ---
+
+fn write_match_pat(w: mut BinWriter, pat: MatchPat) {
+    bw_u8(mut w, match_pat_kind_to_u8(pat.kind))
+    bw_u8(mut w, if pat.bool_val { 1u8 } else { 0u8 })
+    bw_i64(mut w, pat.int_val)
+    bw_i64(mut w, pat.int_val2)
+    bw_str(mut w, __calxc_borrow_str_val(pat.text))
+    bw_str(mut w, __calxc_borrow_str_val(pat.text2))
+    bw_str(mut w, __calxc_borrow_str_val(pat.bind_name))
+    bw_str_list(mut w, pat.bind_names)
+    bw_i32_list(mut w, pat.sub_pats)
+}
+
+fn write_match_arm(w: mut BinWriter, arm: MatchArm) {
+    bw_usize(mut w, arm.pats.len())
+    for i in 0usize..arm.pats.len() {
+        write_match_pat(mut w, arm.pats[i])
+    }
+    bw_id(mut w, arm.guard_expr)
+    bw_id(mut w, arm.body_expr)
+    bw_i32_list(mut w, arm.body_stmts)
+}
+
+fn write_expr(w: mut BinWriter, e: Expr) {
+    bw_u8(mut w, expr_kind_to_u8(e.kind))
+    bw_i64(mut w, e.line)
+    bw_i64(mut w, e.col)
+    var mask: u8 = 0u8
+    if e.int_val != 0 { mask = mask | 1u8 }
+    if e.flags != 0 { mask = mask | 2u8 }
+    if not e.text.is_empty() { mask = mask | 4u8 }
+    if not e.type_arg.is_empty() { mask = mask | 8u8 }
+    if e.lhs != -1 { mask = mask | 16u8 }
+    if e.rhs != -1 { mask = mask | 32u8 }
+    if e.third != -1 { mask = mask | 64u8 }
+    let has_lists = e.args.len() > 0 or e.field_names.len() > 0 or e.arms.len() > 0
+    if has_lists { mask = mask | 128u8 }
+    bw_u8(mut w, mask)
+    if (mask & 1u8) != 0u8 { bw_i64(mut w, e.int_val) }
+    if (mask & 2u8) != 0u8 { bw_i64(mut w, e.flags) }
+    if (mask & 4u8) != 0u8 { bw_str(mut w, __calxc_borrow_str_val(e.text)) }
+    if (mask & 8u8) != 0u8 { bw_str(mut w, __calxc_borrow_str_val(e.type_arg)) }
+    if (mask & 16u8) != 0u8 { bw_id(mut w, e.lhs) }
+    if (mask & 32u8) != 0u8 { bw_id(mut w, e.rhs) }
+    if (mask & 64u8) != 0u8 { bw_id(mut w, e.third) }
+    if has_lists {
+        bw_i32_list(mut w, e.args)
+        bw_str_list(mut w, e.field_names)
+        bw_usize(mut w, e.arms.len())
+        for i in 0usize..e.arms.len() {
+            write_match_arm(mut w, e.arms[i])
+        }
+    }
+}
+
+fn write_stmt(w: mut BinWriter, s: Stmt) {
+    bw_u8(mut w, stmt_kind_to_u8(s.kind))
+    bw_i64(mut w, s.line)
+    bw_i64(mut w, s.col)
+    var m0: u8 = 0u8
+    if not s.name.is_empty() { m0 = m0 | 1u8 }
+    if s.names.len() > 0 { m0 = m0 | 2u8 }
+    if not s.type_name.is_empty() { m0 = m0 | 4u8 }
+    if s.flags != 0 { m0 = m0 | 8u8 }
+    if s.target != -1 { m0 = m0 | 16u8 }
+    if s.value != -1 { m0 = m0 | 32u8 }
+    if s.cond != -1 { m0 = m0 | 64u8 }
+    let has_extra = s.range_lo != -1 or s.range_hi != -1 or s.pool_expr != -1 or s.body.len() > 0 or s.else_body.len() > 0
+    if has_extra { m0 = m0 | 128u8 }
+    bw_u8(mut w, m0)
+    if (m0 & 1u8) != 0u8 { bw_str(mut w, __calxc_borrow_str_val(s.name)) }
+    if (m0 & 2u8) != 0u8 { bw_str_list(mut w, s.names) }
+    if (m0 & 4u8) != 0u8 { bw_str(mut w, __calxc_borrow_str_val(s.type_name)) }
+    if (m0 & 8u8) != 0u8 { bw_i64(mut w, s.flags) }
+    if (m0 & 16u8) != 0u8 { bw_id(mut w, s.target) }
+    if (m0 & 32u8) != 0u8 { bw_id(mut w, s.value) }
+    if (m0 & 64u8) != 0u8 { bw_id(mut w, s.cond) }
+    if has_extra {
+        var m1: u8 = 0u8
+        if s.range_lo != -1 { m1 = m1 | 1u8 }
+        if s.range_hi != -1 { m1 = m1 | 2u8 }
+        if s.pool_expr != -1 { m1 = m1 | 4u8 }
+        if s.body.len() > 0 { m1 = m1 | 8u8 }
+        if s.else_body.len() > 0 { m1 = m1 | 16u8 }
+        bw_u8(mut w, m1)
+        if (m1 & 1u8) != 0u8 { bw_id(mut w, s.range_lo) }
+        if (m1 & 2u8) != 0u8 { bw_id(mut w, s.range_hi) }
+        if (m1 & 4u8) != 0u8 { bw_id(mut w, s.pool_expr) }
+        if (m1 & 8u8) != 0u8 { bw_i32_list(mut w, s.body) }
+        if (m1 & 16u8) != 0u8 { bw_i32_list(mut w, s.else_body) }
+    }
+}
+
+fn write_attr_list(w: mut BinWriter, attrs: List<AttrUse>) {
+    bw_usize(mut w, attrs.len())
+    for i in 0usize..attrs.len() {
+        bw_str(mut w, __calxc_borrow_str_val(attrs[i].name))
+        bw_str_list(mut w, attrs[i].args)
+    }
+}
+
+fn write_param(w: mut BinWriter, p: ParamDecl) {
+    bw_str(mut w, __calxc_borrow_str_val(p.name))
+    bw_str(mut w, __calxc_borrow_str_val(p.type_name))
+    var fl: u8 = 0u8
+    if p.is_mut { fl = fl | 1u8 }
+    if p.is_own { fl = fl | 2u8 }
+    if p.is_self { fl = fl | 4u8 }
+    bw_u8(mut w, fl)
+    bw_id(mut w, p.default_expr)
+    bw_str(mut w, __calxc_borrow_str_val(p.default_text))
+}
+
+fn write_fn_decl(w: mut BinWriter, f: FnDecl) {
+    bw_str(mut w, __calxc_borrow_str_val(f.name))
+    bw_str(mut w, __calxc_borrow_str_val(f.owner_type))
+    bw_str(mut w, __calxc_borrow_str_val(f.trait_name))
+    bw_str(mut w, __calxc_borrow_str_val(f.mod_name))
+    bw_str(mut w, __calxc_borrow_str_val(f.mod_path))
+    var fl: u8 = 0u8
+    if f.is_pub { fl = fl | 1u8 }
+    if f.is_unsafe { fl = fl | 2u8 }
+    if f.is_extern { fl = fl | 4u8 }
+    if f.has_closure { fl = fl | 8u8 }
+    bw_u8(mut w, fl)
+    bw_str_list(mut w, f.type_params)
+    bw_str_list(mut w, f.type_bounds)
+    bw_str_list(mut w, f.lengths)
+    bw_usize(mut w, f.params.len())
+    for i in 0usize..f.params.len() {
+        write_param(mut w, f.params[i])
+    }
+    bw_str(mut w, __calxc_borrow_str_val(f.ret_type))
+    bw_i32_list(mut w, f.body)
+    write_attr_list(mut w, f.attrs)
+    bw_str(mut w, __calxc_borrow_str_val(f.doc))
+    bw_i64(mut w, f.line)
+}
+
+fn write_interface_decl(w: mut BinWriter, id: InterfaceDecl) {
+    bw_str(mut w, __calxc_borrow_str_val(id.name))
+    bw_u8(mut w, if id.is_pub { 1u8 } else { 0u8 })
+    bw_str_list(mut w, id.type_params)
+    bw_str_list(mut w, id.assoc_types)
+    bw_usize(mut w, id.methods.len())
+    for i in 0usize..id.methods.len() {
+        write_fn_decl(mut w, id.methods[i])
+    }
+    bw_i64(mut w, id.line)
+}
+
+fn write_struct_field(w: mut BinWriter, sf: StructField) {
+    bw_str(mut w, __calxc_borrow_str_val(sf.name))
+    bw_str(mut w, __calxc_borrow_str_val(sf.type_name))
+    bw_u8(mut w, if sf.is_pub { 1u8 } else { 0u8 })
+    bw_id(mut w, sf.default_expr)
+    bw_str(mut w, __calxc_borrow_str_val(sf.default_text))
+    write_attr_list(mut w, sf.attrs)
+    bw_str(mut w, __calxc_borrow_str_val(sf.doc))
+}
+
+fn write_struct_decl(w: mut BinWriter, sd: StructDecl) {
+    bw_str(mut w, __calxc_borrow_str_val(sd.name))
+    bw_str(mut w, __calxc_borrow_str_val(sd.mod_name))
+    bw_str(mut w, __calxc_borrow_str_val(sd.mod_path))
+    bw_u8(mut w, if sd.is_pub { 1u8 } else { 0u8 })
+    bw_str_list(mut w, sd.type_params)
+    bw_str_list(mut w, sd.type_bounds)
+    bw_str_list(mut w, sd.lengths)
+    bw_usize(mut w, sd.fields.len())
+    for i in 0usize..sd.fields.len() {
+        write_struct_field(mut w, sd.fields[i])
+    }
+    write_attr_list(mut w, sd.attrs)
+    bw_str(mut w, __calxc_borrow_str_val(sd.doc))
+    bw_i64(mut w, sd.line)
+}
+
+fn write_enum_decl(w: mut BinWriter, ed: EnumDecl) {
+    bw_str(mut w, __calxc_borrow_str_val(ed.name))
+    bw_str(mut w, __calxc_borrow_str_val(ed.mod_name))
+    bw_str(mut w, __calxc_borrow_str_val(ed.mod_path))
+    var fl: u8 = 0u8
+    if ed.is_pub { fl = fl | 1u8 }
+    if ed.has_explicit_vals { fl = fl | 2u8 }
+    if ed.has_payload { fl = fl | 4u8 }
+    bw_u8(mut w, fl)
+    bw_str_list(mut w, ed.type_params)
+    bw_str_list(mut w, ed.type_bounds)
+    bw_str_list(mut w, ed.lengths)
+    bw_str(mut w, __calxc_borrow_str_val(ed.repr_type))
+    bw_str_list(mut w, ed.variants)
+    bw_str_list(mut w, ed.variant_types)
+    bw_str_list(mut w, ed.variant_fields)
+    bw_i64_list(mut w, ed.variant_vals)
+    bw_str_list(mut w, ed.variant_val_texts)
+    bw_str_list(mut w, ed.variant_docs)
+    write_attr_list(mut w, ed.attrs)
+    bw_str(mut w, __calxc_borrow_str_val(ed.doc))
+    bw_i64(mut w, ed.line)
+}
+
+fn write_const_decl(w: mut BinWriter, cd: ConstDecl) {
+    bw_str(mut w, __calxc_borrow_str_val(cd.name))
+    bw_str(mut w, __calxc_borrow_str_val(cd.mod_path))
+    bw_str(mut w, __calxc_borrow_str_val(cd.type_name))
+    bw_id(mut w, cd.value)
+    bw_i64(mut w, cd.line)
+}
+
+fn write_import_decl(w: mut BinWriter, imp: ImportDecl) {
+    bw_str_list(mut w, imp.path)
+    bw_str(mut w, __calxc_borrow_str_val(imp.alias))
+    bw_str_list(mut w, imp.items)
+    bw_str_list(mut w, imp.item_aliases)
+    bw_str(mut w, __calxc_borrow_str_val(imp.mod_path))
+    bw_i64(mut w, imp.line)
+}
+
+fn write_type_alias_decl(w: mut BinWriter, ta: TypeAliasDecl) {
+    bw_str(mut w, __calxc_borrow_str_val(ta.name))
+    bw_str(mut w, __calxc_borrow_str_val(ta.rhs))
+    bw_str_list(mut w, ta.type_params)
+    bw_u8(mut w, if ta.is_pub { 1u8 } else { 0u8 })
+    bw_str(mut w, __calxc_borrow_str_val(ta.mod_name))
+    bw_i64(mut w, ta.line)
+    bw_i64(mut w, ta.col)
+}
+
+fn write_diag(w: mut BinWriter, d: Diag) {
+    bw_str(mut w, __calxc_borrow_str_val(d.file))
+    bw_i64(mut w, d.line)
+    bw_i64(mut w, d.col)
+    bw_str(mut w, __calxc_borrow_str_val(d.msg))
+}
+
+// --- AST struct readers (zero-alloc empty fields & borrowed string table) ---
+
+fn read_match_pat(r: mut BinCursor) -> MatchPat {
+    let kt = br_u8(mut r)
+    var ok_k = r.ok
+    let kind = u8_to_match_pat_kind(kt, mut ok_k)
+    r.ok = ok_k
+    let bool_val = br_u8(mut r) != 0u8
+    let int_val = br_i64(mut r)
+    let int_val2 = br_i64(mut r)
+    let text = br_str(mut r)
+    let text2 = br_str(mut r)
+    let bind_name = br_str(mut r)
+    let bind_names = br_str_list(mut r)
+    let sub_pats = br_i32_list(mut r)
+    return MatchPat {
+        kind: kind,
+        int_val: int_val,
+        int_val2: int_val2,
+        bool_val: bool_val,
+        text: text,
+        text2: text2,
+        bind_name: bind_name,
+        bind_names: bind_names,
+        sub_pats: sub_pats,
+    }
+}
+
+fn read_match_arm(r: mut BinCursor) -> MatchArm {
+    let pn = br_usize(mut r)
+    var pats: List<MatchPat> = []
+    if pn > 0 {
+        pats.reserve(pn)
+        for _ in 0usize..pn {
+            pats.push(read_match_pat(mut r))
+            if not r.ok { break }
+        }
+    }
+    let guard_expr = br_id(mut r)
+    let body_expr = br_id(mut r)
+    let body_stmts = br_i32_list(mut r)
+    return MatchArm {
+        pats: pats,
+        guard_expr: guard_expr,
+        body_expr: body_expr,
+        body_stmts: body_stmts,
+    }
+}
+
+fn read_expr(r: mut BinCursor) -> Expr {
+    let kt = br_u8(mut r)
+    var ok_k = r.ok
+    let kind = u8_to_expr_kind(kt, mut ok_k)
+    r.ok = ok_k
+    let line = br_i64(mut r)
+    let col = br_i64(mut r)
+    let mask = br_u8(mut r)
+    let int_val: i64 = if (mask & 1u8) != 0u8 { br_i64(mut r) } else { 0 }
+    let flags: i64 = if (mask & 2u8) != 0u8 { br_i64(mut r) } else { 0 }
+    let text = if (mask & 4u8) != 0u8 { br_str(mut r) } else { __calxc_empty_str() }
+    let type_arg = if (mask & 8u8) != 0u8 { br_str(mut r) } else { __calxc_empty_str() }
+    let lhs: i32 = if (mask & 16u8) != 0u8 { br_id(mut r) } else { -1 }
+    let rhs: i32 = if (mask & 32u8) != 0u8 { br_id(mut r) } else { -1 }
+    let third: i32 = if (mask & 64u8) != 0u8 { br_id(mut r) } else { -1 }
+    if (mask & 128u8) == 0u8 {
+        return Expr {
+            kind: kind,
+            line: line,
+            col: col,
+            int_val: int_val,
+            flags: flags,
+            text: text,
+            type_arg: type_arg,
+            lhs: lhs,
+            rhs: rhs,
+            third: third,
+            args: __calxc_empty_i32_list(),
+            field_names: __calxc_empty_str_list(),
+            arms: __calxc_empty_arm_list(),
+        }
+    }
+    let args = br_i32_list(mut r)
+    let field_names = br_str_list(mut r)
+    let an = br_usize(mut r)
+    var arms = __calxc_empty_arm_list()
+    if an > 0 {
+        arms = []
+        arms.reserve(an)
+        for _ in 0usize..an {
+            arms.push(read_match_arm(mut r))
+            if not r.ok { break }
+        }
+    }
+    return Expr {
+        kind: kind,
+        line: line,
+        col: col,
+        int_val: int_val,
+        flags: flags,
+        text: text,
+        type_arg: type_arg,
+        lhs: lhs,
+        rhs: rhs,
+        third: third,
+        args: args,
+        field_names: field_names,
+        arms: arms,
+    }
+}
+
+fn read_stmt(r: mut BinCursor) -> Stmt {
+    let kt = br_u8(mut r)
+    var ok_k = r.ok
+    let kind = u8_to_stmt_kind(kt, mut ok_k)
+    r.ok = ok_k
+    let line = br_i64(mut r)
+    let col = br_i64(mut r)
+    let m0 = br_u8(mut r)
+    let name = if (m0 & 1u8) != 0u8 { br_str(mut r) } else { __calxc_empty_str() }
+    let names = if (m0 & 2u8) != 0u8 { br_str_list(mut r) } else { __calxc_empty_str_list() }
+    let type_name = if (m0 & 4u8) != 0u8 { br_str(mut r) } else { __calxc_empty_str() }
+    let flags: i64 = if (m0 & 8u8) != 0u8 { br_i64(mut r) } else { 0 }
+    let target: i32 = if (m0 & 16u8) != 0u8 { br_id(mut r) } else { -1 }
+    let value: i32 = if (m0 & 32u8) != 0u8 { br_id(mut r) } else { -1 }
+    let cond: i32 = if (m0 & 64u8) != 0u8 { br_id(mut r) } else { -1 }
+    if (m0 & 128u8) == 0u8 {
+        return Stmt {
+            kind: kind,
+            line: line,
+            col: col,
+            name: name,
+            names: names,
+            type_name: type_name,
+            flags: flags,
+            target: target,
+            value: value,
+            cond: cond,
+            range_lo: -1,
+            range_hi: -1,
+            pool_expr: -1,
+            body: __calxc_empty_i32_list(),
+            else_body: __calxc_empty_i32_list(),
+        }
+    }
+    let m1 = br_u8(mut r)
+    let range_lo: i32 = if (m1 & 1u8) != 0u8 { br_id(mut r) } else { -1 }
+    let range_hi: i32 = if (m1 & 2u8) != 0u8 { br_id(mut r) } else { -1 }
+    let pool_expr: i32 = if (m1 & 4u8) != 0u8 { br_id(mut r) } else { -1 }
+    let body = if (m1 & 8u8) != 0u8 { br_i32_list(mut r) } else { __calxc_empty_i32_list() }
+    let else_body = if (m1 & 16u8) != 0u8 { br_i32_list(mut r) } else { __calxc_empty_i32_list() }
+    return Stmt {
+        kind: kind,
+        line: line,
+        col: col,
+        name: name,
+        names: names,
+        type_name: type_name,
+        flags: flags,
+        target: target,
+        value: value,
+        cond: cond,
+        range_lo: range_lo,
+        range_hi: range_hi,
+        pool_expr: pool_expr,
+        body: body,
+        else_body: else_body,
+    }
+}
+
+fn read_attr_list(r: mut BinCursor) -> List<AttrUse> {
+    let n = br_usize(mut r)
+    if n == 0 or not r.ok { return __calxc_empty_attr_list() }
+    var out: List<AttrUse> = []
+    out.reserve(n)
+    for _ in 0usize..n {
+        let nm = br_str(mut r)
+        let args = br_str_list(mut r)
+        out.push(AttrUse { name: nm, args: args })
+        if not r.ok { break }
+    }
+    return out
+}
+
+fn read_param(r: mut BinCursor) -> ParamDecl {
+    let name = br_str(mut r)
+    let type_name = br_str(mut r)
+    let fl = br_u8(mut r)
+    let default_expr = br_id(mut r)
+    let default_text = br_str(mut r)
+    return ParamDecl {
+        name: name,
+        type_name: type_name,
+        is_mut: (fl & 1u8) != 0u8,
+        is_own: (fl & 2u8) != 0u8,
+        is_self: (fl & 4u8) != 0u8,
+        default_expr: default_expr,
+        default_text: default_text,
+    }
+}
+
+fn read_fn_decl(r: mut BinCursor) -> FnDecl {
+    let name = br_str(mut r)
+    let owner_type = br_str(mut r)
+    let trait_name = br_str(mut r)
+    let mod_name = br_str(mut r)
+    let mod_path = br_str(mut r)
+    let fl = br_u8(mut r)
+    let type_params = br_str_list(mut r)
+    let type_bounds = br_str_list(mut r)
+    let lengths = br_str_list(mut r)
+    let pn = br_usize(mut r)
+    var params = __calxc_empty_param_list()
+    if pn > 0 {
+        params = []
+        params.reserve(pn)
+        for _ in 0usize..pn {
+            params.push(read_param(mut r))
+            if not r.ok { break }
+        }
+    }
+    let ret_type = br_str(mut r)
+    let body = br_i32_list(mut r)
+    let attrs = read_attr_list(mut r)
+    let doc = br_str(mut r)
+    let line = br_i64(mut r)
+    return FnDecl {
+        name: name,
+        owner_type: owner_type,
+        trait_name: trait_name,
+        mod_name: mod_name,
+        mod_path: mod_path,
+        is_pub: (fl & 1u8) != 0u8,
+        is_unsafe: (fl & 2u8) != 0u8,
+        is_extern: (fl & 4u8) != 0u8,
+        has_closure: (fl & 8u8) != 0u8,
+        type_params: type_params,
+        type_bounds: type_bounds,
+        lengths: lengths,
+        params: params,
+        ret_type: ret_type,
+        body: body,
+        attrs: attrs,
+        doc: doc,
+        line: line,
+    }
+}
+
+fn read_interface_decl(r: mut BinCursor) -> InterfaceDecl {
+    let name = br_str(mut r)
+    let is_pub = br_u8(mut r) != 0u8
+    let type_params = br_str_list(mut r)
+    let assoc_types = br_str_list(mut r)
+    let mn = br_usize(mut r)
+    var methods: List<FnDecl> = []
+    if mn > 0 {
+        methods.reserve(mn)
+        for _ in 0usize..mn {
+            methods.push(read_fn_decl(mut r))
+            if not r.ok { break }
+        }
+    }
+    let line = br_i64(mut r)
+    return InterfaceDecl {
+        name: name,
+        is_pub: is_pub,
+        type_params: type_params,
+        assoc_types: assoc_types,
+        methods: methods,
+        line: line,
+    }
+}
+
+fn read_struct_field(r: mut BinCursor) -> StructField {
+    let name = br_str(mut r)
+    let type_name = br_str(mut r)
+    let is_pub = br_u8(mut r) != 0u8
+    let default_expr = br_id(mut r)
+    let default_text = br_str(mut r)
+    let attrs = read_attr_list(mut r)
+    let doc = br_str(mut r)
+    return StructField {
+        name: name,
+        type_name: type_name,
+        is_pub: is_pub,
+        default_expr: default_expr,
+        default_text: default_text,
+        attrs: attrs,
+        doc: doc,
+    }
+}
+
+fn read_struct_decl(r: mut BinCursor) -> StructDecl {
+    let name = br_str(mut r)
+    let mod_name = br_str(mut r)
+    let mod_path = br_str(mut r)
+    let is_pub = br_u8(mut r) != 0u8
+    let type_params = br_str_list(mut r)
+    let type_bounds = br_str_list(mut r)
+    let lengths = br_str_list(mut r)
+    let fn_cnt = br_usize(mut r)
+    var fields: List<StructField> = []
+    if fn_cnt > 0 {
+        fields.reserve(fn_cnt)
+        for _ in 0usize..fn_cnt {
+            fields.push(read_struct_field(mut r))
+            if not r.ok { break }
+        }
+    }
+    let attrs = read_attr_list(mut r)
+    let doc = br_str(mut r)
+    let line = br_i64(mut r)
+    return StructDecl {
+        name: name,
+        mod_name: mod_name,
+        mod_path: mod_path,
+        is_pub: is_pub,
+        type_params: type_params,
+        type_bounds: type_bounds,
+        lengths: lengths,
+        fields: fields,
+        attrs: attrs,
+        doc: doc,
+        line: line,
+    }
+}
+
+fn read_enum_decl(r: mut BinCursor) -> EnumDecl {
+    let name = br_str(mut r)
+    let mod_name = br_str(mut r)
+    let mod_path = br_str(mut r)
+    let fl = br_u8(mut r)
+    let type_params = br_str_list(mut r)
+    let type_bounds = br_str_list(mut r)
+    let lengths = br_str_list(mut r)
+    let repr_type = br_str(mut r)
+    let variants = br_str_list(mut r)
+    let variant_types = br_str_list(mut r)
+    let variant_fields = br_str_list(mut r)
+    let variant_vals = br_i64_list(mut r)
+    let variant_val_texts = br_str_list(mut r)
+    let variant_docs = br_str_list(mut r)
+    let attrs = read_attr_list(mut r)
+    let doc = br_str(mut r)
+    let line = br_i64(mut r)
+    return EnumDecl {
+        name: name,
+        mod_name: mod_name,
+        mod_path: mod_path,
+        is_pub: (fl & 1u8) != 0u8,
+        type_params: type_params,
+        type_bounds: type_bounds,
+        lengths: lengths,
+        repr_type: repr_type,
+        variants: variants,
+        variant_types: variant_types,
+        variant_fields: variant_fields,
+        variant_vals: variant_vals,
+        variant_val_texts: variant_val_texts,
+        variant_docs: variant_docs,
+        has_explicit_vals: (fl & 2u8) != 0u8,
+        has_payload: (fl & 4u8) != 0u8,
+        attrs: attrs,
+        doc: doc,
+        line: line,
+    }
+}
+
+fn read_const_decl(r: mut BinCursor) -> ConstDecl {
+    let name = br_str(mut r)
+    let mod_path = br_str(mut r)
+    let type_name = br_str(mut r)
+    let value = br_id(mut r)
+    let line = br_i64(mut r)
+    return ConstDecl {
+        name: name,
+        mod_path: mod_path,
+        type_name: type_name,
+        value: value,
+        line: line,
+    }
+}
+
+fn read_import_decl(r: mut BinCursor) -> ImportDecl {
+    let p = br_str_list(mut r)
+    let alias = br_str(mut r)
+    let items = br_str_list(mut r)
+    let item_aliases = br_str_list(mut r)
+    let mod_path = br_str(mut r)
+    let line = br_i64(mut r)
+    return ImportDecl {
+        path: p,
+        alias: alias,
+        items: items,
+        item_aliases: item_aliases,
+        mod_path: mod_path,
+        line: line,
+    }
+}
+
+fn read_type_alias_decl(r: mut BinCursor) -> TypeAliasDecl {
+    let name = br_str(mut r)
+    let rhs = br_str(mut r)
+    let type_params = br_str_list(mut r)
+    let is_pub = br_u8(mut r) != 0u8
+    let mod_name = br_str(mut r)
+    let line = br_i64(mut r)
+    let col = br_i64(mut r)
+    return TypeAliasDecl {
+        name: name,
+        rhs: rhs,
+        type_params: type_params,
+        is_pub: is_pub,
+        mod_name: mod_name,
+        line: line,
+        col: col,
+    }
+}
+
+fn read_diag(r: mut BinCursor) -> Diag {
+    let file = br_str(mut r)
+    let line = br_i64(mut r)
+    let col = br_i64(mut r)
+    let msg = br_str(mut r)
+    return Diag { file: file, line: line, col: col, msg: msg }
+}
+
+// --- Whole-AstPool binary codec (`CXA1`) ---
+
+pub fn encode_ast_pool(sub_pool: AstPool, content_hash: u64) -> List<u8> {
+    var w = new_bin_writer()
+    w.buf.reserve(4096)
+
+    bw_str(mut w, __calxc_borrow_str_val(sub_pool.module_name))
+    bw_str(mut w, __calxc_borrow_str_val(sub_pool.file_path))
+
+    bw_usize(mut w, sub_pool.exprs.len())
+    for i in 0usize..sub_pool.exprs.len() {
+        write_expr(mut w, __calxc_borrow_expr(sub_pool.exprs, i))
+    }
+
+    bw_usize(mut w, sub_pool.stmts.len())
+    for i in 0usize..sub_pool.stmts.len() {
+        write_stmt(mut w, __calxc_borrow_stmt(sub_pool.stmts, i))
+    }
+
+    bw_usize(mut w, sub_pool.match_pats.len())
+    for i in 0usize..sub_pool.match_pats.len() {
+        write_match_pat(mut w, sub_pool.match_pats[i])
+    }
+
+    bw_usize(mut w, sub_pool.fns.len())
+    for i in 0usize..sub_pool.fns.len() {
+        write_fn_decl(mut w, __calxc_borrow_fn(sub_pool.fns, i))
+    }
+
+    bw_usize(mut w, sub_pool.extern_fns.len())
+    for i in 0usize..sub_pool.extern_fns.len() {
+        write_fn_decl(mut w, __calxc_borrow_fn(sub_pool.extern_fns, i))
+    }
+
+    bw_usize(mut w, sub_pool.interfaces.len())
+    for i in 0usize..sub_pool.interfaces.len() {
+        write_interface_decl(mut w, sub_pool.interfaces[i])
+    }
+
+    bw_usize(mut w, sub_pool.structs.len())
+    for i in 0usize..sub_pool.structs.len() {
+        write_struct_decl(mut w, __calxc_borrow_struct(sub_pool.structs, i))
+    }
+
+    bw_usize(mut w, sub_pool.enums.len())
+    for i in 0usize..sub_pool.enums.len() {
+        write_enum_decl(mut w, __calxc_borrow_enum(sub_pool.enums, i))
+    }
+
+    bw_usize(mut w, sub_pool.consts.len())
+    for i in 0usize..sub_pool.consts.len() {
+        write_const_decl(mut w, sub_pool.consts[i])
+    }
+
+    bw_usize(mut w, sub_pool.imports.len())
+    for i in 0usize..sub_pool.imports.len() {
+        write_import_decl(mut w, sub_pool.imports[i])
+    }
+
+    var ta_keys: List<String> = []
+    var ta_vals: List<String> = []
+    for (ak, av) in sub_pool.type_aliases {
+        ta_keys.push(ak.copy())
+        ta_vals.push(av.copy())
+    }
+    bw_usize(mut w, ta_keys.len())
+    for i in 0usize..ta_keys.len() {
+        bw_str(mut w, __calxc_borrow_str(ta_keys, i))
+        bw_str(mut w, __calxc_borrow_str(ta_vals, i))
+    }
+
+    bw_usize(mut w, sub_pool.type_alias_decls.len())
+    for i in 0usize..sub_pool.type_alias_decls.len() {
+        write_type_alias_decl(mut w, sub_pool.type_alias_decls[i])
+    }
+
+    bw_str_list(mut w, sub_pool.impl_traits)
+    bw_str_list(mut w, sub_pool.impl_owners)
+    bw_str_list(mut w, sub_pool.impl_mods)
+
+    bw_usize(mut w, sub_pool.diags.len())
+    for i in 0usize..sub_pool.diags.len() {
+        write_diag(mut w, sub_pool.diags[i])
+    }
+
+    // Compute total UTF-8 string table size (index 0 is always empty string)
+    var total_str_bytes: usize = 0
+    for si in 1usize..w.strs.len() {
+        total_str_bytes += w.strs[si].len()
+    }
+
+    // Assemble final binary: [magic "CXA1" | version u32 | content_hash u64 | str_table | ast_body]
+    var out: List<u8> = []
+    out.reserve(24 + total_str_bytes + w.strs.len() * 2 + w.buf.len())
+    out.push(b'C')
+    out.push(b'X')
+    out.push(b'A')
+    out.push(b'1')
+    bw_u32_le(mut out, AST_BIN_VERSION)
+    bw_u64_le(mut out, content_hash)
+
+    push_varu64(mut out, u64(w.strs.len()))
+    push_varu64(mut out, u64(total_str_bytes))
+    for si in 1usize..w.strs.len() {
+        push_varu64(mut out, u64(w.strs[si].len()))
+    }
+    for si in 1usize..w.strs.len() {
+        let s = __calxc_borrow_str(w.strs, si)
+        for bi in 0usize..s.len() {
+            out.push(s.byte_at(bi))
+        }
+    }
+    __calxc_bytes_append(mut out, w.buf)
+    return out
+}
+
+fn decode_ast_cursor(file_path: String, expected_hash: u64, r: mut BinCursor) -> (bool, AstPool) {
+    if r.end_pos < 16 {
+        return (false, new_pool(file_path.copy()))
+    }
+    if br_byte_at(r, 0) != b'C' or br_byte_at(r, 1) != b'X' or br_byte_at(r, 2) != b'A' or br_byte_at(r, 3) != b'1' {
+        return (false, new_pool(file_path.copy()))
+    }
+    r.pos = 4
+    let ver = br_u32_le(mut r)
+    let stored_hash = br_u64_le(mut r)
+    if not r.ok or ver != AST_BIN_VERSION or stored_hash != expected_hash {
+        return (false, new_pool(file_path.copy()))
+    }
+
+    // Decode deduplicated string table
+    let str_count = br_usize(mut r)
+    let total_str_bytes = br_usize(mut r)
+    if not r.ok or str_count == 0 {
+        return (false, new_pool(file_path.copy()))
+    }
+    var str_lens: List<usize> = []
+    str_lens.reserve(str_count)
+    str_lens.push(0)
+    var sum_lens: usize = 0
+    for _ in 1usize..str_count {
+        let sl = br_usize(mut r)
+        if not r.ok { return (false, new_pool(file_path.copy())) }
+        str_lens.push(sl)
+        sum_lens += sl
+    }
+    if sum_lens != total_str_bytes or r.pos + total_str_bytes > r.end_pos {
+        return (false, new_pool(file_path.copy()))
+    }
+
+    r.strs.reserve(str_count)
+    r.strs.push(__calxc_empty_str())
+    if r.use_str {
+        // Zero-copy string table slicing directly out of `raw_str`!
+        var off = r.pos
+        r.pos += total_str_bytes
+        for si in 1usize..str_count {
+            let sl = str_lens[si]
+            if sl == 0 {
+                r.strs.push(__calxc_empty_str())
+            } else {
+                r.strs.push(r.raw_str[off..off + sl].copy())
+                off += sl
+            }
+        }
+    } else {
+        var blob_bytes: List<u8> = []
+        blob_bytes.reserve(total_str_bytes)
+        for bi in 0usize..total_str_bytes {
+            blob_bytes.push(r.raw_bytes[r.pos + bi])
+        }
+        r.pos += total_str_bytes
+        let blob_str = match String.from_utf8(blob_bytes) {
+            some(s) => s,
+            none => return (false, new_pool(file_path.copy())),
+        }
+        if blob_str.len() != total_str_bytes {
+            return (false, new_pool(file_path.copy()))
+        }
+        var off: usize = 0
+        for si in 1usize..str_count {
+            let sl = str_lens[si]
+            if sl == 0 {
+                r.strs.push(__calxc_empty_str())
+            } else {
+                r.strs.push(blob_str[off..off + sl].copy())
+                off += sl
+            }
+        }
+    }
+
+    // Decode AstPool body
+    var pool = new_pool(file_path.copy())
+    pool.module_name = br_str(mut r)
+    pool.file_path = br_str(mut r)
+
+    let expr_n = br_usize(mut r)
+    if expr_n > 0 {
+        pool.exprs.reserve(expr_n)
+        for _ in 0usize..expr_n {
+            pool.exprs.push(read_expr(mut r))
+            if not r.ok { return (false, new_pool(file_path.copy())) }
+        }
+    }
+
+    let stmt_n = br_usize(mut r)
+    if stmt_n > 0 {
+        pool.stmts.reserve(stmt_n)
+        for _ in 0usize..stmt_n {
+            pool.stmts.push(read_stmt(mut r))
+            if not r.ok { return (false, new_pool(file_path.copy())) }
+        }
+    }
+
+    let pat_n = br_usize(mut r)
+    if pat_n > 0 {
+        pool.match_pats.reserve(pat_n)
+        for _ in 0usize..pat_n {
+            pool.match_pats.push(read_match_pat(mut r))
+            if not r.ok { return (false, new_pool(file_path.copy())) }
+        }
+    }
+
+    let fn_n = br_usize(mut r)
+    if fn_n > 0 {
+        pool.fns.reserve(fn_n)
+        for _ in 0usize..fn_n {
+            pool.fns.push(read_fn_decl(mut r))
+            if not r.ok { return (false, new_pool(file_path.copy())) }
+        }
+    }
+
+    let ext_n = br_usize(mut r)
+    if ext_n > 0 {
+        pool.extern_fns.reserve(ext_n)
+        for _ in 0usize..ext_n {
+            pool.extern_fns.push(read_fn_decl(mut r))
+            if not r.ok { return (false, new_pool(file_path.copy())) }
+        }
+    }
+
+    let if_n = br_usize(mut r)
+    if if_n > 0 {
+        pool.interfaces.reserve(if_n)
+        for _ in 0usize..if_n {
+            pool.interfaces.push(read_interface_decl(mut r))
+            if not r.ok { return (false, new_pool(file_path.copy())) }
+        }
+    }
+
+    let st_n = br_usize(mut r)
+    if st_n > 0 {
+        pool.structs.reserve(st_n)
+        for _ in 0usize..st_n {
+            pool.structs.push(read_struct_decl(mut r))
+            if not r.ok { return (false, new_pool(file_path.copy())) }
+        }
+    }
+
+    let en_n = br_usize(mut r)
+    if en_n > 0 {
+        pool.enums.reserve(en_n)
+        for _ in 0usize..en_n {
+            pool.enums.push(read_enum_decl(mut r))
+            if not r.ok { return (false, new_pool(file_path.copy())) }
+        }
+    }
+
+    let co_n = br_usize(mut r)
+    if co_n > 0 {
+        pool.consts.reserve(co_n)
+        for _ in 0usize..co_n {
+            pool.consts.push(read_const_decl(mut r))
+            if not r.ok { return (false, new_pool(file_path.copy())) }
+        }
+    }
+
+    let im_n = br_usize(mut r)
+    if im_n > 0 {
+        pool.imports.reserve(im_n)
+        for _ in 0usize..im_n {
+            pool.imports.push(read_import_decl(mut r))
+            if not r.ok { return (false, new_pool(file_path.copy())) }
+        }
+    }
+
+    let tam_n = br_usize(mut r)
+    for _ in 0usize..tam_n {
+        let ak = br_str(mut r)
+        let av = br_str(mut r)
+        if not r.ok { return (false, new_pool(file_path.copy())) }
+        pool.type_aliases.insert(ak, av)
+    }
+
+    let tad_n = br_usize(mut r)
+    if tad_n > 0 {
+        pool.type_alias_decls.reserve(tad_n)
+        for _ in 0usize..tad_n {
+            pool.type_alias_decls.push(read_type_alias_decl(mut r))
+            if not r.ok { return (false, new_pool(file_path.copy())) }
+        }
+    }
+
+    pool.impl_traits = br_str_list(mut r)
+    pool.impl_owners = br_str_list(mut r)
+    pool.impl_mods = br_str_list(mut r)
+
+    let dg_n = br_usize(mut r)
+    if dg_n > 0 {
+        pool.diags.reserve(dg_n)
+        for _ in 0usize..dg_n {
+            pool.diags.push(read_diag(mut r))
+            if not r.ok { return (false, new_pool(file_path.copy())) }
+        }
+    }
+
+    if not r.ok or r.pos != r.end_pos {
+        return (false, new_pool(file_path.copy()))
+    }
+    return (true, pool)
+}
+
+pub fn decode_ast_pool(file_path: String, expected_hash: u64, bytes: List<u8>) -> (bool, AstPool) {
+    let n = bytes.len()
+    var r = BinCursor {
+        use_str: false,
+        raw_str: __calxc_empty_str(),
+        raw_bytes: bytes.copy(),
+        end_pos: n,
+        pos: 0,
+        strs: [],
+        ok: true,
+    }
+    return decode_ast_cursor(file_path, expected_hash, mut r)
+}
+
+fn ast_cache_file_path_raw(cdir: String, file_path: String, content_hash: u64) -> String {
+    let p_hex = hex64(hash_str_64(normalize_path_key(file_path)))
+    let c_hex = hex64(content_hash)
+    return path.join(cdir, "ast_{p_hex}_{c_hex}.bin")
+}
+
+pub fn load_cached_ast(file_path: String, content_hash: u64) -> (bool, AstPool) {
+    if not cache_enabled() {
+        return (false, new_pool(file_path.copy()))
+    }
+    let cache_p = ast_cache_file_path_raw(resolve_cache_dir_raw(), file_path.copy(), content_hash)
+    // Single-syscall zero-copy read on native calxc; fallback to `read` on Stage-0 for binary bytes
+    match read_text(cache_p.copy()) {
+        ok(some(raw)) => {
+            let n = raw.len()
+            var r = BinCursor {
+                use_str: true,
+                raw_str: raw,
+                raw_bytes: [],
+                end_pos: n,
+                pos: 0,
+                strs: [],
+                ok: true,
+            }
+            return decode_ast_cursor(file_path, content_hash, mut r)
+        },
+        ok(none) => {
+            match read(cache_p) {
+                ok(bytes) => return decode_ast_pool(file_path, content_hash, bytes),
+                err(_) => return (false, new_pool(file_path.copy())),
+            }
+        },
+        err(_) => return (false, new_pool(file_path.copy())),
+    }
+}
+
+pub fn save_cached_ast(file_path: String, content_hash: u64, sub_pool: AstPool) {
+    if not cache_enabled() { return }
+    let cache_p = ast_cache_file_path_raw(cache_dir(), file_path, content_hash)
+    let bytes = encode_ast_pool(sub_pool, content_hash)
+    match write(cache_p, bytes) {
+        ok => {},
+        err(_) => {},
+    }
+}
+
+pub fn load_file_ast(file_path: String, content_hash: u64) -> (bool, AstPool) {
+    return load_cached_ast(file_path, content_hash)
+}
+
+pub fn save_file_ast(file_path: String, content_hash: u64, sub_pool: AstPool) {
+    save_cached_ast(file_path, content_hash, sub_pool)
+}
+
+// -----------------------------------------------------------------------------
+// 5. Level 3 — Cached `[c]` Companion DLL Cache
+// -----------------------------------------------------------------------------
+
+pub fn cdll_cache_key(c_sources: List<String>, target_tag: String) -> (bool, String) {
+    if c_sources.len() == 0 { return (false, __calxc_empty_str()) }
+    var acc = String()
+    acc.push_str("CXCDLL1\n")
+    acc.push_str(target_tag)
+    acc.push_str("\n")
+    for i in 0usize..c_sources.len() {
+        let sp = __calxc_borrow_str(c_sources, i)
+        let (ok_h, hv) = hash_file_64(sp.copy())
+        if not ok_h { return (false, __calxc_empty_str()) }
+        acc.push_str(normalize_path_key(sp))
+        acc.push_str("=")
+        acc.push_str(hex64(hv))
+        acc.push_str("\n")
+    }
+    return (true, hex64(hash_str_64(acc)))
+}
+
+pub fn try_cdll_cache(c_sources: List<String>, target_tag: String, dst_dll_path: String) -> bool {
+    if not cache_enabled() { return false }
+    let (ok_k, khex) = cdll_cache_key(c_sources, target_tag)
+    if not ok_k { return false }
+    let cache_p = path.join(resolve_cache_dir_raw(), "cdll_{khex}.bin")
+    let (ok_rb, bytes) = read_file_bytes(cache_p)
+    if not ok_rb { return false }
+    ensure_parent_dir_for(dst_dll_path.copy())
+    return match write(dst_dll_path, bytes) {
+        ok => true,
+        err(_) => false,
+    }
+}
+
+pub fn store_cdll_cache(c_sources: List<String>, target_tag: String, built_dll_path: String) -> bool {
+    if not cache_enabled() { return false }
+    let (ok_k, khex) = cdll_cache_key(c_sources, target_tag)
+    if not ok_k { return false }
+    let (ok_rb, bytes) = read_file_bytes(built_dll_path)
+    if not ok_rb { return false }
+    let cache_p = path.join(cache_dir(), "cdll_{khex}.bin")
+    return match write(cache_p, bytes) {
+        ok => true,
+        err(_) => false,
+    }
+}
