@@ -86,16 +86,33 @@ pub fn cache_enabled() -> bool {
     return true
 }
 
-fn ensure_dir_all(dir: String) {
+pub fn win_long_path(p: String) -> String {
+    if p.len() < 240 { return p.copy() }
+    if p.starts_with("\\\\?\\") or p.starts_with("\\\\.\\") { return p.copy() }
+    if p.len() >= 3 and p.byte_at(1) == b':' {
+        let sep = p.byte_at(2)
+        if sep == b'\\' or sep == b'/' {
+            let norm = p.replace("/", "\\")
+            return "\\\\?\\{norm}"
+        }
+    }
+    return p.copy()
+}
+
+fn ensure_dir_all(dir_in: String) {
+    let dir = win_long_path(dir_in)
     if dir.is_empty() or dir == "." { return }
-    for i in 1usize..dir.len() {
-        let b = dir.byte_at(i)
-        if b == b'/' or b == b'\\' {
-            let sub = dir[0..i].copy()
-            if not sub.is_empty() and not sub.ends_with(":") {
-                match make_dir_all(sub) {
-                    ok => {},
-                    err(_) => {},
+    let start_i: usize = if dir.starts_with("\\\\?\\") { 7 } else { 1 }
+    if start_i < dir.len() {
+        for i in start_i..dir.len() {
+            let b = dir.byte_at(i)
+            if b == b'/' or b == b'\\' {
+                let sub = dir[0..i].copy()
+                if not sub.is_empty() and not sub.ends_with(":") {
+                    match make_dir_all(sub) {
+                        ok => {},
+                        err(_) => {},
+                    }
                 }
             }
         }
@@ -115,11 +132,11 @@ fn ensure_parent_dir_for(file_path: String) {
 fn resolve_cache_dir_raw() -> String {
     if let env_dir = variable("CALX_CACHE") {
         if not env_dir.is_empty() {
-            return env_dir
+            return win_long_path(env_dir)
         }
     }
     return match temp_dir() {
-        ok(td) => path.join(td, String("calxc-cache")),
+        ok(td) => win_long_path(path.join(td, String("calxc-cache"))),
         err(_) => String(".calxc-cache"),
     }
 }
@@ -128,6 +145,11 @@ pub fn cache_dir() -> String {
     let dir = resolve_cache_dir_raw()
     ensure_dir_all(dir.copy())
     return dir
+}
+
+pub fn ensure_cache_obj_dir() {
+    let dir = path.join(cache_dir(), String("obj"))
+    ensure_dir_all(dir)
 }
 
 // -----------------------------------------------------------------------------
@@ -262,7 +284,8 @@ fn normalize_path_key(p: String) -> String {
     return p.replace("\\", "/")
 }
 
-pub fn hash_file_64(file_path: String) -> (bool, u64) {
+pub fn hash_file_64(file_path_in: String) -> (bool, u64) {
+    let file_path = win_long_path(file_path_in)
     // Fast path: `read_text` avoids a byte-by-byte copy on native calxc for UTF-8 and binary files!
     match read_text(file_path.copy()) {
         ok(some(txt)) => return (true, hash_str_64(txt)),
@@ -276,7 +299,77 @@ pub fn hash_file_64(file_path: String) -> (bool, u64) {
     }
 }
 
-fn read_file_bytes(p: String) -> (bool, List<u8>) {
+fn hash_str_64_sampled(s: String) -> u64 {
+    let n = s.len()
+    if n <= 32768 { return hash_str_64(s) }
+    let nu = u64(n)
+    var h1: u64 = HASH_SEED1 ^ nu
+    var h2: u64 = HASH_SEED2.wrapping_add(nu.wrapping_mul(HASH_PRIME1))
+    // Sample first 4 KB + last 4 KB + 8 bytes at every 4 KB page boundary (~200x faster on 4 MB exe)
+    var i: usize = 0
+    while i + 8 <= 4096 {
+        let w = u64(s.byte_at(i)) | (u64(s.byte_at(i + 1)) << 8) | (u64(s.byte_at(i + 2)) << 16) | (u64(s.byte_at(i + 3)) << 24) | (u64(s.byte_at(i + 4)) << 32) | (u64(s.byte_at(i + 5)) << 40) | (u64(s.byte_at(i + 6)) << 48) | (u64(s.byte_at(i + 7)) << 56)
+        h1 = (h1 ^ w).wrapping_mul(HASH_PRIME1)
+        h1 = h1 ^ (h1 >> 31)
+        h2 = h2.wrapping_add(w ^ (h1 >> 17)).wrapping_mul(HASH_PRIME2)
+        i += 8
+    }
+    i = 4096
+    let tail_start = n - 4096
+    while i + 8 <= tail_start {
+        let w = u64(s.byte_at(i)) | (u64(s.byte_at(i + 1)) << 8) | (u64(s.byte_at(i + 2)) << 16) | (u64(s.byte_at(i + 3)) << 24) | (u64(s.byte_at(i + 4)) << 32) | (u64(s.byte_at(i + 5)) << 40) | (u64(s.byte_at(i + 6)) << 48) | (u64(s.byte_at(i + 7)) << 56)
+        h1 = (h1 ^ w).wrapping_mul(HASH_PRIME1)
+        h1 = h1 ^ (h1 >> 31)
+        h2 = h2.wrapping_add(w ^ (h1 >> 17)).wrapping_mul(HASH_PRIME2)
+        i += 4096
+    }
+    i = tail_start
+    while i + 8 <= n {
+        let w = u64(s.byte_at(i)) | (u64(s.byte_at(i + 1)) << 8) | (u64(s.byte_at(i + 2)) << 16) | (u64(s.byte_at(i + 3)) << 24) | (u64(s.byte_at(i + 4)) << 32) | (u64(s.byte_at(i + 5)) << 40) | (u64(s.byte_at(i + 6)) << 48) | (u64(s.byte_at(i + 7)) << 56)
+        h1 = (h1 ^ w).wrapping_mul(HASH_PRIME1)
+        h1 = h1 ^ (h1 >> 31)
+        h2 = h2.wrapping_add(w ^ (h1 >> 17)).wrapping_mul(HASH_PRIME2)
+        i += 8
+    }
+    return hash_finalize_64(h1, h2)
+}
+
+fn hash_bytes_64_sampled(b: List<u8>) -> u64 {
+    let n = b.len()
+    if n <= 32768 { return hash_bytes_64(b) }
+    let nu = u64(n)
+    var h1: u64 = HASH_SEED1 ^ nu
+    var h2: u64 = HASH_SEED2.wrapping_add(nu.wrapping_mul(HASH_PRIME1))
+    var i: usize = 0
+    while i + 8 <= 4096 {
+        let w = u64(b[i]) | (u64(b[i + 1]) << 8) | (u64(b[i + 2]) << 16) | (u64(b[i + 3]) << 24) | (u64(b[i + 4]) << 32) | (u64(b[i + 5]) << 40) | (u64(b[i + 6]) << 48) | (u64(b[i + 7]) << 56)
+        h1 = (h1 ^ w).wrapping_mul(HASH_PRIME1)
+        h1 = h1 ^ (h1 >> 31)
+        h2 = h2.wrapping_add(w ^ (h1 >> 17)).wrapping_mul(HASH_PRIME2)
+        i += 8
+    }
+    i = 4096
+    let tail_start = n - 4096
+    while i + 8 <= tail_start {
+        let w = u64(b[i]) | (u64(b[i + 1]) << 8) | (u64(b[i + 2]) << 16) | (u64(b[i + 3]) << 24) | (u64(b[i + 4]) << 32) | (u64(b[i + 5]) << 40) | (u64(b[i + 6]) << 48) | (u64(b[i + 7]) << 56)
+        h1 = (h1 ^ w).wrapping_mul(HASH_PRIME1)
+        h1 = h1 ^ (h1 >> 31)
+        h2 = h2.wrapping_add(w ^ (h1 >> 17)).wrapping_mul(HASH_PRIME2)
+        i += 4096
+    }
+    i = tail_start
+    while i + 8 <= n {
+        let w = u64(b[i]) | (u64(b[i + 1]) << 8) | (u64(b[i + 2]) << 16) | (u64(b[i + 3]) << 24) | (u64(b[i + 4]) << 32) | (u64(b[i + 5]) << 40) | (u64(b[i + 6]) << 48) | (u64(b[i + 7]) << 56)
+        h1 = (h1 ^ w).wrapping_mul(HASH_PRIME1)
+        h1 = h1 ^ (h1 >> 31)
+        h2 = h2.wrapping_add(w ^ (h1 >> 17)).wrapping_mul(HASH_PRIME2)
+        i += 8
+    }
+    return hash_finalize_64(h1, h2)
+}
+
+fn read_file_bytes(p_in: String) -> (bool, List<u8>) {
+    let p = win_long_path(p_in)
     match read_text(p.copy()) {
         ok(some(raw)) => return (true, str_to_utf8_bytes(raw)),
         ok(none) => {
@@ -292,9 +385,16 @@ fn read_file_bytes(p: String) -> (bool, List<u8>) {
 pub fn default_compiler_sig() -> String {
     let exe = started_as()
     if not exe.is_empty() {
-        let (is_ok, h) = hash_file_64(exe.copy())
-        if is_ok {
-            return "{normalize_path_key(exe)}|{hex64(h)}"
+        let ep = win_long_path(exe.copy())
+        match read_text(ep.copy()) {
+            ok(some(txt)) => return "{normalize_path_key(exe)}|{hex64(hash_str_64_sampled(txt))}",
+            ok(none) => {
+                match read(ep) {
+                    ok(bytes) => return "{normalize_path_key(exe)}|{hex64(hash_bytes_64_sampled(bytes))}",
+                    err(_) => {},
+                }
+            },
+            err(_) => {},
         }
         return normalize_path_key(exe)
     }
@@ -366,7 +466,9 @@ fn verify_deps_parallel(dep_paths: List<String>, dep_hashes: List<u64>) -> bool 
     return true
 }
 
-fn fast_copy_cached_file(src_path: String, dst_path: String) -> (bool, usize) {
+fn fast_copy_cached_file(src_path_in: String, dst_path_in: String) -> (bool, usize) {
+    let src_path = win_long_path(src_path_in)
+    let dst_path = win_long_path(dst_path_in)
     // Fast zero-copy path on native calxc: read_text returns raw bytes in StrBuf and write_text writes in 1 syscall!
     if let ok(some(raw)) = read_text(src_path.copy()) {
         let n = raw.len()
@@ -395,7 +497,7 @@ fn verify_manifest_and_deps(key: CacheKeyInput) -> (bool, String, String, String
     if not cache_enabled() { return (false, __calxc_empty_str(), __calxc_empty_str(), __calxc_empty_str()) }
     let cdir = resolve_cache_dir_raw()
     let khex = artifact_key_hex(key.copy())
-    let man_path = path.join(cdir, "art_{khex}.manifest")
+    let man_path = win_long_path(path.join(cdir, "art_{khex}.manifest"))
 
     let txt = match read_text(man_path) {
         ok(some(t)) => t,
@@ -486,7 +588,8 @@ fn verify_manifest_and_deps(key: CacheKeyInput) -> (bool, String, String, String
 pub fn try_artifact_cache_run_path(key: CacheKeyInput) -> (bool, String) {
     let (ok_v, m_out_bin, m_cdll_cache, _) = verify_manifest_and_deps(key)
     if not ok_v or not m_cdll_cache.is_empty() { return (false, __calxc_empty_str()) }
-    if not is_file(m_out_bin.copy()) { return (false, __calxc_empty_str()) }
+    let lp_bin = win_long_path(m_out_bin.copy())
+    if not is_file(lp_bin) { return (false, __calxc_empty_str()) }
     return (true, m_out_bin)
 }
 
@@ -522,9 +625,9 @@ pub fn store_artifact_cache(
     if not cache_enabled() { return }
     let cdir = cache_dir()
     let khex = artifact_key_hex(key.copy())
-    let bin_ext = if key.target_tag == "win-x64" and key.mode_tag == "exe" { ".exe" } else { ".bin" }
-    let bin_cache_path = path.join(cdir.copy(), "art_{khex}{bin_ext}")
-    let man_path = path.join(cdir.copy(), "art_{khex}.manifest")
+    let bin_ext = if key.target_tag == "win-x64" and (key.mode_tag == "exe" or key.mode_tag.starts_with("exe|") or key.mode_tag.starts_with("test")) { ".exe" } else { ".bin" }
+    let bin_cache_path = win_long_path(path.join(cdir.copy(), "art_{khex}{bin_ext}"))
+    let man_path = win_long_path(path.join(cdir.copy(), "art_{khex}.manifest"))
 
     if let err(_) = write(bin_cache_path.copy(), out_bytes) {
         return
@@ -1998,7 +2101,7 @@ pub fn decode_ast_pool(file_path: String, expected_hash: u64, bytes: List<u8>) -
 fn ast_cache_file_path_raw(cdir: String, file_path: String, content_hash: u64) -> String {
     let p_hex = hex64(hash_str_64(normalize_path_key(file_path)))
     let c_hex = hex64(content_hash)
-    return path.join(cdir, "ast_{p_hex}_{c_hex}.bin")
+    return win_long_path(path.join(cdir, "ast_{p_hex}_{c_hex}.bin"))
 }
 
 pub fn load_cached_ast(file_path: String, content_hash: u64) -> (bool, AstPool) {
@@ -2071,13 +2174,14 @@ pub fn cdll_cache_key(c_sources: List<String>, target_tag: String) -> (bool, Str
     return (true, hex64(hash_str_64(acc)))
 }
 
-pub fn try_cdll_cache(c_sources: List<String>, target_tag: String, dst_dll_path: String) -> bool {
+pub fn try_cdll_cache(c_sources: List<String>, target_tag: String, dst_dll_path_in: String) -> bool {
     if not cache_enabled() { return false }
     let (ok_k, khex) = cdll_cache_key(c_sources, target_tag)
     if not ok_k { return false }
-    let cache_p = path.join(resolve_cache_dir_raw(), "cdll_{khex}.bin")
+    let cache_p = win_long_path(path.join(resolve_cache_dir_raw(), "cdll_{khex}.bin"))
     let (ok_rb, bytes) = read_file_bytes(cache_p)
     if not ok_rb { return false }
+    let dst_dll_path = win_long_path(dst_dll_path_in)
     ensure_parent_dir_for(dst_dll_path.copy())
     return match write(dst_dll_path, bytes) {
         ok => true,
@@ -2091,7 +2195,7 @@ pub fn store_cdll_cache(c_sources: List<String>, target_tag: String, built_dll_p
     if not ok_k { return false }
     let (ok_rb, bytes) = read_file_bytes(built_dll_path)
     if not ok_rb { return false }
-    let cache_p = path.join(cache_dir(), "cdll_{khex}.bin")
+    let cache_p = win_long_path(path.join(cache_dir(), "cdll_{khex}.bin"))
     return match write(cache_p, bytes) {
         ok => true,
         err(_) => false,

@@ -163,8 +163,8 @@ fn normalize_c_type(raw: String) -> String {
         let inn = normalize_c_type(s[1..s.len()].copy())
         return "{inn}*"
     }
-    // Parse Calx `extern "C" fn(T1, T2) -> R` into C99 `R (*)(T1, T2)`
-    if s.starts_with("extern \"C\" fn(") or s.starts_with("fn(") {
+    // Parse Calx `[unsafe] extern ["C"] fn(T1, T2) -> R` into C99 `R (*)(T1, T2)`
+    if s.starts_with("unsafe extern \"C\" fn(") or s.starts_with("extern \"C\" fn(") or s.starts_with("unsafe extern fn(") or s.starts_with("extern fn(") or s.starts_with("unsafe fn(") or s.starts_with("fn(") {
         let lp = find_substr(s.copy(), String("("))
         if lp >= 0 {
             var depth: i64 = 0
@@ -186,7 +186,19 @@ fn normalize_c_type(raw: String) -> String {
                 } else {
                     for pi in 0usize..parts.len() {
                         if pi > 0 { c_params.push_str(", ") }
-                        c_params.push_str(normalize_c_type(parts[pi].copy()))
+                        var part = parts[pi].copy()
+                        // Strip optional parameter name `name: Type` at top level
+                        var pdepth: i64 = 0
+                        for ci in 0usize..part.len() {
+                            let cb = part.byte_at(ci)
+                            if cb == b'(' { pdepth += 1 }
+                            else if cb == b')' { if pdepth > 0 { pdepth -= 1 } }
+                            else if cb == b':' and pdepth == 0 {
+                                part = trim_ws(part[ci + 1..part.len()].copy())
+                                break
+                            }
+                        }
+                        c_params.push_str(normalize_c_type(part))
                     }
                 }
                 var ret_c = String("void")
