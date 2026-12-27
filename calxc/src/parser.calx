@@ -1,7 +1,7 @@
 // Greenfield recursive-descent + Pratt parser for Calx -> flat AstPool.
 
 import token.{TokKind, Token, lex, tok_text}
-import ast.{AstPool, AttrUse, BinOp, ConstDecl, EnumDecl, Expr, ExprKind, FnDecl, ImportDecl, InterfaceDecl, MatchArm, MatchPat, MatchPatKind, ParamDecl, StmtKind, StructDecl, StructField, TypeAliasDecl, UnOp, add_diag, add_expr, add_pat, add_stmt, expr_incl, expr_set_arg_mut, expr_set_bin_op, expr_set_bool, expr_set_f64, expr_set_incl, expr_set_pat_kind, expr_set_un_op, expr_set_unsafe, make_expr, make_expr_leaf, make_stmt, new_pool, stmt_set_assign_op, stmt_set_incl, stmt_set_mut, stmt_set_par, stmt_set_pat_kind}
+import ast.{AstPool, AttrUse, BinOp, ConstDecl, EnumDecl, Expr, ExprKind, FnDecl, ImportDecl, InterfaceDecl, MatchArm, MatchPat, MatchPatKind, ParamDecl, Stmt, StmtKind, StructDecl, StructField, TypeAliasDecl, UnOp, add_diag, add_expr, add_pat, add_stmt, expr_incl, expr_set_arg_mut, expr_set_bin_op, expr_set_bool, expr_set_f64, expr_set_incl, expr_set_pat_kind, expr_set_un_op, expr_set_unsafe, make_expr, make_expr_leaf, make_stmt, new_pool, stmt_set_assign_op, stmt_set_incl, stmt_set_mut, stmt_set_par, stmt_set_pat_kind}
 
 fn __calxc_empty_str() -> String { return String() }
 fn __calxc_empty_i32_list() -> List<i32> { return [] }
@@ -10,6 +10,17 @@ fn __calxc_empty_attr_list() -> List<AttrUse> { return [] }
 fn __calxc_empty_param_list() -> List<ParamDecl> { return [] }
 fn __calxc_borrow_str(xs: List<String>, idx: usize) -> String { return xs[idx].copy() }
 fn __calxc_borrow_str_val(s: String) -> String { return s.copy() }
+fn __calxc_borrow_expr(xs: List<Expr>, idx: usize) -> Expr { return xs[idx].copy() }
+fn __calxc_borrow_stmt(xs: List<Stmt>, idx: usize) -> Stmt { return xs[idx].copy() }
+fn __calxc_borrow_fn(xs: List<FnDecl>, idx: usize) -> FnDecl { return xs[idx].copy() }
+fn __calxc_borrow_struct(xs: List<StructDecl>, idx: usize) -> StructDecl { return xs[idx].copy() }
+fn __calxc_borrow_enum(xs: List<EnumDecl>, idx: usize) -> EnumDecl { return xs[idx].copy() }
+
+pub fn new_tok_intern() -> List<String> {
+    var out: List<String> = []
+    for _ in 0usize..4096 { out.push(__calxc_empty_str()) }
+    return out
+}
 
 fn tok_text_intern(p: mut Parser, t: Token) -> String {
     if t.len <= 0 { return __calxc_empty_str() }
@@ -22,18 +33,18 @@ fn tok_text_intern(p: mut Parser, t: Token) -> String {
     for k in 0usize..ulen {
         h = (h ^ u64(p.src.byte_at(lo + k))) * 1099511628211u64
     }
-    let idx = usize.wrap(h & 32767u64)
-    if p.pool.tok_intern[idx].len() == ulen {
+    let idx = usize.wrap(h & 4095u64)
+    if p.tok_intern[idx].len() == ulen {
         var eq = true
         for k in 0usize..ulen {
-            if p.pool.tok_intern[idx].byte_at(k) != p.src.byte_at(lo + k) { eq = false; break }
+            if p.tok_intern[idx].byte_at(k) != p.src.byte_at(lo + k) { eq = false; break }
         }
         if eq {
-            return __calxc_borrow_str(p.pool.tok_intern, idx)
+            return __calxc_borrow_str(p.tok_intern, idx)
         }
     }
-    p.pool.tok_intern[idx] = tok_text(p.src, t)
-    return __calxc_borrow_str(p.pool.tok_intern, idx)
+    p.tok_intern[idx] = tok_text(p.src, t)
+    return __calxc_borrow_str(p.tok_intern, idx)
 }
 
 fn tok_span_intern(p: mut Parser, lo: usize, ulen: usize) -> String {
@@ -43,18 +54,18 @@ fn tok_span_intern(p: mut Parser, lo: usize, ulen: usize) -> String {
     for k in 0usize..ulen {
         h = (h ^ u64(p.src.byte_at(lo + k))) * 1099511628211u64
     }
-    let idx = usize.wrap(h & 32767u64)
-    if p.pool.tok_intern[idx].len() == ulen {
+    let idx = usize.wrap(h & 4095u64)
+    if p.tok_intern[idx].len() == ulen {
         var eq = true
         for k in 0usize..ulen {
-            if p.pool.tok_intern[idx].byte_at(k) != p.src.byte_at(lo + k) { eq = false; break }
+            if p.tok_intern[idx].byte_at(k) != p.src.byte_at(lo + k) { eq = false; break }
         }
         if eq {
-            return __calxc_borrow_str(p.pool.tok_intern, idx)
+            return __calxc_borrow_str(p.tok_intern, idx)
         }
     }
-    p.pool.tok_intern[idx] = p.src[lo..lo + ulen].copy()
-    return __calxc_borrow_str(p.pool.tok_intern, idx)
+    p.tok_intern[idx] = p.src[lo..lo + ulen].copy()
+    return __calxc_borrow_str(p.tok_intern, idx)
 }
 
 struct Parser {
@@ -64,6 +75,7 @@ struct Parser {
     gt_pending: i32
     saw_closure: bool
     pool: AstPool
+    tok_intern: List<String>
 }
 
 fn kind_eq(a: TokKind, b: TokKind) -> bool {
@@ -3363,6 +3375,417 @@ pub fn parse_source_append_scratch_src(pool_in: own AstPool, file_path: own Stri
     return parse_source_append_ex(pool_in, file_path, src, sub_mod, is_root, true)
 }
 
+pub fn parse_source_append_scratch_ex(pool_in: own AstPool, file_path: own String, src: own String, sub_mod: String, is_root: bool, tok_intern_in: own List<String>) -> (AstPool, List<String>) {
+    return parse_source_append_impl(pool_in, file_path, src, sub_mod, is_root, true, true, tok_intern_in)
+}
+
+pub fn parse_source_standalone(file_path: own String, src: own String, sub_mod: String) -> AstPool {
+    let (pool, _) = parse_source_append_impl(new_pool(file_path.copy()), file_path, src, sub_mod, false, false, false, [])
+    return pool
+}
+
+pub fn parse_source_standalone_ex(file_path: own String, src: own String, sub_mod: String, tok_intern_in: own List<String>) -> (AstPool, List<String>) {
+    return parse_source_append_impl(new_pool(file_path.copy()), file_path, src, sub_mod, false, false, false, tok_intern_in)
+}
+
+pub fn merge_ast_pool(dst: mut AstPool, src: AstPool) {
+    merge_ast_pool_line_off(mut dst, src, 0)
+}
+
+pub fn merge_ast_pool_line_off(dst: mut AstPool, src: AstPool, line_off: i64) {
+    let eb = i32.wrap(dst.exprs.len())
+    let sb = i32.wrap(dst.stmts.len())
+    let pb = i32.wrap(dst.match_pats.len())
+
+    for i in 0usize..src.match_pats.len() {
+        var mp = src.match_pats[i].copy()
+        if pb != 0 {
+            for j in 0usize..mp.sub_pats.len() {
+                if mp.sub_pats[j] >= 0 { mp.sub_pats[j] += pb }
+            }
+        }
+        dst.match_pats.push(mp)
+    }
+
+    for i in 0usize..src.exprs.len() {
+        var e = __calxc_borrow_expr(src.exprs, i)
+        if line_off > 0 { e.line += line_off }
+        if eb != 0 {
+            if e.lhs >= 0 { e.lhs += eb }
+            if e.rhs >= 0 { e.rhs += eb }
+            if e.third >= 0 { e.third += eb }
+        }
+        if e.args.len() > 0 {
+            let k = e.kind
+            if match k { BlockExpr | LoopExpr | Closure => true, _ => false } {
+                if sb != 0 {
+                    for j in 0usize..e.args.len() {
+                        if e.args[j] >= 0 { e.args[j] += sb }
+                    }
+                }
+            } else if eb != 0 {
+                for j in 0usize..e.args.len() {
+                    if e.args[j] >= 0 { e.args[j] += eb }
+                }
+            }
+        }
+        if pb != 0 and e.int_val > 0 and match e.kind { IfLetExpr => true, _ => false } {
+            e.int_val += i64(pb)
+        }
+        if e.arms.len() > 0 and (eb != 0 or sb != 0 or pb != 0) {
+            for ai in 0usize..e.arms.len() {
+                if pb != 0 {
+                    for pi in 0usize..e.arms[ai].pats.len() {
+                        for si in 0usize..e.arms[ai].pats[pi].sub_pats.len() {
+                            if e.arms[ai].pats[pi].sub_pats[si] >= 0 {
+                                e.arms[ai].pats[pi].sub_pats[si] += pb
+                            }
+                        }
+                    }
+                }
+                if eb != 0 {
+                    if e.arms[ai].guard_expr >= 0 { e.arms[ai].guard_expr += eb }
+                    if e.arms[ai].body_expr >= 0 { e.arms[ai].body_expr += eb }
+                }
+                if sb != 0 {
+                    for bi in 0usize..e.arms[ai].body_stmts.len() {
+                        if e.arms[ai].body_stmts[bi] >= 0 { e.arms[ai].body_stmts[bi] += sb }
+                    }
+                }
+            }
+        }
+        dst.exprs.push(e)
+    }
+
+    for i in 0usize..src.stmts.len() {
+        var s = __calxc_borrow_stmt(src.stmts, i)
+        if line_off > 0 { s.line += line_off }
+        if eb != 0 {
+            if s.target >= 0 { s.target += eb }
+            if s.value >= 0 { s.value += eb }
+            if s.cond >= 0 { s.cond += eb }
+            if s.pool_expr >= 0 { s.pool_expr += eb }
+        }
+        if s.range_lo >= 0 or s.range_hi >= 0 {
+            let sk = s.kind
+            if match sk { ForRange => true, _ => false } {
+                if eb != 0 {
+                    if s.range_lo >= 0 { s.range_lo += eb }
+                    if s.range_hi >= 0 { s.range_hi += eb }
+                }
+            } else if match sk { Let | Var | LetElse | LetTuple | IfLet => true, _ => false } {
+                if pb != 0 and s.range_lo >= 0 { s.range_lo += pb }
+            }
+        }
+        if sb != 0 {
+            for j in 0usize..s.body.len() {
+                if s.body[j] >= 0 { s.body[j] += sb }
+            }
+            for j in 0usize..s.else_body.len() {
+                if s.else_body[j] >= 0 { s.else_body[j] += sb }
+            }
+        }
+        dst.stmts.push(s)
+    }
+
+    for i in 0usize..src.fns.len() {
+        var f = __calxc_borrow_fn(src.fns, i)
+        if line_off > 0 { f.line += line_off }
+        if eb != 0 {
+            for j in 0usize..f.params.len() {
+                if f.params[j].default_expr >= 0 { f.params[j].default_expr += eb }
+            }
+        }
+        if sb != 0 {
+            for j in 0usize..f.body.len() {
+                if f.body[j] >= 0 { f.body[j] += sb }
+            }
+        }
+        dst.fns.push(f)
+    }
+
+    for i in 0usize..src.extern_fns.len() {
+        var ef = __calxc_borrow_fn(src.extern_fns, i)
+        if line_off > 0 { ef.line += line_off }
+        if eb != 0 {
+            for j in 0usize..ef.params.len() {
+                if ef.params[j].default_expr >= 0 { ef.params[j].default_expr += eb }
+            }
+        }
+        if sb != 0 {
+            for j in 0usize..ef.body.len() {
+                if ef.body[j] >= 0 { ef.body[j] += sb }
+            }
+        }
+        dst.extern_fns.push(ef)
+    }
+
+    for i in 0usize..src.interfaces.len() {
+        var iface = src.interfaces[i].copy()
+        if line_off > 0 { iface.line += line_off }
+        if eb != 0 or sb != 0 or line_off > 0 {
+            for mi in 0usize..iface.methods.len() {
+                if line_off > 0 { iface.methods[mi].line += line_off }
+                if eb != 0 {
+                    for j in 0usize..iface.methods[mi].params.len() {
+                        if iface.methods[mi].params[j].default_expr >= 0 {
+                            iface.methods[mi].params[j].default_expr += eb
+                        }
+                    }
+                }
+                if sb != 0 {
+                    for j in 0usize..iface.methods[mi].body.len() {
+                        if iface.methods[mi].body[j] >= 0 {
+                            iface.methods[mi].body[j] += sb
+                        }
+                    }
+                }
+            }
+        }
+        dst.interfaces.push(iface)
+    }
+
+    for i in 0usize..src.structs.len() {
+        var sd = __calxc_borrow_struct(src.structs, i)
+        if line_off > 0 { sd.line += line_off }
+        if eb != 0 {
+            for j in 0usize..sd.fields.len() {
+                if sd.fields[j].default_expr >= 0 { sd.fields[j].default_expr += eb }
+            }
+        }
+        dst.structs.push(sd)
+    }
+
+    for i in 0usize..src.enums.len() {
+        var ed = __calxc_borrow_enum(src.enums, i)
+        if line_off > 0 { ed.line += line_off }
+        dst.enums.push(ed)
+    }
+
+    for i in 0usize..src.consts.len() {
+        var cd = src.consts[i].copy()
+        if line_off > 0 { cd.line += line_off }
+        if eb != 0 and cd.value >= 0 { cd.value += eb }
+        dst.consts.push(cd)
+    }
+
+    for i in 0usize..src.imports.len() {
+        var imp = src.imports[i].copy()
+        if line_off > 0 { imp.line += line_off }
+        dst.imports.push(imp)
+    }
+
+    for i in 0usize..src.type_alias_decls.len() {
+        var tad = src.type_alias_decls[i].copy()
+        if line_off > 0 { tad.line += line_off }
+        dst.type_aliases.insert(tad.name.copy(), tad.rhs.copy())
+        if not tad.mod_name.is_empty() {
+            dst.type_aliases.insert("{tad.mod_name}::{tad.name}", tad.rhs.copy())
+        }
+        dst.type_alias_decls.push(tad)
+    }
+
+    for i in 0usize..src.impl_traits.len() {
+        dst.impl_traits.push(src.impl_traits[i].copy())
+        dst.impl_owners.push(src.impl_owners[i].copy())
+        dst.impl_mods.push(src.impl_mods[i].copy())
+    }
+
+    for i in 0usize..src.diags.len() {
+        var d = src.diags[i].copy()
+        if line_off > 0 { d.line += line_off }
+        dst.diags.push(d)
+    }
+}
+
+pub fn rebase_ast_pool_in_place(src: mut AstPool, eb: i32, sb: i32, pb: i32, line_off: i64) {
+    if eb == 0 and sb == 0 and pb == 0 and line_off == 0 { return }
+    if pb != 0 {
+        for i in 0usize..src.match_pats.len() {
+            for j in 0usize..src.match_pats[i].sub_pats.len() {
+                if src.match_pats[i].sub_pats[j] >= 0 { src.match_pats[i].sub_pats[j] += pb }
+            }
+        }
+    }
+    let ne = src.exprs.len()
+    for i in 0usize..ne {
+        var e = __calxc_borrow_expr(src.exprs, i)
+        if line_off != 0 { e.line += line_off }
+        if eb != 0 {
+            if e.lhs >= 0 { e.lhs += eb }
+            if e.rhs >= 0 { e.rhs += eb }
+            if e.third >= 0 { e.third += eb }
+        }
+        if e.args.len() > 0 {
+            let k = e.kind
+            if match k { BlockExpr | LoopExpr | Closure => true, _ => false } {
+                if sb != 0 {
+                    for j in 0usize..e.args.len() {
+                        if e.args[j] >= 0 { e.args[j] += sb }
+                    }
+                }
+            } else if eb != 0 {
+                for j in 0usize..e.args.len() {
+                    if e.args[j] >= 0 { e.args[j] += eb }
+                }
+            }
+        }
+        if pb != 0 and e.int_val > 0 and match e.kind { IfLetExpr => true, _ => false } {
+            e.int_val += i64(pb)
+        }
+        if e.arms.len() > 0 and (eb != 0 or sb != 0 or pb != 0) {
+            for ai in 0usize..e.arms.len() {
+                if pb != 0 {
+                    for pi in 0usize..e.arms[ai].pats.len() {
+                        for si in 0usize..e.arms[ai].pats[pi].sub_pats.len() {
+                            if e.arms[ai].pats[pi].sub_pats[si] >= 0 {
+                                e.arms[ai].pats[pi].sub_pats[si] += pb
+                            }
+                        }
+                    }
+                }
+                if eb != 0 {
+                    if e.arms[ai].guard_expr >= 0 { e.arms[ai].guard_expr += eb }
+                    if e.arms[ai].body_expr >= 0 { e.arms[ai].body_expr += eb }
+                }
+                if sb != 0 {
+                    for bi in 0usize..e.arms[ai].body_stmts.len() {
+                        if e.arms[ai].body_stmts[bi] >= 0 { e.arms[ai].body_stmts[bi] += sb }
+                    }
+                }
+            }
+        }
+    }
+    let ns = src.stmts.len()
+    for i in 0usize..ns {
+        var s = __calxc_borrow_stmt(src.stmts, i)
+        if line_off != 0 { s.line += line_off }
+        if eb != 0 {
+            if s.target >= 0 { s.target += eb }
+            if s.value >= 0 { s.value += eb }
+            if s.cond >= 0 { s.cond += eb }
+            if s.pool_expr >= 0 { s.pool_expr += eb }
+        }
+        if s.range_lo >= 0 or s.range_hi >= 0 {
+            let sk = s.kind
+            if match sk { ForRange => true, _ => false } {
+                if eb != 0 {
+                    if s.range_lo >= 0 { s.range_lo += eb }
+                    if s.range_hi >= 0 { s.range_hi += eb }
+                }
+            } else if match sk { Let | Var | LetElse | LetTuple | IfLet => true, _ => false } {
+                if pb != 0 and s.range_lo >= 0 { s.range_lo += pb }
+            }
+        }
+        if sb != 0 {
+            for j in 0usize..s.body.len() {
+                if s.body[j] >= 0 { s.body[j] += sb }
+            }
+            for j in 0usize..s.else_body.len() {
+                if s.else_body[j] >= 0 { s.else_body[j] += sb }
+            }
+        }
+    }
+    for i in 0usize..src.fns.len() {
+        var f = __calxc_borrow_fn(src.fns, i)
+        if line_off != 0 { f.line += line_off }
+        if eb != 0 {
+            for j in 0usize..f.params.len() {
+                if f.params[j].default_expr >= 0 { f.params[j].default_expr += eb }
+            }
+        }
+        if sb != 0 {
+            for j in 0usize..f.body.len() {
+                if f.body[j] >= 0 { f.body[j] += sb }
+            }
+        }
+    }
+    for i in 0usize..src.extern_fns.len() {
+        var ef = __calxc_borrow_fn(src.extern_fns, i)
+        if line_off != 0 { ef.line += line_off }
+        if eb != 0 {
+            for j in 0usize..ef.params.len() {
+                if ef.params[j].default_expr >= 0 { ef.params[j].default_expr += eb }
+            }
+        }
+        if sb != 0 {
+            for j in 0usize..ef.body.len() {
+                if ef.body[j] >= 0 { ef.body[j] += sb }
+            }
+        }
+    }
+    for i in 0usize..src.interfaces.len() {
+        if line_off != 0 { src.interfaces[i].line += line_off }
+        for mi in 0usize..src.interfaces[i].methods.len() {
+            if line_off != 0 { src.interfaces[i].methods[mi].line += line_off }
+            if eb != 0 {
+                for j in 0usize..src.interfaces[i].methods[mi].params.len() {
+                    if src.interfaces[i].methods[mi].params[j].default_expr >= 0 {
+                        src.interfaces[i].methods[mi].params[j].default_expr += eb
+                    }
+                }
+            }
+            if sb != 0 {
+                for j in 0usize..src.interfaces[i].methods[mi].body.len() {
+                    if src.interfaces[i].methods[mi].body[j] >= 0 {
+                        src.interfaces[i].methods[mi].body[j] += sb
+                    }
+                }
+            }
+        }
+    }
+    for i in 0usize..src.structs.len() {
+        var sd = __calxc_borrow_struct(src.structs, i)
+        if line_off != 0 { sd.line += line_off }
+        if eb != 0 {
+            for j in 0usize..sd.fields.len() {
+                if sd.fields[j].default_expr >= 0 { sd.fields[j].default_expr += eb }
+            }
+        }
+    }
+    if line_off != 0 {
+        for i in 0usize..src.enums.len() {
+            src.enums[i].line += line_off
+        }
+    }
+    for i in 0usize..src.consts.len() {
+        if line_off != 0 { src.consts[i].line += line_off }
+        if eb != 0 and src.consts[i].value >= 0 { src.consts[i].value += eb }
+    }
+    if line_off != 0 {
+        for i in 0usize..src.imports.len() { src.imports[i].line += line_off }
+        for i in 0usize..src.type_alias_decls.len() { src.type_alias_decls[i].line += line_off }
+        for i in 0usize..src.diags.len() { src.diags[i].line += line_off }
+    }
+}
+
+pub fn append_rebased_ast_pool(dst: mut AstPool, src: AstPool) {
+    for i in 0usize..src.match_pats.len() { dst.match_pats.push(src.match_pats[i].copy()) }
+    for i in 0usize..src.exprs.len() { dst.exprs.push(__calxc_borrow_expr(src.exprs, i)) }
+    for i in 0usize..src.stmts.len() { dst.stmts.push(__calxc_borrow_stmt(src.stmts, i)) }
+    for i in 0usize..src.fns.len() { dst.fns.push(__calxc_borrow_fn(src.fns, i)) }
+    for i in 0usize..src.extern_fns.len() { dst.extern_fns.push(__calxc_borrow_fn(src.extern_fns, i)) }
+    for i in 0usize..src.interfaces.len() { dst.interfaces.push(src.interfaces[i].copy()) }
+    for i in 0usize..src.structs.len() { dst.structs.push(__calxc_borrow_struct(src.structs, i)) }
+    for i in 0usize..src.enums.len() { dst.enums.push(__calxc_borrow_enum(src.enums, i)) }
+    for i in 0usize..src.consts.len() { dst.consts.push(src.consts[i].copy()) }
+    for i in 0usize..src.imports.len() { dst.imports.push(src.imports[i].copy()) }
+    for i in 0usize..src.type_alias_decls.len() {
+        let tad = src.type_alias_decls[i].copy()
+        dst.type_aliases.insert(tad.name.copy(), tad.rhs.copy())
+        if not tad.mod_name.is_empty() {
+            dst.type_aliases.insert("{tad.mod_name}::{tad.name}", tad.rhs.copy())
+        }
+        dst.type_alias_decls.push(tad)
+    }
+    for i in 0usize..src.impl_traits.len() {
+        dst.impl_traits.push(src.impl_traits[i].copy())
+        dst.impl_owners.push(src.impl_owners[i].copy())
+        dst.impl_mods.push(src.impl_mods[i].copy())
+    }
+    for i in 0usize..src.diags.len() { dst.diags.push(src.diags[i].copy()) }
+}
+
 fn record_impl_pair(pool: mut AstPool, trait_nm: own String, base_owner: own String) {
     if not trait_nm.is_empty() and not base_owner.is_empty() {
         pool.impl_traits.push(trait_nm)
@@ -3378,9 +3801,14 @@ fn stamp_impl_mods(pool: mut AstPool, ip_start: usize, shared_mod: String) {
 }
 
 fn parse_source_append_ex(pool_in: own AstPool, file_path: own String, src: own String, sub_mod: String, is_root: bool, src_in_scratch: bool) -> AstPool {
-    if not src_in_scratch { __calxc_scratch_begin() }
+    let (out_pool, _) = parse_source_append_impl(pool_in, file_path, src, sub_mod, is_root, src_in_scratch, true, [])
+    return out_pool
+}
+
+fn parse_source_append_impl(pool_in: own AstPool, file_path: own String, src: own String, sub_mod: String, is_root: bool, src_in_scratch: bool, use_scratch: bool, tok_intern_in: own List<String>) -> (AstPool, List<String>) {
+    if use_scratch and not src_in_scratch { __calxc_scratch_begin() }
     let toks = lex(src)
-    __calxc_scratch_pause()
+    if use_scratch { __calxc_scratch_pause() }
     let fn_start = pool_in.fns.len()
     let st_start = pool_in.structs.len()
     let en_start = pool_in.enums.len()
@@ -3391,10 +3819,11 @@ fn parse_source_append_ex(pool_in: own AstPool, file_path: own String, src: own 
     let ip_start = pool_in.impl_traits.len()
     let old_fp = pool_in.file_path.copy()
     let old_mn = pool_in.module_name.copy()
-    var p = Parser { src: src, toks: toks, pos: 0, gt_pending: 0, saw_closure: false, pool: pool_in }
-    if p.pool.tok_intern.len() == 0 {
-        for _ in 0usize..32768 { p.pool.tok_intern.push(__calxc_empty_str()) }
+    var ti_use = tok_intern_in
+    if ti_use.len() < 4096 {
+        ti_use = new_tok_intern()
     }
+    var p = Parser { src: src, toks: toks, pos: 0, gt_pending: 0, saw_closure: false, pool: pool_in, tok_intern: ti_use }
     p.pool.file_path = file_path
     while not at(p, TokKind.Eof) {
         let item_start = cur(p).start
@@ -3757,6 +4186,6 @@ fn parse_source_append_ex(pool_in: own AstPool, file_path: own String, src: own 
         }
         stamp_impl_mods(mut p.pool, ip_start, shared_mod)
     }
-    __calxc_scratch_end()
-    return p.pool
+    if use_scratch { __calxc_scratch_end() }
+    return (p.pool, p.tok_intern)
 }
