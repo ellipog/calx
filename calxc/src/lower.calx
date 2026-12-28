@@ -38,7 +38,8 @@ import attr.{expand_attributes}
 import cache.{cache_enabled, hash_str_64, load_cached_ast, save_cached_ast}
 import check.{CheckOpts, check_ast, default_check_opts}
 import rt_float.{rt_float_source}
-import ir.{IrBlock, IrFn, IrInst, IrModule, IrOp, IrType, add_jump_table, block_terminated, emit_inst, emit_void, intern_str, new_block_tag, new_fn, new_module}
+import cheader.{c_constant}
+import ir.{CEnumDef, CStructDef, CStructField, IrBlock, IrFn, IrInst, IrModule, IrOp, IrType, add_jump_table, block_terminated, emit_inst, emit_void, intern_str, new_block_tag, new_fn, new_module}
 
 struct LocalVar {
     name: String
@@ -7296,6 +7297,127 @@ fn c_layout_one(lo: mut Lowerer, si: usize, depth: i32) {
     info.size = (info.size + info.align - 1) / info.align * info.align
     lo.c_info_idx[si] = i32.wrap(lo.c_infos.len())
     lo.c_infos.push(info)
+}
+
+fn c_repr_name(attrs: List<AttrUse>, calx_name: String) -> String {
+    for a in attrs {
+        if a.name == "repr" and a.args.len() == 2 and a.args[1].len() > 2 { return a.args[1][1..a.args[1].len() - 1].copy() }
+    }
+    return calx_name.copy()
+}
+
+// A type with the names its `@repr(c)` structs have in C, whose places in the pool go in `refs`.
+fn c_header_type(lo: Lowerer, tn: String, refs: mut List<usize>) -> String {
+    var out = String()
+    var i: usize = 0
+    var quoted = false
+    while i < tn.len() {
+        let b = tn.byte_at(i)
+        let word = (b >= b'a' and b <= b'z') or (b >= b'A' and b <= b'Z') or b == b'_'
+        if b == b'"' { quoted = not quoted }
+        if quoted or not word {
+            out.push(rune(b))
+            i += 1
+            continue
+        }
+        let from = i
+        while i < tn.len() {
+            let w = tn.byte_at(i)
+            let more = (w >= b'a' and w <= b'z') or (w >= b'A' and w <= b'Z') or (w >= b'0' and w <= b'9') or w == b'_' or w == b'.'
+            if more { i += 1; continue }
+            if w == b':' and i + 1 < tn.len() and tn.byte_at(i + 1) == b':' { i += 2; continue }
+            break
+        }
+        let word_s = tn[from..i].copy()
+        if word_s == "extern" or word_s == "unsafe" or word_s == "fn" or word_s == "const" or word_s == "mut" or is_prim_type_name(word_s) or (i < tn.len() and tn.byte_at(i) == b':') {
+            out.push_str(word_s)
+            continue
+        }
+        let full = resolve_alias(lo, word_s.copy())
+        let si = resolve_struct_idx(lo, full)
+        if si >= 0 and c_attr(__calxc_borrow_struct(lo.pool.structs, usize.wrap(si))) != 0 {
+            let sd = __calxc_borrow_struct(lo.pool.structs, usize.wrap(si))
+            refs.push(usize.wrap(si))
+            out.push_str(c_repr_name(sd.attrs, sd.name))
+        } else if full != word_s and si < 0 {
+            out.push_str(c_header_type(lo, full, mut refs))
+        } else {
+            out.push_str(word_s)
+        }
+    }
+    return out
+}
+
+// The `@repr(c)` structs and enums a library's header has: the structs its C functions name, each
+// after those it holds, and every such enum.
+fn collect_c_header(lo: mut Lowerer) {
+    var any_c = false
+    for is_c in lo.mod.export_is_c { if is_c { any_c = true } }
+    if not any_c { return }
+    let saved = lo.cur_mod.copy()
+    var found: List<usize> = []
+    for ei in 0usize..lo.mod.export_names.len() {
+        if not lo.mod.export_is_c[ei] { continue }
+        let fi = usize.wrap(lo.mod.export_fns[ei])
+        if fi < lo.pool.fns.len() { lo.cur_mod = lo.pool.fns[fi].mod_name.copy() }
+        for pi in 0usize..lo.mod.export_param_types[ei].len() {
+            let pt = c_header_type(lo, lo.mod.export_param_types[ei][pi].copy(), mut found)
+            lo.mod.export_param_types[ei][pi] = fresh_main_str(pt)
+        }
+        let rt = c_header_type(lo, lo.mod.export_ret_types[ei].copy(), mut found)
+        lo.mod.export_ret_types[ei] = fresh_main_str(rt)
+    }
+    if lo.has_c_structs {
+        var seen: List<bool> = [false; lo.pool.structs.len()]
+        var order: List<usize> = []
+        var at: usize = 0
+        while at < found.len() {
+            let si = found[at]
+            at += 1
+            if seen[si] { continue }
+            seen[si] = true
+            order.push(si)
+            lo.cur_mod = lo.pool.structs[si].mod_name.copy()
+            for tn in lo.c_infos[usize.wrap(lo.c_info_idx[si])].tns { _ = c_header_type(lo, tn, mut found) }
+        }
+        var placed: List<bool> = [false; lo.pool.structs.len()]
+        for si in order { place_c_struct(mut lo, si, mut placed) }
+    }
+    for i in 0usize..lo.pool.enums.len() {
+        let ed = lo.pool.enums[i].copy()
+        var is_c = false
+        for a in ed.attrs { if a.name == "repr" and a.args.len() > 0 and a.args[0] == "c" { is_c = true } }
+        if not is_c or ed.has_payload or ed.repr_type.is_empty() { continue }
+        let cname = c_repr_name(ed.attrs, ed.name)
+        var consts: List<String> = []
+        var docs: List<String> = []
+        for vi in 0usize..ed.variants.len() {
+            consts.push("{c_constant(cname)}_{c_constant(ed.variants[vi])}")
+            docs.push(if vi < ed.variant_docs.len() { ed.variant_docs[vi].copy() } else { String() })
+        }
+        lo.mod.c_enums.push(CEnumDef { name: cname, repr: ed.repr_type.copy(), doc: ed.doc.copy(), variants: consts, variant_docs: docs, values: ed.variant_vals.copy() })
+    }
+    lo.cur_mod = saved
+}
+
+fn place_c_struct(lo: mut Lowerer, si: usize, placed: mut List<bool>) {
+    if placed[si] { return }
+    placed[si] = true
+    let sd = lo.pool.structs[si].copy()
+    let info = lo.c_infos[usize.wrap(lo.c_info_idx[si])].copy()
+    var fields: List<CStructField> = []
+    for fi in 0usize..sd.fields.len() {
+        var inner = info.tns[fi].copy()
+        while inner.starts_with("[") { inner = c_array_parts(lo, inner).0 }
+        lo.cur_mod = sd.mod_name.copy()
+        let ni = resolve_struct_idx(lo, inner)
+        if ni >= 0 { place_c_struct(mut lo, usize.wrap(ni), mut placed) }
+        lo.cur_mod = sd.mod_name.copy()
+        var refs: List<usize> = []
+        let ct = c_header_type(lo, info.tns[fi].copy(), mut refs)
+        fields.push(CStructField { name: sd.fields[fi].name.copy(), c_type: ct, off: info.offs[fi], doc: sd.fields[fi].doc.copy() })
+    }
+    lo.mod.c_structs.push(CStructDef { name: c_repr_name(sd.attrs, sd.name), is_union: info.is_union, size: info.size, align: info.align, doc: sd.doc.copy(), fields: fields })
 }
 
 // The type with its aliases followed and its module in front, and an array's length as a number.
@@ -45907,6 +46029,10 @@ pub fn lower_program_opts(file_path: String, src: own String, test_mode: bool, o
         lo_emit_v(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.Ret, -1, -1, -1, 0, 0, __calxc_empty_i32_list())
         lo.mod.fns[usize.wrap(mfidx)] = lo.cur_fn.copy()
     }
+
+    __calxc_main_enter()
+    collect_c_header(mut lo)
+    __calxc_main_exit()
 
     if opts.is_lib {
         let b_fidx = get_or_emit_lib_bin_id_fn(mut lo)

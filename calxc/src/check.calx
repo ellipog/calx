@@ -8,6 +8,7 @@ import std.path.{join, parent_dir}
 import std.process.{Command}
 import std.time.{Instant}
 import ast.{AstPool, AttrUse, Diag, EnumDecl, Expr, FnDecl, MatchPat, Stmt, StructDecl, expr_arg_mut, expr_bin_op, expr_bool, expr_pat_kind, expr_un_op, expr_unsafe, stmt_assign_op, stmt_incl, stmt_is_mut, stmt_is_par, stmt_pat_kind}
+import cheader.{c_constant}
 
 pub struct CheckOpts {
     pub is_lib: bool
@@ -4215,41 +4216,150 @@ fn check_c_repr(c: mut Checker, mk: String, name: String, line: i64, attrs: List
     let what = if is_enum { String("enum") } else { String("struct") }
     let art = if is_enum { String("an") } else { String("a") }
     if count_attr(attrs, String("repr")) > 1 {
-        let ln2 = find_attr_line_c(c, mk, line, String("repr"), 2)
-        emit(mut c, ln2, 1, "`@repr` is already on `{name}`")
+        let ln2 = find_attr_line_c(c, mk.copy(), line, String("repr"), 2)
+        emit_in_mod(mut c, mk.copy(), ln2, 1, "`@repr` is already on `{name}`")
     }
     for ai in 0usize..attrs.len() {
         if attrs[ai].name != "repr" { continue }
         let rargs = attrs[ai].args.copy()
         if is_enum and rargs.len() > 0 and rargs[0] == "c_union" {
-            emit(mut c, ln, 1, "`@repr(c_union)` is for a struct, whose fields then share their bytes as a C union's do")
+            emit_in_mod(mut c, mk.copy(), ln, 1, "`@repr(c_union)` is for a struct, whose fields then share their bytes as a C union's do")
             return
         }
         let (cname, quoted) = if rargs.len() == 2 { unquote_str_arg(rargs[1].copy()) } else { (name.copy(), true) }
         if rargs.len() == 0 or rargs.len() > 2 or not quoted or (rargs[0] != "c" and rargs[0] != "c_union") {
-            emit(mut c, ln, 1, "`@repr` takes `c`, and then the {what}'s name in C if it isn't its own, such as `@repr(c)` or `@repr(c, \"app_config\")`")
+            emit_in_mod(mut c, mk.copy(), ln, 1, "`@repr` takes `c`, and then the {what}'s name in C if it isn't its own, such as `@repr(c)` or `@repr(c, \"app_config\")`")
             return
         }
         if generic {
             let why = if is_enum { "an `@repr(c)` enum can't be generic, since C has one set of numbers for it" } else { "an `@repr(c)` struct can't be generic, since C has one layout for it" }
-            emit(mut c, ln, 1, String(why))
+            emit_in_mod(mut c, mk.copy(), ln, 1, String(why))
             return
         }
         if is_enum and enum_repr.is_empty() {
-            emit(mut c, ln, 1, "an `@repr(c)` enum needs a representation, so that C and Calx agree on its width, such as `enum {name}: u32`")
+            emit_in_mod(mut c, mk.copy(), ln, 1, "an `@repr(c)` enum needs a representation, so that C and Calx agree on its width, such as `enum {name}: u32`")
             return
         }
         let at = if rargs.len() == 2 { ln } else { line }
         let low = cname.to_lower_root()
         if not is_valid_c_ident(cname.copy()) {
-            emit(mut c, at, 1, "`{cname}` isn't a name C can call {art} {what}: it's letters, digits and `_`, and doesn't start with a digit")
+            emit_in_mod(mut c, mk.copy(), at, 1, "`{cname}` isn't a name C can call {art} {what}: it's letters, digits and `_`, and doesn't start with a digit")
         } else if cname.starts_with("cx_") or cname.starts_with("calx_") or (is_enum and (low.starts_with("cx_") or low.starts_with("calx_") or cname.starts_with("Calx") or cname.starts_with("Cx"))) {
-            emit(mut c, at, 1, "names that start with `cx_` or `calx_` are the runtime's, so {art} {what} can't be `{cname}` in C")
+            emit_in_mod(mut c, mk.copy(), at, 1, "names that start with `cx_` or `calx_` are the runtime's, so {art} {what} can't be `{cname}` in C")
         } else {
             let word = c_name_word(cname.copy())
-            if not word.is_empty() { emit(mut c, at, 1, "`{cname}`{word} can't call {art} {what} by it") }
+            if not word.is_empty() { emit_in_mod(mut c, mk.copy(), at, 1, "`{cname}`{word} can't call {art} {what} by it") }
         }
         return
+    }
+}
+
+fn c_header_name(attrs: List<AttrUse>, calx_name: String) -> String {
+    for a in attrs {
+        if a.name == "repr" and a.args.len() == 2 { return unquote_str_arg(a.args[1].copy()).0 }
+    }
+    return calx_name.copy()
+}
+
+fn find_variant_line_c(c: Checker, mk: String, enum_line: i64, variant: String) -> i64 {
+    let lines = chk_read_src_lines(c, mk)
+    var li = if enum_line > 0 { usize.wrap(enum_line) } else { 0usize }
+    while li < lines.len() {
+        let tr = trim_s(lines[li].copy())
+        if tr == variant or tr.starts_with("{variant} ") or tr.starts_with("{variant},") { return i64.wrap(li + 1) }
+        if tr.starts_with("\}") { break }
+        li += 1
+    }
+    return enum_line
+}
+
+// Each name a library's header defines has to be the only one: C would take a second for the
+// first, or not compile. Its structs are those the exported functions name, and those they name.
+fn check_c_header_names(pool: AstPool, t: CheckTables, c: mut Checker) {
+    var functions = Set<String>()
+    var types = Set<String>()
+    var constants = Set<String>()
+    var found: List<usize> = []
+    let saved = c.cur_mod.copy()
+    for i in 0usize..pool.fns.len() {
+        let fd = __calxc_borrow_fn(pool.fns, i)
+        if fd.attrs.len() == 0 or not has_attr(fd.attrs, String("export_c")) { continue }
+        var cname = fd.name.copy()
+        for a in fd.attrs {
+            if a.name == "export_c" and a.args.len() > 0 {
+                let (s, quoted) = unquote_str_arg(a.args[0].copy())
+                if quoted { cname = s }
+            }
+        }
+        functions.insert(cname)
+        c.cur_mod = decl_mod_key(fd.mod_name, fd.mod_path)
+        for p in fd.params { c_structs_named(pool, t, c, p.type_name, mut found) }
+        c_structs_named(pool, t, c, fd.ret_type, mut found)
+    }
+    var at: usize = 0
+    while functions.len() > 0 and at < found.len() {
+        let sd = __calxc_borrow_struct(pool.structs, found[at])
+        at += 1
+        let mk = decl_mod_key(sd.mod_name, sd.mod_path)
+        c.cur_mod = mk.copy()
+        for f in sd.fields { c_structs_named(pool, t, c, f.type_name, mut found) }
+        let n = c_header_name(sd.attrs, sd.name)
+        if types.contains(n) {
+            emit_in_mod(mut c, mk, sd.line, 1, "the header would have two structs named `{n}`; give one another name, as in `@repr(c, \"name\")`")
+            continue
+        }
+        if functions.contains(n) {
+            emit_in_mod(mut c, mk, sd.line, 1, "the header would have a struct and a function named `{n}`; give one another name")
+        }
+        types.insert(n)
+    }
+    c.cur_mod = saved
+    if functions.len() == 0 { return }
+    for i in 0usize..pool.enums.len() {
+        let ed = __calxc_borrow_enum(pool.enums, i)
+        if ed.attrs.len() == 0 or c_repr_kind(ed.attrs) != 1 or ed.has_payload or ed.repr_type.is_empty() { continue }
+        let mk = decl_mod_key(ed.mod_name, ed.mod_path)
+        let n = c_header_name(ed.attrs, ed.name)
+        if not c_name_word(n.copy()).is_empty() or n.starts_with("Calx") { continue }
+        if types.contains(n) {
+            emit_in_mod(mut c, mk, ed.line, 1, "the header would have two types named `{n}`; give one another name, as in `@repr(c, \"name\")`")
+            continue
+        }
+        if functions.contains(n) {
+            emit_in_mod(mut c, mk, ed.line, 1, "the header would have an enum and a function named `{n}`; give one another name")
+            continue
+        }
+        if constants.contains(n) {
+            emit_in_mod(mut c, mk, ed.line, 1, "the header would have two things named `{n}`; give one another name")
+            continue
+        }
+        types.insert(n.copy())
+        for v in ed.variants {
+            let full = "{c_constant(n)}_{c_constant(v)}"
+            if not is_valid_c_ident(full.copy()) {
+                let vl = find_variant_line_c(c, mk.copy(), ed.line, v)
+                emit_in_mod(mut c, mk.copy(), vl, 1, "a variant of an `@repr(c)` enum is a constant in C, so its name has only `a` to `z`, digits and `_`")
+            } else if is_c_limit(full.copy()) {
+                let vl = find_variant_line_c(c, mk.copy(), ed.line, v)
+                emit_in_mod(mut c, mk.copy(), vl, 1, "`{full}` is a constant of C's own; give the enum another name in C, as in `@repr(c, \"name\")`")
+            } else if constants.contains(full) or functions.contains(full) or types.contains(full) {
+                let vl = find_variant_line_c(c, mk.copy(), ed.line, v)
+                emit_in_mod(mut c, mk.copy(), vl, 1, "the header would have two things named `{full}`; give one another name")
+            } else {
+                constants.insert(full)
+            }
+        }
+    }
+}
+
+fn c_structs_named(pool: AstPool, t: CheckTables, c: Checker, ty: String, found: mut List<usize>) {
+    if ty.is_empty() or is_prim_copy_type(ty) { return }
+    var names: List<String> = []
+    collect_all_type_names(resolve_alias(pool, t, c, ty.copy(), 0), mut names)
+    for n in names {
+        let idx = lookup_struct_idx(t, c, resolve_alias(pool, t, c, n.copy(), 0))
+        if idx < 0 or c_repr_kind(__calxc_borrow_struct(pool.structs, usize.wrap(idx)).attrs) == 0 { continue }
+        if not found.contains(usize.wrap(idx)) { found.push(usize.wrap(idx)) }
     }
 }
 
@@ -4257,7 +4367,7 @@ fn check_c_repr(c: mut Checker, mk: String, name: String, line: i64, attrs: List
 fn check_c_repr_fields(pool: AstPool, t: CheckTables, c: mut Checker, sd: StructDecl, mk: String) {
     let is_union = c_repr_kind(sd.attrs) == 2
     if sd.fields.len() == 0 {
-        emit(mut c, sd.line, 1, "an `@repr(c)` struct needs a field, since C has no empty structs")
+        emit_in_mod(mut c, mk.copy(), sd.line, 1, "an `@repr(c)` struct needs a field, since C has no empty structs")
     }
     if sd.type_params.len() > 0 { return }
     let saved = c.cur_mod.copy()
@@ -4266,7 +4376,7 @@ fn check_c_repr_fields(pool: AstPool, t: CheckTables, c: mut Checker, sd: Struct
         let fld = sd.fields[fi].copy()
         if fld.type_name.starts_with("[") and trim_s(fld.type_name[1..fld.type_name.len()].copy()).starts_with("*") {
             let pln = find_field_line_c(c, mk.copy(), sd.line, fld.name.copy())
-            emit(mut c, pln, 1, "a pointer can only be the type of a variable, a field of a struct, or a parameter or return type of an `unsafe` or C function")
+            emit_in_mod(mut c, mk.copy(), pln, 1, "a pointer can only be the type of a variable, a field of a struct, or a parameter or return type of an `unsafe` or C function")
             continue
         }
         let has_default = is_union and (fld.default_expr >= 0 or not fld.default_text.is_empty())
@@ -4274,7 +4384,7 @@ fn check_c_repr_fields(pool: AstPool, t: CheckTables, c: mut Checker, sd: Struct
         if not has_default and known { continue }
         let fln = find_field_line_c(c, mk.copy(), sd.line, fld.name.copy())
         if has_default {
-            emit(mut c, fln, 1, "a union's field can't have a default, since a union holds one field at a time")
+            emit_in_mod(mut c, mk.copy(), fln, 1, "a union's field can't have a default, since a union holds one field at a time")
         }
         if known { continue }
         let ft = resolve_alias(pool, t, c, fld.type_name.copy(), 0)
@@ -4285,7 +4395,7 @@ fn check_c_repr_fields(pool: AstPool, t: CheckTables, c: mut Checker, sd: Struct
         } else if lookup_struct_idx(t, c, ft.copy()) >= 0 {
             help = "; mark `{ft}` `@repr(c)` too"
         }
-        emit(mut c, fln, 1, "C has no `{fld.type_name}`, so a field of an `@repr(c)` struct can't be one: it's an integer, a float, a `bool`, a pointer, an `extern \"C\" fn`, another `@repr(c)` struct or an array of one of those{help}")
+        emit_in_mod(mut c, mk.copy(), fln, 1, "C has no `{fld.type_name}`, so a field of an `@repr(c)` struct can't be one: it's an integer, a float, a `bool`, a pointer, an `extern \"C\" fn`, another `@repr(c)` struct or an array of one of those{help}")
     }
     c.cur_mod = saved
 }
@@ -5936,6 +6046,7 @@ fn check_fn_decls_and_build_kind(pool: AstPool, t: CheckTables, c: mut Checker, 
             }
         }
     }
+    if export_c_count > 0 { check_c_header_names(pool, t, mut c) }
     if c.opts.is_lib and export_count == 0 {
         emit(mut c, 1, 1, "a library exports at least one function: mark it `@export`")
     }
