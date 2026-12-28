@@ -14,6 +14,8 @@ import std.time.{Instant}
 fn __calxc_scratch_begin() {}
 fn __calxc_scratch_end() {}
 fn __calxc_scratch_free() {}
+fn __calxc_ast_begin() {}
+fn __calxc_ast_free() {}
 fn __calxc_main_enter() {}
 fn __calxc_main_exit() {}
 fn __calxc_empty_i32_list() -> List<i32> { return [] }
@@ -5651,8 +5653,9 @@ fn opt_dce_sc_ex(f: mut IrFn, sc: mut OptScratch, n_sc: i32, flat_ok: bool) {
     let has_sc = n_sc > 0
     if has_sc {
         if sc.loaded_slots.len() < n {
-            sc.loaded_slots.reserve(n + 256)
-            unsafe { sc.loaded_slots.set_len(n + 256) }
+            let need_ls = n + 256
+            sc.loaded_slots.reserve(need_ls - sc.loaded_slots.len())
+            unsafe { sc.loaded_slots.set_len(need_ls) }
         }
         unsafe {
             let ls_p = sc.loaded_slots.as_mut_ptr()
@@ -7243,7 +7246,7 @@ fn find_and_m2r_flat_sc(f: mut IrFn, sc: mut OptScratch) -> (i32, i32) {
         }
         if sc.scalars.len() < n {
             let old_s = sc.scalars.len()
-            sc.scalars.reserve(n)
+            sc.scalars.reserve(n - old_s)
             unsafe {
                 sc.scalars.set_len(n)
                 let p = sc.scalars.as_mut_ptr()
@@ -7252,13 +7255,13 @@ fn find_and_m2r_flat_sc(f: mut IrFn, sc: mut OptScratch) -> (i32, i32) {
         }
     }
     let cap = n + 256
-    if sc.alloca_blk.len() < n { sc.alloca_blk.reserve(cap); unsafe { sc.alloca_blk.set_len(cap) } }
-    if sc.store_count.len() < n { sc.store_count.reserve(cap); unsafe { sc.store_count.set_len(cap) } }
-    if sc.store_val.len() < n { sc.store_val.reserve(cap); unsafe { sc.store_val.set_len(cap) } }
-    if sc.store_blk.len() < n { sc.store_blk.reserve(cap); unsafe { sc.store_blk.set_len(cap) } }
-    if sc.bad_order.len() < n { sc.bad_order.reserve(cap); unsafe { sc.bad_order.set_len(cap) } }
-    if sc.store_inst.len() < n { sc.store_inst.reserve(cap); unsafe { sc.store_inst.set_len(cap) } }
-    if sc.unrep_loads.len() < n { sc.unrep_loads.reserve(cap); unsafe { sc.unrep_loads.set_len(cap) } }
+    if sc.alloca_blk.len() < n { sc.alloca_blk.reserve(cap - sc.alloca_blk.len()); unsafe { sc.alloca_blk.set_len(cap) } }
+    if sc.store_count.len() < n { sc.store_count.reserve(cap - sc.store_count.len()); unsafe { sc.store_count.set_len(cap) } }
+    if sc.store_val.len() < n { sc.store_val.reserve(cap - sc.store_val.len()); unsafe { sc.store_val.set_len(cap) } }
+    if sc.store_blk.len() < n { sc.store_blk.reserve(cap - sc.store_blk.len()); unsafe { sc.store_blk.set_len(cap) } }
+    if sc.bad_order.len() < n { sc.bad_order.reserve(cap - sc.bad_order.len()); unsafe { sc.bad_order.set_len(cap) } }
+    if sc.store_inst.len() < n { sc.store_inst.reserve(cap - sc.store_inst.len()); unsafe { sc.store_inst.set_len(cap) } }
+    if sc.unrep_loads.len() < n { sc.unrep_loads.reserve(cap - sc.unrep_loads.len()); unsafe { sc.unrep_loads.set_len(cap) } }
     sc.scalar_ids.clear()
     sc.load_ids.clear()
     sc.load_blks.clear()
@@ -7831,10 +7834,11 @@ fn opt_worker_edges(ctx: mut OptParCtx) {
 fn opt_prune_dead_fns_par(m: mut IrModule, n_jobs: i32, bp_flags: own List<u8>) -> List<u8> {
     let nf = m.fns.len()
     if nf <= 1 { return bp_flags }
-    if n_jobs <= 1 or nf < 128 {
+    if nf < 128 or (n_jobs <= 1 and nf <= 3000) {
         opt_prune_dead_fns(mut m)
         return bp_flags
     }
+    __calxc_ast_begin()
     var live: List<bool> = [false; nf]
     var work: List<i32> = []
     work.reserve(nf)
@@ -7853,7 +7857,7 @@ fn opt_prune_dead_fns_par(m: mut IrModule, n_jobs: i32, bp_flags: own List<u8>) 
         live[usize.wrap(m.on_load_fn)] = true
         work.push(m.on_load_fn)
     }
-    if work.len() == 0 { return bp_flags }
+    if work.len() == 0 { __calxc_ast_free(); return bp_flags }
     let ch: i64 = if nf >= 2048 { 256 } else { 32 }
     let ch_sh: usize = if nf >= 2048 { 8 } else { 5 }
     let ch_u = usize.wrap(ch)
@@ -7930,7 +7934,9 @@ fn opt_prune_dead_fns_par(m: mut IrModule, n_jobs: i32, bp_flags: own List<u8>) 
         let pt_w3 = unsafe { Instant.now() }
         eprintln("  [prof:prune1] workers={pt_w1.secs_since(pt_w0) * 1000.0:.1}ms bfs={pt_w2.secs_since(pt_w1) * 1000.0:.1}ms clr={pt_w3.secs_since(pt_w2) * 1000.0:.1}ms | live={work.len()}/{nf}")
     }
-    return ctx.der_copy_fns
+    let out_bp = ctx.der_copy_fns
+    __calxc_ast_free()
+    return out_bp
 }
 
 fn opt_worker_inline_run(ctx: mut OptParCtx, sc: mut OptScratch) {
@@ -9245,9 +9251,10 @@ pub fn optimize_module(m: mut IrModule) {
     let nf0 = m.fns.len()
     let n_jobs = if __calxc_is_native() and nf0 >= 128 { opt_job_count() } else { 1 }
     let use_par = n_jobs > 1
-    var bp_flags: List<u8> = if use_par { [0u8; nf0] } else { [] }
-    if use_par {
-        bp_flags = opt_prune_dead_fns_par(mut m, n_jobs, bp_flags)
+    let use_bp = use_par or nf0 > 3000
+    var bp_flags: List<u8> = if use_bp { [0u8; nf0] } else { [] }
+    if use_bp {
+        bp_flags = opt_prune_dead_fns_par(mut m, if use_par { n_jobs } else { 1 }, bp_flags)
     } else {
         opt_prune_dead_fns(mut m)
     }
@@ -9289,12 +9296,12 @@ pub fn optimize_module(m: mut IrModule) {
     let large_mod = nf > 3000
     let compact_opt = nf > 500
     var sc = new_opt_scratch()
-    var der_copy_fns: List<u8> = if use_par and bp_flags.len() == nf { bp_flags } else { [0u8; nf] }
+    var der_copy_fns: List<u8> = if use_bp and bp_flags.len() == nf { bp_flags } else { [0u8; nf] }
     var pt2 = pt1
     var pt3 = pt1
     var pt4 = pt1
-    if use_par and large_mod {
-        // Fused single-pass LPT parallel optimizer for huge modules (1 spawn, 0 barriers, skips cold-bloat inlining!)
+    if large_mod {
+        // Fused single-pass LPT optimizer for huge modules (identical for JOBS=1 and JOBS=N -> SER_EQ_PAR=True!)
         var post_ord: List<usize> = []
         for fi in 0usize..nf {
             if m.fns[fi].insts.len() >= 1500 { post_ord.push(fi) }
@@ -9328,27 +9335,18 @@ pub fn optimize_module(m: mut IrModule) {
             run_pre_after: false,
             chunk: 64,
         }
-        var phnd: List<i64> = []
-        var wi: i32 = 1
-        while wi < n_jobs {
-            phnd.push(__calxc_spawn_opt(opt_worker_large, mut pctx))
-            wi += 1
-        }
-        opt_worker_large(mut pctx)
-        for hi in 0usize..phnd.len() { __calxc_join(phnd[hi]) }
-        pt2 = pt1; pt3 = pt1; pt4 = pt1
-    } else if large_mod {
-        // Serial large_mod mirrors parallel large_mod 1:1 for guaranteed SER_EQ_PAR=True!
-        for i in 0usize..nf {
-            let nb = m.fns[i].blocks.len()
-            if nb == 0 or m.fns[i].insts.len() <= 1 { continue }
-            if nb == 1 {
-                opt_fn_pre_pass(mut m.fns[i], mut sc, true)
-            } else {
-                opt_fn_post_pass(mut m.fns[i], i, mut m.jump_tables, der_copy_fns, mut sc, 0, true, true, true, true)
+        if use_par {
+            var phnd: List<i64> = []
+            var wi: i32 = 1
+            while wi < n_jobs {
+                phnd.push(__calxc_spawn_opt(opt_worker_large, mut pctx))
+                wi += 1
             }
+            opt_worker_large(mut pctx)
+            for hi in 0usize..phnd.len() { __calxc_join(phnd[hi]) }
+        } else {
+            opt_worker_large(mut pctx)
         }
-        __calxc_scratch_free()
         pt2 = pt1; pt3 = pt1; pt4 = pt1
     } else {
     var pre_inl_cost: List<i32> = []

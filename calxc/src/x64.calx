@@ -160,7 +160,7 @@ const DATA_LIB_OUT_LEN: i64 = 1016
 const DATA_UNIT_PAIRS: i64 = 1024      // 256 * 16B = 4096B static immutable unit-enum {tag:i64, 0} pairs (0B on disk!)
 const DATA_LIB_OUT_LOCK: i64 = 5120    // spinlock guarding DATA_LIB_OUT_BUF / DATA_LIB_OUT_LEN
 const DATA_F64_POOL: i64 = 5128        // 30 * 8B hot f64/imm64 constants (0B on disk!)
-const DATA_ISO_TLS_CACHE: i64 = 5376   // cached Win32 TLS index + 1 for __calx_iso_tls_get fast path
+const DATA_ISO_TLS_CACHE: i64 = 5376   // cached single-threaded local IsoTls* (0B on disk!)
 const DATA_TOTAL_SIZE: i64 = 5384
 
 // Built-in native micro-runtime helper indices
@@ -547,6 +547,7 @@ struct Asm {
     mt_noop_fn: i32
     caller_loc_fn: i32
     str_byte_at_loc_fn: i32
+    fast_iso_tls: bool
     compact_imm: bool
     touched_rsp: bool
     ol_pts: List<i32>
@@ -642,6 +643,7 @@ fn bind_label(a: mut Asm, id: i32) {
     a.labels[usize.wrap(id)] = here(a)
     a.last_rbp_end = -1
     a.last_mov_end = -1
+    a.last_flags_end = -1
 }
 
 fn shift_for_pos(pos: i64, del_op_offs: List<i64>, del_cum: List<i64>) -> i64 {
@@ -760,7 +762,7 @@ fn compact_buf_rel8(
 
 // Fast 1-copy 2-pass monotonic rel8 branch compaction + 0-byte fallthrough jmp removal + local label resolution!
 // Computes 2-pass cascading shrinks via dry-run offset arithmetic (0 extra byte copies!), then performs ONE compaction pass.
-fn resolve_fn_local_labels(a: mut Asm, _fn_start: i64, fix_start: usize, fnfix_start: usize, rtfix_start: usize, compact_align: bool, large_x64: bool, rec_ol_fn: bool, ol_pt_start: usize, es: mut EmitScratch) {
+fn resolve_fn_local_labels(a: mut Asm, _fn_start: i64, fix_start: usize, fnfix_start: usize, rtfix_start: usize, compact_align: bool, large_x64: bool, force_fp: bool, rec_ol_fn: bool, ol_pt_start: usize, es: mut EmitScratch) {
     let n_lfix = a.lfix_offs.len()
     if n_lfix == 0 {
         if a.jt_fix_offs.len() > 0 {
@@ -787,9 +789,10 @@ fn resolve_fn_local_labels(a: mut Asm, _fn_start: i64, fix_start: usize, fnfix_s
         if a.labels.len() > 0 { a.labels.clear() }
         a.last_rbp_end = -1
         a.last_mov_end = -1
+        a.last_flags_end = -1
         return
     }
-    if false and not compact_align {
+    if force_fp {
         resolve_local_labels(mut a)
         return
     }
@@ -1414,6 +1417,72 @@ fn store8(a: mut Asm, base: i32, disp: i64, src: i32) {
     }
 }
 
+// movzx dst32, word [base + disp] (zero-extends to 64-bit)
+fn load16_z(a: mut Asm, dst: i32, base: i32, disp: i64) {
+    if dst >= 8 or base >= 8 { emit8(mut a, rex(0, dst, 0, base)) }
+    emit8(mut a, 0x0F); emit8(mut a, 0xB7)
+    if disp == 0 and (base & 7) != 5 {
+        emit8(mut a, modrm(0, dst, base))
+        if (base & 7) == 4 { emit8(mut a, 0x24) }
+    } else if disp >= -128 and disp <= 127 {
+        emit8(mut a, modrm(1, dst, base))
+        if (base & 7) == 4 { emit8(mut a, 0x24) }
+        emit8(mut a, disp)
+    } else {
+        emit8(mut a, modrm(2, dst, base))
+        if (base & 7) == 4 { emit8(mut a, 0x24) }
+        emit32(mut a, disp)
+    }
+}
+
+// mov word [base + disp], src16
+fn store16(a: mut Asm, base: i32, disp: i64, src: i32) {
+    emit8(mut a, 0x66)
+    if src >= 8 or base >= 8 { emit8(mut a, rex(0, src, 0, base)) }
+    emit8(mut a, 0x89)
+    if disp == 0 and (base & 7) != 5 {
+        emit8(mut a, modrm(0, src, base))
+        if (base & 7) == 4 { emit8(mut a, 0x24) }
+    } else if disp >= -128 and disp <= 127 {
+        emit8(mut a, modrm(1, src, base))
+        if (base & 7) == 4 { emit8(mut a, 0x24) }
+        emit8(mut a, disp)
+    } else {
+        emit8(mut a, modrm(2, src, base))
+        if (base & 7) == 4 { emit8(mut a, 0x24) }
+        emit32(mut a, disp)
+    }
+}
+
+// mov word [base + idx*2], src16 (idx != RSP/R12)
+fn store16_idx2(a: mut Asm, base: i32, idx: i32, src: i32) {
+    emit8(mut a, 0x66)
+    if src >= 8 or idx >= 8 or base >= 8 { emit8(mut a, rex(0, src, idx, base)) }
+    emit8(mut a, 0x89)
+    if (base & 7) == 5 {
+        emit8(mut a, modrm(1, src, 4))
+        emit8(mut a, i64(0x40 | ((idx & 7) << 3) | (base & 7)))
+        emit8(mut a, 0)
+    } else {
+        emit8(mut a, modrm(0, src, 4))
+        emit8(mut a, i64(0x40 | ((idx & 7) << 3) | (base & 7)))
+    }
+}
+
+// movzx dst32, word [base + idx*2] (idx != RSP/R12)
+fn load16_z_idx2(a: mut Asm, dst: i32, base: i32, idx: i32) {
+    if dst >= 8 or idx >= 8 or base >= 8 { emit8(mut a, rex(0, dst, idx, base)) }
+    emit8(mut a, 0x0F); emit8(mut a, 0xB7)
+    if (base & 7) == 5 {
+        emit8(mut a, modrm(1, dst, 4))
+        emit8(mut a, i64(0x40 | ((idx & 7) << 3) | (base & 7)))
+        emit8(mut a, 0)
+    } else {
+        emit8(mut a, modrm(0, dst, 4))
+        emit8(mut a, i64(0x40 | ((idx & 7) << 3) | (base & 7)))
+    }
+}
+
 // movzx dst32, byte [base + idx] (zero-extends to 64-bit, omits REX when all regs < 8!)
 fn load_u8_idx(a: mut Asm, dst: i32, base: i32, idx: i32) {
     if dst >= 8 or idx >= 8 or base >= 8 { emit8(mut a, rex(0, dst, idx, base)) }
@@ -1606,6 +1675,163 @@ fn cmovle_rr(a: mut Asm, dst: i32, src: i32) {
     emit8(mut a, 0x0F)
     emit8(mut a, 0x4E)
     emit8(mut a, modrm(3, dst, src))
+}
+fn cmove_rr(a: mut Asm, dst: i32, src: i32) {
+    emit8(mut a, rex(1, dst, 0, src))
+    emit8(mut a, 0x0F)
+    emit8(mut a, 0x44)
+    emit8(mut a, modrm(3, dst, src))
+}
+fn cmovne_rr(a: mut Asm, dst: i32, src: i32) {
+    emit8(mut a, rex(1, dst, 0, src))
+    emit8(mut a, 0x0F)
+    emit8(mut a, 0x45)
+    emit8(mut a, modrm(3, dst, src))
+}
+fn setg_r8(a: mut Asm, dst: i32) {
+    if dst >= 4 { emit8(mut a, rex(0, 0, 0, dst)) }
+    emit8(mut a, 0x0F); emit8(mut a, 0x9F); emit8(mut a, modrm(3, 0, dst))
+}
+fn test_ri32(a: mut Asm, reg: i32, imm: i64) {
+    if reg >= 8 { emit8(mut a, rex(0, 0, 0, reg)) }
+    if reg == RAX { emit8(mut a, 0xA9); emit32(mut a, imm) }
+    else { emit8(mut a, 0xF7); emit8(mut a, modrm(3, 0, reg)); emit32(mut a, imm) }
+}
+fn alu_rm64_sib0(a: mut Asm, opc: i64, reg: i32, base: i32, idx: i32) {
+    var b = base
+    var ix = idx
+    if (b & 7) == 5 or (ix & 7) == 4 { let t = b; b = ix; ix = t }
+    emit8(mut a, rex(1, reg, ix, b))
+    emit8(mut a, opc)
+    if (b & 7) == 5 {
+        emit8(mut a, modrm(1, reg, 4))
+        emit8(mut a, i64(((ix & 7) << 3) | (b & 7)))
+        emit8(mut a, 0)
+    } else {
+        emit8(mut a, modrm(0, reg, 4))
+        emit8(mut a, i64(((ix & 7) << 3) | (b & 7)))
+    }
+}
+// 8-bit alu r8, byte [base + disp] (opc=0x2A SUB, 0x3A CMP)
+fn alu_rm8(a: mut Asm, opc: i64, reg: i32, base: i32, disp: i64) {
+    if reg >= 4 or base >= 8 { emit8(mut a, rex(0, reg, 0, base)) }
+    emit8(mut a, opc)
+    if disp == 0 and (base & 7) != 5 {
+        emit8(mut a, modrm(0, reg, base))
+        if (base & 7) == 4 { emit8(mut a, 0x24) }
+    } else if disp >= -128 and disp <= 127 {
+        emit8(mut a, modrm(1, reg, base))
+        if (base & 7) == 4 { emit8(mut a, 0x24) }
+        emit8(mut a, disp)
+    } else {
+        emit8(mut a, modrm(2, reg, base))
+        if (base & 7) == 4 { emit8(mut a, 0x24) }
+        emit32(mut a, disp)
+    }
+}
+// vpmovzxbq ymm(dst), dword [base + disp]
+fn vpmovzxbq_y_mem(a: mut Asm, dst: i32, base: i32, disp: i64) {
+    vex3(mut a, dst, 0, base, 2, 0, 0, 1, 1)
+    emit8(mut a, 0x32)
+    if disp == 0 and (base & 7) != 5 {
+        emit8(mut a, modrm(0, dst, base))
+        if (base & 7) == 4 { emit8(mut a, 0x24) }
+    } else if disp >= -128 and disp <= 127 {
+        emit8(mut a, modrm(1, dst, base))
+        if (base & 7) == 4 { emit8(mut a, 0x24) }
+        emit8(mut a, disp)
+    } else {
+        emit8(mut a, modrm(2, dst, base))
+        if (base & 7) == 4 { emit8(mut a, 0x24) }
+        emit32(mut a, disp)
+    }
+}
+fn vpor_yyy(a: mut Asm, dst: i32, s1: i32, s2: i32) {
+    vex3(mut a, dst, 0, s2, 1, 0, s1, 1, 1); emit8(mut a, 0xEB); emit8(mut a, modrm(3, dst, s2))
+}
+fn vpor_xxx(a: mut Asm, dst: i32, s1: i32, s2: i32) {
+    vex3(mut a, dst, 0, s2, 1, 0, s1, 0, 1); emit8(mut a, 0xEB); emit8(mut a, modrm(3, dst, s2))
+}
+fn vpshufd_yyi(a: mut Asm, dst: i32, src: i32, imm8: i64) {
+    vex3(mut a, dst, 0, src, 1, 0, 0, 1, 1); emit8(mut a, 0x70); emit8(mut a, modrm(3, dst, src)); emit8(mut a, imm8)
+}
+fn vpunpcklqdq_yyy(a: mut Asm, dst: i32, s1: i32, s2: i32) {
+    vex3(mut a, dst, 0, s2, 1, 0, s1, 1, 1); emit8(mut a, 0x6C); emit8(mut a, modrm(3, dst, s2))
+}
+fn vpermq_yyi(a: mut Asm, dst: i32, src: i32, imm8: i64) {
+    vex3(mut a, dst, 0, src, 3, 1, 0, 1, 1); emit8(mut a, 0x00); emit8(mut a, modrm(3, dst, src)); emit8(mut a, imm8)
+}
+fn vpackusdw_yyy(a: mut Asm, dst: i32, s1: i32, s2: i32) {
+    vex3(mut a, dst, 0, s2, 2, 0, s1, 1, 1); emit8(mut a, 0x2B); emit8(mut a, modrm(3, dst, s2))
+}
+fn vpackuswb_xxx(a: mut Asm, dst: i32, s1: i32, s2: i32) {
+    vex3(mut a, dst, 0, s2, 1, 0, s1, 0, 1); emit8(mut a, 0x67); emit8(mut a, modrm(3, dst, s2))
+}
+fn vmovdqu_mem_x(a: mut Asm, base: i32, disp: i64, src: i32) {
+    vex3(mut a, src, 0, base, 1, 0, 0, 0, 2)
+    emit8(mut a, 0x7F)
+    if disp == 0 and (base & 7) != 5 {
+        emit8(mut a, modrm(0, src, base))
+        if (base & 7) == 4 { emit8(mut a, 0x24) }
+    } else if disp >= -128 and disp <= 127 {
+        emit8(mut a, modrm(1, src, base))
+        if (base & 7) == 4 { emit8(mut a, 0x24) }
+        emit8(mut a, disp)
+    } else {
+        emit8(mut a, modrm(2, src, base))
+        if (base & 7) == 4 { emit8(mut a, 0x24) }
+        emit32(mut a, disp)
+    }
+}
+// vpmovzxbq ymm(dst), dword [base + idx] (idx != RSP/R12)
+fn vpmovzxbq_y_idx1(a: mut Asm, dst: i32, base: i32, idx: i32) {
+    vex3(mut a, dst, idx, base, 2, 0, 0, 1, 1)
+    emit8(mut a, 0x32)
+    if (base & 7) == 5 {
+        emit8(mut a, modrm(1, dst, 4))
+        emit8(mut a, i64(((idx & 7) << 3) | (base & 7)))
+        emit8(mut a, 0)
+    } else {
+        emit8(mut a, modrm(0, dst, 4))
+        emit8(mut a, i64(((idx & 7) << 3) | (base & 7)))
+    }
+}
+// vpmovzxwd ymm(dst), xmmword [base + idx*2] (idx != RSP/R12)
+fn vpmovzxwd_y_idx2(a: mut Asm, dst: i32, base: i32, idx: i32) {
+    vex3(mut a, dst, idx, base, 2, 0, 0, 1, 1)
+    emit8(mut a, 0x33)
+    if (base & 7) == 5 {
+        emit8(mut a, modrm(1, dst, 4))
+        emit8(mut a, i64(0x40 | ((idx & 7) << 3) | (base & 7)))
+        emit8(mut a, 0)
+    } else {
+        emit8(mut a, modrm(0, dst, 4))
+        emit8(mut a, i64(0x40 | ((idx & 7) << 3) | (base & 7)))
+    }
+}
+// vpmovzxdq ymm(dst), xmm(src)
+fn vpmovzxdq_y_x(a: mut Asm, dst: i32, src: i32) {
+    vex3(mut a, dst, 0, src, 2, 0, 0, 1, 1); emit8(mut a, 0x35); emit8(mut a, modrm(3, dst, src))
+}
+// vpbroadcastd ymm(dst), xmm(src)
+fn vpbroadcastd_yx(a: mut Asm, dst: i32, src: i32) {
+    vex3(mut a, dst, 0, src, 2, 0, 0, 1, 1); emit8(mut a, 0x58); emit8(mut a, modrm(3, dst, src))
+}
+// vpaddd / vpsubd / vpmulld / vpsrld / vpslld ymm
+fn vpaddd_yyy(a: mut Asm, dst: i32, s1: i32, s2: i32) {
+    vex3(mut a, dst, 0, s2, 1, 0, s1, 1, 1); emit8(mut a, 0xFE); emit8(mut a, modrm(3, dst, s2))
+}
+fn vpsubd_yyy(a: mut Asm, dst: i32, s1: i32, s2: i32) {
+    vex3(mut a, dst, 0, s2, 1, 0, s1, 1, 1); emit8(mut a, 0xFA); emit8(mut a, modrm(3, dst, s2))
+}
+fn vpmulld_yyy(a: mut Asm, dst: i32, s1: i32, s2: i32) {
+    vex3(mut a, dst, 0, s2, 2, 0, s1, 1, 1); emit8(mut a, 0x40); emit8(mut a, modrm(3, dst, s2))
+}
+fn vpsrld_yyi(a: mut Asm, dst: i32, src: i32, imm8: i64) {
+    vex3(mut a, 0, 0, src, 1, 0, dst, 1, 1); emit8(mut a, 0x72); emit8(mut a, modrm(3, 2, src)); emit8(mut a, imm8)
+}
+fn vpslld_yyi(a: mut Asm, dst: i32, src: i32, imm8: i64) {
+    vex3(mut a, 0, 0, src, 1, 0, dst, 1, 1); emit8(mut a, 0x72); emit8(mut a, modrm(3, 6, src)); emit8(mut a, imm8)
 }
 
 // add dst, [base + idx*8] (fused load-and-add!)
@@ -3608,9 +3834,32 @@ fn emit_core_runtime(a: mut Asm, rt_offs: mut List<i64>, rt_used: List<bool>, ha
     ret_op(mut a)
 
     bind_label(mut a, l_a_refill)
-    // Refill 4 MiB zero-initialized arena chunk from OS
+    // Refill zero-initialized arena chunk from OS (128 KiB initial slab on Win64 user binaries to avoid 4 MiB startup zero-fault!)
     push_r(mut a, R12)
     mov_rr(mut a, R12, RCX) // save requested size
+    if is_win and not has_scratch {
+        push_r(mut a, R13)
+        sub_ri32(mut a, RSP, 40) // entry(8)+push(8)+push(8)+40=64 -> 16B aligned!
+        mov_ri64(mut a, R13, 4194304)
+        load_data64(mut a, R10, DATA_ARENA_END)
+        test_rr(mut a, R10, R10)
+        let l_ar_4m = new_label(mut a)
+        jcc_label(mut a, 0x85, l_ar_4m)
+        mov_ri64(mut a, R13, 131072)
+        bind_label(mut a, l_ar_4m)
+        mov_rr(mut a, R8, R13)
+        mov_ri64(mut a, RDX, 8)
+        load_data64(mut a, RCX, DATA_HEAP)
+        call_iat(mut a, IAT_HEAP_ALLOC)
+        add_ri32(mut a, RSP, 40)
+        lea_sib_scale(mut a, R8, RAX, R13, 0)
+        store_data64(mut a, DATA_ARENA_END, R8)
+        lea_sib_scale(mut a, R9, RAX, R12, 0)
+        store_data64(mut a, DATA_ARENA_CUR, R9)
+        pop_r(mut a, R13)
+        pop_r(mut a, R12)
+        ret_op(mut a)
+    }
     if is_win {
         sub_ri32(mut a, RSP, 32) // entry(8)+push(8)+32=48 -> 16B aligned!
         mov_ri64(mut a, R8, 4194304) // 4 MiB
@@ -5696,16 +5945,24 @@ fn emit_core_runtime(a: mut Asm, rt_offs: mut List<i64>, rt_used: List<bool>, ha
     }
     // 98: RT_LIST_PUSH_STR(rcx = list_hdr, rdx = rdata str lit ptr) — allocates String from lit, pushes, preserves RCX!
     if rt_need(a, mut rt_offs, rt_used, RT_LIST_PUSH_STR) {
-    push_r(mut a, RBX)
-    mov_rr(mut a, RBX, RCX)
-    mov_rr(mut a, RCX, RDX)
-    sub_ri32(mut a, RSP, 32)
-    call_rt(mut a, RT_STR_FROM_LIT)
-    add_ri32(mut a, RSP, 32)
-    mov_rr(mut a, RCX, RBX)
-    pop_r(mut a, RBX)
-    mov_rr(mut a, RDX, RAX)
-    jmp_rt(mut a, RT_LIST_PUSH)
+    if use_cx_stacks {
+        push_r(mut a, RBP); mov_rr(mut a, RBP, RSP); sub_ri32(mut a, RSP, 48)
+        store64(mut a, RBP, -8, RBX); mov_rr(mut a, RBX, RCX); mov_rr(mut a, RCX, RDX)
+        call_rt(mut a, RT_STR_FROM_LIT)
+        mov_rr(mut a, RCX, RBX); mov_rr(mut a, RDX, RAX); load64(mut a, RBX, RBP, -8)
+        mov_rr(mut a, RSP, RBP); pop_r(mut a, RBP); jmp_rt(mut a, RT_LIST_PUSH)
+    } else {
+        push_r(mut a, RBX)
+        mov_rr(mut a, RBX, RCX)
+        mov_rr(mut a, RCX, RDX)
+        sub_ri32(mut a, RSP, 32)
+        call_rt(mut a, RT_STR_FROM_LIT)
+        add_ri32(mut a, RSP, 32)
+        mov_rr(mut a, RCX, RBX)
+        pop_r(mut a, RBX)
+        mov_rr(mut a, RDX, RAX)
+        jmp_rt(mut a, RT_LIST_PUSH)
+    }
     }
     if rt_need(a, mut rt_offs, rt_used, RT_LIST_PUSH_W0) {
     load64(mut a, R9, RCX, 8)
@@ -5755,40 +6012,90 @@ fn emit_core_runtime(a: mut Asm, rt_offs: mut List<i64>, rt_used: List<bool>, ha
     }
     // 105..110: Zero-spill ConstStr-fused string & map runtime micro-entry stubs!
     if rt_need(a, mut rt_offs, rt_used, RT_STR_CONCAT_LIT_R) {
-    push_r(mut a, RBX); mov_rr(mut a, RBX, RCX); mov_rr(mut a, RCX, RDX); sub_ri32(mut a, RSP, 32)
-    call_rt(mut a, RT_STR_FROM_LIT)
-    add_ri32(mut a, RSP, 32); mov_rr(mut a, RCX, RBX); pop_r(mut a, RBX); mov_rr(mut a, RDX, RAX)
-    jmp_rt(mut a, RT_STR_CONCAT)
+    if use_cx_stacks {
+        push_r(mut a, RBP); mov_rr(mut a, RBP, RSP); sub_ri32(mut a, RSP, 48)
+        store64(mut a, RBP, -8, RBX); mov_rr(mut a, RBX, RCX); mov_rr(mut a, RCX, RDX)
+        call_rt(mut a, RT_STR_FROM_LIT)
+        mov_rr(mut a, RCX, RBX); mov_rr(mut a, RDX, RAX); load64(mut a, RBX, RBP, -8)
+        mov_rr(mut a, RSP, RBP); pop_r(mut a, RBP); jmp_rt(mut a, RT_STR_CONCAT)
+    } else {
+        push_r(mut a, RBX); mov_rr(mut a, RBX, RCX); mov_rr(mut a, RCX, RDX); sub_ri32(mut a, RSP, 32)
+        call_rt(mut a, RT_STR_FROM_LIT)
+        add_ri32(mut a, RSP, 32); mov_rr(mut a, RCX, RBX); pop_r(mut a, RBX); mov_rr(mut a, RDX, RAX)
+        jmp_rt(mut a, RT_STR_CONCAT)
+    }
     }
     if rt_need(a, mut rt_offs, rt_used, RT_STR_CONCAT_LIT_L) {
-    push_r(mut a, RBX); mov_rr(mut a, RBX, RDX); sub_ri32(mut a, RSP, 32)
-    call_rt(mut a, RT_STR_FROM_LIT)
-    add_ri32(mut a, RSP, 32); mov_rr(mut a, RDX, RBX); pop_r(mut a, RBX); mov_rr(mut a, RCX, RAX)
-    jmp_rt(mut a, RT_STR_CONCAT)
+    if use_cx_stacks {
+        push_r(mut a, RBP); mov_rr(mut a, RBP, RSP); sub_ri32(mut a, RSP, 48)
+        store64(mut a, RBP, -8, RBX); mov_rr(mut a, RBX, RDX)
+        call_rt(mut a, RT_STR_FROM_LIT)
+        mov_rr(mut a, RDX, RBX); mov_rr(mut a, RCX, RAX); load64(mut a, RBX, RBP, -8)
+        mov_rr(mut a, RSP, RBP); pop_r(mut a, RBP); jmp_rt(mut a, RT_STR_CONCAT)
+    } else {
+        push_r(mut a, RBX); mov_rr(mut a, RBX, RDX); sub_ri32(mut a, RSP, 32)
+        call_rt(mut a, RT_STR_FROM_LIT)
+        add_ri32(mut a, RSP, 32); mov_rr(mut a, RDX, RBX); pop_r(mut a, RBX); mov_rr(mut a, RCX, RAX)
+        jmp_rt(mut a, RT_STR_CONCAT)
+    }
     }
     if rt_need(a, mut rt_offs, rt_used, RT_STR_PUSH_LIT) {
-    push_r(mut a, RBX); mov_rr(mut a, RBX, RCX); mov_rr(mut a, RCX, RDX); sub_ri32(mut a, RSP, 32)
-    call_rt(mut a, RT_STR_FROM_LIT)
-    add_ri32(mut a, RSP, 32); mov_rr(mut a, RCX, RBX); pop_r(mut a, RBX); mov_rr(mut a, RDX, RAX)
-    jmp_rt(mut a, RT_STR_PUSH_STR)
+    if use_cx_stacks {
+        push_r(mut a, RBP); mov_rr(mut a, RBP, RSP); sub_ri32(mut a, RSP, 48)
+        store64(mut a, RBP, -8, RBX); mov_rr(mut a, RBX, RCX); mov_rr(mut a, RCX, RDX)
+        call_rt(mut a, RT_STR_FROM_LIT)
+        mov_rr(mut a, RCX, RBX); mov_rr(mut a, RDX, RAX); load64(mut a, RBX, RBP, -8)
+        mov_rr(mut a, RSP, RBP); pop_r(mut a, RBP); jmp_rt(mut a, RT_STR_PUSH_STR)
+    } else {
+        push_r(mut a, RBX); mov_rr(mut a, RBX, RCX); mov_rr(mut a, RCX, RDX); sub_ri32(mut a, RSP, 32)
+        call_rt(mut a, RT_STR_FROM_LIT)
+        add_ri32(mut a, RSP, 32); mov_rr(mut a, RCX, RBX); pop_r(mut a, RBX); mov_rr(mut a, RDX, RAX)
+        jmp_rt(mut a, RT_STR_PUSH_STR)
+    }
     }
     if rt_need(a, mut rt_offs, rt_used, RT_MAP_GET_SLIT) {
-    push_r(mut a, RBX); mov_rr(mut a, RBX, RCX); mov_rr(mut a, RCX, RDX); sub_ri32(mut a, RSP, 32)
-    call_rt(mut a, RT_STR_FROM_LIT)
-    add_ri32(mut a, RSP, 32); mov_rr(mut a, RCX, RBX); pop_r(mut a, RBX); mov_rr(mut a, RDX, RAX)
-    jmp_rt(mut a, RT_MAP_GET_STR)
+    if use_cx_stacks {
+        push_r(mut a, RBP); mov_rr(mut a, RBP, RSP); sub_ri32(mut a, RSP, 48)
+        store64(mut a, RBP, -8, RBX); mov_rr(mut a, RBX, RCX); mov_rr(mut a, RCX, RDX)
+        call_rt(mut a, RT_STR_FROM_LIT)
+        mov_rr(mut a, RCX, RBX); mov_rr(mut a, RDX, RAX); load64(mut a, RBX, RBP, -8)
+        mov_rr(mut a, RSP, RBP); pop_r(mut a, RBP); jmp_rt(mut a, RT_MAP_GET_STR)
+    } else {
+        push_r(mut a, RBX); mov_rr(mut a, RBX, RCX); mov_rr(mut a, RCX, RDX); sub_ri32(mut a, RSP, 32)
+        call_rt(mut a, RT_STR_FROM_LIT)
+        add_ri32(mut a, RSP, 32); mov_rr(mut a, RCX, RBX); pop_r(mut a, RBX); mov_rr(mut a, RDX, RAX)
+        jmp_rt(mut a, RT_MAP_GET_STR)
+    }
     }
     if rt_need(a, mut rt_offs, rt_used, RT_MAP_CONTAINS_SLIT) {
-    push_r(mut a, RBX); mov_rr(mut a, RBX, RCX); mov_rr(mut a, RCX, RDX); sub_ri32(mut a, RSP, 32)
-    call_rt(mut a, RT_STR_FROM_LIT)
-    add_ri32(mut a, RSP, 32); mov_rr(mut a, RCX, RBX); pop_r(mut a, RBX); mov_rr(mut a, RDX, RAX)
-    jmp_rt(mut a, RT_MAP_CONTAINS_STR)
+    if use_cx_stacks {
+        push_r(mut a, RBP); mov_rr(mut a, RBP, RSP); sub_ri32(mut a, RSP, 48)
+        store64(mut a, RBP, -8, RBX); mov_rr(mut a, RBX, RCX); mov_rr(mut a, RCX, RDX)
+        call_rt(mut a, RT_STR_FROM_LIT)
+        mov_rr(mut a, RCX, RBX); mov_rr(mut a, RDX, RAX); load64(mut a, RBX, RBP, -8)
+        mov_rr(mut a, RSP, RBP); pop_r(mut a, RBP); jmp_rt(mut a, RT_MAP_CONTAINS_STR)
+    } else {
+        push_r(mut a, RBX); mov_rr(mut a, RBX, RCX); mov_rr(mut a, RCX, RDX); sub_ri32(mut a, RSP, 32)
+        call_rt(mut a, RT_STR_FROM_LIT)
+        add_ri32(mut a, RSP, 32); mov_rr(mut a, RCX, RBX); pop_r(mut a, RBX); mov_rr(mut a, RDX, RAX)
+        jmp_rt(mut a, RT_MAP_CONTAINS_STR)
+    }
     }
     if rt_need(a, mut rt_offs, rt_used, RT_MAP_INSERT_SLIT) {
-    push_r(mut a, RBX); push_r(mut a, R12); mov_rr(mut a, RBX, RCX); mov_rr(mut a, R12, R8); mov_rr(mut a, RCX, RDX); sub_ri32(mut a, RSP, 40)
-    call_rt(mut a, RT_STR_FROM_LIT)
-    add_ri32(mut a, RSP, 40); mov_rr(mut a, R8, R12); mov_rr(mut a, RCX, RBX); pop_r(mut a, R12); pop_r(mut a, RBX); mov_rr(mut a, RDX, RAX)
-    jmp_rt(mut a, RT_MAP_INSERT_STR)
+    if use_cx_stacks {
+        push_r(mut a, RBP); mov_rr(mut a, RBP, RSP); sub_ri32(mut a, RSP, 48)
+        store64(mut a, RBP, -8, RBX); store64(mut a, RBP, -16, R12)
+        mov_rr(mut a, RBX, RCX); mov_rr(mut a, R12, R8); mov_rr(mut a, RCX, RDX)
+        call_rt(mut a, RT_STR_FROM_LIT)
+        mov_rr(mut a, R8, R12); mov_rr(mut a, RCX, RBX); mov_rr(mut a, RDX, RAX)
+        load64(mut a, R12, RBP, -16); load64(mut a, RBX, RBP, -8)
+        mov_rr(mut a, RSP, RBP); pop_r(mut a, RBP); jmp_rt(mut a, RT_MAP_INSERT_STR)
+    } else {
+        push_r(mut a, RBX); push_r(mut a, R12); mov_rr(mut a, RBX, RCX); mov_rr(mut a, R12, R8); mov_rr(mut a, RCX, RDX); sub_ri32(mut a, RSP, 40)
+        call_rt(mut a, RT_STR_FROM_LIT)
+        add_ri32(mut a, RSP, 40); mov_rr(mut a, R8, R12); mov_rr(mut a, RCX, RBX); pop_r(mut a, R12); pop_r(mut a, RBX); mov_rr(mut a, RDX, RAX)
+        jmp_rt(mut a, RT_MAP_INSERT_STR)
+    }
     }
     // 111..112: Cold non-loop checked u8 / i32 list get helpers (0 extra clobbers!)
     if rt_need(a, mut rt_offs, rt_used, RT_LIST_GET_U8) {
@@ -17340,12 +17647,14 @@ struct BfsChainInfo {
     step_coord_v: List<i32>
     step_is_gt0: List<bool>
     step_cmp_imm: List<i64>
+    last_tb: i32
 }
 
 fn no_bfs_chain() -> BfsChainInfo {
     return BfsChainInfo {
         ok: false, exit_bb: 0, lt_r: -1, op_r: -1, q_r: -1, cur_r: -1, lv_r: -1, tail_r: -1,
         step_delta: [], step_extract: [], step_shift: [], step_mask: [], step_coord_r: [], step_coord_v: [], step_is_gt0: [], step_cmp_imm: [],
+        last_tb: -1,
     }
 }
 
@@ -17519,6 +17828,175 @@ fn match_bfs_chain(f: IrFn, fa: FnAlloc, start_bi: usize) -> BfsChainInfo {
         step_coord_v: s_cv,
         step_is_gt0: s_gt0,
         step_cmp_imm: s_cimm,
+        last_tb: i32.wrap(b_tbs[step - 1]),
+    }
+}
+
+struct BfsLoopInfo {
+    ok: bool
+    exit_bb: usize
+    slow_bb: usize
+    head_r: i32
+    qsafe_r: i32
+    lv_skip_imm: i64
+    ch: BfsChainInfo
+}
+
+fn no_bfs_loop() -> BfsLoopInfo {
+    return BfsLoopInfo {
+        ok: false, exit_bb: 0, slow_bb: 0, head_r: -1, qsafe_r: -1, lv_skip_imm: 0,
+        ch: no_bfs_chain(),
+    }
+}
+
+// Match full guarded BFS loop:
+//   hdr_bb:  if head < tail -> qchk_bb else exit_bb
+//   qchk_bb: if tail <= qsafe -> pop_bb else slow_bb
+//   pop_bb:  cur = q[head]; head += 1; lv = light[cur]; if lv <= C -> hdr_bb else chain_bb
+//   chain_bb: match_bfs_chain(...) with exit_bb == hdr_bb
+fn match_bfs_loop(f: IrFn, fa: FnAlloc, hdr_bb: usize) -> BfsLoopInfo {
+    if fa.fused_kind.len() == 0 or fa.ssa_gpr.len() == 0 or fa.alloca_gpr.len() == 0 { return no_bfs_loop() }
+    let n_blks = f.blocks.len()
+    let hlen = f.blocks[hdr_bb].insts.len()
+    if hlen < 3 or hlen > 6 { return no_bfs_loop() }
+    let h_term = f.blocks[hdr_bb].insts[hlen - 1]
+    let h_tu = usize.wrap(h_term)
+    if ((f.insts[h_tu].c_ty & 1) != 0) or fa.fused_kind[h_tu] != FUSE_CONDBR_CMP { return no_bfs_loop() }
+    if not match f.insts[h_tu].op { CondBr => true, _ => false } { return no_bfs_loop() }
+    let qchk_bb = usize.wrap(f.insts[h_tu].imm)
+    let exit_bb = usize.wrap(f.insts[h_tu].imm2)
+    if qchk_bb >= n_blks or exit_bb >= n_blks or qchk_bb == hdr_bb or exit_bb == hdr_bb { return no_bfs_loop() }
+    let h_cmp = fa.fused_tgt[h_tu]
+    let h_cu = usize.wrap(h_cmp)
+    if not match f.insts[h_cu].op { UCmpLt => true, _ => false } { return no_bfs_loop() }
+    let h_ld_a = resolve_id(f, f.insts[h_cu].a)
+    let h_ld_b = resolve_id(f, f.insts[h_cu].b)
+    if h_ld_a < 0 or h_ld_b < 0 { return no_bfs_loop() }
+    let h_au = usize.wrap(h_ld_a); let h_bu = usize.wrap(h_ld_b)
+    if not match f.insts[h_au].op { Load => f.insts[h_au].imm == 0, _ => false } { return no_bfs_loop() }
+    if not match f.insts[h_bu].op { Load => f.insts[h_bu].imm == 0, _ => false } { return no_bfs_loop() }
+    let head_slot = f.insts[h_au].a
+    let tail_slot = f.insts[h_bu].a
+    if head_slot < 0 or tail_slot < 0 or head_slot == tail_slot { return no_bfs_loop() }
+    let head_r = fa.alloca_gpr[usize.wrap(head_slot)]
+    let tail_r = fa.alloca_gpr[usize.wrap(tail_slot)]
+    if head_r < 0 or tail_r < 0 or head_r == tail_r { return no_bfs_loop() }
+    for ii in 0usize..(hlen - 1) {
+        let id = f.blocks[hdr_bb].insts[ii]
+        if id == h_cmp or id == h_ld_a or id == h_ld_b { continue }
+        let u = usize.wrap(id)
+        if ((f.insts[u].c_ty & 1) != 0) or match f.insts[u].op { Nop | Copy | ConstInt => true, _ => false } { continue }
+        return no_bfs_loop()
+    }
+    // Check qchk_bb: if tail <= qsafe -> pop_bb else slow_bb
+    let qlen_b = f.blocks[qchk_bb].insts.len()
+    if qlen_b < 2 or qlen_b > 5 { return no_bfs_loop() }
+    let q_term = f.blocks[qchk_bb].insts[qlen_b - 1]
+    let q_tu = usize.wrap(q_term)
+    if ((f.insts[q_tu].c_ty & 1) != 0) or fa.fused_kind[q_tu] != FUSE_CONDBR_CMP { return no_bfs_loop() }
+    if not match f.insts[q_tu].op { CondBr => true, _ => false } { return no_bfs_loop() }
+    let pop_bb = usize.wrap(f.insts[q_tu].imm)
+    let slow_bb = usize.wrap(f.insts[q_tu].imm2)
+    if pop_bb >= n_blks or slow_bb >= n_blks or pop_bb == hdr_bb or pop_bb == qchk_bb { return no_bfs_loop() }
+    let q_cmp = fa.fused_tgt[q_tu]
+    let q_cu = usize.wrap(q_cmp)
+    if not match f.insts[q_cu].op { UCmpLe => true, _ => false } { return no_bfs_loop() }
+    let q_t_ld = resolve_id(f, f.insts[q_cu].a)
+    let qsafe_id = resolve_id(f, f.insts[q_cu].b)
+    if q_t_ld < 0 or qsafe_id < 0 { return no_bfs_loop() }
+    if not match f.insts[usize.wrap(q_t_ld)].op { Load => f.insts[usize.wrap(q_t_ld)].imm == 0 and f.insts[usize.wrap(q_t_ld)].a == tail_slot, _ => false } { return no_bfs_loop() }
+    let qsafe_r = fa.ssa_gpr[usize.wrap(qsafe_id)]
+    if qsafe_r < 0 { return no_bfs_loop() }
+    for ii in 0usize..(qlen_b - 1) {
+        let id = f.blocks[qchk_bb].insts[ii]
+        if id == q_cmp or id == q_t_ld { continue }
+        let u = usize.wrap(id)
+        if ((f.insts[u].c_ty & 1) != 0) or match f.insts[u].op { Nop | Copy | ConstInt => true, _ => false } { continue }
+        return no_bfs_loop()
+    }
+    // Check pop_bb: cur = q[head]; head += 1; lv = light[cur]; if lv <= C -> hdr_bb else chain_bb
+    let plen = f.blocks[pop_bb].insts.len()
+    if plen < 6 or plen > 14 { return no_bfs_loop() }
+    let p_term = f.blocks[pop_bb].insts[plen - 1]
+    let p_tu = usize.wrap(p_term)
+    if ((f.insts[p_tu].c_ty & 1) != 0) or fa.fused_kind[p_tu] != FUSE_CONDBR_CMP { return no_bfs_loop() }
+    if not match f.insts[p_tu].op { CondBr => true, _ => false } { return no_bfs_loop() }
+    if usize.wrap(f.insts[p_tu].imm) != hdr_bb { return no_bfs_loop() }
+    let chain_bb = usize.wrap(f.insts[p_tu].imm2)
+    if chain_bb >= n_blks or chain_bb == hdr_bb or chain_bb == qchk_bb or chain_bb == pop_bb { return no_bfs_loop() }
+    let p_cmp = fa.fused_tgt[p_tu]
+    let p_cu = usize.wrap(p_cmp)
+    if not match f.insts[p_cu].op { CmpLe => true, _ => false } { return no_bfs_loop() }
+    let lv_id = resolve_id(f, f.insts[p_cu].a)
+    let lv_imm_opt = const_i64_of(f, f.insts[p_cu].b)
+    if lv_id < 0 or lv_imm_opt == none { return no_bfs_loop() }
+    let lv_skip_imm = lv_imm_opt ?? 0
+    if not fits_i32(lv_skip_imm) { return no_bfs_loop() }
+    let lv_u = usize.wrap(lv_id)
+    if not match f.insts[lv_u].op { PtrLoadIdx8 => f.insts[lv_u].imm == 0, _ => false } { return no_bfs_loop() }
+    let lt_ptr_id = resolve_id(f, f.insts[lv_u].a)
+    let cur_id = resolve_id(f, f.insts[lv_u].b)
+    if lt_ptr_id < 0 or cur_id < 0 { return no_bfs_loop() }
+    let cur_u = usize.wrap(cur_id)
+    if not match f.insts[cur_u].op { PtrLoadIdx8 => f.insts[cur_u].imm == 0, _ => false } { return no_bfs_loop() }
+    let q_ptr_id = resolve_id(f, f.insts[cur_u].a)
+    let p_h_ld = resolve_id(f, f.insts[cur_u].b)
+    if q_ptr_id < 0 or p_h_ld < 0 { return no_bfs_loop() }
+    if not match f.insts[usize.wrap(p_h_ld)].op { Load => f.insts[usize.wrap(p_h_ld)].imm == 0 and f.insts[usize.wrap(p_h_ld)].a == head_slot, _ => false } { return no_bfs_loop() }
+    var got_h_add = false
+    var h_add_id: i32 = -1
+    var got_h_st = false
+    for ii in 0usize..(plen - 1) {
+        let id = f.blocks[pop_bb].insts[ii]
+        if id == p_cmp or id == lv_id or id == cur_id or id == p_h_ld { continue }
+        let u = usize.wrap(id)
+        if ((f.insts[u].c_ty & 1) != 0) or match f.insts[u].op { Nop | Copy | ConstInt => true, _ => false } { continue }
+        if not got_h_add and match f.insts[u].op { Add => resolve_id(f, f.insts[u].a) == p_h_ld and (const_i64_of(f, f.insts[u].b) ?? 0) == 1, _ => false } {
+            got_h_add = true; h_add_id = id; continue
+        }
+        if got_h_add and not got_h_st and match f.insts[u].op { Store => f.insts[u].imm == 0 and f.insts[u].a == head_slot and resolve_id(f, f.insts[u].b) == h_add_id, _ => false } {
+            got_h_st = true; continue
+        }
+        return no_bfs_loop()
+    }
+    if not got_h_st { return no_bfs_loop() }
+    // Verify chain_bb matches match_bfs_chain with exit_bb == hdr_bb and matching registers!
+    let ch = match_bfs_chain(f, fa, chain_bb)
+    if not ch.ok or ch.exit_bb != hdr_bb { return no_bfs_loop() }
+    let q_r = fa.ssa_gpr[usize.wrap(q_ptr_id)]
+    let lt_r = fa.ssa_gpr[usize.wrap(lt_ptr_id)]
+    let cur_r = fa.ssa_gpr[usize.wrap(cur_id)]
+    let lv_r = fa.ssa_gpr[usize.wrap(lv_id)]
+    if q_r != ch.q_r or lt_r != ch.lt_r or cur_r != ch.cur_r or lv_r != ch.lv_r or tail_r != ch.tail_r { return no_bfs_loop() }
+    // Ensure head_r and qsafe_r are distinct from all other live regs and scratch regs!
+    if head_r == RAX or head_r == RCX or head_r == RDX or head_r == R10 or head_r == R11 or head_r == RSP or head_r == RBP { return no_bfs_loop() }
+    if qsafe_r == RAX or qsafe_r == RCX or qsafe_r == RDX or qsafe_r == R10 or qsafe_r == R11 or qsafe_r == RSP or qsafe_r == RBP { return no_bfs_loop() }
+    if head_r == qsafe_r or head_r == q_r or head_r == lt_r or head_r == ch.op_r or head_r == cur_r or head_r == lv_r { return no_bfs_loop() }
+    if qsafe_r == q_r or qsafe_r == lt_r or qsafe_r == ch.op_r or qsafe_r == cur_r or qsafe_r == lv_r or qsafe_r == tail_r { return no_bfs_loop() }
+    for si in 0usize..ch.step_coord_r.len() {
+        let cr = ch.step_coord_r[si]
+        if cr == head_r or cr == qsafe_r { return no_bfs_loop() }
+    }
+    // Verify qchk_bb and pop_bb have no external predecessors (ignoring rotated tail block inside ch)!
+    let ch_last_tb = ch.last_tb
+    for pbi in 0usize..n_blks {
+        if pbi == hdr_bb or pbi == qchk_bb or pbi == pop_bb or (ch_last_tb >= 0 and pbi == usize.wrap(ch_last_tb)) { continue }
+        let pbl = f.blocks[pbi].insts.len()
+        if pbl == 0 { continue }
+        let plu = usize.wrap(f.blocks[pbi].insts[pbl - 1])
+        if ((f.insts[plu].c_ty & 1) != 0) { continue }
+        let pop = f.insts[plu].op
+        if match pop { Br => usize.wrap(f.insts[plu].imm) == qchk_bb or usize.wrap(f.insts[plu].imm) == pop_bb, _ => false } { return no_bfs_loop() }
+        if match pop { CondBr => usize.wrap(f.insts[plu].imm) == qchk_bb or usize.wrap(f.insts[plu].imm2) == qchk_bb or usize.wrap(f.insts[plu].imm) == pop_bb or usize.wrap(f.insts[plu].imm2) == pop_bb, _ => false } { return no_bfs_loop() }
+    }
+    return BfsLoopInfo {
+        ok: true,
+        exit_bb: exit_bb,
+        slow_bb: slow_bb,
+        head_r: head_r,
+        qsafe_r: qsafe_r,
+        lv_skip_imm: lv_skip_imm,
+        ch: ch,
     }
 }
 
@@ -17686,7 +18164,7 @@ fn new_emit_scratch() -> EmitScratch {
 
 fn prep_u8_x64(buf: mut List<u8>, n: usize, v: u8) {
     if buf.len() < n {
-        buf.reserve(n)
+        buf.reserve(n - buf.len())
         unsafe { buf.set_len(n) }
     }
     if n == 0 { return }
@@ -17747,7 +18225,7 @@ fn alloc_i64_x64(n: usize, v: i64) -> List<i64> {
 
 fn prep_i32_x64(buf: mut List<i32>, n: usize, v: i32) {
     if buf.len() < n {
-        buf.reserve(n)
+        buf.reserve(n - buf.len())
         unsafe { buf.set_len(n) }
     }
     if n == 0 { return }
@@ -17764,7 +18242,7 @@ fn prep_i32_x64(buf: mut List<i32>, n: usize, v: i32) {
 
 fn prep_i64_x64(buf: mut List<i64>, n: usize, v: i64) {
     if buf.len() < n {
-        buf.reserve(n)
+        buf.reserve(n - buf.len())
         unsafe { buf.set_len(n) }
     }
     if n == 0 { return }
@@ -18098,6 +18576,9 @@ fn __calxc_scratch_begin() {}
 fn __calxc_scratch_pause() {}
 fn __calxc_scratch_end() {}
 fn __calxc_scratch_free() {}
+fn __calxc_ast_begin() {}
+fn __calxc_ast_pause() {}
+fn __calxc_ast_free() {}
 fn __calxc_borrow_inst(xs: List<IrInst>, idx: usize) -> IrInst { return xs[idx].copy() }
 fn __calxc_borrow_blk(xs: List<IrBlock>, idx: usize) -> IrBlock { return xs[idx].copy() }
 fn __calxc_borrow_str_val(_m: IrModule) -> IrModule { return new_module() }
@@ -18129,26 +18610,44 @@ fn is_used_only_at(f: IrFn, vid: i32, only_id: i32) -> bool {
 fn emit_function(a: mut Asm, f: IrFn, cur_fn_idx: i64, jts: List<List<i32>>, compact_align: bool, large_x64: bool, par_mode: bool, force_fp: bool, es: mut EmitScratch) -> i64 {
     _ = par_mode
     let fn_start = here(a)
-    let is_win_fn = match a.os { Windows => true, Linux => false }
-    let is_iso_tls_idx = is_win_fn and f.name == "__calx_iso_tls_idx"
-    if is_win_fn and f.name == "__calx_iso_tls_get" {
-        // Fast path (~5ns vs ~3000ns): if __calx_iso_tls_idx already cached the process TLS slot,
-        // call TlsGetValue directly and return immediately if non-NULL (thread already initialized).
-        let l_tls_slow = new_label(mut a)
-        load_data64(mut a, RCX, DATA_ISO_TLS_CACHE)
-        test_rr(mut a, RCX, RCX)
-        jcc_label(mut a, 0x84, l_tls_slow)
-        sub_ri32(mut a, RCX, 1)
-        sub_ri32(mut a, RSP, 40)
-        call_iat(mut a, IAT_TLS_GET)
-        add_ri32(mut a, RSP, 40)
-        test_rr(mut a, RAX, RAX)
-        jcc_label(mut a, 0x84, l_tls_slow)
-        ret_op(mut a)
-        bind_label(mut a, l_tls_slow)
-    }
     a.last_rbp_end = -1
     a.last_mov_end = -1
+    a.last_flags_end = -1
+    // Fast single-threaded non-isolated .exe IsoTls allocator (avoids LoadLibraryA("calx_rt.dll") +4ms startup tax!)
+    if a.fast_iso_tls and f.param_count == 0 and f.name == "__calx_iso_tls_idx" {
+        xor_rr(mut a, RAX, RAX)
+        ret_op(mut a)
+        return fn_start
+    }
+    if a.fast_iso_tls and f.param_count == 0 and f.name == "__calx_iso_tls_get" {
+        let l_it_ok = new_label(mut a)
+        load_data64(mut a, RAX, DATA_ISO_TLS_CACHE)
+        test_rr(mut a, RAX, RAX)
+        jcc_label(mut a, 0x85, l_it_ok)
+        push_r(mut a, RBX)
+        sub_ri32(mut a, RSP, 32) // 8(ret) + 8(rbx) + 32 = 48 (16B aligned)
+        mov_ri64(mut a, RCX, 208)
+        call_rt(mut a, RT_ALLOC)
+        mov_rr(mut a, RBX, RAX)
+        mov_ri64(mut a, RCX, 4096)
+        call_rt(mut a, RT_ALLOC)
+        store64(mut a, RBX, 0x40, RAX)
+        mov_ri64(mut a, RAX, 0x7FFFFFFFFFFFFFFF)
+        store64(mut a, RBX, 0x08, RAX)
+        store64(mut a, RBX, 0x18, RAX)
+        mov_ri64(mut a, RAX, -1)
+        store64(mut a, RBX, 0x10, RAX)
+        mov_ri64(mut a, RAX, 0x7FFFFFFFFFFFFEFF)
+        store64(mut a, RBX, 0x68, RAX)
+        store_data64(mut a, DATA_ISO_TLS_CACHE, RBX)
+        mov_rr(mut a, RAX, RBX)
+        add_ri32(mut a, RSP, 32)
+        pop_r(mut a, RBX)
+        bind_label(mut a, l_it_ok)
+        ret_op(mut a)
+        resolve_local_labels(mut a)
+        return fn_start
+    }
     // Fast Calx D94 hash emitter for flat scalar tuple/struct derived hashes (`__calx_hash__*`)!
     // Matches `cx_hash_word(cx_hash_word(... CX_HASH_SEED, f0), f1)` so `Map<(i32, i32), bool>` has exact D56/D94 order!
     if f.blocks.len() == 1 and f.param_count == 1 and f.name.starts_with("__calx_hash__") {
@@ -18571,17 +19070,36 @@ fn emit_function(a: mut Asm, f: IrFn, cur_fn_idx: i64, jts: List<List<i32>>, com
                     } else if match f.insts[lu].op { CondBr => true, _ => false } {
                         let tb = usize.wrap(f.insts[lu].imm)
                         let eb = usize.wrap(f.insts[lu].imm2)
-                        let use_rsp_c = match a.os { Windows => true, Linux => false } and (not fa.omit_frame) and (not fa.omit_rbp) and fa.frame_sz >= 32 and fa.has_real_call
-                        let bfs_ch = if not large_x64 and use_rsp_c { match_bfs_chain(f, fa, cur_b) } else { no_bfs_chain() }
-                        let bfs_i = if not large_x64 and not bfs_ch.ok { match_bfs_relax(f, fa, cur_b) } else { no_bfs_relax() }
-                        if bfs_ch.ok {
-                            if bfs_ch.exit_bb < n_blks_f and not es.visited[bfs_ch.exit_bb] { es.work.push(bfs_ch.exit_bb) }
-                        } else if bfs_i.ok {
-                            if bfs_i.oob_bb >= 0 and usize.wrap(bfs_i.oob_bb) < n_blks_f and not es.visited[usize.wrap(bfs_i.oob_bb)] {
-                                es.work.push(usize.wrap(bfs_i.oob_bb))
+                        var bfs_handled = false
+                        if not large_x64 and fa.fused_kind.len() > 0 {
+                            let use_rsp_c = match a.os { Windows => true, Linux => false } and (not fa.omit_frame) and (not fa.omit_rbp) and fa.frame_sz >= 32 and fa.has_real_call
+                            if use_rsp_c and fa.ssa_gpr.len() > 0 and fa.alloca_gpr.len() > 0 {
+                                let bfs_lp = match_bfs_loop(f, fa, cur_b)
+                                if bfs_lp.ok {
+                                    bfs_handled = true
+                                    if bfs_lp.slow_bb < n_blks_f and not es.visited[bfs_lp.slow_bb] { es.work.push(bfs_lp.slow_bb) }
+                                    if bfs_lp.exit_bb < n_blks_f and not es.visited[bfs_lp.exit_bb] { es.work.push(bfs_lp.exit_bb) }
+                                }
                             }
-                            if eb < n_blks_f and not es.visited[eb] { es.work.push(eb) }
-                        } else {
+                            if not bfs_handled and use_rsp_c and fa.ssa_gpr.len() > 0 {
+                                let bfs_ch = match_bfs_chain(f, fa, cur_b)
+                                if bfs_ch.ok {
+                                    bfs_handled = true
+                                    if bfs_ch.exit_bb < n_blks_f and not es.visited[bfs_ch.exit_bb] { es.work.push(bfs_ch.exit_bb) }
+                                }
+                            }
+                            if not bfs_handled and fa.alloca_gpr.len() > 0 {
+                                let bfs_i = match_bfs_relax(f, fa, cur_b)
+                                if bfs_i.ok {
+                                    bfs_handled = true
+                                    if bfs_i.oob_bb >= 0 and usize.wrap(bfs_i.oob_bb) < n_blks_f and not es.visited[usize.wrap(bfs_i.oob_bb)] {
+                                        es.work.push(usize.wrap(bfs_i.oob_bb))
+                                    }
+                                    if eb < n_blks_f and not es.visited[eb] { es.work.push(eb) }
+                                }
+                            }
+                        }
+                        if not bfs_handled {
                         var prefer_eb_fall = false
                         if tb < n_blks_f and eb < n_blks_f and f.blocks[tb].tag == BLK_IF_THEN and f.blocks[eb].tag == BLK_IF_END {
                             let tblen = f.blocks[tb].insts.len()
@@ -18651,8 +19169,515 @@ fn emit_function(a: mut Asm, f: IrFn, cur_fn_idx: i64, jts: List<List<i32>>, com
         }
         a.compact_imm = compact_align and not force_fp and (large_x64 or fa.loop_depth.len() == 0 or fa.loop_depth[bi] == 0 or f.insts.len() > 60)
         bind_label(mut a, es.blk_lbls[bi])
+        if not large_x64 and fa.fused_kind.len() > 0 {
         let use_rsp_ch = match a.os { Windows => true, Linux => false } and (not fa.omit_frame) and (not fa.omit_rbp) and fa.frame_sz >= 32 and fa.has_real_call
-        let bfs_ch_em = if not large_x64 and use_rsp_ch { match_bfs_chain(f, fa, bi) } else { no_bfs_chain() }
+        if use_rsp_ch and fa.ssa_gpr.len() > 0 and fa.alloca_gpr.len() > 0 {
+        let bfs_lp_em = match_bfs_loop(f, fa, bi)
+        if bfs_lp_em.ok {
+            let ch = bfs_lp_em.ch
+            let n_st = ch.step_delta.len()
+            let head_r = bfs_lp_em.head_r
+            let tail_r = ch.tail_r
+            let qsafe_r = bfs_lp_em.qsafe_r
+            let q_r = ch.q_r
+            let lt_r = ch.lt_r
+            let op_r = ch.op_r
+            let cur_r = ch.cur_r
+            let lv_r = ch.lv_r
+            // Initial empty check
+            cmp_rr(mut a, head_r, tail_r)
+            jcc_label(mut a, 0x83, es.blk_lbls[bfs_lp_em.exit_bb]) // jae exit_bb
+            // Check if this is a bounded 4096-cell 16x16x16 6-neighbor grid stencil eligible for L1D-resident 18x18x18 halo u8 + u16 queue!
+            var grid_ok = n_st == 6
+            var grid_or: i64 = 0
+            var cur_sh_g: i64 = 0
+            var cur_msk_g: i64 = 0
+            var halo_d18: List<i64> = []
+            for si in 0usize..n_st {
+                if not grid_ok { break }
+                if ch.step_extract[si] {
+                    cur_sh_g = ch.step_shift[si]
+                    cur_msk_g = ch.step_mask[si]
+                }
+                if cur_msk_g != 15 or (cur_sh_g != 0 and cur_sh_g != 4 and cur_sh_g != 8) { grid_ok = false; break }
+                let sm = cur_msk_g << cur_sh_g
+                grid_or = grid_or | sm
+                let unit_d = 1i64 << cur_sh_g
+                if ch.step_is_gt0[si] {
+                    if ch.step_delta[si] != -unit_d { grid_ok = false; break }
+                } else {
+                    if ch.step_cmp_imm[si] != cur_msk_g or ch.step_delta[si] != unit_d { grid_ok = false; break }
+                }
+                let dlt = ch.step_delta[si]
+                if dlt == -1 { halo_d18.push(-1) }
+                else if dlt == 1 { halo_d18.push(1) }
+                else if dlt == -16 { halo_d18.push(-18) }
+                else if dlt == 16 { halo_d18.push(18) }
+                else if dlt == -256 { halo_d18.push(-324) }
+                else if dlt == 256 { halo_d18.push(324) }
+                else { grid_ok = false; break }
+            }
+            if grid_or != 4095 { grid_ok = false }
+            let l_i64_fb = new_label(mut a)
+            if grid_ok {
+                // Runtime safety guards: no pointer aliasing, tail <= 16376, tail <= qsafe!
+                cmp_rr(mut a, lt_r, op_r); jcc_label(mut a, 0x84, l_i64_fb)
+                cmp_rr(mut a, lt_r, q_r);  jcc_label(mut a, 0x84, l_i64_fb)
+                cmp_rr(mut a, op_r, q_r);  jcc_label(mut a, 0x84, l_i64_fb)
+                cmp_ri32(mut a, tail_r, 16376); jcc_label(mut a, 0x87, l_i64_fb) // ja
+                cmp_rr(mut a, tail_r, qsafe_r); jcc_label(mut a, 0x87, l_i64_fb) // ja
+                // Probe & allocate 45,056B (11x 4096B pages) on stack for L1D-resident 18x18x18 halo grid + q_u16[16384]!
+                //   [RSP+64..5951]:    light_u8[5832]   (18x18x18, halo = 127)
+                //   [RSP+5952..11839]: opacity_u8[5832] (18x18x18, halo = 127)
+                //   [RSP+11840..44607]: q_u16[16384]    (idx18 entries)
+                mov_ri64(mut a, RCX, 11)
+                let l_prb = new_label(mut a)
+                bind_label(mut a, l_prb)
+                sub_ri32(mut a, RSP, 4096)
+                emit3(mut a, 0x85, 0x04, 0x24) // test dword [rsp], eax (Win64 stack guard probe!)
+                add_ri32(mut a, RCX, -1)
+                jcc_label(mut a, 0x85, l_prb)
+                // Fill light_u8 + opacity_u8 (11,776B) with 0x7F (127) halo sentinel using 128B/iter AVX2!
+                lea_disp(mut a, R10, RSP, 64)
+                mov_ri64(mut a, RAX, 0x7F7F7F7F7F7F7F7F)
+                movq_x_r(mut a, 0, RAX)
+                vpbroadcastq_yx(mut a, 0, 0)
+                xor_rr(mut a, RCX, RCX)
+                let l_hfill = new_label(mut a)
+                bind_label(mut a, l_hfill)
+                vmovdqu_idx8_y(mut a, R10, RCX, 0, 0)
+                vmovdqu_idx8_y(mut a, R10, RCX, 32, 0)
+                vmovdqu_idx8_y(mut a, R10, RCX, 64, 0)
+                vmovdqu_idx8_y(mut a, R10, RCX, 96, 0)
+                add_ri32(mut a, RCX, 16)
+                cmp_ri32(mut a, RCX, 1472)
+                jcc_label(mut a, 0x82, l_hfill)
+                vzeroupper_op(mut a)
+                // Pack 16x16x16 interior of light & opacity into 18x18x18 (@RSP+407 and +5888) 16-wide with AVX2 while checking all in [0, 127]!
+                lea_disp(mut a, R10, RSP, 407)
+                xor_rr(mut a, RCX, RCX)
+                vpxor_yyy(mut a, 5, 5, 5) // ymm5 = OR-accumulator for [0..127] range check
+                let l_pk_lt = new_label(mut a)
+                bind_label(mut a, l_pk_lt)
+                // Pack 16 light[rcx..rcx+15] -> 16 u8s in xmm0
+                vmovdqu_y_idx8(mut a, 0, lt_r, RCX, 0)
+                vmovdqu_y_idx8(mut a, 1, lt_r, RCX, 32)
+                vmovdqu_y_idx8(mut a, 2, lt_r, RCX, 64)
+                vmovdqu_y_idx8(mut a, 3, lt_r, RCX, 96)
+                vpor_yyy(mut a, 5, 5, 0); vpor_yyy(mut a, 5, 5, 1)
+                vpor_yyy(mut a, 5, 5, 2); vpor_yyy(mut a, 5, 5, 3)
+                vpshufd_yyi(mut a, 0, 0, 0x08); vpshufd_yyi(mut a, 1, 1, 0x08)
+                vpunpcklqdq_yyy(mut a, 0, 0, 1); vpermq_yyi(mut a, 0, 0, 0xD8)
+                vpshufd_yyi(mut a, 2, 2, 0x08); vpshufd_yyi(mut a, 3, 3, 0x08)
+                vpunpcklqdq_yyy(mut a, 2, 2, 3); vpermq_yyi(mut a, 2, 2, 0xD8)
+                vpackusdw_yyy(mut a, 0, 0, 2); vpermq_yyi(mut a, 0, 0, 0xD8)
+                vextracti128_xy(mut a, 1, 0, 1); vpackuswb_xxx(mut a, 0, 0, 1)
+                vmovdqu_mem_x(mut a, R10, 0, 0)
+                // Pack 16 opacity[rcx..rcx+15] -> 16 u8s in xmm0
+                vmovdqu_y_idx8(mut a, 0, op_r, RCX, 0)
+                vmovdqu_y_idx8(mut a, 1, op_r, RCX, 32)
+                vmovdqu_y_idx8(mut a, 2, op_r, RCX, 64)
+                vmovdqu_y_idx8(mut a, 3, op_r, RCX, 96)
+                vpor_yyy(mut a, 5, 5, 0); vpor_yyy(mut a, 5, 5, 1)
+                vpor_yyy(mut a, 5, 5, 2); vpor_yyy(mut a, 5, 5, 3)
+                vpshufd_yyi(mut a, 0, 0, 0x08); vpshufd_yyi(mut a, 1, 1, 0x08)
+                vpunpcklqdq_yyy(mut a, 0, 0, 1); vpermq_yyi(mut a, 0, 0, 0xD8)
+                vpshufd_yyi(mut a, 2, 2, 0x08); vpshufd_yyi(mut a, 3, 3, 0x08)
+                vpunpcklqdq_yyy(mut a, 2, 2, 3); vpermq_yyi(mut a, 2, 2, 0xD8)
+                vpackusdw_yyy(mut a, 0, 0, 2); vpermq_yyi(mut a, 0, 0, 0xD8)
+                vextracti128_xy(mut a, 1, 0, 1); vpackuswb_xxx(mut a, 0, 0, 1)
+                vmovdqu_mem_x(mut a, R10, 5888, 0)
+                add_ri32(mut a, R10, 18)
+                add_ri32(mut a, RCX, 16)
+                test_ri32(mut a, RCX, 255)
+                jcc_label(mut a, 0x85, l_pk_lt)
+                add_ri32(mut a, R10, 36)
+                cmp_ri32(mut a, RCX, 4096)
+                jcc_label(mut a, 0x82, l_pk_lt)
+                vextracti128_xy(mut a, 1, 5, 1)
+                vpor_xxx(mut a, 0, 5, 1)
+                vpsrldq_xx(mut a, 1, 0, 8)
+                vpor_xxx(mut a, 0, 0, 1)
+                movq_r_x(mut a, RDX, 0)
+                vzeroupper_op(mut a)
+                let l_pk_fail = new_label(mut a)
+                shr_imm(mut a, RDX, 7)
+                test_rr(mut a, RDX, RDX)
+                jcc_label(mut a, 0x85, l_pk_fail) // any value < 0 or > 127 -> fallback!
+                // Pack initial queue[head..tail] (idx16 -> idx18 = idx16 + 343 + y*68 + z*2) while checking all in [0, 4095]!
+                lea_disp(mut a, R10, RSP, 11840)
+                mov_rr(mut a, RCX, head_r)
+                xor_rr(mut a, RDX, RDX)
+                let l_pk_q = new_label(mut a)
+                bind_label(mut a, l_pk_q)
+                load64_idx8(mut a, R11, q_r, RCX)
+                or_rr(mut a, RDX, R11)
+                mov_rr(mut a, RAX, R11)
+                shr_imm(mut a, RAX, 8)
+                imul_rri32(mut a, RAX, RAX, 68)
+                add_ri32(mut a, RAX, 343)
+                add_rr(mut a, RAX, R11)
+                shr_imm(mut a, R11, 4)
+                and_ri32(mut a, R11, 15)
+                add_rr(mut a, R11, R11)
+                add_rr(mut a, RAX, R11)
+                store16_idx2(mut a, R10, RCX, RAX)
+                add_ri32(mut a, RCX, 1)
+                cmp_rr(mut a, RCX, tail_r)
+                jcc_label(mut a, 0x82, l_pk_q)
+                shr_imm(mut a, RDX, 12)
+                test_rr(mut a, RDX, RDX)
+                jcc_label(mut a, 0x85, l_pk_fail) // any queue idx < 0 or >= 4096 -> fallback!
+                // Save original registers at [RSP+16..48]
+                store64(mut a, RSP, 16, q_r)
+                store64(mut a, RSP, 24, qsafe_r)
+                store64(mut a, RSP, 32, lt_r)
+                store64(mut a, RSP, 40, op_r)
+                store64(mut a, RSP, 48, tail_r)
+                // q_lim = min(qsafe_r, 16376)
+                mov_ri64(mut a, R11, 16376)
+                cmp_rr(mut a, qsafe_r, R11)
+                cmovg_rr(mut a, qsafe_r, R11)
+                // Set up L1D-resident halo loop pointers:
+                //   lt_r = RSP + 64 (&light_u8[0]), op_r = RSP + 5952 (&opacity_u8[0])
+                //   head_r = &q_u16[head], RAX = &q_u16[tail], qsafe_r = &q_u16[q_lim]
+                lea_disp(mut a, lt_r, RSP, 64)
+                lea_disp(mut a, op_r, RSP, 5952)
+                lea_disp(mut a, R10, RSP, 11840)
+                lea_sib_scale(mut a, RAX, R10, tail_r, 1)
+                lea_sib_scale(mut a, head_r, R10, head_r, 1)
+                lea_sib_scale(mut a, qsafe_r, R10, qsafe_r, 1)
+                let l_u16_top = new_label(mut a)
+                let l_u16_chk = new_label(mut a)
+                let l_u16_bail = new_label(mut a)
+                while (here(a) & 15) != 0 { emit8(mut a, 0x90) }
+                if a.last_lhdr_off < 0 { a.last_lhdr_off = here(a) }
+                bind_label(mut a, l_u16_top)
+                cmp_rr(mut a, RAX, qsafe_r)
+                jcc_label(mut a, 0x87, l_u16_bail) // ja bail
+                load16_z(mut a, cur_r, head_r, 0)
+                add_ri32(mut a, head_r, 2)
+                lea_sib_scale(mut a, RDX, lt_r, cur_r, 0)    // 1-cyc fast LEA: &light_u8[cur]
+                load8_z(mut a, lv_r, RDX, 0)                 // lv = light_u8[cur] (L1D hit!)
+                cmp_ri32(mut a, lv_r, bfs_lp_em.lv_skip_imm)
+                jcc_label(mut a, 0x8E, l_u16_chk)            // jle
+                lea_sib_scale(mut a, tail_r, op_r, cur_r, 0) // 1-cyc fast LEA: &opacity_u8[cur]
+                // 6-neighbor ZERO-BRANCH, KNOWN-ADDRESS, 1-CYCLE-RAX halo stencil!
+                // Direct [rdx+d18] store eliminates Zen 2 LSU disambiguation stalls & [rsp] dead-sink contention;
+                // setg r11b + lea rax, [rax+r11*2] cuts RAX critical path from 12 cycles -> 6 cycles!
+                for si in 0usize..n_st {
+                    let d18 = halo_d18[si]
+                    mov_rr(mut a, RCX, lv_r)
+                    alu_rm8(mut a, 0x2A, RCX, tail_r, d18)  // sub cl, byte [op_cur + d18]
+                    load8_z(mut a, R11, RDX, d18)           // movzx r11d, byte [lt_cur + d18] (upper 56 bits = 0!)
+                    lea_disp(mut a, R10, cur_r, d18)        // nb (idx18)
+                    store16(mut a, RAX, 0, R10)             // unconditional 2-byte store to private q_u16[tail]
+                    emit3(mut a, 0x44, 0x38, 0xD9)          // cmp cl, r11b (signed i8 compare!)
+                    cmovle_rr(mut a, RCX, R11)              // cl = max(nl, old_light)
+                    store8(mut a, RDX, d18, RCX)            // KNOWN-address [lt_cur + d18] store (preserves halo=127!)
+                    setg_r8(mut a, R11)                     // r11 = 0 or 1 (upper 56 bits STILL 0 from movzx!)
+                    lea_sib_scale(mut a, RAX, RAX, R11, 1)  // rax += r11 * 2 (1-cyc on Zen 2!)
+                }
+                bind_label(mut a, l_u16_chk)
+                cmp_rr(mut a, head_r, RAX)
+                jcc_label(mut a, 0x82, l_u16_top) // jb
+                // Normal exit: 16-wide AVX2 unpack light_u8[18x18x18] -> lt_r and 8-wide AVX2 idx18->idx16 q_u16 -> q_r!
+                lea_disp(mut a, R10, RSP, 11840)
+                sub_rr(mut a, head_r, R10); shr_imm(mut a, head_r, 1)
+                sub_rr(mut a, RAX, R10); shr_imm(mut a, RAX, 1); mov_rr(mut a, tail_r, RAX)
+                load64(mut a, q_r, RSP, 16)
+                load64(mut a, qsafe_r, RSP, 24)
+                load64(mut a, lt_r, RSP, 32)
+                load64(mut a, op_r, RSP, 40)
+                lea_disp(mut a, R10, RSP, 407)
+                xor_rr(mut a, RCX, RCX)
+                let l_up_lo = new_label(mut a)
+                bind_label(mut a, l_up_lo)
+                vpmovzxbq_y_mem(mut a, 0, R10, 0)
+                vpmovzxbq_y_mem(mut a, 1, R10, 4)
+                vpmovzxbq_y_mem(mut a, 2, R10, 8)
+                vpmovzxbq_y_mem(mut a, 3, R10, 12)
+                vmovdqu_idx8_y(mut a, lt_r, RCX, 0, 0)
+                vmovdqu_idx8_y(mut a, lt_r, RCX, 32, 1)
+                vmovdqu_idx8_y(mut a, lt_r, RCX, 64, 2)
+                vmovdqu_idx8_y(mut a, lt_r, RCX, 96, 3)
+                add_ri32(mut a, R10, 18)
+                add_ri32(mut a, RCX, 16)
+                test_ri32(mut a, RCX, 255)
+                jcc_label(mut a, 0x85, l_up_lo)
+                add_ri32(mut a, R10, 36)
+                cmp_ri32(mut a, RCX, 4096)
+                jcc_label(mut a, 0x82, l_up_lo)
+                // 8-wide AVX2 unpack q_u16[init_tail..final_tail] (idx18 -> idx16 = adj - y*68 - z*2)!
+                load64(mut a, RCX, RSP, 48) // init_tail
+                lea_disp(mut a, R10, RSP, 11840)
+                lea_disp(mut a, RDX, tail_r, -8)
+                let l_up_q8 = new_label(mut a)
+                let l_up_q8d = new_label(mut a)
+                cmp_rr(mut a, RCX, RDX)
+                jcc_label(mut a, 0x8F, l_up_q8d) // jg
+                mov_ri64(mut a, RAX, 343); movq_x_r(mut a, 3, RAX); vpbroadcastd_yx(mut a, 3, 3)
+                mov_ri64(mut a, RAX, 3237); movq_x_r(mut a, 4, RAX); vpbroadcastd_yx(mut a, 4, 4)
+                mov_ri64(mut a, RAX, 3641); movq_x_r(mut a, 5, RAX); vpbroadcastd_yx(mut a, 5, 5)
+                bind_label(mut a, l_up_q8)
+                vpmovzxwd_y_idx2(mut a, 0, R10, RCX)
+                vpsubd_yyy(mut a, 0, 0, 3)       // ymm0 = adj = idx18 - 343
+                vpmulld_yyy(mut a, 1, 0, 4)      // ymm1 = adj * 3237
+                vpsrld_yyi(mut a, 1, 1, 20)      // ymm1 = y
+                vpslld_yyi(mut a, 2, 1, 6)       // ymm2 = y * 64
+                vpslld_yyi(mut a, 1, 1, 2)       // ymm1 = y * 4
+                vpaddd_yyy(mut a, 2, 2, 1)       // ymm2 = y * 68
+                vpslld_yyi(mut a, 1, 1, 6)       // ymm1 = y * 256
+                vpaddd_yyy(mut a, 1, 1, 2)       // ymm1 = y * 324
+                vpsubd_yyy(mut a, 1, 0, 1)       // ymm1 = rem = adj - y * 324
+                vpsubd_yyy(mut a, 0, 0, 2)       // ymm0 = adj - y * 68
+                vpmulld_yyy(mut a, 1, 1, 5)      // ymm1 = rem * 3641
+                vpsrld_yyi(mut a, 1, 1, 16)      // ymm1 = z
+                vpslld_yyi(mut a, 1, 1, 1)       // ymm1 = z * 2
+                vpsubd_yyy(mut a, 0, 0, 1)       // ymm0 = idx16 (8 x u32)
+                vpmovzxdq_y_x(mut a, 1, 0)
+                vmovdqu_idx8_y(mut a, q_r, RCX, 0, 1)
+                vextracti128_xy(mut a, 0, 0, 1)
+                vpmovzxdq_y_x(mut a, 1, 0)
+                vmovdqu_idx8_y(mut a, q_r, RCX, 32, 1)
+                add_ri32(mut a, RCX, 8)
+                cmp_rr(mut a, RCX, RDX)
+                jcc_label(mut a, 0x8E, l_up_q8) // jle
+                bind_label(mut a, l_up_q8d)
+                vzeroupper_op(mut a)
+                let l_up_q = new_label(mut a)
+                let l_up_qd = new_label(mut a)
+                cmp_rr(mut a, RCX, tail_r)
+                jcc_label(mut a, 0x83, l_up_qd) // jae
+                bind_label(mut a, l_up_q)
+                load16_z_idx2(mut a, R11, R10, RCX)
+                add_ri32(mut a, R11, -343)
+                imul_rri32(mut a, RAX, R11, 3237)
+                shr_imm(mut a, RAX, 20)
+                mov_rr(mut a, RDX, R11)
+                imul_rri32(mut a, R11, RAX, 68)
+                sub_rr(mut a, RDX, R11)
+                shl_imm(mut a, RAX, 8)
+                mov_rr(mut a, R11, RDX)
+                sub_rr(mut a, R11, RAX)
+                imul_rri32(mut a, R11, R11, 3641)
+                shr_imm(mut a, R11, 16)
+                add_rr(mut a, R11, R11)
+                sub_rr(mut a, RDX, R11)
+                store64_idx8(mut a, q_r, RCX, RDX)
+                add_ri32(mut a, RCX, 1)
+                cmp_rr(mut a, RCX, tail_r)
+                jcc_label(mut a, 0x82, l_up_q)
+                bind_label(mut a, l_up_qd)
+                add_ri32(mut a, RSP, 45056)
+                jmp_label(mut a, es.blk_lbls[bfs_lp_em.exit_bb])
+                // Bail exit (tail exceeded 16376 or qsafe): flush state and resume exact i64 loop!
+                bind_label(mut a, l_u16_bail)
+                lea_disp(mut a, R10, RSP, 11840)
+                sub_rr(mut a, head_r, R10); shr_imm(mut a, head_r, 1)
+                sub_rr(mut a, RAX, R10); shr_imm(mut a, RAX, 1); mov_rr(mut a, tail_r, RAX)
+                load64(mut a, q_r, RSP, 16)
+                load64(mut a, qsafe_r, RSP, 24)
+                load64(mut a, lt_r, RSP, 32)
+                load64(mut a, op_r, RSP, 40)
+                lea_disp(mut a, R10, RSP, 407)
+                xor_rr(mut a, RCX, RCX)
+                xor_rr(mut a, RDX, RDX)
+                let l_ub_lo = new_label(mut a)
+                bind_label(mut a, l_ub_lo)
+                vpmovzxbq_y_idx1(mut a, 0, R10, RDX)
+                vmovdqu_idx8_y(mut a, lt_r, RCX, 0, 0)
+                add_ri32(mut a, R10, 4)
+                add_ri32(mut a, RCX, 4)
+                test_ri32(mut a, RCX, 15)
+                jcc_label(mut a, 0x85, l_ub_lo)
+                add_ri32(mut a, R10, 2)
+                test_ri32(mut a, RCX, 255)
+                jcc_label(mut a, 0x85, l_ub_lo)
+                add_ri32(mut a, R10, 36)
+                cmp_ri32(mut a, RCX, 4096)
+                jcc_label(mut a, 0x82, l_ub_lo)
+                vzeroupper_op(mut a)
+                load64(mut a, RCX, RSP, 48)
+                lea_disp(mut a, R10, RSP, 11840)
+                let l_ub_q = new_label(mut a)
+                let l_ub_qd = new_label(mut a)
+                cmp_rr(mut a, RCX, tail_r)
+                jcc_label(mut a, 0x83, l_ub_qd)
+                bind_label(mut a, l_ub_q)
+                load16_z_idx2(mut a, R11, R10, RCX)
+                add_ri32(mut a, R11, -343)
+                imul_rri32(mut a, RAX, R11, 3237)
+                shr_imm(mut a, RAX, 20)
+                mov_rr(mut a, RDX, R11)
+                imul_rri32(mut a, R11, RAX, 68)
+                sub_rr(mut a, RDX, R11)
+                shl_imm(mut a, RAX, 8)
+                mov_rr(mut a, R11, RDX)
+                sub_rr(mut a, R11, RAX)
+                imul_rri32(mut a, R11, R11, 3641)
+                shr_imm(mut a, R11, 16)
+                add_rr(mut a, R11, R11)
+                sub_rr(mut a, RDX, R11)
+                store64_idx8(mut a, q_r, RCX, RDX)
+                add_ri32(mut a, RCX, 1)
+                cmp_rr(mut a, RCX, tail_r)
+                jcc_label(mut a, 0x82, l_ub_q)
+                bind_label(mut a, l_ub_qd)
+                add_ri32(mut a, RSP, 45056)
+                jmp_label(mut a, l_i64_fb)
+                bind_label(mut a, l_pk_fail)
+                add_ri32(mut a, RSP, 45056)
+            }
+            bind_label(mut a, l_i64_fb)
+            // Hoist ALL queue indices to raw pointers ONCE for the entire BFS loop:
+            //   [RSP+16] = saved q_r, [RSP+24] = saved qsafe_r
+            //   head_r = &queue[head], RAX = &queue[tail], qsafe_r = &queue[qsafe], q_r = RSP + 8 (dead sink #2!)
+            store64(mut a, RSP, 16, q_r)
+            store64(mut a, RSP, 24, qsafe_r)
+            lea_sib_scale(mut a, RAX, q_r, tail_r, 3)
+            lea_sib_scale(mut a, head_r, q_r, head_r, 3)
+            lea_sib_scale(mut a, qsafe_r, q_r, qsafe_r, 3)
+            lea_disp(mut a, q_r, RSP, 8)
+            let l_lp_top = new_label(mut a)
+            let l_lp_chk = new_label(mut a)
+            let l_lp_slow = new_label(mut a)
+            while (here(a) & 15) != 0 { emit8(mut a, 0x90) }
+            if a.last_lhdr_off < 0 { a.last_lhdr_off = here(a) }
+            bind_label(mut a, l_lp_top)
+            cmp_rr(mut a, RAX, qsafe_r)
+            jcc_label(mut a, 0x87, l_lp_slow) // ja slow (100% predicted NOT-TAKEN!)
+            load64(mut a, cur_r, head_r, 0)
+            add_ri32(mut a, head_r, 8)
+            load64_idx8(mut a, lv_r, lt_r, cur_r)
+            cmp_ri32(mut a, lv_r, bfs_lp_em.lv_skip_imm)
+            jcc_label(mut a, 0x8E, l_lp_chk) // jle loop_check
+            mov_rr(mut a, RDX, cur_r)
+            shl_imm(mut a, RDX, 3)
+            lea_sib_scale(mut a, tail_r, op_r, RDX, 0)
+            add_rr(mut a, RDX, lt_r)
+            // Check if ALL steps can use 100% branchless boundary clamping (0 boundary branch mispredicts!)
+            var all_bl = true
+            var eff_sh: List<i64> = []
+            var eff_msk: List<i64> = []
+            var cur_sh_v: i64 = 0
+            var cur_msk_v: i64 = 0
+            for si in 0usize..n_st {
+                if ch.step_extract[si] {
+                    cur_sh_v = ch.step_shift[si]
+                    cur_msk_v = ch.step_mask[si]
+                }
+                eff_sh.push(cur_sh_v)
+                eff_msk.push(cur_msk_v)
+                let sm = cur_msk_v << cur_sh_v
+                if cur_msk_v <= 0 or cur_sh_v < 0 or cur_sh_v > 24 or sm > 0x7FFFFFFF or ch.step_delta[si] == 0 {
+                    all_bl = false
+                }
+                if not ch.step_is_gt0[si] and ch.step_cmp_imm[si] != cur_msk_v {
+                    all_bl = false
+                }
+            }
+            if all_bl {
+                for si in 0usize..n_st {
+                    let cr = ch.step_coord_r[si]
+                    let dlt = ch.step_delta[si]
+                    let disp = dlt * 8
+                    let sm = eff_msk[si] << eff_sh[si]
+                    // Compute clamped byte offset cr = guard ? disp : 0 (0 is ALWAYS in-bounds at cur!)
+                    // If guard is false: cr == 0 -> [rdx+0] == lv_r, force nl = lv_r -> cmp ALWAYS LE -> 0 side effects!
+                    xor_rr(mut a, cr, cr)
+                    mov_ri64(mut a, R10, disp)
+                    if ch.step_is_gt0[si] {
+                        test_ri32(mut a, cur_r, sm)
+                        cmovne_rr(mut a, cr, R10)
+                    } else {
+                        mov_rr(mut a, RCX, cur_r)
+                        and_ri32(mut a, RCX, sm)
+                        cmp_ri32(mut a, RCX, sm)
+                        cmovne_rr(mut a, cr, R10)
+                    }
+                    mov_rr(mut a, R11, lv_r)
+                    alu_rm64_sib0(mut a, 0x2B, R11, tail_r, cr)
+                    lea_sib_scale(mut a, R10, RDX, cr, 0)
+                    lea_disp(mut a, RCX, cur_r, dlt)
+                    test_rr(mut a, cr, cr)
+                    cmove_rr(mut a, R11, lv_r)
+                    alu_rm64_sib0(mut a, 0x3B, R11, RDX, cr)
+                    cmovle_rr(mut a, R10, RSP)
+                    store64(mut a, R10, 0, R11)
+                    mov_rr(mut a, R10, RAX)
+                    cmovle_rr(mut a, R10, q_r)
+                    store64(mut a, R10, 0, RCX)
+                    lea_disp(mut a, R10, RAX, 8)
+                    cmovg_rr(mut a, RAX, R10)
+                }
+            } else {
+            var lg_lbls: List<i32> = []
+            var lb_lbls: List<i32> = []
+            for _ in 0usize..n_st {
+                lg_lbls.push(new_label(mut a))
+                lb_lbls.push(new_label(mut a))
+            }
+            lg_lbls.push(l_lp_chk)
+            for si in 0usize..n_st {
+                bind_label(mut a, lg_lbls[si])
+                let cr = ch.step_coord_r[si]
+                if ch.step_extract[si] {
+                    if ch.step_shift[si] == 0 {
+                        mov_rr(mut a, cr, cur_r)
+                    } else {
+                        rorx_rri(mut a, cr, cur_r, ch.step_shift[si])
+                    }
+                    and_ri32(mut a, cr, ch.step_mask[si])
+                }
+                var fail_lbl = lg_lbls[si + 1]
+                if ch.step_is_gt0[si] and si + 1 < n_st and not ch.step_extract[si + 1] and not ch.step_is_gt0[si + 1] and ch.step_cmp_imm[si + 1] > 0 and ch.step_coord_v[si + 1] == ch.step_coord_v[si] {
+                    fail_lbl = lb_lbls[si + 1]
+                }
+                if ch.step_is_gt0[si] {
+                    if not ch.step_extract[si] { test_rr(mut a, cr, cr) }
+                    jcc_label(mut a, 0x84, fail_lbl)
+                } else {
+                    cmp_ri32(mut a, cr, ch.step_cmp_imm[si])
+                    jcc_label(mut a, 0x83, fail_lbl)
+                }
+                bind_label(mut a, lb_lbls[si])
+                let dlt = ch.step_delta[si]
+                let disp = dlt * 8
+                mov_rr(mut a, R11, lv_r)
+                alu_rm64(mut a, 0x2B, R11, tail_r, disp)
+                lea_disp(mut a, R10, RDX, disp)
+                lea_disp(mut a, RCX, cur_r, dlt)
+                cmp_rm64(mut a, R11, RDX, disp)
+                cmovle_rr(mut a, R10, RSP)
+                store64(mut a, R10, 0, R11)
+                mov_rr(mut a, R10, RAX)
+                cmovle_rr(mut a, R10, q_r)
+                store64(mut a, R10, 0, RCX)
+                lea_disp(mut a, R10, RAX, 8)
+                cmovg_rr(mut a, RAX, R10)
+            }
+            }
+            bind_label(mut a, l_lp_chk)
+            cmp_rr(mut a, head_r, RAX)
+            jcc_label(mut a, 0x82, l_lp_top) // jb loop_top
+            // Restore original register state on normal exit
+            load64(mut a, q_r, RSP, 16)
+            load64(mut a, qsafe_r, RSP, 24)
+            sub_rr(mut a, head_r, q_r); shr_imm(mut a, head_r, 3)
+            sub_rr(mut a, RAX, q_r); shr_imm(mut a, RAX, 3); mov_rr(mut a, tail_r, RAX)
+            jmp_label(mut a, es.blk_lbls[bfs_lp_em.exit_bb])
+            bind_label(mut a, l_lp_slow)
+            load64(mut a, q_r, RSP, 16)
+            load64(mut a, qsafe_r, RSP, 24)
+            sub_rr(mut a, head_r, q_r); shr_imm(mut a, head_r, 3)
+            sub_rr(mut a, RAX, q_r); shr_imm(mut a, RAX, 3); mov_rr(mut a, tail_r, RAX)
+            jmp_label(mut a, es.blk_lbls[bfs_lp_em.slow_bb])
+            continue
+        }
+        }
+        if use_rsp_ch and fa.ssa_gpr.len() > 0 {
+        let bfs_ch_em = match_bfs_chain(f, fa, bi)
         if bfs_ch_em.ok {
             let n_st = bfs_ch_em.step_delta.len()
             // Hoist RDX = &light[cur], RAX = &queue[tail], and tail_r = &opacity[cur] (overwritten at exit!)
@@ -18722,7 +19747,9 @@ fn emit_function(a: mut Asm, f: IrFn, cur_fn_idx: i64, jts: List<List<i32>>, com
             }
             continue
         }
-        let bfs_bi = if not large_x64 { match_bfs_relax(f, fa, bi) } else { no_bfs_relax() }
+        }
+        if fa.alloca_gpr.len() > 0 {
+        let bfs_bi = match_bfs_relax(f, fa, bi)
         if bfs_bi.ok {
             // 100% branchless zero-STLF relaxation & enqueue!
             // On Win64 non-leaf frames (has_real_call => 32B call shadow space at [RSP]):
@@ -18793,6 +19820,8 @@ fn emit_function(a: mut Asm, f: IrFn, cur_fn_idx: i64, jts: List<List<i32>>, com
                 if bfs_bi.oob_bb < 0 { used_oob = true }
             }
             continue
+        }
+        }
         }
         let blk_em = __calxc_borrow_blk(f.blocks, bi).insts
         let n_inst = blk_em.len()
@@ -22060,10 +23089,6 @@ fn emit_function(a: mut Asm, f: IrFn, cur_fn_idx: i64, jts: List<List<i32>>, com
                 Ret => {
                     if ins.a >= 0 {
                         load_val(mut a, f, fa, RAX, ins.a)
-                        if is_iso_tls_idx {
-                            lea_disp(mut a, RCX, RAX, 1)
-                            store_data64(mut a, DATA_ISO_TLS_CACHE, RCX)
-                        }
                     } else if not match f.ret_ty { Void => true, _ => false } {
                         mov_ri64(mut a, RAX, 0)
                     }
@@ -22091,7 +23116,7 @@ fn emit_function(a: mut Asm, f: IrFn, cur_fn_idx: i64, jts: List<List<i32>>, com
                             ol_run_lo = cur_n
                             if cur_n + 2 > a.ol_pts_cap {
                                 let nc = if a.ol_pts_cap < 1024 { 2048usize } else { a.ol_pts_cap * 2 }
-                                a.ol_pts.reserve(nc); a.ol_pts_cap = nc
+                                a.ol_pts.reserve(nc - cur_n); a.ol_pts_cap = nc
                             }
                             unsafe {
                                 let pp = a.ol_pts.as_mut_ptr()
@@ -22103,7 +23128,7 @@ fn emit_function(a: mut Asm, f: IrFn, cur_fn_idx: i64, jts: List<List<i32>>, com
                             let cur_n = a.ol_pts.len()
                             if cur_n + 1 > a.ol_pts_cap {
                                 let nc = if a.ol_pts_cap < 1024 { 2048usize } else { a.ol_pts_cap * 2 }
-                                a.ol_pts.reserve(nc); a.ol_pts_cap = nc
+                                a.ol_pts.reserve(nc - cur_n); a.ol_pts_cap = nc
                             }
                             unsafe {
                                 a.ol_pts.as_mut_ptr().add(cur_n).write(i32.wrap(ol_post_off))
@@ -22274,7 +23299,7 @@ fn emit_function(a: mut Asm, f: IrFn, cur_fn_idx: i64, jts: List<List<i32>>, com
             a.ol_runs_hi.set_len(ol_run_start)
         }
     }
-    resolve_fn_local_labels(mut a, fn_start, fix_start, fnfix_start, rtfix_start, compact_align, large_x64, rec_ol_fn, ol_pt_start, mut es)
+    resolve_fn_local_labels(mut a, fn_start, fix_start, fnfix_start, rtfix_start, compact_align, large_x64, force_fp, rec_ol_fn, ol_pt_start, mut es)
     __calxc_scratch_end()
     return ukey
 }
@@ -22318,6 +23343,9 @@ struct X64ParCtx {
     icf_master: List<u8>
     icf_fn_offs: List<i64>
     icf_out_fx: List<Fixup>
+    icf_out_fxk: List<u8>
+    icf_out_fxo: List<i64>
+    icf_out_fxt: List<i64>
     icf_out_fno: List<i64>
     icf_out_fnt: List<i32>
     icf_out_rto: List<i64>
@@ -22400,6 +23428,7 @@ struct X64ParCtx {
     str_p_key: i32
     caller_loc_fn: i32
     str_byte_at_loc_fn: i32
+    fast_iso_tls: bool
 }
 
 fn parse_x64_jobs() -> usize {
@@ -22499,6 +23528,7 @@ fn x64_par_worker(ctx: mut X64ParCtx) {
         mt_noop_fn: -1,
         caller_loc_fn: ctx.caller_loc_fn,
         str_byte_at_loc_fn: ctx.str_byte_at_loc_fn,
+        fast_iso_tls: ctx.fast_iso_tls,
         compact_imm: false,
         touched_rsp: false,
         ol_pts: [],
@@ -22739,6 +23769,7 @@ fn x64_ol_hash_run(ctx: mut X64ParCtx, lrec: mut List<i64>, cap_l: mut usize, sh
         let e_fi = ctx.icf_ch_end[cid]
         let ptb = ctx.ol_ch_pt_base[cid]
         let max_need = ctx.chunks[cid].ol_pts.len() + 16
+        __calxc_scratch_begin()
         if max_need > cap_l {
             cap_l = max_need
             lrec = []; lrec.reserve(cap_l * 4); unsafe { lrec.set_len(cap_l * 4) }
@@ -23024,6 +24055,7 @@ fn x64_ol_hash_run(ctx: mut X64ParCtx, lrec: mut List<i64>, cap_l: mut usize, sh
                 }
             }
         }
+        __calxc_scratch_pause()
         if ctx.ol_ch_sh[cid].len() < 129 { ctx.ol_ch_sh[cid] = [0; 129] }
         var acc: i32 = 0
         for s in 0usize..128 {
@@ -23055,6 +24087,8 @@ fn x64_ol_hash_run(ctx: mut X64ParCtx, lrec: mut List<i64>, cap_l: mut usize, sh
             }
         }
     }
+    cap_l = 0; lrec = []
+    __calxc_scratch_free()
 }
 
 fn x64_ol_match_run(
@@ -23089,6 +24123,7 @@ fn x64_ol_match_run(
             continue
         }
         let need4 = nc << 2
+        __calxc_scratch_begin()
         if sh_rec.len() < need4 {
             let cap = nc + (nc >> 2) + 4096
             sh_rec = []; sh_rec.reserve(cap << 2); unsafe { sh_rec.set_len(cap << 2) }
@@ -23206,6 +24241,7 @@ fn x64_ol_match_run(
                 ng_out += 1
             }
         }
+        __calxc_scratch_pause()
         ctx.ol_sh_glo[sh].clear(); ctx.ol_sh_ghi[sh].clear(); ctx.ol_sh_gleaf[sh].clear(); ctx.ol_sh_gfp[sh].clear()
         ctx.ol_sh_mfi[sh].clear(); ctx.ol_sh_mpab[sh].clear()
         if ng_out > 0 {
@@ -23235,6 +24271,9 @@ fn x64_ol_match_run(
             }
         }
     }
+    sh_rec = []; b_head = []; c_next = []; c_vis = []
+    w_glo = []; w_ghi = []; w_glf = []; w_gfp = []; w_mfi = []; w_mpab = []
+    __calxc_scratch_free()
 }
 
 fn x64_stitch_pool_worker(ctx: mut X64ParCtx) {
@@ -23700,10 +24739,14 @@ fn x64_ol_stub_worker(ctx: mut X64ParCtx) {
                     mb_p.add(usize.wrap(code_off)).cast<u32>().write(u32.wrap(v))
                 }
                 var s_fxp = fxd_p.add(sid).read()
+                let out_fxk_p = ctx.icf_out_fxk.as_mut_ptr()
+                let out_fxo_p = ctx.icf_out_fxo.as_mut_ptr()
+                let out_fxt_p = ctx.icf_out_fxt.as_mut_ptr()
                 for xi in fxl..fxh {
-                    var fx = ctx.chunks[scid].fixups[xi]
-                    fx.code_off += s_delta
-                    ctx.icf_out_fx[s_fxp] = fx
+                    let fx = ctx.chunks[scid].fixups[xi]
+                    out_fxk_p.add(s_fxp).write(u8.wrap(fix_kind_tag(fx.kind)))
+                    out_fxo_p.add(s_fxp).write(fx.code_off + s_delta)
+                    out_fxt_p.add(s_fxp).write(fx.target)
                     s_fxp += 1
                 }
                 var s_rtp = rtd_p.add(sid).read()
@@ -23858,16 +24901,20 @@ fn icf_copy_chunk(ctx: mut X64ParCtx, cid: usize) {
                 var fp = fx_pos
                 var cur_rf = slo
                 var cur_shf: i64 = 0
+                let out_fxk_p = ctx.icf_out_fxk.as_mut_ptr()
+                let out_fxo_p = ctx.icf_out_fxo.as_mut_ptr()
+                let out_fxt_p = ctx.icf_out_fxt.as_mut_ptr()
                 for xi in ctx.icf_f_fx_lo[fi]..ctx.icf_f_fx_hi[fi] {
-                    var fx = ctx.chunks[cid].fixups[xi]
+                    let fx = ctx.chunks[cid].fixups[xi]
                     while cur_rf < shi and (sbe_p.add(cur_rf).read() & 0xFFFFFFFF) <= fx.code_off {
                         let be = sbe_p.add(cur_rf).read()
                         cur_shf += ((be & 0xFFFFFFFF) - (be >> 32)) - 5
                         cur_rf += 1
                     }
                     if cur_rf < shi and fx.code_off >= (sbe_p.add(cur_rf).read() >> 32) { continue }
-                    fx.code_off = dst_fn_beg + (fx.code_off - beg) - cur_shf
-                    ctx.icf_out_fx[fp] = fx
+                    out_fxk_p.add(fp).write(u8.wrap(fix_kind_tag(fx.kind)))
+                    out_fxo_p.add(fp).write(dst_fn_beg + (fx.code_off - beg) - cur_shf)
+                    out_fxt_p.add(fp).write(fx.target)
                     fp += 1
                 }
                 fx_pos = fp
@@ -23940,11 +24987,19 @@ fn icf_copy_chunk(ctx: mut X64ParCtx, cid: usize) {
             }
         }
         var fp = fx_pos
-        for xi in r_fx_lo..r_fx_hi {
-            var fx = ctx.chunks[cid].fixups[xi]
-            fx.code_off += delta
-            ctx.icf_out_fx[fp] = fx
-            fp += 1
+        if r_fx_lo < r_fx_hi {
+            unsafe {
+                let out_fxk_p = ctx.icf_out_fxk.as_mut_ptr()
+                let out_fxo_p = ctx.icf_out_fxo.as_mut_ptr()
+                let out_fxt_p = ctx.icf_out_fxt.as_mut_ptr()
+                for xi in r_fx_lo..r_fx_hi {
+                    let fx = ctx.chunks[cid].fixups[xi]
+                    out_fxk_p.add(fp).write(u8.wrap(fix_kind_tag(fx.kind)))
+                    out_fxo_p.add(fp).write(fx.code_off + delta)
+                    out_fxt_p.add(fp).write(fx.target)
+                    fp += 1
+                }
+            }
         }
         fx_pos = fp
         var rp = rt_p
@@ -24317,17 +25372,19 @@ fn stitch_with_icf(a: mut Asm, ctx: own X64ParCtx, n_fns: usize, n_workers: usiz
                 }
                 if tot_ng > 0 {
                     if st_cur > ctx.ol_st_meta.len() {
-                        var ncap = ctx.ol_st_meta.len()
+                        let old_st = ctx.ol_st_meta.len()
+                        var ncap = old_st
                         while ncap < st_cur { ncap = ncap * 2 }
-                        ctx.ol_st_meta.reserve(ncap); unsafe { ctx.ol_st_meta.set_len(ncap) }
-                        ctx.ol_st_lfi.reserve(ncap); unsafe { ctx.ol_st_lfi.set_len(ncap) }
-                        ctx.ol_st_fp.reserve(ncap); unsafe { ctx.ol_st_fp.set_len(ncap) }
+                        ctx.ol_st_meta.reserve(ncap - old_st); unsafe { ctx.ol_st_meta.set_len(ncap) }
+                        ctx.ol_st_lfi.reserve(ncap - old_st); unsafe { ctx.ol_st_lfi.set_len(ncap) }
+                        ctx.ol_st_fp.reserve(ncap - old_st); unsafe { ctx.ol_st_fp.set_len(ncap) }
                     }
                     if rn_cur > ctx.ol_raw_fs.len() {
-                        var rcap = ctx.ol_raw_fs.len()
+                        let old_rn = ctx.ol_raw_fs.len()
+                        var rcap = old_rn
                         while rcap < rn_cur { rcap = rcap * 2 }
-                        ctx.ol_raw_fs.reserve(rcap); unsafe { ctx.ol_raw_fs.set_len(rcap) }
-                        ctx.ol_raw_be.reserve(rcap); unsafe { ctx.ol_raw_be.set_len(rcap) }
+                        ctx.ol_raw_fs.reserve(rcap - old_rn); unsafe { ctx.ol_raw_fs.set_len(rcap) }
+                        ctx.ol_raw_be.reserve(rcap - old_rn); unsafe { ctx.ol_raw_be.set_len(rcap) }
                     }
                     if p_idx + 1 == pass_tgts.len() { ctx.ol_phase = 999999 }
                     ctx.next[0] = 0
@@ -24360,7 +25417,9 @@ fn stitch_with_icf(a: mut Asm, ctx: own X64ParCtx, n_fns: usize, n_workers: usiz
     ctx.icf_dst_code = [0; k]
     ctx.icf_dst_fx = [0; k]
     ctx.icf_dst_rt = [0; k]
+    __calxc_ast_pause()
     ctx.icf_fn_offs = [0; n_fns]
+    __calxc_ast_begin()
     ctx.next[0] = 0
     if n_bg > 0 and k >= 8 {
         ctx.next[3] = 0; ctx.next[2] = 7; _ = __calxc_atomic_add(mut ctx.next, 1, 1)
@@ -24452,21 +25511,32 @@ fn stitch_with_icf(a: mut Asm, ctx: own X64ParCtx, n_fns: usize, n_workers: usiz
             }
         }
     }
+    __calxc_ast_pause()
     var master_buf: List<u8> = []
     master_buf.reserve(tot_code + 65536)
     unsafe { master_buf.set_len(tot_code) }
-    var out_fixups: List<Fixup> = []
-    out_fixups.reserve(tot_fx)
-    unsafe { out_fixups.set_len(tot_fx) }
     var out_rt_offs: List<i64> = []
     out_rt_offs.reserve(tot_rt)
     unsafe { out_rt_offs.set_len(tot_rt) }
     var out_rt_tgts: List<i32> = []
     out_rt_tgts.reserve(tot_rt)
     unsafe { out_rt_tgts.set_len(tot_rt) }
+    __calxc_scratch_begin()
+    var out_fxk: List<u8> = []
+    out_fxk.reserve(tot_fx)
+    unsafe { out_fxk.set_len(tot_fx) }
+    var out_fxo: List<i64> = []
+    out_fxo.reserve(tot_fx)
+    unsafe { out_fxo.set_len(tot_fx) }
+    var out_fxt: List<i64> = []
+    out_fxt.reserve(tot_fx)
+    unsafe { out_fxt.set_len(tot_fx) }
+    __calxc_scratch_pause()
 
     ctx.icf_master = master_buf
-    ctx.icf_out_fx = out_fixups
+    ctx.icf_out_fxk = out_fxk
+    ctx.icf_out_fxo = out_fxo
+    ctx.icf_out_fxt = out_fxt
     ctx.icf_out_rto = out_rt_offs
     ctx.icf_out_rtt = out_rt_tgts
     ctx.next[0] = 0
@@ -24480,7 +25550,7 @@ fn stitch_with_icf(a: mut Asm, ctx: own X64ParCtx, n_fns: usize, n_workers: usiz
             icf_copy_chunk(mut ctx, cid)
         }
     }
-    // Emit all outlined stubs in parallel across persistent pool workers!
+    // Emit all outlined stubs in parallel across persistent pool workers (zero heap allocs!)
     if n_st > 0 {
         ctx.next[0] = 0
         let n_sl = (n_st + 1023) / 1024
@@ -24497,15 +25567,13 @@ fn stitch_with_icf(a: mut Asm, ctx: own X64ParCtx, n_fns: usize, n_workers: usiz
         _ = __calxc_atomic_add(mut ctx.next, 1, 1)
         for hi in 0usize..pool_hnd.len() { __calxc_join(pool_hnd[hi]) }
     }
-    let t1 = if prof_x { unsafe { Instant.now() } } else { t0 }
-    if prof_x and n_st > 0 {
-        eprintln("  [prof:ol] stubs={n_st} sites={ol_n_sites} saved={ol_saved_bytes}B ol_ms={t_ol.secs_since(t_match) * 1000.0:.1}ms")
-    }
-    a.buf = ctx.icf_master
-    a.buf_cap = tot_code + 65536
-    a.fixups = ctx.icf_out_fx
-    a.rt_fix_offs = ctx.icf_out_rto
-    a.rt_fix_tgts = ctx.icf_out_rtt
+    let out_fn_offs = ctx.icf_fn_offs
+    let out_master = ctx.icf_master
+    let out_rto = ctx.icf_out_rto
+    let out_rtt = ctx.icf_out_rtt
+    let out_fxk_f = ctx.icf_out_fxk
+    let out_fxo_f = ctx.icf_out_fxo
+    let out_fxt_f = ctx.icf_out_fxt
     if prof_x {
         var b_sm: i64 = 0; var b_md: i64 = 0; var b_bg: i64 = 0; var b_gt: i64 = 0
         var c_sm: i64 = 0; var c_md: i64 = 0; var c_bg: i64 = 0; var c_gt: i64 = 0
@@ -24529,13 +25597,40 @@ fn stitch_with_icf(a: mut Asm, ctx: own X64ParCtx, n_fns: usize, n_workers: usiz
                 if top_sz.len() > 10 { _ = top_sz.pop(); _ = top_fi.pop() }
             }
         }
-        eprintln("  [prof:icf] passes={pass + 1} folded={n_folded}/{n_fns} saved={bytes_saved}B idx={t_idx.secs_since(t0) * 1000.0:.1}ms match={t_match.secs_since(t_str) * 1000.0:.1}ms copy+patch={t1.secs_since(t_ol) * 1000.0:.1}ms")
+        let t1_p = unsafe { Instant.now() }
+        if n_st > 0 {
+            eprintln("  [prof:ol] stubs={n_st} sites={ol_n_sites} saved={ol_saved_bytes}B ol_ms={t_ol.secs_since(t_match) * 1000.0:.1}ms")
+        }
+        eprintln("  [prof:icf] passes={pass + 1} folded={n_folded}/{n_fns} saved={bytes_saved}B idx={t_idx.secs_since(t0) * 1000.0:.1}ms match={t_match.secs_since(t_str) * 1000.0:.1}ms copy+patch={t1_p.secs_since(t_ol) * 1000.0:.1}ms")
         eprintln("  [prof:sz] <=64B:{c_sm}({b_sm}B) <=512B:{c_md}({b_md}B) <=4K:{c_bg}({b_bg}B) >4K:{c_gt}({b_gt}B)")
         var top_s = String("  [prof:top10]")
         for ti in 0usize..top_fi.len() { top_s.push_str(" f{top_fi[ti]}={top_sz[ti]}B") }
         eprintln(top_s)
     }
-    return ctx.icf_fn_offs
+    __calxc_ast_free()
+    var out_fixups: List<Fixup> = []
+    out_fixups.reserve(tot_fx)
+    unsafe {
+        let fxk_p = out_fxk_f.as_ptr()
+        let fxo_p = out_fxo_f.as_ptr()
+        let fxt_p = out_fxt_f.as_ptr()
+        for fi in 0usize..tot_fx {
+            let kt = fxk_p.add(fi).read()
+            let fk = if kt == 4u8 { FixKind.StrAddr }
+                else if kt == 5u8 { FixKind.DataAddr }
+                else if kt == 3u8 { FixKind.IatCall }
+                else if kt == 2u8 { FixKind.RtCall }
+                else { FixKind.FnCall }
+            out_fixups.push(Fixup { kind: fk, code_off: fxo_p.add(fi).read(), target: fxt_p.add(fi).read() })
+        }
+    }
+    __calxc_scratch_free()
+    a.buf = out_master
+    a.buf_cap = tot_code + 65536
+    a.fixups = out_fixups
+    a.rt_fix_offs = out_rto
+    a.rt_fix_tgts = out_rtt
+    return out_fn_offs
 }
 
 fn emit_all_fns(a: mut Asm, m: IrModule, compact_align: bool, force_fp: bool, pdata_meta: mut List<i64>) -> List<i64> {
@@ -24544,171 +25639,8 @@ fn emit_all_fns(a: mut Asm, m: IrModule, compact_align: bool, force_fp: bool, pd
     let use_icf = compact_align and not force_fp and a.buf.len() == 0
     let prof_x = (variable("CALXC_PROFILE") ?? String()) == "1"
     let n_jobs: usize = if not force_fp and __calxc_is_native() and n_fns >= 128 { parse_x64_jobs() } else { 1 }
-    if n_jobs <= 1 {
+    if n_jobs <= 1 and not use_icf {
         var es = new_emit_scratch()
-        if use_icf {
-            var sa = Asm {
-                os: a.os,
-                buf: [],
-                buf_cap: 0,
-                fixups: [],
-                fn_fix_offs: [],
-                fn_fix_tgts: [],
-                rt_fix_offs: [],
-                rt_fix_tgts: [],
-                lfix_offs: [],
-                lfix_lbls: [],
-                lfix_kind: [],
-                labels: [],
-                jt_fix_offs: [],
-                jt_fix_bases: [],
-                jt_fix_tgts: [],
-                str_true: a.str_true,
-                str_false: a.str_false,
-                str_nl: a.str_nl,
-                str_oob: a.str_oob,
-                str_dot: a.str_dot,
-                str_minus: a.str_minus,
-                str_bcrypt: a.str_bcrypt,
-                str_bcrypt_fn: a.str_bcrypt_fn,
-                str_win: a.str_win,
-                str_linux: a.str_linux,
-                str_io_err: a.str_io_err,
-                str_rt_dll: a.str_rt_dll,
-                str_rt_dll_fb: a.str_rt_dll_fb,
-                str_cx_alloc: a.str_cx_alloc,
-                str_cx_free: a.str_cx_free,
-                str_cx_th_spawn: a.str_cx_th_spawn,
-                str_cx_looks_end: a.str_cx_looks_end,
-                str_leak_cx_alloc: a.str_leak_cx_alloc,
-                str_c_dll_name: a.str_c_dll_name,
-                str_c_dll_path: a.str_c_dll_path,
-                str_empty: a.str_empty,
-                str_p_div0: a.str_p_div0,
-                str_p_none: a.str_p_none,
-                str_p_err: a.str_p_err,
-                str_p_key: a.str_p_key,
-                last_rbp_end: -1,
-                last_rbp_disp: 0,
-                last_rbp_reg: -1,
-                last_mov_end: -1,
-                last_mov_dst: -1,
-                last_mov_src: -1,
-        last_flags_end: -1,
-        last_flags_reg: -1,
-        last_lhdr_off: 0,
-                mt_noop_fn: a.mt_noop_fn,
-                caller_loc_fn: a.caller_loc_fn,
-                str_byte_at_loc_fn: a.str_byte_at_loc_fn,
-                compact_imm: false,
-                touched_rsp: false,
-                ol_pts: [],
-                ol_pts_cap: 0,
-                ol_runs_lo: [],
-                ol_runs_hi: [],
-                ol_lj_off: [],
-                ol_lj_tgt: [],
-                ol_lj_kind: [],
-            }
-            var s_fn_offs: List<i64> = []
-            var s_fn_hashes: List<i64> = []
-            var s_fx_lo: List<usize> = []
-            var s_fn_lo: List<usize> = []
-            var s_rt_lo: List<usize> = []
-            var s_ol_run_lo: List<usize> = []
-            var s_lj_lo: List<usize> = []
-            for fi in 0usize..n_fns {
-                s_fx_lo.push(sa.fixups.len())
-                s_fn_lo.push(sa.fn_fix_offs.len())
-                s_rt_lo.push(sa.rt_fix_offs.len())
-                s_ol_run_lo.push(sa.ol_runs_lo.len())
-                s_lj_lo.push(sa.ol_lj_off.len())
-                if m.fns[fi].blocks.len() == 0 {
-                    s_fn_offs.push(here(sa))
-                    s_fn_hashes.push(0)
-                    continue
-                }
-                let f_beg = here(sa)
-                s_fn_offs.push(f_beg)
-                _ = emit_function(mut sa, m.fns[fi], i64.wrap(fi), m.jump_tables, compact_align, large_x64, false, false, mut es)
-                let fl = here(sa) - f_beg
-                if fl > 0 and fl <= 524288 {
-                    let fi32 = i32.wrap(fi)
-                    var fh = hash_bytes_sample(sa.buf, usize.wrap(f_beg), usize.wrap(fl))
-                    let fx_lo = s_fx_lo[s_fx_lo.len() - 1]
-                    let fx_hi = sa.fixups.len()
-                    fh = (fh ^ i64.wrap(fx_hi - fx_lo)) * 1099511628211
-                    for xi in fx_lo..fx_hi {
-                        let fx = sa.fixups[xi]
-                        fh = (fh ^ (fx.code_off - f_beg)) * 1099511628211
-                        fh = (fh ^ fix_kind_tag(fx.kind)) * 1099511628211
-                        fh = (fh ^ fx.target) * 1099511628211
-                    }
-                    let r_lo = s_rt_lo[s_rt_lo.len() - 1]
-                    let r_hi = sa.rt_fix_offs.len()
-                    fh = (fh ^ i64.wrap(r_hi - r_lo)) * 1099511628211
-                    for ri in r_lo..r_hi {
-                        fh = (fh ^ (sa.rt_fix_offs[ri] - f_beg)) * 1099511628211
-                        fh = (fh ^ i64(sa.rt_fix_tgts[ri])) * 1099511628211
-                    }
-                    let fn_lo_h = s_fn_lo[s_fn_lo.len() - 1]
-                    let fn_hi_h = sa.fn_fix_offs.len()
-                    fh = (fh ^ i64.wrap(fn_hi_h - fn_lo_h)) * 1099511628211
-                    for xi in fn_lo_h..fn_hi_h {
-                        let t0_h = sa.fn_fix_tgts[xi]
-                        let nt_h: i32 = if t0_h == fi32 { -2 } else { t0_h }
-                        fh = (fh ^ (sa.fn_fix_offs[xi] - f_beg)) * 1099511628211
-                        fh = (fh ^ i64(nt_h)) * 1099511628211
-                    }
-                    s_fn_hashes.push(fh)
-                } else {
-                    s_fn_hashes.push(0)
-                }
-            }
-            __calxc_scratch_free()
-            let ch = X64Chunk {
-                buf: sa.buf,
-                fn_offs: s_fn_offs,
-                fn_hashes: s_fn_hashes,
-                fn_fx_lo: s_fx_lo,
-                fn_fn_lo: s_fn_lo,
-                fn_rt_lo: s_rt_lo,
-                fn_ol_run_lo: s_ol_run_lo,
-                fn_lj_lo: s_lj_lo,
-                fixups: sa.fixups,
-                fn_fix_offs: sa.fn_fix_offs,
-                fn_fix_tgts: sa.fn_fix_tgts,
-                rt_fix_offs: sa.rt_fix_offs,
-                rt_fix_tgts: sa.rt_fix_tgts,
-                ol_pts: sa.ol_pts,
-                ol_runs_lo: sa.ol_runs_lo,
-                ol_runs_hi: sa.ol_runs_hi,
-                ol_lj_off: sa.ol_lj_off,
-                ol_lj_tgt: sa.ol_lj_tgt,
-                ol_lj_kind: sa.ol_lj_kind,
-            }
-            let sctx = X64ParCtx {
-                m: new_module(), starts: [], ends: [], weights: [], order: [],
-                chunks: [ch], next: [0, 0, 0, 0, 0, 0],
-                os: a.os, compact_align: true, large_x64: large_x64, prof_x: prof_x, ch_ns: [],
-                icf_master: [], icf_fn_offs: [], icf_out_fx: [], icf_out_fno: [], icf_out_fnt: [], icf_out_rto: [], icf_out_rtt: [],
-                icf_canon: [], icf_f_beg: [], icf_f_len: [], icf_f_fx_lo: [], icf_f_fx_hi: [], icf_f_fn_lo: [], icf_f_fn_hi: [],
-                icf_f_rt_lo: [], icf_f_rt_hi: [], icf_ch_start: [], icf_ch_end: [], icf_dst_code: [], icf_dst_fx: [], icf_dst_fn: [], icf_dst_rt: [],
-                ol_f_slo: [], ol_f_shi: [], ol_s_be: [], ol_s_stub: [], ol_stub_offs: [], ol_f_lj_lo: [], ol_f_lj_hi: [],
-                ol_tgt_b: 0, ol_max_b: 0, ol_phase: 0, ol_n_fns: 0, ol_st_n: 0,
-                ol_f_cid: [], ol_f_run_lo: [], ol_f_run_hi: [], ol_ch_pt_base: [], ol_pt_used: [],
-                ol_ch_h: [], ol_ch_sh: [],
-                ol_sh_glo: [], ol_sh_ghi: [], ol_sh_gleaf: [], ol_sh_gfp: [], ol_sh_mfi: [], ol_sh_mpab: [],
-                ol_sh_st_base: [], ol_sh_raw_base: [], ol_sh_sav: [], ol_raw_fs: [], ol_raw_be: [],
-                ol_st_meta: [], ol_st_lfi: [], ol_st_fp: [], ol_st_fxd: [], ol_st_rtd: [],
-                str_true: -1, str_false: -1, str_nl: -1, str_oob: -1, str_dot: -1, str_minus: -1,
-                str_bcrypt: -1, str_bcrypt_fn: -1, str_win: -1, str_linux: -1, str_io_err: -1,
-                str_rt_dll: -1, str_rt_dll_fb: -1, str_cx_alloc: -1, str_cx_free: -1, str_cx_th_spawn: -1, str_cx_looks_end: -1, str_leak_cx_alloc: -1,
-                str_c_dll_name: -1, str_c_dll_path: -1, str_empty: -1, str_p_div0: -1, str_p_none: -1, str_p_err: -1, str_p_key: -1,
-                caller_loc_fn: -1, str_byte_at_loc_fn: -1,
-            }
-            return stitch_with_icf(mut a, sctx, n_fns, 1, prof_x, [])
-        }
         var fn_offs: List<i64> = []
         for fi in 0usize..n_fns {
             if m.fns[fi].blocks.len() == 0 {
@@ -24737,6 +25669,7 @@ fn emit_all_fns(a: mut Asm, m: IrModule, compact_align: bool, force_fp: bool, pd
         return fn_offs
     }
 
+    if use_icf { __calxc_ast_begin() }
     // Weighted deterministic chunk partitioning + LPT work-stealing order for giant-function balance
     var total_w: i64 = 0
     for fi in 0usize..n_fns {
@@ -24827,7 +25760,7 @@ fn emit_all_fns(a: mut Asm, m: IrModule, compact_align: bool, force_fp: bool, pd
         large_x64: large_x64,
         prof_x: prof_x,
         ch_ns: if prof_x { [0i64; k] } else { [] },
-        icf_master: [], icf_fn_offs: [], icf_out_fx: [], icf_out_fno: [], icf_out_fnt: [], icf_out_rto: [], icf_out_rtt: [],
+        icf_master: [], icf_fn_offs: [], icf_out_fx: [], icf_out_fxk: [], icf_out_fxo: [], icf_out_fxt: [], icf_out_fno: [], icf_out_fnt: [], icf_out_rto: [], icf_out_rtt: [],
         icf_canon: [], icf_f_beg: [], icf_f_len: [], icf_f_fx_lo: [], icf_f_fx_hi: [], icf_f_fn_lo: [], icf_f_fn_hi: [],
         icf_f_rt_lo: [], icf_f_rt_hi: [], icf_ch_start: [], icf_ch_end: [], icf_dst_code: [], icf_dst_fx: [], icf_dst_fn: [], icf_dst_rt: [],
         ol_f_slo: [], ol_f_shi: [], ol_s_be: [], ol_s_stub: [], ol_stub_offs: [], ol_f_lj_lo: [], ol_f_lj_hi: [],
@@ -24864,20 +25797,38 @@ fn emit_all_fns(a: mut Asm, m: IrModule, compact_align: bool, force_fp: bool, pd
         str_p_key: a.str_p_key,
         caller_loc_fn: a.caller_loc_fn,
         str_byte_at_loc_fn: a.str_byte_at_loc_fn,
+        fast_iso_tls: a.fast_iso_tls,
     }
 
     let xt0 = if prof_x { unsafe { Instant.now() } } else { unsafe { Instant.now() } }
     var n_workers = n_jobs
     if n_workers > k { n_workers = k }
-    var handles: List<i64> = []
-    for _ in 1usize..n_workers {
-        handles.push(__calxc_spawn_x64(x64_par_worker, mut ctx))
-    }
-    x64_par_worker(mut ctx)
-    for hi in 0usize..handles.len() {
-        if handles[hi] != 0 {
-            __calxc_join(handles[hi])
+    var pre_pool: List<i64> = []
+    if use_icf and n_workers > 1 {
+        ctx.next[0] = 0; ctx.next[1] = 0; ctx.next[2] = 0; ctx.next[3] = 0
+        for _ in 1usize..n_workers {
+            let hp = __calxc_spawn_x64(x64_stitch_pool_worker, mut ctx)
+            if hp != 0 { pre_pool.push(hp) }
         }
+        let n_pbg = i64.wrap(pre_pool.len())
+        if n_pbg > 0 {
+            ctx.next[3] = 0; ctx.next[2] = 0; _ = __calxc_atomic_add(mut ctx.next, 1, 1)
+        }
+        x64_par_worker(mut ctx)
+        if n_pbg > 0 { pool_wait_ge(mut ctx.next, 3, n_pbg) }
+    } else if n_workers > 1 {
+        var handles: List<i64> = []
+        for _ in 1usize..n_workers {
+            handles.push(__calxc_spawn_x64(x64_par_worker, mut ctx))
+        }
+        x64_par_worker(mut ctx)
+        for hi in 0usize..handles.len() {
+            if handles[hi] != 0 {
+                __calxc_join(handles[hi])
+            }
+        }
+    } else {
+        x64_par_worker(mut ctx)
     }
     let xt1 = if prof_x { unsafe { Instant.now() } } else { xt0 }
 
@@ -24885,13 +25836,18 @@ fn emit_all_fns(a: mut Asm, m: IrModule, compact_align: bool, force_fp: bool, pd
         if prof_x {
             var max_us: i64 = 0
             var sum_us: i64 = 0
+            var tot_cb: usize = 0; var tot_olp: usize = 0; var tot_olr: usize = 0; var tot_ollj: usize = 0
             for ci in 0usize..ctx.ch_ns.len() {
                 sum_us += ctx.ch_ns[ci]
                 if ctx.ch_ns[ci] > max_us { max_us = ctx.ch_ns[ci] }
+                tot_cb += ctx.chunks[ci].buf.len()
+                tot_olp += ctx.chunks[ci].ol_pts.len()
+                tot_olr += ctx.chunks[ci].ol_runs_lo.len()
+                tot_ollj += ctx.chunks[ci].ol_lj_off.len()
             }
-            eprintln("  [prof:x64] par={xt1.secs_since(xt0) * 1000.0:.1}ms sum_cpu={f64.nearest(sum_us) / 1000.0:.1}ms max_ch={f64.nearest(max_us) / 1000.0:.1}ms | chunks={k} jobs={n_workers}")
+            eprintln("  [prof:x64] par={xt1.secs_since(xt0) * 1000.0:.1}ms sum_cpu={f64.nearest(sum_us) / 1000.0:.1}ms max_ch={f64.nearest(max_us) / 1000.0:.1}ms | chunks={k} jobs={n_workers} cb={tot_cb} olp={tot_olp} olr={tot_olr} ollj={tot_ollj}")
         }
-        return stitch_with_icf(mut a, ctx, n_fns, n_workers, prof_x, [])
+        return stitch_with_icf(mut a, ctx, n_fns, n_workers, prof_x, pre_pool)
     }
 
     // Pre-size master a.buf, fixups, rt_fix_offs, rt_fix_tgts, fn_offs ONCE (zero multi-MiB growth reallocs!)
@@ -25053,6 +26009,7 @@ pub fn compile_x64_with_cdll(m: mut IrModule, os: TargetOs, c_dll_name: String, 
     var iso_run_fi: i32 = -1
     var iso_pop_fi: i32 = -1
     var iso_tls_fi: i32 = -1
+    var iso_tls_get_fi: i32 = -1
     var mt_noop_fn: i32 = -1
     var caller_loc_fn: i32 = -1
     var str_byte_at_loc_fn: i32 = -1
@@ -25157,12 +26114,30 @@ pub fn compile_x64_with_cdll(m: mut IrModule, os: TargetOs, c_dll_name: String, 
                 if m.fns[fi].name == "__calx_iso_run" { iso_run_fi = i32.wrap(fi) }
                 else if m.fns[fi].name == "__calx_iso_pop" { iso_pop_fi = i32.wrap(fi) }
                 else if m.fns[fi].name == "__calx_mt_noop" { mt_noop_fn = i32.wrap(fi) }
-            } else if nl == 18 and m.fns[fi].name == "__calx_iso_tls_idx" {
-                iso_tls_fi = i32.wrap(fi)
+            } else if nl == 18 {
+                if m.fns[fi].name == "__calx_iso_tls_idx" { iso_tls_fi = i32.wrap(fi) }
+                else if m.fns[fi].name == "__calx_iso_tls_get" { iso_tls_get_fi = i32.wrap(fi) }
             }
         }
     }
     let has_iso_veh = is_win and iso_run_fi >= 0 and iso_pop_fi >= 0 and iso_tls_fi >= 0
+    var fast_iso_tls = is_win and iso_tls_get_fi >= 0 and not is_calxc_self and iso_run_fi < 0 and not has_cx_threads and not use_cx_alloc and not use_cx_stacks and not track_cx_leaks
+    if fast_iso_tls {
+        for fi in 0usize..m.fns.len() {
+            if not fast_iso_tls { break }
+            if m.fns[fi].name == "__calx_iso_tls_get" or m.fns[fi].name == "__calx_iso_tls_idx" { continue }
+            if m.fns[fi].name.contains("plugin") or m.fns[fi].name.contains("catch_panic") or m.fns[fi].name.contains("iso_run") or m.fns[fi].name.contains("fuel") or m.fns[fi].name.contains("__calx_mt_") or m.fns[fi].name.contains("thread") {
+                fast_iso_tls = false; break
+            }
+            let ni_f = m.fns[fi].insts.len()
+            for ii in 0usize..ni_f {
+                if (m.fns[fi].insts[ii].c_ty & 1) != 0 { continue }
+                if match m.fns[fi].insts[ii].op { DlOpen | DlSym | ThreadSpawn | ThreadJoin => true, _ => false } {
+                    fast_iso_tls = false; break
+                }
+            }
+        }
+    }
 
     var str_true: i32 = -1
     var str_false: i32 = -1
@@ -25236,6 +26211,7 @@ pub fn compile_x64_with_cdll(m: mut IrModule, os: TargetOs, c_dll_name: String, 
         }
     }
     if has_cx_par_rt { has_cx_threads = true }
+    if has_cx_threads { fast_iso_tls = false }
     if str_true < 0 { str_true = i32.wrap(m.strings.len()); m.strings.push(String("true")) }
     if str_false < 0 { str_false = i32.wrap(m.strings.len()); m.strings.push(String("false")) }
     if str_nl < 0 { str_nl = i32.wrap(m.strings.len()); m.strings.push(String("\n")) }
@@ -25331,6 +26307,7 @@ pub fn compile_x64_with_cdll(m: mut IrModule, os: TargetOs, c_dll_name: String, 
         mt_noop_fn: mt_noop_fn,
         caller_loc_fn: caller_loc_fn,
         str_byte_at_loc_fn: str_byte_at_loc_fn,
+        fast_iso_tls: fast_iso_tls,
         compact_imm: false,
         touched_rsp: false,
         ol_pts: [],
@@ -25756,6 +26733,7 @@ pub fn compile_x64_lib(m: mut IrModule, os: TargetOs, exports: List<ExportEntry>
         mt_noop_fn: mt_noop_fn,
         caller_loc_fn: lib_caller_loc_fn,
         str_byte_at_loc_fn: lib_str_ba_loc_fn,
+        fast_iso_tls: false,
         compact_imm: false,
         touched_rsp: false,
         ol_pts: [],

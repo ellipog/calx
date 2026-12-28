@@ -754,7 +754,7 @@ pub fn emit_pe64(img: CodeImage) -> List<u8> {
     push_u16(mut pe, 3)                       // Subsystem: IMAGE_SUBSYSTEM_WINDOWS_CUI (Console)
     push_u16(mut pe, 0x8100)                  // DllCharacteristics: NX_COMPAT | TERMINAL_SERVER_AWARE
     push_u64(mut pe, 0x1000000)               // SizeOfStackReserve (16 MiB)
-    push_u64(mut pe, 0x100000)                // SizeOfStackCommit (1 MiB)
+    push_u64(mut pe, 0x10000)                 // SizeOfStackCommit (64 KiB — avoids 1 MiB startup page-commit tax!)
     push_u64(mut pe, 0x100000)                // SizeOfHeapReserve (1 MiB)
     push_u64(mut pe, 0x10000)                 // SizeOfHeapCommit (64 KiB)
     push_u32(mut pe, 0)                       // LoaderFlags
