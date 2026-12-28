@@ -3531,13 +3531,15 @@ fn safe_is_dir(p_in: String) -> bool {
     let lp = win_long_path(p_in.copy())
     if os() == "windows" {
         if let ok(k32) = unsafe { CLibrary.open(String("kernel32.dll")) } {
-            let gfa = unsafe { k32.symbol(String("GetFileAttributesA")).to_fn<extern "C" fn(*const u8) -> u32>() }
-            let pb = c_str_bytes(lp.replace("/", "\\"))
-            let attrs = unsafe { gfa(pb.as_ptr()) }
+            let mbtwc = unsafe { k32.symbol(String("MultiByteToWideChar")).to_fn<extern "C" fn(u32, u32, *const u8, i32, *u8, i32) -> i32>() }
+            let gfa = unsafe { k32.symbol(String("GetFileAttributesW")).to_fn<extern "C" fn(*const u8) -> u32>() }
+            let pw = win_utf8_to_utf16z(mbtwc, lp.replace("/", "\\"))
+            let attrs = unsafe { gfa(pw.as_ptr()) }
             unsafe { k32.close() }
-            if attrs != 0xFFFFFFFFu32 {
-                return (attrs & 0x10u32) != 0u32
+            if attrs == 0xFFFFFFFFu32 {
+                return false
             }
+            return (attrs & 0x10u32) != 0u32
         }
     }
     if unsafe { cx_fs_stat(p_in.as_ptr(), p_in.len()) } != 0 {
