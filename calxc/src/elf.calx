@@ -2,7 +2,7 @@
 // Synthesizes standalone Linux ELF64 executables, PIC ET_DYN shared objects,
 // and ET_REL static library archives with zero libc and zero external linker/archiver.
 
-import x64.{CodeImage}
+import x64.{CodeImage, C_IMPORT_BASE, c_import_name}
 
 fn __calxc_bytes_append(dst: mut List<u8>, src: List<u8>) {
     for i in 0usize..src.len() { dst.push(src[i]) }
@@ -154,23 +154,9 @@ fn dedup_elf_exports(exports: List<ElfExport>) -> List<ElfExport> {
     return out
 }
 
-// --- ELF64 Static Executable Emitter ---
-
-pub fn emit_elf64(img: CodeImage) -> List<u8> {
-    let base_vaddr: i64 = 0x400000
-    let page_align: i64 = 0x1000
-    let ehdr_sz: i64 = 64
-    let phdr_sz: i64 = 56
-    let n_phdrs: i64 = 3 // PT_LOAD(RX), PT_LOAD(RW), PT_GNU_STACK(RW)
-    let hdr_total: i64 = ehdr_sz + n_phdrs * phdr_sz // 232 bytes
-
-    let text_off: i64 = align_up(hdr_total, 16) // 0xF0
-    let text_vaddr: i64 = base_vaddr + text_off
-    let text_sz: i64 = i64.wrap(img.code.len())
-
-    // Build .rodata (only referenced length-prefixed strings) right after .text in the RX segment
-    let rdata_off: i64 = align_up(text_off + text_sz, 16)
-    let rdata_vaddr: i64 = base_vaddr + rdata_off
+// The strings the code uses, each after its length and once however many times it's used, from
+// `rdata_vaddr`, and the address of each of the image's strings.
+fn build_rodata(img: CodeImage, rdata_vaddr: i64) -> (List<u8>, List<i64>) {
     var str_used: List<bool> = [false; img.strings.len()]
     for i in 0usize..img.fixups.len() {
         let fx = img.fixups[i]
@@ -225,6 +211,219 @@ pub fn emit_elf64(img: CodeImage) -> List<u8> {
         for si in 0usize..slen { rdata.push(img.strings[i].byte_at(si)) }
         rdata.push(0u8)
     }
+    return (rdata, str_vaddrs)
+}
+
+fn push_phdr(elf: mut List<u8>, p_type: i64, flags: i64, off: i64, vaddr: i64, filesz: i64, memsz: i64, p_align: i64) {
+    push_u32(mut elf, p_type)
+    push_u32(mut elf, flags)
+    push_u64(mut elf, off)
+    push_u64(mut elf, vaddr)
+    push_u64(mut elf, vaddr)
+    push_u64(mut elf, filesz)
+    push_u64(mut elf, memsz)
+    push_u64(mut elf, p_align)
+}
+
+fn pad_to(b: mut List<u8>, off: i64) {
+    while i64.wrap(b.len()) < off { b.push(0u8) }
+}
+
+// --- ELF64 Dynamically Linked Executable Emitter ---
+
+// A program that calls C: the dynamic loader opens the libraries in `needed`, fills the GOT with
+// the glibc functions the code calls (see `c_import_name`), then starts it. Libraries are looked
+// for in `runpath`'s folders first, separated by colons.
+pub fn emit_elf64_dyn(img: CodeImage, needed: List<String>, runpath: String) -> List<u8> {
+    let base: i64 = 0x400000
+    let page: i64 = 0x1000
+
+    // What the code takes from C, in the order of the GOT's slots
+    var slot_of: Map<i64, i64> = Map<i64, i64>()
+    var imports: List<i64> = []
+    for i in 0usize..img.fixups.len() {
+        let fx = img.fixups[i]
+        if match fx.kind { IatCall => fx.target >= C_IMPORT_BASE, _ => false } and not slot_of.contains(fx.target) {
+            slot_of.insert(fx.target, i64.wrap(imports.len()))
+            imports.push(fx.target)
+        }
+    }
+    let n_imp = i64.wrap(imports.len())
+
+    var dynstr: List<u8> = [0u8]
+    var needed_offs: List<i64> = []
+    for i in 0usize..needed.len() { needed_offs.push(add_strtab(mut dynstr, needed[i].copy())) }
+    let runpath_off = add_strtab(mut dynstr, runpath.copy())
+    var dynsym: List<u8> = []
+    push_zeros(mut dynsym, 24)
+    for i in 0usize..imports.len() {
+        push_u32(mut dynsym, add_strtab(mut dynstr, c_import_name(imports[i])))
+        dynsym.push(0x12u8) // STB_GLOBAL, STT_FUNC
+        dynsym.push(0u8)
+        push_u16(mut dynsym, 0) // undefined, so the loader finds it
+        push_u64(mut dynsym, 0)
+        push_u64(mut dynsym, 0)
+    }
+    // A hash table of one bucket, all its symbols in one chain
+    var hash: List<u8> = []
+    push_u32(mut hash, 1)
+    push_u32(mut hash, n_imp + 1)
+    push_u32(mut hash, if n_imp > 0 { 1 } else { 0 })
+    push_u32(mut hash, 0)
+    for i in 1i64..(n_imp + 1) { push_u32(mut hash, if i < n_imp { i + 1 } else { 0 }) }
+
+    let interp = String("/lib64/ld-linux-x86-64.so.2")
+    let n_phdrs: i64 = 7
+    let interp_off = 64 + n_phdrs * 56
+    let interp_sz = i64.wrap(interp.len()) + 1
+    let hash_off = align_up(interp_off + interp_sz, 8)
+    let dynsym_off = align_up(hash_off + i64.wrap(hash.len()), 8)
+    let dynstr_off = dynsym_off + i64.wrap(dynsym.len())
+    let rela_off = align_up(dynstr_off + i64.wrap(dynstr.len()), 8)
+    let rela_sz = n_imp * 24
+    let text_off = align_up(rela_off + rela_sz, 16)
+    let text_vaddr = base + text_off
+    let text_sz = i64.wrap(img.code.len())
+    let rdata_off = align_up(text_off + text_sz, 16)
+    let (rdata, str_vaddrs) = build_rodata(img, base + rdata_off)
+    let rx_sz = rdata_off + i64.wrap(rdata.len())
+
+    // The writable segment: .dynamic and .got from the file, then the zeroed data
+    let dyn_off = align_up(rx_sz, 16)
+    let dyn_vaddr = align_up(base + rx_sz, page) + (dyn_off & (page - 1))
+    let n_dyn = i64.wrap(needed.len()) + 13
+    let got_off = dyn_off + n_dyn * 16
+    let got_vaddr = dyn_vaddr + n_dyn * 16
+    let rw_filesz = n_dyn * 16 + n_imp * 8
+    let data_vaddr = align_up(dyn_vaddr + rw_filesz, 64)
+    let rw_memsz = data_vaddr + img.data_size - dyn_vaddr
+    let file_end = dyn_off + rw_filesz
+
+    var shstrtab: List<u8> = [0u8]
+    let nm_interp = add_strtab(mut shstrtab, String(".interp"))
+    let nm_hash = add_strtab(mut shstrtab, String(".hash"))
+    let nm_dynsym = add_strtab(mut shstrtab, String(".dynsym"))
+    let nm_dynstr = add_strtab(mut shstrtab, String(".dynstr"))
+    let nm_rela = add_strtab(mut shstrtab, String(".rela.dyn"))
+    let nm_text = add_strtab(mut shstrtab, String(".text"))
+    let nm_rodata = add_strtab(mut shstrtab, String(".rodata"))
+    let nm_dynamic = add_strtab(mut shstrtab, String(".dynamic"))
+    let nm_got = add_strtab(mut shstrtab, String(".got"))
+    let nm_bss = add_strtab(mut shstrtab, String(".bss"))
+    let nm_shstrtab = add_strtab(mut shstrtab, String(".shstrtab"))
+    let shdr_off = align_up(file_end + i64.wrap(shstrtab.len()), 8)
+    let n_shdrs: i64 = 12
+
+    var elf: List<u8> = []
+    elf.reserve(usize.wrap(shdr_off + n_shdrs * 64))
+    elf.push(0x7Fu8); elf.push(b'E'); elf.push(b'L'); elf.push(b'F')
+    elf.push(2u8) // ELFCLASS64
+    elf.push(1u8) // ELFDATA2LSB
+    elf.push(1u8) // EV_CURRENT
+    elf.push(0u8) // ELFOSABI_NONE
+    push_zeros(mut elf, 8)
+    push_u16(mut elf, 2) // ET_EXEC
+    push_u16(mut elf, 62) // EM_X86_64
+    push_u32(mut elf, 1)
+    push_u64(mut elf, text_vaddr + img.entry_off)
+    push_u64(mut elf, 64) // e_phoff
+    push_u64(mut elf, shdr_off)
+    push_u32(mut elf, 0)
+    push_u16(mut elf, 64)
+    push_u16(mut elf, 56)
+    push_u16(mut elf, n_phdrs)
+    push_u16(mut elf, 64)
+    push_u16(mut elf, n_shdrs)
+    push_u16(mut elf, n_shdrs - 1)
+
+    push_phdr(mut elf, 6, 4, 64, base + 64, n_phdrs * 56, n_phdrs * 56, 8) // PT_PHDR
+    push_phdr(mut elf, 3, 4, interp_off, base + interp_off, interp_sz, interp_sz, 1) // PT_INTERP
+    push_phdr(mut elf, 1, 5, 0, base, rx_sz, rx_sz, page) // PT_LOAD, R X
+    push_phdr(mut elf, 1, 6, dyn_off, dyn_vaddr, rw_filesz, rw_memsz, page) // PT_LOAD, RW
+    push_phdr(mut elf, 2, 6, dyn_off, dyn_vaddr, n_dyn * 16, n_dyn * 16, 8) // PT_DYNAMIC
+    push_phdr(mut elf, 7, 4, dyn_off, dyn_vaddr, 0, 8, 8) // PT_TLS: one zeroed word per thread, at fs:[-8]
+    push_phdr(mut elf, 0x6474E551, 6, 0, 0, 0, 0, 16) // PT_GNU_STACK
+
+    push_ascii(mut elf, interp)
+    pad_to(mut elf, hash_off)
+    __calxc_bytes_append(mut elf, hash)
+    pad_to(mut elf, dynsym_off)
+    __calxc_bytes_append(mut elf, dynsym)
+    __calxc_bytes_append(mut elf, dynstr)
+    pad_to(mut elf, rela_off)
+    for i in 0i64..n_imp {
+        push_u64(mut elf, got_vaddr + i * 8)
+        push_u64(mut elf, ((i + 1) << 32) | 6) // R_X86_64_GLOB_DAT
+        push_u64(mut elf, 0)
+    }
+    pad_to(mut elf, text_off)
+    __calxc_bytes_append(mut elf, img.code)
+    for i in 0usize..img.fixups.len() {
+        let fx = img.fixups[i]
+        var target: i64 = -1
+        match fx.kind {
+            StrAddr => { target = str_vaddrs[usize.wrap(fx.target)] },
+            DataAddr => { target = data_vaddr + fx.target },
+            IatCall => { if let slot = slot_of.get(fx.target) { target = got_vaddr + slot * 8 } },
+            _ => {},
+        }
+        if target >= 0 { patch_u32(mut elf, text_off + fx.code_off, target - (text_vaddr + fx.code_off + 4)) }
+    }
+    pad_to(mut elf, rdata_off)
+    __calxc_bytes_append(mut elf, rdata)
+    pad_to(mut elf, dyn_off)
+
+    let end_dyn = dyn_off + n_dyn * 16
+    for i in 0usize..needed_offs.len() { push_u64(mut elf, 1); push_u64(mut elf, needed_offs[i]) } // DT_NEEDED
+    if not runpath.is_empty() { push_u64(mut elf, 29); push_u64(mut elf, runpath_off) } // DT_RUNPATH
+    push_u64(mut elf, 4); push_u64(mut elf, base + hash_off) // DT_HASH
+    push_u64(mut elf, 5); push_u64(mut elf, base + dynstr_off) // DT_STRTAB
+    push_u64(mut elf, 6); push_u64(mut elf, base + dynsym_off) // DT_SYMTAB
+    push_u64(mut elf, 10); push_u64(mut elf, i64.wrap(dynstr.len())) // DT_STRSZ
+    push_u64(mut elf, 11); push_u64(mut elf, 24) // DT_SYMENT
+    push_u64(mut elf, 7); push_u64(mut elf, base + rela_off) // DT_RELA
+    push_u64(mut elf, 8); push_u64(mut elf, rela_sz) // DT_RELASZ
+    push_u64(mut elf, 9); push_u64(mut elf, 24) // DT_RELAENT
+    push_u64(mut elf, 30); push_u64(mut elf, 8) // DT_FLAGS: DF_BIND_NOW
+    push_u64(mut elf, 21); push_u64(mut elf, 0) // DT_DEBUG, where the loader tells a debugger its libraries
+    pad_to(mut elf, end_dyn) // DT_NULL
+    push_zeros(mut elf, n_imp * 8)
+    __calxc_bytes_append(mut elf, shstrtab)
+    pad_to(mut elf, shdr_off)
+
+    push_shdr(mut elf, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    push_shdr(mut elf, nm_interp, 1, 2, base + interp_off, interp_off, interp_sz, 0, 0, 1, 0)
+    push_shdr(mut elf, nm_hash, 5, 2, base + hash_off, hash_off, i64.wrap(hash.len()), 3, 0, 8, 4)
+    push_shdr(mut elf, nm_dynsym, 11, 2, base + dynsym_off, dynsym_off, i64.wrap(dynsym.len()), 4, 1, 8, 24)
+    push_shdr(mut elf, nm_dynstr, 3, 2, base + dynstr_off, dynstr_off, i64.wrap(dynstr.len()), 0, 0, 1, 0)
+    push_shdr(mut elf, nm_rela, 4, 2, base + rela_off, rela_off, rela_sz, 3, 0, 8, 24)
+    push_shdr(mut elf, nm_text, 1, 6, text_vaddr, text_off, text_sz, 0, 0, 16, 0)
+    push_shdr(mut elf, nm_rodata, 1, 2, base + rdata_off, rdata_off, i64.wrap(rdata.len()), 0, 0, 16, 0)
+    push_shdr(mut elf, nm_dynamic, 6, 3, dyn_vaddr, dyn_off, n_dyn * 16, 4, 0, 8, 16)
+    push_shdr(mut elf, nm_got, 1, 3, got_vaddr, got_off, n_imp * 8, 0, 0, 8, 8)
+    push_shdr(mut elf, nm_bss, 8, 3, data_vaddr, file_end, img.data_size, 0, 0, 64, 0)
+    push_shdr(mut elf, nm_shstrtab, 3, 0, 0, file_end, i64.wrap(shstrtab.len()), 0, 0, 1, 0)
+    return elf
+}
+
+// --- ELF64 Static Executable Emitter ---
+
+pub fn emit_elf64(img: CodeImage) -> List<u8> {
+    let base_vaddr: i64 = 0x400000
+    let page_align: i64 = 0x1000
+    let ehdr_sz: i64 = 64
+    let phdr_sz: i64 = 56
+    let n_phdrs: i64 = 3 // PT_LOAD(RX), PT_LOAD(RW), PT_GNU_STACK(RW)
+    let hdr_total: i64 = ehdr_sz + n_phdrs * phdr_sz // 232 bytes
+
+    let text_off: i64 = align_up(hdr_total, 16) // 0xF0
+    let text_vaddr: i64 = base_vaddr + text_off
+    let text_sz: i64 = i64.wrap(img.code.len())
+
+    // Build .rodata (only referenced length-prefixed strings) right after .text in the RX segment
+    let rdata_off: i64 = align_up(text_off + text_sz, 16)
+    let rdata_vaddr: i64 = base_vaddr + rdata_off
+    let (rdata, str_vaddrs) = build_rodata(img, rdata_vaddr)
     let rdata_sz: i64 = i64.wrap(rdata.len())
     let rx_filesz: i64 = rdata_off + rdata_sz
 

@@ -1,5 +1,6 @@
 // CLX-335: `@repr(c)` structs and unions without any C: where their fields are, that a copy is its
 // own, and that a field, an array in one and a list of them can be used as any other's.
+// usize: 64
 import std.memory.{uninit}
 
 type Float = f32

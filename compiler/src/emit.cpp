@@ -2364,7 +2364,7 @@ private:
                     out_ += t->item->c_union ? " }; };\n" : " };\n";
                     if (t->item->repr_c) {
                         // What the header promises C, said of the struct this C uses.
-                        CLayout l = c_layout(t, opt_.wasm32 ? 4 : 8);
+                        CLayout l = c_layout(t, opt_.ptr32 ? 4 : 8);
                         out_ += "_Static_assert(sizeof(struct " + ctype(t) + ") == " + std::to_string(l.size) + ", \"" +
                                 std::string(t->item->repr_name) + "\");\n";
                         out_ += "_Static_assert(_Alignof(struct " + ctype(t) + ") == " + std::to_string(l.align) + ", \"" +
