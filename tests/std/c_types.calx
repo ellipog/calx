@@ -1,0 +1,63 @@
+// CLX-335: std.c's names for C's types, and C strings to and from Calx's.
+import std.c
+import std.c.{CStr, CStrs}
+
+@repr(c)
+struct Named {
+    id: c.int
+    name: [c.uchar; 8]
+    size: c.size_t
+    ratio: c.double
+}
+
+extern "C" {
+    fn strlen(s: *const u8) -> c.size_t
+    fn atoi(s: *const u8) -> c.int
+    fn strtoll(s: *const u8, end: **u8, base: c.int) -> c.longlong
+}
+
+fn main() {
+    // An alias is the type it names, so numbers go between them as they are.
+    let n: c.int = 5
+    let wide: i32 = n
+    println("{wide}")    // out: 5
+
+    let text = CStr.new("héllo")!
+    println("{text.len()} {unsafe { strlen(text.as_ptr()) }} {text.text()!}")    // out: 6 6 héllo
+    let empty = CStr.new("")!
+    println("{empty.len()} {empty.is_empty()} {unsafe { empty.as_ptr().read() }}")    // out: 0 true 0
+    println("{CStr.new("a\0b") == none}")    // out: true
+
+    let digits = CStr.new("-1234567890123x")!
+    unsafe {
+        var end: *u8 = null_ptr()
+        println("{strtoll(digits.as_ptr(), addr_of(mut end), 10)} {end.read()}")    // out: -1234567890123 120
+        println("{atoi(CStr.new("77")!.as_ptr().add(1))}")    // out: 7
+        println("{CStr.read(digits.as_ptr().add(12))!.text()!}")    // out: 23x
+        println("{CStr.read(null_ptr()) == none} {CStr.read_at_most(null_ptr(), 3) == none}")    // out: true true
+    }
+
+    // Text in an array in a struct, with a zero byte and without.
+    let short = Named { id: 1, name: [71, 80, 85, 0, 9, 9, 9, 9], size: 2, ratio: 0.5 }
+    let full = Named { id: 2, name: [65; 8], size: 3, ratio: 1.5 }
+    unsafe {
+        println("{CStr.read(short.name.as_ptr())!.text()!}")    // out: GPU
+        println("{CStr.read_at_most(short.name.as_ptr(), 8)!.text()!}")    // out: GPU
+        println("{CStr.read_at_most(full.name.as_ptr(), 8)!.text()!}")    // out: AAAAAAAA
+    }
+
+    // Bytes that aren't UTF-8.
+    let bytes: List<u8> = [97, 255, 98, 0]
+    let odd = unsafe { CStr.read(bytes.as_ptr())! }
+    println("{odd.text() == none} {odd.text_lossy()}")    // out: true a�b
+
+    // `char**`, after the value has moved.
+    let made = CStrs.new(["loadfile", "", "movie.mkv"])!
+    let args = made
+    println("{args.len()} {args.is_empty()}")    // out: 3 false
+    unsafe {
+        let p = args.as_ptr()
+        println("{strlen(p.read())} {strlen(p.read_at(1))} {strlen(p.read_at(2))} {p.read_at(3).is_null()}")    // out: 8 0 9 true
+    }
+    println("{CStrs.new(["a", "b\0"]) == none} {unsafe { CStrs.new([])!.as_ptr().read().is_null() }}")    // out: true true
+}
