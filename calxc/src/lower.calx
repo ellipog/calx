@@ -18,6 +18,7 @@ fn cli_has_flag(flag: str) -> bool {
     var buf: List<u8> = [0u8; flen]
     for i in 1usize..n {
         if unsafe { cx_arg_len(i) } == flen {
+            if flen == 0 { continue }
             unsafe { _ = memcpy(buf.as_mut_ptr(), cx_arg(i), flen) }
             var eq = true
             for k in 0usize..flen {
@@ -1874,9 +1875,10 @@ fn get_or_emit_drop_glue(lo: mut Lowerer, tn: String) -> i32 {
     let existing = __calxc_get_str_i32(lo.fn_map, key)
     if existing >= 0 { return existing }
     if lo.par_mode {
-        if not lo.par_seen_reqs.contains(key) {
+        let psk = "{key}|{tn}|{lo.cur_mod}"
+        if not lo.par_seen_reqs.contains(psk) {
             __calxc_main_enter()
-            lo.par_seen_reqs.insert(fresh_main_str(key.copy()))
+            lo.par_seen_reqs.insert(fresh_main_str(psk.copy()))
             lo.par_drop_reqs.push(ParTypeReq { full_tn: fresh_main_str(tn.copy()), cur_mod: fresh_main_str(lo.cur_mod.copy()) })
             __calxc_main_exit()
         }
@@ -8261,9 +8263,10 @@ fn get_or_emit_derived_disp(lo: mut Lowerer, full_tn: String) -> i32 {
     let is_en = lo.enum_map.contains(base) and lo.enum_has_payload.contains(base)
     if si < 0 and not is_en { return -1 }
     if lo.par_mode {
-        if not lo.par_seen_reqs.contains(key) {
+        let psk = "{key}|{full_tn}|{lo.cur_mod}"
+        if not lo.par_seen_reqs.contains(psk) {
             __calxc_main_enter()
-            lo.par_seen_reqs.insert(fresh_main_str(key.copy()))
+            lo.par_seen_reqs.insert(fresh_main_str(psk.copy()))
             lo.par_disp_reqs.push(ParTypeReq { full_tn: fresh_main_str(full_tn.copy()), cur_mod: fresh_main_str(lo.cur_mod.copy()) })
             __calxc_main_exit()
         }
@@ -8472,9 +8475,10 @@ fn get_or_emit_derived_eq(lo: mut Lowerer, full_tn: String) -> i32 {
     let is_opt = full_tn.ends_with("?")
     if si < 0 and not is_en and not is_tup and not is_lst and not is_opt { return -1 }
     if lo.par_mode {
-        if not lo.par_seen_reqs.contains(key) {
+        let psk = "{key}|{full_tn}|{lo.cur_mod}"
+        if not lo.par_seen_reqs.contains(psk) {
             __calxc_main_enter()
-            lo.par_seen_reqs.insert(fresh_main_str(key.copy()))
+            lo.par_seen_reqs.insert(fresh_main_str(psk.copy()))
             lo.par_eq_reqs.push(ParTypeReq { full_tn: fresh_main_str(full_tn.copy()), cur_mod: fresh_main_str(lo.cur_mod.copy()) })
             __calxc_main_exit()
         }
@@ -8642,9 +8646,10 @@ fn get_or_emit_derived_copy(lo: mut Lowerer, full_tn: String) -> i32 {
     let key = "__der_copy__{canon_tn}"
     if let existing = lo.fn_map.get(key.copy()) { return existing }
     if lo.par_mode {
-        if not lo.par_seen_reqs.contains(key) {
+        let psk = "{key}|{full_tn}|{lo.cur_mod}"
+        if not lo.par_seen_reqs.contains(psk) {
             __calxc_main_enter()
-            lo.par_seen_reqs.insert(fresh_main_str(key.copy()))
+            lo.par_seen_reqs.insert(fresh_main_str(psk.copy()))
             lo.par_copy_reqs.push(ParTypeReq { full_tn: fresh_main_str(full_tn.copy()), cur_mod: fresh_main_str(lo.cur_mod.copy()) })
             __calxc_main_exit()
         }
@@ -9522,9 +9527,10 @@ fn get_or_emit_derived_hash(lo: mut Lowerer, full_tn: String) -> i32 {
     let uh = find_user_method_for_type(mut lo, full_tn.copy(), String("hash"))
     if si < 0 and not is_en and not is_tup and not is_lst and not is_opt and uh < 0 { return -1 }
     if lo.par_mode {
-        if not lo.par_seen_reqs.contains(key) {
+        let psk = "{key}|{full_tn}|{lo.cur_mod}"
+        if not lo.par_seen_reqs.contains(psk) {
             __calxc_main_enter()
-            lo.par_seen_reqs.insert(fresh_main_str(key.copy()))
+            lo.par_seen_reqs.insert(fresh_main_str(psk.copy()))
             lo.par_hash_reqs.push(ParTypeReq { full_tn: fresh_main_str(full_tn.copy()), cur_mod: fresh_main_str(lo.cur_mod.copy()) })
             __calxc_main_exit()
         }
@@ -19499,6 +19505,20 @@ fn lower_expr_method_call(lo: mut Lowerer, e: Expr) -> i32 {
     let recv = lower_expr(mut lo, e.lhs)
     let rt = val_type(lo, recv)
     let r_struct = __calxc_get_i32_str(lo.val_struct, recv)
+
+    // Check mutating a collection while a `for` loop iterates over it (must run BEFORE is_plain_user_struct_mc fast-path!)
+    if lo.active_iter_vars.len() > 0 and (e.text == "push" or e.text == "push_last" or e.text == "pop" or e.text == "pop_last" or e.text == "pop_first" or e.text == "clear" or e.text == "insert" or e.text == "remove" or e.text == "sort" or e.text == "reverse" or e.text == "extend" or e.text == "truncate" or e.text == "swap") {
+        let re_m = __calxc_borrow_expr(lo.pool.exprs, usize.wrap(e.lhs))
+        if match re_m.kind { Ident => true, _ => false } {
+            for ai in 0usize..lo.active_iter_vars.len() {
+                if lo.active_iter_vars[ai] == re_m.text {
+                    err_at(mut lo, e.line, e.col, "`{re_m.text}` can't be changed while a `for` loop goes over it")
+                    break
+                }
+            }
+        }
+    }
+
     let is_plain_user_struct_mc = not r_struct.is_empty() and r_struct.byte_at(0) != b'_' and not (r_struct.byte_at(0) == b'd' and r_struct.starts_with("dyn ")) and match rt { Ptr => true, _ => false } and not is_val_map(lo, recv) and e.text != "copy" and e.text != "context" and e.text != "cmp"
 
     if not is_plain_user_struct_mc {
@@ -21792,18 +21812,6 @@ fn lower_expr_method_call(lo: mut Lowerer, e: Expr) -> i32 {
     }
     }
 
-    // Check mutating a collection while a `for` loop iterates over it
-    if lo.active_iter_vars.len() > 0 and (e.text == "push" or e.text == "push_last" or e.text == "pop" or e.text == "pop_last" or e.text == "pop_first" or e.text == "clear" or e.text == "insert" or e.text == "remove" or e.text == "sort" or e.text == "reverse" or e.text == "extend" or e.text == "truncate" or e.text == "swap") {
-        let re_m = __calxc_borrow_expr(lo.pool.exprs, usize.wrap(e.lhs))
-        if match re_m.kind { Ident => true, _ => false } {
-            for ai in 0usize..lo.active_iter_vars.len() {
-                if lo.active_iter_vars[ai] == re_m.text {
-                    err_at(mut lo, e.line, e.col, "`{re_m.text}` can't be changed while a `for` loop goes over it")
-                    break
-                }
-            }
-        }
-    }
     // List methods (only for List/Deque/SlotMap/PriorityQueue/array or untyped receivers ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â NEVER hijack user struct methods like LevelQueue.pop!)
     let is_list_like_recv = match rt { List => true, _ => false } or (r_struct.is_empty() and not lo.val_enum.contains(recv) and not is_val_map(lo, recv))
     if is_list_like_recv {
@@ -23399,6 +23407,10 @@ fn __calxc_atomic_add(arr: mut List<i64>, idx: usize, delta: i64) -> i64 {
     arr[idx] = old + delta
     return old
 }
+fn par_atomic_set(arr: mut List<i64>, val: i64) {
+    arr[0] = val
+    _ = __calxc_atomic_add(mut arr, 0usize, 0)
+}
 fn __calxc_spawn_read(f: fn(mut WaveReadCtx), ctx: mut WaveReadCtx) -> i64 { f(mut ctx); return 0 }
 fn __calxc_spawn_lower(f: fn(mut ParLowerCtx), ctx: mut ParLowerCtx) -> i64 { f(mut ctx); return 0 }
 fn __calxc_shallow_lowerer(base: Lowerer) -> Lowerer { return base.copy() }
@@ -24534,7 +24546,7 @@ fn copy_ir_fn_to_main(f: IrFn, w_remaps: mut List<i32>, w_callees: mut List<i32>
                 let c32 = i32.wrap(im)
                 if c32 != last_callee { last_callee = c32; w_callees.push(c32) }
             }
-        } else if match op { ConstStr | Assert | JumpTable | DlOpen | DlSym => true, _ => false } {
+        } else if match op { ConstStr | JumpTable | DlOpen | DlSym => true, Assert => ins.imm2 != 1 and ins.imm2 != 2, _ => false } {
             w_remaps.push(i32.wrap(ii))
         }
     }
@@ -24648,7 +24660,7 @@ fn pack_ir_fn_into_buf(f: IrFn, slabs: mut List<List<i32>>, slab_cap: usize, met
                 let c32 = i32.wrap(im)
                 if c32 != last_callee { last_callee = c32; sc_cals.push(c32) }
             }
-        } else if op_code == 5 or op_code == 152 {
+        } else if op_code == 5 or (op_code == 152 and im2 != 1 and im2 != 2) {
             if im >= 0 {
                 let s32 = i32.wrap(im)
                 if s32 != last_str { last_str = s32; sc_strs.push(s32) }
@@ -24714,7 +24726,7 @@ fn pack_ir_fn_into_buf(f: IrFn, slabs: mut List<List<i32>>, slab_cap: usize, met
         off_in_slab = slabs[slab_idx].len()
         for pi in 0usize..plen_u { slabs[slab_idx].push(tmp[pi]) }
     }
-    let packed_loc = (i32.wrap(slab_idx) << 16) | i32.wrap(off_in_slab)
+    let packed_loc = i32.wrap((u32.wrap(slab_idx) << 16u32) | (u32.wrap(off_in_slab) & 65535u32))
     __calxc_main_exit()
     return (packed_loc, plen)
 }
@@ -24730,9 +24742,9 @@ fn build_ir_op_lut() -> List<IrOp> {
 
 fn unpack_ir_fn_from_buf(dst: mut IrFn, pack_slabs: List<List<i32>>, pack_loc: i32, pack_len: i32, str_remap: List<i32>, jt_remap: List<i64>, local_remap: List<i32>, ext_remap: List<i32>, op_lut: List<IrOp>) {
     if pack_len < 3 { return }
-    let slab_u = usize.wrap(pack_loc >> 16)
+    let slab_u = usize(u32.wrap(pack_loc) >> 16u32)
     let packed = __calxc_borrow_i32s(pack_slabs[slab_u])
-    let base_p = usize.wrap(pack_loc & 65535)
+    let base_p = usize(u32.wrap(pack_loc) & 65535u32)
     let nb = usize.wrap(packed[base_p])
     let ni = usize.wrap(packed[base_p + 1])
     let nval = packed[base_p + 2]
@@ -24822,7 +24834,7 @@ fn unpack_ir_fn_from_buf(dst: mut IrFn, pack_slabs: List<List<i32>>, pack_loc: i
                 let lid = usize.wrap(-(im + 100))
                 if lid < lr_len { im = i64(local_remap[lid]) }
             }
-        } else if op_code == 5 or op_code == 152 {
+        } else if op_code == 5 or (op_code == 152 and im2 != 1 and im2 != 2) {
             if im >= 0 and usize.wrap(im) < sr_len {
                 let ms = str_remap[usize.wrap(im)]
                 if ms >= 0 { im = i64(ms) }
@@ -25123,10 +25135,171 @@ fn reset_worker_fn_state(wlo: mut Lowerer) {
     wlo.expected_type = __calxc_empty_str()
     wlo.cur_const_type = __calxc_empty_str()
     wlo.cur_const_mod = __calxc_empty_str()
+    wlo.cur_fn_display_name = __calxc_empty_str()
+    wlo.cur_fn_trace_name = __calxc_empty_str()
+    wlo.cur_ret_tn = __calxc_empty_str()
+    wlo.trace_line_blk = -1
+    wlo.trace_line_val = -1
+    wlo.fn_virt_stack = 0
+    wlo.fn_trace_pushed = false
+    wlo.fn_cb_kind = 0
+    wlo.fn_cb_save = -1
+    wlo.fn_cb_save2 = -1
+    wlo.cur_line = 0
+    wlo.cur_col = 0
+    wlo.gen_depth = 0
     wlo.cint_active = true
     wlo.cint_blk_id = -1
     wlo.cint_entry = __calxc_empty_i32_list()
     wlo.cint_blk = __calxc_empty_i32_list()
+}
+
+fn par_str_cmp(a: String, b: String) -> i32 {
+    let na = a.len()
+    let nb = b.len()
+    let mn = if na < nb { na } else { nb }
+    for i in 0usize..mn {
+        let ba = a.byte_at(i)
+        let bb = b.byte_at(i)
+        if ba < bb { return -1 }
+        if ba > bb { return 1 }
+    }
+    if na < nb { return -1 }
+    if na > nb { return 1 }
+    return 0
+}
+
+fn par_type_req_gt_at(xs: List<ParTypeReq>, i: usize, j: usize, mod_first: bool) -> bool {
+    if mod_first {
+        let c1 = par_str_cmp(__calxc_borrow_str_val(xs[i].cur_mod), __calxc_borrow_str_val(xs[j].cur_mod))
+        if c1 != 0 { return c1 > 0 }
+        return par_str_cmp(__calxc_borrow_str_val(xs[i].full_tn), __calxc_borrow_str_val(xs[j].full_tn)) > 0
+    }
+    let c1 = par_str_cmp(__calxc_borrow_str_val(xs[i].full_tn), __calxc_borrow_str_val(xs[j].full_tn))
+    if c1 != 0 { return c1 > 0 }
+    return par_str_cmp(__calxc_borrow_str_val(xs[i].cur_mod), __calxc_borrow_str_val(xs[j].cur_mod)) > 0
+}
+
+fn par_sort_type_req_idxs(xs: List<ParTypeReq>, mod_first: bool) -> List<usize> {
+    let n = xs.len()
+    var ord: List<usize> = []
+    ord.reserve(n)
+    for i in 0usize..n { ord.push(i) }
+    if n <= 1 { return ord }
+    var start = n / 2
+    while start > 0 {
+        start -= 1
+        var root = start
+        loop {
+            let child = root * 2 + 1
+            if child >= n { break }
+            var swap_i = root
+            if par_type_req_gt_at(xs, ord[child], ord[swap_i], mod_first) { swap_i = child }
+            if child + 1 < n and par_type_req_gt_at(xs, ord[child + 1], ord[swap_i], mod_first) { swap_i = child + 1 }
+            if swap_i == root { break }
+            let tmp = ord[root]; ord[root] = ord[swap_i]; ord[swap_i] = tmp
+            root = swap_i
+        }
+    }
+    var end = n - 1
+    while end > 0 {
+        let tmp0 = ord[end]; ord[end] = ord[0]; ord[0] = tmp0
+        var root: usize = 0
+        loop {
+            let child = root * 2 + 1
+            if child >= end { break }
+            var swap_i = root
+            if par_type_req_gt_at(xs, ord[child], ord[swap_i], mod_first) { swap_i = child }
+            if child + 1 < end and par_type_req_gt_at(xs, ord[child + 1], ord[swap_i], mod_first) { swap_i = child + 1 }
+            if swap_i == root { break }
+            let tmp = ord[root]; ord[root] = ord[swap_i]; ord[swap_i] = tmp
+            root = swap_i
+        }
+        end -= 1
+    }
+    return ord
+}
+
+fn par_gen_req_gt_at(xs: List<ParGenReq>, i: usize, j: usize) -> bool {
+    let c1 = par_str_cmp(__calxc_borrow_str_val(xs[i].spec_key), __calxc_borrow_str_val(xs[j].spec_key))
+    if c1 != 0 { return c1 > 0 }
+    return xs[i].base_fidx > xs[j].base_fidx
+}
+
+fn par_sort_gen_req_idxs(xs: List<ParGenReq>) -> List<usize> {
+    let n = xs.len()
+    var ord: List<usize> = []
+    ord.reserve(n)
+    for i in 0usize..n { ord.push(i) }
+    if n <= 1 { return ord }
+    var start = n / 2
+    while start > 0 {
+        start -= 1
+        var root = start
+        loop {
+            let child = root * 2 + 1
+            if child >= n { break }
+            var swap_i = root
+            if par_gen_req_gt_at(xs, ord[child], ord[swap_i]) { swap_i = child }
+            if child + 1 < n and par_gen_req_gt_at(xs, ord[child + 1], ord[swap_i]) { swap_i = child + 1 }
+            if swap_i == root { break }
+            let tmp = ord[root]; ord[root] = ord[swap_i]; ord[swap_i] = tmp
+            root = swap_i
+        }
+    }
+    var end = n - 1
+    while end > 0 {
+        let tmp0 = ord[end]; ord[end] = ord[0]; ord[0] = tmp0
+        var root: usize = 0
+        loop {
+            let child = root * 2 + 1
+            if child >= end { break }
+            var swap_i = root
+            if par_gen_req_gt_at(xs, ord[child], ord[swap_i]) { swap_i = child }
+            if child + 1 < end and par_gen_req_gt_at(xs, ord[child + 1], ord[swap_i]) { swap_i = child + 1 }
+            if swap_i == root { break }
+            let tmp = ord[root]; ord[root] = ord[swap_i]; ord[swap_i] = tmp
+            root = swap_i
+        }
+        end -= 1
+    }
+    return ord
+}
+
+fn par_sort_i32_list(xs: mut List<i32>) {
+    let n = xs.len()
+    if n <= 1 { return }
+    var start = n / 2
+    while start > 0 {
+        start -= 1
+        var root = start
+        loop {
+            let child = root * 2 + 1
+            if child >= n { break }
+            var swap_i = root
+            if xs[child] > xs[swap_i] { swap_i = child }
+            if child + 1 < n and xs[child + 1] > xs[swap_i] { swap_i = child + 1 }
+            if swap_i == root { break }
+            let tmp = xs[root]; xs[root] = xs[swap_i]; xs[swap_i] = tmp
+            root = swap_i
+        }
+    }
+    var end = n - 1
+    while end > 0 {
+        let tmp0 = xs[end]; xs[end] = xs[0]; xs[0] = tmp0
+        var root: usize = 0
+        loop {
+            let child = root * 2 + 1
+            if child >= end { break }
+            var swap_i = root
+            if xs[child] > xs[swap_i] { swap_i = child }
+            if child + 1 < end and xs[child + 1] > xs[swap_i] { swap_i = child + 1 }
+            if swap_i == root { break }
+            let tmp = xs[root]; xs[root] = xs[swap_i]; xs[swap_i] = tmp
+            root = swap_i
+        }
+        end -= 1
+    }
 }
 
 fn par_lower_run_one_wave(ctx: mut ParLowerCtx, wid: usize, wlo_in: own Lowerer, w_remaps: mut List<i32>, w_callees: mut List<i32>, w_exts: mut List<i32>) -> Lowerer {
@@ -25139,10 +25312,47 @@ fn par_lower_run_one_wave(ctx: mut ParLowerCtx, wid: usize, wlo_in: own Lowerer,
     wlo.pool = base_s.pool
     wlo.mod = __calxc_shallow_module(base_s.mod)
     wlo.mod.string_map = saved_smap
-    wlo.fn_map = if __calxc_has_clone_map_hdr() { __calxc_clone_map_si(base_s.fn_map) } else { base_s.fn_map }
+    if __calxc_has_clone_map_hdr() {
+        wlo.fn_map = __calxc_clone_map_si(base_s.fn_map)
+        wlo.struct_map = __calxc_clone_map_si(base_s.struct_map)
+        wlo.enum_map = __calxc_clone_map_si(base_s.enum_map)
+        wlo.enum_vals = __calxc_clone_map_si64(base_s.enum_vals)
+        wlo.enum_has_payload = __calxc_clone_set_s(base_s.enum_has_payload)
+        wlo.enum_var_types = __calxc_clone_map_ss(base_s.enum_var_types)
+        wlo.enum_var_fields = __calxc_clone_map_ss(base_s.enum_var_fields)
+        wlo.enum_var_owner = __calxc_clone_map_ss(base_s.enum_var_owner)
+        wlo.const_ints = __calxc_clone_map_si64(base_s.const_ints)
+        wlo.const_f64s = __calxc_clone_map_sf64(base_s.const_f64s)
+        wlo.const_strs = __calxc_clone_map_ss(base_s.const_strs)
+        wlo.const_exprs = __calxc_clone_map_si(base_s.const_exprs)
+        wlo.const_types = __calxc_clone_map_ss(base_s.const_types)
+        wlo.const_mods = __calxc_clone_map_ss(base_s.const_mods)
+        wlo.mod_aliases = __calxc_clone_map_ss(base_s.mod_aliases)
+        wlo.item_aliases = __calxc_clone_map_ss(base_s.item_aliases)
+        wlo.interface_map = __calxc_clone_map_si(base_s.interface_map)
+        wlo.extern_fn_map = __calxc_clone_map_si(base_s.extern_fn_map)
+        wlo.struct_field_fallback = __calxc_clone_map_si(base_s.struct_field_fallback)
+        wlo.method_fallback = __calxc_clone_map_si(base_s.method_fallback)
+        wlo.drop_types = __calxc_clone_set_s(base_s.drop_types)
+        wlo.type_alias_decl_map = __calxc_clone_map_si(base_s.type_alias_decl_map)
+        wlo.type_alias_names = __calxc_clone_set_s(base_s.type_alias_names)
+        wlo.array_method_map = __calxc_clone_map_si(base_s.array_method_map)
+        wlo.mod_files = __calxc_clone_map_ss(base_s.mod_files)
+        wlo.mod_file_ids = __calxc_clone_map_si(base_s.mod_file_ids)
+        wlo.mod_dirs = __calxc_clone_map_ss(base_s.mod_dirs)
+        wlo.mod_srcs = __calxc_clone_map_ss(base_s.mod_srcs)
+        wlo.ret_overload_fns = __calxc_clone_set_s(base_s.ret_overload_fns)
+        wlo.arg_overload_fns = __calxc_clone_set_s(base_s.arg_overload_fns)
+    } else {
+        wlo.fn_map = base_s.fn_map
+        wlo.struct_map = base_s.struct_map
+        wlo.enum_map = base_s.enum_map
+        wlo.mod_aliases = base_s.mod_aliases
+    }
     wlo.fn_ret_types = base_s.fn_ret_types
     wlo.fn_thunk_map = base_s.fn_thunk_map
     wlo.fn_param_is_mut_ref = base_s.fn_param_is_mut_ref
+    wlo.track_caller_fns = base_s.track_caller_fns
     wlo.rt_float_loaded = base_s.rt_float_loaded
     wlo.rt_fmt_loaded = base_s.rt_fmt_loaded
     wlo.rt_case_loaded = base_s.rt_case_loaded
@@ -25438,7 +25648,7 @@ fn par_lower_pool_worker(ctx: mut ParLowerCtx) {
     var w_exts: List<i32> = []
     w_exts.reserve(16)
     loop {
-        var g: i64 = ctx.wave_gen[0]
+        var g: i64 = __calxc_atomic_add(mut ctx.wave_gen, 0usize, 0)
         var spins: i32 = 0
         while g == my_gen {
             spins += 1
@@ -25446,20 +25656,22 @@ fn par_lower_pool_worker(ctx: mut ParLowerCtx) {
                 unsafe { cx_thread_sleep(0) }
                 spins = 0
             }
-            g = ctx.wave_gen[0]
+            g = __calxc_atomic_add(mut ctx.wave_gen, 0usize, 0)
         }
         if g < 0 { break }
         my_gen = g
-        if ctx.phase[0] == 1 {
-            if wid < usize.wrap(ctx.wave_active[0]) {
+        let ph = __calxc_atomic_add(mut ctx.phase, 0usize, 0)
+        let wa = __calxc_atomic_add(mut ctx.wave_active, 0usize, 0)
+        if ph == 1 {
+            if wid < usize.wrap(wa) {
                 par_unpack_worker_run(mut ctx)
             }
-        } else if ctx.phase[0] == 2 {
+        } else if ph == 2 {
             if ctx.persist_strs and wid < ctx.worker_strs.len() {
                 ctx.worker_strs[wid] = wlo.mod.strings
                 wlo.mod.strings = []
             }
-        } else if wid < usize.wrap(ctx.wave_active[0]) {
+        } else if wid < usize.wrap(wa) {
             wlo = par_lower_run_one_wave(mut ctx, wid, wlo, mut w_remaps, mut w_callees, mut w_exts)
             __calxc_scratch_free()
         }
@@ -25649,6 +25861,7 @@ fn remap_par_str(lo: mut Lowerer, sid: i64, c_strs: List<String>, str_remap: mut
 fn resolve_par_ext_sym(lo: mut Lowerer, eid: usize, c_ext_syms: List<String>, ext_remap: mut List<i32>) -> i32 {
     if eid >= c_ext_syms.len() { return -1 }
     var mapped = ext_remap[eid]
+    if mapped == -2 { return -1 }
     if mapped < 0 {
         let sym = __calxc_borrow_str(c_ext_syms, eid)
         mapped = __calxc_get_str_i32(lo.fn_map, sym)
@@ -25747,7 +25960,7 @@ fn resolve_par_ext_sym(lo: mut Lowerer, eid: usize, c_ext_syms: List<String>, ex
                 }
             }
         }
-        ext_remap[eid] = mapped
+        ext_remap[eid] = if mapped < 0 { -2 } else { mapped }
     }
     return mapped
 }
@@ -25778,7 +25991,7 @@ fn stitch_par_insts(lo: mut Lowerer, f: mut IrFn, c_strs: List<String>, str_rema
             }
         }
         if has_s {
-            if match op { ConstStr | Assert => true, _ => false } {
+            if match op { ConstStr => true, Assert => f.insts[ii].imm2 != 1 and f.insts[ii].imm2 != 2, _ => false } {
                 let old_sid = f.insts[ii].imm
                 if old_sid >= 0 and usize.wrap(old_sid) < str_remap.len() {
                     let su = usize.wrap(old_sid)
@@ -25831,7 +26044,7 @@ fn stitch_par_insts_indexed(lo: mut Lowerer, f: mut IrFn, remap_idxs: List<i32>,
     for ri in 0usize..nr {
         let ii = usize.wrap(remap_idxs[ri])
         let op = f.insts[ii].op
-        if has_s and match op { ConstStr | Assert => true, _ => false } {
+        if has_s and match op { ConstStr => true, Assert => f.insts[ii].imm2 != 1 and f.insts[ii].imm2 != 2, _ => false } {
             let old_sid = f.insts[ii].imm
             if old_sid >= 0 and usize.wrap(old_sid) < str_remap.len() {
                 let su = usize.wrap(old_sid)
@@ -26100,135 +26313,6 @@ fn line_starts_impl_method(src: String, pos: usize) -> bool {
     return false
 }
 
-fn prev_nonblank_is_attr(src: String, pos: usize) -> bool {
-    var p = pos
-    while p > 0 {
-        p -= 1
-        let le = p
-        while p > 0 and src.byte_at(p - 1) != b'\n' { p -= 1 }
-        var q = p
-        while q < le and (src.byte_at(q) == b' ' or src.byte_at(q) == b'\t' or src.byte_at(q) == b'\r') { q += 1 }
-        if q < le {
-            return src.byte_at(q) == b'@'
-        }
-    }
-    return false
-}
-
-fn prev_code_line_ends_method(src: String, pos: usize) -> bool {
-    // True if the nearest non-blank, non-comment line before `pos` is a 4-space `}` (closing a method) or ends with `{` (impl header).
-    var p = pos
-    while p > 0 {
-        p -= 1
-        let le = p
-        while p > 0 and src.byte_at(p - 1) != b'\n' { p -= 1 }
-        var q = p
-        while q < le and (src.byte_at(q) == b' ' or src.byte_at(q) == b'\t' or src.byte_at(q) == b'\r') { q += 1 }
-        if q >= le { continue }
-        if src.byte_at(q) == b'/' and q + 1 < le and src.byte_at(q + 1) == b'/' { continue }
-        if src.byte_at(q) == b'@' { return false }
-        if src.byte_at(q) == b'}' and q - p == 4 { return true }
-        var re = le
-        while re > q and (src.byte_at(re - 1) == b' ' or src.byte_at(re - 1) == b'\t' or src.byte_at(re - 1) == b'\r') { re -= 1 }
-        if re > q and src.byte_at(re - 1) == b'{' and p == q { return true }
-        return false
-    }
-    return false
-}
-
-fn find_impl_hdr_back(src: String, pos: usize) -> String {
-    var p = pos
-    while p > 0 {
-        p -= 1
-        while p > 0 and src.byte_at(p - 1) != b'\n' { p -= 1 }
-        let b0 = src.byte_at(p)
-        if b0 == b'}' { return String() }
-        if b0 == b'i' and p + 5 <= pos and src.byte_at(p + 1) == b'm' and src.byte_at(p + 2) == b'p' and src.byte_at(p + 3) == b'l' and (src.byte_at(p + 4) == b' ' or src.byte_at(p + 4) == b'<') {
-            var le = p
-            while le < pos and src.byte_at(le) != b'\n' and src.byte_at(le) != b'\r' { le += 1 }
-            var ob = le
-            for j in p..le { if src.byte_at(j) == b'{' { ob = j; break } }
-            if ob < le { return src[p..ob + 1].copy() }
-            return String()
-        }
-        if line_starts_top_decl(src, p) { return String() }
-    }
-    return String()
-}
-
-fn has_col0_rbrace(src: String, lo: usize, hi: usize) -> bool {
-    var i = lo
-    while i + 1 < hi {
-        if src.byte_at(i) == b'\n' and src.byte_at(i + 1) == b'}' { return true }
-        i += 1
-    }
-    return false
-}
-
-fn split_large_calx_source_fast(src: String, target_chunks: usize) -> (List<String>, List<i64>, List<i64>) {
-    // O(target_chunks) jump splitter: skips interior bytes completely; parallel parse workers count newlines!
-    // Returns (chunks, pref_lines_per_chunk, extra_nl_per_chunk).
-    let n = src.len()
-    let min_chunk: usize = if target_chunks > 1 { n / target_chunks } else { n }
-    var chunks: List<String> = []
-    var prefs: List<i64> = []
-    var extras: List<i64> = []
-    var last_split: usize = 0
-    var chunk_prefix = String()
-    var prefix_lines: i64 = 0
-    var cur_impl_hdr = String()
-    while chunks.len() + 1 < target_chunks and last_split + min_chunk < n {
-        var p = last_split + min_chunk
-        while p < n and src.byte_at(p) != b'\n' { p += 1 }
-        if p < n { p += 1 }
-        var found = false
-        while p < n {
-            let b0 = src.byte_at(p)
-            if b0 != b' ' and b0 != b'\t' and line_starts_top_decl(src, p) and not prev_nonblank_is_attr(src, p) {
-                let body_s = if chunk_prefix.is_empty() { src[last_split..p].copy() } else { "{chunk_prefix}{src[last_split..p]}" }
-                chunks.push(body_s)
-                prefs.push(prefix_lines)
-                extras.push(prefix_lines)
-                chunk_prefix = String()
-                prefix_lines = 0
-                cur_impl_hdr = String()
-                last_split = p
-                found = true
-                break
-            }
-            if (b0 == b' ' or b0 == b'\t') and line_starts_impl_method(src, p) and prev_code_line_ends_method(src, p) {
-                // Only scan backwards when entering a new impl block (or if a col-0 `}` appeared since last cut)
-                var ihdr = cur_impl_hdr.copy()
-                if ihdr.is_empty() or has_col0_rbrace(src, last_split, p) {
-                    ihdr = find_impl_hdr_back(src, p)
-                    cur_impl_hdr = ihdr.copy()
-                }
-                if not ihdr.is_empty() {
-                    let body_s = if chunk_prefix.is_empty() { "{src[last_split..p]}\n\}\n" } else { "{chunk_prefix}{src[last_split..p]}\n\}\n" }
-                    chunks.push(body_s)
-                    prefs.push(prefix_lines)
-                    extras.push(prefix_lines + 2)
-                    chunk_prefix = "{ihdr}\n"
-                    prefix_lines = 1
-                    last_split = p
-                    found = true
-                    break
-                }
-            }
-            while p < n and src.byte_at(p) != b'\n' { p += 1 }
-            if p < n { p += 1 }
-        }
-        if not found { break }
-    }
-    if last_split < n or chunks.len() == 0 {
-        let tail_s = if last_split == 0 { src.copy() } else if chunk_prefix.is_empty() { src[last_split..n].copy() } else { "{chunk_prefix}{src[last_split..n]}" }
-        chunks.push(tail_s)
-        prefs.push(prefix_lines)
-        extras.push(prefix_lines)
-    }
-    return (chunks, prefs, extras)
-}
-
 fn split_large_calx_source(src: String, target_chunks: usize) -> (List<String>, List<i64>) {
     let n = src.len()
     let min_chunk: usize = if target_chunks > 1 { n / target_chunks } else { n }
@@ -26238,6 +26322,7 @@ fn split_large_calx_source(src: String, target_chunks: usize) -> (List<String>, 
     var brace_depth: i32 = 0
     var blk_cmt_depth: i32 = 0
     var in_str = false
+    var interp_depths: List<i32> = []
     var hash_str_n: usize = 0
     var in_char = false
     var cur_line: i64 = 0
@@ -26263,9 +26348,12 @@ fn split_large_calx_source(src: String, target_chunks: usize) -> (List<String>, 
                 var hc: usize = 0
                 while i + 1 + hc < n and src.byte_at(i + 1 + hc) == b'#' and hc < hash_str_n { hc += 1 }
                 if hc == hash_str_n {
-                    i += 1 + hc
-                    hash_str_n = 0
-                    continue
+                    let next_is_brace = i + 1 + hc < n and src.byte_at(i + 1 + hc) == b'{'
+                    if not next_is_brace {
+                        i += 1 + hc
+                        hash_str_n = 0
+                        continue
+                    }
                 }
             }
             i += 1
@@ -26279,6 +26367,14 @@ fn split_large_calx_source(src: String, target_chunks: usize) -> (List<String>, 
             }
             if b == b'\n' { cur_line += 1; line_start = i + 1 }
             else if b == b'"' { in_str = false }
+            else if b == b'{' {
+                if i + 1 < n and src.byte_at(i + 1) == b'{' {
+                    i += 2
+                    continue
+                }
+                interp_depths.push(1)
+                in_str = false
+            }
             i += 1
             continue
         }
@@ -26313,29 +26409,49 @@ fn split_large_calx_source(src: String, target_chunks: usize) -> (List<String>, 
         if b == b'"' { in_str = true; i += 1; continue }
         if b == b'\'' { in_char = true; i += 1; continue }
         if b == b'{' {
-            if brace_depth == 0 {
-                if line_start + 5 <= i and src.byte_at(line_start) == b'i' and src.byte_at(line_start + 1) == b'm' and src.byte_at(line_start + 2) == b'p' and src.byte_at(line_start + 3) == b'l' and (src.byte_at(line_start + 4) == b' ' or src.byte_at(line_start + 4) == b'<') {
-                    cur_impl_hdr = src[line_start..i + 1].copy()
-                } else {
-                    cur_impl_hdr = String()
+            if interp_depths.len() > 0 {
+                let top_id = interp_depths.len() - 1
+                interp_depths[top_id] = interp_depths[top_id] + 1
+            } else {
+                if brace_depth == 0 {
+                    if line_start + 5 <= i and src.byte_at(line_start) == b'i' and src.byte_at(line_start + 1) == b'm' and src.byte_at(line_start + 2) == b'p' and src.byte_at(line_start + 3) == b'l' and (src.byte_at(line_start + 4) == b' ' or src.byte_at(line_start + 4) == b'<') {
+                        cur_impl_hdr = src[line_start..i + 1].copy()
+                    } else {
+                        cur_impl_hdr = String()
+                    }
                 }
+                brace_depth += 1
             }
-            brace_depth += 1
             i += 1
             continue
         }
         if b == b'}' {
-            if brace_depth > 0 { brace_depth -= 1 }
-            if brace_depth == 0 { cur_impl_hdr = String() }
+            if interp_depths.len() > 0 {
+                let top_id = interp_depths.len() - 1
+                interp_depths[top_id] = interp_depths[top_id] - 1
+                if interp_depths[top_id] == 0 {
+                    _ = interp_depths.pop()
+                    in_str = true
+                }
+            } else {
+                if brace_depth > 0 { brace_depth -= 1 }
+                if brace_depth == 0 { cur_impl_hdr = String() }
+            }
             i += 1
             continue
         }
         if b == b'\n' {
+            if interp_depths.len() > 0 {
+                cur_line += 1
+                line_start = i + 1
+                i += 1
+                continue
+            }
             var p = line_start
             while p < i and (src.byte_at(p) == b' ' or src.byte_at(p) == b'\t' or src.byte_at(p) == b'\r') { p += 1 }
             if p < i {
                 let lb = src.byte_at(p)
-                prev_nonblank_attr_doc = lb == b'@'
+                prev_nonblank_attr_doc = lb == b'@' or (lb == b'/' and p + 2 < i and src.byte_at(p + 1) == b'/' and src.byte_at(p + 2) == b'/')
             }
             cur_line += 1
             let next_ls = i + 1
@@ -26431,9 +26547,9 @@ fn wave_read_run(ctx: mut WaveReadCtx, tok_intern_in: own List<String>) -> List<
             }
             var ch_srcs: List<String> = []
             var ch_loffs: List<i64> = []
-            var ch_extras: List<i64> = []
+            let ch_extras: List<i64> = []
             var is_parsed = false
-            var is_fast_sp = false
+            let is_fast_sp = false
             var ast_key: u64 = 0
             if use_ast_cache {
                 ast_key = hash_str_64(sub_src) ^ hash_str_64(sub_mod)
@@ -26450,23 +26566,12 @@ fn wave_read_run(ctx: mut WaveReadCtx, tok_intern_in: own List<String>) -> List<
                     let nj = ctx.n_jobs
                     var want_ch = slen / 262144 + 1
                     if want_ch > nj * 3 { want_ch = nj * 3 }
-                    if not sub_src.contains("/*") {
-                        __calxc_main_exit()
-                        let (cs_out, cp_out, ce_out) = split_large_calx_source_fast(__calxc_borrow_str_val(sub_src), want_ch)
-                        __calxc_main_enter()
-                        ch_srcs.reserve(cs_out.len())
-                        for ci_f in 0usize..cs_out.len() { ch_srcs.push(fresh_main_str(__calxc_borrow_str_val(cs_out[ci_f]))) }
-                        ch_loffs = cp_out.copy()
-                        ch_extras = ce_out.copy()
-                        is_fast_sp = true
-                    } else {
-                        __calxc_main_exit()
-                        let (cs_out, cl_out) = split_large_calx_source(__calxc_borrow_str_val(sub_src), want_ch)
-                        __calxc_main_enter()
-                        ch_srcs.reserve(cs_out.len())
-                        for ci_f in 0usize..cs_out.len() { ch_srcs.push(fresh_main_str(__calxc_borrow_str_val(cs_out[ci_f]))) }
-                        ch_loffs = cl_out.copy()
-                    }
+                    __calxc_main_exit()
+                    let (cs_out, cl_out) = split_large_calx_source(__calxc_borrow_str_val(sub_src), want_ch)
+                    __calxc_main_enter()
+                    ch_srcs.reserve(cs_out.len())
+                    for ci_f in 0usize..cs_out.len() { ch_srcs.push(fresh_main_str(__calxc_borrow_str_val(cs_out[ci_f]))) }
+                    ch_loffs = cl_out.copy()
                 } else {
                     let sp_init = new_pool(full_path.copy())
                     __calxc_main_exit()
@@ -26548,7 +26653,7 @@ fn wave_pool_worker(ctx: mut WaveReadCtx) {
     var my_gen: i64 = 0
     var tok_intern = new_tok_intern()
     loop {
-        var g: i64 = ctx.wave_gen[0]
+        var g: i64 = __calxc_atomic_add(mut ctx.wave_gen, 0usize, 0)
         var spins: i32 = 0
         while g == my_gen {
             spins += 1
@@ -26556,11 +26661,11 @@ fn wave_pool_worker(ctx: mut WaveReadCtx) {
                 unsafe { cx_thread_sleep(0) }
                 spins = 0
             }
-            g = ctx.wave_gen[0]
+            g = __calxc_atomic_add(mut ctx.wave_gen, 0usize, 0)
         }
         if g < 0 { break }
         my_gen = g
-        let ph = ctx.phase[0]
+        let ph = __calxc_atomic_add(mut ctx.phase, 0usize, 0)
         if ph == 1 {
             tok_intern = wave_read_run(mut ctx, tok_intern)
             __calxc_scratch_free()
@@ -41941,14 +42046,14 @@ pub fn lower_program_opts(file_path: String, src: own String, test_mode: bool, o
             rctx.items = wave_items
             rctx.res = read_res
             rctx.pools = read_pools
-            rctx.next_idx[0] = 0
-            rctx.done_workers[0] = 0
-            rctx.phase[0] = 1
+            par_atomic_set(mut rctx.next_idx, 0)
+            par_atomic_set(mut rctx.done_workers, 0)
+            par_atomic_set(mut rctx.phase, 1)
             _ = __calxc_atomic_add(mut rctx.wave_gen, 0usize, 1)
             wp_main_tok_intern = wave_read_run(mut rctx, wp_main_tok_intern)
             let want_wp = i64.wrap(wp_handles.len())
             var sp_wp: i32 = 0
-            while rctx.done_workers[0] < want_wp {
+            while __calxc_atomic_add(mut rctx.done_workers, 0usize, 0) < want_wp {
                 sp_wp += 1
                 if sp_wp >= 64 { unsafe { cx_thread_sleep(0) }; sp_wp = 0 }
             }
@@ -41996,13 +42101,13 @@ pub fn lower_program_opts(file_path: String, src: own String, test_mode: bool, o
             rctx.big_pools = task_pools
             rctx.chunk_nls = [0i64; task_lens.len()]
             if rctx.sched.len() > 0 {
-                rctx.next_idx[0] = 0
-                rctx.done_workers[0] = 0
-                rctx.phase[0] = 2
+                par_atomic_set(mut rctx.next_idx, 0)
+                par_atomic_set(mut rctx.done_workers, 0)
+                par_atomic_set(mut rctx.phase, 2)
                 _ = __calxc_atomic_add(mut rctx.wave_gen, 0usize, 1)
                 wp_main_tok_intern = wave_parse_run(mut rctx, wp_main_tok_intern)
                 sp_wp = 0
-                while rctx.done_workers[0] < want_wp {
+                while __calxc_atomic_add(mut rctx.done_workers, 0usize, 0) < want_wp {
                     sp_wp += 1
                     if sp_wp >= 64 { unsafe { cx_thread_sleep(0) }; sp_wp = 0 }
                 }
@@ -42185,14 +42290,14 @@ pub fn lower_program_opts(file_path: String, src: own String, test_mode: bool, o
             rctx.sb = sb_arr
             rctx.pb = pb_arr
             rctx.loffs = defer_loffs
-            rctx.next_idx[0] = 0
-            rctx.done_workers[0] = 0
-            rctx.phase[0] = 3
+            par_atomic_set(mut rctx.next_idx, 0)
+            par_atomic_set(mut rctx.done_workers, 0)
+            par_atomic_set(mut rctx.phase, 3)
             _ = __calxc_atomic_add(mut rctx.wave_gen, 0usize, 1)
             wave_rebase_run(mut rctx)
             let want_wp_f = i64.wrap(wp_handles.len())
             var sp_wp_f: i32 = 0
-            while rctx.done_workers[0] < want_wp_f {
+            while __calxc_atomic_add(mut rctx.done_workers, 0usize, 0) < want_wp_f {
                 sp_wp_f += 1
                 if sp_wp_f >= 64 { unsafe { cx_thread_sleep(0) }; sp_wp_f = 0 }
             }
@@ -43805,15 +43910,18 @@ pub fn lower_program_opts(file_path: String, src: own String, test_mode: bool, o
                 for _ in 0usize..nw_w {
                     ch_o.push(ParLowerChunkOut { items: [], pack_slabs: [], meta_buf: [], strings: [], jump_tables: [], ext_syms: [], ok_count: 0, bail_count: 0, rt_mask: 0, gen_reqs: [], copy_reqs: [], eq_reqs: [], drop_reqs: [], hash_reqs: [], disp_reqs: [], thunk_reqs: [], bail_reasons: [], work_ms: 0.0 })
                 }
-                pool_ctx.base = __calxc_shallow_lowerer(lo)
+                if wave_no > 1 {
+                    pool_ctx.base = __calxc_shallow_lowerer(lo)
+                }
                 pool_ctx.cands = cur_cands
                 pool_ctx.synth_tasks = cur_synths
                 pool_ctx.chunk_starts = ch_s
                 pool_ctx.chunk_ends = ch_e
                 pool_ctx.chunk_out = ch_o
-                pool_ctx.next_chunk[0] = 0
-                pool_ctx.done_workers[0] = 0
-                pool_ctx.wave_active[0] = i64.wrap(nw_w)
+                par_atomic_set(mut pool_ctx.next_chunk, 0)
+                par_atomic_set(mut pool_ctx.done_workers, 0)
+                par_atomic_set(mut pool_ctx.wave_active, i64.wrap(nw_w))
+                par_atomic_set(mut pool_ctx.phase, 0)
                 if nw_w <= 1 {
                     main_wlo = par_lower_run_one_wave(mut pool_ctx, 0usize, main_wlo, mut main_remaps, mut main_callees, mut main_exts)
                     __calxc_scratch_free()
@@ -43823,7 +43931,7 @@ pub fn lower_program_opts(file_path: String, src: own String, test_mode: bool, o
                     __calxc_scratch_free()
                     let want_done = i64.wrap(pool_nw - 1)
                     var sp_m: i32 = 0
-                    while pool_ctx.done_workers[0] < want_done {
+                    while __calxc_atomic_add(mut pool_ctx.done_workers, 0usize, 0) < want_done {
                         sp_m += 1
                         if sp_m >= 64 {
                             unsafe { cx_thread_sleep(0) }
@@ -43901,53 +44009,21 @@ pub fn lower_program_opts(file_path: String, src: own String, test_mode: bool, o
                 if (w_rt_mask & 4) != 0 { ensure_rt_fmt_loaded(mut lo) }
                 if (w_rt_mask & 8) != 0 { ensure_rt_case_loaded(mut lo) }
                 if (w_rt_mask & 16) != 0 { ensure_rt_otable_loaded(mut lo) }
-                var pr_seen_cp = Set<String>()
-                var pr_seen_eq = Set<String>()
+                var all_drop_reqs: List<ParTypeReq> = []
+                var all_hash_reqs: List<ParTypeReq> = []
+                var all_disp_reqs: List<ParTypeReq> = []
+                var all_thunk_reqs: List<i32> = []
+                var all_copy_reqs: List<ParTypeReq> = []
+                var all_eq_reqs: List<ParTypeReq> = []
+                var all_gen_reqs: List<ParGenReq> = []
                 for c in 0usize..chunks_ret.len() {
-                    for ri in 0usize..chunks_ret[c].drop_reqs.len() {
-                        pre_reg_drop_glue(mut lo, chunks_ret[c].drop_reqs[ri], mut next_synths)
-                    }
-                    for ri in 0usize..chunks_ret[c].hash_reqs.len() {
-                        lo.cur_mod = __calxc_borrow_str_val(chunks_ret[c].hash_reqs[ri].cur_mod)
-                        _ = get_or_emit_derived_hash(mut lo, chunks_ret[c].hash_reqs[ri].full_tn.copy())
-                    }
-                    for ri in 0usize..chunks_ret[c].disp_reqs.len() {
-                        if chunks_ret[c].disp_reqs[ri].cur_mod == "__dyn_copy_trait__" {
-                            let tb_dc = __calxc_borrow_str_val(chunks_ret[c].disp_reqs[ri].full_tn)
-                            lo.mod_aliases.insert(fresh_main_str("__dyn_copy_trait__{tb_dc}"), fresh_main_str(String("1")))
-                            continue
-                        }
-                        lo.cur_mod = __calxc_borrow_str_val(chunks_ret[c].disp_reqs[ri].cur_mod)
-                        _ = get_or_emit_derived_disp(mut lo, chunks_ret[c].disp_reqs[ri].full_tn.copy())
-                    }
-                    for ri in 0usize..chunks_ret[c].thunk_reqs.len() {
-                        let tf = chunks_ret[c].thunk_reqs[ri]
-                        _ = get_or_make_fn_thunk(mut lo, tf, String())
-                        if let ti = lo.fn_thunk_map.get(tf) {
-                            let tkey = fresh_main_str("__calx_thunk__{tf}")
-                            if not lo.fn_map.contains(tkey) { lo.fn_map.insert(tkey, ti) }
-                        }
-                    }
-                    for ri in 0usize..chunks_ret[c].copy_reqs.len() {
-                        let ctn_p = __calxc_borrow_str_val(chunks_ret[c].copy_reqs[ri].full_tn)
-                        let cmod_p = __calxc_borrow_str_val(chunks_ret[c].copy_reqs[ri].cur_mod)
-                        let cpk_p = if ctn_p.contains("::") { ctn_p.copy() } else { "{cmod_p}|{ctn_p}" }
-                        if pr_seen_cp.contains(cpk_p) { continue }
-                        pr_seen_cp.insert(cpk_p)
-                        pre_reg_derived_copy(mut lo, chunks_ret[c].copy_reqs[ri].copy(), mut next_synths)
-                    }
-                    for ri in 0usize..chunks_ret[c].eq_reqs.len() {
-                        let etn_p = __calxc_borrow_str_val(chunks_ret[c].eq_reqs[ri].full_tn)
-                        let emod_p = __calxc_borrow_str_val(chunks_ret[c].eq_reqs[ri].cur_mod)
-                        let epk_p = if etn_p.contains("::") { etn_p.copy() } else { "{emod_p}|{etn_p}" }
-                        if pr_seen_eq.contains(epk_p) { continue }
-                        pr_seen_eq.insert(epk_p)
-                        pre_reg_derived_eq(mut lo, chunks_ret[c].eq_reqs[ri].copy(), mut next_synths)
-                    }
-                    for ri in 0usize..chunks_ret[c].gen_reqs.len() {
-                        if lo.fn_map.contains(chunks_ret[c].gen_reqs[ri].spec_key) { continue }
-                        pre_reg_generic_fn(mut lo, chunks_ret[c].gen_reqs[ri], mut next_synths)
-                    }
+                    if chunks_ret[c].drop_reqs.len() > 0 { all_drop_reqs.extend(chunks_ret[c].drop_reqs) }
+                    if chunks_ret[c].hash_reqs.len() > 0 { all_hash_reqs.extend(chunks_ret[c].hash_reqs) }
+                    if chunks_ret[c].disp_reqs.len() > 0 { all_disp_reqs.extend(chunks_ret[c].disp_reqs) }
+                    if chunks_ret[c].thunk_reqs.len() > 0 { all_thunk_reqs.extend(chunks_ret[c].thunk_reqs) }
+                    if chunks_ret[c].copy_reqs.len() > 0 { all_copy_reqs.extend(chunks_ret[c].copy_reqs) }
+                    if chunks_ret[c].eq_reqs.len() > 0 { all_eq_reqs.extend(chunks_ret[c].eq_reqs) }
+                    if chunks_ret[c].gen_reqs.len() > 0 { all_gen_reqs.extend(chunks_ret[c].gen_reqs) }
                     chunks_ret[c].drop_reqs = []
                     chunks_ret[c].hash_reqs = []
                     chunks_ret[c].disp_reqs = []
@@ -43956,6 +44032,65 @@ pub fn lower_program_opts(file_path: String, src: own String, test_mode: bool, o
                     chunks_ret[c].eq_reqs = []
                     chunks_ret[c].gen_reqs = []
                     chunks_ret[c].bail_reasons = []
+                }
+                let ord_dr = par_sort_type_req_idxs(all_drop_reqs, false)
+                for ri in 0usize..ord_dr.len() {
+                    pre_reg_drop_glue(mut lo, all_drop_reqs[ord_dr[ri]], mut next_synths)
+                }
+                let ord_ha = par_sort_type_req_idxs(all_hash_reqs, false)
+                for ri in 0usize..ord_ha.len() {
+                    let hi_r = ord_ha[ri]
+                    lo.cur_mod = __calxc_borrow_str_val(all_hash_reqs[hi_r].cur_mod)
+                    _ = get_or_emit_derived_hash(mut lo, all_hash_reqs[hi_r].full_tn.copy())
+                }
+                let ord_di = par_sort_type_req_idxs(all_disp_reqs, true)
+                for ri in 0usize..ord_di.len() {
+                    let di_r = ord_di[ri]
+                    if all_disp_reqs[di_r].cur_mod == "__dyn_copy_trait__" {
+                        let tb_dc = __calxc_borrow_str_val(all_disp_reqs[di_r].full_tn)
+                        lo.mod_aliases.insert(fresh_main_str("__dyn_copy_trait__{tb_dc}"), fresh_main_str(String("1")))
+                        continue
+                    }
+                    lo.cur_mod = __calxc_borrow_str_val(all_disp_reqs[di_r].cur_mod)
+                    _ = get_or_emit_derived_disp(mut lo, all_disp_reqs[di_r].full_tn.copy())
+                }
+                par_sort_i32_list(mut all_thunk_reqs)
+                for ri in 0usize..all_thunk_reqs.len() {
+                    let tf = all_thunk_reqs[ri]
+                    if ri > 0 and tf == all_thunk_reqs[ri - 1] { continue }
+                    _ = get_or_make_fn_thunk(mut lo, tf, String())
+                    if let ti = lo.fn_thunk_map.get(tf) {
+                        let tkey = fresh_main_str("__calx_thunk__{tf}")
+                        if not lo.fn_map.contains(tkey) { lo.fn_map.insert(tkey, ti) }
+                    }
+                }
+                var pr_seen_cp = Set<String>()
+                let ord_cp = par_sort_type_req_idxs(all_copy_reqs, false)
+                for ri in 0usize..ord_cp.len() {
+                    let ci_r = ord_cp[ri]
+                    let ctn_p = __calxc_borrow_str_val(all_copy_reqs[ci_r].full_tn)
+                    let cmod_p = __calxc_borrow_str_val(all_copy_reqs[ci_r].cur_mod)
+                    let cpk_p = if ctn_p.contains("::") { ctn_p.copy() } else { "{cmod_p}|{ctn_p}" }
+                    if pr_seen_cp.contains(cpk_p) { continue }
+                    pr_seen_cp.insert(cpk_p)
+                    pre_reg_derived_copy(mut lo, all_copy_reqs[ci_r].copy(), mut next_synths)
+                }
+                var pr_seen_eq = Set<String>()
+                let ord_eq = par_sort_type_req_idxs(all_eq_reqs, false)
+                for ri in 0usize..ord_eq.len() {
+                    let ei_r = ord_eq[ri]
+                    let etn_p = __calxc_borrow_str_val(all_eq_reqs[ei_r].full_tn)
+                    let emod_p = __calxc_borrow_str_val(all_eq_reqs[ei_r].cur_mod)
+                    let epk_p = if etn_p.contains("::") { etn_p.copy() } else { "{emod_p}|{etn_p}" }
+                    if pr_seen_eq.contains(epk_p) { continue }
+                    pr_seen_eq.insert(epk_p)
+                    pre_reg_derived_eq(mut lo, all_eq_reqs[ei_r].copy(), mut next_synths)
+                }
+                let ord_ge = par_sort_gen_req_idxs(all_gen_reqs)
+                for ri in 0usize..ord_ge.len() {
+                    let gi_r = ord_ge[ri]
+                    if lo.fn_map.contains(all_gen_reqs[gi_r].spec_key) { continue }
+                    pre_reg_generic_fn(mut lo, all_gen_reqs[gi_r], mut next_synths)
                 }
                 lo.cur_fn = new_fn(String(), [], IrType.Void)
                 lo.cur_blk = 0
@@ -44054,7 +44189,7 @@ pub fn lower_program_opts(file_path: String, src: own String, test_mode: bool, o
                 let kf_s = std_big[sgi]
                 let kw_s = std_big_w[sgi]
                 var sgj = sgi
-                while sgj > 0 and std_big_w[sgj - 1] < kw_s {
+                while sgj > 0 and (std_big_w[sgj - 1] < kw_s or (std_big_w[sgj - 1] == kw_s and std_big[sgj - 1] > kf_s)) {
                     std_big[sgj] = std_big[sgj - 1]
                     std_big_w[sgj] = std_big_w[sgj - 1]
                     sgj -= 1
@@ -44062,6 +44197,7 @@ pub fn lower_program_opts(file_path: String, src: own String, test_mode: bool, o
                 std_big[sgj] = kf_s
                 std_big_w[sgj] = kw_s
             }
+            par_sort_i32_list(mut std_sm)
             for si in 0usize..std_sm.len() { std_big.push(std_sm[si]) }
             if next_synths.len() + std_big.len() >= 24 {
                 did_cleanup_wave = false
@@ -44153,16 +44289,16 @@ pub fn lower_program_opts(file_path: String, src: own String, test_mode: bool, o
         }
         if use_pool and pool_nw > 1 {
             if par_persist_strs and pool_ctx.worker_strs.len() > 0 {
-                pool_ctx.phase[0] = 2
-                pool_ctx.done_workers[0] = 0
+                par_atomic_set(mut pool_ctx.phase, 2)
+                par_atomic_set(mut pool_ctx.done_workers, 0)
                 _ = __calxc_atomic_add(mut pool_ctx.wave_gen, 0usize, 1)
                 let want_fl = i64.wrap(pool_nw - 1)
                 var sp_fl: i32 = 0
-                while pool_ctx.done_workers[0] < want_fl {
+                while __calxc_atomic_add(mut pool_ctx.done_workers, 0usize, 0) < want_fl {
                     sp_fl += 1
                     if sp_fl >= 64 { unsafe { cx_thread_sleep(0) }; sp_fl = 0 }
                 }
-                pool_ctx.phase[0] = 0
+                par_atomic_set(mut pool_ctx.phase, 0)
                 pool_ctx.worker_strs[0] = main_wlo.mod.strings
                 main_wlo.mod.strings = []
                 par_worker_strs = pool_ctx.worker_strs
@@ -44782,19 +44918,19 @@ pub fn lower_program_opts(file_path: String, src: own String, test_mode: bool, o
                 unpack_dst_fns: lo.mod.fns,
                 unpack_op_lut: ir_op_lut,
             }
-            let h_pre = __calxc_spawn_lower(par_pre_only_run, mut uctx)
+            // Run par_pre_only_run BEFORE __calxc_ast_free() so resolve_par_ext_sym never races with freeing lo.pool!
+            par_pre_only_run(mut uctx)
+            let t_rm0 = if prof { unsafe { Instant.now() } } else { pt0 }
             __calxc_scratch_free()
             __calxc_ast_free()
             did_early_ast_free = true
-            let t_rm0 = if prof { unsafe { Instant.now() } } else { pt0 }
-            __calxc_join(h_pre)
             let t_up0 = if prof { unsafe { Instant.now() } } else { pt0 }
             lo.closure_counter = uctx.base.closure_counter
             let n_up_tot = uctx.cands.len() + uctx.unpack_fns.len()
             if n_up_tot > 0 {
                 if pool_alive {
-                    pool_ctx.phase[0] = 1
-                    pool_ctx.wave_active[0] = i64.wrap(n_jobs_lower)
+                    par_atomic_set(mut pool_ctx.phase, 1)
+                    par_atomic_set(mut pool_ctx.wave_active, i64.wrap(n_jobs_lower))
                     pool_ctx.cands = uctx.cands
                     pool_ctx.chunk_starts = uctx.chunk_starts
                     pool_ctx.unpack_fns = uctx.unpack_fns
@@ -44806,14 +44942,14 @@ pub fn lower_program_opts(file_path: String, src: own String, test_mode: bool, o
                     pool_ctx.unpack_ext_remaps = uctx.unpack_ext_remaps
                     pool_ctx.unpack_dst_fns = uctx.unpack_dst_fns
                     pool_ctx.unpack_op_lut = uctx.unpack_op_lut
-                    pool_ctx.next_worker[0] = 0
-                    pool_ctx.next_chunk[0] = 0
-                    pool_ctx.done_workers[0] = 0
+                    par_atomic_set(mut pool_ctx.next_worker, 0)
+                    par_atomic_set(mut pool_ctx.next_chunk, 0)
+                    par_atomic_set(mut pool_ctx.done_workers, 0)
                     _ = __calxc_atomic_add(mut pool_ctx.wave_gen, 0usize, 1)
                     par_unpack_worker_run(mut pool_ctx)
                     let want_u = i64.wrap(pool_handles.len())
                     var sp_u: i32 = 0
-                    while pool_ctx.done_workers[0] < want_u {
+                    while __calxc_atomic_add(mut pool_ctx.done_workers, 0usize, 0) < want_u {
                         sp_u += 1
                         if sp_u >= 64 { unsafe { cx_thread_sleep(0) }; sp_u = 0 }
                     }
