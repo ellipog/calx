@@ -1,0 +1,634 @@
+// Flat Cache-Resident SSA IR for calxc.
+// Every function owns contiguous arrays of blocks and instructions; every SSA value is an i32 ID.
+
+pub enum IrType {
+    Void
+    Bool
+    I64
+    F64
+    Str
+    List
+    Ptr
+}
+
+pub enum IrOp {
+    Nop
+    Copy
+    Param
+    ConstInt
+    ConstF64
+    ConstStr
+    // Integer arithmetic & bitwise
+    Add
+    Sub
+    Mul
+    SDiv
+    SRem
+    UDiv
+    URem
+    UMulHi     // high 64 bits of unsigned 64x64 -> 128-bit product (mul r64 -> rdx)
+    UDivWideQ  // quotient of (a:hi, b:lo) / c:d (div r64 -> rax)
+    UDivWideR  // remainder of (a:hi, b:lo) % c:d (div r64 -> rdx)
+    And
+    Or
+    Xor
+    Shl
+    Shr
+    UShr
+    Rotl
+    Rotr
+    Neg
+    Not
+    BitNot
+    // IEEE-754 f64 arithmetic (strict, no hidden contraction)
+    FAdd
+    FSub
+    FMul
+    FDiv
+    FNeg
+    FSqrt
+    FMulAdd    // a * b + c -> f64 (single-rounding FMA)
+    I2F
+    F2I
+    // Comparisons (result is Bool 0/1)
+    CmpEq
+    CmpNe
+    CmpLt
+    CmpLe
+    CmpGt
+    CmpGe
+    UCmpLt
+    UCmpLe
+    UCmpGt
+    UCmpGe
+    FCmpEq
+    FCmpNe
+    FCmpLt
+    FCmpLe
+    FCmpGt
+    FCmpGe
+    // Memory / stack slots / structs
+    Alloca     // imm = byte size (multiple of 8)
+    Load       // a = addr_val, imm = byte offset
+    Store      // a = addr_val, b = val, imm = byte offset
+    // Lists (heap-backed growable arrays; 24B header {data, len, cap}; elem_code: 0=8B, 1=u8/bool, -1=i8, 2=u16, -2=i16, 4=u32, -4=i32, 5=f32)
+    ListNew    // imm = initial cap, imm2 = elem_code
+    ListRepeat // a = count, b = init_val, imm = elem_code -> pre-sized & filled List (O(1) for val == 0!)
+    ListPush   // a = list, b = val, imm = elem_code
+    ListPop    // a = list, imm = elem_code
+    ListLen    // a = list
+    ListData   // a = list -> data ptr ([list + 0])
+    ListGet    // a = list, b = index, imm = elem_code (bounds-checked)
+    ListGetUnchecked // a = list, b = index, imm = elem_code (BCE-proven safe)
+    PtrLoadIdx8 // a = data_ptr, b = index, imm = elem_code -> [data_ptr + index*stride] (LICM-hoisted!)
+    PtrLoadIdx8Checked // a = data_ptr, b = index, c = len, imm = elem_code -> bounds-checked [data_ptr + index*stride] (LICM-hoisted!)
+    ListSet    // a = list, b = index, c = val, imm = elem_code (bounds-checked)
+    ListSetUnchecked // a = list, b = index, c = val, imm = elem_code (BCE-proven safe)
+    PtrStoreIdx8 // a = data_ptr, b = index, c = val, imm = elem_code -> [data_ptr + index*stride] = val (LICM-hoisted!)
+    PtrStoreIdx8Checked // a = data_ptr, b = index, c = val, args[0] = len, imm = elem_code -> bounds-checked store (LICM-hoisted!)
+    ListCopy         // a = list, imm = elem_code -> deep-copied 1-level List<T>
+    // Auto-vectorized AVX2 256-bit reductions & fills (with automatic scalar tail!)
+    VecListSumI64    // a = list -> i64 sum of all elements via 16-wide AVX2 vpaddq
+    VecAltRecipF64   // a = steps(i64), b = init_sign(f64), imm = stride, imm2 = offset -> f64 via 8-wide AVX2 vdivpd/vaddpd
+    VecListFillI64   // a = list, b = count(i64), c = val(i64) -> fill list[0..count] = val via 16-wide AVX2 vmovdqu
+    VecListMaskDotI64 // a = list, b = count(i64), imm = mask(>=0), imm2 = offset(>=0) -> sum(list[i]*((i&mask)+offset)) via AVX2
+    // Option / Result tagged pair [tag: i64, val: i64]
+    PairNew          // a = tag, b = val -> ptr
+    PairTag          // a = pair -> i64
+    PairVal          // a = pair -> i64
+    // Strings (unified mutable/immutable StrBuf { data: *u8, len: i64, cap: i64 })
+    StrLen           // a = str -> i64
+    StrByteAt        // a = str, b = idx -> i64 (0..255)
+    StrConcat        // a = str1, b = str2 -> str
+    StrEq            // a = str1, b = str2 -> bool
+    StrCopy          // a = str -> str
+    StrPushByte      // a = str, b = byte -> void (mutates str in-place)
+    StrPushStr       // a = str, b = other -> void (mutates str in-place)
+    StrSlice         // a = str, b = start, c = end (-1 = len) -> str
+    StrStartsWith    // a = str, b = prefix -> bool
+    StrEndsWith      // a = str, b = suffix -> bool
+    StrReplace       // a = str, b = from, c = to -> str
+    StrFromUtf8      // a = list_u8 -> Option<Str>
+    I64ToStr         // a = i64 -> str
+    F64ToStr         // a = f64 -> str
+    BoolToStr        // a = bool -> str
+    F64Parse         // a = str -> Option<f64>
+    F64ToBits        // a = f64 -> i64
+    F64FromBits      // a = i64 -> f64
+    F32ToBits        // a = f64 -> u32 (zero-extended i64)
+    F32FromBits      // a = u32 -> f64
+    // Hash Tables: Map<K, V> & Set<K>
+    MapNew           // imm = key_is_str (0 or 1) -> ptr
+    MapSetCustom     // a = map, b = hash_fn_ptr, c = eq_fn_ptr -> void
+    MapInsert        // a = map, b = key, c = val -> void
+    MapGet           // a = map, b = key -> Option<V>
+    MapFindPtr       // a = map, b = key -> Ptr (&entry.val or 0)
+    MapContains      // a = map, b = key -> bool
+    MapRemove        // a = map, b = key -> void
+    MapLen           // a = map -> i64
+    MapCopy          // a = map -> ptr
+    // Native OS / FS / Time / Process Runtime (zero libc, direct KERNEL32 / Linux syscalls)
+    OsArgs           // -> List<Str> (argv[1..])
+    OsName           // -> Str ("windows" / "linux")
+    OsEnv            // a = name_str -> Option<Str>
+    OsExit           // a = exit_code -> void
+    TimeNowNs        // -> i64 monotonic nanoseconds
+    FsIsFile         // a = path_str -> bool
+    FsReadText       // a = path_str -> Result<Option<Str>, Str>
+    FsWriteBytes     // a = path_str, b = list_u8 -> Result<void, Str>
+    FsRemove         // a = path_str -> Result<void, Str>
+    FsTempDir        // -> Result<Str, Str>
+    FsMkdir          // a = path_str -> Result<void, Str>
+    FsIsDir          // a = path_str -> bool
+    FsExists         // a = path_str -> bool
+    OsSleep          // a = ms(i64) -> void
+    OsCurrentExe     // -> Str
+    DlOpen           // a = path_str -> Ptr
+    DlSym            // a = lib_ptr, b = name_str -> Ptr
+    DlClose          // a = lib_ptr -> void
+    ThreadSpawn      // a = fn_ptr, b = arg_ptr -> i64 handle
+    ThreadJoin       // a = handle -> void
+    AtomicAddIdx     // a = list_hdr_ptr, b = idx, c = delta -> I64 old value (lock xadd)
+    BytesAppend      // a = dst List<u8>, b = src List<u8> -> Void (fast bulk append)
+    CaptureStart     // a = StrBuf*(ptr) -> prev_cap(ptr)
+    CaptureEnd       // a = prev_cap(ptr) -> void
+    WriteRaw         // a = buf_ptr(ptr), b = byte_len(i64) -> void
+    StdinRead        // a = buf_ptr(ptr), b = cap(i64) -> bytes_read(i64)
+    WallClockMs      // -> unix_ms(i64)
+    CryptoRandom     // a = buf_ptr(ptr), b = byte_len(i64) -> void
+    ProcRun          // a = prog_str, b = args_list, imm = capture(0/1) -> Result<ProcOut, Str>
+    // Calls & Builtins
+    Call       // imm = fn_idx, args = call_args
+    FnAddr     // imm = fn_idx -> i64 address of function
+    CallIndirect // a = fn_ptr, args = call_args
+    HeapAlloc  // a = byte_size -> Ptr (zero-initialized arena/heap alloc)
+    Free       // a = ptr, b = bytes -> Void (segregated free-list / HeapFree / munmap)
+    ScratchCtrl // imm = 0:begin, 1:pause, 2:end_reuse, 3:end_free_all, 4:ast_begin, 5:ast_pause, 6:ast_free, 7:main_enter, 8:main_exit -> Void
+    StaticEmpty // imm = 0:empty List*, 1:empty StrBuf* (0-alloc static .data singleton!)
+    MemLoad    // a = ptr, b = byte_off, imm = width (1/2/4/8) -> I64
+    MemStore   // a = ptr, b = byte_off, c = val, imm = width (1/2/4/8) -> Void
+    PrintStr   // a = str
+    PrintInt   // a = i64
+    PrintBool  // a = bool
+    PrintF64   // a = f64
+    PrintNl
+    EPrintStr  // a = str
+    EPrintInt  // a = i64
+    EPrintNl
+    Assert     // a = cond, imm = str_idx (panic message)
+    // Control flow terminators
+    Br         // imm = target_block
+    CondBr     // a = cond, imm = then_block, imm2 = else_block
+    JumpTable  // a = scrutinee, imm = min_val, imm2 = jump_table_idx into IrModule.jump_tables
+    Ret        // a = ret_val (-1 for void)
+}
+
+pub struct IrInst {
+    pub id: i32
+    pub op: IrOp
+    pub a: i32
+    pub b: i32
+    pub c_ty: i64   // bits 32..63: signed c: i32, bits 1..3: IrType (0..6), bit 0: dead
+    pub imm: i64    // also holds f64.to_bits() for ConstF64
+    pub imm2: i64
+    pub args: List<i32>
+}
+
+pub fn ir_dead(ins: IrInst) -> bool { return (ins.c_ty & 1) != 0 }
+pub fn ir_set_dead(ins: mut IrInst) { ins.c_ty = ins.c_ty | 1 }
+pub fn ir_c(ins: IrInst) -> i32 { return i32.wrap(ins.c_ty >> 32) }
+pub fn ir_set_c(ins: mut IrInst, c: i32) { ins.c_ty = (i64(c) << 32) | (ins.c_ty & 15) }
+pub fn ir_ty_code(ty: IrType) -> i64 {
+    return match ty {
+        Void => 0,
+        Bool => 1,
+        I64 => 2,
+        F64 => 3,
+        Str => 4,
+        List => 5,
+        Ptr => 6,
+    }
+}
+pub fn ir_ty(ins: IrInst) -> IrType {
+    let k = (ins.c_ty >> 1) & 7
+    if k == 1 { return IrType.Bool }
+    if k == 2 { return IrType.I64 }
+    if k == 3 { return IrType.F64 }
+    if k == 4 { return IrType.Str }
+    if k == 5 { return IrType.List }
+    if k == 6 { return IrType.Ptr }
+    return IrType.Void
+}
+pub fn ir_pack_ctd(c: i32, ty: IrType) -> i64 {
+    return (i64(c) << 32) | (ir_ty_code(ty) << 1)
+}
+pub fn ir_fval(ins: IrInst) -> f64 {
+    return f64.from_bits(u64.wrap(ins.imm))
+}
+
+pub const BLK_OTHER: i32 = 0
+pub const BLK_FOR_COND: i32 = 1
+pub const BLK_FOR_BODY: i32 = 2
+pub const BLK_FOR_STEP: i32 = 3
+pub const BLK_FOR_UNROLL: i32 = 4
+pub const BLK_WHILE_COND: i32 = 5
+pub const BLK_IF_END: i32 = 6
+pub const BLK_IF_THEN: i32 = 7
+
+pub fn blk_tag_name(tag: i32) -> String {
+    if tag == 1 { return String("for.cond") }
+    if tag == 2 { return String("for.body") }
+    if tag == 3 { return String("for.step") }
+    if tag == 4 { return String("for.unroll") }
+    if tag == 5 { return String("while.cond") }
+    if tag == 6 { return String("if.end") }
+    if tag == 7 { return String("if.then") }
+    return __calxc_empty_str()
+}
+
+pub struct IrBlock {
+    pub id: i32
+    pub tag: i32
+    pub insts: List<i32>
+}
+
+pub struct IrFn {
+    pub name: String
+    pub param_count: i32
+    pub param_types: List<IrType>
+    pub ret_ty: IrType
+    pub blocks: List<IrBlock>
+    pub insts: List<IrInst>
+    pub next_val: i32
+}
+
+pub struct IrModule {
+    pub fns: List<IrFn>
+    pub strings: List<String>
+    pub string_map: Map<String, i32>
+    pub main_fn: i32
+    pub export_names: List<String>
+    pub export_fns: List<i32>
+    pub export_is_c: List<bool>
+    pub export_ret_types: List<String>
+    pub export_param_names: List<List<String>>
+    pub export_param_types: List<List<String>>
+    pub on_load_fn: i32
+    pub jump_tables: List<List<i32>>
+    pub dep_files: List<String>
+}
+
+pub fn new_module() -> IrModule {
+    return IrModule {
+        fns: [],
+        strings: [],
+        string_map: Map<String, i32>(),
+        main_fn: -1,
+        export_names: [],
+        export_fns: [],
+        export_is_c: [],
+        export_ret_types: [],
+        export_param_names: [],
+        export_param_types: [],
+        on_load_fn: -1,
+        jump_tables: [],
+        dep_files: [],
+    }
+}
+
+pub fn add_jump_table(m: mut IrModule, tbl: List<i32>) -> i64 {
+    __calxc_main_enter()
+    var copy_t: List<i32> = [0; tbl.len()]
+    for i in 0usize..tbl.len() { copy_t[i] = tbl[i] }
+    let idx = i64.wrap(m.jump_tables.len())
+    m.jump_tables.push(copy_t)
+    __calxc_main_exit()
+    return idx
+}
+
+fn __calxc_main_enter() {}
+fn __calxc_main_exit() {}
+fn __calxc_empty_str() -> String { return String() }
+fn __calxc_empty_i32_list() -> List<i32> { return [] }
+
+pub fn intern_str(m: mut IrModule, s: own String) -> i32 {
+    if let existing = m.string_map.get(s) {
+        return existing
+    }
+    __calxc_main_enter()
+    var fresh = String()
+    fresh.push_str(s)
+    let id = i32.wrap(m.strings.len())
+    m.string_map.insert(fresh.copy(), id)
+    m.strings.push(fresh)
+    __calxc_main_exit()
+    return id
+}
+
+pub fn new_fn(name: own String, param_types: own List<IrType>, ret_ty: IrType) -> IrFn {
+    __calxc_main_enter()
+    var fn_name = String()
+    fn_name.push_str(name)
+    let pt_copy = param_types.copy()
+    let f = IrFn {
+        name: fn_name,
+        param_count: i32.wrap(pt_copy.len()),
+        param_types: pt_copy,
+        ret_ty: ret_ty,
+        blocks: [],
+        insts: [],
+        next_val: 0,
+    }
+    __calxc_main_exit()
+    return f
+}
+
+pub fn new_block(f: mut IrFn, name: own String) -> i32 {
+    __calxc_main_enter()
+    let bid = i32.wrap(f.blocks.len())
+    let btag: i32 = if name == "for.cond" { BLK_FOR_COND }
+        else if name == "for.body" { BLK_FOR_BODY }
+        else if name == "for.step" { BLK_FOR_STEP }
+        else if name == "for.unroll" { BLK_FOR_UNROLL }
+        else if name == "while.cond" { BLK_WHILE_COND }
+        else if name == "if.end" { BLK_IF_END }
+        else if name == "if.then" { BLK_IF_THEN }
+        else { BLK_OTHER }
+    f.blocks.push(IrBlock { id: bid, tag: btag, insts: [] })
+    __calxc_main_exit()
+    return bid
+}
+
+pub fn new_block_tag(f: mut IrFn, btag: i32) -> i32 {
+    __calxc_main_enter()
+    let bid = i32.wrap(f.blocks.len())
+    f.blocks.push(IrBlock { id: bid, tag: btag, insts: [] })
+    __calxc_main_exit()
+    return bid
+}
+
+pub fn emit_inst(f: mut IrFn, blk: i32, op: IrOp, ty: IrType, a: i32, b: i32, c: i32, imm: i64, imm2: i64, fval: f64, args: own List<i32>) -> i32 {
+    __calxc_main_enter()
+    let id = f.next_val
+    f.next_val += 1
+    let eff_args = if args.len() == 0 { __calxc_empty_i32_list() } else { args.copy() }
+    let eff_imm = if match op { ConstF64 => imm == 0, _ => false } { i64.wrap(fval.to_bits()) } else { imm }
+    let tyc: i64 = match ty {
+        I64 => 2,
+        Ptr => 6,
+        Void => 0,
+        Bool => 1,
+        Str => 4,
+        List => 5,
+        F64 => 3,
+    }
+    let inst = IrInst {
+        id: id,
+        op: op,
+        a: a,
+        b: b,
+        c_ty: (i64(c) << 32) | (tyc << 1),
+        imm: eff_imm,
+        imm2: imm2,
+        args: eff_args,
+    }
+    f.insts.push(inst)
+    f.blocks[usize.wrap(blk)].insts.push(id)
+    __calxc_main_exit()
+    return id
+}
+
+pub fn emit_void(f: mut IrFn, blk: i32, op: IrOp, a: i32, b: i32, c: i32, imm: i64, imm2: i64, args: own List<i32>) {
+    _ = emit_inst(mut f, blk, op, IrType.Void, a, b, c, imm, imm2, 0.0, args)
+}
+
+pub fn block_terminated(f: IrFn, blk: i32) -> bool {
+    let u = usize.wrap(blk)
+    if f.blocks[u].insts.len() == 0 {
+        return false
+    }
+    let last_id = f.blocks[u].insts[f.blocks[u].insts.len() - 1]
+    return match f.insts[usize.wrap(last_id)].op {
+        Br | CondBr | JumpTable | Ret => true,
+        _ => false,
+    }
+}
+
+pub fn ty_name(t: IrType) -> String {
+    return match t {
+        Void => String("void"),
+        Bool => String("bool"),
+        I64 => String("i64"),
+        F64 => String("f64"),
+        Str => String("str"),
+        List => String("list"),
+        Ptr => String("ptr"),
+    }
+}
+
+fn op_name(op: IrOp) -> String {
+    return match op {
+        Nop => String("nop"),
+        Copy => String("copy"),
+        Param => String("param"),
+        ConstInt => String("const.i64"),
+        ConstF64 => String("const.f64"),
+        ConstStr => String("const.str"),
+        Add => String("add"),
+        Sub => String("sub"),
+        Mul => String("mul"),
+        SDiv => String("sdiv"),
+        SRem => String("srem"),
+        UDiv => String("udiv"),
+        URem => String("urem"),
+        UMulHi => String("umulhi"),
+        UDivWideQ => String("udivwide.q"),
+        UDivWideR => String("udivwide.r"),
+        And => String("and"),
+        Or => String("or"),
+        Xor => String("xor"),
+        Shl => String("shl"),
+        Shr => String("shr"),
+        UShr => String("ushr"),
+        Rotl => String("rotl"),
+        Rotr => String("rotr"),
+        Neg => String("neg"),
+        Not => String("not"),
+        BitNot => String("bitnot"),
+        FAdd => String("fadd"),
+        FSub => String("fsub"),
+        FMul => String("fmul"),
+        FDiv => String("fdiv"),
+        FNeg => String("fneg"),
+        FSqrt => String("fsqrt"),
+        FMulAdd => String("fmuladd"),
+        I2F => String("i2f"),
+        F2I => String("f2i"),
+        CmpEq => String("cmp.eq"),
+        CmpNe => String("cmp.ne"),
+        CmpLt => String("cmp.lt"),
+        CmpLe => String("cmp.le"),
+        CmpGt => String("cmp.gt"),
+        CmpGe => String("cmp.ge"),
+        UCmpLt => String("ucmp.lt"),
+        UCmpLe => String("ucmp.le"),
+        UCmpGt => String("ucmp.gt"),
+        UCmpGe => String("ucmp.ge"),
+        FCmpEq => String("fcmp.eq"),
+        FCmpNe => String("fcmp.ne"),
+        FCmpLt => String("fcmp.lt"),
+        FCmpLe => String("fcmp.le"),
+        FCmpGt => String("fcmp.gt"),
+        FCmpGe => String("fcmp.ge"),
+        Alloca => String("alloca"),
+        Load => String("load"),
+        Store => String("store"),
+        ListNew => String("list.new"),
+        ListRepeat => String("list.repeat"),
+        ListPush => String("list.push"),
+        ListPop => String("list.pop"),
+        ListLen => String("list.len"),
+        ListData => String("list.data"),
+        ListGet => String("list.get"),
+        ListGetUnchecked => String("list.get.unchecked"),
+        PtrLoadIdx8 => String("ptr.load.idx8"),
+        PtrLoadIdx8Checked => String("ptr.load.idx8.chk"),
+        ListSet => String("list.set"),
+        ListSetUnchecked => String("list.set.unchecked"),
+        PtrStoreIdx8 => String("ptr.store.idx8"),
+        PtrStoreIdx8Checked => String("ptr.store.idx8.chk"),
+        ListCopy => String("list.copy"),
+        VecListSumI64 => String("vec.list.sum.i64"),
+        VecAltRecipF64 => String("vec.alt.recip.f64"),
+        VecListFillI64 => String("vec.list.fill.i64"),
+        VecListMaskDotI64 => String("vec.list.maskdot.i64"),
+        PairNew => String("pair.new"),
+        PairTag => String("pair.tag"),
+        PairVal => String("pair.val"),
+        StrLen => String("str.len"),
+        StrByteAt => String("str.byte_at"),
+        StrConcat => String("str.concat"),
+        StrEq => String("str.eq"),
+        StrCopy => String("str.copy"),
+        StrPushByte => String("str.push_byte"),
+        StrPushStr => String("str.push_str"),
+        StrSlice => String("str.slice"),
+        StrStartsWith => String("str.starts_with"),
+        StrEndsWith => String("str.ends_with"),
+        StrReplace => String("str.replace"),
+        StrFromUtf8 => String("str.from_utf8"),
+        I64ToStr => String("i64.to_str"),
+        F64ToStr => String("f64.to_str"),
+        BoolToStr => String("bool.to_str"),
+        F64Parse => String("f64.parse"),
+        F64ToBits => String("f64.to_bits"),
+        F64FromBits => String("f64.from_bits"),
+        F32ToBits => String("f32.to_bits"),
+        F32FromBits => String("f32.from_bits"),
+        MapNew => String("map.new"),
+        MapSetCustom => String("map.set_custom"),
+        MapInsert => String("map.insert"),
+        MapGet => String("map.get"),
+        MapFindPtr => String("map.find_ptr"),
+        MapContains => String("map.contains"),
+        MapRemove => String("map.remove"),
+        MapLen => String("map.len"),
+        MapCopy => String("map.copy"),
+        OsArgs => String("os.args"),
+        OsName => String("os.name"),
+        OsEnv => String("os.env"),
+        OsExit => String("os.exit"),
+        TimeNowNs => String("time.now_ns"),
+        FsIsFile => String("fs.is_file"),
+        FsReadText => String("fs.read_text"),
+        FsWriteBytes => String("fs.write_bytes"),
+        FsRemove => String("fs.remove"),
+        FsTempDir => String("fs.temp_dir"),
+        FsMkdir => String("fs.mkdir"),
+        FsIsDir => String("fs.is_dir"),
+        FsExists => String("fs.exists"),
+        OsSleep => String("os.sleep"),
+        OsCurrentExe => String("os.current_exe"),
+        DlOpen => String("dl.open"),
+        DlSym => String("dl.sym"),
+        DlClose => String("dl.close"),
+        ThreadSpawn => String("thread.spawn"),
+        ThreadJoin => String("thread.join"),
+        AtomicAddIdx => String("atomic.add_idx"),
+        BytesAppend => String("bytes.append"),
+        CaptureStart => String("capture.start"),
+        CaptureEnd => String("capture.end"),
+        WriteRaw => String("io.write_raw"),
+        StdinRead => String("io.stdin_read"),
+        WallClockMs => String("time.wall_ms"),
+        CryptoRandom => String("crypto.random"),
+        ProcRun => String("proc.run"),
+        Call => String("call"),
+        FnAddr => String("fn.addr"),
+        CallIndirect => String("call.indirect"),
+        HeapAlloc => String("heap.alloc"),
+        Free => String("free"),
+        ScratchCtrl => String("scratch_ctrl"),
+        StaticEmpty => String("static_empty"),
+        MemLoad => String("mem.load"),
+        MemStore => String("mem.store"),
+        PrintStr => String("print.str"),
+        PrintInt => String("print.i64"),
+        PrintBool => String("print.bool"),
+        PrintF64 => String("print.f64"),
+        PrintNl => String("print.nl"),
+        EPrintStr => String("eprint.str"),
+        EPrintInt => String("eprint.i64"),
+        EPrintNl => String("eprint.nl"),
+        Assert => String("assert"),
+        Br => String("br"),
+        CondBr => String("condbr"),
+        JumpTable => String("jtbl"),
+        Ret => String("ret"),
+    }
+}
+
+pub fn dump_ir(m: IrModule) -> String {
+    var out = String()
+    for fi in 0usize..m.fns.len() {
+        let f = m.fns[fi].copy()
+        out.push_str("fn @{f.name}(")
+        for pi in 0usize..f.param_types.len() {
+            if pi > 0 { out.push_str(", ") }
+            out.push_str(ty_name(f.param_types[pi]))
+        }
+        out.push_str(") -> {ty_name(f.ret_ty)} \{\n")
+        for bi in 0usize..f.blocks.len() {
+            let b = f.blocks[bi].copy()
+            out.push_str("  bb{b.id} ({blk_tag_name(b.tag)}):\n")
+            for ii in 0usize..b.insts.len() {
+                let ins = f.insts[usize.wrap(b.insts[ii])].copy()
+                if ir_dead(ins) { continue }
+                out.push_str("    v{ins.id}:{ty_name(ir_ty(ins))} = {op_name(ins.op)}")
+                if ins.a >= 0 { out.push_str(" v{ins.a}") }
+                if ins.b >= 0 { out.push_str(", v{ins.b}") }
+                if ir_c(ins) >= 0 { out.push_str(", v{ir_c(ins)}") }
+                if match ins.op { ConstInt | Param | Alloca | Load | Store | ListNew | Br | CondBr | Call | ConstStr | Assert => true, _ => false } {
+                    out.push_str(" #{ins.imm}")
+                }
+                if match ins.op { CondBr => true, _ => false } {
+                    out.push_str(" else #{ins.imm2}")
+                }
+                if match ins.op { ConstF64 => true, _ => false } {
+                    out.push_str(" {ir_fval(ins)}")
+                }
+                if ins.args.len() > 0 {
+                    out.push_str(" [")
+                    for ai in 0usize..ins.args.len() {
+                        if ai > 0 { out.push_str(", ") }
+                        out.push_str("v{ins.args[ai]}")
+                    }
+                    out.push_str("]")
+                }
+                out.push_str("\n")
+            }
+        }
+        out.push_str("\}\n")
+    }
+    return out
+}

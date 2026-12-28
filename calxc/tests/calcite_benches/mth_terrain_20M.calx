@@ -1,0 +1,56 @@
+// Calcite Real-World Benchmark 4: Mth.fastInvSqrt + SinTable + 3D Terrain Density Field (20M evaluations).
+// Exact algorithms from calcite/src/math/mth.calx (fast_inv_sqrt bit-trick + 65536-entry SinTable + lerp).
+
+const SIN_SCALE: f64 = 10430.378350470453
+
+fn fast_inv_sqrt(v: f64) -> f64 {
+    let half = 0.5 * v
+    let i = 6910469410427058090 - (i64.wrap(v.to_bits()) >> 1)
+    let x = f64.from_bits(u64.wrap(i))
+    return x * (1.5 - half * x * x)
+}
+
+fn build_sin_table() -> List<f64> {
+    var t: List<f64> = []
+    // Build smooth 65536-entry wave table via Bhaskara/cubic approximation (zero external libm!)
+    for i in 0..65536 {
+        let phase = (f64(i) / 65536.0) * 4.0
+        var x = phase
+        var sgn = 1.0
+        if x >= 2.0 { x = x - 2.0; sgn = -1.0 }
+        if x >= 1.0 { x = 2.0 - x }
+        let s = sgn * x * (1.5707963267948966 - x * x * 0.5707963267948966)
+        t.push(s)
+    }
+    return t
+}
+
+fn terrain_density(sin_tab: List<f64>, n: i64) -> f64 {
+    var acc = 0.0
+    var x = 0.125
+    var y = 0.375
+    var z = 0.625
+    for i in 0..n {
+        let d2 = x * x + y * y + z * z + 1.0
+        let inv = fast_inv_sqrt(d2)
+        let idx = usize.wrap(i64.saturate((x + z) * SIN_SCALE + 0.5) & 65535)
+        let wave = sin_tab[idx]
+        acc += inv * wave
+        x += 0.0013
+        y += 0.0007
+        z += 0.0019
+        if (i & 1023) == 1023 {
+            x -= 1.3312
+            y -= 0.7168
+            z -= 1.9456
+        }
+    }
+    return acc
+}
+
+fn main() {
+    let tab = build_sin_table()
+    let total = terrain_density(tab, 20000000)
+    // Print deterministic integer-scaled checksum for exact cross-compiler parity
+    println("{i64.saturate(total * 1000000.0)}")
+}

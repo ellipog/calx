@@ -1,0 +1,32 @@
+fn sum_indexed(xs: List<i64>) -> i64 {
+    var total: i64 = 0
+    for i in 0usize..xs.len() {
+        total += xs[i]
+    }
+    return total
+}
+
+fn double_in_place(xs: mut List<i64>) {
+    for i in 0usize..xs.len() {
+        xs[i] = xs[i] * 2
+    }
+}
+
+fn main() {
+    var xs: List<i64> = []
+    for i in 0i64..200 {
+        xs.push(i * 3 + 1)
+    }
+    let s1 = sum_indexed(xs)
+    double_in_place(mut xs)
+    let s2 = sum_indexed(xs)
+    var s3: i64 = 0
+    for v in xs {
+        s3 += v
+    }
+    let last = xs.pop() ?? 0
+    println("len={xs.len()} s1={s1} s2={s2} s3={s3} last={last}")
+    assert(s2 == s1 * 2, "double check")
+    assert(s2 == s3, "foreach check")
+    assert(xs.len() == 199, "pop len")
+}
