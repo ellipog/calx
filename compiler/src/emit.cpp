@@ -2353,12 +2353,15 @@ private:
                     // designated initializers, and only an `@repr(c)` struct, whose fields stay in
                     // their order, crosses C FFI.
                     std::vector<std::size_t> idx = field_layout(t);
-                    out_ += "struct " + ctype(t) + " {";
+                    // C's structs are read through pointers cast from others' types, as Vulkan's
+                    // `pNext` is, which clang would take for never reaching the same memory.
+                    out_ += t->item->repr_c ? "struct __attribute__((may_alias)) " : "struct ";
+                    out_ += ctype(t) + (t->item->c_union ? " { union {" : " {");
                     for (std::size_t i : idx) {
                         const FieldDecl& f = t->item->fields[i];
                         out_ += " " + ctype(f.resolved) + " " + ident(f.name) + ";";
                     }
-                    out_ += " };\n";
+                    out_ += t->item->c_union ? " }; };\n" : " };\n";
                     if (t->item->repr_c) {
                         // What the header promises C, said of the struct this C uses.
                         CLayout l = c_layout(t, opt_.wasm32 ? 4 : 8);
@@ -5218,6 +5221,10 @@ $dropall    m->len = 0;
             std::string s = "{";
             for (std::size_t i = 0; i < st->fields.size(); i++) {
                 Expr* v = e->kind == ExprKind::struct_lit && i < e->parts->elems.size() ? e->parts->elems[i] : nullptr;
+                if (st->c_union) {
+                    if (v) return "{ " + member(e->type, static_cast<std::uint32_t>(i)) + " = " + const_init(v) + " }";
+                    continue;
+                }
                 if (!v) v = st->fields[i].default_value;
                 s += (i ? ", " : " ") + member(e->type, static_cast<std::uint32_t>(i)) + " = " + const_init(v);
             }
@@ -5852,6 +5859,7 @@ $dropall    m->len = 0;
                 return is_niche_opt(t) ? scalars(t->elem, at + ".v", paths, list)
                                        : scalars(t->elem, at + ".v", paths, list) && add({"has"});
             case TypeKind::struct_:
+                if (t->item->c_union) return false;
                 for (const FieldDecl& fd : t->item->fields) {
                     if (!fd.resolved || !scalars(fd.resolved, at + "." + ident(fd.name), paths, list)) return false;
                 }
@@ -6692,7 +6700,8 @@ $dropall    m->len = 0;
                 if (!t->item) return 0;
                 std::size_t sum = 0;
                 for (const FieldDecl& f : t->item->fields) {
-                    sum += approx_bytes(f.resolved, depth + 1);
+                    std::size_t n = approx_bytes(f.resolved, depth + 1);
+                    sum = t->item->c_union ? std::max(sum, n) : sum + n;
                     if (sum > 64) return sum;
                 }
                 return sum;
@@ -9923,6 +9932,13 @@ $dropall    m->len = 0;
         std::vector<std::string> v = sequence(ops, decls);
         std::vector<std::string> by_field(s->fields.size());
         for (std::size_t i = 0; i < v.size(); i++) by_field[index[i]] = v[i];
+        if (s->c_union) {
+            // C leaves the bytes past the field it's given as they were. They're zero here, so what
+            // C gets doesn't depend on what was on the stack.
+            std::string r = tmp();
+            return wrap(decls, "({ " + ctype(t) + " " + r + "; __builtin_memset(&" + r + ", 0, sizeof " + r + "); " + r + "." +
+                                   ident(s->fields[index[0]].name) + " = " + v[0] + "; " + r + "; })");
+        }
         std::string out = "((" + ctype(t) + "){";
         for (std::uint32_t i = 0; i < s->fields.size(); i++) {
             out += i ? ", ." : " .";
@@ -10806,7 +10822,7 @@ $dropall    m->len = 0;
                 return true;
             }
             case ExprKind::struct_lit: {
-                if (e->ref == Ref::variant || want->kind != TypeKind::struct_ || !want->item) return false;
+                if (e->ref == Ref::variant || want->kind != TypeKind::struct_ || !want->item || want->item->c_union) return false;
                 Item* st = want->item;
                 if (e->parts->elems.size() != st->fields.size()) return false;
                 std::string s = "{";
@@ -11099,7 +11115,7 @@ $dropall    m->len = 0;
                 s += t->item->c_name;
                 if (!seen.insert(t).second) return;
                 if (t->kind == TypeKind::struct_) {
-                    if (t->item->repr_c) s += "@repr(c)";  // the same fields can have different offsets
+                    if (t->item->repr_c) s += t->item->c_union ? "@repr(c_union)" : "@repr(c)";  // the same fields can have different offsets
                     s += "{";
                     for (const FieldDecl& f : t->item->fields) {
                         s += std::string(text(f.name)) + ":";
@@ -13093,14 +13109,14 @@ void header_structs(std::string& s, const Program& program, const Names& names, 
          "extern char calx_align_check_##t[(offsetof(struct calx_align_##t, calx_value) == a) ? 1 : -1]\n#endif\n\n";
     for (const Item* it : program.c_structs) {
         std::string n(it->repr_name);
-        s += "typedef struct " + n + " " + n + ";\n";
+        s += std::string(it->c_union ? "typedef union " : "typedef struct ") + n + " " + n + ";\n";
     }
     for (const Item* it : program.c_structs) {
         std::string n(it->repr_name);
         CLayout l = c_layout(it->declared, 8);
         s += "\n";
         header_doc(s, it->doc, "");
-        s += "struct " + n + " {\n";
+        s += (it->c_union ? "union " : "struct ") + n + " {\n";
         std::vector<std::string> fields;
         for (const FieldDecl& f : it->fields) fields.emplace_back(names.text(f.name));
         fields = c_members(fields, taken);
@@ -13140,6 +13156,12 @@ CLayout c_layout(const Type* t, std::uint64_t pointer_bytes) {
         case TypeKind::struct_: {
             for (const FieldDecl& f : t->item->fields) {
                 CLayout e = c_layout(f.resolved, pointer_bytes);
+                if (t->item->c_union) {
+                    l.offsets.push_back(0);
+                    l.size = std::max(l.size, e.size);
+                    l.align = std::max(l.align, e.align);
+                    continue;
+                }
                 l.size = (l.size + e.align - 1) / e.align * e.align;
                 l.offsets.push_back(l.size);
                 l.size += e.size;

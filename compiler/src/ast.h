@@ -631,6 +631,9 @@ struct Item {
     // their order, so C can be given a pointer to it, by this name in a library's header. An enum's
     // numbers are in the header, as constants named for this and the variant.
     bool repr_c = false;
+    // `@repr(c_union)`: its fields share their bytes, as a C union's do, so it holds one at a time.
+    // It has `repr_c` too.
+    bool c_union = false;
     std::string_view repr_name;
     bool is_test = false;        // `@test`: a test, which `calx test` runs in a process of its own (CLX-87)
     bool on_load = false;        // `@on_load`: a C-ABI library runs it as the system loads the library (CLX-736)

@@ -2490,6 +2490,20 @@ private:
         std::size_t mark = push_env(s);
         for (FieldDecl& f : s->fields) {
             if (!f.default_value) continue;
+            // A pointer's default is `null_ptr()`, as C's structs have for what's left out. Nothing
+            // is reached through it, so the default needs no `unsafe`, and neither does a literal
+            // that leaves the field to it.
+            const Expr* v = f.default_value;
+            if (f.resolved && f.resolved->kind == TypeKind::pointer && v->kind == ExprKind::call &&
+                v->callee->kind == ExprKind::name && v->callee->path.parts.size() == 1 &&
+                text(v->callee->path.parts[0]) == "null_ptr") {
+                bool used = unsafe_used_;
+                unsafe_depth_++;
+                check(f.default_value, f.resolved);
+                unsafe_depth_--;
+                unsafe_used_ = used;
+                continue;
+            }
             // A literal of constants is known as a constant is, so it can be one too (CLX-248).
             Type* t = check(f.default_value, f.resolved);
             if (!is_bad(t) && !known(f.default_value)) {
@@ -5118,10 +5132,16 @@ private:
             error(a.span, "`@repr` is already on " + q(text(it->name)));
             return;
         }
-        auto word = [&](const Arg& arg) {
+        auto named = [&](const Arg& arg, std::string_view s) {
             const Expr* e = arg.value;
-            return !arg.name && e && e->kind == ExprKind::name && e->path.parts.size() == 1 && text(e->path.parts[0]) == "c";
+            return !arg.name && e && e->kind == ExprKind::name && e->path.parts.size() == 1 && text(e->path.parts[0]) == s;
         };
+        bool is_union = !a.args.empty() && named(a.args[0], "c_union");
+        if (is_union && is_enum) {
+            error(a.span, "`@repr(c_union)` is for a struct, whose fields then share their bytes as a C union's do");
+            return;
+        }
+        auto word = [&](const Arg& arg) { return is_union || named(arg, "c"); };
         auto plain = [](const Arg& arg) {
             const Expr* e = arg.value;
             return !arg.name && e && e->kind == ExprKind::string_lit && e->parts->interpolations.empty() && e->literal->parts.size() == 1;
@@ -5157,6 +5177,7 @@ private:
                           " can't call a" + (is_enum ? "n " : " ") + what + " by it");
         } else {
             it->repr_c = true;
+            it->c_union = is_union;
             it->repr_name = n;
         }
     }
@@ -5168,6 +5189,9 @@ private:
         }
         for (const FieldDecl& f : s->fields) {
             const Type* t = f.resolved;
+            if (s->c_union && f.default_value) {
+                error(f.default_value->span, "a union's field can't have a default, since a union holds one field at a time");
+            }
             if (!t || is_bad(t) || c_field(t)) continue;
             std::string help;
             if (t->kind == TypeKind::enum_ && !t->has_data) {
@@ -8681,6 +8705,8 @@ private:
         }
         if (t->is_result) return false;
         if (hand(t, prop)) return true;
+        // Which of a C union's fields it holds isn't known.
+        if (t->kind == TypeKind::struct_ && t->item->c_union) return false;
         // Java's `hashCode` of a class is what the class writes, so there's nothing to derive.
         if (prop == p_java_hash) return false;
         // A `Hash` of everything it holds could differ for values its own `Equal` calls equal.
@@ -9880,6 +9906,14 @@ private:
                 if (s->fields[i].name == e->member) {
                     e->field_index = i;
                     if (!field_visible(s, s->fields[i])) private_field(e->span, s, s->fields[i]);
+                    if (s->c_union) {
+                        if (unsafe_depth_ == 0) {
+                            error(e->span, q(text(e->member)) + " is a field of " + name_of(base) + ", a C union, which can hold "
+                                           "another of its fields, so using it needs `unsafe`");
+                            return T.error;
+                        }
+                        unsafe_used_ = true;
+                    }
                     return s->fields[i].resolved;
                 }
             }
@@ -10382,7 +10416,10 @@ private:
             values[index] = v;
         }
         bool missing = false;
-        for (std::uint32_t i = 0; i < s->fields.size(); i++) {
+        if (s->c_union && e->parts->fields.size() != 1) {
+            error(e->span, q(text(s->name)) + " is a C union, which holds one field at a time, so give it one");
+        }
+        for (std::uint32_t i = 0; i < s->fields.size() && !s->c_union; i++) {
             if (!given[i] && !s->fields[i].default_value) {
                 if (!field_visible(s, s->fields[i])) {
                     error(e->span, q(text(s->name)) + " can only be built in " + q(module_name(s->module)) + ", since its field " +
@@ -11012,6 +11049,12 @@ private:
                 return false;
             }
             use_item(t->item);
+            if (t->item->c_union) {
+                error(p->span, name_of(t) + " is a C union, which holds one field at a time, so a pattern can't take it apart; "
+                                   "read the field it holds in `unsafe`");
+                bind_names(p);
+                return false;
+            }
             // CLX-332: taking it apart would leave nothing for its `drop` to run on.
             if (t->item->drop_fn) {
                 error(p->span, name_of(t) + " has a `drop`, which runs on the whole value, so a pattern can't take it apart; "
@@ -13008,6 +13051,12 @@ private:
         Item* s = t->item;
         use_item(s->origin ? s->origin : s);
         e->call = CallKind::construct;
+        if (s->c_union) {
+            error(e->span, name_of(t) + " is a C union, which holds one field at a time; give it one, as in " +
+                               q(std::string(t->name) + " { " + std::string(s->fields.empty() ? "field" : text(s->fields[0].name)) + ": value }"));
+            check_args(e);
+            return T.error;
+        }
         if (!e->args.empty()) {
             error(e->span, "build " + a_type(t) + " with " + q(std::string(t->name) + " { field: value }") +
                                "; " + q(std::string(t->name) + "()") + " takes no arguments");
