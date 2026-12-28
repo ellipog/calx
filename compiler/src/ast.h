@@ -552,6 +552,7 @@ struct Attribute {
     Path name;
     Slice<Arg> args;
     Span span;
+    bool from_library = false;  // an imported attribute overrides the compiler's meaning
 };
 
 struct GenericParam {
@@ -626,6 +627,14 @@ struct Item {
     bool named_outside = false;  // filled in by the checker
     bool is_attribute = false;   // `@attribute`: a function the compiler runs while compiling (D57, D124)
     bool is_handle = false;      // `@handle`: a struct that stands for something of the system's, which can't be copied
+    // `@repr(c)` or `@repr(c, "name")`: a struct laid out as C lays out one with its fields, in
+    // their order, so C can be given a pointer to it, by this name in a library's header. An enum's
+    // numbers are in the header, as constants named for this and the variant.
+    bool repr_c = false;
+    // `@repr(c_union)`: its fields share their bytes, as a C union's do, so it holds one at a time.
+    // It has `repr_c` too.
+    bool c_union = false;
+    std::string_view repr_name;
     bool is_test = false;        // `@test`: a test, which `calx test` runs in a process of its own (CLX-87)
     bool on_load = false;        // `@on_load`: a C-ABI library runs it as the system loads the library (CLX-736)
     // std.panic's `isolate` (1), `isolate_owned` (2) or `isolate_unsafe` (3), std.plugin's `enter`

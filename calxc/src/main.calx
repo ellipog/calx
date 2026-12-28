@@ -2918,7 +2918,7 @@ fn compile_file_ex(
                 eprintln("calxc: writing `{output_in}`: {e}")
                 return empty_stats(false)
             }
-            let hdr_txt = emit_c_header_full(hdr_stem, false, on_load_name, c_sigs, [], [])
+            let hdr_txt = emit_c_header_full(hdr_stem, false, on_load_name, c_sigs, mod.c_structs, mod.c_enums)
             if let err(e) = write(hdr_path.copy(), str_to_bytes(hdr_txt)) {
                 eprintln("calxc: writing `{hdr_path}`: {e}")
                 return empty_stats(false)
@@ -3007,7 +3007,7 @@ fn compile_file_ex(
                 },
             }
             if opts.is_cdylib or opts.is_plugin {
-                let hdr_txt = emit_c_header_full(hdr_stem, opts.is_plugin, on_load_name, c_sigs, [], [])
+                let hdr_txt = emit_c_header_full(hdr_stem, opts.is_plugin, on_load_name, c_sigs, mod.c_structs, mod.c_enums)
                 if let err(e) = write(hdr_path.copy(), str_to_bytes(hdr_txt)) {
                     eprintln("calxc: writing `{hdr_path}`: {e}")
                     return empty_stats(false)

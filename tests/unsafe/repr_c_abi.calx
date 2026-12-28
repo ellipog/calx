@@ -1,0 +1,485 @@
+// CLX-335: `@repr(c)` structs and `@repr(c_union)` unions against C's own, in the shapes Vulkan,
+// Wasmtime and libmpv have: structs in structs, arrays in structs, unions and what their alignment
+// does to what holds them, chains of pointers, and arrays given as a pointer and a count. C says
+// where each field is, reads what Calx wrote, and writes what Calx reads.
+// file: main.calx
+import std.memory.{uninit}
+
+// VkClearColorValue, VkClearDepthStencilValue, VkClearValue
+@repr(c_union)
+struct ClearColor {
+    float32: [f32; 4]
+    int32: [i32; 4]
+    uint32: [u32; 4]
+}
+
+@repr(c)
+struct ClearDepth {
+    depth: f32
+    stencil: u32
+}
+
+@repr(c_union)
+struct ClearValue {
+    color: ClearColor
+    depth_stencil: ClearDepth
+}
+
+@repr(c)
+struct Offset {
+    x: i32
+    y: i32
+}
+
+@repr(c)
+struct Extent {
+    width: u32
+    height: u32
+}
+
+@repr(c)
+struct Rect {
+    offset: Offset
+    extent: Extent
+}
+
+// VkRenderPassBeginInfo
+@repr(c)
+struct BeginInfo {
+    s_type: i32 = 43
+    next: *const u8 = null_ptr()
+    render_pass: *u8 = null_ptr()
+    framebuffer: u64 = 0
+    area: Rect
+    clear_count: u32 = 0
+    clears: *const ClearValue = null_ptr()
+}
+
+// What every struct in a `pNext` chain starts with, and one that goes in it.
+@repr(c)
+struct Base {
+    s_type: i32
+    next: *Base
+}
+
+@repr(c)
+struct Features {
+    s_type: i32
+    next: *u8 = null_ptr()
+    ray_query: u32 = 0
+    mesh: u32 = 0
+}
+
+// VkPhysicalDeviceMemoryProperties
+@repr(c)
+struct MemoryType {
+    flags: u32
+    heap: u32
+}
+
+@repr(c)
+struct MemoryHeap {
+    size: u64
+    flags: u32
+}
+
+@repr(c)
+struct MemoryProperties {
+    type_count: u32
+    types: [MemoryType; 32]
+    heap_count: u32
+    heaps: [MemoryHeap; 16]
+    name: [u8; 7]
+}
+
+// wasmtime_val_t: a byte, then a union of 16 bytes aligned to 8
+@repr(c)
+struct FuncRef {
+    store: u64
+    index: usize
+}
+
+@repr(c_union)
+struct ValUnion {
+    i32: i32
+    i64: i64
+    f32: f32
+    f64: f64
+    funcref: FuncRef
+    v128: [u8; 16]
+}
+
+@repr(c)
+struct Val {
+    kind: u8
+    of: ValUnion
+}
+
+// mpv_node: a union, then its tag. Its list points at more of them.
+@repr(c_union)
+struct NodeUnion {
+    string: *const u8
+    flag: i32
+    int64: i64
+    double: f64
+    list: *NodeList
+}
+
+@repr(c)
+struct Node {
+    u: NodeUnion
+    format: i32
+}
+
+@repr(c)
+struct NodeList {
+    num: i32
+    values: *Node
+    keys: **u8
+}
+
+// Every width, each after a byte.
+@repr(c)
+struct Mixed {
+    a: u8
+    b: u16
+    c: i8
+    d: u32
+    e: bool
+    f: f64
+    g: u8
+    h: f32
+    i: i16
+    j: usize
+    k: u8
+    call: extern "C" fn(i32) -> i32
+    tail: u8
+}
+
+@repr(c)
+struct Bytes {
+    tag: u8
+    rgb: [u8; 3]
+    more: [u16; 3]
+}
+
+extern "C" {
+    fn layout_of(name: i32, out: *usize, room: usize) -> usize
+    fn begin(info: *const BeginInfo) -> f64
+    fn chain(first: *Base) -> i32
+    fn memory(p: *MemoryProperties)
+    fn vals(args: *const Val, count: usize, results: *Val, result_count: usize) -> i64
+    fn node() -> *const Node
+    fn mixed(m: *Mixed) -> f64
+    fn total(rects: *const Rect, count: u32) -> i64
+    fn tint(b: *Bytes)
+}
+
+@export_c
+fn triple(x: i32) -> i32 {
+    return x * 3
+}
+
+fn check(name: str, id: i32, ours: List<usize>) {
+    var theirs: List<usize> = [0; 16]
+    unsafe {
+        let n = layout_of(id, theirs.as_mut_ptr(), theirs.len())
+        theirs.set_len(n)
+    }
+    println("{name}: {if ours == theirs { String("same") } else { "{ours}, and in C {theirs}" }}")
+}
+
+fn layouts() {
+    unsafe {
+        let v = uninit<ClearValue>()
+        let p = addr_of(v)
+        let at = p.addr()
+        check("clear", 0, [p.add(1).addr() - at, addr_of(v.color).addr() - at, addr_of(v.depth_stencil).addr() - at, addr_of(v.color.uint32).addr() - at])
+    }
+    unsafe {
+        let v = uninit<BeginInfo>()
+        let p = addr_of(v)
+        let at = p.addr()
+        check("begin", 1, [p.add(1).addr() - at, addr_of(v.next).addr() - at, addr_of(v.render_pass).addr() - at, addr_of(v.framebuffer).addr() - at, addr_of(v.area).addr() - at, addr_of(v.area.extent.height).addr() - at, addr_of(v.clear_count).addr() - at, addr_of(v.clears).addr() - at])
+    }
+    unsafe {
+        let v = uninit<MemoryProperties>()
+        let p = addr_of(v)
+        let at = p.addr()
+        check("memory", 2, [p.add(1).addr() - at, addr_of(v.types).addr() - at, addr_of(v.types[31].heap).addr() - at, addr_of(v.heap_count).addr() - at, addr_of(v.heaps).addr() - at, addr_of(v.heaps[15].flags).addr() - at, addr_of(v.name[6]).addr() - at])
+    }
+    unsafe {
+        let v = uninit<Val>()
+        let p = addr_of(v)
+        let at = p.addr()
+        check("val", 3, [p.add(1).addr() - at, addr_of(v.of).addr() - at, addr_of(v.of.funcref.index).addr() - at, addr_of(v.of.v128[15]).addr() - at])
+    }
+    unsafe {
+        let v = uninit<Node>()
+        let p = addr_of(v)
+        let at = p.addr()
+        check("node", 4, [p.add(1).addr() - at, addr_of(v.u).addr() - at, addr_of(v.format).addr() - at])
+    }
+    unsafe {
+        let v = uninit<Mixed>()
+        let p = addr_of(v)
+        let at = p.addr()
+        check("mixed", 5, [p.add(1).addr() - at, addr_of(v.b).addr() - at, addr_of(v.c).addr() - at, addr_of(v.d).addr() - at, addr_of(v.e).addr() - at, addr_of(v.f).addr() - at, addr_of(v.g).addr() - at, addr_of(v.h).addr() - at, addr_of(v.i).addr() - at, addr_of(v.j).addr() - at, addr_of(v.k).addr() - at, addr_of(v.call).addr() - at, addr_of(v.tail).addr() - at])
+    }
+    unsafe {
+        let v = uninit<Bytes>()
+        let p = addr_of(v)
+        let at = p.addr()
+        check("bytes", 6, [p.add(1).addr() - at, addr_of(v.rgb).addr() - at, addr_of(v.more).addr() - at])
+    }
+}
+
+fn main() {
+    layouts()
+    // out: clear: same
+    // out: begin: same
+    // out: memory: same
+    // out: val: same
+    // out: node: same
+    // out: mixed: same
+    // out: bytes: same
+
+    // A struct in a struct, and an array of unions as a pointer and a count.
+    let clears: List<ClearValue> = [
+        ClearValue { color: ClearColor { float32: [0.25, 0.5, 0.75, 1.0] } },
+        ClearValue { depth_stencil: ClearDepth { depth: 0.5, stencil: 7 } },
+    ]
+    let area = Rect { offset: Offset { x: -5, y: 6 }, extent: Extent { width: 640, height: 480 } }
+    let info = unsafe { BeginInfo { framebuffer: 0x1122334455667788, area: area, clear_count: 2, clears: clears.as_ptr() } }
+    println("{unsafe { begin(addr_of(info)) }}")    // out: 1128.5
+
+    // An array in the program's own memory, and a list's.
+    let rects: [Rect; 2] = [area, Rect { offset: Offset { x: 1, y: 2 }, extent: Extent { width: 3, height: 4 } }]
+    println("{unsafe { total(rects.as_ptr(), 2) }}")    // out: 1131
+    println("{unsafe { total(rects.to_list().as_ptr().add(1), 1) }}")    // out: 10
+
+    // C follows a chain, and sets fields in what it finds.
+    var last = Features { s_type: 2 }
+    unsafe {
+        var first = Features { s_type: 1, next: addr_of(mut last).cast<u8>() }
+        println("{chain(addr_of(mut first).cast<Base>())}")    // out: 2
+        println("{first.mesh} {last.ray_query} {last.mesh}")    // out: 1 0 2
+        // And Calx follows it, reading what each starts with.
+        let base = addr_of(first).cast<Base>().read()
+        println("{base.s_type} {base.next.read().s_type} {base.next.read().next.is_null()}")    // out: 1 2 true
+    }
+
+    // C fills a struct on the stack.
+    var props = unsafe { uninit<MemoryProperties>() }
+    unsafe {
+        memory(addr_of(mut props))
+    }
+    println("{props.type_count} {props.types[1].flags} {props.types[31].heap} {props.heaps[15].size} {props.heaps[15].flags}")
+    // out: 32 101 231 18446744073709551600 15
+    println("{props.name}")    // out: [97, 98, 99, 100, 101, 102, 0]
+
+    // Tagged unions, both ways.
+    let args = [
+        Val { kind: 0, of: ValUnion { i32: -2 } },
+        Val { kind: 1, of: ValUnion { i64: 1 << 40 } },
+        Val { kind: 3, of: ValUnion { f64: 2.5 } },
+        Val { kind: 5, of: ValUnion { funcref: FuncRef { store: 9, index: 4 } } },
+    ]
+    var results: List<Val> = []
+    results.reserve(3)
+    unsafe {
+        println("{vals(args.as_ptr(), args.len(), results.as_mut_ptr(), 3)}")    // out: 1099511627789
+        results.set_len(3)
+        println("{results[0].kind} {results[0].of.i64}")    // out: 1 -9
+        println("{results[1].kind} {results[1].of.f32}")    // out: 2 1.5
+        println("{results[2].kind} {results[2].of.v128[0]} {results[2].of.v128[15]}")    // out: 4 1 16
+    }
+
+    // A tree C made, read through its pointers.
+    unsafe {
+        let root = node().read()
+        let list = root.u.list.read()
+        println("{root.format} {list.num}")    // out: 8 3
+        println("{list.values.read().u.int64} {list.values.read_at(1).u.double} {list.values.read_at(2).u.flag}")    // out: 77 0.125 1
+        println("{list.values.read_at(1).format} {list.keys.read_at(2).read()}")    // out: 5 99
+    }
+
+    // Every width, changed by C, with a function in a field.
+    unsafe {
+        var m = Mixed { a: 1, b: 2, c: -3, d: 4, e: true, f: 0.5, g: 6, h: 0.25, i: -7, j: 8, k: 9, call: triple, tail: 10 }
+        println("{mixed(addr_of(mut m))}")    // out: 46.75
+        println("{m.a} {m.b} {m.c} {m.d} {m.e} {m.f} {m.g} {m.h} {m.i} {m.j} {m.k} {(m.call)(5)} {m.tail}")
+        // out: 255 65535 -128 4294967295 false -1.5 254 -0.5 -32768 9 8 15 7
+    }
+
+    // Written and read back through a pointer, whole and by the element.
+    var row: List<Bytes> = [Bytes { tag: 1, rgb: [2, 3, 4], more: [5, 6, 7] }]
+    row.push(Bytes { tag: 8, rgb: [9, 10, 11], more: [12, 13, 14] })
+    unsafe {
+        let p = row.as_mut_ptr()
+        tint(p.add(1))
+        let b = p.read_at(1)
+        println("{b.tag} {b.rgb} {b.more}")    // out: 9 [10, 11, 12] [13, 14, 15]
+        p.write(Bytes { tag: 42, rgb: b.rgb, more: [1, 2, 3] })
+        p.add(1).copy_from(p, 1)
+        p.zero(1)
+    }
+    println("{row[0].tag} {row[0].rgb} {row[1].tag} {row[1].rgb} {row[1].more}")    // out: 0 [0, 0, 0] 42 [10, 11, 12] [1, 2, 3]
+
+    // A copy is its own, and structs without a union compare.
+    var copy = area
+    copy.extent.width = 1
+    println("{area.extent.width} {copy == area} {copy.offset == area.offset}")    // out: 640 false true
+}
+
+// file: calx.toml
+[package]
+name = "app"
+version = "0.1.0"
+
+[c]
+sources = ["shapes.c"]
+
+// file: shapes.c
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+
+typedef union { float float32[4]; int32_t int32[4]; uint32_t uint32[4]; } ClearColor;
+typedef struct { float depth; uint32_t stencil; } ClearDepth;
+typedef union { ClearColor color; ClearDepth depth_stencil; } ClearValue;
+typedef struct { int32_t x, y; } Offset;
+typedef struct { uint32_t width, height; } Extent;
+typedef struct { Offset offset; Extent extent; } Rect;
+typedef struct {
+    int32_t s_type; const void* next; void* render_pass; uint64_t framebuffer; Rect area;
+    uint32_t clear_count; const ClearValue* clears;
+} BeginInfo;
+typedef struct Base { int32_t s_type; struct Base* next; } Base;
+typedef struct { int32_t s_type; void* next; uint32_t ray_query, mesh; } Features;
+typedef struct { uint32_t flags, heap; } MemoryType;
+typedef struct { uint64_t size; uint32_t flags; } MemoryHeap;
+typedef struct {
+    uint32_t type_count; MemoryType types[32]; uint32_t heap_count; MemoryHeap heaps[16]; char name[7];
+} MemoryProperties;
+typedef struct { uint64_t store; size_t index; } FuncRef;
+typedef struct {
+    uint8_t kind;
+    union { int32_t i32; int64_t i64; float f32; double f64; FuncRef funcref; uint8_t v128[16]; } of;
+} Val;
+struct NodeList;
+typedef struct Node {
+    union { char* string; int flag; int64_t int64; double double_; struct NodeList* list; } u;
+    int format;
+} Node;
+typedef struct NodeList { int num; Node* values; char** keys; } NodeList;
+typedef struct {
+    uint8_t a; uint16_t b; int8_t c; uint32_t d; bool e; double f; uint8_t g; float h; int16_t i; size_t j;
+    uint8_t k; int32_t (*call)(int32_t); uint8_t tail;
+} Mixed;
+typedef struct { uint8_t tag; uint8_t rgb[3]; uint16_t more[3]; } Bytes;
+
+#define SAID(...) { size_t v[] = { __VA_ARGS__ }; n = sizeof v / sizeof v[0]; if (n <= room) memcpy(out, v, sizeof v); break; }
+#define AT(T, f) offsetof(T, f)
+
+size_t layout_of(int32_t name, size_t* out, size_t room) {
+    size_t n = 0;
+    switch (name) {
+        case 0: SAID(sizeof(ClearValue), AT(ClearValue, color), AT(ClearValue, depth_stencil), AT(ClearValue, color.uint32))
+        case 1: SAID(sizeof(BeginInfo), AT(BeginInfo, next), AT(BeginInfo, render_pass), AT(BeginInfo, framebuffer),
+                     AT(BeginInfo, area), AT(BeginInfo, area.extent.height), AT(BeginInfo, clear_count), AT(BeginInfo, clears))
+        case 2: SAID(sizeof(MemoryProperties), AT(MemoryProperties, types), AT(MemoryProperties, types[31].heap),
+                     AT(MemoryProperties, heap_count), AT(MemoryProperties, heaps), AT(MemoryProperties, heaps[15].flags),
+                     AT(MemoryProperties, name[6]))
+        case 3: SAID(sizeof(Val), AT(Val, of), AT(Val, of.funcref.index), AT(Val, of.v128[15]))
+        case 4: SAID(sizeof(Node), AT(Node, u), AT(Node, format))
+        case 5: SAID(sizeof(Mixed), AT(Mixed, b), AT(Mixed, c), AT(Mixed, d), AT(Mixed, e), AT(Mixed, f), AT(Mixed, g),
+                     AT(Mixed, h), AT(Mixed, i), AT(Mixed, j), AT(Mixed, k), AT(Mixed, call), AT(Mixed, tail))
+        case 6: SAID(sizeof(Bytes), AT(Bytes, rgb), AT(Bytes, more))
+    }
+    return n;
+}
+
+double begin(const BeginInfo* p) {
+    if (p->s_type != 43 || p->next || p->render_pass || p->framebuffer != 0x1122334455667788ull) return -1;
+    double sum = p->area.offset.x + p->area.offset.y + p->area.extent.width + p->area.extent.height;
+    if (p->clear_count != 2) return -2;
+    for (int i = 0; i < 4; i++) sum += p->clears[0].color.float32[i] * 0.2;
+    // What a union's literal doesn't give is zero.
+    if (p->clears[1].color.uint32[2] || p->clears[1].color.uint32[3]) return -3;
+    return sum - 0.5 + p->clears[1].depth_stencil.depth + p->clears[1].depth_stencil.stencil;
+}
+
+int32_t chain(Base* first) {
+    int32_t n = 0;
+    for (Base* b = first; b; b = b->next) {
+        n++;
+        ((Features*)b)->mesh = (uint32_t)b->s_type;
+    }
+    return n;
+}
+
+void memory(MemoryProperties* p) {
+    memset(p, 0xEE, sizeof *p);
+    p->type_count = 32;
+    for (uint32_t i = 0; i < 32; i++) p->types[i] = (MemoryType){ 100 + i, 200 + i };
+    p->heap_count = 16;
+    for (uint32_t i = 0; i < 16; i++) p->heaps[i] = (MemoryHeap){ 0 - (uint64_t)16, i };
+    memcpy(p->name, "abcdef", 7);
+}
+
+int64_t vals(const Val* a, size_t n, Val* r, size_t rn) {
+    int64_t sum = 0;
+    for (size_t i = 0; i < n; i++) {
+        switch (a[i].kind) {
+            case 0: sum += a[i].of.i32; break;
+            case 1: sum += a[i].of.i64; break;
+            case 3: sum += (int64_t)a[i].of.f64; break;
+            case 5: sum += (int64_t)(a[i].of.funcref.store + a[i].of.funcref.index); break;
+        }
+    }
+    if (rn == 3) {
+        memset(r, 0xEE, 3 * sizeof *r);
+        r[0].kind = 1;
+        r[0].of.i64 = -9;
+        r[1].kind = 2;
+        r[1].of.f32 = 1.5f;
+        r[2].kind = 4;
+        for (int i = 0; i < 16; i++) r[2].of.v128[i] = (uint8_t)(i + 1);
+    }
+    return sum;
+}
+
+const Node* node(void) {
+    static char* keys[] = { "a", "b", "c" };
+    static Node values[3], root;
+    static NodeList list = { 3, values, keys };
+    values[0].u.int64 = 77;
+    values[0].format = 4;
+    values[1].u.double_ = 0.125;
+    values[1].format = 5;
+    values[2].u.flag = 1;
+    values[2].format = 3;
+    root.u.list = &list;
+    root.format = 8;
+    return &root;
+}
+
+double mixed(Mixed* m) {
+    double sum = m->a + m->b + m->c + m->d + m->e + m->f + m->g + m->h + m->i + (double)m->j + m->k + m->call(5) + m->tail;
+    *m = (Mixed){ 255, 65535, -128, 4294967295u, false, -1.5, 254, -0.5f, -32768, 9, 8, m->call, 7 };
+    return sum;
+}
+
+int64_t total(const Rect* r, uint32_t n) {
+    int64_t sum = 0;
+    for (uint32_t i = 0; i < n; i++) sum += (int64_t)r[i].offset.x + r[i].offset.y + r[i].extent.width + r[i].extent.height;
+    return sum;
+}
+
+void tint(Bytes* b) {
+    b->tag++;
+    for (int i = 0; i < 3; i++) b->rgb[i]++;
+    for (int i = 0; i < 3; i++) b->more[i]++;
+}

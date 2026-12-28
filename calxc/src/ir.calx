@@ -262,6 +262,32 @@ pub struct IrFn {
     pub next_val: i32
 }
 
+// A field of an `@repr(c)` struct in a library's header, and where it is in the struct.
+pub struct CStructField {
+    pub name: String
+    pub c_type: String
+    pub off: i64
+    pub doc: String
+}
+
+pub struct CStructDef {
+    pub name: String
+    pub is_union: bool
+    pub size: i64
+    pub align: i64
+    pub doc: String
+    pub fields: List<CStructField>
+}
+
+pub struct CEnumDef {
+    pub name: String
+    pub repr: String
+    pub doc: String
+    pub variants: List<String>
+    pub variant_docs: List<String>
+    pub values: List<i64>
+}
+
 pub struct IrModule {
     pub fns: List<IrFn>
     pub strings: List<String>
@@ -273,6 +299,8 @@ pub struct IrModule {
     pub export_ret_types: List<String>
     pub export_param_names: List<List<String>>
     pub export_param_types: List<List<String>>
+    pub c_structs: List<CStructDef>
+    pub c_enums: List<CEnumDef>
     pub on_load_fn: i32
     pub jump_tables: List<List<i32>>
     pub dep_files: List<String>
@@ -290,6 +318,8 @@ pub fn new_module() -> IrModule {
         export_ret_types: [],
         export_param_names: [],
         export_param_types: [],
+        c_structs: [],
+        c_enums: [],
         on_load_fn: -1,
         jump_tables: [],
         dep_files: [],

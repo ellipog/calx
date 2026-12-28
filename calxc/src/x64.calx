@@ -4,7 +4,7 @@
 
 import std.env.{variable}
 import std.time.{Instant}
-import ir.{BLK_FOR_BODY, BLK_FOR_COND, BLK_FOR_UNROLL, BLK_IF_END, BLK_IF_THEN, BLK_WHILE_COND, IrBlock, IrFn, IrInst, IrModule, IrOp, intern_str, new_module}
+import ir.{BLK_FOR_BODY, BLK_FOR_COND, BLK_FOR_UNROLL, BLK_IF_END, BLK_IF_THEN, BLK_WHILE_COND, IrBlock, IrFn, IrInst, IrModule, IrOp, intern_str}
 
 pub enum TargetOs {
     Windows
@@ -18660,7 +18660,7 @@ fn __calxc_ast_pause() {}
 fn __calxc_ast_free() {}
 fn __calxc_borrow_inst(xs: List<IrInst>, idx: usize) -> IrInst { return xs[idx].copy() }
 fn __calxc_borrow_blk(xs: List<IrBlock>, idx: usize) -> IrBlock { return xs[idx].copy() }
-fn __calxc_borrow_str_val(_m: IrModule) -> IrModule { return new_module() }
+fn __calxc_borrow_str_val(m: IrModule) -> IrModule { return m.copy() }
 fn __calxc_is_native() -> bool { return false }
 fn __calxc_spawn_x64(f: fn(mut X64ParCtx), ctx: mut X64ParCtx) -> i64 { f(mut ctx); return 0 }
 fn __calxc_join(_h: i64) {}

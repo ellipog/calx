@@ -13,6 +13,18 @@
 
 namespace calx {
 
+// The name of a constant in a C header for `name`: `LOW_POWER` for `LowPower`, `APP_MODE` for `app_mode`.
+std::string c_constant(std::string_view name);
+
+// What a name already is in C or C++, so nothing in a library's header can be called it.
+enum class CWord {
+    none,
+    c,     // a word of C's, `main`, or a macro that clang and gcc have of themselves
+    cpp,   // one of C++'s alone, which C can use
+    type,  // a type or a macro of `<stdint.h>`'s, `<stddef.h>`'s or `<stdbool.h>`'s, which each header includes
+};
+CWord c_word_kind(std::string_view name);
+
 struct CheckContext {
     const Sources& sources;
     Names& names;
@@ -54,6 +66,11 @@ struct Program {
     // CLX-333, CLX-334: the functions marked `@export_c`, which C calls by their `export_name`, in
     // the order the modules have them. A static library's header declares them.
     std::vector<Item*> c_exports;
+    // The `@repr(c)` structs those functions take or give pointers to, for a library's header, each
+    // after the ones it holds.
+    std::vector<Item*> c_structs;
+    // The `@repr(c)` enums of a library with such functions, whose numbers its header has by name.
+    std::vector<Item*> c_enums;
     // CLX-736: the main module's function marked `@on_load`, which a static or shared library runs
     // as it's loaded, after starting its runtime, or null.
     Item* on_load = nullptr;

@@ -1,0 +1,58 @@
+// CLX-335: what a `@repr(c_union)` struct doesn't allow, since which of its fields it holds isn't
+// known, and what a C function can't take.
+@repr(c_union)
+struct Number {
+    whole: i64
+    part: f64
+}
+
+@repr(c_union)
+struct Preset {
+    whole: i64 = 1    // error: a union's field can't have a default, since a union holds one field at a time
+    part: f64
+}
+
+@repr(c_union)
+struct Named {
+    name: String    // error: C has no `String`, so a field of an `@repr(c)` struct can't be one
+    id: i64
+}
+
+@repr(c_union)    // error: `@repr(c_union)` is for a struct, whose fields then share their bytes as a C union's do
+enum Kind: u8 {
+    One
+}
+
+@repr(c)
+struct Tagged {
+    kind: i32
+    value: Number
+}
+
+extern "C" {
+    fn take(n: Number)    // error: `Number` isn't a C type; a C function takes integers, floats, `bool`, pointers and `extern "C" fn` types; pass a pointer to it
+    fn give() -> Tagged    // error: `Tagged` isn't a C type
+    fn point(n: *const Number)
+}
+
+fn main() {
+    let a = Number { whole: 1 }
+    _ = a.whole    // error: `whole` is a field of `Number`, a C union, which can hold another of its fields, so using it needs `unsafe`
+    var b = Number { whole: 1 }
+    b.part = 2.0    // error: `part` is a field of `Number`, a C union
+    _ = Number { whole: 1, part: 2.0 }    // error: `Number` is a C union, which holds one field at a time, so give it one
+    _ = Number {}    // error: `Number` is a C union, which holds one field at a time, so give it one
+    _ = Number()    // error: `Number` is a C union, which holds one field at a time; give it one, as in `Number { whole: value }`
+    _ = a == b    // error: `Number`
+    println("{a}")    // error: `Number`
+    let Number { whole, part } = a    // error: `Number` is a C union, which holds one field at a time, so a pattern can't take it apart
+    _ = (whole, part)
+    let t = Tagged { kind: 1, value: a }
+    _ = t == t    // error: `Tagged`
+    unsafe {
+        take(a)
+        _ = give()
+        point(addr_of(a))
+    }
+    _ = (Preset { part: 1.0 }, Named { id: 1 }, Kind.One)
+}
