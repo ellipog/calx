@@ -159,3 +159,4 @@ fn main() {
     }
     println("{ended} ended, {told} said where")    // out: 12 ended, 12 said where
 }
+// opens: the C library

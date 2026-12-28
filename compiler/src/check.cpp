@@ -9468,7 +9468,7 @@ private:
         return t->bits == 64 ? INT64_MIN : -(std::int64_t{1} << (t->bits - 1));
     }
 
-    int int_bits(const Type* t) const { return t->is_usize ? (is_wasm(S_.target) ? 32 : 64) : t->bits; }
+    int int_bits(const Type* t) const { return t->is_usize ? (is_32bit(S_.target) ? 32 : 64) : t->bits; }
 
     std::uint64_t int_max(const Type* t) const {
         int b = int_bits(t);

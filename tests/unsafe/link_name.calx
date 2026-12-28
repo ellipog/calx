@@ -53,3 +53,4 @@ pub fn move_bytes(xs: mut List<u8>, to: usize, from: usize, n: usize) {
 pub fn distance(a: i32, b: i32) -> i32 {
     return unsafe { magnitude(a - b) }
 }
+// usize: 64

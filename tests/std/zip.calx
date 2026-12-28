@@ -1,6 +1,7 @@
 // std.zip: archives written and read back, stored and deflated, with modes, dates, UTF-8 names
 // and Zip64's entry count; extracting, and refusing paths that climb out; broken archives; and
 // archives in an open file, which read as the same ones in memory do, broken or not.
+import std.env.{arch}
 import std.fs.{create, is_dir, list, metadata, open_read, read_text, remove_dir_all, separator, temp_dir, write, write_parts}
 import std.time.{DateTime}
 import std.zip.{Entry, Writer, Zip, ZipFile}
@@ -302,8 +303,9 @@ fn from_files(bytes: List<u8>) {
     }
     cut.close()!
 
-    // An entry past 4 GiB, in a file with a hole before it. Windows would fill the hole.
-    if separator() != "\\" {
+    // An entry past 4 GiB, in a file with a hole before it. Windows would fill the hole, and a
+    // 32-bit system can't read one so big.
+    if separator() != "\\" and arch() != "armv7" {
         let far: u64 = 5 << 30
         var archive = zip64_entry(far, 2)
         let directory = far + 57

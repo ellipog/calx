@@ -18,3 +18,4 @@ fn main() {
     println("{limit} {big} {w >> 3} {x}")                     // out: 1073741824 1099511627776 16 8
     println("{w << n} {big >> n}")                            // out: 1099511627776 128
 }
+// usize: 64

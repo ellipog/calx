@@ -4,7 +4,7 @@
 import std.math.{exp, log}
 
 extern "C" {
-    fn labs(x: i64) -> i64
+    fn llabs(x: i64) -> i64
 }
 
 fn main() {
@@ -16,7 +16,7 @@ fn main() {
     // out: 0.0
 
     // A C function is called the way an `unsafe fn` is.
-    let a: unsafe fn(i64) -> i64 = labs
+    let a: unsafe fn(i64) -> i64 = llabs
     println("{unsafe { a(-5) }}")    // out: 5
 
     var q = Receiver<fn(f64) -> f64>()

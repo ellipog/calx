@@ -41,6 +41,12 @@ struct Toolchain {
     // passed as -isysroot, which LLVM's own clang needs and Apple's finds itself; "" if there's none.
     // For iOS, Xcode's SDK for an iPhone or the simulator, which xcrun names (CLX-408).
     std::string sdk;
+    // For armv7-linux, the folder that has musl for it, passed as --sysroot, and in it compiler-rt's
+    // library of what the processor has no instructions for (CLX-936).
+    std::string sysroot;
+    std::string builtins;
+    // And whether it has libcurl, for std.http, as a static library (CLX-943).
+    bool static_curl = false;
     std::string identity; // what changes when clang does: its path, size and modification time
     std::string home;     // the Calx installation: runtime/ and std/ are under it
     std::string cache;    // the object cache
@@ -67,6 +73,11 @@ std::string find_sdk();
 // --show-sdk-path` names it, which DEVELOPER_DIR and `xcode-select` choose between; "" with the
 // reason in `error` if there's none (CLX-408).
 std::string find_ios_sdk(bool simulator, std::string& error);
+
+// Finds the C library a build for armv7-linux links: CALX_SYSROOT, or the folder
+// `armv7-linux-musleabihf` in the installation's toolchain. Returns false, with the reason in
+// `error`, if there's none or it lacks a file (CLX-936).
+bool find_armv7_sysroot(Toolchain& tc, std::string& error);
 
 // The program `name` (with `.exe` on Windows) in the first folder on PATH that has it, or "".
 std::string which(const std::string& name);

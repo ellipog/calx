@@ -336,6 +336,7 @@ EmitOptions emit_options_for(const Options& opt) {
     eo.plugin_stack = opt.plugin_stack;
     eo.plugin_interrupt = opt.plugin_interrupt;
     eo.wasm32 = is_wasm(opt.target);
+    eo.ptr32 = is_32bit(opt.target);
     eo.calx_version = CALX_VERSION;
     return eo;
 }
@@ -1455,6 +1456,14 @@ RunPath run_path(const Options& opt, bool serve, const std::string& exe) {
     return RunPath(exe, {"run", where, kind, mode}, name);
 }
 
+// What starts a program built for another system, with its path and arguments after it: the
+// program CALX_RUNNER names, such as QEMU's `qemu-arm`, or "" if there's none or the program is
+// for this one (CLX-936).
+std::string runner_of(const Options& opt) {
+    const char* v = opt.target == kHost ? nullptr : std::getenv("CALX_RUNNER");
+    return v ? v : "";
+}
+
 // What `run`, `build` and `test` do with the program they built, or found unchanged in the cache,
 // `reused` saying which, the build having started at `t0`.
 int finish(const Options& opt, bool serve, const std::string& exe, const std::vector<std::string>& tests,
@@ -1547,7 +1556,10 @@ int finish(const Options& opt, bool serve, const std::string& exe, const std::ve
     // Its full path is `std.env.script()`, as Python's `__file__` is, and this compiler's is in
     // CALX, as Python's `sys.executable` is.
     if (!serve) set_run_environment(opt.input);
-    int status = run_last(run, serve ? opt.command : opt.input, &at);
+    // The runner is argv[0] itself, so it gets its own path there.
+    std::string runner = runner_of(opt);
+    if (!runner.empty()) run.insert(run.begin(), runner);
+    int status = run_last(run, !runner.empty() ? "" : serve ? opt.command : opt.input, &at);
     if (status < 0) {
         cant_run(at.path());
         return 1;
@@ -1888,7 +1900,8 @@ int main(int argc, char** argv) {
         return 2;
     }
     // CLX-409: what's built for another system runs there, not here, so it's built, or checked.
-    if (opt.target != kHost && opt.command != "build" && opt.command != "check" && opt.command != "emit-c") {
+    // With CALX_RUNNER, `calx run` starts it with that, such as an emulator (CLX-936).
+    if (opt.target != kHost && !(opt.command == "run" && !runner_of(opt).empty()) && opt.command != "build" && opt.command != "check" && opt.command != "emit-c") {
         std::fprintf(stderr, "calx: a program built for %s doesn't run on this %s; build it with `calx build --target %s`%s\n",
                      target_name(opt.target).c_str(), target_label(kHost).c_str(), target_name(opt.target).c_str(),
                      opt.target.os == Os::ios ? ", or `--staticlib` for an app to link" : "");
@@ -1905,6 +1918,11 @@ int main(int argc, char** argv) {
         const char* flag = opt.library ? "--lib" : opt.staticlib ? "--staticlib" : opt.cdylib ? "--cdylib" : "--plugin";
         std::fprintf(stderr, "calx: wasm32 builds a .wasm module directly; leave out `%s` and export functions with `@export_c`\n",
                      flag);
+        return 2;
+    }
+    // Everything is linked into a program for armv7-linux, which can't open a library (CLX-936).
+    if ((opt.library || opt.staticlib || opt.cdylib || opt.plugin) && is_armv7(opt.target)) {
+        std::fprintf(stderr, "calx: only programs can be built for armv7-linux so far, not libraries or plugins\n");
         return 2;
     }
     // The wasm32 runtime has no fuel counter, stack floor or std.plugin calls to stop a run with.

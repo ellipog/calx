@@ -4359,7 +4359,7 @@ fn write_double_quoted(e: mut Emitter, text: String, split: bool) {
                 start_r = end_r + 1
             }
         }
-        if end_r > 0 and end_r + 1 < runes and (r == 32 or start >= end) and e.column + end_r > e.best_width + start_r and split {
+        if end_r > 0 and end_r + 1 < runes and (r == 32 or start >= end) and u64(e.column) + u64(end_r) > u64(e.best_width) + u64(start_r) and split {
             if start < end {
                 write_text(mut e, text, start, end, end_r - start_r)
                 start = end

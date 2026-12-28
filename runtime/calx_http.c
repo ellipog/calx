@@ -31,7 +31,7 @@
  *
  * WebSockets, behind std.http.websocket, are at the end of the file: on libcurl's connections on
  * Linux and macOS, on Network.framework's on iOS, and on Winsock and Schannel on Windows. */
-#include "calx_rt.h"
+#include "calx_rt_internal.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -2120,6 +2120,29 @@ static struct {
     int (*easy_pause)(void*, int);
 } curl;
 static void* curl_lib;
+
+#ifdef CX_STATIC_CURL
+/* A static program, as for armv7-linux, opens no library: libcurl is linked into it, with OpenSSL,
+ * where the build finds them, and its functions are found by name here (CLX-943). */
+#define CURL_LINKED(X) \
+    X(curl_easy_init) X(curl_easy_setopt) X(curl_easy_perform) X(curl_easy_getinfo) X(curl_easy_cleanup) \
+    X(curl_slist_append) X(curl_slist_free_all) X(curl_global_init) X(curl_easy_send) X(curl_easy_recv) \
+    X(curl_multi_init) X(curl_multi_setopt) X(curl_multi_add_handle) X(curl_multi_remove_handle) \
+    X(curl_multi_perform) X(curl_multi_wait) X(curl_multi_info_read) X(curl_easy_pause) X(curl_version_info) \
+    X(SSL_version) X(SSL_get_current_cipher) X(SSL_CIPHER_get_id)
+#define X(name) extern void name(void);
+CURL_LINKED(X)
+#undef X
+static void* curl_symbol(void* lib, const char* name) {
+    (void)lib;
+#define X(f) if (strcmp(name, #f) == 0) return (void*)f;
+    CURL_LINKED(X)
+#undef X
+    return NULL;
+}
+#else
+static void* curl_symbol(void* lib, const char* name) { return dlsym(lib, name); }
+#endif
 static int curl_loaded;
 static int curl_http2; /* whether it's built with HTTP/2, nghttp2 */
 static cx_u32 curl_state;
@@ -2135,6 +2158,9 @@ enum { BLOB_COPY = 1 };
 static int curl_blobs;
 
 static void curl_load(void) {
+#ifdef CX_STATIC_CURL
+    void* lib = &curl;
+#else
 #ifdef __APPLE__
     /* Every macOS has it, in the shared cache, which dlopen finds by this path. */
     const char* names[] = {"/usr/lib/libcurl.4.dylib", "libcurl.4.dylib", "libcurl.dylib"};
@@ -2144,17 +2170,18 @@ static void curl_load(void) {
     void* lib = NULL;
     for (int i = 0; i < 3 && !lib; i++) lib = dlopen(names[i], RTLD_NOW | RTLD_LOCAL);
     if (!lib) return;
+#endif
     curl_lib = lib;
     void** fns[] = {(void**)&curl.easy_init, (void**)&curl.easy_setopt, (void**)&curl.easy_perform, (void**)&curl.easy_getinfo,
                     (void**)&curl.easy_cleanup, (void**)&curl.slist_append, (void**)&curl.slist_free_all, (void**)&curl.global_init};
     const char* syms[] = {"curl_easy_init", "curl_easy_setopt", "curl_easy_perform", "curl_easy_getinfo",
                           "curl_easy_cleanup", "curl_slist_append", "curl_slist_free_all", "curl_global_init"};
     for (int i = 0; i < 8; i++) {
-        *fns[i] = dlsym(lib, syms[i]);
+        *fns[i] = curl_symbol(lib, syms[i]);
         if (!*fns[i]) return;
     }
-    *(void**)&curl.easy_send = dlsym(lib, "curl_easy_send");
-    *(void**)&curl.easy_recv = dlsym(lib, "curl_easy_recv");
+    *(void**)&curl.easy_send = curl_symbol(lib, "curl_easy_send");
+    *(void**)&curl.easy_recv = curl_symbol(lib, "curl_easy_recv");
     void** multi[] = {(void**)&curl.multi_init, (void**)&curl.multi_setopt, (void**)&curl.multi_add_handle,
                       (void**)&curl.multi_remove_handle, (void**)&curl.multi_perform, (void**)&curl.multi_wait,
                       (void**)&curl.multi_info_read};
@@ -2162,12 +2189,12 @@ static void curl_load(void) {
                                 "curl_multi_perform", "curl_multi_wait", "curl_multi_info_read"};
     int all = 1;
     for (int i = 0; i < 7; i++) {
-        *multi[i] = dlsym(lib, multi_syms[i]);
+        *multi[i] = curl_symbol(lib, multi_syms[i]);
         all = all && *multi[i];
     }
     if (!all) curl.multi_init = NULL;
-    *(void**)&curl.easy_pause = dlsym(lib, "curl_easy_pause");
-    *(void**)&curl.version_info = dlsym(lib, "curl_version_info");
+    *(void**)&curl.easy_pause = curl_symbol(lib, "curl_easy_pause");
+    *(void**)&curl.version_info = curl_symbol(lib, "curl_version_info");
     if (curl.version_info) {
         curl_version* v = curl.version_info(0);
         curl_http2 = v && (v->features & F_HTTP2) != 0;
@@ -4312,7 +4339,7 @@ static void ws_random(cx_u8* p, size_t n) {
     arc4random_buf(p, n);
 #else
     while (n) {
-        ssize_t got = getrandom(p, n, 0);
+        ssize_t got = cx_linux_random(p, n);
         if (got < 0) {
             if (errno == EINTR) continue;
             cx_panic_text("<websocket>", "the system gave no random bytes");
@@ -4891,9 +4918,9 @@ static void tls_facts(wsock* w, void* h) {
     int (*version)(const void*);
     const void* (*cipher)(const void*);
     unsigned long (*cipher_id)(const void*);
-    *(void**)&version = dlsym(curl_lib, "SSL_version");
-    *(void**)&cipher = dlsym(curl_lib, "SSL_get_current_cipher");
-    *(void**)&cipher_id = dlsym(curl_lib, "SSL_CIPHER_get_id");
+    *(void**)&version = curl_symbol(curl_lib, "SSL_version");
+    *(void**)&cipher = curl_symbol(curl_lib, "SSL_get_current_cipher");
+    *(void**)&cipher_id = curl_symbol(curl_lib, "SSL_CIPHER_get_id");
     if (version) w->tls_version = (cx_u32)version(tls->session) & 0xFFFF;
     const void* c = cipher && cipher_id ? cipher(tls->session) : NULL;
     /* Its number is TLS's in the low 16 bits. */

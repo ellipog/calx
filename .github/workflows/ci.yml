@@ -682,6 +682,44 @@ jobs:
   # The iOS simulator tests (CLX-408, CLX-410), on their own macOS runner slot so they boot the
   # simulator from the start of the run in parallel with the macOS test shards instead of holding
   # them up. Swift's iOS SDK module cache is cached per Xcode version so swiftc doesn't rebuild it.
+  # The tests that are only a program, built for 32-bit Arm Linux and run under QEMU (CLX-936), with
+  # the C library and libcurl tools/sysroot/armv7.calx makes.
+  armv7:
+    name: tests (armv7-linux, ${{ matrix.mode }}, ${{ matrix.shard }}/2)
+    needs: [changes, build-compiler]
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.outputs.code == 'true') }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [debug, release]
+        shard: [1, 2]
+    runs-on: ubuntu-26.04
+    env:
+      CALX_BIN: build/compiler/linux/calx
+      CALX_CACHE_MB: 4096
+      CALX_LTO: 0
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: calx-bin-ubuntu-26.04
+          path: ${{ runner.temp }}/calx-bin
+      - name: Toolchain, C library and QEMU
+        run: |
+          mkdir -p "$(dirname "$CALX_BIN")"
+          cp "$RUNNER_TEMP/calx-bin/calx" "$CALX_BIN"
+          chmod +x "$CALX_BIN"
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang lld qemu-user
+          "$CALX_BIN" run tools/sysroot/armv7.calx -- "$RUNNER_TEMP/armv7"
+          echo "CALX_SYSROOT=$RUNNER_TEMP/armv7" >> "$GITHUB_ENV"
+          echo "CALX_RUNNER=$(command -v qemu-arm)" >> "$GITHUB_ENV"
+          echo "CALX_CACHE=$RUNNER_TEMP/calx-cache" >> "$GITHUB_ENV"
+      - name: Tests
+        timeout-minutes: 35
+        run: '"$CALX_BIN" run --release tests/run.calx -- --target armv7-linux --modes ${{ matrix.mode }} --shard ${{ matrix.shard }}/2 --retry tests'
+
   ios:
     name: tests (ios-simulator)
     needs: [changes, build-compiler]
@@ -1395,7 +1433,7 @@ jobs:
   ci:
     name: ci
     if: always()
-    needs: [changes, build-compiler, test, ios, vscode, package]
+    needs: [changes, build-compiler, test, armv7, ios, vscode, package]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

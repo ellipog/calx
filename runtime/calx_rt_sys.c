@@ -3,7 +3,7 @@
 #ifndef _WIN32
 #define _GNU_SOURCE /* sched_getaffinity */
 #endif
-#include "calx_rt.h"
+#include "calx_rt_internal.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -25,11 +25,15 @@
 extern unsigned cx_signal_console;
 #else
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <pwd.h>
 #include <sched.h>
 #include <signal.h>
 #include <sys/ioctl.h>
+#ifdef __linux__
+#include <sys/random.h>
+#endif
 #include <termios.h>
 #include <unistd.h>
 #if defined(CX_IOS)
@@ -114,6 +118,8 @@ cx_u32 cx_env_os(void) {
 cx_u32 cx_env_arch(void) {
 #if defined(__aarch64__) || defined(_M_ARM64)
     return 2;
+#elif defined(__arm__)
+    return 4;
 #else
     return 1;
 #endif
@@ -910,3 +916,17 @@ void cx_thread_sleep(cx_u64 ns) {
 #endif
 }
 
+
+#if defined(__linux__)
+long cx_linux_random(void* to, size_t n) {
+    ssize_t got = getrandom(to, n, 0);
+    if (got >= 0 || errno != ENOSYS) return got;
+    int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    got = read(fd, to, n);
+    int e = errno;
+    close(fd);
+    errno = got == 0 ? EIO : e;
+    return got == 0 ? -1 : got;
+}
+#endif
