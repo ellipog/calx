@@ -19499,7 +19499,7 @@ fn lower_expr_method_call(lo: mut Lowerer, e: Expr) -> i32 {
     let recv = lower_expr(mut lo, e.lhs)
     let rt = val_type(lo, recv)
     let r_struct = __calxc_get_i32_str(lo.val_struct, recv)
-    let is_plain_user_struct_mc = not r_struct.is_empty() and r_struct.byte_at(0) != b'_' and not (r_struct.byte_at(0) == b'd' and r_struct.starts_with("dyn ")) and match rt { Ptr => true, _ => false } and not is_val_map(lo, recv) and e.text != "copy" and e.text != "context"
+    let is_plain_user_struct_mc = not r_struct.is_empty() and r_struct.byte_at(0) != b'_' and not (r_struct.byte_at(0) == b'd' and r_struct.starts_with("dyn ")) and match rt { Ptr => true, _ => false } and not is_val_map(lo, recv) and e.text != "copy" and e.text != "context" and e.text != "cmp"
 
     if not is_plain_user_struct_mc {
     // Built-in Instant / Command / ProcOut / ProcStatus / dyn methods
