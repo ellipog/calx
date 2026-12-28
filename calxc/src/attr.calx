@@ -3,7 +3,7 @@
 // AND arbitrary user-defined `@attribute` functions via `std.meta` + native self-invocation.
 
 import std.env.{args, os, started_as, variable}
-import std.fs.{is_file, make_dir_all, read_text, remove_dir_all, remove_file, temp_dir, write, write_text}
+import std.fs.{is_file, make_dir_all, read_text, remove_dir_all, remove_file, rename, temp_dir, write, write_text}
 import std.path
 import std.process.{Command}
 import std.time.{Instant}
@@ -2759,7 +2759,10 @@ pub fn expand_attributes(pool: AstPool, file_path: String, base_dir: String) -> 
     let self_exe = started_as()
     let is_win = os() == "windows"
     let exe_ext = if is_win { ".exe" } else { "" }
-    let phash = hash_path_hex(file_path.copy())
+    let t_uid = unsafe { Instant.now() }
+    let uid_ns = t_uid.nanos_since(t0)
+    let cli_sig = args().join("|")
+    let phash = hash_path_hex("{file_path}|{cli_sig}|{uid_ns}")
     let runner_fname = "calxc_{phash}___calxc_attr_run.calx"
     let runner_exe_fname = "calxc_{phash}___calxc_attr_run{exe_ext}"
     var cached_exe = String()
@@ -2875,7 +2878,7 @@ pub fn expand_attributes(pool: AstPool, file_path: String, base_dir: String) -> 
     t4b = t4
     var exec_exe = cached_exe.copy()
     if not cache_hit {
-        let build_target = if not cached_exe.is_empty() { cached_exe.copy() } else { runner_exe.copy() }
+        let build_target = if not cached_exe.is_empty() { "{cached_exe}.{phash}.tmp{exe_ext}" } else { runner_exe.copy() }
         let build_ok = match Command.new(self_exe.copy()).arg("build").arg("-O0").arg("--no-line").arg(runner_path.copy()).arg("-o").arg(build_target.copy()).env("CALXC_PROFILE", "0").env("CALXC_NO_CACHE", "1").output() {
             ok(bo) => {
                 if not bo.status.success() {
@@ -2928,8 +2931,31 @@ pub fn expand_attributes(pool: AstPool, file_path: String, base_dir: String) -> 
             },
         }
         _ = build_ok
-        exec_exe = build_target
-        if not cached_exe.is_empty() { cleanup_exe = false }
+        if not cached_exe.is_empty() {
+            // Atomically publish the compiled runner to the shared cache path so concurrent
+            // compilations of the same file (e.g. `check` + `check --json`) never collide.
+            match rename(build_target.copy(), cached_exe.copy()) {
+                ok => {
+                    exec_exe = cached_exe.copy()
+                    cleanup_exe = false
+                },
+                err(_) => {
+                    if is_file(cached_exe.copy()) {
+                        match remove_file(build_target.copy()) { ok => {}, err(_) => {} }
+                        if is_win and build_target.ends_with(".exe") {
+                            match remove_file("{build_target[0..build_target.len() - 4]}.pdb") { ok => {}, err(_) => {} }
+                        }
+                        exec_exe = cached_exe.copy()
+                        cleanup_exe = false
+                    } else {
+                        exec_exe = build_target
+                        cleanup_exe = true
+                    }
+                },
+            }
+        } else {
+            exec_exe = build_target
+        }
     }
     t4b = if prof { unsafe { Instant.now() } } else { t0 }
     var exec_cmd = Command.new(exec_exe.copy()).env("CALXC_PROFILE", "0")
