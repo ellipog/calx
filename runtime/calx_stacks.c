@@ -41,7 +41,12 @@
 #include <windows.h>
 #else
 #include <errno.h>
+#if defined(__arm__)
+#include "calx_rt_internal.h"
+#define backtrace cx_backtrace /* musl has none (calx_armv7.c) */
+#else
 #include <execinfo.h>
+#endif
 #include <fcntl.h>
 #include <pthread.h>
 #include <setjmp.h>
@@ -624,6 +629,49 @@ static uintptr_t unsigned_return(uintptr_t to) {
     return to;
 }
 
+#if defined(__arm__)
+/* Whether `to` is where a call in this program returns to: after an instruction that calls. The
+ * program is static, so all its code is between the two. */
+extern const char __executable_start[], etext[];
+static int after_call(uintptr_t to) {
+    if (to % 4 || to < (uintptr_t)__executable_start + 4 || to > (uintptr_t)etext) return 0;
+    uint32_t op = ((const uint32_t*)to)[-1];
+    return (op & 0x0F000000) == 0x0B000000 || (op & 0x0FFFFFF0) == 0x012FFF30; /* bl, or blx of a register */
+}
+
+/* Whether a function's frame pointer can be `fp`: it's in the stack from `low` on, and points at
+ * another, or at the outermost's, with where a call returns to after. */
+static int is_frame(uintptr_t fp, uintptr_t low, uintptr_t high) {
+    if (fp < low || fp > high - 8 || fp % 4) return 0;
+    uintptr_t next = ((const uintptr_t*)fp)[0], to = ((const uintptr_t*)fp)[1];
+    return after_call(to) && (next == 0 || (next > fp && next < high));
+}
+
+/* By the frame pointers the build keeps. musl's functions have none, and may use the register for
+ * something else, but one that does keeps what was in it on the stack first, with where it returns
+ * to after, as a frame is. So for a thread stopped in one, the nearest such pair is the program's
+ * function that called it. */
+static void walk_frames(cx_look* s, const cx_thread_rec* t, void* context) {
+    const mcontext_t* m = &((ucontext_t*)context)->uc_mcontext;
+    uintptr_t sp = (uintptr_t)m->arm_sp & ~(uintptr_t)3, fp = (uintptr_t)m->arm_fp;
+    int n = 0, known = is_frame(fp, sp, t->high);
+    s->frames[n++] = (void*)(cx_signal_pc(context) + 1);
+    if (sp >= t->low) {
+        for (uintptr_t at = sp, end = known ? fp : t->high - 8; at < end; at += 4) {
+            uintptr_t to = ((const uintptr_t*)at)[1], next = ((const uintptr_t*)at)[0];
+            if ((known ? next == fp : is_frame(next, at + 8, t->high)) && after_call(to)) {
+                s->frames[n++] = (void*)to;
+                fp = next;
+                known = 1;
+                break;
+            }
+        }
+    }
+    if (known) n += cx_walk_frames((const uintptr_t*)fp, t->low, t->high, s->frames + n, LOOK_FRAMES + 1 - n);
+    s->more = n > LOOK_FRAMES;
+    s->n = (cx_u32)(n < LOOK_FRAMES ? n : LOOK_FRAMES);
+}
+#else
 static void walk_frames(cx_look* s, const cx_thread_rec* t, void* context) {
     uintptr_t pc = cx_signal_pc(context);
     int n = walk_from(s, pc);
@@ -677,6 +725,7 @@ static void walk_frames(cx_look* s, const cx_thread_rec* t, void* context) {
     s->n = (cx_u32)(n < LOOK_FRAMES ? n : LOOK_FRAMES);
     s->frames[0] = (void*)(pc + 1);
 }
+#endif
 #endif
 
 /* On the thread that's looked at, in the middle of anything, so only what a signal handler can do. */
@@ -1043,8 +1092,21 @@ cx_u8* cx_stacks_names(const cx_u64* calls, const cx_u32* counts, cx_usize n) {
     name_set* s = (name_set*)calloc(1, sizeof *s + n * sizeof s->text[0]);
     if (!s) return NULL;
     s->n = n;
-    _Static_assert(sizeof(void*) == sizeof(cx_u64), "a call is an address");
+#if __SIZEOF_POINTER__ == 8
     cx_trace_stacks(add_text, s, (void* const*)calls, counts, n);
+#else
+    /* A call is an address, which is half as wide here. */
+    cx_usize all = 0;
+    for (cx_usize i = 0; i < n; i++) all += counts[i];
+    void** at = (void**)malloc((all + !all) * sizeof *at);
+    if (!at) {
+        free(s);
+        return NULL;
+    }
+    for (cx_usize i = 0; i < all; i++) at[i] = (void*)(uintptr_t)calls[i];
+    cx_trace_stacks(add_text, s, at, counts, n);
+    free(at);
+#endif
     return (cx_u8*)s;
 }
 

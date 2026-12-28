@@ -82,3 +82,4 @@ fn main() {
     println("{events}")    // out: [Woken]
     println("{one.signalled()} {two.signalled()} {one.signalled()}")    // out: true true false
 }
+// opens: libcurl

@@ -4,6 +4,7 @@
 //     calx run tests/run.calx -- --modes debug,release
 //     calx run tests/run.calx -- tests/integers docs/std     # the tests under folders, or single files
 //     calx run tests/run.calx -- --shard 2/3                 # a third of them, so three machines run them all
+//     calx run tests/run.calx -- --target armv7-linux   # programs for another system, run with CALX_RUNNER
 //
 // It tests the compiler that runs it, with its runtime and standard library, as CI tests a
 // release's. To test the one built in the repository, build it, with
@@ -60,6 +61,10 @@
 //   with Xcode. It finds the simulator in CALX_SIMULATOR, the UDID `xcrun simctl` takes, of one
 //   that this started for the run, or found running. Elsewhere, or without one, such a test is skipped,
 //   saying so; in CI on macOS, a missing simulator fails the run (CLX-408).
+// - `// opens: LIBRARY` marks a test that opens a library, as std.http's client opens libcurl on Linux.
+//   With `--target armv7-linux`, whose programs are static and can't, it's left out.
+// - `// usize: 64` marks a test that counts on `usize` and pointers being 64 bits, which is left out
+//   with `--target armv7-linux` too.
 // - `// mode: once` marks a driver test that invokes `CALX` directly with its own flags, so it runs
 //   once (in the first mode) instead of duplicating all its subprocess builds across every mode.
 //
@@ -104,6 +109,9 @@ struct Args {
     paths: List<String>
     /// The build modes, with commas between: debug, release.
     modes: String = "debug"
+    /// Build the programs for this target, such as armv7-linux, and run them with CALX_RUNNER. Tests
+    /// that expect errors, run the compiler themselves or build libraries are left out.
+    target: String = ""
     /// How many commands to run at once; as many as there are processors if 0.
     @short("j")
     jobs: u32 = 0
@@ -133,6 +141,22 @@ fn is_heavy_test(t: Test) -> bool {
         return true
     }
     return t.source.contains("CALX") or t.source.contains("Command.new")
+}
+
+// Whether a test is only a program, which another system can run without the compiler.
+fn runs_elsewhere(t: Test) -> bool {
+    if not t.errors.is_empty() or not t.libs.is_empty() or not t.needs.is_empty() or not t.kind.is_empty() {
+        return false
+    }
+    if t.source.contains("\n// opens: ") or t.source.contains("\n// usize: 64") {
+        return false
+    }
+    return t.simulator == none and not t.once and not is_heavy_test(t)
+}
+
+// `calx run`, with the target the programs are built for if it isn't this system.
+fn run_words(target: String) -> List<String> {
+    return if target.is_empty() { ["run"] } else { ["run", "--target", target.copy()] }
 }
 
 // Whether a single-file runnable test is pure and safe to fuse into a shared multi-module binary.
@@ -609,6 +633,9 @@ fn main() {
     // No firewall prompts at a Windows desktop: those tests run there only in CI.
     let asks = windows and env.variable("CI") == none
     var tests = all
+    if not a.target.is_empty() {
+        tests.retain(|t| runs_elsewhere(t))
+    }
     if a.no_simulator {
         tests.retain(|t| t.simulator == none)
     } else if a.simulator_only {
@@ -832,7 +859,7 @@ fn main() {
                     job.stdin_text = input
                     lib_cmds.push(calx_cmd(calx.copy(), root.copy(), bwords))
                 } else {
-                    var words: List<String> = ["run"]
+                    var words = run_words(a.target)
                     if job.release {
                         words.push("--release")
                     }
@@ -886,7 +913,7 @@ fn main() {
                     folder.files.push((jobs[jidx].source.copy(), tests[tidx].source.copy()))
                 }
                 folders.push(folder)
-                var words: List<String> = ["run"]
+                var words = run_words(a.target)
                 if is_rel {
                     words.push("--release")
                 }
@@ -940,7 +967,7 @@ fn main() {
             let dpath = "{bdir}/driver.calx"
             bfolder.files.push((dpath.copy(), driver))
             folders.push(bfolder)
-            var words: List<String> = ["run"]
+            var words = run_words(a.target)
             if is_rel {
                 words.push("--release")
             }
@@ -1156,7 +1183,7 @@ fn main() {
             fs.write_text(jobs[jidx].source.copy(), tests[tidx].source.copy())!
         }
         folders.push(Folder { dir: fdir.copy(), files: [], temp: true })
-        var words: List<String> = ["run"]
+        var words = run_words(a.target)
         if jobs[jidx].release {
             words.push("--release")
         }
@@ -1315,6 +1342,10 @@ fn main() {
         // machine, passes then, and is named as flaky; one that fails again fails the run.
         println("running again, alone: {failed_tests.join(", ")}")
         var words: List<String> = ["run", "--release", "tests/run.calx", "--", "--modes", modes.join(","), "--jobs", "1"]
+        if not a.target.is_empty() {
+            words.push("--target")
+            words.push(a.target.copy())
+        }
         words.extend(failed_tests.copy())
         let again = calx_cmd(calx.copy(), root.copy(), words).status()!
         if not again.success() {

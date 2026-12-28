@@ -120,3 +120,4 @@ fn main() {
     // out: client: hello, 80 answers right, binary [5, 4, 3, 2, 1]
     // out: server: 80 texts, 1 binary, closed 1000 bye
 }
+// opens: libcurl

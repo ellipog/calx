@@ -47,7 +47,7 @@ Before it checks a program, each command runs the [attributes](attributes.md) th
 | --- | --- |
 | `--release` | Optimize. Without it, programs build in debug mode, which builds fastest |
 | `--cpu LEVEL` | The processor a release build counts on: `x86-64-v2` for one without AVX2, and the others [below](#processor-levels). `--cpu=LEVEL` is the same |
-| `--target TARGET` | The system to build for: the machine calx runs on by default, `wasm32`, or from a Mac `aarch64-ios` for an iPhone and `aarch64-ios-sim` for the simulator, and the others [below](#targets). `--target=TARGET` is the same |
+| `--target TARGET` | The system to build for: the machine calx runs on by default, `wasm32`, `armv7-linux` for 32-bit Arm, or from a Mac `aarch64-ios` for an iPhone and `aarch64-ios-sim` for the simulator, and the others [below](#targets). `--target=TARGET` is the same |
 | `--jobs N` | Use at most N processors, a number from 1 up: calx's own threads, the clangs a build runs at once, lld's threads and ThinLTO jobs, and the tests `calx test` runs at once. Otherwise all this process may use, which `taskset` on Linux and `start /affinity` on Windows limit. Fewer take less memory too. What it makes is the same either way. `--jobs=N` is the same, and so is [`CALX_JOBS`](#environment), which it sets for the programs calx runs |
 | `-o PATH` | Where `build` writes the executable, or `emit-c` the C: a file for one module, a folder for several. Folders on the way are made if they aren't there. `build` defaults to the file's name in the current folder |
 | `-l NAME` | Link the C library NAME, as an [`@link`](unsafe.md#linking-a-c-library) does: `-l mpv` for libmpv. `-lNAME` is the same |
@@ -332,6 +332,7 @@ calx build --release --cpu x86-64-v2 server.calx
 | Arm Linux and Windows | `armv8-a`, any Arm64 processor, the Raspberry Pi 4's too; and `armv8.2-a`, the default |
 | macOS, and the iOS simulator | `apple-m1`, the default |
 | iOS | `apple-a12`, the default, which every iPhone that runs iOS 18 has |
+| 32-bit Arm Linux (`armv7-linux`) | `armv7-a`, the default, with NEON |
 | WebAssembly (`wasm32`) | `generic` (the default) or `mvp` |
 
 The program gives the same output at every level. Where the runtime has AVX2 code, either it asks the processor as the program runs, as the hashes, Adler-32 and the CRCs do, so a build for an older level still takes it on a processor that has it, or it has SSE2 code that a build without AVX2 takes, as `find`, zstd's encoder and JPEG's writer do, which are slower there. A level is part of every key in the [object cache](#fast-builds), so builds for two levels never share a compiled file. A level another target has, such as `x86-64-v2` on Arm64, is an error, as is one that isn't a level, and so is either in `CALX_CPU`. A debug build counts on nothing past the architecture, whatever the level, but still checks it. `--verbose` shows the `-march` the build passes, and `calx doctor` the level release builds count on.
@@ -347,6 +348,7 @@ calx build --target wasm32 plugin.calx                     # freestanding .wasm 
 calx check --target wasm32 plugin.calx                     # check against wasm32 rules without linking
 calx build --staticlib --target aarch64-ios core.calx      # for an iPhone, from a Mac
 calx build --staticlib --target aarch64-ios-sim core.calx  # for the iOS simulator
+calx build --release --target armv7-linux server.calx      # a static program for 32-bit Arm Linux
 ```
 
 | Target | Also named | Built from |
@@ -358,11 +360,12 @@ calx build --staticlib --target aarch64-ios-sim core.calx  # for the iOS simulat
 | `aarch64-macos` | `aarch64-apple-darwin`, `arm64-apple-macos` | a Mac with Apple Silicon |
 | `aarch64-ios` | `aarch64-apple-ios`, `arm64-apple-ios` | a Mac with Xcode |
 | `aarch64-ios-sim` | `aarch64-apple-ios-sim`, `arm64-apple-ios-simulator` | a Mac with Xcode |
+| `armv7-linux` | `armv7-unknown-linux-musleabihf` | any host with [musl for it](#32-bit-arm-linux-armv7-linux) |
 | `wasm32` | `wasm32-unknown-unknown` | any host with clang and `wasm-ld` |
 
-Every calx builds for the machine it runs on and for `wasm32`, and a Mac builds for iOS too, an iPhone or the simulator, with the SDKs Xcode installs, which `xcrun` finds. A build for any other native system needs that system's C library and SDK, which nothing gives calx yet, so it's an error that says where to build instead: build for Linux on Arm64 on an Arm64 Linux machine, for one. A name that isn't a target is an error too.
+Every calx builds for the machine it runs on, for `wasm32`, and for `armv7-linux` given a C library for it, and a Mac builds for iOS too, an iPhone or the simulator, with the SDKs Xcode installs, which `xcrun` finds. A build for any other native system needs that system's C library and SDK, which nothing gives calx yet, so it's an error that says where to build instead: build for Linux on Arm64 on an Arm64 Linux machine, for one. A name that isn't a target is an error too.
 
-What's built for another system runs there, so with another target `run`, `test` and `eval` are errors, and `build`, `check` and `emit-c` work. iOS lets an app open no library it didn't come with, so `--lib` is an error for it, and an app links Calx as a [static library](embedding.md#ios-and-swift), which `--xcframework` builds for both. A build for iOS runs on iOS 18 and later, which runs on the iPhone XS and XR and every iPhone since, and the runtime there leaves out what iOS doesn't let an app do, such as starting programs. The target is part of every key in the [object cache](#fast-builds), with the SDK's path for iOS, so builds for two targets, or against two Xcodes, never share a compiled file, and `--verbose` shows the `--target` and `-isysroot` clang gets.
+What's built for another system runs there, so with another target `run`, `test` and `eval` are errors, and `build`, `check` and `emit-c` work. `run` works too where [`CALX_RUNNER`](#environment) names a program that starts it, such as an emulator. iOS lets an app open no library it didn't come with, so `--lib` is an error for it, and an app links Calx as a [static library](embedding.md#ios-and-swift), which `--xcframework` builds for both. A build for iOS runs on iOS 18 and later, which runs on the iPhone XS and XR and every iPhone since, and the runtime there leaves out what iOS doesn't let an app do, such as starting programs. The target is part of every key in the [object cache](#fast-builds), with the SDK's path for iOS, so builds for two targets, or against two Xcodes, never share a compiled file, and `--verbose` shows the `--target` and `-isysroot` clang gets.
 
 ### Target-specific functions
 
@@ -394,6 +397,27 @@ fn main() {
 The WebAssembly call still needs `unsafe`. For a safe native `--plugin`, put the `unsafe` call in a WebAssembly-only function and call the native implementation directly from its native counterpart.
 
 An imported library attribute named or aliased `target` takes precedence over `@target`. An ordinary function imported as `target` does not. Calx selects attribute functions for the program's target but runs them on the machine compiling it.
+
+### 32-bit Arm Linux (`armv7-linux`)
+
+`calx build --target armv7-linux` builds a program for Linux on ARMv7-A processors with NEON, as most phones and boards from 2011 to 2015 have (CLX-936). The program is linked statically with [musl](https://musl.libc.org), so it runs whatever C library the system has, and on kernels as old as Linux 3.0, which glibc no longer does.
+
+It takes a folder with musl and compiler-rt for the target, which `CALX_SYSROOT` names. Alpine Linux has both, and with Docker its package manager puts them in the folder `armv7`:
+
+```sh
+docker run --rm -v "$PWD/armv7:/out" alpine sh -c '
+  mkdir -p /out/etc/apk/keys &&
+  cp /usr/share/apk/keys/armv7/* /out/etc/apk/keys/ &&
+  cp /etc/apk/repositories /out/etc/apk/ &&
+  apk add --root /out --initdb --arch armv7 --no-scripts musl-dev linux-headers compiler-rt'
+CALX_SYSROOT=$PWD/armv7 calx build --release --target armv7-linux server.calx
+```
+
+`usize` and pointers are 32 bits, and a program has 3 GiB of addresses at most. The standard library works as on other Linux systems, apart from what a static program can't do:
+
+- It opens no libraries, so `Library` and std.c's `CLibrary` fail, and `--lib`, `--staticlib`, `--cdylib` and `--plugin` are errors.
+- std.http's client, and with it `wss://` and `ws://` connections, uses the system's libcurl, so every request fails, saying there's no HTTP client. Servers work.
+- A [look at a thread](../std/stacks.md) that's inside one of musl's functions may show only that function.
 
 ### WebAssembly (`wasm32`)
 
@@ -501,6 +525,8 @@ Windows Defender scans every new executable the first time it starts, which cost
 | `CALX_CC` | The clang to use. Otherwise the one the installation carries in `toolchain/bin`, or else `clang` on `PATH` |
 | `CALX_HOME` | Where the runtime and the [standard library](modules.md#the-standard-library) are. Otherwise, the installation `calx` is in: the folder above its `bin`, which holds `runtime` and `std`. A compiler built from source that isn't in one uses the checkout it was built from |
 | `CALX_CACHE` | The object cache, which holds the git [packages](#packages) fetched too. Otherwise `%LOCALAPPDATA%\calx\cache` on Windows, `$XDG_CACHE_HOME/calx`, or else `~/.cache/calx` on Linux and `~/Library/Caches/calx` on macOS. On Windows it can be at any length: past 100 characters, calx names what's under it in the `\\?\` form, which Windows, clang and lld take past the usual 260 |
+| `CALX_SYSROOT` | The folder with musl and compiler-rt that builds for [`armv7-linux`](#32-bit-arm-linux-armv7-linux) use. Otherwise `toolchain/armv7-linux-musleabihf` in the installation |
+| `CALX_RUNNER` | A program that `calx run` starts another target's program with, given its path and then its arguments, such as QEMU's `qemu-arm`. Without it, `calx run` with another target is an error |
 | `CALX_CACHE_MB` | How many megabytes the cache keeps of compiled files, and of programs, however many files that is. Otherwise the limits below hold. For a CI job that builds more than they hold and keeps the cache for its next run. `calx clean --keep-mb N` trims it the same way without a build |
 | `CALX_CPU` | The [processor level](#processor-levels) a release build counts on when `--cpu` doesn't say, such as `x86-64-v2`. Otherwise x86-64-v3 on x86, the M1's on macOS and the iOS simulator, the A12's on iOS, and ARMv8.2 on Arm Linux and Windows |
 | `CALX_LEAKS` | Set to `1`, a program built in debug keeps where each block of memory was allocated, so if it ends with blocks still allocated, it says where each came from ([build modes](#build-modes)). The program reads it, not `calx` |

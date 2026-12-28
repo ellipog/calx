@@ -462,3 +462,4 @@ fn main() {
     println("{ended} | {said(mut app)}")    // out: closed: 1001 going | closed 1001
     ws.close()
 }
+// opens: libcurl

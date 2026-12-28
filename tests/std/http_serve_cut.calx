@@ -104,3 +104,4 @@ fn main() {
     println("{answered(other)}")    // out: true
     remove_dir_all(temp)!
 }
+// opens: libcurl

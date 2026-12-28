@@ -101,3 +101,4 @@ fn main() {
     w.wake()
     server.join()
 }
+// opens: libcurl

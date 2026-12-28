@@ -5429,12 +5429,15 @@ void cx_proc_machine_memory(cx_u64* out) {
     FILE* f = fopen("/proc/meminfo", "re");
     if (!f) return;
     char line[256];
-    unsigned long long kb;
+    unsigned long long kb, spare = 0;
     while (fgets(line, sizeof line, f)) {
         if (sscanf(line, "MemTotal: %llu", &kb) == 1) out[0] = (cx_u64)kb * 1024;
         else if (sscanf(line, "MemAvailable: %llu", &kb) == 1) out[1] = (cx_u64)kb * 1024;
+        else if (sscanf(line, "MemFree: %llu", &kb) == 1 || sscanf(line, "Cached: %llu", &kb) == 1) spare += kb;
     }
     fclose(f);
+    /* Before Linux 3.14, which has no estimate: what's free, and the files it keeps in memory. */
+    if (!out[1]) out[1] = (cx_u64)spare * 1024;
 #endif
 }
 

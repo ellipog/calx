@@ -237,3 +237,4 @@ fn main() {
     // out: sealed page retried
     // out: asked trim waited
 }
+// opens: the C library

@@ -31,7 +31,7 @@
  *
  * WebSockets, behind std.http.websocket, are at the end of the file: on libcurl's connections on
  * Linux and macOS, on Network.framework's on iOS, and on Winsock and Schannel on Windows. */
-#include "calx_rt.h"
+#include "calx_rt_internal.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -4312,7 +4312,7 @@ static void ws_random(cx_u8* p, size_t n) {
     arc4random_buf(p, n);
 #else
     while (n) {
-        ssize_t got = getrandom(p, n, 0);
+        ssize_t got = cx_linux_random(p, n);
         if (got < 0) {
             if (errno == EINTR) continue;
             cx_panic_text("<websocket>", "the system gave no random bytes");
