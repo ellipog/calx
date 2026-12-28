@@ -1533,7 +1533,11 @@ bool load_incremental_modules(const IncrManifest& manifest, const IncrPlan& plan
     for (const auto& [idx, pi] : plan.partial) {
         if (!pi.is_partial) continue;
         out_incr_check.seeded_used_names[mods[idx]] = pi.seeded_used_names;
-        out_incr_check.capture_used_refs_for.insert(mods[idx]);
+    }
+    // What each function of a large module uses is written down whenever its code is checked, all of
+    // it too: a later build that checks only some of them takes the rest from there.
+    for (std::size_t idx : plan.dirty_indices) {
+        if (sources.file(mods[idx]->file).text.size() > kLargeModuleBytes) out_incr_check.capture_used_refs_for.insert(mods[idx]);
     }
     if (out_incr_emit) {
         out_incr_emit->incremental = true;
