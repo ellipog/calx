@@ -14,11 +14,12 @@ import check.{CheckOpts, default_check_opts}
 import ir.{IrFn, IrInst, IrModule, IrOp, IrType, dump_ir, emit_inst, emit_void, intern_str, ir_pack_ctd, new_block, new_fn}
 import lower.{lower_program_opts}
 import opt.{optimize_module}
-import x64.{ExportEntry, TargetOs, compile_x64, compile_x64_lib, compile_x64_with_cdll}
+import x64.{CodeImage, ExportEntry, TargetOs, compile_x64, compile_x64_lib, compile_x64_linux, compile_x64_with_cdll, is_win_shim, prepare_c_calls}
 import arm64.{compile_arm64}
 import macho.{emit_elf64_arm64, emit_macho64}
 import pe.{PeExport, emit_coff_import_lib, emit_coff_staticlib, emit_pe64, emit_pe64_dll}
-import elf.{ElfExport, emit_elf64, emit_elf64_so, emit_elf64_staticlib}
+import elf.{ElfExport, emit_elf64, emit_elf64_dyn, emit_elf64_so, emit_elf64_staticlib}
+import crt.{find_system_lib, libc_has, linux_runtime, needed_libs}
 import cheader.{CExportSig, emit_c_header_full}
 import wasm.{emit_wasm32}
 import cache.{CacheKeyInput, cache_dir, cache_dir_raw, cache_enabled, complete_artifact_cache_hit, current_fs_timestamp, default_compiler_sig, ensure_cache_obj_dir, fast_stat_size_mtime, fast_write_bytes_mut, hash_bytes_64_mut, hash_deps_parallel_for_store, hash_file_64, hash_str_64, hex64, incr_check_plan, incr_save_state, probe_artifact_manifest, store_artifact_cache_ex, store_artifact_cache_v2, store_cached_pdb, store_cdll_cache_ex, try_artifact_cache_run_path, try_cached_pdb_restore_probe, try_cdll_cache_ex, verify_manifest_deps_fast, win_long_path}
@@ -36,6 +37,8 @@ extern "C" {
     fn cx_fs_current_dir() -> i32
     fn cx_fs_stat(path: *const u8, len: usize) -> i32
     fn cx_fs_stat_kind() -> u32
+    fn cx_fs_stat_mode() -> u32
+    fn cx_fs_set_mode(path: *const u8, len: usize, mode: u32) -> i32
     fn cx_fs_stat_size() -> i64
     fn cx_fs_stat_modified() -> i64
     fn cx_fs_list(path: *const u8, len: usize) -> i32
@@ -58,6 +61,78 @@ enum CodegenTarget {
     MacosArm64
     LinuxArm64
     Wasm32
+}
+
+/// A Linux x64 program from `mod`: static, or linked with C's libraries and those at `libs` when it
+/// calls C. Fails with why, when it needs the Calx runtime and that can't be had.
+fn emit_linux_x64(mod: mut IrModule, libs: List<String>) -> List<u8> ! String {
+    let c = prepare_c_calls(mut mod)
+    if not c.dynamic { return emit_elf64(compile_x64_linux(mut mod, c, String())) }
+    var runtime = String()
+    if c.names.len() > 0 {
+        runtime = try linux_runtime(c.names.copy())
+        if runtime.is_empty() {
+            eprintln("calx: this program needs libcalx_rt.so beside it, which only calxc on Linux can build")
+        }
+    }
+    let (needed, dirs) = needed_libs(libs)
+    return emit_elf64_dyn(compile_x64_linux(mut mod, c, runtime), needed, dirs)
+}
+
+/// Lets whoever may read the program at `exe` run it too, as Linux and macOS need. Windows keeps no
+/// such bits, so there it does nothing.
+fn mark_executable(exe: String) {
+    if os() == "windows" { return }
+    if unsafe { cx_fs_stat(exe.as_ptr(), exe.len()) } == 0 { return }
+    let mode = unsafe { cx_fs_stat_mode() }
+    let want = mode | ((mode & 0o444) >> 2)
+    if want != mode and unsafe { cx_fs_set_mode(exe.as_ptr(), exe.len(), want) } == 0 {
+        eprintln("calxc: can't make `{exe}` executable")
+    }
+}
+
+fn is_linux_x64(ct: CodegenTarget) -> bool {
+    return match ct { LinuxX64 => true, _ => false }
+}
+
+// Whether what's built for `ct` can call C functions and open C libraries.
+fn calls_c(ct: CodegenTarget, is_library: bool) -> bool {
+    return match ct {
+        LinuxX64 => not is_library,
+        LinuxArm64 | MacosX64 | MacosArm64 => false,
+        _ => true,
+    }
+}
+
+// The first C function the program calls, or `CLibrary.open` if it opens a library, for the error
+// where it can't. Empty when it does neither.
+fn first_c_use(m: IrModule) -> String {
+    for fi in 0usize..m.fns.len() {
+        let nm = m.fns[fi].name.copy()
+        if nm.starts_with("__calx_") { continue }
+        for blk in m.fns[fi].blocks {
+            for id in blk.insts {
+                let ins = m.fns[fi].insts[usize.wrap(id)].copy()
+                if (ins.c_ty & 1) != 0 { continue }
+                if match ins.op { DlOpen => ins.imm < 0, _ => false } { return String("`CLibrary.open`") }
+                if nm.starts_with("std.") or ins.imm <= 0 or not match ins.op { DlSym => true, _ => false } { continue }
+                let sym = m.strings[usize.wrap(ins.imm - 1)].copy()
+                if not sym.starts_with("cx_") and not sym.starts_with("_") and not is_win_shim(sym.copy()) { return "a call of the C function `{sym}`" }
+            }
+        }
+    }
+    return String()
+}
+
+fn no_image() -> CodeImage {
+    return CodeImage { code: [], entry_off: 0, fn_offs: [], rt_offs: [], fixups: [], strings: [], data_size: 0 }
+}
+
+fn is_unix_program(ct: CodegenTarget) -> bool {
+    return match ct {
+        LinuxX64 | MacosX64 | MacosArm64 | LinuxArm64 => true,
+        WinX64 | Wasm32 => false,
+    }
 }
 
 fn target_tag_str(ct: CodegenTarget) -> String {
@@ -1560,7 +1635,11 @@ fn is_standard_c_sym(sym: String) -> bool {
 }
 
 fn is_resolvable_system_sym(sym: String, target: TargetOs) -> bool {
-    if match target { Windows => false, Linux => true } { return false }
+    if match target { Windows => false, Linux => true } {
+        if os() == "linux" { return libc_has(sym) }
+        eprintln("calx: can't check from here that Linux's C library has `{sym}`")
+        return true
+    }
     let sys_dlls: List<String> = [
         String("kernel32.dll"),
         String("ucrtbase.dll"),
@@ -1695,6 +1774,10 @@ fn find_shared_lib_in_dirs(lib_name: String, target: TargetOs, link_dirs: List<S
         if is_file(win_long_path(cand.copy())) {
             return (true, fname, make_abs_norm_path(cand))
         }
+    }
+    if match target { Windows => false, Linux => true } {
+        let sys = find_system_lib(lib_name)
+        if not sys.is_empty() { return (true, fname, sys) }
     }
     return (false, fname, String())
 }
@@ -2444,6 +2527,7 @@ fn compile_file_ex(
                 let (hit, hit_bytes) = complete_artifact_cache_hit(probe.copy(), norm_out_hit)
                 let tw4 = if prof_w { unsafe { Instant.now() } } else { t0 }
                 if hit {
+                    if is_unix_program(ct) { mark_executable(output_in.copy()) }
                     var pdb_ok = true
                     if need_pdb {
                         let pdb_dst = make_abs_norm_path("{strip_file_ext(output_in.copy())}.pdb")
@@ -2667,6 +2751,7 @@ fn compile_file_ex(
     if imports_std_c and do_write and not opts.target_wasm {
         patch_clib_open_ir(mut mod, target)
     }
+    if not opts.target_wasm { patch_target_ir(mut mod, ct) }
     if imports_build_id {
         let bid_h1 = hex64(hash_str_64("{input_in}|{src.len()}|{mod.fns.len()}|{mod.strings.len()}"))
         let bid_h2 = hex64(hash_str_64("{bid_h1}|{ckey.compiler_sig}"))
@@ -2688,6 +2773,7 @@ fn compile_file_ex(
         bi_state_val = bs
     }
 
+    var linux_libs: List<String> = []
     // Verify & resolve external C libraries (-L / -l / @link) and catch missing extern "C" symbols cleanly
     if do_write and not opts.target_wasm and not (opts.is_cdylib or opts.is_lib or opts.is_plugin or opts.is_staticlib) and (mod.fns.len() < 4000 or link_dirs.len() > 0 or link_libs.len() > 0) {
         var called_ext: List<String> = []
@@ -2740,7 +2826,9 @@ fn compile_file_ex(
                 return empty_stats(false)
             }
             found_lib_paths.push(fpath.copy())
-            if c_dll_name.is_empty() {
+            if is_linux_x64(ct) {
+                linux_libs.push(fpath)
+            } else if c_dll_name.is_empty() {
                 c_dll_name = fname
                 c_dll_path = fpath
                 cdll_job.ok = true
@@ -2775,6 +2863,16 @@ fn compile_file_ex(
     let t2 = unsafe { Instant.now() }
     if show_ir {
         print(dump_ir(mod))
+    }
+    let is_library = opts.is_cdylib or opts.is_lib or opts.is_plugin or opts.is_staticlib
+    if do_write and not opts.target_wasm and not calls_c(ct, is_library) {
+        let wants = first_c_use(mod)
+        if not wants.is_empty() {
+            if cdll_handle != 0 { __calxc_join(cdll_handle) }
+            let made = if is_linux_x64(ct) { String("Linux libraries") } else { "programs for {target_tag_str(ct)}" }
+            eprintln("calx: calxc can't build {wants} into {made} yet: C functions work in Windows builds and Linux x64 programs")
+            return empty_stats(false)
+        }
     }
     if not do_write {
         if cache_enabled() {
@@ -3038,10 +3136,22 @@ fn compile_file_ex(
         return empty_stats(false)
     }
     let t_cdll1 = if prof { unsafe { Instant.now() } } else { t2 }
+    var linux_exe: List<u8> = []
+    if is_linux_x64(ct) {
+        if not c_dll_path.is_empty() { linux_libs.push(make_abs_norm_path(c_dll_path.copy())) }
+        match emit_linux_x64(mut mod, linux_libs) {
+            ok(b) => { linux_exe = b },
+            err(e) => {
+                eprintln("calx: {e}")
+                return empty_stats(false)
+            },
+        }
+    }
     let img = match ct {
         MacosArm64 => compile_arm64(mut mod, true),
         LinuxArm64 => compile_arm64(mut mod, false),
         MacosX64 => compile_x64(mut mod, TargetOs.Linux),
+        LinuxX64 => no_image(),
         _ => if not c_dll_name.is_empty() {
             compile_x64_with_cdll(mut mod, target, c_dll_name.copy(), c_dll_path.copy())
         } else {
@@ -3055,7 +3165,7 @@ fn compile_file_ex(
     let t_em0 = if prof { unsafe { Instant.now() } } else { t3 }
     var bytes = match ct {
         WinX64 => emit_pe64(img),
-        LinuxX64 => emit_elf64(img),
+        LinuxX64 => linux_exe,
         MacosX64 => emit_macho64(img, false),
         MacosArm64 => emit_macho64(img, true),
         LinuxArm64 => emit_elf64_arm64(img),
@@ -3081,6 +3191,7 @@ fn compile_file_ex(
         eprintln("calxc: writing `{output_in}` failed")
         return empty_stats(false)
     }
+    if is_unix_program(ct) { mark_executable(output.copy()) }
     let t_em4 = if prof { unsafe { Instant.now() } } else { t3 }
     var pdb_dst_saved = String()
     var pdb_sz_saved: i64 = -1
@@ -7085,13 +7196,72 @@ fn patch_lib_runtime_ir(
 
 // --- std.build.build_id & std.build_info IR Patching ---
 
-fn patch_clib_open_ir(m: mut IrModule, target: TargetOs) {
-    if match target { Windows => false, Linux => true } { return }
+// Fills in what `std.env` and `std.path` say of the system a program is built for. The lowering
+// gives Windows on x64 (CLX-940), so there's nothing to do for that.
+fn patch_target_ir(m: mut IrModule, ct: CodegenTarget) {
+    let (os_name, arch_name) = match ct {
+        LinuxX64 => ("linux", "x86_64"),
+        LinuxArm64 => ("linux", "aarch64"),
+        MacosX64 => ("macos", "x86_64"),
+        MacosArm64 => ("macos", "aarch64"),
+        _ => ("windows", "x86_64"),
+    }
+    if os_name == "windows" { return }
     for fi in 0usize..m.fns.len() {
-        if m.fns[fi].name == "std.c::CLibrary__open" {
+        if m.fns[fi].blocks.len() == 0 { continue }
+        let nm = m.fns[fi].name.copy()
+        let says = if nm == "std.env::os" { os_name } else if nm == "std.env::arch" or nm == "std.env::native_arch" { arch_name } else { "" }
+        if not says.is_empty() {
+            var f = new_fn(nm, [], IrType.Str)
+            let blk = new_block(mut f, String("entry"))
+            let s = emit_inst(mut f, blk, IrOp.ConstStr, IrType.Str, -1, -1, -1, i64(intern_str(mut m, String(says))), 0, 0.0, [])
+            emit_void(mut f, blk, IrOp.Ret, s, -1, -1, 0, 0, [])
+            m.fns[fi] = f
+        } else if nm == "std.fs::separator" {
+            var f = new_fn(nm, [], IrType.Str)
+            let blk = new_block(mut f, String("entry"))
+            let s = emit_inst(mut f, blk, IrOp.ConstStr, IrType.Str, -1, -1, -1, i64(intern_str(mut m, String("/"))), 0, 0.0, [])
+            emit_void(mut f, blk, IrOp.Ret, s, -1, -1, 0, 0, [])
+            m.fns[fi] = f
+        } else if nm == "std.path::windows" {
+            var f = new_fn(nm, [], IrType.Bool)
+            let blk = new_block(mut f, String("entry"))
+            let no = emit_inst(mut f, blk, IrOp.ConstInt, IrType.Bool, -1, -1, -1, 0, 0, 0.0, [])
+            emit_void(mut f, blk, IrOp.Ret, no, -1, -1, 0, 0, [])
+            m.fns[fi] = f
+        }
+    }
+}
+
+fn patch_clib_open_ir(m: mut IrModule, target: TargetOs) {
+    let is_win = match target { Windows => true, Linux => false }
+    for fi in 0usize..m.fns.len() {
+        if m.fns[fi].name == "std.c::CLibrary__open" and m.fns[fi].blocks.len() > 0 {
             var f = new_fn(String("std.c::CLibrary__open"), [IrType.Str], IrType.Ptr)
             let b0 = new_block(mut f, String("entry"))
             let p_str = emit_inst(mut f, b0, IrOp.Param, IrType.Str, -1, -1, -1, 0, 0, 0.0, [])
+            if not is_win {
+                let zero = emit_inst(mut f, b0, IrOp.ConstInt, IrType.I64, -1, -1, -1, 0, 0, 0.0, [])
+                let chars = emit_inst(mut f, b0, IrOp.Load, IrType.Ptr, p_str, -1, -1, 0, 0, 0.0, [])
+                let h = emit_inst(mut f, b0, IrOp.DlOpen, IrType.Ptr, chars, -1, -1, -1, 0, 0.0, [])
+                let opened = emit_inst(mut f, b0, IrOp.CmpNe, IrType.Bool, h, zero, -1, 0, 0, 0.0, [])
+                let b_ok = new_block(mut f, String("co.ok"))
+                let b_no = new_block(mut f, String("co.no"))
+                emit_void(mut f, b0, IrOp.CondBr, opened, -1, -1, i64(b_ok), i64(b_no), [])
+                let box = emit_inst(mut f, b_ok, IrOp.ListNew, IrType.Ptr, -1, -1, -1, 1, 0, 0.0, [])
+                emit_void(mut f, b_ok, IrOp.Store, box, h, -1, 24, 0, [])
+                let one = emit_inst(mut f, b_ok, IrOp.ConstInt, IrType.I64, -1, -1, -1, 1, 0, 0.0, [])
+                let res = emit_inst(mut f, b_ok, IrOp.PairNew, IrType.Ptr, one, box, -1, 0, 0, 0.0, [])
+                emit_void(mut f, b_ok, IrOp.Ret, res, -1, -1, 0, 0, [])
+                let pre = emit_inst(mut f, b_no, IrOp.ConstStr, IrType.Str, -1, -1, -1, i64(intern_str(mut m, String("can't open "))), 0, 0.0, [])
+                let suf = emit_inst(mut f, b_no, IrOp.ConstStr, IrType.Str, -1, -1, -1, i64(intern_str(mut m, String(": it, or a library it needs, wasn't found or couldn't be loaded"))), 0, 0.0, [])
+                let e1 = emit_inst(mut f, b_no, IrOp.StrConcat, IrType.Str, pre, p_str, -1, 0, 0, 0.0, [])
+                let e2 = emit_inst(mut f, b_no, IrOp.StrConcat, IrType.Str, e1, suf, -1, 0, 0, 0.0, [])
+                let res_no = emit_inst(mut f, b_no, IrOp.PairNew, IrType.Ptr, zero, e2, -1, 0, 0, 0.0, [])
+                emit_void(mut f, b_no, IrOp.Ret, res_no, -1, -1, 0, 0, [])
+                m.fns[fi] = f
+                break
+            }
             let s_fwd = emit_inst(mut f, b0, IrOp.ConstStr, IrType.Str, -1, -1, -1, i64(intern_str(mut m, String("/"))), 0, 0.0, [])
             let s_bck = emit_inst(mut f, b0, IrOp.ConstStr, IrType.Str, -1, -1, -1, i64(intern_str(mut m, String("\\"))), 0, 0.0, [])
             let p_win = emit_inst(mut f, b0, IrOp.StrReplace, IrType.Str, p_str, s_fwd, s_bck, 0, 0, 0.0, [])
@@ -7808,21 +7978,37 @@ fn cmd_eval(eval_args: List<String>, run_args: List<String>, target: TargetOs, c
 
     let ev_bid1 = hex64(hash_str_64(prog_print.copy()))
     let ev_bid2 = hex64(hash_str_64("{ev_bid1}|eval"))
+    patch_target_ir(mut mod, ct)
     patch_build_id_ir(mut mod, "{ev_bid1}{ev_bid2}")
     _ = patch_build_info_ir(mut mod, String("eval"), false, true)
 
     if opt_level > 0 {
         optimize_module(mut mod)
     }
+    if not calls_c(ct, false) {
+        let wants = first_c_use(mod)
+        if not wants.is_empty() {
+            eprintln("calx: calxc can't build {wants} into programs for {target_tag_str(ct)} yet")
+            return 1
+        }
+    }
+    var linux_exe: List<u8> = []
+    if is_linux_x64(ct) {
+        match emit_linux_x64(mut mod, []) {
+            ok(b) => { linux_exe = b },
+            err(e) => { eprintln("calx: {e}"); return 1 },
+        }
+    }
     let img = match ct {
         MacosArm64 => compile_arm64(mut mod, true),
         LinuxArm64 => compile_arm64(mut mod, false),
         MacosX64 => compile_x64(mut mod, TargetOs.Linux),
+        LinuxX64 => no_image(),
         _ => compile_x64(mut mod, target),
     }
     let bytes = match ct {
         WinX64 => emit_pe64(img),
-        LinuxX64 => emit_elf64(img),
+        LinuxX64 => linux_exe,
         MacosX64 => emit_macho64(img, false),
         MacosArm64 => emit_macho64(img, true),
         LinuxArm64 => emit_elf64_arm64(img),
@@ -7838,6 +8024,7 @@ fn cmd_eval(eval_args: List<String>, run_args: List<String>, target: TargetOs, c
         eprintln("calx: writing `{exe_path}`: {e}")
         return 1
     }
+    if is_unix_program(ct) { mark_executable(exe_path.copy()) }
     var proc = Command.new(exe_path.copy())
     for ri in 0usize..run_args.len() {
         proc = proc.arg(run_args[ri].copy())
@@ -12542,6 +12729,8 @@ fn main() {
                                 exec_p = place_run_exe_from_file(rexe, rdir, run_exe, stamp_f, stamp_v)
                             }
                         }
+                        // The cache's copy is run as it is, and is written without the run bits.
+                        if is_unix_program(ct) { mark_executable(exec_p.copy()) }
                         let rc = run_child_program(exec_p, run_args, script_abs, link_dirs)
                         cleanup_short_run_dir(short_cleanup)
                         if rc != 0 { exit(u8.wrap(rc)) }

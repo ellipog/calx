@@ -55,3 +55,12 @@ Source (.calx)
 # Differential check against the legacy compiler (compile errors + stdout + exit code):
 ./build/calxc/calxc.exe verify tests/basics/hello.calx
 ```
+
+## C on Linux
+
+A Linux x64 program that calls no C is a static executable. One that calls a C function, opens a library with `std.c.CLibrary` or needs the Calx runtime (files, processes, threads and most of `std`) is linked dynamically, with glibc, each `@link` or `-l` library, and `libcalx_rt.so` when it needs the runtime.
+
+- `libcalx_rt.so` is looked for beside the program, then where calxc had it. To give a program to someone else, put the file beside it.
+- calxc uses the file `CALX_RT_SO` names, or a `libcalx_rt.so` beside itself. Without either it builds one from `runtime/` with clang (`CALX_CC`) the first time, and keeps it in its cache.
+- A library is looked for in the `-L` folders, then the system's. The program finds it beside itself, then in the folder it was linked from.
+- C functions and `CLibrary` don't work yet in Linux libraries, or in macOS and Linux arm64 output. Building one that uses them is an error.

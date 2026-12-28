@@ -1,0 +1,312 @@
+// What a Linux program that calls C is linked with: the system's libraries, the ones it names, and
+// libcalx_rt.so, the Calx runtime's C code, which is built from `runtime/` the first time a program
+// needs it and then kept in the cache.
+
+import std.c.{CLibrary}
+import std.env.{os, started_as, variable}
+import std.fs.{is_dir, is_file, list, make_dir_all, read, remove_dir_all, rename, write_text}
+import std.path
+import std.process.{Command}
+
+import cache.{cache_dir_raw, fast_stat_size_mtime, hash_str_64, hex64}
+
+extern "C" {
+    fn cx_thread_sleep(ns: i64)
+    fn cx_fs_absolute(path: *const u8, len: usize) -> i32
+    fn cx_fs_result_len() -> usize
+    fn cx_fs_result_copy(to: *u8)
+    fn cx_fs_lock(path: *const u8, len: usize, bytes: *const u8, n: usize) -> i64 // -2: another program has it
+    fn cx_fs_unlock(h: i64) -> i32
+}
+
+// glibc, whole: from 2.34 on, the others are empty and there for programs built before it.
+fn libc_names() -> List<String> {
+    return [String("libc.so.6"), String("libm.so.6"), String("libdl.so.2"), String("libpthread.so.0")]
+}
+
+fn abs_path(p: String) -> String {
+    if unsafe { cx_fs_absolute(p.as_ptr(), p.len()) } == 0 { return p.copy() }
+    var full: List<u8> = [0u8; unsafe { cx_fs_result_len() }]
+    unsafe { cx_fs_result_copy(full.as_mut_ptr()) }
+    return String.from_utf8(full) ?? p.copy()
+}
+
+// Where a Linux system keeps its libraries.
+fn system_lib_dirs() -> List<String> {
+    return [
+        String("/usr/local/lib"),
+        String("/usr/lib/x86_64-linux-gnu"),
+        String("/lib/x86_64-linux-gnu"),
+        String("/usr/lib64"),
+        String("/lib64"),
+        String("/usr/lib"),
+        String("/lib"),
+    ]
+}
+
+fn u64_at(b: List<u8>, off: i64, n: i64) -> i64 {
+    if off < 0 or off + n > i64.wrap(b.len()) { return 0 }
+    var v: i64 = 0
+    for i in 0i64..n { v = v | (i64(b[usize.wrap(off + i)]) << (i * 8)) }
+    return v
+}
+
+fn is_elf64(b: List<u8>) -> bool {
+    return b.len() > 64 and b[0] == 0x7Fu8 and b[1] == b'E' and b[2] == b'L' and b[3] == b'F' and b[4] == 2u8
+}
+
+// The name programs linked with the library at `lib` look for it by: its DT_SONAME, or its file's
+// name when it has none. Empty if it isn't a shared library.
+fn soname_of(lib: String) -> String {
+    let b = match read(lib.copy()) {
+        ok(bytes) => bytes,
+        err(_) => return String(),
+    }
+    if not is_elf64(b) { return String() }
+    let phoff = u64_at(b, 32, 8)
+    let phnum = u64_at(b, 56, 2)
+    var dyn_off: i64 = -1
+    var dyn_size: i64 = 0
+    for i in 0i64..phnum {
+        let p = phoff + i * 56
+        if u64_at(b, p, 4) == 2 {
+            dyn_off = u64_at(b, p + 8, 8)
+            dyn_size = u64_at(b, p + 32, 8)
+        }
+    }
+    if dyn_off < 0 { return String() }
+    var soname_at: i64 = -1
+    var strtab: i64 = 0
+    for i in 0i64..(dyn_size / 16) {
+        let tag = u64_at(b, dyn_off + i * 16, 8)
+        let v = u64_at(b, dyn_off + i * 16 + 8, 8)
+        if tag == 14 { soname_at = v }
+        if tag == 5 { strtab = v }
+    }
+    if soname_at >= 0 {
+        // The string table's address, as an offset in the file
+        for i in 0i64..phnum {
+            let p = phoff + i * 56
+            let vaddr = u64_at(b, p + 16, 8)
+            if u64_at(b, p, 4) == 1 and strtab >= vaddr and strtab < vaddr + u64_at(b, p + 32, 8) {
+                var at = strtab - vaddr + u64_at(b, p + 8, 8) + soname_at
+                var name = String()
+                while at < i64.wrap(b.len()) and b[usize.wrap(at)] != 0u8 {
+                    name.push(rune(b[usize.wrap(at)]))
+                    at += 1
+                }
+                if not name.is_empty() { return name }
+            }
+        }
+    }
+    return path.file_name(lib) ?? String()
+}
+
+// The system's library called `name`, as `-lNAME` finds it: its path, or nothing. Without the
+// package that has `libNAME.so` for building with, the newest `libNAME.so.N` there is does.
+pub fn find_system_lib(name: String) -> String {
+    if os() != "linux" { return String() }
+    let dirs = system_lib_dirs()
+    for di in 0usize..dirs.len() {
+        let cand = "{dirs[di]}/lib{name}.so"
+        // libm.so and libc.so are text for the linker, naming the real ones
+        if is_file(cand.copy()) and not soname_of(cand.copy()).is_empty() { return cand }
+    }
+    let prefix = "lib{name}.so."
+    for di in 0usize..dirs.len() {
+        if not is_dir(dirs[di].copy()) { continue }
+        let names = match list(dirs[di].copy()) {
+            ok(l) => l,
+            err(_) => continue,
+        }
+        var best = String()
+        for ni in 0usize..names.len() {
+            if not names[ni].starts_with(prefix) { continue }
+            let longer = names[ni].len() > best.len()
+            if best.is_empty() or longer or (names[ni].len() == best.len() and names[ni] > best) { best = names[ni].copy() }
+        }
+        if not best.is_empty() { return "{dirs[di]}/{best}" }
+    }
+    return String()
+}
+
+// Whether glibc has `sym`. Only a Linux host can tell.
+pub fn libc_has(sym: String) -> bool {
+    let names = libc_names()
+    for i in 0usize..names.len() {
+        if let ok(cl) = unsafe { CLibrary.open(names[i].copy()) } {
+            let found = cl.has(sym.copy())
+            unsafe { cl.close() }
+            if found { return true }
+        }
+    }
+    return false
+}
+
+// What to link a program with, for `emit_elf64_dyn`: the names of the libraries at `libs` and of
+// glibc's, and the folders to look in, the program's own first.
+pub fn needed_libs(libs: List<String>) -> (List<String>, String) {
+    var needed: List<String> = []
+    var dirs = String("$ORIGIN")
+    let sys = system_lib_dirs()
+    for i in 0usize..libs.len() {
+        var name = soname_of(libs[i].copy())
+        if name.is_empty() { name = path.file_name(libs[i].copy()) ?? libs[i].copy() }
+        if needed.contains(name) { continue }
+        needed.push(name)
+        let dir = path.parent_dir(libs[i].copy()) ?? String()
+        if dir.is_empty() or sys.contains(dir) or "{dirs}:".contains(":{dir}:") { continue }
+        dirs = "{dirs}:{dir}"
+    }
+    let c = libc_names()
+    for i in 0usize..c.len() { if not needed.contains(c[i]) { needed.push(c[i].copy()) } }
+    return (needed, dirs)
+}
+
+// C compiled into the runtime beside runtime/'s own; the length is the file's size.
+const SHIM: [u8; 3840] = embed("linux_shim.c")
+
+// The folder with the runtime's C source: CALX_HOME's, that of the checkout calxc or the current
+// folder is in, or the one installed with `calx`. Empty if there is none.
+fn runtime_dir() -> String {
+    if let home = variable("CALX_HOME") {
+        if is_file("{home}/runtime/calx_rt.c") { return "{home}/runtime" }
+    }
+    let starts = [path.parent_dir(abs_path(started_as())) ?? String(), abs_path(String("."))]
+    for si in 0usize..starts.len() {
+        var dir = starts[si].copy()
+        for _ in 0..8 {
+            if dir.is_empty() { break }
+            if is_file("{dir}/runtime/calx_rt.c") { return "{dir}/runtime" }
+            let up = path.parent_dir(dir.copy()) ?? String()
+            if up == dir { break }
+            dir = up
+        }
+    }
+    if let home = variable("HOME") {
+        if is_file("{home}/.calx/runtime/calx_rt.c") { return "{home}/.calx/runtime" }
+    }
+    return String()
+}
+
+fn has_prefix(names: List<String>, prefix: String) -> bool {
+    for i in 0usize..names.len() { if names[i].starts_with(prefix) { return true } }
+    return false
+}
+
+// Where libcalx_rt.so is for a program that looks up `names` in it, once it's there: the one
+// CALX_RT_SO names, the one beside calxc, or one built now from the runtime's source. Fails with
+// why there is none.
+pub fn linux_runtime(names: List<String>) -> String ! String {
+    if let given = variable("CALX_RT_SO") {
+        if is_file(given.copy()) { return abs_path(given) }
+    }
+    let beside = path.join(path.parent_dir(abs_path(started_as())) ?? String(), String("libcalx_rt.so"))
+    if is_file(beside.copy()) { return beside }
+    if os() != "linux" { return String() }
+
+    let dir = runtime_dir()
+    if dir.is_empty() { fail "this program needs the Calx runtime, and its source isn't here; set CALX_HOME to the folder with `runtime/` in it" }
+    let sqlite = has_prefix(names, String("cx_sqlite"))
+    let opus = has_prefix(names, String("cx_opus"))
+    var files: List<String> = []
+    let all = match list(dir.copy()) {
+        ok(l) => l,
+        err(e) => fail "can't list {dir}: {e}",
+    }
+    var shim_bytes: List<u8> = []
+    for i in 0usize..SHIM.len() { shim_bytes.push(SHIM[i]) }
+    let shim = String.from_utf8(shim_bytes) ?? String()
+    let cc = variable("CALX_CC") ?? String("clang")
+    // The files' sizes and times, as the cache goes by for a program's own C
+    var key = "{cc}|{sqlite}|{opus}|{shim}"
+    for i in 0usize..all.len() {
+        if not all[i].ends_with(".c") and not all[i].ends_with(".h") { continue }
+        let (_, size, mtime) = fast_stat_size_mtime("{dir}/{all[i]}")
+        key = "{key}|{all[i]}:{size}:{mtime}"
+        if all[i].ends_with(".c") and all[i] != "calx_wasm.c" and (sqlite or all[i] != "calx_sqlite.c") and (opus or all[i] != "calx_opus.c") { files.push("{dir}/{all[i]}") }
+    }
+    let home = path.join(abs_path(cache_dir_raw()), String("rt"))
+    let dest = path.join(home.copy(), hex64(hash_str_64(key)))
+    let so = path.join(dest.copy(), String("libcalx_rt.so"))
+    if is_file(so.copy()) { return so }
+
+    let work = "{dest}/obj"
+    if let err(e) = make_dir_all(work.copy()) { fail "can't make {work}: {e}" }
+    // One calxc builds it, and any others that need it meanwhile wait for that one
+    loop {
+        let lock = "{dest}/lock"
+        let none_in_it: List<u8> = []
+        let held = unsafe { cx_fs_lock(lock.as_ptr(), lock.len(), none_in_it.as_ptr(), 0) }
+        if held < 0 and held != -2 { fail "can't lock {dest}" }
+        if held >= 0 {
+            var why = String()
+            if not is_file(so.copy()) {
+                why = build_runtime(cc.copy(), dir.copy(), work.copy(), files.copy(), shim.copy(), sqlite, opus)
+                if why.is_empty() {
+                    if let err(e) = rename("{work}/libcalx_rt.so", so.copy()) { why = "can't make {so}: {e}" }
+                }
+                match remove_dir_all(work.copy()) { ok => {}, err(_) => {} }
+            }
+            _ = unsafe { cx_fs_unlock(held) }
+            if not why.is_empty() { fail why }
+            return so
+        }
+        unsafe { cx_thread_sleep(50000000) } // 50 ms, in ns
+    }
+}
+
+// Compiles the runtime's files, several at a time, and links them. Gives what clang said if it
+// didn't work, and nothing if it did.
+fn build_runtime(cc: String, dir: String, work: String, files_in: List<String>, shim: String, sqlite: bool, opus: bool) -> String {
+    var files = files_in.copy()
+    if let err(e) = write_text("{work}/shim.c", shim) { return "can't write {work}/shim.c: {e}" }
+    files.push("{work}/shim.c")
+    if sqlite { files.push("{dir}/sqlite/sqlite3.c") }
+    if opus { files.push("{dir}/opus/libopus.c") }
+
+    var jobs: List<List<String>> = []
+    var objs: List<String> = []
+    for fi in 0usize..files.len() {
+        var args: List<String> = [String("-c"), String("-fPIC"), String("-O2"), String("-w"), String("-std=gnu17"), String("-fwrapv"),
+            String("-ffp-contract=off"), String("-fno-math-errno"), String("-fno-trapping-math"), String("-fno-omit-frame-pointer")]
+        if files[fi].ends_with("sqlite3.c") {
+            let defs = ["DQS=0", "THREADSAFE=2", "DEFAULT_MEMSTATUS=0", "DEFAULT_WAL_SYNCHRONOUS=1", "LIKE_DOESNT_MATCH_BLOBS",
+                "OMIT_DECLTYPE", "OMIT_DEPRECATED", "OMIT_SHARED_CACHE", "OMIT_LOAD_EXTENSION", "USE_ALLOCA", "ENABLE_FTS5",
+                "ENABLE_RTREE", "ENABLE_MATH_FUNCTIONS"]
+            for di in 0usize..defs.len() { args.push("-DSQLITE_{defs[di]}") }
+        }
+        if files[fi].ends_with("libopus.c") {
+            let subs = ["", "/include", "/celt", "/silk", "/silk/fixed"]
+            for di in 0usize..subs.len() { args.push("-I{dir}/opus{subs[di]}") }
+        }
+        let obj = "{work}/{fi}.o"
+        args.push(String("-o"))
+        args.push(obj.copy())
+        args.push(files[fi].copy())
+        jobs.push(args)
+        objs.push(obj)
+    }
+    parallel for i in 0usize..jobs.len() {
+        match Command.new(cc.copy()).args(jobs[i].copy()).output() { ok(_) => {}, err(_) => {} }
+    }
+    // One that has no object didn't work, so once more to say why
+    var failed = String()
+    for i in 0usize..jobs.len() {
+        if not failed.is_empty() or is_file(objs[i].copy()) { continue }
+        match Command.new(cc.copy()).args(jobs[i].copy()).output() {
+            ok(out) => {
+                if not out.status.success() { failed = "{cc} can't build the Calx runtime:\n{out.error_text()}" }
+            },
+            err(e) => { failed = "this program needs the Calx runtime, which clang builds, and {cc} won't run: {e}" },
+        }
+    }
+    if not failed.is_empty() { return failed }
+    var link = Command.new(cc.copy()).arg("-shared").arg("-Wl,-Bsymbolic").arg("-Wl,-z,defs").arg("-o").arg("{work}/libcalx_rt.so")
+    for i in 0usize..objs.len() { link = link.arg(objs[i].copy()) }
+    link = link.arg("-lm").arg("-ldl").arg("-lpthread")
+    return match link.output() {
+        ok(out) => if out.status.success() { String() } else { "{cc} can't link the Calx runtime:\n{out.error_text()}" },
+        err(e) => "{cc} won't run: {e}",
+    }
+}
