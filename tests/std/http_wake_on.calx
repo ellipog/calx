@@ -71,4 +71,3 @@ fn main() {
     println("{right}")    // out: 50
     s.shutdown()
 }
-// opens: libcurl

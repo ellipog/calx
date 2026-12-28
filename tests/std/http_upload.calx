@@ -108,4 +108,3 @@ fn main() {
     s.shutdown(0)
     remove_dir_all(dir)!
 }
-// opens: libcurl

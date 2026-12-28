@@ -281,4 +281,3 @@ fn main() {
 // out: stream, another root: Tls
 // out: stream, closed early: 200 data: one
 // out: after it: 200 a GET /after
-// opens: libcurl

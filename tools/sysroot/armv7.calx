@@ -1,0 +1,218 @@
+// Makes the folder builds for armv7-linux take in CALX_SYSROOT (CLX-936, CLX-943): musl and
+// compiler-rt, and libcurl with OpenSSL, for std.http, all as static libraries, with their headers.
+//
+//     calx run tools/sysroot/armv7.calx -- build/armv7
+//     CALX_SYSROOT=build/armv7 calx build --target armv7-linux server.calx
+//
+// All but libcurl is Alpine Linux's, the newest of its stable release. It downloads the index of
+// Alpine's packages over HTTPS, and checks each package against it: the index has the SHA-1 of a
+// package's description, and the description the SHA-256 of its files.
+//
+// libcurl is compiled here, from curl's own source with curl_config.h beside this, by the clang that
+// builds Calx programs. Alpine's static one needs c-ares, which Alpine has no static library of,
+// and others that hold only GCC's own code. It has no HTTP/2. To move to a new release of curl, put
+// its version and the SHA-256 of its .tar.xz below, which its release on GitHub has too.
+
+import std.bytes
+import std.cli.{cli}
+import std.env
+import std.fs
+import std.hash.{sha1, sha256}
+import std.http.{fetch}
+import std.path
+import std.process
+import std.process.{Command, output_all}
+import std.tar.{Kind, Tar}
+import std.zlib.{Format, decompress_stream}
+
+const FROM: str = "https://dl-cdn.alpinelinux.org/alpine/latest-stable/main/armv7"
+const MOST: usize = 256 << 20
+const PACKAGES: [str; 8] = [
+    "musl-dev", "linux-headers", "compiler-rt", "openssl-dev", "openssl-libs-static", "libidn2-dev", "libidn2-static",
+    "libunistring-static",
+]
+const CURL: str = "8.24.0"
+const CURL_SHA256: str = "fc2186817a3966cc99567da5d7284bcd5ed0538d654a634f666ebeeeebe4b174"
+
+/// Makes the folder CALX_SYSROOT names for builds for armv7-linux.
+@cli(name: "armv7.calx")
+struct Args {
+    /// The folder to make
+    @positional
+    folder: String
+}
+
+struct Package {
+    version: String
+    checksum: String
+}
+
+fn download(url: String) -> List<u8> ! Error {
+    let r = try fetch(url.copy())
+    if r.status != 200 {
+        fail Error.new("{url}: status {r.status}")
+    }
+    return r.body
+}
+
+// The value of the line that starts with `key`, or empty.
+fn field(text: String, key: str) -> String {
+    for line in text.lines() {
+        if line.starts_with(key) {
+            return line[key.len()..].trim()
+        }
+    }
+    return String()
+}
+
+// Inflates the one gzip stream at `at` onto `out`, and gives where the next starts. std.zlib reads
+// streams that follow each other as one, as gzip does, so its header and its checksum are passed
+// over here, and what's between them is inflated by itself.
+fn gunzip_one(data: List<u8>, at: usize, out: mut List<u8>) -> usize ! Error {
+    if data.len() < at + 18 or data[at] != 0x1F or data[at + 1] != 0x8B or data[at + 2] != 8 or data[at + 3] != 0 {
+        fail Error.new("it isn't made as Alpine's packages are")
+    }
+    return try decompress_stream(data, at + 10, data.len(), Format.Raw, MOST, mut out) + 8
+}
+
+// A package is three gzip streams: its signature, its description and its files.
+fn unpack(name: String, data: List<u8>, checksum: String) -> List<u8> ! Error {
+    var skipped: List<u8> = []
+    var about: List<u8> = []
+    var files: List<u8> = []
+    let described = try gunzip_one(data, 0, mut skipped)
+    let packed = try gunzip_one(data, described, mut about)
+    if "Q1{bytes.base64(sha1(data[described..packed]))}" != checksum {
+        fail Error.new("{name}: its description isn't the one the index has")
+    }
+    // The description's archive has no end of its own, as the files' follows it.
+    about.extend([0u8; 1024])
+    let described_by = try Tar.open(about)
+    let info = String.from_utf8(try described_by.read_named(".PKGINFO")) ?? String()
+    if bytes.hex(sha256(data[packed..])) != field(info, "datahash = ") {
+        fail Error.new("{name}: its files aren't the ones its description has")
+    }
+    _ = try gunzip_one(data, packed, mut files)
+    return files
+}
+
+// Where in the folder a build looks for the file, if it takes it: a header, or a static library or an
+// object it links. compiler-rt's is in a folder named for clang's version.
+fn place_of(name: String) -> String? {
+    if name.ends_with("/libclang_rt.builtins-armhf.a") {
+        return some(String("usr/lib/libclang_rt.builtins-armhf.a"))
+    }
+    let linked = path.parent_dir(name.copy()) == some(String("usr/lib")) and (name.ends_with(".a") or name.ends_with(".o"))
+    return if linked or name.starts_with("usr/include/") { some(name.copy()) } else { none }
+}
+
+fn make(folder: String) ! Error {
+    let index = try Tar.open(try download("{FROM}/APKINDEX.tar.gz"))
+    let text = String.from_utf8(try index.read_named("APKINDEX")) ?? String()
+    var packages = Map<String, Package>()
+    for entry in text.split("\n\n") {
+        packages.insert(field(entry, "P:"), Package { version: field(entry, "V:"), checksum: field(entry, "C:") })
+    }
+    for name in PACKAGES {
+        if not packages.contains(name) {
+            fail Error.new("Alpine has no package {name}")
+        }
+        let p = packages[name].copy()
+        println("{name} {p.version}")
+        let data = try download("{FROM}/{name}-{p.version}.apk")
+        let t = try Tar.open(try unpack(String(name), data, p.checksum))
+        var i: usize = 0
+        for e in t.entries() {
+            if e.kind == Kind.File {
+                if let place = place_of(e.name) {
+                    let to = "{folder}/{place}"
+                    try fs.make_dir_all(path.parent_dir(to.copy()) ?? folder.copy())
+                    try fs.write(to, t.read(i))
+                }
+            }
+            i += 1
+        }
+    }
+    try make_curl(folder)
+}
+
+// The clang that builds Calx programs: CALX_CC, or the one the calx that runs this carries, or the one
+// on PATH, as calx looks for it.
+fn clang() -> String {
+    if let named = env.variable("CALX_CC") {
+        return named
+    }
+    let exe = if env.os() == "windows" { ".exe" } else { "" }
+    let calx = env.variable("CALX") ?? String()
+    let home = path.parent_dir(path.parent_dir(calx) ?? String()) ?? String()
+    let carried = path.join(home, "toolchain/bin/clang{exe}")
+    return if fs.is_file(carried.copy()) { carried } else { String("clang") }
+}
+
+// `text` and spaces after it, `width` in all.
+fn padded(text: String, width: usize) -> String {
+    return "{text}{" ".repeat(width - text.len())}"
+}
+
+// A static library, an `ar` archive, of the object files. lld needs no index of their symbols.
+fn archive(objects: List<String>) -> List<u8> ! Error {
+    var out = "!<arch>\n".to_bytes()
+    var n = 0
+    for o in objects {
+        let data = try fs.read(o)
+        out.extend("{padded("{n}.o/", 16)}{padded("0", 12)}{padded("0", 6)}{padded("0", 6)}{padded("644", 8)}{padded("{data.len()}", 10)}`\n".to_bytes())
+        out.extend(data)
+        if data.len() % 2 == 1 {
+            out.push(10)
+        }
+        n += 1
+    }
+    return out
+}
+
+// Compiles libcurl into the folder, which has what it needs already.
+fn make_curl(folder: String) ! Error {
+    println("curl {CURL}")
+    let packed = try download("https://curl.se/download/curl-{CURL}.tar.xz")
+    if bytes.hex(sha256(packed)) != CURL_SHA256 {
+        fail Error.new("curl-{CURL}.tar.xz isn't the file this script was written for")
+    }
+    let here = path.parent_dir(env.script() ?? String()) ?? String(".")
+    let work = try fs.temp_dir()
+    try (try Tar.open(packed)).extract(work.copy())
+    let source = "{work}/curl-{CURL}"
+    try fs.copy(path.join(here, "curl_config.h"), "{source}/lib/curl_config.h")
+    let sysroot = try fs.real_path(folder.copy())
+    var commands: List<Command> = []
+    var objects: List<String> = []
+    for e in try fs.walk("{source}/lib") {
+        if not e.path.ends_with(".c") {
+            continue
+        }
+        let object = "{work}/{objects.len()}.o"
+        commands.push(Command.new(clang()).args([
+            "--target=armv7-unknown-linux-musleabihf", "--sysroot={sysroot}", "-march=armv7-a", "-mfpu=neon", "-mfloat-abi=hard",
+            "-O2", "-ffunction-sections", "-fdata-sections", "-fno-omit-frame-pointer", "-w", "-DHAVE_CONFIG_H", "-DBUILDING_LIBCURL",
+            "-DCURL_STATICLIB", "-D_GNU_SOURCE", "-I{source}/include", "-I{source}/lib", "-c", e.path.copy(), "-o", object.copy(),
+        ]))
+        objects.push(object)
+    }
+    for o in try output_all(commands, usize(unsafe { process.processors() })) {
+        if not o.status.success() {
+            fail Error.new("clang couldn't compile libcurl:\n{o.error_text()}")
+        }
+    }
+    try fs.write("{folder}/usr/lib/libcurl.a", try archive(objects))
+    try fs.remove_dir_all(work)
+}
+
+fn main() {
+    let args = Args.parse()
+    match make(args.folder.copy()) {
+        ok => println("made {args.folder}; set CALX_SYSROOT to it"),
+        err(e) => {
+            eprintln("armv7.calx: {e}")
+            process.exit(1)
+        },
+    }
+}

@@ -45,6 +45,8 @@ struct Toolchain {
     // library of what the processor has no instructions for (CLX-936).
     std::string sysroot;
     std::string builtins;
+    // And whether it has libcurl, for std.http, as a static library (CLX-943).
+    bool static_curl = false;
     std::string identity; // what changes when clang does: its path, size and modification time
     std::string home;     // the Calx installation: runtime/ and std/ are under it
     std::string cache;    // the object cache

@@ -313,4 +313,3 @@ fn main() {
     b.until_ended(done + 1)
     println("done")    // out: done
 }
-// opens: libcurl

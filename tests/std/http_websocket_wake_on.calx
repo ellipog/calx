@@ -123,4 +123,3 @@ fn main() {
     serving.join()
     s.shutdown()
 }
-// opens: libcurl

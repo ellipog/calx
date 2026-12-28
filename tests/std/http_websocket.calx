@@ -34,7 +34,7 @@ fn frame(op: u8, payload: List<u8>, fin: bool, masked: bool) -> List<u8> {
     } else {
         out.push(mask_bit | 127)
         for k in 0usize..8 {
-            out.push(u8.wrap(n >> (56 - 8 * k)))
+            out.push(u8.wrap(u64(n) >> (56 - 8 * k)))
         }
     }
     if masked {
@@ -414,4 +414,3 @@ fn main() {
     }
     never.close()
 }
-// opens: libcurl

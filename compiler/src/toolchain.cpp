@@ -675,6 +675,7 @@ bool find_armv7_sysroot(Toolchain& tc, std::string& error) {
         return false;
     }
     tc.sysroot = root.string();
+    tc.static_curl = plain_file(lib / "libcurl.a") && plain_file(lib / "libssl.a") && plain_file(lib / "libcrypto.a");
     return true;
 }
 
@@ -781,6 +782,7 @@ bool find_toolchain(Toolchain& tc, std::string& error) {
             return "|" + p.string() + "|" + std::to_string(static_cast<long long>(fs::last_write_time(p, ec).time_since_epoch().count()));
         };
         tc.identity += stamp(fs::path(tc.sysroot) / "usr" / "lib" / "libc.a") + stamp(tc.builtins);
+        if (tc.static_curl) tc.identity += stamp(fs::path(tc.sysroot) / "usr" / "lib" / "libcurl.a");
     }
 
     tc.cache = cache_dir();
@@ -2720,6 +2722,7 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
                                      std::string("-gline-tables-only")}) {
             flags.push_back(f);
         }
+        if (tc.static_curl) flags.push_back("-DCX_STATIC_CURL");
         if (mode == BuildMode::debug) {
             flags.push_back("-O0");
             flags.push_back("-DCX_DEBUG");
@@ -3421,6 +3424,14 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
             auto time = ec ? 0LL : static_cast<long long>(fs::last_write_time(long_path(f), ec).time_since_epoch().count());
             library_stamps += f + " " + std::to_string(size) + " " + std::to_string(time) + "\n";
             r.inputs.push_back(f);
+        }
+        // libcurl and what Alpine's is built with, those the folder has. The linker takes from each only
+        // what's called, so a program without std.http has none of it.
+        if (tc.static_curl) {
+            for (const char* name : {"curl", "ssl", "crypto", "nghttp2", "nghttp3", "ngtcp2", "ngtcp2_crypto_ossl", "ngtcp2_crypto_quictls",
+                                     "cares", "idn2", "psl", "unistring", "brotlidec", "brotlienc", "brotlicommon", "zstd", "z"}) {
+                if (plain_file(lib / ("lib" + std::string(name) + ".a"))) link_flags.push_back("-l" + std::string(name));
+            }
         }
         for (const std::string& f : {std::string("-lc"), tc.builtins, (lib / "crtn.o").string(), std::string("-Wl,--gc-sections")}) {
             link_flags.push_back(f);

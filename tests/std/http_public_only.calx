@@ -159,4 +159,3 @@ fn main() {
     let four: List<u8> = [8, 8, 8, 8]
     println("{unsafe { cx_http_public(5, four.as_ptr()) }} {unsafe { cx_http_public(4, four.as_ptr()) }}")    // out: 0 1
 }
-// opens: libcurl

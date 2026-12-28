@@ -286,4 +286,3 @@ fn main() {
     }
     println("done")    // out: done
 }
-// opens: libcurl

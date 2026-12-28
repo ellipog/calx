@@ -80,6 +80,7 @@
 // A test that runs longer than two minutes (RUN_SECONDS) fails, and its program is stopped. One that
 // runs on the iOS simulator has ten (SIMULATOR_SECONDS), as it builds for iOS, installs an app and
 // launches it, which a busy CI runner can take minutes over (CLX-424).
+// With `--target` each has ten (EMULATED_SECONDS), as an emulator may run them.
 //
 // Each program's temporary folder, TMP and TEMP on Windows and TMPDIR elsewhere, is one of its own
 // in its test's folder. A test that leaves anything there fails, as a folder `fs.temp_dir()`
@@ -100,6 +101,7 @@ import std.text.utf8.{decode_lossy}
 
 const RUN_SECONDS: u64 = 120
 const SIMULATOR_SECONDS: u64 = 600
+const EMULATED_SECONDS: u64 = 600
 
 /// Runs the compiler's tests: the files under tests/ and the examples in the docs.
 @cli(name: "tests/run.calx")
@@ -396,13 +398,14 @@ struct Test {
     needs: List<String>           // programs it runs that Calx doesn't need, such as `rustc`
     simulator: String?            // what it runs on the iOS simulator
     once: bool                    // driver/CLI test: run once instead of once per build mode
+    emulated: bool                // run by CALX_RUNNER, which may be much slower than this system
     files: List<(String, String)> // (name, text) for a test of several modules, the main one first
 }
 
 fn parse_test(name: own String, source: String, file_path: own String?, p: mut Patterns) -> Test {
     var t = Test {
         name: name, source: source.copy(), file_path: file_path, out: [], errors: [], panics: none, trace: [], stderr: [],
-        stdin: [], args: [], status: 0, libs: [], lib_plugin: [], kind: String(), flags: [], firewall: none, needs: [], simulator: none, once: false, files: [],
+        stdin: [], args: [], status: 0, libs: [], lib_plugin: [], kind: String(), flags: [], firewall: none, needs: [], simulator: none, once: false, emulated: false, files: [],
     }
     let lines = source.lines()
     var starts: List<(usize, String)> = []
@@ -635,6 +638,9 @@ fn main() {
     var tests = all
     if not a.target.is_empty() {
         tests.retain(|t| runs_elsewhere(t))
+        for t in mut tests {
+            t.emulated = true
+        }
     }
     if a.no_simulator {
         tests.retain(|t| t.simulator == none)
@@ -972,7 +978,7 @@ fn main() {
                 words.push("--release")
             }
             words.push(dpath)
-            var run = calx_cmd(calx.copy(), root.copy(), words).env("CALX", calx.copy()).timeout(RUN_SECONDS * 1000)
+            var run = calx_cmd(calx.copy(), root.copy(), words).env("CALX", calx.copy()).timeout((if a.target.is_empty() { RUN_SECONDS } else { EMULATED_SECONDS }) * 1000)
             if limit_child_jobs {
                 run = run.env("CALX_JOBS", "2")
             }
@@ -1363,7 +1369,7 @@ fn main() {
 
 // How many seconds a test's program may run before it's stopped.
 fn limit(t: Test) -> u64 {
-    return if t.simulator != none { SIMULATOR_SECONDS } else { RUN_SECONDS }
+    return if t.simulator != none { SIMULATOR_SECONDS } else if t.emulated { EMULATED_SECONDS } else { RUN_SECONDS }
 }
 
 // An iOS simulator the tests that need one run on (CLX-408): its UDID, for `xcrun simctl`, and

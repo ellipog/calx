@@ -341,4 +341,3 @@ fn main() {
     run(mut app, net, mut off, 300)
     println("{not here or app.server.is_open(app.sockets[app.sockets.len() - 1])} {not here or said(mut app).is_empty()}")    // out: true true
 }
-// opens: libcurl

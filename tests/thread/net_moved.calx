@@ -46,4 +46,3 @@ fn main() {
     }
     println(body(mut second))    // out: /b from main
 }
-// opens: libcurl

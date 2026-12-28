@@ -325,4 +325,3 @@ fn main() {
         err(e) => println("{e}"),    // out: not a valid URL
     }
 }
-// opens: libcurl

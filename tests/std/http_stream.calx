@@ -327,4 +327,3 @@ fn main() {
     let shown: SseError = SseError.Http(HttpError.Timeout)
     println("{shown}")    // out: timed out
 }
-// opens: libcurl

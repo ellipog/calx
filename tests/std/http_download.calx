@@ -161,4 +161,3 @@ fn main() {
 
     remove_dir_all(dir)!
 }
-// opens: libcurl

@@ -170,4 +170,3 @@ fn main() {
     println("{top.status} {top.reason}")    // out: 404 Not Found
     named.close()
 }
-// opens: libcurl

@@ -402,21 +402,17 @@ An imported library attribute named or aliased `target` takes precedence over `@
 
 `calx build --target armv7-linux` builds a program for Linux on ARMv7-A processors with NEON, as most phones and boards from 2011 to 2015 have (CLX-936). The program is linked statically with [musl](https://musl.libc.org), so it runs whatever C library the system has, and on kernels as old as Linux 3.0, which glibc no longer does.
 
-It takes a folder with musl and compiler-rt for the target, which `CALX_SYSROOT` names. Alpine Linux has both, and with Docker its package manager puts them in the folder `armv7`:
+It takes a folder with musl, compiler-rt and libcurl for the target, which `CALX_SYSROOT` names. [tools/sysroot/armv7.calx](https://github.com/ellipog/calx/blob/main/tools/sysroot/armv7.calx) makes one, on any system, from Alpine Linux's packages and curl's source:
 
 ```sh
-docker run --rm -v "$PWD/armv7:/out" alpine sh -c '
-  mkdir -p /out/etc/apk/keys &&
-  cp /usr/share/apk/keys/armv7/* /out/etc/apk/keys/ &&
-  cp /etc/apk/repositories /out/etc/apk/ &&
-  apk add --root /out --initdb --arch armv7 --no-scripts musl-dev linux-headers compiler-rt'
-CALX_SYSROOT=$PWD/armv7 calx build --release --target armv7-linux server.calx
+calx run tools/sysroot/armv7.calx -- armv7
+CALX_SYSROOT=armv7 calx build --release --target armv7-linux server.calx
 ```
 
 `usize` and pointers are 32 bits, and a program has 3 GiB of addresses at most. The standard library works as on other Linux systems, apart from what a static program can't do:
 
 - It opens no libraries, so `Library` and std.c's `CLibrary` fail, and `--lib`, `--staticlib`, `--cdylib` and `--plugin` are errors.
-- std.http's client, and with it `wss://` and `ws://` connections, uses the system's libcurl, so every request fails, saying there's no HTTP client. Servers work.
+- std.http's client and std.net's TLS client use the libcurl in `CALX_SYSROOT`, linked into the program. It has no HTTP/2, and trusts the certificates in `/etc/ssl/certs/ca-certificates.crt`, so without that file every `https://` request fails with `Tls` unless it has its own `trust`. Built with a folder that has no libcurl, a program has no HTTP client.
 - A [look at a thread](../std/stacks.md) that's inside one of musl's functions may show only that function.
 
 ### WebAssembly (`wasm32`)
@@ -525,7 +521,7 @@ Windows Defender scans every new executable the first time it starts, which cost
 | `CALX_CC` | The clang to use. Otherwise the one the installation carries in `toolchain/bin`, or else `clang` on `PATH` |
 | `CALX_HOME` | Where the runtime and the [standard library](modules.md#the-standard-library) are. Otherwise, the installation `calx` is in: the folder above its `bin`, which holds `runtime` and `std`. A compiler built from source that isn't in one uses the checkout it was built from |
 | `CALX_CACHE` | The object cache, which holds the git [packages](#packages) fetched too. Otherwise `%LOCALAPPDATA%\calx\cache` on Windows, `$XDG_CACHE_HOME/calx`, or else `~/.cache/calx` on Linux and `~/Library/Caches/calx` on macOS. On Windows it can be at any length: past 100 characters, calx names what's under it in the `\\?\` form, which Windows, clang and lld take past the usual 260 |
-| `CALX_SYSROOT` | The folder with musl and compiler-rt that builds for [`armv7-linux`](#32-bit-arm-linux-armv7-linux) use. Otherwise `toolchain/armv7-linux-musleabihf` in the installation |
+| `CALX_SYSROOT` | The folder with musl, compiler-rt and libcurl that builds for [`armv7-linux`](#32-bit-arm-linux-armv7-linux) use. Otherwise `toolchain/armv7-linux-musleabihf` in the installation |
 | `CALX_RUNNER` | A program that `calx run` starts another target's program with, given its path and then its arguments, such as QEMU's `qemu-arm`. Without it, `calx run` with another target is an error |
 | `CALX_CACHE_MB` | How many megabytes the cache keeps of compiled files, and of programs, however many files that is. Otherwise the limits below hold. For a CI job that builds more than they hold and keeps the cache for its next run. `calx clean --keep-mb N` trims it the same way without a build |
 | `CALX_CPU` | The [processor level](#processor-levels) a release build counts on when `--cpu` doesn't say, such as `x86-64-v2`. Otherwise x86-64-v3 on x86, the M1's on macOS and the iOS simulator, the A12's on iOS, and ARMv8.2 on Arm Linux and Windows |

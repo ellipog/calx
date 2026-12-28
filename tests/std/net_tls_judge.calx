@@ -149,4 +149,3 @@ fn main() {
     }
     gone.close()
 }
-// opens: libcurl
