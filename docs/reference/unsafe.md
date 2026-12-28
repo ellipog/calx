@@ -350,6 +350,102 @@ fn main() {
 - It's an ordinary struct otherwise. It isn't generic, and it has at least one field.
 - C's compiler leaves gaps so that each field is aligned, and what's in a gap is never set. Order the fields from the largest to the smallest, or name the gap as a field, such as `reserved: u32`, if the bytes are compared or sent somewhere.
 - A library's [header](embedding.md#structs) declares it, by its own name or the one given: `@repr(c, "app_config")`.
+- [`std.c`](../std/c.md#cs-types) has C's names for the types, such as `c.int` and `c.size_t`, for fields copied from a C header.
+
+A pointer field can have a null default, `null_ptr()`, and `uninit<T>()` from [`std.memory`](../std/memory.md) makes a struct for C to fill in. C's arrays are a pointer and a count, which `as_ptr()` and `len()` of a list or an array give. A pointer can go through [`cast`](#pointers), as here, where each struct in a chain starts with the same two fields:
+
+```calx
+@repr(c)
+struct Base {
+    kind: i32
+    next: *const Base
+}
+
+@repr(c)
+struct Point {
+    x: f32
+    y: f32
+}
+
+@repr(c)
+struct Outline {
+    kind: i32 = 1
+    next: *const Base = null_ptr()
+    points: *const Point = null_ptr()
+    count: u32 = 0
+}
+
+@repr(c)
+struct Name {
+    kind: i32 = 2
+    next: *const Base = null_ptr()
+    letters: [u8; 4]
+}
+
+fn main() {
+    let points = [Point { x: 0.0, y: 1.0 }, Point { x: 2.0, y: 3.0 }]
+    let name = Name { letters: [97, 98, 99, 0] }
+    unsafe {
+        let outline = Outline {
+            next: addr_of(name).cast<Base>(),
+            points: points.as_ptr(),
+            count: u32.wrap(points.len()),
+        }
+        println("{outline.next.read().kind} {outline.points.read_at(1).y}")    // out: 2 3.0
+    }
+}
+```
+
+### Unions
+
+`@repr(c_union)` makes a struct a C union: its fields all start at the same place, it's as large as the largest of them, and it's aligned as the most aligned one is. A struct that holds one is laid out around it as C lays it out.
+
+```calx
+@repr(c_union)
+struct Number {
+    whole: i64
+    part: f64
+}
+
+@repr(c)
+struct Value {
+    kind: u8
+    of: Number
+}
+
+fn text(v: Value) -> String {
+    unsafe {
+        return if v.kind == 0 { "{v.of.whole}" } else { "{v.of.part}" }
+    }
+}
+
+fn main() {
+    println(text(Value { kind: 0, of: Number { whole: 7 } }))    // out: 7
+    println(text(Value { kind: 1, of: Number { part: 0.5 } }))    // out: 0.5
+}
+```
+
+- A literal gives one field, and its fields have no defaults. What the other fields' bytes hold past that one isn't set.
+- Using a field needs `unsafe`, since nothing says which one the union holds. Reading another reads the same bytes as that field's type.
+- It can't be compared, shown, hashed or taken apart by a pattern, and neither can a struct that holds one, unless the struct [writes its own](comparing.md#writing-your-own).
+- Its name in C can be given: `@repr(c_union, "app_number")`.
+- The rest is as for an `@repr(c)` struct: the same field types, and C takes a pointer to it.
+
+```calx
+@repr(c_union)
+struct Number {
+    whole: i64
+    part: f64
+}
+
+extern "C" fn take(n: Number)    // error: `Number` isn't a C type; a C function takes integers, floats, `bool`, pointers and `extern "C" fn` types; pass a pointer to it
+
+fn main() {
+    let n = Number { whole: 1 }
+    println("{n.whole}")    // error: `whole` is a field of `Number`, a C union, which can hold another of its fields, so using it needs `unsafe`
+    unsafe { take(n) }
+}
+```
 
 ### Another name or other types
 

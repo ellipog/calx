@@ -180,7 +180,7 @@ CALX_CORE_H_LAYOUT(offsetof(core_config, size) == 0, "core_config.size is elsewh
 CALX_CORE_H_LAYOUT(offsetof(core_config, threads) == 4, "core_config.threads is elsewhere here");
 ```
 
-The last lines check the size, alignment and field offsets at compile time. A `#pragma pack` around the header can change the alignment even when the size and offsets stay the same. A field or a parameter named with a word of C's or C++'s, such as `class`, or with the name of a type or a constant in the header, has a `_` after it. A function named with a word of C++'s is there for C only. A program that opens the library while it runs may have been compiled with an older or a newer header, which no compiler can see: a first field with the struct's size, as here, is how the library can tell.
+A [union](unsafe.md#unions) is a `union` there. The last lines check the size, alignment and field offsets at compile time. A `#pragma pack` around the header can change the alignment even when the size and offsets stay the same. A field or a parameter named with a word of C's or C++'s, such as `class`, or with the name of a type or a constant in the header, has a `_` after it. A function named with a word of C++'s is there for C only. A program that opens the library while it runs may have been compiled with an older or a newer header, which no compiler can see: a first field with the struct's size, as here, is how the library can tell.
 
 ### Enums
 

@@ -36,7 +36,7 @@ fn main() {
 
 ## Declaring
 
-`struct Name { field: Type ... }` declares a struct, with one field per line (or separated by commas). A field can have a default, `y: f64 = 0.0`, which must be known while compiling: a constant, or an array, tuple or struct literal of constants, such as `at: Point = Point { x: 0, y: 0 }` or `tags: [str; 2] = ["a", "b"]`. A struct can't hold itself by value.
+`struct Name { field: Type ... }` declares a struct, with one field per line (or separated by commas). A field can have a default, `y: f64 = 0.0`, which must be known while compiling: a constant, or an array, tuple or struct literal of constants, such as `at: Point = Point { x: 0, y: 0 }` or `tags: [str; 2] = ["a", "b"]`. A pointer's can be [`null_ptr()`](unsafe.md#structs-c-reads). A struct can't hold itself by value.
 
 ## Building a value
 

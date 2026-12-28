@@ -1,9 +1,91 @@
 ---
 title: std.c
-description: Opening a C library while the program runs and finding its functions, as Python's ctypes.CDLL does, in programs and static libraries, on Windows, Linux, macOS and iOS.
+description: C's names for its types, C strings, and opening a C library while the program runs, as Python's ctypes does, on Windows, Linux, macOS and iOS.
 ---
 
 # `std.c`
+
+C's names for its types, [strings as C has them](#c-strings), and [C libraries opened while the program runs](#opening-a-library), as Python's `ctypes` has them.
+
+## C's types
+
+Aliases for declaring C functions and [`@repr(c)` structs](../reference/unsafe.md#structs-c-reads) as a C header does. Each is the Calx type beside it, so a `c.int` is an `i32`, with nothing to convert.
+
+```calx
+import std.c
+
+extern "C" fn strtoll(s: *const c.uchar, end: **c.uchar, base: c.int) -> c.longlong
+
+@repr(c)
+struct Sample {
+    id: c.uint
+    level: c.double
+    size: c.size_t
+}
+
+fn main() {
+    let digits: List<u8> = [52, 50, 0]
+    println("{unsafe { strtoll(digits.as_ptr(), null_ptr(), 10) }}")    // out: 42
+    println("{Sample { id: 1, level: 0.5, size: 8 }}")    // out: Sample { id: 1, level: 0.5, size: 8 }
+}
+```
+
+| Item | Is | In C |
+| --- | --- | --- |
+| `c.schar`, `c.uchar` | `i8`, `u8` | `signed char`, `unsigned char` |
+| `c.short`, `c.ushort` | `i16`, `u16` | `short`, `unsigned short` |
+| `c.int`, `c.uint` | `i32`, `u32` | `int`, `unsigned int` |
+| `c.longlong`, `c.ulonglong` | `i64`, `u64` | `long long`, `unsigned long long` |
+| `c.float`, `c.double` | `f32`, `f64` | `float`, `double` |
+| `c.size_t`, `c.uintptr_t` | `usize` | `size_t`, `uintptr_t` |
+| `c.ssize_t`, `c.ptrdiff_t`, `c.intptr_t` | `i64` | `ssize_t`, `ptrdiff_t`, `intptr_t`, except on `wasm32`, where C's are 32 bits |
+
+- **`char`** is `u8`, as Calx's own strings are bytes, so `const char*` is `*const u8`.
+- **`long`, `unsigned long` and `wchar_t`** have no names here. `long` is 32 bits on Windows and 64 on Linux and macOS, and `wchar_t` is 16 on Windows and 32 elsewhere, so a name for one would be a different type on each. Write the width the system has: `i32` or `i64`, and `u16` or `u32`.
+
+## C strings
+
+`CStr` is a text's bytes and the zero byte that ends them, which `const char*` points at. It owns its memory. `CStrs` is several, as the `const char* const*` that a command's arguments are.
+
+```calx
+import std.c.{CStr, CStrs}
+
+extern "C" fn strlen(s: *const u8) -> usize
+
+@repr(c)
+struct Device {
+    name: [u8; 8]
+}
+
+fn main() {
+    let title = CStr.new("héllo")!
+    println("{unsafe { strlen(title.as_ptr()) }} {title.text()!}")    // out: 6 héllo
+    println("{CStr.new("a\0b") == none}")    // out: true
+
+    let device = Device { name: [71, 80, 85, 0, 0, 0, 0, 0] }
+    println("{unsafe { CStr.read_at_most(device.name.as_ptr(), 8)!.text()! }}")    // out: GPU
+
+    let layers = CStrs.new(["first", "second"])!
+    println("{layers.len()} {unsafe { strlen(layers.as_ptr().read_at(1)) }}")    // out: 2 6
+}
+```
+
+| Item | Does |
+| --- | --- |
+| `CStr.new(text) -> CStr?` | A copy of `text` for C, or none if it has a zero byte in it, where C would take it to end |
+| `unsafe { CStr.read(p) } -> CStr?` | A copy of the text at `p`, up to its zero byte, or none if `p` is null |
+| `unsafe { CStr.read_at_most(p, size) } -> CStr?` | The same, reading no more than `size` bytes, for a `char name[256]` in a struct |
+| `s.len()`, `s.is_empty()` | How many bytes it has without the zero, as `strlen` counts them |
+| `unsafe { s.as_ptr() } -> *const u8` | Its first byte, for C |
+| `s.text() -> String?` | Its text, or none if it isn't UTF-8 |
+| `s.text_lossy() -> String` | Its text, with U+FFFD in place of what isn't UTF-8 |
+| `CStrs.new(texts) -> CStrs?` | Copies of a list of texts, or none if one has a zero byte in it |
+| `xs.len()`, `xs.is_empty()` | How many there are |
+| `unsafe { xs.as_ptr() } -> *const *const u8` | A pointer to the first of their pointers, which a null pointer ends |
+
+`as_ptr` points into the value, so keep the `CStr` in a variable for as long as C uses the pointer: `f(CStr.new("a")!.as_ptr())` is right only if `f` doesn't keep it.
+
+## Opening a library
 
 A C library opened while the program runs, a `.dll` on Windows, a `.so` on Linux and a `.dylib` on macOS, and the addresses of the functions it exports, which [`p.to_fn<F>()`](../reference/unsafe.md#c-function-values) turns into functions Calx calls, as Python's `ctypes.CDLL(path)` and `lib.name` do (CLX-477). It's for a library the program finds only when it runs, such as one it downloaded, or one that's on some systems and not others. A library known when the program builds is linked instead, with an [`extern "C"` block](../reference/unsafe.md#c-functions). A Calx library, which `calx build --lib` builds, is opened with [`Library.open`](../reference/libraries.md), which checks the types of what it finds.
 

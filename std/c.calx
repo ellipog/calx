@@ -7,7 +7,8 @@ import std.text.utf8.{decode_lossy}
 
 // C's types, as every system Calx builds for has them. `long`, `unsigned long` and `wchar_t` aren't
 // here: they're wider on Linux and macOS than on Windows, so code that named one would only check
-// on some systems.
+// on some systems. The three signed ones that hold a pointer's width are 64 bits, as they are
+// everywhere but on `wasm32`.
 pub type schar = i8
 pub type uchar = u8
 pub type short = i16

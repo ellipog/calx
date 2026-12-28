@@ -33,7 +33,7 @@ fn main() {
     let header = read_text(join(dir.copy(), "shapes.h"))! ?? String()
     var inside = false
     for line in header.lines() {
-        inside = inside or line.starts_with("struct app_")
+        inside = inside or line.starts_with("struct app_") or line.starts_with("union app_")
         if inside {
             println(line)
         }
@@ -42,6 +42,10 @@ fn main() {
     // out: struct app_point {
     // out:     float x;
     // out:     float y;
+    // out: };
+    // out: union app_extra {
+    // out:     int64_t whole;
+    // out:     app_point at;
     // out: };
     // out: struct app_item {
     // out:     uint8_t kind;
@@ -55,6 +59,7 @@ fn main() {
     // out:     uint8_t* ctx;
     // out:     bool last;
     // out:     int16_t class_;
+    // out:     app_extra extra;
     // out: };
 
     for (name, options) in [("c11", "-std=c11"), ("cxx", "-xc++")] {
@@ -71,9 +76,9 @@ fn main() {
         println(run(join(dir.copy(), exe), [], dir.copy()))
     }
     // out: c11:
-    // out: sum 1118 seen 7 changed 8 null -1 status 0
+    // out: sum 1218 seen 7 changed 8 null -1 status 0
     // out: cxx:
-    // out: sum 1118 seen 7 changed 8 null -1 status 0
+    // out: sum 1218 seen 7 changed 8 null -1 status 0
 
     // A host whose packing isn't the library's doesn't compile, rather than read the wrong bytes.
     let packed = run(clang.copy(), ["-fsyntax-only", "-std=c11", "-DPACKED", "host.c"], dir.copy())
@@ -100,6 +105,12 @@ pub struct Point {
     pub y: f32
 }
 
+@repr(c_union, "app_extra")
+struct Extra {
+    whole: i64
+    at: Point
+}
+
 /// One item, whose fields C sees in this order.
 @repr(c, "app_item")
 struct Item {
@@ -114,6 +125,7 @@ struct Item {
     ctx: *u8
     last: bool
     class: i16
+    extra: Extra
 }
 
 /// Adds up an item, tells its `seen`, and changes the one after it. Gives -1 for null.
@@ -123,7 +135,7 @@ fn item_sum(item: *const Item) -> i64 {
         return -1
     }
     let it = unsafe { item.read() }
-    var sum = i64.wrap(it.id) + i64(it.kind) + i64(it.class) + i64.saturate(it.weight)
+    var sum = i64.wrap(it.id) + i64(it.kind) + i64(it.class) + i64.saturate(it.weight) + unsafe { it.extra.whole }
     for p in it.corners {
         sum += i64.saturate(p.x + p.y)
     }
@@ -172,6 +184,7 @@ int main(void) {
     first.ctx = (uint8_t*)&kind;
     first.last = true;
     first.class_ = 10;
+    first.extra.whole = 100;
     long long sum = (long long)item_sum(&first);
     long long null = (long long)item_sum(NULL);
     int status = calx_shutdown();
