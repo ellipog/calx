@@ -714,7 +714,7 @@ pub fn hash_deps_parallel_for_store(dep_paths: List<String>, scan_embeds: bool) 
         dep_store_worker(mut job)
         return (job.ok, job.hashes, job.sizes, job.mtimes, job.embeds)
     }
-    let n_shards: usize = if n >= 128 { 8 } else { 4 }
+    let n_shards: usize = if n >= 256 { 12 } else if n >= 128 { 8 } else { 4 }
     var jobs: List<DepStoreJob> = []
     for s in 0usize..n_shards {
         let lo = (n * s) / n_shards
@@ -871,6 +871,16 @@ pub fn win_long_path(p: String) -> String {
 fn ensure_dir_all(dir_in: String) {
     let dir = win_long_path(dir_in)
     if dir.is_empty() or dir == "." { return }
+    if os() == "windows" {
+        if let ok(k32) = unsafe { CLibrary.open(String("kernel32.dll")) } {
+            let gfa = unsafe { k32.symbol(String("GetFileAttributesA")).to_fn<extern "C" fn(*const u8) -> u32>() }
+            let attrs = unsafe { gfa(dir.as_ptr()) }
+            unsafe { k32.close() }
+            if attrs != 0xFFFFFFFFu32 and (attrs & 0x10u32) != 0u32 {
+                return
+            }
+        }
+    }
     let start_i: usize = if dir.starts_with("\\\\?\\") { 7 } else { 1 }
     if start_i < dir.len() {
         for i in start_i..dir.len() {
@@ -3850,8 +3860,20 @@ fn ast_cache_file_path_raw(cdir: String, file_path: String, content_hash: u64) -
     return win_long_path(path.join(cdir, "ast_{p_hex}_{c_hex}.bin"))
 }
 
+fn ast_cache_enabled() -> bool {
+    // Parallel scratch-arena parsing of 701 Calcite files takes ~242ms vs ~277ms to read/decode
+    // 688 cached AST files and +3,100ms to prime them on cold cache. Keep Level 2 AST disk cache
+    // opt-in via CALXC_AST_CACHE=1 while Level 1 artifact cache handles <7ms warm hits.
+    if let v = variable("CALXC_AST_CACHE") {
+        if v == "1" or v == "true" or v == "TRUE" or v == "yes" {
+            return cache_enabled()
+        }
+    }
+    return false
+}
+
 pub fn load_cached_ast(file_path: String, content_hash: u64) -> (bool, AstPool) {
-    if not cache_enabled() {
+    if not ast_cache_enabled() {
         return (false, new_pool(file_path.copy()))
     }
     let cache_p = ast_cache_file_path_raw(resolve_cache_dir_raw(), file_path.copy(), content_hash)
@@ -3881,7 +3903,7 @@ pub fn load_cached_ast(file_path: String, content_hash: u64) -> (bool, AstPool) 
 }
 
 pub fn save_cached_ast(file_path: String, content_hash: u64, sub_pool: AstPool) {
-    if not cache_enabled() { return }
+    if not ast_cache_enabled() { return }
     let cache_p = ast_cache_file_path_raw(cache_dir(), file_path, content_hash)
     let bytes = encode_ast_pool(sub_pool, content_hash)
     match write(cache_p, bytes) {
