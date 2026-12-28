@@ -4568,7 +4568,7 @@ fn check_extern_fns(pool: AstPool, t: CheckTables, c: mut Checker) {
                 emit(mut c, fd.line, 1, "`{p.type_name}` isn't a C type; a C function takes integers, floats, `bool`, pointers and `extern \"C\" fn` types{help_p}")
             }
         }
-        if not is_valid_c_ffi_type(pool, t, c, fd.ret_type.copy()) {
+        if not fd.ret_type.contains("!") and not is_valid_c_ffi_type(pool, t, c, fd.ret_type.copy()) {
             let help_r = c_type_help(pool, t, c, fd.ret_type.copy())
             emit(mut c, fd.line, 1, "`{fd.ret_type}` isn't a C type; a C function returns integers, floats, `bool`, pointers and `extern \"C\" fn` types{help_r}")
         }
@@ -5366,12 +5366,12 @@ fn check_fn_decls_and_build_kind(pool: AstPool, t: CheckTables, c: mut Checker, 
                 let pec = fd.params[pi_ec].copy()
                 if pec.is_mut or pec.is_own {
                     emit(mut c, fd.line, 1, "parameter `{pec.name}` of an `@export_c` function can't be `mut` or `own`")
-                } else if not pec.type_name.is_empty() and not is_valid_c_ffi_type(pool, t, c, pec.type_name.copy()) {
+                } else if fd.type_params.len() == 0 and not pec.type_name.is_empty() and not is_valid_c_ffi_type(pool, t, c, pec.type_name.copy()) {
                     let help_p = c_type_help(pool, t, c, pec.type_name.copy())
                     emit(mut c, fd.line, 1, "`{pec.type_name}` isn't a C type; an `@export_c` function takes integers, floats, `bool`, pointers and `extern \"C\" fn` types{help_p}")
                 }
             }
-            if not is_fall and not ok_t.is_empty() and ok_t != "void" and ok_t != "()" and not is_valid_c_ffi_type(pool, t, c, ok_t.copy()) {
+            if not is_fall and fd.type_params.len() == 0 and not ok_t.is_empty() and ok_t != "void" and ok_t != "()" and not is_valid_c_ffi_type(pool, t, c, ok_t.copy()) {
                 let help_r = c_type_help(pool, t, c, ok_t.copy())
                 emit(mut c, fd.line, 1, "`{ok_t}` isn't a C type; an `@export_c` function returns integers, floats, `bool`, pointers and `extern \"C\" fn` types{help_r}")
             }
