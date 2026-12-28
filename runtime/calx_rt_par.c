@@ -1389,7 +1389,8 @@ static int overflow_in_inline(uintptr_t pc, void* context) {
 #else
     void* frames[64];
     int n = cx_trace_capture(frames, 64), i = 0;
-    while (i < n && (uintptr_t)frames[i] != pc) i++;
+    /* calx_armv7.c's walk gives it as a call's return address, a byte on. */
+    while (i < n && (uintptr_t)frames[i] != pc && (uintptr_t)frames[i] != pc + 1) i++;
     for (i++; i < n; i++) {
         uintptr_t call = (uintptr_t)frames[i] - 1;
         if (cx_trace_calx_pc(call)) return 1;

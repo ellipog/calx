@@ -150,6 +150,10 @@ fn runs_elsewhere(t: Test) -> bool {
     if not t.errors.is_empty() or not t.libs.is_empty() or not t.needs.is_empty() or not t.kind.is_empty() {
         return false
     }
+    // An emulator gives the program a name of its own, which its usage says.
+    if t.stderr.any(|line| line.starts_with("Usage: ")) {
+        return false
+    }
     if t.source.contains("\n// opens: ") or t.source.contains("\n// usize: 64") {
         return false
     }
