@@ -123,7 +123,8 @@ struct Entry {
 }
 
 /// C strings as a `const char* const*`, such as a command's arguments: a pointer to each, then a
-/// null pointer.
+/// null pointer. It can't be copied, as a copy's pointers would be to the first one's strings.
+@handle
 pub struct CStrs {
     strings: List<CStr>
     entries: List<Entry>
@@ -131,6 +132,12 @@ pub struct CStrs {
 
 // What the entries point at is the strings' own.
 unsafe impl Send for CStrs {}
+
+impl Equal for CStrs {
+    fn eq(self, other: Self) -> bool {
+        return self.strings == other.strings
+    }
+}
 
 impl CStrs {
     /// Copies of `texts` for C, or none if there's a zero byte in one of them.

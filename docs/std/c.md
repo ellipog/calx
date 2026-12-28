@@ -83,7 +83,7 @@ fn main() {
 | `xs.len()`, `xs.is_empty()` | How many there are |
 | `unsafe { xs.as_ptr() } -> *const *const u8` | A pointer to the first of their pointers, which a null pointer ends |
 
-`as_ptr` points into the value, so keep the `CStr` in a variable for as long as C uses the pointer: `f(CStr.new("a")!.as_ptr())` is right only if `f` doesn't keep it.
+`as_ptr` points into the value, so keep the `CStr` in a variable for as long as C uses the pointer: `f(CStr.new("a")!.as_ptr())` is right only if `f` doesn't keep it. A `CStrs` can be moved but not copied, since its pointers are to its own strings.
 
 ## Opening a library
 

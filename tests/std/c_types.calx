@@ -60,4 +60,5 @@ fn main() {
         println("{strlen(p.read())} {strlen(p.read_at(1))} {strlen(p.read_at(2))} {p.read_at(3).is_null()}")    // out: 8 0 9 true
     }
     println("{CStrs.new(["a", "b\0"]) == none} {unsafe { CStrs.new([])!.as_ptr().read().is_null() }}")    // out: true true
+    println("{CStrs.new(["a", "b"]) == CStrs.new(["a", "b"])} {CStrs.new(["a"]) == CStrs.new(["b"])}")    // out: true false
 }
