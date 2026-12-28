@@ -93,6 +93,8 @@ struct CheckTables {
     priv_type_names: Set<String>
     priv_field_struct_names: Set<String>
     has_struct_enum_clash: bool
+    has_c_unions: bool
+    has_mod_aliases: bool
     has_user_attr_defs: bool
     user_attr_fn_idxs: List<usize>
     imp_mpaths: List<String>
@@ -787,6 +789,17 @@ fn has_attr(attrs: List<AttrUse>, name: String) -> bool {
     return false
 }
 
+// What `@repr` makes of a struct: 1 for `@repr(c)`, 2 for `@repr(c_union)` and 0 for neither.
+fn c_repr_kind(attrs: List<AttrUse>) -> i32 {
+    for i in 0usize..attrs.len() {
+        if attrs[i].name == "repr" and attrs[i].args.len() > 0 {
+            if attrs[i].args[0] == "c" { return 1 }
+            if attrs[i].args[0] == "c_union" { return 2 }
+        }
+    }
+    return 0
+}
+
 fn count_attr(attrs: List<AttrUse>, name: String) -> i32 {
     var n: i32 = 0
     for i in 0usize..attrs.len() {
@@ -987,6 +1000,12 @@ fn elem_type_compat(pool: AstPool, t: CheckTables, c: Checker, te_raw: String, v
 }
 
 fn resolve_alias(pool: AstPool, t: CheckTables, c: Checker, raw: own String, depth: i32) -> String {
+    if t.has_mod_aliases and raw.contains(".") and raw.byte_at(0) != b'(' and raw.byte_at(0) != b'[' and not raw.contains("<") {
+        if let idx = t.alias_map.get(module_item_key(t, c, trim_s(raw.copy()))) {
+            let ta = pool.type_alias_decls[idx].copy()
+            if ta.type_params.len() == 0 and depth <= 16 { return resolve_alias(pool, t, c, ta.rhs.copy(), depth + 1) }
+        }
+    }
     if t.alias_map.len() == 0 {
         if raw.is_empty() { return raw }
         let b0 = raw.byte_at(0)
@@ -1060,6 +1079,10 @@ fn is_aliased_import_fast(t: CheckTables, name: String) -> bool {
 }
 
 fn lookup_struct_idx_base(t: CheckTables, c: Checker, base: String) -> i32 {
+    if base.contains(".") {
+        if let idx = t.struct_map.get(module_item_key(t, c, base)) { return i32.wrap(idx) }
+        return -1
+    }
     if not is_aliased_import_fast(t, base) {
         if let idx = t.struct_unqual_map.get(base) {
             if idx >= 0 { return idx }
@@ -1090,6 +1113,24 @@ fn lookup_struct_idx(t: CheckTables, c: Checker, name: String) -> i32 {
     }
     let base = trim_s(name[0..lt].copy())
     return lookup_struct_idx_base(t, c, base)
+}
+
+// `Type` of `vk.Type`, in the module `vk` stands for here, or an empty text for any other name.
+fn module_item_key(t: CheckTables, c: Checker, name: String) -> String {
+    if let dot = name.find(".") {
+        if let m = t.mod_imports.find("{c.cur_mod}::{name[0..dot]}") { return "{m}::{name[dot + 1..name.len()]}" }
+    }
+    return String()
+}
+
+// Whether an argument is `null_ptr()`, which takes its type from the parameter.
+fn has_null_ptr_arg(pool: AstPool, e: Expr) -> bool {
+    for ai in 0usize..e.args.len() {
+        if e.args[ai] < 0 { continue }
+        let ae = __calxc_borrow_expr(pool.exprs, usize.wrap(e.args[ai]))
+        if match ae.kind { Call => ae.text == "null_ptr", _ => false } { return true }
+    }
+    return false
 }
 
 fn lookup_enum_idx_base(t: CheckTables, c: Checker, base: String) -> i32 {
@@ -2660,7 +2701,8 @@ fn check_type_expr_ex(pool: AstPool, t: CheckTables, c: mut Checker, raw: String
                                 emit(mut c, line, col, "a parameter can't be `()`")
                             } else if is_ext_ft {
                                 if not is_valid_c_ffi_type(pool, t, c, fp.copy()) {
-                                    emit(mut c, line, col, "`{fp}` isn't a C type; a C function takes numbers, `bool`, raw pointers, `extern \"C\" fn(...)`, or `@repr(C)` structs")
+                                    let help_p = c_type_help(pool, t, c, fp.copy())
+                                    emit(mut c, line, col, "`{fp}` isn't a C type; a C function takes integers, floats, `bool`, pointers and `extern \"C\" fn` types{help_p}")
                                 }
                             } else if not is_uns_ft and fp.starts_with("*") {
                                 emit(mut c, line, col, "a pointer can only be the type of a variable, a field of a struct, or a parameter or return type of an `unsafe` or C function")
@@ -2671,7 +2713,8 @@ fn check_type_expr_ex(pool: AstPool, t: CheckTables, c: mut Checker, raw: String
                     if is_ext_ft and tail_fn.starts_with("->") {
                         let r_ft = trim_s(tail_fn[2..tail_fn.len()].copy())
                         if not r_ft.is_empty() and r_ft != "()" and r_ft != "void" and not is_valid_c_ffi_type(pool, t, c, r_ft.copy()) {
-                            emit(mut c, line, col, "`{r_ft}` isn't a C type; a C function takes numbers, `bool`, raw pointers, `extern \"C\" fn(...)`, or `@repr(C)` structs")
+                            let help_r = c_type_help(pool, t, c, r_ft.copy())
+                            emit(mut c, line, col, "`{r_ft}` isn't a C type; a C function takes integers, floats, `bool`, pointers and `extern \"C\" fn` types{help_r}")
                         }
                     }
                 }
@@ -3154,7 +3197,11 @@ fn check_enums(pool: AstPool, t: CheckTables, c: mut Checker) {
         var repr_ty = ed.repr_type.copy()
         for ai in 0usize..ed.attrs.len() {
             let au = ed.attrs[ai].copy()
-            if au.name == "repr" {
+            if au.name == "repr" and (au.args.len() != 1 or not is_int_type(trim_s(au.args[0].copy()))) and not (au.args.len() == 1 and au.args[0].starts_with("\"")) {
+                let mk_e = decl_mod_key(ed.mod_name, ed.mod_path)
+                check_c_repr(mut c, mk_e, ed.name.copy(), ed.line, ed.attrs, ed.type_params.len() > 0, ed.repr_type.copy(), true)
+                break
+            } else if au.name == "repr" {
                 if ed.has_payload {
                     emit(mut c, ed.line, 1, "only an enum without data can have `@repr`")
                 } else if au.args.len() != 1 {
@@ -3316,7 +3363,7 @@ fn is_const_field_default(pool: AstPool, t: CheckTables, c: Checker, eid: i32, d
                 }
                 return true
             }
-            return false
+            return nm == "null_ptr" and e.args.len() == 0
         },
         MethodCall => {
             let mn = e.text.copy()
@@ -3864,6 +3911,10 @@ fn check_struct_nfa(pool: AstPool, t: CheckTables, c: mut Checker, i: usize, saf
                 }
             }
         }
+        if has_attr(sd.attrs, String("repr")) {
+            check_c_repr(mut c, smk_a.copy(), sd.name.copy(), sd.line, sd.attrs, sd.type_params.len() > 0, String(), false)
+            if c_repr_kind(sd.attrs) != 0 { check_c_repr_fields(pool, t, mut c, sd, smk_a.copy()) }
+        }
         check_target_attr_on_item(pool, t, mut c, smk_a, sd.attrs, sd.line, false)
     }
     if is_root {
@@ -4055,17 +4106,247 @@ fn check_non_fn_attrs(pool: AstPool, t: CheckTables, c: mut Checker, skip_struct
     }
 }
 
+// Whether C has the type: integers, floats, `bool`, C functions' addresses, and pointers to them or
+// to `@repr(c)` structs.
 fn is_valid_c_ffi_type(pool: AstPool, t: CheckTables, c: Checker, raw: String) -> bool {
     let s = resolve_alias(pool, t, c, raw.copy(), 0)
     if s.is_empty() or s == "__any" or s == "void" or s == "()" or s == "never" { return true }
     if is_int_type(s.copy()) or is_float_type(s.copy()) or s == "bool" { return true }
-    if s.starts_with("*") or s.starts_with("extern ") or s.starts_with("fn(") { return true }
-    if s.ends_with("?") { return false }
-    let base = strip_generic_base(s.copy())
-    if base == "String" or base == "str" or base == "List" or base == "Map" or base == "Set" or base == "Box" or base == "Shared" or base == "Deque" {
+    if s.starts_with("extern ") or s.starts_with("unsafe extern ") { return true }
+    if s.starts_with("*") {
+        let to = c_pointee(s)
+        return is_c_struct_type(pool, t, c, to.copy()) or is_valid_c_ffi_type(pool, t, c, to)
+    }
+    return false
+}
+
+fn c_pointee(s: String) -> String {
+    if s.starts_with("*const ") { return trim_s(s[7..s.len()].copy()) }
+    return trim_s(s[1..s.len()].copy())
+}
+
+fn is_c_struct_type(pool: AstPool, t: CheckTables, c: Checker, raw: String) -> bool {
+    let idx = lookup_struct_idx(t, c, resolve_alias(pool, t, c, raw.copy(), 0))
+    return idx >= 0 and c_repr_kind(__calxc_borrow_struct(pool.structs, usize.wrap(idx)).attrs) != 0
+}
+
+// What a field of an `@repr(c)` struct can be: a C type, another such struct, or an array of either.
+fn is_c_field_type(pool: AstPool, t: CheckTables, c: Checker, raw: String) -> bool {
+    let s = resolve_alias(pool, t, c, raw.copy(), 0)
+    if s.starts_with("[") and s.ends_with("]") {
+        let parts = split_top(s[1..s.len() - 1].copy(), b';')
+        return parts.len() == 2 and trim_s(parts[1].copy()) != "0" and is_c_field_type(pool, t, c, trim_s(parts[0].copy()))
+    }
+    return is_c_struct_type(pool, t, c, s.copy()) or is_valid_c_ffi_type(pool, t, c, s)
+}
+
+// What an error adds about a type C hasn't got: a struct can be made one it has.
+fn c_type_help(pool: AstPool, t: CheckTables, c: Checker, raw: String) -> String {
+    let s = resolve_alias(pool, t, c, raw.copy(), 0)
+    if is_c_struct_type(pool, t, c, s.copy()) { return String("; pass a pointer to it") }
+    let base = if s.starts_with("*") { c_pointee(s) } else { s }
+    if lookup_struct_idx(t, c, base) >= 0 { return String("; a pointer to a struct marked `@repr(c)` is one") }
+    return String()
+}
+
+// Whether a value of the type holds a C union, which can't be compared or shown, since which of its
+// fields it holds isn't known.
+fn holds_c_union(pool: AstPool, t: CheckTables, c: Checker, raw: String, depth: i32) -> bool {
+    if not t.has_c_unions or depth > 8 { return false }
+    let s = resolve_alias(pool, t, c, raw.copy(), 0)
+    if s.starts_with("*") or s.starts_with("extern ") { return false }
+    var names: List<String> = []
+    collect_all_type_names(s, mut names)
+    for i in 0usize..names.len() {
+        let idx = lookup_struct_idx(t, c, names[i].copy())
+        if idx < 0 { continue }
+        let sd = __calxc_borrow_struct(pool.structs, usize.wrap(idx))
+        if c_repr_kind(sd.attrs) == 2 { return true }
+        for fi in 0usize..sd.fields.len() {
+            if holds_c_union(pool, t, c, sd.fields[fi].type_name.copy(), depth + 1) { return true }
+        }
+    }
+    return false
+}
+
+fn c_name_word(n: String) -> String {
+    if is_c_keyword(n.copy()) or n == "inline" or n == "restrict" or n == "bool" or n == "true" or n == "false" or n == "main" or n == "asm" or n == "typeof" or n == "unix" or n == "linux" or n == "i386" {
+        return String(" is a word of C's, so C")
+    }
+    let c_more: List<String> = [String("_Bool"), String("_Complex"), String("_Imaginary"), String("_Alignas"), String("_Alignof"), String("_Atomic"), String("_Generic"), String("_Noreturn"), String("_Static_assert"), String("_Thread_local")]
+    if list_has_str(c_more, n.copy()) { return String(" is a word of C's, so C") }
+    let cpp = split_top(String("alignas,alignof,and,and_eq,bitand,bitor,catch,char8_t,char16_t,char32_t,class,co_await,co_return,co_yield,compl,concept,const_cast,consteval,constexpr,constinit,decltype,delete,dynamic_cast,explicit,export,friend,mutable,namespace,new,noexcept,not,not_eq,nullptr,operator,or,or_eq,private,protected,public,reinterpret_cast,requires,static_assert,static_cast,template,this,thread_local,throw,try,typeid,typename,using,virtual,xor,xor_eq"), b',')
+    if list_has_str(cpp, n.copy()) { return String(" is a word of C++'s, so C++") }
+    let types = split_top(String("size_t,ptrdiff_t,wchar_t,max_align_t,nullptr_t,NULL,offsetof,intptr_t,uintptr_t,intmax_t,uintmax_t"), b',')
+    if list_has_str(types, n.copy()) or is_c_limit(n.copy()) { return String(" is in C's own headers, so C") }
+    if n.ends_with("_t") {
+        var m = n[0..n.len() - 2].copy()
+        if m.starts_with("u") { m = m[1..m.len()].copy() }
+        if m.starts_with("int") {
+            m = m[3..m.len()].copy()
+            if m.starts_with("_least") { m = m[6..m.len()].copy() } else if m.starts_with("_fast") { m = m[5..m.len()].copy() }
+            if m == "8" or m == "16" or m == "32" or m == "64" { return String(" is in C's own headers, so C") }
+        }
+    }
+    return String()
+}
+
+// `INT32_MAX`, `UINT_LEAST8_MAX`, `SIZE_MAX`: the limits `stdint.h` defines.
+fn is_c_limit(n: String) -> bool {
+    if n == "SIZE_MAX" or n == "PTRDIFF_MIN" or n == "PTRDIFF_MAX" or n == "WCHAR_MIN" or n == "WCHAR_MAX" or n == "WINT_MIN" or n == "WINT_MAX" or n == "SIG_ATOMIC_MIN" or n == "SIG_ATOMIC_MAX" {
+        return true
+    }
+    if not (n.starts_with("INT") or n.starts_with("UINT")) { return false }
+    var m = if n.starts_with("U") { n[4..n.len()].copy() } else { n[3..n.len()].copy() }
+    if n.starts_with("U") {
+        if not m.ends_with("_MAX") { return false }
+    } else if not (m.ends_with("_MAX") or m.ends_with("_MIN")) {
         return false
     }
-    return true
+    m = m[0..m.len() - 4].copy()
+    if m == "PTR" or m == "MAX" { return true }
+    if m.starts_with("_LEAST") { m = m[6..m.len()].copy() } else if m.starts_with("_FAST") { m = m[5..m.len()].copy() }
+    return m == "8" or m == "16" or m == "32" or m == "64"
+}
+
+// `@repr(c)`, `@repr(c, "replay_packet")` or `@repr(c_union)`, with what's wrong with it.
+fn check_c_repr(c: mut Checker, mk: String, name: String, line: i64, attrs: List<AttrUse>, generic: bool, enum_repr: String, is_enum: bool) {
+    let ln = find_attr_line_c(c, mk.copy(), line, String("repr"), 1)
+    let what = if is_enum { String("enum") } else { String("struct") }
+    let art = if is_enum { String("an") } else { String("a") }
+    if count_attr(attrs, String("repr")) > 1 {
+        let ln2 = find_attr_line_c(c, mk, line, String("repr"), 2)
+        emit(mut c, ln2, 1, "`@repr` is already on `{name}`")
+    }
+    for ai in 0usize..attrs.len() {
+        if attrs[ai].name != "repr" { continue }
+        let rargs = attrs[ai].args.copy()
+        if is_enum and rargs.len() > 0 and rargs[0] == "c_union" {
+            emit(mut c, ln, 1, "`@repr(c_union)` is for a struct, whose fields then share their bytes as a C union's do")
+            return
+        }
+        let (cname, quoted) = if rargs.len() == 2 { unquote_str_arg(rargs[1].copy()) } else { (name.copy(), true) }
+        if rargs.len() == 0 or rargs.len() > 2 or not quoted or (rargs[0] != "c" and rargs[0] != "c_union") {
+            emit(mut c, ln, 1, "`@repr` takes `c`, and then the {what}'s name in C if it isn't its own, such as `@repr(c)` or `@repr(c, \"app_config\")`")
+            return
+        }
+        if generic {
+            let why = if is_enum { "an `@repr(c)` enum can't be generic, since C has one set of numbers for it" } else { "an `@repr(c)` struct can't be generic, since C has one layout for it" }
+            emit(mut c, ln, 1, String(why))
+            return
+        }
+        if is_enum and enum_repr.is_empty() {
+            emit(mut c, ln, 1, "an `@repr(c)` enum needs a representation, so that C and Calx agree on its width, such as `enum {name}: u32`")
+            return
+        }
+        let at = if rargs.len() == 2 { ln } else { line }
+        let low = cname.to_lower_root()
+        if not is_valid_c_ident(cname.copy()) {
+            emit(mut c, at, 1, "`{cname}` isn't a name C can call {art} {what}: it's letters, digits and `_`, and doesn't start with a digit")
+        } else if cname.starts_with("cx_") or cname.starts_with("calx_") or (is_enum and (low.starts_with("cx_") or low.starts_with("calx_") or cname.starts_with("Calx") or cname.starts_with("Cx"))) {
+            emit(mut c, at, 1, "names that start with `cx_` or `calx_` are the runtime's, so {art} {what} can't be `{cname}` in C")
+        } else {
+            let word = c_name_word(cname.copy())
+            if not word.is_empty() { emit(mut c, at, 1, "`{cname}`{word} can't call {art} {what} by it") }
+        }
+        return
+    }
+}
+
+// An `@repr(c)` struct has a field, as C's must, and C has the types of all of them.
+fn check_c_repr_fields(pool: AstPool, t: CheckTables, c: mut Checker, sd: StructDecl, mk: String) {
+    let is_union = c_repr_kind(sd.attrs) == 2
+    if sd.fields.len() == 0 {
+        emit(mut c, sd.line, 1, "an `@repr(c)` struct needs a field, since C has no empty structs")
+    }
+    if sd.type_params.len() > 0 { return }
+    let saved = c.cur_mod.copy()
+    c.cur_mod = mk.copy()
+    for fi in 0usize..sd.fields.len() {
+        let fld = sd.fields[fi].copy()
+        if fld.type_name.starts_with("[") and trim_s(fld.type_name[1..fld.type_name.len()].copy()).starts_with("*") {
+            let pln = find_field_line_c(c, mk.copy(), sd.line, fld.name.copy())
+            emit(mut c, pln, 1, "a pointer can only be the type of a variable, a field of a struct, or a parameter or return type of an `unsafe` or C function")
+            continue
+        }
+        let has_default = is_union and (fld.default_expr >= 0 or not fld.default_text.is_empty())
+        let known = is_c_field_type(pool, t, c, fld.type_name.copy())
+        if not has_default and known { continue }
+        let fln = find_field_line_c(c, mk.copy(), sd.line, fld.name.copy())
+        if has_default {
+            emit(mut c, fln, 1, "a union's field can't have a default, since a union holds one field at a time")
+        }
+        if known { continue }
+        let ft = resolve_alias(pool, t, c, fld.type_name.copy(), 0)
+        var help = String()
+        let ei = lookup_enum_idx(t, c, ft.copy())
+        if ei >= 0 and not __calxc_borrow_enum(pool.enums, usize.wrap(ei)).has_payload {
+            help = ". C could put a number in it that no variant has, so hold the number, and use `{ft}.try_from` to read it"
+        } else if lookup_struct_idx(t, c, ft.copy()) >= 0 {
+            help = "; mark `{ft}` `@repr(c)` too"
+        }
+        emit(mut c, fln, 1, "C has no `{fld.type_name}`, so a field of an `@repr(c)` struct can't be one: it's an integer, a float, a `bool`, a pointer, an `extern \"C\" fn`, another `@repr(c)` struct or an array of one of those{help}")
+    }
+    c.cur_mod = saved
+}
+
+// `; 2]; 3]` of `[[f32; 2]; 3]`.
+fn array_lengths(s: String) -> String {
+    if let at = s.find(";") { return s[at..s.len()].copy() }
+    return String()
+}
+
+// Whether numbers written without a type, or an array of them, can be the type asked for.
+fn num_lit_fits(pool: AstPool, t: CheckTables, c: Checker, eid: i32, want_raw: String, depth: i32) -> bool {
+    if eid < 0 or depth > 16 { return false }
+    let e = __calxc_borrow_expr(pool.exprs, usize.wrap(eid))
+    let want = resolve_alias(pool, t, c, want_raw.copy(), 0)
+    match e.kind {
+        IntLit => return e.type_arg.is_empty() and is_int_type(want),
+        FloatLit => return e.type_arg.is_empty() and is_float_type(want),
+        Unary => return e.text == "-" and num_lit_fits(pool, t, c, e.lhs, want, depth + 1),
+        ListLit => {
+            if not (want.starts_with("[") and want.ends_with("]")) { return false }
+            let el = trim_s(split_top(want[1..want.len() - 1].copy(), b';')[0].copy())
+            if e.lhs >= 0 and e.rhs >= 0 { return num_lit_fits(pool, t, c, e.lhs, el, depth + 1) }
+            for ai in 0usize..e.args.len() {
+                if not num_lit_fits(pool, t, c, e.args[ai], el.copy(), depth + 1) { return false }
+            }
+            return e.args.len() > 0
+        },
+        _ => return false,
+    }
+}
+
+// The C union field a place goes through, such as `value.f` in `n.value.f.x`, and the union's name.
+fn union_field_of_place(pool: AstPool, t: CheckTables, c: Checker, eid: i32) -> (String, String) {
+    var at = eid
+    while at >= 0 {
+        let e = __calxc_borrow_expr(pool.exprs, usize.wrap(at))
+        if match e.kind { Field => true, _ => false } and e.lhs >= 0 {
+            let idx = lookup_struct_idx(t, c, resolve_alias(pool, t, c, infer_place_type(pool, t, c, e.lhs, 0), 0))
+            if idx >= 0 {
+                let sd = __calxc_borrow_struct(pool.structs, usize.wrap(idx))
+                if c_repr_kind(sd.attrs) == 2 { return (e.text.copy(), sd.name.copy()) }
+            }
+        } else if not match e.kind { Index => true, _ => false } {
+            break
+        }
+        at = e.lhs
+    }
+    return (String(), String())
+}
+
+// An array type with its elements' aliases followed and its length as a number.
+fn norm_array_type(pool: AstPool, t: CheckTables, c: Checker, raw: String) -> String {
+    let s = resolve_alias(pool, t, c, raw.copy(), 0)
+    if not (s.starts_with("[") and s.ends_with("]")) { return s }
+    let parts = split_top(s[1..s.len() - 1].copy(), b';')
+    if parts.len() != 2 { return s }
+    let el = norm_array_type(pool, t, c, trim_s(parts[0].copy()))
+    var n = trim_s(parts[1].copy())
+    if let v = t.const_u64_vals.get(n.copy()) { n = "{v}" }
+    return "[{el}; {n}]"
 }
 
 fn check_extern_fns(pool: AstPool, t: CheckTables, c: mut Checker) {
@@ -4283,11 +4564,13 @@ fn check_extern_fns(pool: AstPool, t: CheckTables, c: mut Checker) {
                 emit(mut c, fd.line, 1, "`extern` parameter `{p.name}` can't be `mut` or `own`")
             }
             if not is_valid_c_ffi_type(pool, t, c, p.type_name.copy()) {
-                emit(mut c, fd.line, 1, "`{p.type_name}` isn't a C type")
+                let help_p = c_type_help(pool, t, c, p.type_name.copy())
+                emit(mut c, fd.line, 1, "`{p.type_name}` isn't a C type; a C function takes integers, floats, `bool`, pointers and `extern \"C\" fn` types{help_p}")
             }
         }
         if not is_valid_c_ffi_type(pool, t, c, fd.ret_type.copy()) {
-            emit(mut c, fd.line, 1, "`{fd.ret_type}` isn't a C type")
+            let help_r = c_type_help(pool, t, c, fd.ret_type.copy())
+            emit(mut c, fd.line, 1, "`{fd.ret_type}` isn't a C type; a C function returns integers, floats, `bool`, pointers and `extern \"C\" fn` types{help_r}")
         }
     }
 }
@@ -4704,6 +4987,10 @@ fn check_fn_decls_and_build_kind(pool: AstPool, t: CheckTables, c: mut Checker, 
                     }
                 }
             }
+            if has_attr(fd.attrs, String("repr")) {
+                let ln_f = find_attr_line_c(c, fmk_r.copy(), fd.line, String("repr"), 1)
+                emit(mut c, ln_f, 1, "`@repr(c)` is for a struct, one that C is given a pointer to, or an enum, whose numbers C is given")
+            }
             if has_attr(fd.attrs, String("handle")) {
                 let ln_f = find_attr_line_c(c, fmk_r.copy(), fd.line, String("handle"), 1)
                 emit(mut c, ln_f, 1, "`@handle` is for a struct, one that stands for something of the system's")
@@ -5080,11 +5367,13 @@ fn check_fn_decls_and_build_kind(pool: AstPool, t: CheckTables, c: mut Checker, 
                 if pec.is_mut or pec.is_own {
                     emit(mut c, fd.line, 1, "parameter `{pec.name}` of an `@export_c` function can't be `mut` or `own`")
                 } else if not pec.type_name.is_empty() and not is_valid_c_ffi_type(pool, t, c, pec.type_name.copy()) {
-                    emit(mut c, fd.line, 1, "`{pec.type_name}` isn't a C type; an `@export_c` function takes numbers, `bool`, raw pointers, `extern \"C\" fn(...)`, or `@repr(C)` structs")
+                    let help_p = c_type_help(pool, t, c, pec.type_name.copy())
+                    emit(mut c, fd.line, 1, "`{pec.type_name}` isn't a C type; an `@export_c` function takes integers, floats, `bool`, pointers and `extern \"C\" fn` types{help_p}")
                 }
             }
             if not is_fall and not ok_t.is_empty() and ok_t != "void" and ok_t != "()" and not is_valid_c_ffi_type(pool, t, c, ok_t.copy()) {
-                emit(mut c, fd.line, 1, "`{ok_t}` isn't a C type; an `@export_c` function takes numbers, `bool`, raw pointers, `extern \"C\" fn(...)`, or `@repr(C)` structs")
+                let help_r = c_type_help(pool, t, c, ok_t.copy())
+                emit(mut c, fd.line, 1, "`{ok_t}` isn't a C type; an `@export_c` function returns integers, floats, `bool`, pointers and `extern \"C\" fn` types{help_r}")
             }
             var ec_sym = fd.name.copy()
             var ec_sym_bad = false
@@ -7635,6 +7924,9 @@ fn check_stmt_node(pool: AstPool, t: CheckTables, c: mut Checker, sid: i32, s: S
                     if has_attr(lsd.attrs, String("handle")) {
                         emit(mut c, s.line, s.col, "`{lsd.name}` has a `drop`, which runs on the whole value, so it can't be taken apart")
                     }
+                    if t.has_c_unions and c_repr_kind(lsd.attrs) == 2 {
+                        emit(mut c, s.line, s.col, "`{lsd.name}` is a C union, which holds one field at a time, so a pattern can't take it apart; read the field it holds in `unsafe`")
+                    }
                     let lsd_mod = decl_mod_key(lsd.mod_name, lsd.mod_path)
                     if not lsd_mod.is_empty() and not c.cur_mod.is_empty() and lsd_mod != c.cur_mod and not (lsd_mod.starts_with("std.") and c.cur_mod.starts_with("std.")) {
                         var has_any_priv = false
@@ -7707,6 +7999,15 @@ fn check_stmt_node(pool: AstPool, t: CheckTables, c: mut Checker, sid: i32, s: S
             if s.target >= 0 {
                 let te = __calxc_borrow_expr(pool.exprs, usize.wrap(s.target))
                 is_discard = match te.kind { Ident => te.text == "_", _ => false }
+                if t.has_c_unions and not is_discard {
+                    let (uf, un) = union_field_of_place(pool, t, c, s.target)
+                    if not uf.is_empty() {
+                        if c.unsafe_depth == 0 {
+                            emit(mut c, s.line, s.col, "`{uf}` is a field of `{un}`, a C union, which can hold another of its fields, so using it needs `unsafe`")
+                        }
+                        c.unsafe_used = true
+                    }
+                }
                 if is_discard {
                     if c.cur_fn_is_root and (vty == "void" or vty == "()") {
                         emit(mut c, s.line, s.col, "there's no value here to discard")
@@ -9935,6 +10236,9 @@ fn check_expr_node(pool: AstPool, t: CheckTables, c: mut Checker, e: Expr, handl
                         let dl = if lt == "__int" or lt == "__uint" { String("i32") } else { lt.copy() }
                         let dr = if rt == "__int" or rt == "__uint" { String("i32") } else { rt.copy() }
                         emit(mut c, e.line, e.col, "expected `{dl}`, found `{dr}`")
+                    } else if t.has_c_unions and not t.trait_impls.contains("Equal::{lt}") and holds_c_union(pool, t, c, lt.copy(), 0) {
+                        let op_e = match bop { Eq => String("=="), _ => String("!=") }
+                        emit(mut c, e.line, e.col, "values of type `{lt}` can't be compared with `{op_e}`, since which field a C union holds isn't known")
                     } else if lt == "Library" or rt == "Library" {
                         emit(mut c, e.line, e.col, "a library is a handle to code the program loaded, so two libraries can't be compared with `==`")
                     } else if lt.starts_with("fn(") or lt.starts_with("unsafe fn(") or rt.starts_with("fn(") or rt.starts_with("unsafe fn(") {
@@ -10300,7 +10604,14 @@ fn check_expr_node(pool: AstPool, t: CheckTables, c: mut Checker, e: Expr, handl
             return s_any(t)
         },
         Call => return check_expr_call(pool, t, mut c, e, handles_result),
-        MethodCall => return check_expr_method_call(pool, t, mut c, e, handles_result),
+        MethodCall => {
+            if not has_null_ptr_arg(pool, e) { return check_expr_method_call(pool, t, mut c, e, handles_result) }
+            let prev_itl_mc = c.in_typed_let
+            c.in_typed_let = true
+            let mc_ty = check_expr_method_call(pool, t, mut c, e, handles_result)
+            c.in_typed_let = prev_itl_mc
+            return mc_ty
+        },
         Field => {
             if c.cur_fn_is_root and not e.type_arg.is_empty() {
                 emit(mut c, e.line, e.col, "generic arguments after a name with a `.` are for calling a method")
@@ -10396,6 +10707,13 @@ fn check_expr_node(pool: AstPool, t: CheckTables, c: mut Checker, e: Expr, handl
                                 if not sd_mod.is_empty() and not c.cur_mod.is_empty() and sd_mod != c.cur_mod and not (sd_mod.starts_with("std.") and c.cur_mod.starts_with("std.")) {
                                     emit(mut c, e.line, e.col, "field `{e.text}` of `{sd.name}` is private to `{sd_mod}`")
                                 }
+                            }
+                            if t.has_c_unions and c_repr_kind(sd.attrs) == 2 {
+                                if c.unsafe_depth == 0 {
+                                    emit(mut c, e.line, e.col, "`{e.text}` is a field of `{sd.name}`, a C union, which can hold another of its fields, so using it needs `unsafe`")
+                                    return s_any(t)
+                                }
+                                c.unsafe_used = true
                             }
                             if sd.type_params.len() == 0 {
                                 let fty_r = intern_common_type(t, sd.fields[fi].type_name)
@@ -10856,6 +11174,10 @@ fn check_expr_node(pool: AstPool, t: CheckTables, c: mut Checker, e: Expr, handl
                 let si_sl = lookup_struct_idx(t, c, strip_generic_base(e.text.copy()))
                 if si_sl >= 0 {
                     let sd_sl = __calxc_borrow_struct(pool.structs, usize.wrap(si_sl))
+                    let sl_union = t.has_c_unions and c_repr_kind(sd_sl.attrs) == 2
+                    if sl_union and e.field_names.len() != 1 {
+                        emit(mut c, e.line, e.col, "`{sd_sl.name}` is a C union, which holds one field at a time, so give it one")
+                    }
                     for fi_sl in 0usize..sd_sl.fields.len() {
                         let fld_sl = sd_sl.fields[fi_sl].copy()
                         var found_f = false
@@ -10863,8 +11185,8 @@ fn check_expr_node(pool: AstPool, t: CheckTables, c: mut Checker, e: Expr, handl
                             if e.field_names[ai_sl] == fld_sl.name {
                                 found_f = true
                                 if ai_sl < arg_tys_sl.len() {
-                                    let f_exp = resolve_alias(pool, t, c, fld_sl.type_name.copy(), 0)
-                                    let f_got = resolve_alias(pool, t, c, arg_tys_sl[ai_sl].copy(), 0)
+                                    let f_exp = norm_array_type(pool, t, c, fld_sl.type_name.copy())
+                                    let f_got = norm_array_type(pool, t, c, arg_tys_sl[ai_sl].copy())
                                     if f_exp.starts_with("List<") and f_got.starts_with("[") and f_got.ends_with("]") {
                                         let fe_ga = generic_type_args(f_exp.copy())
                                         let fg_p = split_top(f_got[1..f_got.len() - 1].copy(), b';')
@@ -10876,45 +11198,7 @@ fn check_expr_node(pool: AstPool, t: CheckTables, c: mut Checker, e: Expr, handl
                                             }
                                         }
                                     } else if f_exp.starts_with("[") and f_exp.ends_with("]") and f_got.starts_with("[") and f_got.ends_with("]") and f_exp != f_got and sd_sl.lengths.len() == 0 {
-                                        var arr_lit_int_ok = false
-                                        let fe_ap = split_top(f_exp[1..f_exp.len() - 1].copy(), b';')
-                                        let fg_ap = split_top(f_got[1..f_got.len() - 1].copy(), b';')
-                                        if fe_ap.len() == 2 and fg_ap.len() == 2 and trim_s(fe_ap[1].copy()) == trim_s(fg_ap[1].copy()) {
-                                            let fe_ae = resolve_alias(pool, t, c, fe_ap[0].copy(), 0)
-                                            let fg_ae = resolve_alias(pool, t, c, fg_ap[0].copy(), 0)
-                                            if (fg_ae == "i32" or fg_ae == "__int") and is_int_type(fe_ae.copy()) and ai_sl < e.args.len() {
-                                                let fae = __calxc_borrow_expr(pool.exprs, usize.wrap(e.args[ai_sl]))
-                                                if match fae.kind { ListLit => true, _ => false } {
-                                                    var all_untyped_int = false
-                                                    if fae.lhs >= 0 and fae.rhs >= 0 {
-                                                        let rep_e = __calxc_borrow_expr(pool.exprs, usize.wrap(fae.lhs))
-                                                        all_untyped_int = match rep_e.kind {
-                                                            IntLit => rep_e.type_arg.is_empty(),
-                                                            Unary => if rep_e.text == "-" and rep_e.lhs >= 0 {
-                                                                let sub_r = __calxc_borrow_expr(pool.exprs, usize.wrap(rep_e.lhs))
-                                                                match sub_r.kind { IntLit => sub_r.type_arg.is_empty(), _ => false }
-                                                            } else { false },
-                                                            _ => false,
-                                                        }
-                                                    } else if fae.args.len() > 0 {
-                                                        all_untyped_int = true
-                                                        for ei_sl in 0usize..fae.args.len() {
-                                                            let elem_e = __calxc_borrow_expr(pool.exprs, usize.wrap(fae.args[ei_sl]))
-                                                            let is_ui = match elem_e.kind {
-                                                                IntLit => elem_e.type_arg.is_empty(),
-                                                                Unary => if elem_e.text == "-" and elem_e.lhs >= 0 {
-                                                                    let sub_e = __calxc_borrow_expr(pool.exprs, usize.wrap(elem_e.lhs))
-                                                                    match sub_e.kind { IntLit => sub_e.type_arg.is_empty(), _ => false }
-                                                                } else { false },
-                                                                _ => false,
-                                                            }
-                                                            if not is_ui { all_untyped_int = false; break }
-                                                        }
-                                                    }
-                                                    arr_lit_int_ok = all_untyped_int
-                                                }
-                                            }
-                                        }
+                                        let arr_lit_int_ok = ai_sl < e.args.len() and num_lit_fits(pool, t, c, e.args[ai_sl], f_exp, 0) and array_lengths(f_exp) == array_lengths(f_got)
                                         if not arr_lit_int_ok {
                                             emit(mut c, e.line, e.col, "expected `{f_exp}`, found `{f_got}`")
                                         }
@@ -10923,7 +11207,7 @@ fn check_expr_node(pool: AstPool, t: CheckTables, c: mut Checker, e: Expr, handl
                                 break
                             }
                         }
-                        if not found_f and fld_sl.default_expr < 0 and fld_sl.default_text.is_empty() {
+                        if not found_f and not sl_union and fld_sl.default_expr < 0 and fld_sl.default_text.is_empty() {
                             let sl_mod_m = decl_mod_key(sd_sl.mod_name, sd_sl.mod_path)
                             let is_foreign_priv_f = not fld_sl.is_pub and not sl_mod_m.is_empty() and not c.cur_mod.is_empty() and sl_mod_m != c.cur_mod
                             if not is_foreign_priv_f {
@@ -11648,6 +11932,17 @@ fn is_known_list_method(m: String) -> bool {
 fn check_expr_call(pool: AstPool, t: CheckTables, c: mut Checker, e: Expr, handles_result: bool) -> String {
     let clen = e.text.len()
     let cb0: u8 = if clen > 0 { e.text.byte_at(0) } else { 0u8 }
+    if t.has_c_unions and cb0 >= b'A' and cb0 <= b'Z' {
+        let ui = lookup_struct_idx(t, c, resolve_alias(pool, t, c, e.text.copy(), 0))
+        if ui >= 0 {
+            let ud = __calxc_borrow_struct(pool.structs, usize.wrap(ui))
+            if c_repr_kind(ud.attrs) == 2 {
+                let first = if ud.fields.len() > 0 { ud.fields[0].name.copy() } else { String("field") }
+                emit(mut c, e.line, e.col, "`{ud.name}` is a C union, which holds one field at a time; give it one, as in `{ud.name} \{ {first}: value \}`")
+                return s_any(t)
+            }
+        }
+    }
     if cb0 == b'_' {
         if e.text == "__interp" {
             let saved_interp_len = c.active_interp_paths.len()
@@ -11658,6 +11953,8 @@ fn check_expr_call(pool: AstPool, t: CheckTables, c: mut Checker, e: Expr, handl
                     let at_r = resolve_alias(pool, t, c, aty.copy(), 0)
                     if at_r.starts_with("*") or at_r.starts_with("dyn ") {
                         emit(mut c, e.line, e.col, "`{at_r}` can't be shown in a string")
+                    } else if t.has_c_unions and not t.trait_impls.contains("Display::{at_r}") and holds_c_union(pool, t, c, at_r.copy(), 0) {
+                        emit(mut c, e.line, e.col, "`{at_r}` can't be shown in a string, since which field a C union holds isn't known")
                     } else if at_r.starts_with("fn(") or at_r.starts_with("unsafe fn(") {
                         emit(mut c, e.line, e.col, "a function isn't compared, shown, hashed or ordered")
                     } else if c.has_type_params and c.cur_type_params.contains(at_r.copy()) {
@@ -15800,6 +16097,7 @@ fn build_symbol_tables(pool: AstPool, t: mut CheckTables, c: Checker) {
                 break
             }
         }
+        if sd.attrs.len() > 0 and c_repr_kind(sd.attrs) == 2 { t.has_c_unions = true }
         t.struct_map.insert("{mk}::{sd.name}", i)
         if let prev = t.struct_unqual_map.get(sd.name) {
             if prev >= 0 {
@@ -15851,6 +16149,7 @@ fn build_symbol_tables(pool: AstPool, t: mut CheckTables, c: Checker) {
                 last_pm = ta_mod.copy()
             }
         }
+        if ta_mod != c.root_mod { t.has_mod_aliases = true }
         t.alias_names.insert(ta_name.copy())
         if ta_name.len() > 0 {
             let ab0 = ta_name.byte_at(0)
@@ -16823,6 +17122,8 @@ fn make_empty_check_tables() -> CheckTables {
         priv_type_names: Set<String>(),
         priv_field_struct_names: Set<String>(),
         has_struct_enum_clash: false,
+        has_c_unions: false,
+        has_mod_aliases: false,
         has_user_attr_defs: false,
         user_attr_fn_idxs: [],
         imp_mpaths: [],
