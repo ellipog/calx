@@ -7,6 +7,8 @@ import std.fs.{is_file, make_dir_all, read_text, remove_dir_all, remove_file, te
 
 extern "C" {
     fn rename(old_p: *const u8, new_p: *const u8) -> i32
+    fn cx_clock_unix_ms() -> i64
+    fn cx_crypto_random(p: *u8, n: usize)
 }
 import std.path
 import std.process.{Command}
@@ -113,24 +115,77 @@ fn attr_cache_dir() -> String {
     return path.join(cd, String("attr_runners"))
 }
 
+fn attr_find_std_dir(self_exe: String, base_dir: String) -> String {
+    if let cs = variable("CALX_STD") {
+        if not cs.is_empty() {
+            if is_file(path.join(cs.copy(), String("math.calx"))) or is_file(path.join(cs.copy(), String("meta.calx"))) {
+                return cs
+            }
+        }
+    }
+    if is_file(String("std/math.calx")) { return String("std") }
+    if is_file(String("../std/math.calx")) { return String("../std") }
+    if is_file(String("../../std/math.calx")) { return String("../../std") }
+    if let ch = variable("CALX_HOME") {
+        if not ch.is_empty() {
+            let cand = path.join(ch, String("std"))
+            if is_file(path.join(cand.copy(), String("math.calx"))) { return cand }
+        }
+    }
+    var probe = base_dir.copy()
+    for _ in 0..8 {
+        let cand = path.join(probe.copy(), String("std"))
+        if is_file(path.join(cand.copy(), String("math.calx"))) { return cand }
+        if let parent = path.parent_dir(probe.copy()) {
+            if parent == probe or parent.is_empty() { break }
+            probe = parent
+        } else {
+            break
+        }
+    }
+    if not self_exe.is_empty() {
+        var eprobe = path.parent_dir(self_exe) ?? String()
+        for _ in 0..6 {
+            if eprobe.is_empty() { break }
+            let cand = path.join(eprobe.copy(), String("std"))
+            if is_file(path.join(cand.copy(), String("math.calx"))) { return cand }
+            if let parent = path.parent_dir(eprobe.copy()) {
+                if parent == eprobe or parent.is_empty() { break }
+                eprobe = parent
+            } else {
+                break
+            }
+        }
+    }
+    return String()
+}
+
 fn attr_compute_runner_cache_key(pool: AstPool, self_exe: String, base_dir: String, target_wasm: bool, used_attr_mods: Set<String>, src: String) -> (bool, String) {
     var h: u64 = 14695981039346656037u64
-    h = attr_fnv64_bytes(h, String("attr_run_v1"))
+    h = attr_fnv64_bytes(h, String("attr_run_v2"))
     h = attr_fnv64_bytes(h, self_exe.copy())
     h = attr_fnv64_bytes(h, default_compiler_sig())
+    let calx_std_env = variable("CALX_STD") ?? String()
+    let calx_home_env = variable("CALX_HOME") ?? String()
+    h = attr_fnv64_bytes(h, calx_std_env)
+    h = attr_fnv64_bytes(h, calx_home_env)
     if target_wasm { h = (h ^ 1u64) * 1099511628211u64 }
     h = attr_fnv64_bytes(h, src)
-    // Collect transitive closure of non-std modules imported by `used_attr_mods` and hash their sources
+    let std_dir = attr_find_std_dir(self_exe.copy(), base_dir.copy())
+    h = attr_fnv64_bytes(h, std_dir.copy())
+    // Collect transitive closure of ALL modules (both user & std.*) imported by `used_attr_mods` and hash their sources
     var mods = Set<String>()
     var q: List<String> = []
     for m in used_attr_mods {
         if m.is_empty() { return (false, String()) }
-        if not m.starts_with("std.") and m != "std" {
-            if not mods.contains(m) {
-                mods.insert(m.copy())
-                q.push(m.copy())
-            }
+        if not mods.contains(m) {
+            mods.insert(m.copy())
+            q.push(m.copy())
         }
+    }
+    if not mods.contains("std.meta") {
+        mods.insert(String("std.meta"))
+        q.push(String("std.meta"))
     }
     var qi: usize = 0
     while qi < q.len() {
@@ -141,7 +196,6 @@ fn attr_compute_runner_cache_key(pool: AstPool, self_exe: String, base_dir: Stri
             if plen == 0 { continue }
             let mp = if pool.imports[ii].mod_path.is_empty() { __calxc_borrow_str_val(pool.module_name) } else { __calxc_borrow_str_val(pool.imports[ii].mod_path) }
             if mp != cur { continue }
-            if pool.imports[ii].path[0] == "std" { continue }
             var dst = String()
             for pi in 0usize..plen {
                 if pi > 0 { dst.push('.') }
@@ -165,16 +219,36 @@ fn attr_compute_runner_cache_key(pool: AstPool, self_exe: String, base_dir: Stri
     }
     for mi in 0usize..q.len() {
         let m = __calxc_borrow_str_val(q[mi])
-        let rel = m.replace(".", "/")
-        let c1 = path.join(base_dir.copy(), "{rel}.calx")
+        if m == "std" { continue }
         var fpath = String()
-        if is_file(c1.copy()) {
-            fpath = c1
+        if m.starts_with("std.") {
+            if std_dir.is_empty() {
+                // Cannot hash stdlib attribute sources without locating `std/` -> disable runner cache safely
+                return (false, String())
+            }
+            let sub_rel = m[4..m.len()].replace(".", "/")
+            let s1 = path.join(std_dir.copy(), "{sub_rel}.calx")
+            if is_file(s1.copy()) {
+                fpath = s1
+            } else {
+                let s2 = path.join(std_dir.copy(), "{sub_rel}/mod.calx")
+                if is_file(s2.copy()) { fpath = s2 }
+            }
+            if fpath.is_empty() {
+                if used_attr_mods.contains(m) { return (false, String()) }
+                continue
+            }
         } else {
-            let c2 = path.join(base_dir.copy(), "{rel}/mod.calx")
-            if is_file(c2.copy()) { fpath = c2 }
+            let rel = m.replace(".", "/")
+            let c1 = path.join(base_dir.copy(), "{rel}.calx")
+            if is_file(c1.copy()) {
+                fpath = c1
+            } else {
+                let c2 = path.join(base_dir.copy(), "{rel}/mod.calx")
+                if is_file(c2.copy()) { fpath = c2 }
+            }
+            if fpath.is_empty() { return (false, String()) }
         }
-        if fpath.is_empty() { return (false, String()) }
         match read_text(fpath) {
             ok(some(txt)) => {
                 h = attr_fnv64_bytes(h, m)
@@ -186,20 +260,32 @@ fn attr_compute_runner_cache_key(pool: AstPool, self_exe: String, base_dir: Stri
     return (true, attr_hex64(h))
 }
 
+fn attr_remove_exe_and_pdb(exe_path: String, is_win: bool) {
+    if exe_path.is_empty() { return }
+    match remove_file(exe_path.copy()) { ok => {}, err(_) => {} }
+    if is_win and exe_path.ends_with(".exe") {
+        match remove_file("{exe_path[0..exe_path.len() - 4]}.pdb") { ok => {}, err(_) => {} }
+    }
+}
+
+fn attr_cleanup_tmp(runner_dat: String, cleanup_dir: String, runner_path: String, exe_path: String, cleanup_exe: bool, is_win: bool, tmp_mod_files: List<String>) {
+    if not runner_dat.is_empty() { match remove_file(runner_dat) { ok => {}, err(_) => {} } }
+    if not cleanup_dir.is_empty() {
+        match remove_dir_all(cleanup_dir) { ok => {}, err(_) => {} }
+    } else if not runner_path.is_empty() {
+        match remove_file(runner_path) { ok => {}, err(_) => {} }
+    }
+    if cleanup_exe {
+        attr_remove_exe_and_pdb(exe_path, is_win)
+    }
+    for ti in 0usize..tmp_mod_files.len() {
+        match remove_file(tmp_mod_files[ti].copy()) { ok => {}, err(_) => {} }
+    }
+}
+
 fn hash_path_hex(s: String) -> String {
-    var h: u64 = 2166136261u64
-    for i in 0usize..s.len() {
-        h = ((h ^ u64(s.byte_at(i))) & 0x0FFFFFFFu64) * 31u64 + u64(s.byte_at(i))
-    }
-    let digits = "0123456789abcdef"
-    var out: List<u8> = []
-    var sh: u64 = 28
-    for _ in 0usize..8 {
-        let nib = usize.wrap((h >> sh) & 15u64)
-        out.push(digits.byte_at(nib))
-        if sh >= 4 { sh -= 4 }
-    }
-    return String.from_utf8(out) ?? String("00000000")
+    let h = attr_fnv64_bytes(14695981039346656037u64, s)
+    return attr_hex64(h)
 }
 
 fn is_ident_byte(c: u8) -> bool {
@@ -2765,8 +2851,15 @@ pub fn expand_attributes(pool: AstPool, file_path: String, base_dir: String) -> 
     let exe_ext = if is_win { ".exe" } else { "" }
     let t_uid = unsafe { Instant.now() }
     let uid_ns = t_uid.nanos_since(t0)
+    let unix_ms = unsafe { cx_clock_unix_ms() }
+    var rnd_bytes: List<u8> = [0u8; 8]
+    unsafe { cx_crypto_random(rnd_bytes.as_mut_ptr(), 8) }
     let cli_sig = args().join("|")
-    let phash = hash_path_hex("{file_path}|{cli_sig}|{uid_ns}")
+    var ph_acc = attr_fnv64_bytes(14695981039346656037u64, "{file_path}|{cli_sig}|{uid_ns}|{unix_ms}|{src.len()}|{compact_blob.len()}")
+    for ri in 0usize..8 {
+        ph_acc = (ph_acc ^ u64(rnd_bytes[ri])) * 1099511628211u64
+    }
+    let phash = attr_hex64(ph_acc)
     let runner_fname = "calxc_{phash}___calxc_attr_run.calx"
     let runner_exe_fname = "calxc_{phash}___calxc_attr_run{exe_ext}"
     var cached_exe = String()
@@ -2867,11 +2960,13 @@ pub fn expand_attributes(pool: AstPool, file_path: String, base_dir: String) -> 
                     match write(dat_c2.copy(), compact_blob.to_bytes()) {
                         ok => { runner_dat = dat_c2 },
                         err(e) => {
+                            attr_cleanup_tmp(String(), cleanup_dir, runner_path, runner_exe, cleanup_exe, is_win, tmp_mod_files)
                             diags.push(Diag { file: file_path.copy(), line: 1, col: 1, msg: "cannot write attribute data: {e}" })
                             return (gen_mods, gen_codes, diags)
                         },
                     }
                 } else {
+                    attr_cleanup_tmp(String(), cleanup_dir, runner_path, runner_exe, cleanup_exe, is_win, tmp_mod_files)
                     diags.push(Diag { file: file_path.copy(), line: 1, col: 1, msg: String("cannot write attribute data") })
                     return (gen_mods, gen_codes, diags)
                 }
@@ -2886,21 +2981,7 @@ pub fn expand_attributes(pool: AstPool, file_path: String, base_dir: String) -> 
         let build_ok = match Command.new(self_exe.copy()).arg("build").arg("-O0").arg("--no-line").arg(runner_path.copy()).arg("-o").arg(build_target.copy()).env("CALXC_PROFILE", "0").env("CALXC_NO_CACHE", "1").output() {
             ok(bo) => {
                 if not bo.status.success() {
-                    if not runner_dat.is_empty() { match remove_file(runner_dat) { ok => {}, err(_) => {} } }
-                    if not cleanup_dir.is_empty() {
-                        match remove_dir_all(cleanup_dir) { ok => {}, err(_) => {} }
-                    } else {
-                        match remove_file(runner_path) { ok => {}, err(_) => {} }
-                        if cleanup_exe {
-                            match remove_file(build_target.copy()) { ok => {}, err(_) => {} }
-                            if is_win and build_target.ends_with(".exe") {
-                                match remove_file("{build_target[0..build_target.len() - 4]}.pdb") { ok => {}, err(_) => {} }
-                            }
-                        }
-                    }
-                    for ti in 0usize..tmp_mod_files.len() {
-                        match remove_file(tmp_mod_files[ti].copy()) { ok => {}, err(_) => {} }
-                    }
+                    attr_cleanup_tmp(runner_dat, cleanup_dir, runner_path, build_target, true, is_win, tmp_mod_files)
                     let err_txt = trim_s(bo.error_text())
                     let std_txt = trim_s(bo.text())
                     let detail = if not err_txt.is_empty() and not std_txt.is_empty() {
@@ -2920,16 +3001,7 @@ pub fn expand_attributes(pool: AstPool, file_path: String, base_dir: String) -> 
                 true
             },
             err(e) => {
-                if not runner_dat.is_empty() { match remove_file(runner_dat) { ok => {}, err(_) => {} } }
-                if not cleanup_dir.is_empty() {
-                    match remove_dir_all(cleanup_dir) { ok => {}, err(_) => {} }
-                } else {
-                    match remove_file(runner_path) { ok => {}, err(_) => {} }
-                    if cleanup_exe { match remove_file(build_target) { ok => {}, err(_) => {} } }
-                }
-                for ti in 0usize..tmp_mod_files.len() {
-                    match remove_file(tmp_mod_files[ti].copy()) { ok => {}, err(_) => {} }
-                }
+                attr_cleanup_tmp(runner_dat, cleanup_dir, runner_path, build_target, true, is_win, tmp_mod_files)
                 diags.push(Diag { file: file_path.copy(), line: 1, col: 1, msg: "cannot run attribute expander: {e}" })
                 return (gen_mods, gen_codes, diags)
             },
@@ -2938,15 +3010,20 @@ pub fn expand_attributes(pool: AstPool, file_path: String, base_dir: String) -> 
         if not cached_exe.is_empty() {
             // Atomically publish the compiled runner to the shared cache path so concurrent
             // compilations of the same file (e.g. `check` + `check --json`) never collide.
-            let ren_rc = unsafe { rename(build_target.as_ptr(), cached_exe.as_ptr()) }
+            // Construct fresh owned NUL-terminated Strings for C `rename()`.
+            var old_ren = String()
+            old_ren.push_str(build_target)
+            var new_ren = String()
+            new_ren.push_str(cached_exe)
+            let ren_rc = unsafe { rename(old_ren.as_ptr(), new_ren.as_ptr()) }
             if ren_rc == 0 {
-                exec_exe = cached_exe.copy()
-                cleanup_exe = false
-            } else if is_file(cached_exe.copy()) {
-                match remove_file(build_target.copy()) { ok => {}, err(_) => {} }
                 if is_win and build_target.ends_with(".exe") {
                     match remove_file("{build_target[0..build_target.len() - 4]}.pdb") { ok => {}, err(_) => {} }
                 }
+                exec_exe = cached_exe.copy()
+                cleanup_exe = false
+            } else if is_file(cached_exe.copy()) {
+                attr_remove_exe_and_pdb(build_target, is_win)
                 exec_exe = cached_exe.copy()
                 cleanup_exe = false
             } else {
@@ -2962,21 +3039,7 @@ pub fn expand_attributes(pool: AstPool, file_path: String, base_dir: String) -> 
     if use_compact { exec_cmd = exec_cmd.arg(runner_dat.copy()) }
     let out_txt = match exec_cmd.output() {
         ok(o) => {
-            if not runner_dat.is_empty() { match remove_file(runner_dat) { ok => {}, err(_) => {} } }
-            if not cleanup_dir.is_empty() {
-                match remove_dir_all(cleanup_dir) { ok => {}, err(_) => {} }
-            } else if not runner_path.is_empty() {
-                match remove_file(runner_path) { ok => {}, err(_) => {} }
-            }
-            if cleanup_exe and not exec_exe.is_empty() {
-                match remove_file(exec_exe.copy()) { ok => {}, err(_) => {} }
-                if is_win and exec_exe.ends_with(".exe") {
-                    match remove_file("{exec_exe[0..exec_exe.len() - 4]}.pdb") { ok => {}, err(_) => {} }
-                }
-            }
-            for ti in 0usize..tmp_mod_files.len() {
-                match remove_file(tmp_mod_files[ti].copy()) { ok => {}, err(_) => {} }
-            }
+            attr_cleanup_tmp(runner_dat, cleanup_dir, runner_path, exec_exe, cleanup_exe, is_win, tmp_mod_files)
             if not o.status.success() {
                 let err_txt = trim_s(o.error_text())
                 let raw_std = o.text()
@@ -3029,18 +3092,7 @@ pub fn expand_attributes(pool: AstPool, file_path: String, base_dir: String) -> 
             o.text()
         },
         err(e) => {
-            if not runner_dat.is_empty() { match remove_file(runner_dat) { ok => {}, err(_) => {} } }
-            if not cleanup_dir.is_empty() {
-                match remove_dir_all(cleanup_dir) { ok => {}, err(_) => {} }
-            } else if not runner_path.is_empty() {
-                match remove_file(runner_path) { ok => {}, err(_) => {} }
-            }
-            if cleanup_exe and not exec_exe.is_empty() {
-                match remove_file(exec_exe) { ok => {}, err(_) => {} }
-            }
-            for ti in 0usize..tmp_mod_files.len() {
-                match remove_file(tmp_mod_files[ti].copy()) { ok => {}, err(_) => {} }
-            }
+            attr_cleanup_tmp(runner_dat, cleanup_dir, runner_path, exec_exe, cleanup_exe, is_win, tmp_mod_files)
             diags.push(Diag { file: file_path.copy(), line: 1, col: 1, msg: "cannot run attribute expander: {e}" })
             return (gen_mods, gen_codes, diags)
         },

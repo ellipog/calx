@@ -858,7 +858,7 @@ fn expect_int(p: mut Parser) -> usize {
     return t
 }
 
-fn parse_int_literal_into(src: String, start: usize, len: usize, e: mut Expr) {
+fn parse_int_literal_into(src: String, start: usize, len: usize, e: mut Expr) -> bool {
     let end = start + len
     var i = start
     var base: i64 = 10
@@ -883,27 +883,34 @@ fn parse_int_literal_into(src: String, start: usize, len: usize, e: mut Expr) {
     }
     var pk: i32 = 0
     var is_u = false
+    var suffix_ok = true
     if i < end {
         let slen = end - i
         let s0 = src.byte_at(i)
-        if slen == 5 and s0 == b'u' and src.byte_at(i + 1) == b's' { pk = 10; is_u = true }
-        else if slen == 5 and s0 == b'i' and src.byte_at(i + 1) == b's' { pk = 5 }
+        if slen == 5 and s0 == b'u' and src.byte_at(i + 1) == b's' and src.byte_at(i + 2) == b'i' and src.byte_at(i + 3) == b'z' and src.byte_at(i + 4) == b'e' { pk = 10; is_u = true }
+        else if slen == 5 and s0 == b'i' and src.byte_at(i + 1) == b's' and src.byte_at(i + 2) == b'i' and src.byte_at(i + 3) == b'z' and src.byte_at(i + 4) == b'e' { pk = 5 }
         else if slen == 3 and s0 == b'u' {
             let s1 = src.byte_at(i + 1)
-            if s1 == b'6' { pk = 9; is_u = true }
-            else if s1 == b'3' { pk = 8; is_u = true }
-            else if s1 == b'1' { pk = 7; is_u = true }
+            let s2 = src.byte_at(i + 2)
+            if s1 == b'6' and s2 == b'4' { pk = 9; is_u = true }
+            else if s1 == b'3' and s2 == b'2' { pk = 8; is_u = true }
+            else if s1 == b'1' and s2 == b'6' { pk = 7; is_u = true }
+            else { suffix_ok = false }
         } else if slen == 2 and s0 == b'u' and src.byte_at(i + 1) == b'8' { pk = 6; is_u = true }
         else if slen == 3 and s0 == b'i' {
             let s1 = src.byte_at(i + 1)
-            if s1 == b'6' { pk = 4 }
-            else if s1 == b'3' { pk = 3 }
-            else if s1 == b'1' { pk = 2 }
+            let s2 = src.byte_at(i + 2)
+            if s1 == b'6' and s2 == b'4' { pk = 4 }
+            else if s1 == b'3' and s2 == b'2' { pk = 3 }
+            else if s1 == b'1' and s2 == b'6' { pk = 2 }
+            else { suffix_ok = false }
         } else if slen == 2 and s0 == b'i' and src.byte_at(i + 1) == b'8' { pk = 1 }
+        else { suffix_ok = false }
     }
     e.int_val = acc
     if pk != 0 { expr_set_pat_kind(mut e, pk) }
     if is_u { expr_set_bool(mut e, true) }
+    return suffix_ok
 }
 
 fn parse_int_literal(raw: String) -> i64 {
@@ -2434,7 +2441,10 @@ fn parse_primary(p: mut Parser, allow_struct: bool) -> i32 {
         var e = make_expr_leaf(ExprKind.IntLit, tline, tcol)
         let ilo2 = usize.wrap(tok_start(p, t))
         let ilen2 = usize.wrap(tok_len(p, t))
-        parse_int_literal_into(p.src, ilo2, ilen2, mut e)
+        if not parse_int_literal_into(p.src, ilo2, ilen2, mut e) {
+            let bad_lit2 = p.src[ilo2..ilo2 + ilen2].copy()
+            add_diag_tok(mut p, t, "invalid integer literal suffix `{bad_lit2}`")
+        }
         if ilen2 >= 20 and p.src.byte_at(ilo2) != b'0' {
             var ndig2: usize = 0
             var dstr2 = String()
@@ -3485,7 +3495,10 @@ fn parse_int_lit_leaf_fast(p: mut Parser, ti: usize) -> i32 {
             }
         }
     }
-    parse_int_literal_into(p.src, ilo, ilen, mut e)
+    if not parse_int_literal_into(p.src, ilo, ilen, mut e) {
+        let bad_lit = p.src[ilo..ilo + ilen].copy()
+        add_diag_tok(mut p, ti, "invalid integer literal suffix `{bad_lit}`")
+    }
     if ilen >= 20 and p.src.byte_at(ilo) != b'0' {
         var ndig: usize = 0
         var dstr = String()

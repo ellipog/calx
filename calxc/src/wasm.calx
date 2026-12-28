@@ -129,12 +129,17 @@ struct WasmHelpers {
     fn_map_insert: i64
     fn_map_lookup: i64
     fn_map_copy: i64
+    fn_bytes_append: i64
+    fn_list_append_varint: i64
+    fn_f2i_sat: i64
     empty_list_addr: i64
     empty_str_addr: i64
     true_str_addr: i64
     false_str_addr: i64
     wasm_str_addr: i64
     sig_thread_spawn: i64
+    sig_map_hash: i64
+    sig_map_eq: i64
 }
 
 fn is_void_ty(t: IrType) -> bool {
@@ -363,6 +368,14 @@ fn build_helper_alloc() -> List<u8> {
     push_uleb_i64(mut body, 8); body.push(WASM_I32)
     push_uleb_i64(mut body, 1); body.push(WASM_I64)
 
+    // Guard against sizes > 0x7FFFFFFF that would overflow 32-bit Wasm linear memory
+    emit_local_get(mut body, 0)
+    emit_i64_const(mut body, 0x7FFFFFFF)
+    body.push(0x55u8) // i64.gt_s
+    body.push(0x04u8); body.push(WASM_VOID_BLK)
+    body.push(0x00u8) // unreachable trap
+    body.push(0x0Bu8)
+
     // Align size up to 8, minimum 16 (so every block can hold a 16B free-list header)
     emit_local_get(mut body, 0)
     emit_i64_const(mut body, 16)
@@ -454,6 +467,18 @@ fn build_helper_alloc() -> List<u8> {
     emit_local_get(mut body, 0); body.push(0xA7u8)
     body.push(0x6Au8)
     emit_local_set(mut body, 2) // new_ptr
+
+    // Guard against 32-bit wraparound (new_ptr <u old_ptr or new_ptr >u 0xFFFF0000)
+    emit_local_get(mut body, 2)
+    emit_local_get(mut body, 1)
+    body.push(0x49u8) // i32.lt_u
+    emit_local_get(mut body, 2)
+    emit_i32_const(mut body, -65536)
+    body.push(0x4Bu8) // i32.gt_u
+    body.push(0x72u8) // i32.or
+    body.push(0x04u8); body.push(WASM_VOID_BLK)
+    body.push(0x00u8) // unreachable trap
+    body.push(0x0Bu8)
 
     body.push(0x3Fu8); body.push(0x00u8) // memory.size
     emit_i32_const(mut body, 16)
@@ -1380,10 +1405,10 @@ fn build_helper_i64_to_str(fn_alloc: i64) -> List<u8> {
 fn build_helper_f64_to_str(fn_alloc: i64, fn_i64_to_str: i64, fn_str_push_byte: i64, fn_str_push_str: i64) -> List<u8> {
     var body: List<u8> = []
     // local 0: f (f64)
-    // locals 1..6 (6 x i64): out(1), ipart(2), fpart(3), is(4), div(5), dig(6)
-    // local 7 (1 x f64): frac(7)
+    // locals 1..7 (7 x i64): out(1), ipart(2), fpart(3), is(4), div(5), dig(6), exp(7)
+    // local 8 (1 x f64): frac(8)
     push_uleb_i64(mut body, 2)
-    push_uleb_i64(mut body, 6); body.push(WASM_I64)
+    push_uleb_i64(mut body, 7); body.push(WASM_I64)
     push_uleb_i64(mut body, 1); body.push(WASM_F64)
 
     emit_i64_const(mut body, 24); emit_call(mut body, fn_alloc); emit_local_set(mut body, 1)
@@ -1391,26 +1416,110 @@ fn build_helper_f64_to_str(fn_alloc: i64, fn_i64_to_str: i64, fn_str_push_byte: 
     emit_local_get(mut body, 1); body.push(0xA7u8); emit_i64_const(mut body, 0); emit_store_i64(mut body, 8)
     emit_local_get(mut body, 1); body.push(0xA7u8); emit_i64_const(mut body, 31); emit_store_i64(mut body, 16)
 
-    // Handle negative
-    emit_local_get(mut body, 0); emit_f64_const(mut body, 0.0); body.push(0x63u8) // f64.lt
+    // NaN check: f != f
+    emit_local_get(mut body, 0); emit_local_get(mut body, 0); body.push(0x62u8) // f64.ne
     body.push(0x04u8); body.push(WASM_VOID_BLK)
-    emit_local_get(mut body, 1); emit_i64_const(mut body, 45); emit_call(mut body, fn_str_push_byte)
+    emit_local_get(mut body, 1); emit_i64_const(mut body, 78); emit_call(mut body, fn_str_push_byte) // 'N'
+    emit_local_get(mut body, 1); emit_i64_const(mut body, 97); emit_call(mut body, fn_str_push_byte) // 'a'
+    emit_local_get(mut body, 1); emit_i64_const(mut body, 78); emit_call(mut body, fn_str_push_byte) // 'N'
+    emit_local_get(mut body, 1); body.push(0x0Fu8)
+    body.push(0x0Bu8)
+
+    // Handle negative sign bit (also handles -Inf and -0.0 cleanly)
+    emit_local_get(mut body, 0); body.push(0xBDu8) // i64.reinterpret_f64
+    emit_i64_const(mut body, 63); body.push(0x88u8) // i64.shr_u
+    emit_i64_const(mut body, 0); body.push(0x52u8) // i64.ne
+    body.push(0x04u8); body.push(WASM_VOID_BLK)
+    emit_local_get(mut body, 1); emit_i64_const(mut body, 45); emit_call(mut body, fn_str_push_byte) // '-'
     emit_local_get(mut body, 0); body.push(0x9Au8); emit_local_set(mut body, 0) // f64.neg
     body.push(0x0Bu8)
 
-    // ipart = i64.trunc_f64_s(f)
-    emit_local_get(mut body, 0); body.push(0xB0u8); emit_local_set(mut body, 2)
-    emit_local_get(mut body, 2); emit_call(mut body, fn_i64_to_str); emit_local_set(mut body, 4)
-    emit_local_get(mut body, 1); emit_local_get(mut body, 4); emit_call(mut body, fn_str_push_str)
-    emit_local_get(mut body, 1); emit_i64_const(mut body, 46); emit_call(mut body, fn_str_push_byte) // '.'
+    // +Inf check: bits == 0x7FF0000000000000
+    emit_local_get(mut body, 0); body.push(0xBDu8)
+    emit_i64_const(mut body, 0x7FF0000000000000); body.push(0x51u8) // i64.eq
+    body.push(0x04u8); body.push(WASM_VOID_BLK)
+    emit_local_get(mut body, 1); emit_i64_const(mut body, 73); emit_call(mut body, fn_str_push_byte)  // 'I'
+    emit_local_get(mut body, 1); emit_i64_const(mut body, 110); emit_call(mut body, fn_str_push_byte) // 'n'
+    emit_local_get(mut body, 1); emit_i64_const(mut body, 102); emit_call(mut body, fn_str_push_byte) // 'f'
+    emit_local_get(mut body, 1); emit_i64_const(mut body, 105); emit_call(mut body, fn_str_push_byte) // 'i'
+    emit_local_get(mut body, 1); emit_i64_const(mut body, 110); emit_call(mut body, fn_str_push_byte) // 'n'
+    emit_local_get(mut body, 1); emit_i64_const(mut body, 105); emit_call(mut body, fn_str_push_byte) // 'i'
+    emit_local_get(mut body, 1); emit_i64_const(mut body, 116); emit_call(mut body, fn_str_push_byte) // 't'
+    emit_local_get(mut body, 1); emit_i64_const(mut body, 121); emit_call(mut body, fn_str_push_byte) // 'y'
+    emit_local_get(mut body, 1); body.push(0x0Fu8)
+    body.push(0x0Bu8)
 
-    // fpart = i64.trunc_f64_s((f - f64(ipart)) * 1000000.0 + 0.5)
+    // Large magnitude check: f >= 2^62 (4611686018427387904.0) -> scientific notation without trapping i64.trunc_f64_s
+    emit_local_get(mut body, 0); emit_f64_const(mut body, 4611686018427387904.0); body.push(0x66u8) // f64.ge
+    body.push(0x04u8); body.push(WASM_VOID_BLK)
+    emit_i64_const(mut body, 0); emit_local_set(mut body, 7) // exp = 0
+    body.push(0x02u8); body.push(WASM_VOID_BLK)
+    body.push(0x03u8); body.push(WASM_VOID_BLK)
+    emit_local_get(mut body, 0); emit_f64_const(mut body, 10.0); body.push(0x63u8) // f < 10.0 -> break
+    body.push(0x0Du8); push_uleb_i64(mut body, 1)
+    emit_local_get(mut body, 0); emit_f64_const(mut body, 10.0); body.push(0xA3u8); emit_local_set(mut body, 0)
+    emit_local_get(mut body, 7); emit_i64_const(mut body, 1); body.push(0x7Cu8); emit_local_set(mut body, 7)
+    body.push(0x0Cu8); push_uleb_i64(mut body, 0)
+    body.push(0x0Bu8)
+    body.push(0x0Bu8)
+    emit_local_get(mut body, 0); body.push(0xB0u8); emit_local_set(mut body, 2) // ipart (1..9)
+    emit_local_get(mut body, 0)
+    emit_local_get(mut body, 2); body.push(0xB9u8)
+    body.push(0xA1u8)
+    emit_f64_const(mut body, 1000000.0); body.push(0xA2u8)
+    emit_f64_const(mut body, 0.5); body.push(0xA0u8)
+    body.push(0xB0u8); emit_local_set(mut body, 3) // fpart
+    emit_local_get(mut body, 3); emit_i64_const(mut body, 1000000); body.push(0x59u8) // fpart >= 1000000
+    body.push(0x04u8); body.push(WASM_VOID_BLK)
+    emit_local_get(mut body, 2); emit_i64_const(mut body, 1); body.push(0x7Cu8); emit_local_set(mut body, 2)
+    emit_i64_const(mut body, 0); emit_local_set(mut body, 3)
+    emit_local_get(mut body, 2); emit_i64_const(mut body, 10); body.push(0x59u8)
+    body.push(0x04u8); body.push(WASM_VOID_BLK)
+    emit_i64_const(mut body, 1); emit_local_set(mut body, 2)
+    emit_local_get(mut body, 7); emit_i64_const(mut body, 1); body.push(0x7Cu8); emit_local_set(mut body, 7)
+    body.push(0x0Bu8)
+    body.push(0x0Bu8)
+    emit_local_get(mut body, 1); emit_local_get(mut body, 2); emit_i64_const(mut body, 48); body.push(0x7Cu8); emit_call(mut body, fn_str_push_byte)
+    emit_local_get(mut body, 1); emit_i64_const(mut body, 46); emit_call(mut body, fn_str_push_byte) // '.'
+    emit_i64_const(mut body, 100000); emit_local_set(mut body, 5)
+    body.push(0x02u8); body.push(WASM_VOID_BLK)
+    body.push(0x03u8); body.push(WASM_VOID_BLK)
+    emit_local_get(mut body, 5); emit_i64_const(mut body, 0); body.push(0x57u8)
+    body.push(0x0Du8); push_uleb_i64(mut body, 1)
+    emit_local_get(mut body, 3); emit_local_get(mut body, 5); body.push(0x7Fu8); emit_local_set(mut body, 6)
+    emit_local_get(mut body, 3); emit_local_get(mut body, 5); body.push(0x81u8); emit_local_set(mut body, 3)
+    emit_local_get(mut body, 1); emit_local_get(mut body, 6); emit_i64_const(mut body, 48); body.push(0x7Cu8); emit_call(mut body, fn_str_push_byte)
+    emit_local_get(mut body, 3); emit_i64_const(mut body, 0); body.push(0x51u8)
+    body.push(0x0Du8); push_uleb_i64(mut body, 1)
+    emit_local_get(mut body, 5); emit_i64_const(mut body, 10); body.push(0x7Fu8); emit_local_set(mut body, 5)
+    body.push(0x0Cu8); push_uleb_i64(mut body, 0)
+    body.push(0x0Bu8)
+    body.push(0x0Bu8)
+    emit_local_get(mut body, 1); emit_i64_const(mut body, 69); emit_call(mut body, fn_str_push_byte) // 'E'
+    emit_local_get(mut body, 7); emit_call(mut body, fn_i64_to_str); emit_local_set(mut body, 4)
+    emit_local_get(mut body, 1); emit_local_get(mut body, 4); emit_call(mut body, fn_str_push_str)
+    emit_local_get(mut body, 1); body.push(0x0Fu8)
+    body.push(0x0Bu8)
+
+    // Normal finite range 0 <= f < 2^62: compute ipart and fpart FIRST, then propagate carry!
+    emit_local_get(mut body, 0); body.push(0xB0u8); emit_local_set(mut body, 2)
     emit_local_get(mut body, 0)
     emit_local_get(mut body, 2); body.push(0xB9u8)
     body.push(0xA1u8) // f64.sub
     emit_f64_const(mut body, 1000000.0); body.push(0xA2u8)
     emit_f64_const(mut body, 0.5); body.push(0xA0u8)
     body.push(0xB0u8); emit_local_set(mut body, 3)
+
+    // Carry propagation: if fpart >= 1_000_000 { ipart += 1; fpart = 0 }
+    emit_local_get(mut body, 3); emit_i64_const(mut body, 1000000); body.push(0x59u8)
+    body.push(0x04u8); body.push(WASM_VOID_BLK)
+    emit_local_get(mut body, 2); emit_i64_const(mut body, 1); body.push(0x7Cu8); emit_local_set(mut body, 2)
+    emit_i64_const(mut body, 0); emit_local_set(mut body, 3)
+    body.push(0x0Bu8)
+
+    emit_local_get(mut body, 2); emit_call(mut body, fn_i64_to_str); emit_local_set(mut body, 4)
+    emit_local_get(mut body, 1); emit_local_get(mut body, 4); emit_call(mut body, fn_str_push_str)
+    emit_local_get(mut body, 1); emit_i64_const(mut body, 46); emit_call(mut body, fn_str_push_byte) // '.'
 
     // Emit up to 6 fractional digits, trimming trailing zeros (min 1 digit)
     emit_i64_const(mut body, 100000); emit_local_set(mut body, 5) // div = 100000
@@ -1758,7 +1867,7 @@ fn build_helper_vec_maskdot() -> List<u8> {
 }
 
 // --- Open-Addressing Hash Map Runtime for Wasm32 ---
-// MapHeader (48 bytes): [0]=buckets, [8]=len, [16]=cap, [24]=key_is_str, [32]=hash_fn, [40]=eq_fn
+// MapHeader (56 bytes): [0]=buckets, [8]=len, [16]=cap, [24]=key_kind(0=int,1=str,2=custom), [32]=hash_fn, [40]=eq_fn, [48]=tombstones
 // Each bucket (24 bytes): [0]=state (0=empty, 1=used, 2=tombstone), [8]=key, [16]=val
 
 // Helper 26: __calx_map_new(key_is_str: i64) -> i64
@@ -1769,7 +1878,7 @@ fn build_helper_map_new(fn_alloc: i64) -> List<u8> {
     push_uleb_i64(mut body, 1)
     push_uleb_i64(mut body, 2); body.push(WASM_I64)
 
-    emit_i64_const(mut body, 48); emit_call(mut body, fn_alloc); emit_local_set(mut body, 1)
+    emit_i64_const(mut body, 56); emit_call(mut body, fn_alloc); emit_local_set(mut body, 1)
     emit_i64_const(mut body, 16 * 24); emit_call(mut body, fn_alloc); emit_local_set(mut body, 2)
     emit_local_get(mut body, 1); body.push(0xA7u8); emit_local_get(mut body, 2); emit_store_i64(mut body, 0)
     emit_local_get(mut body, 1); body.push(0xA7u8); emit_i64_const(mut body, 0); emit_store_i64(mut body, 8)
@@ -1780,9 +1889,9 @@ fn build_helper_map_new(fn_alloc: i64) -> List<u8> {
     return body
 }
 
-// Emit FNV-1a / splitmix hash of key_loc into hash_loc based on is_str_loc.
-fn emit_hash_key(b: mut List<u8>, key_loc: i64, is_str_loc: i64, hash_loc: i64, p_loc: i64, n_loc: i64, idx_loc: i64) {
-    emit_local_get(mut b, is_str_loc); emit_i64_const(mut b, 0); b.push(0x52u8)
+// Emit FNV-1a / custom / splitmix hash of key_loc into hash_loc based on key_kind_loc (0=int, 1=str, 2=custom).
+fn emit_hash_key(b: mut List<u8>, map_loc: i64, key_loc: i64, key_kind_loc: i64, hash_loc: i64, p_loc: i64, n_loc: i64, idx_loc: i64, sig_map_hash: i64, has_table: bool) {
+    emit_local_get(mut b, key_kind_loc); emit_i64_const(mut b, 1); b.push(0x51u8) // key_kind == 1 (String)
     b.push(0x04u8); b.push(WASM_VOID_BLK)
     // String FNV-1a
     emit_i64_const(mut b, -3750763034362895579); emit_local_set(mut b, hash_loc) // 0xcbf29ce484222325
@@ -1804,41 +1913,67 @@ fn emit_hash_key(b: mut List<u8>, key_loc: i64, is_str_loc: i64, hash_loc: i64, 
     b.push(0x0Bu8)
     b.push(0x0Bu8)
     b.push(0x05u8)
+    if has_table {
+        emit_local_get(mut b, key_kind_loc); emit_i64_const(mut b, 2); b.push(0x51u8) // key_kind == 2 (Custom)
+        b.push(0x04u8); b.push(WASM_VOID_BLK)
+        emit_local_get(mut b, key_loc)
+        emit_local_get(mut b, map_loc); b.push(0xA7u8); emit_load_i64(mut b, 32); b.push(0xA7u8)
+        b.push(0x11u8); push_uleb_i64(mut b, sig_map_hash); b.push(0x00u8)
+        emit_local_set(mut b, hash_loc)
+        b.push(0x05u8)
+    }
     // Integer hash: (key ^ (key >>u 33)) * 0xff51afd7ed558ccd
     emit_local_get(mut b, key_loc)
     emit_local_get(mut b, key_loc); emit_i64_const(mut b, 33); b.push(0x88u8)
     b.push(0x85u8)
     emit_i64_const(mut b, -49064778989728563); b.push(0x7Eu8)
     emit_local_set(mut b, hash_loc)
+    if has_table {
+        b.push(0x0Bu8)
+    }
     b.push(0x0Bu8)
 }
 
 // Emit key equality (returns i32 on stack: 1 if equal else 0).
-fn emit_keys_eq(b: mut List<u8>, fn_str_eq: i64, k1_loc: i64, k2_loc: i64, is_str_loc: i64) {
-    emit_local_get(mut b, is_str_loc); emit_i64_const(mut b, 0); b.push(0x52u8)
+fn emit_keys_eq(b: mut List<u8>, fn_str_eq: i64, map_loc: i64, k1_loc: i64, k2_loc: i64, key_kind_loc: i64, sig_map_eq: i64, has_table: bool) {
+    emit_local_get(mut b, key_kind_loc); emit_i64_const(mut b, 1); b.push(0x51u8) // key_kind == 1 (String)
     b.push(0x04u8); b.push(WASM_I32) // if (result i32)
     emit_local_get(mut b, k1_loc); emit_local_get(mut b, k2_loc); emit_call(mut b, fn_str_eq)
     emit_i64_const(mut b, 0); b.push(0x52u8)
     b.push(0x05u8)
-    emit_local_get(mut b, k1_loc); emit_local_get(mut b, k2_loc); b.push(0x51u8)
+    if has_table {
+        emit_local_get(mut b, key_kind_loc); emit_i64_const(mut b, 2); b.push(0x51u8) // key_kind == 2 (Custom)
+        b.push(0x04u8); b.push(WASM_I32)
+        emit_local_get(mut b, k1_loc); emit_local_get(mut b, k2_loc)
+        emit_local_get(mut b, map_loc); b.push(0xA7u8); emit_load_i64(mut b, 40); b.push(0xA7u8)
+        b.push(0x11u8); push_uleb_i64(mut b, sig_map_eq); b.push(0x00u8)
+        emit_i64_const(mut b, 0); b.push(0x52u8)
+        b.push(0x05u8)
+        emit_local_get(mut b, k1_loc); emit_local_get(mut b, k2_loc); b.push(0x51u8)
+        b.push(0x0Bu8)
+    } else {
+        emit_local_get(mut b, k1_loc); emit_local_get(mut b, k2_loc); b.push(0x51u8)
+    }
     b.push(0x0Bu8)
 }
 
 // Helper 27: __calx_map_insert(map: i64, key: i64, val: i64) -> void
-fn build_helper_map_insert(fn_alloc: i64, fn_free: i64, fn_str_eq: i64, fn_map_insert_self: i64) -> List<u8> {
+fn build_helper_map_insert(fn_alloc: i64, fn_free: i64, fn_str_eq: i64, fn_map_insert_self: i64, sig_map_hash: i64, sig_map_eq: i64, has_table: bool) -> List<u8> {
     var body: List<u8> = []
     // local 0: map, local 1: key, local 2: val
-    // locals 3..15 (13 x i64): buckets(3), len(4), cap(5), is_str(6), h(7), p(8), n(9), idx(10), slot(11), bptr(12), st(13), tomb(14), k2(15)
+    // locals 3..16 (14 x i64): buckets(3), len(4), cap(5), key_kind(6), h(7), p(8), n(9), idx(10), slot(11), bptr(12), st(13), tomb(14), k2(15), tcnt(16)
     push_uleb_i64(mut body, 1)
-    push_uleb_i64(mut body, 13); body.push(WASM_I64)
+    push_uleb_i64(mut body, 14); body.push(WASM_I64)
 
     emit_local_get(mut body, 0); body.push(0xA7u8); emit_load_i64(mut body, 0); emit_local_set(mut body, 3)
     emit_local_get(mut body, 0); body.push(0xA7u8); emit_load_i64(mut body, 8); emit_local_set(mut body, 4)
     emit_local_get(mut body, 0); body.push(0xA7u8); emit_load_i64(mut body, 16); emit_local_set(mut body, 5)
     emit_local_get(mut body, 0); body.push(0xA7u8); emit_load_i64(mut body, 24); emit_local_set(mut body, 6)
+    emit_local_get(mut body, 0); body.push(0xA7u8); emit_load_i64(mut body, 48); emit_local_set(mut body, 16)
 
-    // Rehash if (len + 1) * 4 >= cap * 3
-    emit_local_get(mut body, 4); emit_i64_const(mut body, 1); body.push(0x7Cu8)
+    // Rehash if (len + tombstones + 1) * 4 >= cap * 3
+    emit_local_get(mut body, 4); emit_local_get(mut body, 16); body.push(0x7Cu8)
+    emit_i64_const(mut body, 1); body.push(0x7Cu8)
     emit_i64_const(mut body, 4); body.push(0x7Eu8)
     emit_local_get(mut body, 5); emit_i64_const(mut body, 3); body.push(0x7Eu8)
     body.push(0x59u8)
@@ -1846,7 +1981,14 @@ fn build_helper_map_insert(fn_alloc: i64, fn_free: i64, fn_str_eq: i64, fn_map_i
     // old_buckets = buckets(3), old_cap = cap(5) -> save into p(8), n(9)
     emit_local_get(mut body, 3); emit_local_set(mut body, 8)
     emit_local_get(mut body, 5); emit_local_set(mut body, 9)
+    // Grow capacity only if (len + 1) * 4 >= cap * 3; otherwise rehash at same cap to purge tombstones
+    emit_local_get(mut body, 4); emit_i64_const(mut body, 1); body.push(0x7Cu8)
+    emit_i64_const(mut body, 4); body.push(0x7Eu8)
+    emit_local_get(mut body, 5); emit_i64_const(mut body, 3); body.push(0x7Eu8)
+    body.push(0x59u8)
+    body.push(0x04u8); body.push(WASM_VOID_BLK)
     emit_local_get(mut body, 5); emit_i64_const(mut body, 1); body.push(0x86u8); emit_local_set(mut body, 5)
+    body.push(0x0Bu8)
     emit_local_get(mut body, 5); emit_i64_const(mut body, 16); body.push(0x53u8)
     body.push(0x04u8); body.push(WASM_VOID_BLK)
     emit_i64_const(mut body, 16); emit_local_set(mut body, 5)
@@ -1856,6 +1998,7 @@ fn build_helper_map_insert(fn_alloc: i64, fn_free: i64, fn_str_eq: i64, fn_map_i
     emit_local_get(mut body, 0); body.push(0xA7u8); emit_local_get(mut body, 3); emit_store_i64(mut body, 0)
     emit_local_get(mut body, 0); body.push(0xA7u8); emit_i64_const(mut body, 0); emit_store_i64(mut body, 8)
     emit_local_get(mut body, 0); body.push(0xA7u8); emit_local_get(mut body, 5); emit_store_i64(mut body, 16)
+    emit_local_get(mut body, 0); body.push(0xA7u8); emit_i64_const(mut body, 0); emit_store_i64(mut body, 48)
     // Re-insert all active entries from old_buckets (8)
     emit_i64_const(mut body, 0); emit_local_set(mut body, 10)
     body.push(0x02u8); body.push(WASM_VOID_BLK)
@@ -1877,9 +2020,10 @@ fn build_helper_map_insert(fn_alloc: i64, fn_free: i64, fn_str_eq: i64, fn_map_i
     emit_local_get(mut body, 8); emit_local_get(mut body, 9); emit_i64_const(mut body, 24); body.push(0x7Eu8)
     emit_call(mut body, fn_free)
     emit_local_get(mut body, 0); body.push(0xA7u8); emit_load_i64(mut body, 8); emit_local_set(mut body, 4)
+    emit_i64_const(mut body, 0); emit_local_set(mut body, 16)
     body.push(0x0Bu8) // end rehash
 
-    emit_hash_key(mut body, 1, 6, 7, 8, 9, 10)
+    emit_hash_key(mut body, 0, 1, 6, 7, 8, 9, 10, sig_map_hash, has_table)
     emit_local_get(mut body, 7); emit_local_get(mut body, 5); emit_i64_const(mut body, 1); body.push(0x7Du8); body.push(0x83u8); emit_local_set(mut body, 11) // slot = h & (cap-1)
     emit_i64_const(mut body, -1); emit_local_set(mut body, 14) // tomb = -1
 
@@ -1898,6 +2042,7 @@ fn build_helper_map_insert(fn_alloc: i64, fn_free: i64, fn_str_eq: i64, fn_map_i
     emit_local_get(mut body, 14); emit_i64_const(mut body, 0); body.push(0x59u8)
     body.push(0x04u8); body.push(WASM_VOID_BLK)
     emit_local_get(mut body, 3); emit_local_get(mut body, 14); emit_i64_const(mut body, 24); body.push(0x7Eu8); body.push(0x7Cu8); emit_local_set(mut body, 12)
+    emit_local_get(mut body, 0); body.push(0xA7u8); emit_local_get(mut body, 16); emit_i64_const(mut body, 1); body.push(0x7Du8); emit_store_i64(mut body, 48)
     body.push(0x0Bu8)
     emit_local_get(mut body, 12); body.push(0xA7u8); emit_i64_const(mut body, 1); emit_store_i64(mut body, 0)
     emit_local_get(mut body, 12); body.push(0xA7u8); emit_local_get(mut body, 1); emit_store_i64(mut body, 8)
@@ -1916,7 +2061,7 @@ fn build_helper_map_insert(fn_alloc: i64, fn_free: i64, fn_str_eq: i64, fn_map_i
     body.push(0x05u8)
     // st == 1 (used): check key equality -> overwrite val
     emit_local_get(mut body, 12); body.push(0xA7u8); emit_load_i64(mut body, 8); emit_local_set(mut body, 15)
-    emit_keys_eq(mut body, fn_str_eq, 1, 15, 6)
+    emit_keys_eq(mut body, fn_str_eq, 0, 1, 15, 6, sig_map_eq, has_table)
     body.push(0x04u8); body.push(WASM_VOID_BLK)
     emit_local_get(mut body, 12); body.push(0xA7u8); emit_local_get(mut body, 2); emit_store_i64(mut body, 16)
     body.push(0x0Fu8)
@@ -1929,16 +2074,28 @@ fn build_helper_map_insert(fn_alloc: i64, fn_free: i64, fn_str_eq: i64, fn_map_i
     body.push(0x0Cu8); push_uleb_i64(mut body, 0)
     body.push(0x0Bu8)
     body.push(0x0Bu8)
+
+    // Probe loop ended without empty slot: insert into first_tomb if found
+    emit_local_get(mut body, 14); emit_i64_const(mut body, 0); body.push(0x59u8)
+    body.push(0x04u8); body.push(WASM_VOID_BLK)
+    emit_local_get(mut body, 3); emit_local_get(mut body, 14); emit_i64_const(mut body, 24); body.push(0x7Eu8); body.push(0x7Cu8); emit_local_set(mut body, 12)
+    emit_local_get(mut body, 12); body.push(0xA7u8); emit_i64_const(mut body, 1); emit_store_i64(mut body, 0)
+    emit_local_get(mut body, 12); body.push(0xA7u8); emit_local_get(mut body, 1); emit_store_i64(mut body, 8)
+    emit_local_get(mut body, 12); body.push(0xA7u8); emit_local_get(mut body, 2); emit_store_i64(mut body, 16)
+    emit_local_get(mut body, 0); body.push(0xA7u8); emit_local_get(mut body, 4); emit_i64_const(mut body, 1); body.push(0x7Cu8); emit_store_i64(mut body, 8)
+    emit_local_get(mut body, 0); body.push(0xA7u8); emit_local_get(mut body, 16); emit_i64_const(mut body, 1); body.push(0x7Du8); emit_store_i64(mut body, 48)
+    body.push(0x0Bu8)
+
     body.push(0x0Bu8)
     return body
 }
 
 // Helper 28: __calx_map_lookup(map: i64, key: i64, mode: i64) -> i64
 //   mode 0 = MapGet (Option Pair), 1 = MapContains (0/1), 2 = MapRemove (Option Pair), 3 = MapFindPtr (&val or 0)
-fn build_helper_map_lookup(fn_alloc: i64, fn_str_eq: i64) -> List<u8> {
+fn build_helper_map_lookup(fn_alloc: i64, fn_str_eq: i64, sig_map_hash: i64, sig_map_eq: i64, has_table: bool) -> List<u8> {
     var body: List<u8> = []
     // local 0: map, local 1: key, local 2: mode
-    // locals 3..16 (14 x i64): buckets(3), len(4), cap(5), is_str(6), h(7), p(8), n(9), idx(10), slot(11), bptr(12), st(13), k2(14), tag(15), val(16)
+    // locals 3..16 (14 x i64): buckets(3), len(4), cap(5), key_kind(6), h(7), p(8), n(9), idx(10), slot(11), bptr(12), st(13), k2(14), tag(15), val(16)
     push_uleb_i64(mut body, 1)
     push_uleb_i64(mut body, 14); body.push(WASM_I64)
 
@@ -1949,7 +2106,7 @@ fn build_helper_map_lookup(fn_alloc: i64, fn_str_eq: i64) -> List<u8> {
 
     emit_local_get(mut body, 5); emit_i64_const(mut body, 0); body.push(0x55u8)
     body.push(0x04u8); body.push(WASM_VOID_BLK)
-    emit_hash_key(mut body, 1, 6, 7, 8, 9, 10)
+    emit_hash_key(mut body, 0, 1, 6, 7, 8, 9, 10, sig_map_hash, has_table)
     emit_local_get(mut body, 7); emit_local_get(mut body, 5); emit_i64_const(mut body, 1); body.push(0x7Du8); body.push(0x83u8); emit_local_set(mut body, 11)
     emit_i64_const(mut body, 0); emit_local_set(mut body, 10)
     body.push(0x02u8); body.push(WASM_VOID_BLK)
@@ -1965,7 +2122,7 @@ fn build_helper_map_lookup(fn_alloc: i64, fn_str_eq: i64) -> List<u8> {
     emit_local_get(mut body, 13); emit_i64_const(mut body, 1); body.push(0x51u8)
     body.push(0x04u8); body.push(WASM_VOID_BLK)
     emit_local_get(mut body, 12); body.push(0xA7u8); emit_load_i64(mut body, 8); emit_local_set(mut body, 14)
-    emit_keys_eq(mut body, fn_str_eq, 1, 14, 6)
+    emit_keys_eq(mut body, fn_str_eq, 0, 1, 14, 6, sig_map_eq, has_table)
     body.push(0x04u8); body.push(WASM_VOID_BLK)
     // FOUND!
     emit_local_get(mut body, 2); emit_i64_const(mut body, 1); body.push(0x51u8)
@@ -1979,9 +2136,12 @@ fn build_helper_map_lookup(fn_alloc: i64, fn_str_eq: i64) -> List<u8> {
     emit_local_get(mut body, 12); body.push(0xA7u8); emit_load_i64(mut body, 16); emit_local_set(mut body, 16)
     emit_local_get(mut body, 2); emit_i64_const(mut body, 2); body.push(0x51u8)
     body.push(0x04u8); body.push(WASM_VOID_BLK)
-    // Remove: mark tombstone & decrement len
+    // Remove: mark tombstone, decrement len, increment tombstones
     emit_local_get(mut body, 12); body.push(0xA7u8); emit_i64_const(mut body, 2); emit_store_i64(mut body, 0)
     emit_local_get(mut body, 0); body.push(0xA7u8); emit_local_get(mut body, 4); emit_i64_const(mut body, 1); body.push(0x7Du8); emit_store_i64(mut body, 8)
+    emit_local_get(mut body, 0); body.push(0xA7u8)
+    emit_local_get(mut body, 0); body.push(0xA7u8); emit_load_i64(mut body, 48); emit_i64_const(mut body, 1); body.push(0x7Cu8)
+    emit_store_i64(mut body, 48)
     body.push(0x0Bu8)
     emit_i64_const(mut body, 1); emit_local_set(mut body, 15)
     emit_make_pair_locals(mut body, fn_alloc, 15, 16, 12)
@@ -2018,7 +2178,7 @@ fn build_helper_map_copy(fn_alloc: i64) -> List<u8> {
     push_uleb_i64(mut body, 1)
     push_uleb_i64(mut body, 7); body.push(WASM_I64)
 
-    emit_i64_const(mut body, 48); emit_call(mut body, fn_alloc); emit_local_set(mut body, 1)
+    emit_i64_const(mut body, 56); emit_call(mut body, fn_alloc); emit_local_set(mut body, 1)
     emit_local_get(mut body, 0); body.push(0xA7u8); emit_load_i64(mut body, 0); emit_local_set(mut body, 3)
     emit_local_get(mut body, 0); body.push(0xA7u8); emit_load_i64(mut body, 16); emit_local_set(mut body, 2)
     emit_local_get(mut body, 2); emit_i64_const(mut body, 24); body.push(0x7Eu8); emit_local_set(mut body, 5)
@@ -2031,7 +2191,150 @@ fn build_helper_map_copy(fn_alloc: i64) -> List<u8> {
     emit_local_get(mut body, 1); body.push(0xA7u8); emit_local_get(mut body, 0); body.push(0xA7u8); emit_load_i64(mut body, 24); emit_store_i64(mut body, 24)
     emit_local_get(mut body, 1); body.push(0xA7u8); emit_local_get(mut body, 0); body.push(0xA7u8); emit_load_i64(mut body, 32); emit_store_i64(mut body, 32)
     emit_local_get(mut body, 1); body.push(0xA7u8); emit_local_get(mut body, 0); body.push(0xA7u8); emit_load_i64(mut body, 40); emit_store_i64(mut body, 40)
+    emit_local_get(mut body, 1); body.push(0xA7u8); emit_local_get(mut body, 0); body.push(0xA7u8); emit_load_i64(mut body, 48); emit_store_i64(mut body, 48)
     emit_local_get(mut body, 1)
+    body.push(0x0Bu8)
+    return body
+}
+
+// Helper 30: __calx_bytes_append(dst: i64, src: i64) -> void
+//   Appends all bytes from `src` (List<u8>* or static StrBuf*) to `dst` (List<u8>*).
+fn build_helper_bytes_append(fn_alloc: i64, fn_free: i64) -> List<u8> {
+    var body: List<u8> = []
+    // local 0: dst, local 1: src
+    // locals 2..10 (9 x i64): ddata(2), dlen(3), dcap(4), sdata(5), slen(6), need(7), ncap(8), ndata(9), idx(10)
+    push_uleb_i64(mut body, 1)
+    push_uleb_i64(mut body, 9); body.push(WASM_I64)
+
+    emit_local_get(mut body, 1); body.push(0xA7u8); emit_load_i64(mut body, 8); emit_local_set(mut body, 6) // slen
+    emit_local_get(mut body, 6); emit_i64_const(mut body, 0); body.push(0x57u8) // slen <= 0 -> return
+    body.push(0x04u8); body.push(WASM_VOID_BLK)
+    body.push(0x0Fu8)
+    body.push(0x0Bu8)
+
+    emit_local_get(mut body, 0); body.push(0xA7u8); emit_load_i64(mut body, 0); emit_local_set(mut body, 2) // ddata
+    emit_local_get(mut body, 0); body.push(0xA7u8); emit_load_i64(mut body, 8); emit_local_set(mut body, 3) // dlen
+    emit_local_get(mut body, 0); body.push(0xA7u8); emit_load_i64(mut body, 16); emit_local_set(mut body, 4) // dcap
+    emit_local_get(mut body, 1); body.push(0xA7u8); emit_load_i64(mut body, 0); emit_local_set(mut body, 5) // sdata
+    emit_local_get(mut body, 3); emit_local_get(mut body, 6); body.push(0x7Cu8); emit_local_set(mut body, 7) // need
+
+    // Grow dst if need > dcap
+    emit_local_get(mut body, 7); emit_local_get(mut body, 4); body.push(0x55u8)
+    body.push(0x04u8); body.push(WASM_VOID_BLK)
+    emit_local_get(mut body, 4); emit_i64_const(mut body, 1); body.push(0x86u8); emit_local_set(mut body, 8) // ncap = dcap * 2
+    emit_local_get(mut body, 8); emit_local_get(mut body, 7); body.push(0x53u8)
+    body.push(0x04u8); body.push(WASM_VOID_BLK)
+    emit_local_get(mut body, 7); emit_local_set(mut body, 8)
+    body.push(0x0Bu8)
+    emit_local_get(mut body, 8); emit_call(mut body, fn_alloc); emit_local_set(mut body, 9) // ndata
+    emit_memcpy_i64(mut body, 9, 2, 3, 10)
+    emit_local_get(mut body, 4); emit_i64_const(mut body, 0); body.push(0x55u8)
+    body.push(0x04u8); body.push(WASM_VOID_BLK)
+    emit_local_get(mut body, 2); emit_local_get(mut body, 4); emit_call(mut body, fn_free)
+    body.push(0x0Bu8)
+    emit_local_get(mut body, 0); body.push(0xA7u8); emit_local_get(mut body, 9); emit_store_i64(mut body, 0)
+    emit_local_get(mut body, 0); body.push(0xA7u8); emit_local_get(mut body, 8); emit_store_i64(mut body, 16)
+    emit_local_get(mut body, 9); emit_local_set(mut body, 2)
+    body.push(0x0Bu8)
+
+    // Copy slen bytes from sdata to ddata + dlen
+    emit_local_get(mut body, 2); emit_local_get(mut body, 3); body.push(0x7Cu8); emit_local_set(mut body, 9)
+    emit_memcpy_i64(mut body, 9, 5, 6, 10)
+    emit_local_get(mut body, 0); body.push(0xA7u8); emit_local_get(mut body, 7); emit_store_i64(mut body, 8)
+    body.push(0x0Bu8)
+    return body
+}
+
+// Helper 31: __calx_list_append_varint(dst: i64, str_hdr: i64, sh: i64) -> void
+//   Decodes 6-bit ZigZag ASCII varints from `str_hdr` and pushes each onto `dst` with element shift `sh`.
+fn build_helper_list_append_varint(fn_list_push: i64) -> List<u8> {
+    var body: List<u8> = []
+    // local 0: dst, local 1: str_hdr, local 2: sh
+    // locals 3..8 (6 x i64): ptr(3), end(4), u(5), shift(6), b(7), val(8)
+    push_uleb_i64(mut body, 1)
+    push_uleb_i64(mut body, 6); body.push(WASM_I64)
+
+    emit_local_get(mut body, 1); body.push(0xA7u8); emit_load_i64(mut body, 0); emit_local_set(mut body, 3) // ptr
+    emit_local_get(mut body, 3)
+    emit_local_get(mut body, 1); body.push(0xA7u8); emit_load_i64(mut body, 8)
+    body.push(0x7Cu8); emit_local_set(mut body, 4) // end = ptr + len
+
+    body.push(0x02u8); body.push(WASM_VOID_BLK) // block $done
+    body.push(0x03u8); body.push(WASM_VOID_BLK) // loop $outer
+    emit_local_get(mut body, 3); emit_local_get(mut body, 4); body.push(0x59u8) // ptr >= end
+    body.push(0x0Du8); push_uleb_i64(mut body, 1) // br_if $done
+
+    emit_i64_const(mut body, 0); emit_local_set(mut body, 5) // u = 0
+    emit_i64_const(mut body, 0); emit_local_set(mut body, 6) // shift = 0
+
+    body.push(0x03u8); body.push(WASM_VOID_BLK) // loop $dec
+    emit_local_get(mut body, 3); body.push(0xA7u8); body.push(0x31u8); emit_memarg(mut body, 0, 0); emit_local_set(mut body, 7) // b = *ptr
+    emit_local_get(mut body, 3); emit_i64_const(mut body, 1); body.push(0x7Cu8); emit_local_set(mut body, 3) // ptr += 1
+    emit_local_get(mut body, 5)
+    emit_local_get(mut body, 7); emit_i64_const(mut body, 63); body.push(0x83u8)
+    emit_local_get(mut body, 6); body.push(0x86u8) // << shift
+    body.push(0x84u8); emit_local_set(mut body, 5) // u |= (b & 63) << shift
+    emit_local_get(mut body, 6); emit_i64_const(mut body, 6); body.push(0x7Cu8); emit_local_set(mut body, 6) // shift += 6
+    emit_local_get(mut body, 7); emit_i64_const(mut body, 64); body.push(0x83u8)
+    emit_i64_const(mut body, 0); body.push(0x52u8) // (b & 64) != 0
+    body.push(0x0Du8); push_uleb_i64(mut body, 0) // br_if $dec
+    body.push(0x0Bu8) // end $dec
+
+    // ZigZag decode: val = (u >>u 1) ^ (0 - (u & 1))
+    emit_local_get(mut body, 5); emit_i64_const(mut body, 1); body.push(0x88u8) // u >>u 1
+    emit_i64_const(mut body, 0)
+    emit_local_get(mut body, 5); emit_i64_const(mut body, 1); body.push(0x83u8)
+    body.push(0x7Du8) // -(u & 1)
+    body.push(0x85u8); emit_local_set(mut body, 8) // val
+
+    emit_local_get(mut body, 0); emit_local_get(mut body, 8); emit_local_get(mut body, 2)
+    emit_call(mut body, fn_list_push)
+
+    body.push(0x0Cu8); push_uleb_i64(mut body, 0) // br $outer
+    body.push(0x0Bu8) // end $outer
+    body.push(0x0Bu8) // end $done
+    body.push(0x0Bu8) // end fn
+    return body
+}
+
+// Helper 32: __calx_f2i_sat(x: f64, mode: i64) -> i64
+//   Pure Wasm 1.0 non-trapping saturating float-to-int conversion (mode 1 = i64, mode 2 = i32 sign-extended).
+fn build_helper_f2i_sat() -> List<u8> {
+    var body: List<u8> = []
+    // local 0: x (f64), local 1: mode (i64)
+    push_uleb_i64(mut body, 0)
+
+    // NaN -> 0
+    emit_local_get(mut body, 0); emit_local_get(mut body, 0); body.push(0x62u8) // f64.ne
+    body.push(0x04u8); body.push(WASM_VOID_BLK)
+    emit_i64_const(mut body, 0); body.push(0x0Fu8)
+    body.push(0x0Bu8)
+
+    // mode == 2: saturate to i32 [-2147483648, 2147483647]
+    emit_local_get(mut body, 1); emit_i64_const(mut body, 2); body.push(0x51u8)
+    body.push(0x04u8); body.push(WASM_VOID_BLK)
+    emit_local_get(mut body, 0); emit_f64_const(mut body, 2147483647.0); body.push(0x66u8) // x >= 2147483647.0
+    body.push(0x04u8); body.push(WASM_VOID_BLK)
+    emit_i64_const(mut body, 2147483647); body.push(0x0Fu8)
+    body.push(0x0Bu8)
+    emit_local_get(mut body, 0); emit_f64_const(mut body, -2147483648.0); body.push(0x65u8) // x <= -2147483648.0
+    body.push(0x04u8); body.push(WASM_VOID_BLK)
+    emit_i64_const(mut body, -2147483648); body.push(0x0Fu8)
+    body.push(0x0Bu8)
+    emit_local_get(mut body, 0); body.push(0xB0u8); body.push(0x0Fu8)
+    body.push(0x0Bu8)
+
+    // mode == 1: saturate to i64 [-9223372036854775808, 9223372036854775807]
+    emit_local_get(mut body, 0); emit_f64_const(mut body, 9223372036854775808.0); body.push(0x66u8) // x >= 2^63 (incl +Inf)
+    body.push(0x04u8); body.push(WASM_VOID_BLK)
+    emit_i64_const(mut body, 9223372036854775807); body.push(0x0Fu8)
+    body.push(0x0Bu8)
+    emit_local_get(mut body, 0); emit_f64_const(mut body, -9223372036854775808.0); body.push(0x65u8) // x <= -2^63 (incl -Inf)
+    body.push(0x04u8); body.push(WASM_VOID_BLK)
+    emit_i64_const(mut body, -9223372036854775807 - 1); body.push(0x0Fu8)
+    body.push(0x0Bu8)
+
+    emit_local_get(mut body, 0); body.push(0xB0u8) // safe i64.trunc_f64_s
     body.push(0x0Bu8)
     return body
 }
@@ -2341,11 +2644,20 @@ fn emit_inst_wasm(
             if dst >= 0 { emit_local_set(mut c, dst) } else { c.push(0x1Au8) }
         },
         FMulAdd => {
-            emit_load_typed(mut c, val_local, val_is_f64, ins.a, true)
-            emit_load_typed(mut c, val_local, val_is_f64, ins.b, true)
-            c.push(0xA2u8) // f64.mul
-            emit_load_typed(mut c, val_local, val_is_f64, ir_c(ins), true)
-            c.push(0xA0u8) // f64.add
+            if ins.imm == 2 {
+                // c - a*b
+                emit_load_typed(mut c, val_local, val_is_f64, ir_c(ins), true)
+                emit_load_typed(mut c, val_local, val_is_f64, ins.a, true)
+                emit_load_typed(mut c, val_local, val_is_f64, ins.b, true)
+                c.push(0xA2u8) // f64.mul
+                c.push(0xA1u8) // f64.sub
+            } else {
+                emit_load_typed(mut c, val_local, val_is_f64, ins.a, true)
+                emit_load_typed(mut c, val_local, val_is_f64, ins.b, true)
+                c.push(0xA2u8) // f64.mul
+                emit_load_typed(mut c, val_local, val_is_f64, ir_c(ins), true)
+                c.push(if ins.imm == 1 { 0xA1u8 } else { 0xA0u8 }) // f64.sub (a*b - c) or f64.add (a*b + c)
+            }
             if dst >= 0 { emit_local_set(mut c, dst) } else { c.push(0x1Au8) }
         },
         I2F => {
@@ -2355,7 +2667,12 @@ fn emit_inst_wasm(
         },
         F2I => {
             emit_load_typed(mut c, val_local, val_is_f64, ins.a, true)
-            c.push(0xB0u8)
+            if ins.imm == 1 or ins.imm == 2 {
+                emit_i64_const(mut c, ins.imm)
+                emit_call(mut c, h.fn_f2i_sat)
+            } else {
+                c.push(0xB0u8)
+            }
             if dst >= 0 { emit_local_set(mut c, dst) } else { c.push(0x1Au8) }
         },
         F64ToBits => {
@@ -2889,6 +3206,8 @@ fn emit_inst_wasm(
         },
         MapSetCustom => {
             emit_load_typed(mut c, val_local, val_is_f64, ins.a, false); c.push(0xA7u8)
+            emit_i64_const(mut c, 2); emit_store_i64(mut c, 24)
+            emit_load_typed(mut c, val_local, val_is_f64, ins.a, false); c.push(0xA7u8)
             emit_load_typed(mut c, val_local, val_is_f64, ins.b, false); emit_store_i64(mut c, 32)
             emit_load_typed(mut c, val_local, val_is_f64, ins.a, false); c.push(0xA7u8)
             emit_load_typed(mut c, val_local, val_is_f64, ir_c(ins), false); emit_store_i64(mut c, 40)
@@ -2996,12 +3315,45 @@ fn emit_inst_wasm(
         },
         ThreadJoin => {},
         AtomicAddIdx => {
+            // [base_data + idx * 8]: old = *p; *p = old + delta; return old
+            emit_load_typed(mut c, val_local, val_is_f64, ins.a, false)
+            c.push(0xA7u8); emit_load_i64(mut c, 0) // base_data
+            emit_load_typed(mut c, val_local, val_is_f64, ins.b, false)
+            emit_i64_const(mut c, 3); c.push(0x86u8) // idx << 3
+            c.push(0x7Cu8) // ptr = base_data + (idx << 3)
+            emit_local_set(mut c, tmp_i64)
             if dst >= 0 {
-                emit_i64_const(mut c, 0)
-                emit_local_set(mut c, dst)
+                emit_local_get(mut c, tmp_i64); c.push(0xA7u8); emit_load_i64(mut c, 0)
+                emit_local_set(mut c, dst) // old
+                emit_local_get(mut c, tmp_i64); c.push(0xA7u8)
+                emit_local_get(mut c, dst)
+                emit_load_typed(mut c, val_local, val_is_f64, ir_c(ins), false)
+                c.push(0x7Cu8) // old + delta
+                emit_store_i64(mut c, 0)
+            } else {
+                emit_local_get(mut c, tmp_i64); c.push(0xA7u8)
+                emit_local_get(mut c, tmp_i64); c.push(0xA7u8); emit_load_i64(mut c, 0)
+                emit_load_typed(mut c, val_local, val_is_f64, ir_c(ins), false)
+                c.push(0x7Cu8)
+                emit_store_i64(mut c, 0)
             }
         },
-        BytesAppend => {},
+        BytesAppend => {
+            emit_load_typed(mut c, val_local, val_is_f64, ins.a, false)
+            if ins.imm > 0 {
+                let sid = usize.wrap(ins.imm - 1)
+                emit_i64_const(mut c, str_addrs[sid])
+                if ins.imm2 == 0 {
+                    emit_call(mut c, h.fn_bytes_append)
+                } else {
+                    emit_i64_const(mut c, ins.imm2 - 1)
+                    emit_call(mut c, h.fn_list_append_varint)
+                }
+            } else {
+                emit_load_typed(mut c, val_local, val_is_f64, ins.b, false)
+                emit_call(mut c, h.fn_bytes_append)
+            }
+        },
         // OS / Traps / Assert
         OsName => {
             if dst >= 0 {
@@ -3278,8 +3630,10 @@ pub fn emit_wasm32(m: IrModule, exports: List<String>) -> List<u8> {
         fn_type_idxs.push(tidx)
     }
 
-    // Pre-intern signatures used by CallIndirect and ThreadSpawn
+    // Pre-intern signatures used by CallIndirect, ThreadSpawn, and custom Map hash/eq
     let sig_thread_spawn = intern_sig(mut sigs, WasmSig { params: [WASM_I64], results: [] })
+    let sig_map_hash = intern_sig(mut sigs, WasmSig { params: [WASM_I64], results: [WASM_I64] })
+    let sig_map_eq = intern_sig(mut sigs, WasmSig { params: [WASM_I64, WASM_I64], results: [WASM_I64] })
     for fi in 0usize..m.fns.len() {
         for ii in 0usize..m.fns[fi].insts.len() {
             if ir_dead(m.fns[fi].insts[ii]) { continue }
@@ -3322,15 +3676,20 @@ pub fn emit_wasm32(m: IrModule, exports: List<String>) -> List<u8> {
         fn_map_insert: base_h + 27,
         fn_map_lookup: base_h + 28,
         fn_map_copy: base_h + 29,
+        fn_bytes_append: base_h + 30,
+        fn_list_append_varint: base_h + 31,
+        fn_f2i_sat: base_h + 32,
         empty_list_addr: empty_list_addr,
         empty_str_addr: empty_str_addr,
         true_str_addr: true_str_addr,
         false_str_addr: false_str_addr,
         wasm_str_addr: wasm_str_addr,
         sig_thread_spawn: sig_thread_spawn,
+        sig_map_hash: sig_map_hash,
+        sig_map_eq: sig_map_eq,
     }
 
-    // Helper function signatures (strictly in order 0..29)
+    // Helper function signatures (strictly in order 0..32)
     fn_type_idxs.push(intern_sig(mut sigs, WasmSig { params: [WASM_I64], results: [WASM_I64] }))                                 // 0: alloc
     fn_type_idxs.push(intern_sig(mut sigs, WasmSig { params: [WASM_I64, WASM_I64], results: [] }))                               // 1: free
     fn_type_idxs.push(intern_sig(mut sigs, WasmSig { params: [WASM_I64, WASM_I64], results: [WASM_I64] }))                       // 2: list_new
@@ -3361,6 +3720,9 @@ pub fn emit_wasm32(m: IrModule, exports: List<String>) -> List<u8> {
     fn_type_idxs.push(intern_sig(mut sigs, WasmSig { params: [WASM_I64, WASM_I64, WASM_I64], results: [] }))                     // 27: map_insert
     fn_type_idxs.push(intern_sig(mut sigs, WasmSig { params: [WASM_I64, WASM_I64, WASM_I64], results: [WASM_I64] }))             // 28: map_lookup
     fn_type_idxs.push(intern_sig(mut sigs, WasmSig { params: [WASM_I64], results: [WASM_I64] }))                                 // 29: map_copy
+    fn_type_idxs.push(intern_sig(mut sigs, WasmSig { params: [WASM_I64, WASM_I64], results: [] }))                               // 30: bytes_append
+    fn_type_idxs.push(intern_sig(mut sigs, WasmSig { params: [WASM_I64, WASM_I64, WASM_I64], results: [] }))                     // 31: list_append_varint
+    fn_type_idxs.push(intern_sig(mut sigs, WasmSig { params: [WASM_F64, WASM_I64], results: [WASM_I64] }))                       // 32: f2i_sat
 
     // Section 1: Type Section
     var sec_type: List<u8> = []
@@ -3499,9 +3861,12 @@ pub fn emit_wasm32(m: IrModule, exports: List<String>) -> List<u8> {
     push_vec_bytes(mut sec_code, build_helper_vec_fill())
     push_vec_bytes(mut sec_code, build_helper_vec_maskdot())
     push_vec_bytes(mut sec_code, build_helper_map_new(h.fn_alloc))
-    push_vec_bytes(mut sec_code, build_helper_map_insert(h.fn_alloc, h.fn_free, h.fn_str_eq, h.fn_map_insert))
-    push_vec_bytes(mut sec_code, build_helper_map_lookup(h.fn_alloc, h.fn_str_eq))
+    push_vec_bytes(mut sec_code, build_helper_map_insert(h.fn_alloc, h.fn_free, h.fn_str_eq, h.fn_map_insert, h.sig_map_hash, h.sig_map_eq, has_table))
+    push_vec_bytes(mut sec_code, build_helper_map_lookup(h.fn_alloc, h.fn_str_eq, h.sig_map_hash, h.sig_map_eq, has_table))
     push_vec_bytes(mut sec_code, build_helper_map_copy(h.fn_alloc))
+    push_vec_bytes(mut sec_code, build_helper_bytes_append(h.fn_alloc, h.fn_free))
+    push_vec_bytes(mut sec_code, build_helper_list_append_varint(h.fn_list_push))
+    push_vec_bytes(mut sec_code, build_helper_f2i_sat())
 
     // Section 11: Data Section (static singletons + interned string literals at offset 1024)
     var sec_data: List<u8> = []

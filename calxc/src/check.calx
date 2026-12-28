@@ -170,7 +170,7 @@ struct Checker {
 
 struct CheckParCtx {
     pool: AstPool
-    tables: CheckTables
+    tables_box: List<CheckTables>
     file: String
     root_mod: String
     root_struct_end: usize
@@ -2461,12 +2461,12 @@ fn check_type_expr_ex(pool: AstPool, t: CheckTables, c: mut Checker, raw: String
         let last_b = raw.byte_at(rlen - 1)
         if last_b == b'?' and rlen > 1 and is_plain_ident_range(raw, 0, rlen - 1) {
             let b0_q = raw.byte_at(0)
-            if not (b0_q == b'A' and raw.starts_with("ArenaList")) and not (has_al and (b0_q >= 128u8 or t.alias_b0[usize(b0_q)])) {
+            if not (b0_q == b'A' and raw.starts_with("ArenaList")) and not (b0_q == b'n' and rlen == 6 and raw == "never?") and not (b0_q == b'v' and rlen == 5 and raw == "void?") and not (has_al and (b0_q >= 128u8 or t.alias_b0[usize(b0_q)])) {
                 return
             }
         } else if last_b == b'>' and rlen > 6 and raw.starts_with("List<") and is_plain_ident_range(raw, 5, rlen - 1) {
             let b0_l = raw.byte_at(5)
-            if not (b0_l == b'v' and rlen == 10 and raw == "List<void>") and not (has_al and (b0_l >= 128u8 or t.alias_b0[usize(b0_l)])) {
+            if not (b0_l == b'v' and rlen == 10 and raw == "List<void>") and not (b0_l == b'n' and rlen == 11 and raw == "List<never>") and not (has_al and (b0_l >= 128u8 or t.alias_b0[usize(b0_l)])) {
                 return
             }
         } else if not raw.starts_with("fn(") and not raw.starts_with("unsafe ") and not raw.starts_with("extern ") {
@@ -2480,9 +2480,14 @@ fn check_type_expr_ex(pool: AstPool, t: CheckTables, c: mut Checker, raw: String
                 var err_lo = bang_p + 1
                 while err_lo < rlen and raw.byte_at(err_lo) == b' ' { err_lo += 1 }
                 if is_plain_ident_range(raw, 0, ok_hi) and is_plain_ident_range(raw, err_lo, rlen) {
+                    let b0_ok = raw.byte_at(0)
+                    let b0_err = raw.byte_at(err_lo)
                     let ok_is_never = ok_hi == 5 and raw.starts_with("never")
                     let err_is_void = (rlen - err_lo) == 4 and raw.ends_with("void")
-                    if not ok_is_never and not err_is_void {
+                    let err_is_never = (rlen - err_lo) == 5 and raw.ends_with("never")
+                    let ok_is_al = has_al and (b0_ok >= 128u8 or t.alias_b0[usize(b0_ok)])
+                    let err_is_al = has_al and (b0_err >= 128u8 or t.alias_b0[usize(b0_err)])
+                    if not ok_is_never and not err_is_void and not err_is_never and not ok_is_al and not err_is_al {
                         return
                     }
                 }
@@ -2493,6 +2498,25 @@ fn check_type_expr_ex(pool: AstPool, t: CheckTables, c: mut Checker, raw: String
         if not allow_length and c.has_lengths and c.cur_lengths.contains(raw) {
             emit(mut c, line, col, "`{raw}` is a length, a `usize`, not a type; it's an array's length, as in `[T; {raw}]`")
             return
+        }
+        if is_safe_only_mode(c.opts) and t.alias_names.len() > 0 {
+            let b0_so = raw.byte_at(0)
+            if b0_so >= 128u8 or t.alias_b0[usize(b0_so)] {
+                let r_so = resolve_alias(pool, t, c, raw.copy(), 0)
+                if r_so.starts_with("*") {
+                    let cm = c.cur_mod.copy()
+                    emit_safe_only_err(mut c, line, col, cm, String("a raw pointer type"))
+                    return
+                } else if r_so.starts_with("extern ") {
+                    let cm = c.cur_mod.copy()
+                    emit_safe_only_err(mut c, line, col, cm, String("an `extern \"C\" fn` type"))
+                    return
+                } else if r_so.starts_with("unsafe fn(") {
+                    let cm = c.cur_mod.copy()
+                    emit_safe_only_err(mut c, line, col, cm, String("an `unsafe fn` type"))
+                    return
+                }
+            }
         }
         if c.cur_fn_is_root and raw != "Self" and raw != "Error" and raw != "String" and raw != "str" and raw != "void" and raw != "never" and raw != "__any" and not is_prim_copy_type(raw.copy()) and not (c.has_type_params and c.cur_type_params.contains(raw.copy())) and not (c.has_lengths and c.cur_lengths.contains(raw.copy())) {
             let is_bi_p = raw == "List" or raw == "Map" or raw == "Set" or raw == "Deque" or raw == "Box" or raw == "Shared" or raw == "Weak" or raw == "Arena" or raw == "ArenaList" or raw == "SlotMap" or raw == "Handle" or raw == "PriorityQueue" or raw == "SortedMap" or raw == "SortedSet" or raw == "LinkedMap" or raw == "LinkedSet" or raw == "JavaHashMap" or raw == "JavaHashSet" or raw == "OpenHashMap" or raw == "OpenHashSet" or raw == "Receiver" or raw == "Sender" or raw == "Thread" or raw == "Library" or raw == "CLibrary" or raw == "Ordering" or raw == "Hasher" or raw == "Caller" or raw == "Global" or raw == "Outbox" or raw == "Inbox" or raw == "Channel" or raw == "Mutex" or raw == "RwLock" or raw == "Heap" or raw == "Slots" or raw == "Instance" or raw == "Plugin" or raw == "Instant" or raw == "Timestamp" or raw == "Duration" or raw == "Command" or raw == "Output" or raw == "Status" or raw == "Child" or raw == "File" or raw == "Lines" or raw == "NbtFile" or raw == "TcpListener" or raw == "TcpStream" or raw == "UdpSocket" or raw == "WebSocket" or raw == "AtomicI32" or raw == "AtomicI64" or raw == "AtomicU32" or raw == "AtomicU64" or raw == "AtomicUsize" or raw == "AtomicBool" or raw == "Rng" or raw == "Json" or raw == "Toml" or raw == "Yaml"
@@ -2587,6 +2611,25 @@ fn check_type_expr_ex(pool: AstPool, t: CheckTables, c: mut Checker, raw: String
             emit_safe_only_err(mut c, line, col, cm, String("an `unsafe fn` type"))
             return
         }
+        if t.alias_names.len() > 0 and not s.is_empty() {
+            let sb0_so = s.byte_at(0)
+            if sb0_so >= 128u8 or t.alias_b0[usize(sb0_so)] {
+                let r_so2 = resolve_alias(pool, t, c, s.copy(), 0)
+                if r_so2.starts_with("*") {
+                    let cm = c.cur_mod.copy()
+                    emit_safe_only_err(mut c, line, col, cm, String("a raw pointer type"))
+                    return
+                } else if r_so2.starts_with("extern ") {
+                    let cm = c.cur_mod.copy()
+                    emit_safe_only_err(mut c, line, col, cm, String("an `extern \"C\" fn` type"))
+                    return
+                } else if r_so2.starts_with("unsafe fn(") {
+                    let cm = c.cur_mod.copy()
+                    emit_safe_only_err(mut c, line, col, cm, String("an `unsafe fn` type"))
+                    return
+                }
+            }
+        }
     }
 
     if s.starts_with("fn(") or s.starts_with("unsafe fn(") or s.starts_with("extern ") {
@@ -2639,6 +2682,10 @@ fn check_type_expr_ex(pool: AstPool, t: CheckTables, c: mut Checker, raw: String
 
     if s.ends_with("?") and s.len() > 1 {
         let inn = s[0..s.len() - 1].copy()
+        if inn == "void" or inn == "()" {
+            emit(mut c, line, col, "an optional can't hold `()`")
+            return
+        }
         if strip_generic_base(inn.copy()) == "ArenaList" {
             emit(mut c, line, col, "`{s}` holds an `ArenaList`, which can't be inside another type")
             return
@@ -4517,7 +4564,7 @@ fn check_fn_decls_and_build_kind(pool: AstPool, t: CheckTables, c: mut Checker, 
     var rej_impl_lines: List<i64> = []
     var rej_impl_mems: List<String> = []
 
-    let lim_fns = if skip_fn_sigs { c.root_fn_end } else { pool.fns.len() }
+    let lim_fns = pool.fns.len()
     for i in 0usize..lim_fns {
         let fd = __calxc_borrow_fn(pool.fns, i)
         if fd.name == "__pad" { continue }
@@ -4935,10 +4982,11 @@ fn check_fn_decls_and_build_kind(pool: AstPool, t: CheckTables, c: mut Checker, 
             }
         }
 
-        if has_attr(fd.attrs, String("__no_body")) and not fd.is_extern {
+        if has_attrs and not fd.is_extern and has_attr(fd.attrs, String("__no_body")) {
             emit(mut c, fd.line, 1, "function `{fd.name}` needs a body")
         }
         if fd.name == "drop" and not fd.owner_type.is_empty() and fd.trait_name.is_empty() and (fd.mod_path.is_empty() or fd.mod_path == c.root_mod) {
+            c.cur_mod = decl_mod_key(fd.mod_name, fd.mod_path)
             let d_sidx = lookup_struct_idx(t, c, strip_generic_base(fd.owner_type.copy()))
             if d_sidx >= 0 {
                 let dsd = __calxc_borrow_struct(pool.structs, usize.wrap(d_sidx))
@@ -4955,21 +5003,23 @@ fn check_fn_decls_and_build_kind(pool: AstPool, t: CheckTables, c: mut Checker, 
         if not has_attrs { continue }
 
         let fmk_at = decl_mod_key(fd.mod_name, fd.mod_path)
+        if skip_fn_sigs { c.cur_mod = fmk_at.copy() }
         let (ok_t, _, is_fall) = split_fallible(fd.ret_type)
 
         // `@test` checks
         let test_cnt = count_attr(fd.attrs, String("test"))
         if test_cnt > 0 {
-            let t_ln = find_attr_line_c(c, fmk_at.copy(), fd.line, String("test"), 1)
             if test_cnt > 1 {
                 let t_ln2 = find_attr_line_c(c, fmk_at.copy(), fd.line, String("test"), 2)
                 emit(mut c, t_ln2, 1, "`@test` is already on `{fd.name}`")
             }
             if not fd.owner_type.is_empty() {
+                let t_ln = find_attr_line_c(c, fmk_at.copy(), fd.line, String("test"), 1)
                 emit(mut c, t_ln, 1, "`@test` is for a function on its own, not one in an `impl`")
             }
             for ai in 0usize..fd.attrs.len() {
                 if fd.attrs[ai].name == "test" and fd.attrs[ai].args.len() > 0 {
+                    let t_ln = find_attr_line_c(c, fmk_at.copy(), fd.line, String("test"), 1)
                     emit(mut c, t_ln, 1, "`@test` takes no arguments: a test is named by its function")
                 }
             }
@@ -4989,16 +5039,17 @@ fn check_fn_decls_and_build_kind(pool: AstPool, t: CheckTables, c: mut Checker, 
         let exp_cnt = count_attr(fd.attrs, String("export"))
         if exp_cnt > 0 {
             export_count += 1
-            let e_ln = find_attr_line_c(c, fmk_at.copy(), fd.line, String("export"), 1)
             if exp_cnt > 1 {
                 let e_ln2 = find_attr_line_c(c, fmk_at.copy(), fd.line, String("export"), 2)
                 emit(mut c, e_ln2, 1, "`@export` is already on `{fd.name}`")
             }
             if not fd.owner_type.is_empty() {
+                let e_ln = find_attr_line_c(c, fmk_at.copy(), fd.line, String("export"), 1)
                 emit(mut c, e_ln, 1, "`@export` is for a function on its own, not one in an `impl`")
             }
             for ai in 0usize..fd.attrs.len() {
                 if fd.attrs[ai].name == "export" and fd.attrs[ai].args.len() > 0 {
+                    let e_ln = find_attr_line_c(c, fmk_at.copy(), fd.line, String("export"), 1)
                     emit(mut c, e_ln, 1, "`@export` takes no arguments")
                 }
             }
@@ -5017,7 +5068,7 @@ fn check_fn_decls_and_build_kind(pool: AstPool, t: CheckTables, c: mut Checker, 
         let expc_cnt = count_attr(fd.attrs, String("export_c"))
         if expc_cnt > 0 {
             export_c_count += 1
-            let ec_ln = find_attr_line_c(c, fmk_at.copy(), fd.line, String("export_c"), 1)
+            var ec_ln: i64 = -1
             if is_fall {
                 emit(mut c, fd.line, 1, "an `@export_c` function can't fail")
             }
@@ -5042,6 +5093,7 @@ fn check_fn_decls_and_build_kind(pool: AstPool, t: CheckTables, c: mut Checker, 
                     for ki in 0usize..fd.attrs[ai].args.len() {
                         let raw_ka = trim_s(fd.attrs[ai].args[ki].copy())
                         if c.opts.is_plugin and raw_ka.contains("host:") {
+                            if ec_ln < 0 { ec_ln = find_attr_line_c(c, fmk_at.copy(), fd.line, String("export_c"), 1) }
                             emit(mut c, ec_ln, 1, "`host: true` is only for a native program")
                         }
                         if not raw_ka.contains(":") and (raw_ka.starts_with("\"") and raw_ka.ends_with("\"")) {
@@ -5049,12 +5101,15 @@ fn check_fn_decls_and_build_kind(pool: AstPool, t: CheckTables, c: mut Checker, 
                             if is_s_ec {
                                 ec_sym = enm.copy()
                                 if enm.is_empty() or not is_valid_c_ident(enm.copy()) {
+                                    if ec_ln < 0 { ec_ln = find_attr_line_c(c, fmk_at.copy(), fd.line, String("export_c"), 1) }
                                     emit(mut c, ec_ln, 1, "`{enm}` isn't a name C can call")
                                     ec_sym_bad = true
                                 } else if enm.starts_with("cx_") or enm.starts_with("calx_") {
+                                    if ec_ln < 0 { ec_ln = find_attr_line_c(c, fmk_at.copy(), fd.line, String("export_c"), 1) }
                                     emit(mut c, ec_ln, 1, "names that start with `cx_` or `calx_` are the runtime's")
                                     ec_sym_bad = true
                                 } else if is_c_keyword(enm.copy()) {
+                                    if ec_ln < 0 { ec_ln = find_attr_line_c(c, fmk_at.copy(), fd.line, String("export_c"), 1) }
                                     emit(mut c, ec_ln, 1, "`{enm}` is a word of C's")
                                     ec_sym_bad = true
                                 }
@@ -5064,10 +5119,13 @@ fn check_fn_decls_and_build_kind(pool: AstPool, t: CheckTables, c: mut Checker, 
                             let val_s = trim_s(raw_ka[9..raw_ka.len()].copy())
                             let r_res = resolve_alias(pool, t, c, ok_t.copy(), 0)
                             if r_res == "void" or r_res == "()" or r_res.is_empty() {
+                                if ec_ln < 0 { ec_ln = find_attr_line_c(c, fmk_at.copy(), fd.line, String("export_c"), 1) }
                                 emit(mut c, ec_ln, 1, "`on_panic` is what the function gives back when it panics, and this one gives back nothing")
                             } else if not is_int_type(r_res.copy()) and r_res != "bool" {
+                                if ec_ln < 0 { ec_ln = find_attr_line_c(c, fmk_at.copy(), fd.line, String("export_c"), 1) }
                                 emit(mut c, ec_ln, 1, "`on_panic` is for a function that gives back an integer or a `bool`; one that gives back {a_type_str(r_res)} gives its zero when it panics")
                             } else if val_s.starts_with("\"") {
+                                if ec_ln < 0 { ec_ln = find_attr_line_c(c, fmk_at.copy(), fd.line, String("export_c"), 1) }
                                 emit(mut c, ec_ln, 1, "expected `{r_res}`, found `str`")
                             } else if is_int_type(r_res.copy()) {
                                 var neg_v = false
@@ -5086,16 +5144,22 @@ fn check_fn_decls_and_build_kind(pool: AstPool, t: CheckTables, c: mut Checker, 
                                 if all_d {
                                     let sv = if neg_v { -acc } else { acc }
                                     if r_res == "u8" and (sv < 0 or sv > 255) {
+                                        if ec_ln < 0 { ec_ln = find_attr_line_c(c, fmk_at.copy(), fd.line, String("export_c"), 1) }
                                         emit(mut c, ec_ln, 1, "{val_s} doesn't fit in `u8` (0 to 255)")
                                     } else if r_res == "u16" and (sv < 0 or sv > 65535) {
+                                        if ec_ln < 0 { ec_ln = find_attr_line_c(c, fmk_at.copy(), fd.line, String("export_c"), 1) }
                                         emit(mut c, ec_ln, 1, "{val_s} doesn't fit in `u16` (0 to 65535)")
                                     } else if r_res == "u32" and (sv < 0 or sv > 4294967295) {
+                                        if ec_ln < 0 { ec_ln = find_attr_line_c(c, fmk_at.copy(), fd.line, String("export_c"), 1) }
                                         emit(mut c, ec_ln, 1, "{val_s} doesn't fit in `u32` (0 to 4294967295)")
                                     } else if r_res == "i8" and (sv < -128 or sv > 127) {
+                                        if ec_ln < 0 { ec_ln = find_attr_line_c(c, fmk_at.copy(), fd.line, String("export_c"), 1) }
                                         emit(mut c, ec_ln, 1, "{val_s} doesn't fit in `i8` (-128 to 127)")
                                     } else if r_res == "i16" and (sv < -32768 or sv > 32767) {
+                                        if ec_ln < 0 { ec_ln = find_attr_line_c(c, fmk_at.copy(), fd.line, String("export_c"), 1) }
                                         emit(mut c, ec_ln, 1, "{val_s} doesn't fit in `i16` (-32768 to 32767)")
                                     } else if r_res == "i32" and (sv < -2147483648 or sv > 2147483647) {
+                                        if ec_ln < 0 { ec_ln = find_attr_line_c(c, fmk_at.copy(), fd.line, String("export_c"), 1) }
                                         emit(mut c, ec_ln, 1, "{val_s} doesn't fit in `i32` (-2147483648 to 2147483647)")
                                     }
                                 }
@@ -5106,6 +5170,7 @@ fn check_fn_decls_and_build_kind(pool: AstPool, t: CheckTables, c: mut Checker, 
             }
             if not ec_sym_bad and not ec_sym.is_empty() {
                 if seen_export_c_names.contains(ec_sym.copy()) {
+                    if ec_ln < 0 { ec_ln = find_attr_line_c(c, fmk_at.copy(), fd.line, String("export_c"), 1) }
                     emit(mut c, ec_ln, 1, "a function is already exported to C as `{ec_sym}`")
                 } else {
                     seen_export_c_names.insert(ec_sym)
@@ -5116,7 +5181,6 @@ fn check_fn_decls_and_build_kind(pool: AstPool, t: CheckTables, c: mut Checker, 
         // `@on_load` checks
         let ol_cnt = count_attr(fd.attrs, String("on_load"))
         if ol_cnt > 0 {
-            let ol_ln = find_attr_line_c(c, fmk_at.copy(), fd.line, String("on_load"), 1)
             if c.opts.is_lib {
                 emit(mut c, fd.line, 1, "`@on_load` runs as a static or shared library is loaded, so it's for `--staticlib` and `--cdylib` builds")
             } else if c.opts.is_plugin {
@@ -5131,11 +5195,13 @@ fn check_fn_decls_and_build_kind(pool: AstPool, t: CheckTables, c: mut Checker, 
                 }
                 for ai in 0usize..fd.attrs.len() {
                     if fd.attrs[ai].name == "on_load" and fd.attrs[ai].args.len() > 0 {
+                        let ol_ln = find_attr_line_c(c, fmk_at.copy(), fd.line, String("on_load"), 1)
                         emit(mut c, ol_ln, 1, "`@on_load` takes no arguments: the library runs the function as it's loaded")
                         ol_bad = true
                     }
                 }
                 if not ol_bad and not fd.owner_type.is_empty() {
+                    let ol_ln = find_attr_line_c(c, fmk_at.copy(), fd.line, String("on_load"), 1)
                     emit(mut c, ol_ln, 1, "`@on_load` is for a function on its own, not one in an `impl`; mark one that calls it")
                     ol_bad = true
                 }
@@ -15543,6 +15609,19 @@ fn build_symbol_tables(pool: AstPool, t: mut CheckTables, c: Checker) {
                 }
                 if fd.body.len() > 0 { collect_used_method_names_stmts(pool, fd.body, mut used_methods) }
             }
+            for pi in 0usize..fd.params.len() {
+                if fd.params[pi].default_expr >= 0 {
+                    collect_used_method_names_expr(pool, fd.params[pi].default_expr, mut used_methods)
+                }
+            }
+        }
+        for si in 0usize..n_st {
+            let sd = __calxc_borrow_struct(pool.structs, si)
+            for sfi in 0usize..sd.fields.len() {
+                if sd.fields[sfi].default_expr >= 0 {
+                    collect_used_method_names_expr(pool, sd.fields[sfi].default_expr, mut used_methods)
+                }
+            }
         }
         for ci in 0usize..pool.consts.len() {
             let cv = pool.consts[ci].value
@@ -15555,23 +15634,48 @@ fn build_symbol_tables(pool: AstPool, t: mut CheckTables, c: Checker) {
         }
     }
     // For large multi-file programs, skip inserting lowercase dep function imports into `t.item_imports`
-    // (only root-module fns, non-prim const mods, type/const/aliased/attr/alias imports ever query `item_imports`).
-    let filter_dep_fn_imps = n_imp > 200 and not is_safe_only_mode(c.opts)
-    var attr_fn_names = Set<String>()
+    // (only root-module fns, non-prim const mods, type/const/aliased/attr/alias/extern-colliding imports ever query `item_imports`).
+    let filter_dep_fn_imps = n_imp > 200 and not is_safe_only_mode(c.opts) and not c.opts.target_wasm
+    var keep_lc_imp_names = Set<String>()
     var non_prim_const_mods = Set<String>()
-    var pre_alias_names = Set<String>()
     if filter_dep_fn_imps {
         for fi in 0usize..n_fn {
             let fd = __calxc_borrow_fn(pool.fns, fi)
             if fd.attrs.len() == 0 { continue }
             for ai in 0usize..fd.attrs.len() {
                 if fd.attrs[ai].name == "attribute" {
-                    attr_fn_names.insert(fd.name.copy())
+                    keep_lc_imp_names.insert(fd.name.copy())
                     break
                 }
             }
         }
+        for ei in 0usize..pool.extern_fns.len() {
+            let efn = pool.extern_fns[ei].name.copy()
+            if not efn.is_empty() {
+                let b0 = efn.byte_at(0)
+                if b0 >= b'a' and b0 <= b'z' { keep_lc_imp_names.insert(efn) }
+            }
+        }
+        for si in 0usize..n_st {
+            let sd = __calxc_borrow_struct(pool.structs, si)
+            if not sd.name.is_empty() {
+                let b0 = sd.name.byte_at(0)
+                if b0 >= b'a' and b0 <= b'z' { keep_lc_imp_names.insert(sd.name.copy()) }
+            }
+        }
+        for ei in 0usize..n_en {
+            let ed = __calxc_borrow_enum(pool.enums, ei)
+            if not ed.name.is_empty() {
+                let b0 = ed.name.byte_at(0)
+                if b0 >= b'a' and b0 <= b'z' { keep_lc_imp_names.insert(ed.name.copy()) }
+            }
+        }
         for ci in 0usize..pool.consts.len() {
+            let cn = pool.consts[ci].name.copy()
+            if not cn.is_empty() {
+                let b0 = cn.byte_at(0)
+                if b0 >= b'a' and b0 <= b'z' { keep_lc_imp_names.insert(cn) }
+            }
             if ci >= c.root_const_end and pool.consts[ci].value >= 0 and not is_prim_copy_type(pool.consts[ci].type_name) {
                 if not pool.consts[ci].mod_path.is_empty() {
                     non_prim_const_mods.insert(pool.consts[ci].mod_path.copy())
@@ -15579,7 +15683,7 @@ fn build_symbol_tables(pool: AstPool, t: mut CheckTables, c: Checker) {
             }
         }
         for ti in 0usize..pool.type_alias_decls.len() {
-            pre_alias_names.insert(pool.type_alias_decls[ti].name.copy())
+            keep_lc_imp_names.insert(pool.type_alias_decls[ti].name.copy())
         }
     }
     if n_imp > 16 {
@@ -15655,7 +15759,7 @@ fn build_symbol_tables(pool: AstPool, t: mut CheckTables, c: Checker) {
             let has_alias = ii < ialen and not pool.imports[i].item_aliases[ii].is_empty() and pool.imports[i].item_aliases[ii] != item
             if skip_lc_fn_imp and not has_alias and item.len() > 0 {
                 let ib0 = item.byte_at(0)
-                if ib0 >= b'a' and ib0 <= b'z' and item != "target" and not attr_fn_names.contains(item) and (pre_alias_names.len() == 0 or not pre_alias_names.contains(item)) {
+                if ib0 >= b'a' and ib0 <= b'z' and item != "target" and not keep_lc_imp_names.contains(item) {
                     continue
                 }
             }
@@ -16682,7 +16786,148 @@ fn new_worker_checker(ctx: CheckParCtx) -> Checker {
     }
 }
 
+fn make_empty_check_tables() -> CheckTables {
+    return CheckTables {
+        struct_map: Map<String, usize>(),
+        struct_unqual_map: Map<String, i32>(),
+        enum_map: Map<String, usize>(),
+        enum_unqual_map: Map<String, i32>(),
+        alias_map: Map<String, usize>(),
+        const_set: Set<String>(),
+        const_types: Map<String, String>(),
+        fn_map: Map<String, usize>(),
+        fn_unqual_map: Map<String, i32>(),
+        method_map: Map<String, usize>(),
+        method_unqual_map: Map<String, i32>(),
+        item_imports: Map<String, String>(),
+        mod_imports: Map<String, String>(),
+        extern_map: Map<String, usize>(),
+        unsafe_fn_set: Set<String>(),
+        unsafe_method_set: Set<String>(),
+        trait_impls: Set<String>(),
+        iter_impl_counts: Map<String, i32>(),
+        iface_map: Map<String, usize>(),
+        attr_field_map: Map<String, String>(),
+        const_u64_vals: Map<String, i64>(),
+        alias_names: Set<String>(),
+        alias_b0: [false; 128],
+        aliased_imports: Set<String>(),
+        aliased_b0: [false; 128],
+        const_b0: [false; 128],
+        fn_b0: [false; 128],
+        extern_b0: [false; 128],
+        method_owner_b0: [false; 128],
+        method_owners: Set<String>(),
+        loaded_mods: Set<String>(),
+        mods_with_priv_types: Set<String>(),
+        priv_type_names: Set<String>(),
+        priv_field_struct_names: Set<String>(),
+        has_struct_enum_clash: false,
+        has_user_attr_defs: false,
+        user_attr_fn_idxs: [],
+        imp_mpaths: [],
+        const_strs: [
+            String("__any"),
+            String("__int"),
+            String("__uint"),
+            String("bool"),
+            String("str"),
+            String("char"),
+            String("f32"),
+            String("f64"),
+            String("void"),
+            String("String"),
+            String("usize"),
+            String("()"),
+            String("i32"),
+            String("i64"),
+            String("u8"),
+            String("u32"),
+            String("u64"),
+        ],
+    }
+}
+
+fn prewarm_check_tables(t: CheckTables) {
+    let k = String("")
+    _ = t.struct_map.contains(k.copy())
+    _ = t.struct_unqual_map.contains(k.copy())
+    _ = t.enum_map.contains(k.copy())
+    _ = t.enum_unqual_map.contains(k.copy())
+    _ = t.alias_map.contains(k.copy())
+    _ = t.const_set.contains(k.copy())
+    _ = t.const_types.contains(k.copy())
+    _ = t.fn_map.contains(k.copy())
+    _ = t.fn_unqual_map.contains(k.copy())
+    _ = t.method_map.contains(k.copy())
+    _ = t.method_unqual_map.contains(k.copy())
+    _ = t.item_imports.contains(k.copy())
+    _ = t.mod_imports.contains(k.copy())
+    _ = t.extern_map.contains(k.copy())
+    _ = t.unsafe_fn_set.contains(k.copy())
+    _ = t.unsafe_method_set.contains(k.copy())
+    _ = t.trait_impls.contains(k.copy())
+    _ = t.iter_impl_counts.contains(k.copy())
+    _ = t.iface_map.contains(k.copy())
+    _ = t.attr_field_map.contains(k.copy())
+    _ = t.const_u64_vals.contains(k.copy())
+    _ = t.alias_names.contains(k.copy())
+    _ = t.aliased_imports.contains(k.copy())
+    _ = t.method_owners.contains(k.copy())
+    _ = t.loaded_mods.contains(k.copy())
+    _ = t.mods_with_priv_types.contains(k.copy())
+    _ = t.priv_type_names.contains(k.copy())
+    _ = t.priv_field_struct_names.contains(k)
+}
+
 fn check_worker(ctx: mut CheckParCtx) {
+    // Shallow-clone every Map/Set header in `CheckTables` into a worker-private 64B-spaced buffer
+    // pointing to the shared read-only bucket arrays, eliminating all concurrent `key_kind = 1`
+    // writes and cross-core cache-line bouncing on `ctx.tables_box[0]`!
+    if __calxc_is_native() and ctx.tables_box.len() > 0 {
+        var wt_hdr: List<i64> = [0; 4]
+        var wt_fields: List<i64> = [0; 48]
+        var hdr_buf: List<i64> = [0; 224]
+        var wt_slot: List<CheckTables> = [make_empty_check_tables()]
+        let map_fields: List<usize> = [
+            0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21,
+            23, 29, 30, 31, 32, 33,
+        ]
+        unsafe {
+            let src_tbl_hdr: *const i64 = ctx.tables_box.as_ptr().cast<*const i64>().read()
+            let src_fields: *const i64 = src_tbl_hdr.cast<*const i64>().read()
+            let n_fields = src_tbl_hdr.add(1).read()
+            let nf_u = usize.wrap(n_fields)
+            for fi in 0usize..nf_u {
+                wt_fields[fi] = src_fields.add(fi).read()
+            }
+            let hdr_base_p: *i64 = hdr_buf.as_mut_ptr().cast<i64>()
+            let wt_ptrs: **i64 = wt_fields.as_mut_ptr().cast<*i64>()
+            let src_ptrs: *const *const i64 = src_fields.cast<*const i64>()
+            for mi in 0usize..28 {
+                let fi = map_fields[mi]
+                let orig_hdr: *const i64 = src_ptrs.add(fi).read()
+                let hbase = mi * 8
+                for k in 0usize..6 {
+                    hdr_buf[hbase + k] = orig_hdr.add(k).read()
+                }
+                hdr_buf[hbase + 3] = 1
+                hdr_buf[hbase + 6] = 0
+                wt_ptrs.add(fi).write(hdr_base_p.add(hbase))
+            }
+            wt_hdr.as_mut_ptr().cast<*i64>().write(wt_fields.as_mut_ptr().cast<i64>())
+            wt_hdr[1] = n_fields
+            wt_hdr[2] = n_fields
+            wt_slot.as_mut_ptr().cast<*i64>().write(wt_hdr.as_mut_ptr().cast<i64>())
+        }
+        check_worker_run(mut ctx, wt_slot[0])
+        return
+    }
+    let fb_t = make_empty_check_tables()
+    check_worker_run(mut ctx, fb_t)
+}
+
+fn check_worker_run(ctx: mut CheckParCtx, wt: CheckTables) {
     var wc = new_worker_checker(ctx)
     let total_fns = ctx.pool.fns.len()
     let total_structs = ctx.pool.structs.len()
@@ -16697,13 +16942,13 @@ fn check_worker(ctx: mut CheckParCtx) {
     let imp_chunk_sz = ctx.imp_chunk_sz
     let total_imp_groups = ctx.imp_mod_groups.len()
     let is_attr_runner = ctx.pool.file_path.ends_with("__calxc_attr_run.calx")
-    let has_aliases = ctx.tables.alias_map.len() > 0
-    let has_consts = ctx.tables.const_set.len() > 0
+    let has_aliases = wt.alias_map.len() > 0
+    let has_consts = wt.const_set.len() > 0
     // Grab one-shot heavy aux tasks early so they overlap with fn chunks and never cause tail stragglers!
     if __calxc_atomic_add(mut ctx.next, 4, 1) == 0 {
         __calxc_scratch_begin()
         wc.cur_mod = wc.root_mod.copy()
-        check_recursive_structs(ctx.pool, ctx.tables, mut wc)
+        check_recursive_structs(ctx.pool, wt, mut wc)
         __calxc_scratch_end()
         wc.cur_mod = __calxc_empty_str()
         if wc.diags.len() > 0 {
@@ -16714,7 +16959,7 @@ fn check_worker(ctx: mut CheckParCtx) {
     if __calxc_atomic_add(mut ctx.next, 5, 1) == 0 {
         __calxc_scratch_begin()
         wc.cur_mod = wc.root_mod.copy()
-        check_enums(ctx.pool, ctx.tables, mut wc)
+        check_enums(ctx.pool, wt, mut wc)
         __calxc_scratch_end()
         wc.cur_mod = __calxc_empty_str()
         if wc.diags.len() > 0 {
@@ -16725,7 +16970,7 @@ fn check_worker(ctx: mut CheckParCtx) {
     if __calxc_atomic_add(mut ctx.next, 6, 1) == 0 {
         __calxc_scratch_begin()
         wc.cur_mod = wc.root_mod.copy()
-        check_attr_module_rules(ctx.pool, ctx.tables, mut wc)
+        check_attr_module_rules(ctx.pool, wt, mut wc)
         __calxc_scratch_end()
         wc.cur_mod = __calxc_empty_str()
         if wc.diags.len() > 0 {
@@ -16786,19 +17031,16 @@ fn check_worker(ctx: mut CheckParCtx) {
                     check_type_bounds_list(mut wc, fd.line, fd.type_params, fd.type_bounds)
                 }
                 if fd.attrs.len() > 0 {
-                    check_target_attr_on_item(ctx.pool, ctx.tables, mut wc, wmk, fd.attrs, fd.line, fd.owner_type.is_empty())
+                    check_target_attr_on_item(ctx.pool, wt, mut wc, wmk, fd.attrs, fd.line, fd.owner_type.is_empty())
                 }
-                check_fn_sig_and_pub(ctx.pool, ctx.tables, mut wc, fd, is_r)
-                if fd.is_unsafe and safe_only and not is_r {
-                    emit_safe_only_err(mut wc, fd.line, 1, wmk.copy(), String("`unsafe fn`"))
-                }
+                check_fn_sig_and_pub(ctx.pool, wt, mut wc, fd, is_r)
                 if fd.attrs.len() == 0 or fn_matches_cur_target(fd, target_wasm) {
                     if is_r {
-                        check_fn_body(ctx.pool, ctx.tables, mut wc, fd, true)
+                        check_fn_body(ctx.pool, wt, mut wc, fd, true)
                     } else if wmk == wc.root_mod {
-                        check_fn_body(ctx.pool, ctx.tables, mut wc, fd, false)
+                        check_fn_body(ctx.pool, wt, mut wc, fd, false)
                     } else {
-                        check_fn_body_dep(ctx.pool, ctx.tables, mut wc, fd, safe_only, target_wasm)
+                        check_fn_body_dep(ctx.pool, wt, mut wc, fd, safe_only, target_wasm)
                     }
                 }
                 wc.has_type_params = false
@@ -16837,7 +17079,7 @@ fn check_worker(ctx: mut CheckParCtx) {
         wc.cur_mod = wc.root_mod.copy()
         var gi = lo
         while gi < hi {
-            check_import_items_for_mod(ctx.pool, ctx.tables, mut wc, ctx.imp_mod_groups[gi], is_attr_runner, has_aliases, has_consts)
+            check_import_items_for_mod(ctx.pool, wt, mut wc, ctx.imp_mod_groups[gi], is_attr_runner, has_aliases, has_consts)
             gi += 1
         }
         __calxc_scratch_end()
@@ -16862,8 +17104,8 @@ fn check_worker(ctx: mut CheckParCtx) {
         wc.has_lengths = false
         var si = lo
         while si < hi {
-            check_struct_priv(ctx.pool, ctx.tables, mut wc, si)
-            check_struct_nfa(ctx.pool, ctx.tables, mut wc, si, safe_only)
+            check_struct_priv(ctx.pool, wt, mut wc, si)
+            check_struct_nfa(ctx.pool, wt, mut wc, si, safe_only)
             si += 1
         }
         __calxc_scratch_end()
@@ -16879,8 +17121,8 @@ fn check_worker(ctx: mut CheckParCtx) {
         wc.has_type_params = false
         wc.has_lengths = false
         for ei in 0usize..ctx.pool.enums.len() {
-            check_enum_priv(ctx.pool, ctx.tables, mut wc, ei)
-            check_enum_nfa(ctx.pool, ctx.tables, mut wc, ei)
+            check_enum_priv(ctx.pool, wt, mut wc, ei)
+            check_enum_nfa(ctx.pool, wt, mut wc, ei)
         }
         __calxc_scratch_end()
         wc.cur_mod = __calxc_empty_str()
@@ -16967,138 +17209,54 @@ pub fn check_ast(pool: AstPool, opts: CheckOpts) -> List<Diag> {
         last_closure_fnmut_call: __calxc_empty_str(),
         closure_hint_params: __calxc_empty_str_list(),
     }
-    var ctx = CheckParCtx {
-        pool: __calxc_borrow_str_val(pool),
-        tables: CheckTables {
-            struct_map: Map<String, usize>(),
-            struct_unqual_map: Map<String, i32>(),
-            enum_map: Map<String, usize>(),
-            enum_unqual_map: Map<String, i32>(),
-            alias_map: Map<String, usize>(),
-            const_set: Set<String>(),
-            const_types: Map<String, String>(),
-            fn_map: Map<String, usize>(),
-            fn_unqual_map: Map<String, i32>(),
-            method_map: Map<String, usize>(),
-            method_unqual_map: Map<String, i32>(),
-            item_imports: Map<String, String>(),
-            mod_imports: Map<String, String>(),
-            extern_map: Map<String, usize>(),
-            unsafe_fn_set: Set<String>(),
-            unsafe_method_set: Set<String>(),
-            trait_impls: Set<String>(),
-            iter_impl_counts: Map<String, i32>(),
-            iface_map: Map<String, usize>(),
-            attr_field_map: Map<String, String>(),
-            const_u64_vals: Map<String, i64>(),
-            alias_names: Set<String>(),
-            alias_b0: [false; 128],
-            aliased_imports: Set<String>(),
-            aliased_b0: [false; 128],
-            const_b0: [false; 128],
-            fn_b0: [false; 128],
-            extern_b0: [false; 128],
-            method_owner_b0: [false; 128],
-            method_owners: Set<String>(),
-            loaded_mods: Set<String>(),
-            mods_with_priv_types: Set<String>(),
-            priv_type_names: Set<String>(),
-            priv_field_struct_names: Set<String>(),
-            has_struct_enum_clash: false,
-            has_user_attr_defs: false,
-            user_attr_fn_idxs: [],
-            imp_mpaths: [],
-            const_strs: [
-                String("__any"),
-                String("__int"),
-                String("__uint"),
-                String("bool"),
-                String("str"),
-                String("char"),
-                String("f32"),
-                String("f64"),
-                String("void"),
-                String("String"),
-                String("usize"),
-                String("()"),
-                String("i32"),
-                String("i64"),
-                String("u8"),
-                String("u32"),
-                String("u64"),
-            ],
-        },
-        file: pool.file_path.copy(),
-        root_mod: String(),
-        root_struct_end: 0,
-        root_enum_end: 0,
-        root_fn_end: 0,
-        root_const_end: 0,
-        opts: opts.copy(),
-        allow_unsafe_modules: allow_uns,
-        owning_struct_arr: [],
-        owning_enum_arr: [],
-        float_struct_arr: [],
-        handle_struct_arr: [],
-        next: [0, 0, 0, 0, 0, 0, 0],
-        chunk_order: [],
-        chunk_diags: [],
-        aux_diags: [],
-        n_chunks: 0,
-        chunk_sz: 0,
-        n_st_chunks: 0,
-        st_chunk_sz: 0,
-        imp_mod_groups: [],
-        n_imp_chunks: 0,
-        imp_chunk_sz: 0,
-    }
+    var tables = make_empty_check_tables()
 
     let prof = (variable("CALXC_PROFILE") ?? String()) == "1"
     let pt0 = if prof { unsafe { Instant.now() } } else { unsafe { Instant.now() } }
     compute_root_bounds(pool, mut c)
     let pt1 = if prof { unsafe { Instant.now() } } else { pt0 }
-    build_symbol_tables(pool, mut ctx.tables, c)
+    build_symbol_tables(pool, mut tables, c)
     let pt2 = if prof { unsafe { Instant.now() } } else { pt0 }
     let n_fns = pool.fns.len()
     let n_jobs = if __calxc_is_native() and n_fns >= 128 { check_num_jobs() } else { 1 }
     let use_par = __calxc_is_native() and n_fns >= 128 and n_jobs > 1
     __calxc_scratch_begin()
-    check_modules_and_imports(pool, ctx.tables, mut c, use_par)
+    check_modules_and_imports(pool, tables, mut c, use_par)
     __calxc_scratch_end()
     let pt3 = if prof { unsafe { Instant.now() } } else { pt0 }
     __calxc_scratch_begin()
     check_duplicate_and_builtin_decls(pool, mut c)
     let pt3b = if prof { unsafe { Instant.now() } } else { pt0 }
-    check_type_alias_cycles(pool, ctx.tables, mut c)
+    check_type_alias_cycles(pool, tables, mut c)
     let pt3c = if prof { unsafe { Instant.now() } } else { pt0 }
     if not use_par {
-        check_recursive_structs(pool, ctx.tables, mut c)
+        check_recursive_structs(pool, tables, mut c)
     }
     let pt3d = if prof { unsafe { Instant.now() } } else { pt0 }
     if not use_par {
-        check_enums(pool, ctx.tables, mut c)
+        check_enums(pool, tables, mut c)
     }
     __calxc_scratch_end()
     c.cur_mod = c.root_mod.copy()
     c.has_type_params = false
     c.has_lengths = false
     let pt4 = if prof { unsafe { Instant.now() } } else { pt0 }
-    check_consts(pool, mut ctx.tables, mut c)
+    check_consts(pool, mut tables, mut c)
     let pt5 = if prof { unsafe { Instant.now() } } else { pt0 }
     __calxc_scratch_begin()
     check_imports_wasm(pool, mut c)
     if not use_par {
-        check_attr_module_rules(pool, ctx.tables, mut c)
+        check_attr_module_rules(pool, tables, mut c)
     }
     let pt5a = if prof { unsafe { Instant.now() } } else { pt0 }
     if not use_par {
-        check_private_in_public_types(pool, ctx.tables, mut c)
+        check_private_in_public_types(pool, tables, mut c)
     }
     let pt5b = if prof { unsafe { Instant.now() } } else { pt0 }
-    check_non_fn_attrs(pool, ctx.tables, mut c, use_par)
+    check_non_fn_attrs(pool, tables, mut c, use_par)
     let pt5c = if prof { unsafe { Instant.now() } } else { pt0 }
-    check_extern_fns(pool, ctx.tables, mut c)
-    check_fn_decls_and_build_kind(pool, ctx.tables, mut c, use_par)
+    check_extern_fns(pool, tables, mut c)
+    check_fn_decls_and_build_kind(pool, tables, mut c, use_par)
     __calxc_scratch_end()
     c.cur_mod = c.root_mod.copy()
     c.has_type_params = false
@@ -17106,6 +17264,7 @@ pub fn check_ast(pool: AstPool, opts: CheckOpts) -> List<Diag> {
     let pt6 = if prof { unsafe { Instant.now() } } else { pt0 }
 
     if use_par {
+        prewarm_check_tables(tables)
         let imp_groups = build_import_mod_groups(pool, c.root_mod)
         let n_imp_chunks: usize = if imp_groups.len() > 0 { 48 } else { 0 }
         let imp_chunk_sz: usize = if n_imp_chunks > 0 { (imp_groups.len() + n_imp_chunks - 1) / n_imp_chunks } else { 1 }
@@ -17154,25 +17313,33 @@ pub fn check_ast(pool: AstPool, opts: CheckOpts) -> List<Diag> {
         for _ in 0usize..(n_st_chunks + 4 + n_imp_chunks) {
             aux_diags.push([])
         }
-        ctx.root_mod = c.root_mod.copy()
-        ctx.root_struct_end = c.root_struct_end
-        ctx.root_enum_end = c.root_enum_end
-        ctx.root_fn_end = c.root_fn_end
-        ctx.root_const_end = c.root_const_end
-        ctx.owning_struct_arr = c.owning_struct_arr.copy()
-        ctx.owning_enum_arr = c.owning_enum_arr.copy()
-        ctx.float_struct_arr = c.float_struct_arr.copy()
-        ctx.handle_struct_arr = c.handle_struct_arr.copy()
-        ctx.chunk_order = chunk_order
-        ctx.chunk_diags = chunk_diags
-        ctx.aux_diags = aux_diags
-        ctx.n_chunks = n_chunks
-        ctx.chunk_sz = chunk_sz
-        ctx.n_st_chunks = n_st_chunks
-        ctx.st_chunk_sz = st_chunk_sz
-        ctx.imp_mod_groups = imp_groups
-        ctx.n_imp_chunks = n_imp_chunks
-        ctx.imp_chunk_sz = imp_chunk_sz
+        var ctx = CheckParCtx {
+            pool: __calxc_borrow_str_val(pool),
+            tables_box: [tables],
+            file: pool.file_path.copy(),
+            root_mod: c.root_mod.copy(),
+            root_struct_end: c.root_struct_end,
+            root_enum_end: c.root_enum_end,
+            root_fn_end: c.root_fn_end,
+            root_const_end: c.root_const_end,
+            opts: opts.copy(),
+            allow_unsafe_modules: allow_uns,
+            owning_struct_arr: c.owning_struct_arr.copy(),
+            owning_enum_arr: c.owning_enum_arr.copy(),
+            float_struct_arr: c.float_struct_arr.copy(),
+            handle_struct_arr: c.handle_struct_arr.copy(),
+            next: [0, 0, 0, 0, 0, 0, 0],
+            chunk_order: chunk_order,
+            chunk_diags: chunk_diags,
+            aux_diags: aux_diags,
+            n_chunks: n_chunks,
+            chunk_sz: chunk_sz,
+            n_st_chunks: n_st_chunks,
+            st_chunk_sz: st_chunk_sz,
+            imp_mod_groups: imp_groups,
+            n_imp_chunks: n_imp_chunks,
+            imp_chunk_sz: imp_chunk_sz,
+        }
         var handles: List<i64> = []
         var w: usize = 1
         while w < n_jobs {
@@ -17213,13 +17380,13 @@ pub fn check_ast(pool: AstPool, opts: CheckOpts) -> List<Diag> {
                 __calxc_scratch_begin()
                 c.vars = []
                 if is_r {
-                    check_fn_body(pool, ctx.tables, mut c, fd, true)
+                    check_fn_body(pool, tables, mut c, fd, true)
                 } else if fmk == c.root_mod {
-                    check_fn_body(pool, ctx.tables, mut c, fd, false)
+                    check_fn_body(pool, tables, mut c, fd, false)
                 } else {
                     let s_so = is_safe_only_mode(c.opts)
                     let s_tw = c.opts.target_wasm
-                    check_fn_body_dep(pool, ctx.tables, mut c, fd, s_so, s_tw)
+                    check_fn_body_dep(pool, tables, mut c, fd, s_so, s_tw)
                 }
                 c.has_type_params = false
                 c.has_lengths = false
