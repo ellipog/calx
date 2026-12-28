@@ -305,12 +305,15 @@ pub fn emit_elf64(img: CodeImage) -> List<u8> {
         let fx = img.fixups[i]
         let next_rip = text_vaddr + fx.code_off + 4
         var target: i64 = 0
+        var has_target = true
         match fx.kind {
             StrAddr => { target = str_vaddrs[usize.wrap(fx.target)] },
             DataAddr => { target = data_vaddr + fx.target },
-            _ => {},
+            _ => { has_target = false },
         }
-        patch_u32(mut elf, text_off + fx.code_off, target - next_rip)
+        if has_target {
+            patch_u32(mut elf, text_off + fx.code_off, target - next_rip)
+        }
     }
     while i64.wrap(elf.len()) < rdata_off { elf.push(0u8) }
     __calxc_bytes_append(mut elf, rdata)
@@ -608,12 +611,15 @@ pub fn emit_elf64_so(
         let fx = img.fixups[i]
         let next_rip = text_off + fx.code_off + 4
         var target: i64 = 0
+        var has_target = true
         match fx.kind {
             StrAddr => { target = rdata_off + str_offs[usize.wrap(fx.target)] },
             DataAddr => { target = data_off + fx.target },
-            _ => {},
+            _ => { has_target = false },
         }
-        patch_u32(mut elf, text_off + fx.code_off, target - next_rip)
+        if has_target {
+            patch_u32(mut elf, text_off + fx.code_off, target - next_rip)
+        }
     }
 
     while i64.wrap(elf.len()) < rdata_off { elf.push(0u8) }

@@ -8712,6 +8712,22 @@ fn emit_extended_runtime(a: mut Asm, rt_offs: mut List<i64>, rt_used: List<bool>
         mov_rr(mut a, RSP, RBP); pop_r(mut a, RBP); ret_op(mut a)
         bind_label(mut a, l_rmerr)
         resolve_local_labels(mut a)
+    } else {
+        let l_rmerr = new_label(mut a)
+        load64(mut a, RAX, RCX, 0)
+        test_rr(mut a, RAX, RAX)
+        jcc_label(mut a, 0x84, l_rmerr)
+        push_r(mut a, RDI)
+        mov_rr(mut a, RDI, RAX)
+        mov_ri64(mut a, RAX, 87) // Linux SYS_unlink
+        syscall_op(mut a)
+        pop_r(mut a, RDI)
+        test_rr(mut a, RAX, RAX)
+        jcc_label(mut a, 0x85, l_rmerr)
+        mov_ri64(mut a, RCX, 1); mov_ri64(mut a, RDX, 0); call_rt(mut a, RT_PAIR)
+        mov_rr(mut a, RSP, RBP); pop_r(mut a, RBP); ret_op(mut a)
+        bind_label(mut a, l_rmerr)
+        resolve_local_labels(mut a)
     }
     lea_str(mut a, RCX, sio); call_rt(mut a, RT_STR_FROM_LIT)
     mov_ri64(mut a, RCX, 0); mov_rr(mut a, RDX, RAX); call_rt(mut a, RT_PAIR)
@@ -8767,6 +8783,26 @@ fn emit_extended_runtime(a: mut Asm, rt_offs: mut List<i64>, rt_used: List<bool>
         mov_rr(mut a, RSP, RBP); pop_r(mut a, RBP); ret_op(mut a)
         bind_label(mut a, l_td_err)
         resolve_local_labels(mut a)
+    } else {
+        // Linux: return Ok("/tmp")
+        mov_ri64(mut a, RCX, 8)
+        call_rt(mut a, RT_ALLOC)
+        mov_rr(mut a, R12, RAX)
+        mov_ri64(mut a, RAX, 0x00706D742F) // "/tmp\0" in little-endian
+        store64(mut a, R12, 0, RAX)
+        mov_ri64(mut a, RCX, 24)
+        call_rt(mut a, RT_ALLOC)
+        store64(mut a, RAX, 0, R12)
+        mov_ri64(mut a, R8, 4)
+        store64(mut a, RAX, 8, R8)
+        mov_ri64(mut a, R8, 8)
+        store64(mut a, RAX, 16, R8)
+        mov_ri64(mut a, RCX, 1)
+        mov_rr(mut a, RDX, RAX)
+        call_rt(mut a, RT_PAIR)
+        load64(mut a, R13, RBP, -16)
+        load64(mut a, R12, RBP, -8)
+        mov_rr(mut a, RSP, RBP); pop_r(mut a, RBP); ret_op(mut a)
     }
     lea_str(mut a, RCX, sio); call_rt(mut a, RT_STR_FROM_LIT)
     mov_ri64(mut a, RCX, 0); mov_rr(mut a, RDX, RAX); call_rt(mut a, RT_PAIR)
@@ -10151,6 +10187,17 @@ fn emit_os_ext_runtime(a: mut Asm, rt_offs: mut List<i64>, rt_used: List<bool>, 
 }
 
 fn emit_rt_scratch_ctrl(a: mut Asm, is_win: bool) {
+    if not is_win {
+        // On Linux, once multi-threading is active (DATA_MT_ACTIVE != 0), all threads share
+        // DATA_ARENA_CUR/END under DATA_ALLOC_LOCK; make scratch/ast arena control a safe no-op
+        // so we never race on global arena pointers or unmap live slabs across threads!
+        load_data64(mut a, R10, DATA_MT_ACTIVE)
+        test_rr(mut a, R10, R10)
+        let l_lnx_st = new_label(mut a)
+        jcc_label(mut a, 0x84, l_lnx_st)
+        ret_op(mut a)
+        bind_label(mut a, l_lnx_st)
+    }
     if is_win {
         let l_sc_st = new_label(mut a)
         load_data64(mut a, R10, DATA_MT_ACTIVE)
@@ -14694,7 +14741,7 @@ fn plan_fn_alloc(f: IrFn, cur_fn_idx: i64, jts: List<List<i32>>, compact_align: 
                     if kid == lid { lpos = i32.wrap(k) }
                     else if lpos >= 0 {
                         let ku = usize.wrap(kid)
-                        if not ((f.insts[ku].c_ty & 1) != 0) and match f.insts[ku].op { ListSet | ListSetUnchecked | PtrStoreIdx8 | PtrStoreIdx8Checked | ListPush | ListPop | Call => true, _ => false } {
+                        if not ((f.insts[ku].c_ty & 1) != 0) and match f.insts[ku].op { ListSet | ListSetUnchecked | PtrStoreIdx8 | PtrStoreIdx8Checked | MemStore | Store | ListPush | ListPop | BytesAppend | VecListFillI64 | Call | CallIndirect => true, _ => false } {
                             safe_fl = false; break
                         }
                     }
@@ -16924,10 +16971,12 @@ struct BfsRelaxInfo {
     rot_head_r: i32
     rot_tb: usize
     rot_eb: usize
+    lt_ptr_id: i32
+    op_ptr_id: i32
 }
 
 fn no_bfs_relax() -> BfsRelaxInfo {
-    return BfsRelaxInfo { ok: false, tb: 0, eb: 0, lt_r: -1, op_r: -1, q_r: -1, cur_r: -1, lv_r: -1, tail_r: -1, qlen_id: -1, c_delta: 0, oob_bb: -1, tail_ld_id: -1, rot_head_r: -1, rot_tb: 0, rot_eb: 0 }
+    return BfsRelaxInfo { ok: false, tb: 0, eb: 0, lt_r: -1, op_r: -1, q_r: -1, cur_r: -1, lv_r: -1, tail_r: -1, qlen_id: -1, c_delta: 0, oob_bb: -1, tail_ld_id: -1, rot_head_r: -1, rot_tb: 0, rot_eb: 0, lt_ptr_id: -1, op_ptr_id: -1 }
 }
 
 struct Slp2Dag {
@@ -17610,6 +17659,27 @@ fn match_bfs_relax(f: IrFn, fa: FnAlloc, bi: usize) -> BfsRelaxInfo {
     }
     if pred_cnt != 1 or (tb2 >= 0 and pred2_cnt != 1) { return no_bfs_relax() }
 
+    // Soundness guard: verify `nb_id` and `nl_id` have NO uses outside `{bi, tb, tb2}`
+    // so exit blocks can NEVER read uninitialized registers/slots when `bi` is fused!
+    for obi in 0usize..n_blks {
+        if obi == bi or obi == tb or (tb2 >= 0 and obi == usize.wrap(tb2)) { continue }
+        let oblen = f.blocks[obi].insts.len()
+        for oii in 0usize..oblen {
+            let ou = usize.wrap(f.blocks[obi].insts[oii])
+            if (f.insts[ou].c_ty & 1) != 0 { continue }
+            let oa = resolve_id(f, f.insts[ou].a)
+            let ob = resolve_id(f, f.insts[ou].b)
+            let oc = resolve_id(f, i32.wrap(f.insts[ou].c_ty >> 32))
+            if oa == nb_id or oa == nl_id or ob == nb_id or ob == nl_id or oc == nb_id or oc == nl_id {
+                return no_bfs_relax()
+            }
+            for oai in 0usize..f.insts[ou].args.len() {
+                let oav = resolve_id(f, f.insts[ou].args[oai])
+                if oav == nb_id or oav == nl_id { return no_bfs_relax() }
+            }
+        }
+    }
+
     return BfsRelaxInfo {
         ok: true,
         tb: tb,
@@ -17627,6 +17697,8 @@ fn match_bfs_relax(f: IrFn, fa: FnAlloc, bi: usize) -> BfsRelaxInfo {
         rot_head_r: rot_head_r,
         rot_tb: rot_tb,
         rot_eb: rot_eb,
+        lt_ptr_id: lt_ptr,
+        op_ptr_id: op_ptr,
     }
 }
 
@@ -17648,13 +17720,15 @@ struct BfsChainInfo {
     step_is_gt0: List<bool>
     step_cmp_imm: List<i64>
     last_tb: i32
+    lt_ptr_id: i32
+    op_ptr_id: i32
 }
 
 fn no_bfs_chain() -> BfsChainInfo {
     return BfsChainInfo {
         ok: false, exit_bb: 0, lt_r: -1, op_r: -1, q_r: -1, cur_r: -1, lv_r: -1, tail_r: -1,
         step_delta: [], step_extract: [], step_shift: [], step_mask: [], step_coord_r: [], step_coord_v: [], step_is_gt0: [], step_cmp_imm: [],
-        last_tb: -1,
+        last_tb: -1, lt_ptr_id: -1, op_ptr_id: -1,
     }
 }
 
@@ -17678,6 +17752,8 @@ fn match_bfs_chain(f: IrFn, fa: FnAlloc, start_bi: usize) -> BfsChainInfo {
     var s_cimm: List<i64> = []
     var lt_r: i32 = -1
     var op_r: i32 = -1
+    var lt_ptr_id_c: i32 = -1
+    var op_ptr_id_c: i32 = -1
     var q_r: i32 = -1
     var cur_r: i32 = -1
     var lv_r: i32 = -1
@@ -17702,10 +17778,11 @@ fn match_bfs_chain(f: IrFn, fa: FnAlloc, start_bi: usize) -> BfsChainInfo {
         if not b_info.ok or b_info.qlen_id >= 0 or b_info.eb != eb { break }
         if step == 0 {
             lt_r = b_info.lt_r; op_r = b_info.op_r; q_r = b_info.q_r
+            lt_ptr_id_c = b_info.lt_ptr_id; op_ptr_id_c = b_info.op_ptr_id
             cur_r = b_info.cur_r; lv_r = b_info.lv_r; tail_r = b_info.tail_r
             if tail_r == op_r or tail_r == lt_r or tail_r == cur_r or tail_r == lv_r or tail_r == q_r { break }
         } else {
-            if b_info.lt_r != lt_r or b_info.op_r != op_r or b_info.q_r != q_r or b_info.cur_r != cur_r or b_info.lv_r != lv_r or b_info.tail_r != tail_r { break }
+            if b_info.lt_r != lt_r or b_info.op_r != op_r or b_info.lt_ptr_id != lt_ptr_id_c or b_info.op_ptr_id != op_ptr_id_c or b_info.q_r != q_r or b_info.cur_r != cur_r or b_info.lv_r != lv_r or b_info.tail_r != tail_r { break }
         }
         let cid = fa.fused_tgt[cond_u]
         let ci = __calxc_borrow_inst(f.insts, usize.wrap(cid))
@@ -17829,6 +17906,8 @@ fn match_bfs_chain(f: IrFn, fa: FnAlloc, start_bi: usize) -> BfsChainInfo {
         step_is_gt0: s_gt0,
         step_cmp_imm: s_cimm,
         last_tb: i32.wrap(b_tbs[step - 1]),
+        lt_ptr_id: lt_ptr_id_c,
+        op_ptr_id: op_ptr_id_c,
     }
 }
 
@@ -19218,9 +19297,41 @@ fn emit_function(a: mut Asm, f: IrFn, cur_fn_idx: i64, jts: List<List<i32>>, com
                 else { grid_ok = false; break }
             }
             if grid_or != 4095 { grid_ok = false }
+            // Resolve backing List<i64> headers for runtime length guard (`lt.len >= 4096 && op.len >= 4096`)!
+            var lt_list_id: i32 = -1
+            var op_list_id: i32 = -1
+            if grid_ok and ch.lt_ptr_id >= 0 and match f.insts[usize.wrap(ch.lt_ptr_id)].op { ListData => true, _ => false } {
+                lt_list_id = resolve_id(f, f.insts[usize.wrap(ch.lt_ptr_id)].a)
+            }
+            if grid_ok and ch.op_ptr_id >= 0 and match f.insts[usize.wrap(ch.op_ptr_id)].op { ListData => true, _ => false } {
+                op_list_id = resolve_id(f, f.insts[usize.wrap(ch.op_ptr_id)].a)
+            }
+            if grid_ok and (lt_list_id < 0 or op_list_id < 0) { grid_ok = false }
+            if grid_ok {
+                let llu = usize.wrap(lt_list_id)
+                let olu = usize.wrap(op_list_id)
+                var lt_in_b0 = false
+                var op_in_b0 = false
+                for b0i in 0usize..f.blocks[0].insts.len() {
+                    let b0id = f.blocks[0].insts[b0i]
+                    if b0id == lt_list_id { lt_in_b0 = true }
+                    if b0id == op_list_id { op_in_b0 = true }
+                }
+                let lt_live = fa.skip_flags[llu] == 0u8 and ((fa.ssa_gpr.len() > llu and fa.ssa_gpr[llu] >= 0) or (fa.val_slot.len() > llu and fa.val_slot[llu] != 0))
+                let op_live = fa.skip_flags[olu] == 0u8 and ((fa.ssa_gpr.len() > olu and fa.ssa_gpr[olu] >= 0) or (fa.val_slot.len() > olu and fa.val_slot[olu] != 0))
+                if not (lt_in_b0 and op_in_b0 and lt_live and op_live) { grid_ok = false }
+            }
             let l_i64_fb = new_label(mut a)
             if grid_ok {
-                // Runtime safety guards: no pointer aliasing, tail <= 16376, tail <= qsafe!
+                // Runtime safety guards: lt.len >= 4096, op.len >= 4096, no pointer aliasing, tail <= 16376, tail <= qsafe!
+                load_val(mut a, f, fa, RAX, lt_list_id)
+                load64(mut a, RAX, RAX, 8)
+                cmp_ri32(mut a, RAX, 4096)
+                jcc_label(mut a, 0x82, l_i64_fb) // jb -> fallback if lt.len < 4096
+                load_val(mut a, f, fa, RAX, op_list_id)
+                load64(mut a, RAX, RAX, 8)
+                cmp_ri32(mut a, RAX, 4096)
+                jcc_label(mut a, 0x82, l_i64_fb) // jb -> fallback if op.len < 4096
                 cmp_rr(mut a, lt_r, op_r); jcc_label(mut a, 0x84, l_i64_fb)
                 cmp_rr(mut a, lt_r, q_r);  jcc_label(mut a, 0x84, l_i64_fb)
                 cmp_rr(mut a, op_r, q_r);  jcc_label(mut a, 0x84, l_i64_fb)
@@ -26407,19 +26518,31 @@ pub fn compile_x64_with_cdll(m: mut IrModule, os: TargetOs, c_dll_name: String, 
         xor_rr(mut a, RAX, RAX) // EXCEPTION_CONTINUE_SEARCH = 0
         ret_op(mut a)
 
-        // 3) Wrapper for `__calx_iso_run(rcx = frame)`: lazily resolve msvcrt longjmp + _resetstkoflw, then jmp orig
+        // 3) Wrapper for `__calx_iso_run(rcx = frame)`: race-free 3-state once latch (0=uninit, 1=init, 2=ready)
+        //    resolving msvcrt longjmp + _resetstkoflw BEFORE publishing DATA_ISO_VEH_REG = 2!
         while (a.buf.len() & 15) != 0 { a.buf.push(0xCCu8) }
         let wrap_run_off = here(a)
         let l_veh_ready = new_label(mut a)
+        let l_veh_spin = new_label(mut a)
+        let l_veh_init = new_label(mut a)
         load_data64(mut a, RAX, DATA_ISO_VEH_REG)
-        test_rr(mut a, RAX, RAX)
-        jcc_label(mut a, 0x85, l_veh_ready)
+        cmp_ri32(mut a, RAX, 2)
+        jcc_label(mut a, 0x84, l_veh_ready)
+        lea_data(mut a, R11, DATA_ISO_VEH_REG)
+        mov_ri64(mut a, R10, 1)
+        bind_label(mut a, l_veh_spin)
+        xor_rr(mut a, RAX, RAX)
+        lock_cmpxchg64(mut a, R11, 0, R10)
+        jcc_label(mut a, 0x84, l_veh_init)
+        cmp_ri32(mut a, RAX, 2)
+        jcc_label(mut a, 0x84, l_veh_ready)
+        pause_op(mut a)
+        jmp_label(mut a, l_veh_spin)
+        bind_label(mut a, l_veh_init)
         push_r(mut a, RBX)
         push_r(mut a, R12)
         sub_ri32(mut a, RSP, 56) // 8(ret)+16(2 push)+56=80 (16B aligned!)
         mov_rr(mut a, RBX, RCX)  // preserve frame arg
-        mov_ri64(mut a, RAX, 1)
-        store_data64(mut a, DATA_ISO_VEH_REG, RAX)
         // msvcrt.dll -> longjmp + _resetstkoflw
         lea_str(mut a, RCX, s_msvcrt); add_ri32(mut a, RCX, 4); call_iat(mut a, IAT_LOAD_LIB_A)
         mov_rr(mut a, R12, RAX)
@@ -26427,6 +26550,9 @@ pub fn compile_x64_with_cdll(m: mut IrModule, os: TargetOs, c_dll_name: String, 
         store_data64(mut a, DATA_ISO_LONGJMP, RAX)
         mov_rr(mut a, RCX, R12); lea_str(mut a, RDX, s_resetstk); add_ri32(mut a, RDX, 4); call_iat(mut a, IAT_GET_PROC_ADDR)
         store_data64(mut a, DATA_ISO_RESETSTK, RAX)
+        mfence_op(mut a)
+        mov_ri64(mut a, RAX, 2)
+        store_data64(mut a, DATA_ISO_VEH_REG, RAX)
         mov_rr(mut a, RCX, RBX) // restore frame arg
         add_ri32(mut a, RSP, 56)
         pop_r(mut a, R12)

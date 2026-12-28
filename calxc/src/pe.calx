@@ -443,15 +443,18 @@ fn patch_pe_fixups(pe: mut List<u8>, fixups: List<Fixup>, imp_slot_map: List<i64
             let coff = fx.code_off
             let next_rip_rva = text_rva + coff + 4
             var target_rva: i64 = 0
+            var has_target = true
             match fx.kind {
                 IatCall => { target_rva = iat_base + imp_p.add(usize.wrap(fx.target)).read() * 8 },
                 StrAddr => { target_rva = str_p.add(usize.wrap(fx.target)).read() },
                 DataAddr => { target_rva = data_rva + fx.target },
-                _ => {},
+                _ => { has_target = false },
             }
-            let v = target_rva - next_rip_rva
-            let u = usize.wrap(text_raw_ptr + coff)
-            pe_p.add(u).cast<u32>().write(u32.wrap(v))
+            if has_target {
+                let v = target_rva - next_rip_rva
+                let u = usize.wrap(text_raw_ptr + coff)
+                pe_p.add(u).cast<u32>().write(u32.wrap(v))
+            }
         }
     }
 }
@@ -1248,13 +1251,16 @@ pub fn emit_pe64_dll(
         let fx = img.fixups[i]
         let next_rip_rva = text_rva + fx.code_off + 4
         var target_rva: i64 = 0
+        var has_target = true
         match fx.kind {
             IatCall => { target_rva = rdata_rva + iat_off + imp_slot_map[usize.wrap(fx.target)] * 8 },
             StrAddr => { target_rva = str_rvas[usize.wrap(fx.target)] },
             DataAddr => { target_rva = data_rva + fx.target },
-            _ => {},
+            _ => { has_target = false },
         }
-        patch_u32(mut pe, text_raw_ptr + fx.code_off, target_rva - next_rip_rva)
+        if has_target {
+            patch_u32(mut pe, text_raw_ptr + fx.code_off, target_rva - next_rip_rva)
+        }
     }
     while i64.wrap(pe.len()) < rdata_raw_ptr { pe.push(0u8) }
 
@@ -1289,24 +1295,28 @@ fn patch_pe_checksum(pe: mut List<u8>, csum_off: i64) {
         var i: usize = 0
         let n32 = n & (~31usize)
         let lo_m: u64 = 0x0000FFFF0000FFFFu64
-        var s0: u64 = 0
-        var s1: u64 = 0
-        var s2: u64 = 0
-        var s3: u64 = 0
         while i < n32 {
-            let w0 = p.add(i).cast<u64>().read()
-            let w1 = p.add(i + 8).cast<u64>().read()
-            let w2 = p.add(i + 16).cast<u64>().read()
-            let w3 = p.add(i + 24).cast<u64>().read()
-            s0 = s0 + (w0 & lo_m) + ((w0 >> 16) & lo_m)
-            s1 = s1 + (w1 & lo_m) + ((w1 >> 16) & lo_m)
-            s2 = s2 + (w2 & lo_m) + ((w2 >> 16) & lo_m)
-            s3 = s3 + (w3 & lo_m) + ((w3 >> 16) & lo_m)
-            i += 32
+            // Fold carries every 8,192 bytes (256 iterations): max per-lane sum is 256 * 0x1FFFE = 0x1FFFE00 < 2^32 (zero overflow!)
+            let chunk_end = if i + 8192 < n32 { i + 8192 } else { n32 }
+            var s0: u64 = 0
+            var s1: u64 = 0
+            var s2: u64 = 0
+            var s3: u64 = 0
+            while i < chunk_end {
+                let w0 = p.add(i).cast<u64>().read()
+                let w1 = p.add(i + 8).cast<u64>().read()
+                let w2 = p.add(i + 16).cast<u64>().read()
+                let w3 = p.add(i + 24).cast<u64>().read()
+                s0 = s0 + (w0 & lo_m) + ((w0 >> 16) & lo_m)
+                s1 = s1 + (w1 & lo_m) + ((w1 >> 16) & lo_m)
+                s2 = s2 + (w2 & lo_m) + ((w2 >> 16) & lo_m)
+                s3 = s3 + (w3 & lo_m) + ((w3 >> 16) & lo_m)
+                i += 32
+            }
+            let s01 = (s0 & 0xFFFFFFFFu64) + (s0 >> 32) + (s1 & 0xFFFFFFFFu64) + (s1 >> 32)
+            let s23 = (s2 & 0xFFFFFFFFu64) + (s2 >> 32) + (s3 & 0xFFFFFFFFu64) + (s3 >> 32)
+            sum = sum + s01 + s23
         }
-        let s01 = (s0 & 0xFFFFFFFFu64) + (s0 >> 32) + (s1 & 0xFFFFFFFFu64) + (s1 >> 32)
-        let s23 = (s2 & 0xFFFFFFFFu64) + (s2 >> 32) + (s3 & 0xFFFFFFFFu64) + (s3 >> 32)
-        sum = s01 + s23
         let n4 = n & (~3usize)
         while i < n4 {
             let w: u64 = u64(p.add(i).cast<u32>().read())
