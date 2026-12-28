@@ -8,20 +8,30 @@
   1. **Stage-0 bootstrap** (builds `calxc_stage1` from `calxc/src/main.calx`), and
   2. **Differential parity oracle** (`calxc verify` runs both `calxc` and legacy `calx` side-by-side to catch compiler errors and assert identical outputs and exit codes).
 
-## Pipeline
+## Pipeline (18 Modules in `calxc/src/`)
 
 ```
 Source (.calx)
-  -> token.calx   (single-pass flat-array lexer, escapes + string interpolation)
-  -> ast.calx     (dense u32-indexed arena AST pool — zero pointer chasing)
-  -> parser.calx  (recursive descent + Pratt precedence parser + file:line:col diags)
-  -> ir.calx      (flat cache-resident SSA IR: dense ValueId / InstId / BlockId)
-  -> lower.calx   (module loader + type checker + AST -> flat SSA IR lowering)
-  -> opt.calx     (in-memory SSA optimizer: constant folding, strength reduction,
-                   mem2reg/copy-prop, CSE, inlining, DCE, loop BCE)
-  -> x64.calx     (linear-scan regalloc + raw x86-64 encoder + native micro-runtime)
-  -> pe.calx      (direct Windows PE32+ .exe linker/emitter -> KERNEL32.dll IAT)
-  -> elf.calx     (direct Linux x86-64 ELF64 static executable emitter -> raw syscalls)
+  -> main.calx     (CLI driver: build/run/test/check/verify/eval/fmt/new/clean/serve/emit-c/doctor,
+                    PE resource & PDB post-processing, parallel [c] companion DLL builder)
+  -> token.calx    (single-pass flat-array lexer, escapes + string interpolation)
+  -> ast.calx      (dense u32-indexed arena AST pool — zero pointer chasing)
+  -> parser.calx   (recursive descent + Pratt precedence parser + file:line:col diagnostics)
+  -> attr.calx     (compile-time @attribute expansion via std.meta + cached native runners)
+  -> check.calx    (semantic check options & safety/library/plugin mode validation)
+  -> ir.calx       (flat cache-resident SSA IR: dense ValueId / InstId / BlockId)
+  -> lower.calx    (module loader + type checker + safety/borrow checks + AST -> flat SSA IR)
+  -> opt.calx      (in-memory SSA optimizer: constant folding, strength reduction,
+                    mem2reg/copy-prop, CSE, inlining, DCE, loop BCE)
+  -> rt_float.calx (pure-Calx IEEE-754 float formatting/parsing & math helpers for native runtime)
+  -> x64.calx      (linear-scan regalloc + raw x86-64 encoder + native micro-runtime)
+  -> arm64.calx    (AArch64 register allocator + raw ARM64 machine-code encoder)
+  -> pe.calx       (direct Windows PE32+ .exe/.dll + COFF static/import .lib emitter)
+  -> elf.calx      (direct Linux x86-64 ELF64 executable, .so, and static .a emitter)
+  -> macho.calx    (direct macOS Mach-O 64-bit ARM64/x86-64 & Linux ARM64 ELF64 emitter)
+  -> wasm.calx     (direct WebAssembly wasm32 binary module emitter)
+  -> cheader.calx  (strict C99/C++ header emitter for --cdylib / --staticlib / --plugin)
+  -> cache.calx    (3-level parallel build cache: whole-program artifacts, binary ASTs, [c] DLLs)
 ```
 
 ## Usage
