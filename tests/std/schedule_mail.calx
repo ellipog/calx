@@ -1,0 +1,89 @@
+// std.mail's promise in every order its senders can go in: an inbox has its messages by sender, and
+// each sender's in the order they were sent, whichever thread was done first. One that collects the
+// outboxes as they come is found out.
+import std.mail.{Inbox, Mail, Outbox}
+import std.schedule.{Limits, Report, explore}
+import std.thread.{Task}
+
+// An actor's outbox, with who it is.
+struct Post {
+    from: u32,
+    outbox: Outbox<u32, i32>,
+}
+
+struct Actor {
+    id: u32,
+    to: Sender<Post>,
+}
+
+impl Task for Actor {
+    fn run(own self) {
+        var me = self
+        var o = Outbox<u32, i32>.new()
+        o.send(0, i32.wrap(me.id) * 10)
+        o.send(0, i32.wrap(me.id) * 10 + 1)
+        me.to.send(Post { from: me.id, outbox: o })
+    }
+}
+
+enum Way {
+    // By sender, once they're all there.
+    Sorted,
+    AsTheyCome,
+    // Straight to the inbox, with no `Mail` that would notice.
+    PastTheMail,
+}
+
+fn round(way: Way) {
+    var posts = Receiver<Post>()
+    for id in 1u32..=3 {
+        _ = unsafe { Thread.spawn(Actor { id: id, to: posts.sender() }) }
+    }
+    var all = List<Post>()
+    while let p = posts.wait() {
+        all.push(p)
+    }
+    if way == Way.Sorted {
+        all.sort_by_key(|p| p.from)
+    }
+    var mail = Mail<u32, i32>.new()
+    var inbox = Inbox<i32>.new()
+    for i in 0..all.len() {
+        let from = all[i].from
+        if way == Way.PastTheMail {
+            inbox.deliver(from, i32.wrap(from) * 10)
+            inbox.deliver(from, i32.wrap(from) * 10 + 1)
+        } else {
+            mail.collect(from, mut all[i].outbox)
+        }
+    }
+    while let letter = mail.next() {
+        inbox.deliver(letter.from, letter.message)
+    }
+    var got = List<i32>()
+    while let (_, m) = inbox.next() {
+        got.push(m)
+    }
+    assert(got == [10, 11, 20, 21, 30, 31], "the inbox has {got}")
+}
+
+fn show(r: Report) {
+    let n = r.runs - r.alike
+    match r.outcome {
+        Failed { why, .. } => println("Failed: {why}"),
+        _ => println("{r.outcome}, {n} orders"),
+    }
+}
+
+fn main() {
+    // Six orders for three outboxes to come in, and in each of them the same inbox.
+    show(explore(|| round(Way.Sorted)))
+    show(explore(|| round(Way.AsTheyCome)))
+    show(explore(|| round(Way.PastTheMail)))
+    // The plain order is one in which it happens to be right.
+    show(explore(|| round(Way.PastTheMail), Limits { turns: some(0) }))
+    // out: Verified, 6 orders
+    // out: Failed: mail from 2 is collected after mail from 3; collect outboxes in ascending sender id, once each a round
+    // out: Failed: assertion failed: the inbox has [10, 11, 30, 31, 20, 21]
+    // out: Bounded(0), 1 orders
+}

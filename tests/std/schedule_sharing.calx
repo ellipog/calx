@@ -1,0 +1,295 @@
+// What threads share by atomics and `Global`s, in every order: a compare and swap with and without
+// another try, locks taken in opposite orders, a flag that cancels jobs, one that waits by looking,
+// and which steps are the same in either order.
+import std.memory.{Global}
+import std.schedule.{Limits, Report, explore, point}
+import std.thread.{Task}
+
+fn show(what: String, r: Report) {
+    let found = match r.outcome {
+        Failed { why, .. } => "Failed: {why}",
+        _ => "{r.outcome}",
+    }
+    let n = r.runs - r.alike
+    println("{what}: {found}, {n} order{if n == 1 { "" } else { "s" }}")
+}
+
+enum Act {
+    Load(usize),
+    Store(usize, i64),
+    // Loads it, and stores one more.
+    Bump(usize),
+    // One more by a compare and swap, tried so many times.
+    Swap(usize, i32),
+    // Looks until it isn't 0.
+    Until(usize),
+    // Two loads, of which the second can't be 2 if the first was 1.
+    NotOneThenTwo(usize),
+    // If the second is 1, the first has to be.
+    Behind(usize, usize),
+    Point,
+}
+
+struct Acts {
+    shared: *i64,
+    acts: List<Act>,
+}
+
+unsafe impl Send for Acts {}
+
+impl Task for Acts {
+    fn run(own self) {
+        for a in self.acts {
+            unsafe {
+                act(self.shared, a)
+            }
+        }
+    }
+}
+
+unsafe fn act(s: *i64, a: Act) {
+    unsafe {
+        match a {
+            Load(i) => _ = s.add(i).atomic_load_relaxed(),
+            Store(i, n) => s.add(i).atomic_store_relaxed(n),
+            Bump(i) => s.add(i).atomic_store_relaxed(s.add(i).atomic_load_relaxed() + 1),
+            Swap(i, tries) => {
+                for _ in 0..tries {
+                    let was = s.add(i).atomic_load_relaxed()
+                    if s.add(i).atomic_cas_acq_rel(was, was + 1) {
+                        break
+                    }
+                }
+            },
+            Until(i) => {
+                while s.add(i).atomic_load_relaxed() == 0 {}
+            },
+            NotOneThenTwo(i) => {
+                let first = s.add(i).atomic_load_relaxed()
+                let second = s.add(i).atomic_load_relaxed()
+                assert(first != 1 or second != 2, "saw 1 and then 2")
+            },
+            Behind(i, j) => {
+                let flag = s.add(j).atomic_load_relaxed()
+                let data = s.add(i).atomic_load_relaxed()
+                assert(flag == 0 or data == 1, "the flag is up and it's {data}")
+            },
+            Point => point(),
+        }
+    }
+}
+
+// Runs a thread for each list, and then holds the first number they share to `want`, if it's given.
+fn all(threads: List<List<Act>>, want: i64?) {
+    unsafe {
+        let shared = Box([0i64; 4]).into_ptr()
+        var running = List<Thread>()
+        for acts in threads {
+            running.push(Thread.spawn(Acts { shared: shared.cast<i64>(), acts: acts.copy() }))
+        }
+        while let t = running.pop() {
+            t.join()
+        }
+        let last = shared.to_box()
+        assert(want == none or some(last.value[0]) == want, "it's {last.value[0]}")
+    }
+}
+
+// The same with two threads that start once `used` other addresses have been.
+fn all_after(used: usize, a: Act, b: Act, want: i64?) {
+    unsafe {
+        let shared = Box([0i64; 3000]).into_ptr()
+        let first = shared.cast<i64>()
+        for i in 0..used {
+            _ = first.add(2 + i).atomic_load_relaxed()
+        }
+        let one = Thread.spawn(Acts { shared: first, acts: [a] })
+        let other = Thread.spawn(Acts { shared: first, acts: [b] })
+        one.join()
+        other.join()
+        let last = shared.to_box().value[0]
+        assert(want == none or some(last) == want, "it's {last}")
+    }
+}
+
+// Two locks, each a value that's taken and put back.
+struct Left {
+    n: i32,
+}
+
+struct Right {
+    n: i32,
+}
+
+struct Locks {
+    left_first: bool,
+}
+
+impl Task for Locks {
+    fn run(own self) {
+        unsafe {
+            if self.left_first {
+                let a = Global<Left>.take()!
+                let b = Global<Right>.take()!
+                Global<Right>.put(b)
+                Global<Left>.put(a)
+            } else {
+                let b = Global<Right>.take()!
+                let a = Global<Left>.take()!
+                Global<Left>.put(a)
+                Global<Right>.put(b)
+            }
+        }
+    }
+}
+
+fn locks(same_order: bool) {
+    unsafe {
+        Global<Left>.put(Left { n: 0 })
+        Global<Right>.put(Right { n: 0 })
+        let a = Thread.spawn(Locks { left_first: true })
+        let b = Thread.spawn(Locks { left_first: same_order })
+        a.join()
+        b.join()
+    }
+}
+
+// Takes two jobs, each unless it's been told to stop, and then says that the job was cancelled, or
+// forgets to.
+struct Works {
+    jobs: Receiver<i32>,
+    says: Sender<(i32, bool)>,
+    stop: *i64,
+    forgets: bool,
+}
+
+unsafe impl Send for Works {}
+
+impl Task for Works {
+    fn run(own self) {
+        var me = self
+        while let job = me.jobs.wait() {
+            let stopped = unsafe { me.stop.atomic_load_relaxed() } != 0
+            if stopped and me.forgets {
+                return
+            }
+            me.says.send((job, not stopped))
+        }
+    }
+}
+
+struct Stops {
+    stop: *i64,
+}
+
+unsafe impl Send for Stops {}
+
+impl Task for Stops {
+    fn run(own self) {
+        unsafe {
+            self.stop.atomic_store_relaxed(1)
+        }
+    }
+}
+
+fn give(to: own Sender<i32>) {
+    var t = to
+    t.send(1)
+    t.send(2)
+}
+
+// Each job has to end as done or as cancelled, and just once. How many were done goes in `seen`,
+// as a bit, which is memory from outside the check.
+unsafe fn cancels(forgets: bool, seen: *i64) {
+    unsafe {
+        let stop = Box(0i64).into_ptr()
+        let jobs = Receiver<i32>()
+        var said = Receiver<(i32, bool)>()
+        let to = jobs.sender()
+        let works = Thread.spawn(Works { jobs: jobs, says: said.sender(), stop: stop, forgets: forgets })
+        let stops = Thread.spawn(Stops { stop: stop })
+        give(to)
+        var ended = List<i32>()
+        var done = 0
+        while let (job, was_done) = said.wait() {
+            ended.push(job)
+            done += if was_done { 1 } else { 0 }
+        }
+        works.join()
+        stops.join()
+        _ = stop.to_box()
+        assert(ended == [1, 2], "these ended: {ended}")
+        seen.write(seen.read() | (1i64 << done))
+    }
+}
+
+fn main() {
+    let alike: List<(String, List<List<Act>>)> = [
+        (String("two loads"), [[Act.Load(0)], [Act.Load(0)]]),
+        (String("a load and a store"), [[Act.Load(0)], [Act.Store(0, 1)]]),
+        (String("two stores"), [[Act.Store(0, 1)], [Act.Store(0, 1)]]),
+        (String("stores in two places"), [[Act.Store(0, 1)], [Act.Store(1, 1)]]),
+        (String("two points"), [[Act.Point], [Act.Point]]),
+        (String("a point and a store"), [[Act.Point], [Act.Store(0, 1)]]),
+    ]
+    for (what, threads) in alike {
+        show(what, explore(|| all(threads, none)))
+    }
+    // Past a number of addresses the check no longer tells one from another. Then it takes the two
+    // stores to matter to each other, and an update that's lost there is still found.
+    for used in [2046usize, 2048] {
+        show("{used} others, stores in two places", explore(|| all_after(used, Act.Store(0, 1), Act.Store(1, 1), none)))
+        show("{used} others, two updates", explore(|| all_after(used, Act.Bump(0), Act.Bump(0), some(2))))
+    }
+    // Another's update between the load and the swap makes it fail, which one that tries again makes
+    // up for.
+    show(String("one try"), explore(|| all([[Act.Swap(0, 1)], [Act.Swap(0, 1)]], some(2))))
+    show(String("two tries"), explore(|| all([[Act.Swap(0, 2)], [Act.Swap(0, 2)]], some(2))))
+    // One that waits by looking could go on for ever, which must not keep out the others' mistake.
+    show(String("spins"), explore(|| all([[Act.Until(1)], [Act.Bump(0)], [Act.Bump(0), Act.Store(1, 1)]], some(2)), Limits { runs: 20000 }))
+    show(String("spins last"), explore(|| all([[Act.Bump(0)], [Act.Bump(0), Act.Store(1, 1)], [Act.Until(1)]], some(2)), Limits { runs: 20000 }))
+    show(String("the same order"), explore(|| locks(true)))
+    show(String("opposite orders"), explore(|| locks(false)))
+    unsafe {
+        let seen = Box(0i64).into_ptr()
+        show(String("cancelled"), explore(|| cancels(false, seen)))
+        // Bits 0, 1 and 2: with none done, with one, and with both.
+        println("seen: {seen.to_box().value}")
+        let other = Box(0i64).into_ptr()
+        show(String("forgets"), explore(|| cancels(true, other)))
+        _ = other.to_box()
+    }
+    // What a processor may do with relaxed stores isn't tried: this holds here and may not there. Only
+    // the order they're written in is what counts.
+    show(String("flag after data"), explore(|| all([[Act.Store(0, 1), Act.Store(1, 1)], [Act.Behind(0, 1)]], none)))
+    show(String("flag before data"), explore(|| all([[Act.Store(1, 1), Act.Store(0, 1)], [Act.Behind(0, 1)]], none)))
+    // It takes two turns: to the other thread after the first store, and back between its loads.
+    for turns in [some(0usize), some(1), some(2), none] {
+        show("turns {turns}", explore(|| all([[Act.Store(0, 1), Act.Store(0, 2)], [Act.NotOneThenTwo(0)]], none), Limits { turns: turns }))
+    }
+    // out: two loads: Verified, 1 order
+    // out: a load and a store: Verified, 2 orders
+    // out: two stores: Verified, 2 orders
+    // out: stores in two places: Verified, 1 order
+    // out: two points: Verified, 2 orders
+    // out: a point and a store: Verified, 1 order
+    // out: 2046 others, stores in two places: Verified, 1 order
+    // out: 2046 others, two updates: Failed: assertion failed: it's 1, 2 orders
+    // out: 2048 others, stores in two places: Verified, 2 orders
+    // out: 2048 others, two updates: Failed: assertion failed: it's 1, 2 orders
+    // out: one try: Failed: assertion failed: it's 1, 2 orders
+    // out: two tries: Verified, 4 orders
+    // out: spins: Failed: assertion failed: it's 1, 102 orders
+    // out: spins last: Failed: assertion failed: it's 1, 101 orders
+    // out: the same order: Verified, 2 orders
+    // out: opposite orders: Failed: threads wait for something that never comes, 2 orders
+    // out: cancelled: Verified, 3 orders
+    // out: seen: 7
+    // out: forgets: Failed: assertion failed: these ended: [1], 2 orders
+    // out: flag after data: Verified, 3 orders
+    // out: flag before data: Failed: assertion failed: the flag is up and it's 0, 2 orders
+    // out: turns some(0): Bounded(0), 1 order
+    // out: turns some(1): Bounded(1), 4 orders
+    // out: turns some(2): Failed: assertion failed: saw 1 and then 2, 4 orders
+    // out: turns none: Failed: assertion failed: saw 1 and then 2, 3 orders
+}

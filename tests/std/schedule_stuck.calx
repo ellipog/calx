@@ -1,0 +1,30 @@
+// A thread of a check that goes on without a step can't be stopped, and still uses what the caller lent the
+// body. So the check never returns, not even to `isolate_unsafe`: the program ends, saying why.
+// mode: once
+// status: 101
+import std.panic.{isolate_unsafe}
+import std.schedule.{explore}
+
+extern "C" {
+    fn rand() -> i32
+}
+
+fn main() {
+    let words: List<String> = ["one", "two"]
+    println("checking")    // out: checking
+    match unsafe { isolate_unsafe(|| works_on(words)) } {
+        ok => println("it came back"),
+        err(e) => println("caught {e.message}"),
+    }
+}
+
+fn works_on(words: List<String>) {
+    let r = explore(|| {
+        // C's, which the check doesn't see.
+        while unsafe { rand() } >= 0 {
+            assert(words.len() == 2)
+        }
+    })
+    println("{r.outcome}")
+}
+// stderr: std.schedule: the body has taken no step for 20 s: it waits for something the check doesn't run, or works that long on end. The program ends here, as that can't be stopped and still uses what the body does

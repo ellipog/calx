@@ -1,0 +1,221 @@
+// Regions on threads of their own behind a barrier, in every order the threads can go in: one
+// thread tells each to tick and waits for them all, then hands on what crossed. Whatever the order,
+// each entity ends in one region, a worker that fails or is cancelled gives back what it holds, and
+// the world is the same. The mistakes such a barrier can have are made on purpose, and found.
+import std.panic.{isolate}
+import std.schedule.{Limits, explore, sample}
+import std.thread.{Task}
+
+// A mistake to make.
+enum Fault {
+    Right,
+    // The barrier hands on what crossed as it comes, not in the order of the regions.
+    AsTheyCome,
+    // A worker that fails says nothing.
+    DiesQuietly,
+    // The barrier doesn't wait for the last.
+    TooEarly,
+    // A worker that's cancelled forgets what it was just given.
+    ForgetsLast,
+}
+
+enum Job {
+    // What came to the region, to hold from now on.
+    Tick(List<i32>),
+    Cancel,
+}
+
+struct Done {
+    from: usize,
+    // What leaves, and for which region, or all it holds once it was cancelled.
+    leaves: List<(usize, i32)>,
+    ends: bool,
+}
+
+struct Worker {
+    id: usize,
+    count: usize,
+    holds: List<i32>,
+    // The tick in which it fails, if it does.
+    fails: usize?,
+    fault: Fault,
+    jobs: Receiver<Job>,
+    done: Sender<Done>,
+}
+
+// Where a region's tick sends each of what it holds: the odd ones go on, as far as they say.
+fn split(id: usize, count: usize, holds: List<i32>, breaks: bool) -> (List<i32>, List<(usize, i32)>) {
+    var stay = List<i32>()
+    var go = List<(usize, i32)>()
+    for e in holds {
+        if e % 2 == 1 {
+            go.push(((id + usize.wrap(e)) % count, e))
+        } else {
+            stay.push(e)
+        }
+        if breaks {
+            panic("region {id} broke")
+        }
+    }
+    return (stay, go)
+}
+
+impl Task for Worker {
+    fn run(own self) {
+        var me = self
+        var n: usize = 0
+        while let job = me.jobs.wait() {
+            match job {
+                Tick(came) => {
+                    for e in came {
+                        me.holds.push(e)
+                    }
+                    let breaks = me.fails == some(n)
+                    let id = me.id
+                    let count = me.count
+                    let holds = me.holds.copy()
+                    match isolate(|| split(id, count, holds, breaks)) {
+                        ok(r) => {
+                            me.holds = r.0.copy()
+                            me.done.send(Done { from: id, leaves: r.1.copy(), ends: false })
+                        },
+                        // Nothing moved, so it holds what it did.
+                        err(_) => {
+                            if me.fault == Fault.DiesQuietly {
+                                return
+                            }
+                            me.done.send(Done { from: id, leaves: [], ends: false })
+                        },
+                    }
+                    n += 1
+                },
+                Cancel => {
+                    if me.fault == Fault.ForgetsLast {
+                        _ = me.holds.pop()
+                    }
+                    me.done.send(Done { from: me.id, leaves: me.holds.map(|e| (0usize, e)), ends: true })
+                    return
+                },
+            }
+        }
+    }
+}
+
+struct Plan {
+    count: usize,
+    ticks: usize,
+    // The region that fails, and when.
+    fails: (usize, usize)?,
+    fault: Fault,
+}
+
+// Runs the regions, and gives what each held at the end.
+fn run(p: Plan) -> List<List<i32>> {
+    var done = Receiver<Done>()
+    var jobs = List<Sender<Job>>()
+    var threads = List<Thread>()
+    for id in 0..p.count {
+        let mine = Receiver<Job>()
+        jobs.push(mine.sender())
+        var fails: usize? = none
+        if let f = p.fails {
+            if f.0 == id {
+                fails = some(f.1)
+            }
+        }
+        let holds: List<i32> = [i32.wrap(id * 2 + 1), i32.wrap(id * 2 + 2)]
+        threads.push(unsafe { Thread.spawn(Worker { id: id, count: p.count, holds: holds, fails: fails, fault: p.fault, jobs: mine, done: done.sender() }) })
+    }
+    var going = List<List<i32>>()
+    for _ in 0..p.count {
+        going.push([])
+    }
+    for _ in 0..p.ticks {
+        for id in 0..p.count {
+            let give = going[id].copy()
+            going[id].clear()
+            jobs[id].send(Job.Tick(give))
+        }
+        // The barrier.
+        var all = List<Done>()
+        let wait_for = if p.fault == Fault.TooEarly { p.count - 1 } else { p.count }
+        for _ in 0..wait_for {
+            all.push(done.wait() ?? panic("every worker has gone"))
+        }
+        if p.fault != Fault.AsTheyCome {
+            all.sort_by_key(|d| d.from)
+        }
+        for d in all {
+            for (to, e) in d.leaves {
+                going[to].push(e)
+            }
+        }
+    }
+    for id in 0..p.count {
+        jobs[id].send(Job.Cancel)
+    }
+    var out = going.copy()
+    var ended: usize = 0
+    while ended < p.count {
+        let d = done.wait() ?? panic("every worker has gone")
+        if d.ends {
+            ended += 1
+        }
+        for (_, e) in d.leaves {
+            out[d.from].push(e)
+        }
+    }
+    while let t = threads.pop() {
+        t.join()
+    }
+    return out
+}
+
+// What has to hold however the threads went: `right`, which is what one after another gives.
+fn check(p: Plan, right: List<List<i32>>) {
+    let out = run(p)
+    var all = List<i32>()
+    for r in out {
+        for e in r {
+            all.push(e)
+        }
+    }
+    all.sort()
+    for i in 1..all.len() {
+        assert(all[i - 1] != all[i], "entity {all[i]} is in two regions")
+    }
+    assert(all.len() == p.count * 2, "{all.len()} entities are left of {p.count * 2}")
+    assert(out == right, "it ends as {out}, not {right}")
+}
+
+fn show(name: str, p: Plan) {
+    let right = run(Plan { count: p.count, ticks: p.ticks, fails: p.fails, fault: Fault.Right })
+    let r = explore(|| check(p, right), Limits { left_unread: false })
+    match r.outcome {
+        Failed { why, .. } => println("{name}: {why}"),
+        _ => println("{name}: {r.outcome}, {r.runs} runs of up to {r.steps} steps, {r.threads} threads"),
+    }
+}
+
+fn main() {
+    show("two regions", Plan { count: 2, ticks: 2, fails: none, fault: Fault.Right })
+    // out: two regions: Verified, 8 runs of up to 40 steps, 3 threads
+    show("three regions", Plan { count: 3, ticks: 1, fails: none, fault: Fault.Right })
+    // out: three regions: Verified, 36 runs of up to 47 steps, 4 threads
+    show("no ticks", Plan { count: 2, ticks: 0, fails: none, fault: Fault.Right })
+    // out: no ticks: Verified, 2 runs of up to 24 steps, 3 threads
+    show("one fails", Plan { count: 2, ticks: 2, fails: some((1, 0)), fault: Fault.Right })
+    // out: one fails: Verified, 8 runs of up to 40 steps, 3 threads
+    show("as they come", Plan { count: 3, ticks: 1, fails: none, fault: Fault.AsTheyCome })
+    // out: as they come: assertion failed: it ends as [[2], [1, 5, 3, 4], [6]], not [[2], [1, 3, 5, 4], [6]]
+    show("dies quietly", Plan { count: 2, ticks: 2, fails: some((1, 0)), fault: Fault.DiesQuietly })
+    // out: dies quietly: threads wait for something that never comes
+    show("too early", Plan { count: 2, ticks: 2, fails: none, fault: Fault.TooEarly })
+    // out: too early: assertion failed: it ends as [[3, 2], [1, 4]], not [[1, 2], [3, 4]]
+    show("forgets the last", Plan { count: 2, ticks: 1, fails: none, fault: Fault.ForgetsLast })
+    // out: forgets the last: assertion failed: 2 entities are left of 4
+    // More than can be run in every order.
+    let big = Plan { count: 6, ticks: 5, fails: some((3, 2)), fault: Fault.Right }
+    let right = run(big)
+    println("{sample(|| check(big, right), 9, Limits { runs: 300 }).outcome}")    // out: Sampled(300)
+}
