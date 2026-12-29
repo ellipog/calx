@@ -4098,6 +4098,7 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
     // Windows the PDB keeps the unique name, which the executable records, so debuggers find it.
     std::string stamp = unique_stamp();
     std::string temp_exe = (fs::path(tc.cache) / "bin" / (exe_key + "." + stamp + suffix)).string();
+    std::string link_to;  // the name the linker is given, where it isn't `temp_exe`
 #ifdef _WIN32
     fs::path temp_cdylib_dir;
     std::string temp_implib, final_implib, temp_pdb;
@@ -4112,6 +4113,9 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
         final_implib = fs::path(r.exe).replace_extension(".lib").string();
         temp_pdb = (fs::path(tc.cache) / "bin" / (exe_key + "." + stamp + ".pdb")).string();
         if (tc.mingw) {
+            // clang adds `.exe` to a name without a suffix, but not to one that ends with a dot, which
+            // Windows drops.
+            if (fs::path(dll_name).extension().empty()) link_to = temp_exe + ".";
             link_flags.push_back("-Xlinker");
             link_flags.push_back("--pdb=" + temp_pdb);
             link_flags.push_back("-Xlinker");
@@ -4141,7 +4145,7 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
     auto put_together = [&]() {
         return staticlib ? archive_objects(tc, inputs, temp_exe, verbose)
                : wasm    ? link_wasm(tc, inputs, temp_exe, link_flags, verbose)
-                         : link_program(tc, inputs, temp_exe, link_flags, verbose);
+                         : link_program(tc, inputs, link_to.empty() ? temp_exe : link_to, link_flags, verbose);
     };
     bool linked = put_together();
     if (!linked && std::any_of(inputs.begin(), inputs.end(), [](const std::string& f) { return !file_exists(f); })) {
