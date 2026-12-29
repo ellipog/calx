@@ -3,7 +3,7 @@
 // so checks never cascade speculative diagnostics on valid Calx programs.
 
 import std.env.{args, os, variable}
-import std.fs.{is_file, make_dir_all, read_text, remove_file, write_text}
+import std.fs.{is_file, make_dir_all, read, read_text, remove_file, write_text}
 import std.path.{join, parent_dir}
 import std.process.{Command}
 import std.time.{Instant}
@@ -3627,9 +3627,9 @@ fn check_consts(pool: AstPool, t: mut CheckTables, c: mut Checker) {
                             if not is_file(fpath.copy()) {
                                 emit(mut c, cd.line, 1, "there's no file `{rel}` to embed")
                             } else {
-                                match read_text(fpath) {
-                                    ok(some(txt)) => {
-                                        let sz = i64.wrap(txt.len())
+                                match read(fpath) {
+                                    ok(bytes) => {
+                                        let sz = i64.wrap(bytes.len())
                                         if sz == 0 {
                                             emit(mut c, cd.line, 1, "`{rel}` is empty")
                                         } else if (sz % elem_w) != 0 {
@@ -3638,9 +3638,6 @@ fn check_consts(pool: AstPool, t: mut CheckTables, c: mut Checker) {
                                             let exp_n = sz / elem_w
                                             emit(mut c, cd.line, 1, "`{rel}` is {sz} bytes, so the array is `[{elem_ty}; {exp_n}]`, not `{cd.type_name}`")
                                         }
-                                    },
-                                    ok(none) => {
-                                        emit(mut c, cd.line, 1, "`{rel}` is empty")
                                     },
                                     err(_) => {},
                                 }

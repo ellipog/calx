@@ -29,7 +29,7 @@ fn cli_has_flag(flag: str) -> bool {
     }
     return false
 }
-import std.fs.{is_file, read_text}
+import std.fs.{is_file, read, read_text}
 import std.path
 import std.time.{Instant}
 import ast.{AstPool, AttrUse, Diag, EnumDecl, Expr, FnDecl, MatchPat, Stmt, StructDecl, expr_arg_mut, expr_bin_op, expr_bool, expr_f64, expr_incl, expr_pat_kind, expr_un_op, new_pool, stmt_assign_op, stmt_incl, stmt_is_mut, stmt_is_par, stmt_pat_kind}
@@ -8067,6 +8067,20 @@ fn resolve_embed_file(lo: Lowerer, rel: String) -> String {
     return rel.copy()
 }
 
+// The bytes of a file `embed` names, as the text the module keeps its data in, UTF-8 or not. The
+// bytes go in once it's a `String`, which no `String` function makes of any bytes.
+fn read_embed(file: String) -> String? {
+    let bytes = match read(file) {
+        ok(b) => b,
+        err(_) => return none,
+    }
+    let text = String.from_utf8([0u8; bytes.len()]) ?? String()
+    if bytes.len() > 0 {
+        unsafe { _ = memcpy(text.as_ptr().addr().to_ptr<u8>(), bytes.as_ptr(), bytes.len()) }
+    }
+    return some(text)
+}
+
 fn embed_elem_info(ctn: String) -> (i64, bool, String) {
     let inn = parse_list_inner(ctn)
     if inn == "u16" { return (2, false, String("u16")) }
@@ -14532,6 +14546,21 @@ fn box_dyn_trait(lo: mut Lowerer, val: i32, concrete_full_tn: String, trait_name
     return fat
 }
 
+// An `f32` is an `f64` in the IR. C takes one in the low half of the register an `f64` goes in, so
+// a call to C gets an `f64` whose low half is the `f32`, and gives one back.
+fn f32_to_c(lo: mut Lowerer, v: i32, type_name: String) -> i32 {
+    if lo.target_wasm or resolve_alias(lo, type_name) != "f32" { return v }
+    let bits = lo_emit(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.F32ToBits, IrType.I64, v, -1, -1, 0, 0, 0.0, __calxc_empty_i32_list())
+    return lo_emit(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.F64FromBits, IrType.F64, bits, -1, -1, 0, 0, 0.0, __calxc_empty_i32_list())
+}
+
+// `type_name` is the result's, with aliases resolved.
+fn f32_from_c(lo: mut Lowerer, v: i32, type_name: String) -> i32 {
+    if lo.target_wasm or type_name != "f32" { return v }
+    let bits = lo_emit(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.F64ToBits, IrType.I64, v, -1, -1, 0, 0, 0.0, __calxc_empty_i32_list())
+    return lo_emit(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.F32FromBits, IrType.F64, bits, -1, -1, 0, 0, 0.0, __calxc_empty_i32_list())
+}
+
 fn lower_indirect_call(lo: mut Lowerer, callee_v: i32, raw_args: List<i32>) -> i32 {
     let cl_ic = lo.cur_line
     if lo.fn_trace_pushed and cl_ic > 0 { emit_trace_line(mut lo, cl_ic) }
@@ -14539,7 +14568,13 @@ fn lower_indirect_call(lo: mut Lowerer, callee_v: i32, raw_args: List<i32>) -> i
     let rtn = resolve_alias(lo, fn_ret_from_sig(sig.copy()))
     let rty = if rtn.is_empty() { IrType.I64 } else { parse_ir_type(rtn.copy(), lo.struct_map) }
     if sig.starts_with("extern ") {
-        let res = lo_emit(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.CallIndirect, rty, callee_v, -1, -1, 1, 0, 0.0, raw_args.copy())
+        let ptns = parse_fn_param_types(sig)
+        var c_args: List<i32> = []
+        for i in 0usize..raw_args.len() {
+            c_args.push(if i < ptns.len() { f32_to_c(mut lo, raw_args[i], ptns[i]) } else { raw_args[i] })
+        }
+        var res = lo_emit(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.CallIndirect, rty, callee_v, -1, -1, 1, 0, 0.0, c_args)
+        res = f32_from_c(mut lo, res, rtn)
         if not rtn.is_empty() { tag_val_from_type_name(mut lo, res, rtn) }
         return res
     }
@@ -19189,7 +19224,7 @@ fn lower_expr_method_call(lo: mut Lowerer, e: Expr) -> i32 {
                         lo.cur_const_mod = saved_cm
                         let ctn = find_str_str(lo.const_types, ek.copy()) ?? String()
                         let (ew, _, _) = embed_elem_info(ctn)
-                        if let ok(some(txt)) = read_text(cand) {
+                        if let txt = read_embed(cand) {
                             let n_elems = i64.wrap(txt.len()) / ew
                             let r = lo_emit(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.ConstInt, IrType.I64, -1, -1, -1, n_elems, 0, 0.0, __calxc_empty_i32_list())
                             mark_val_unsigned(mut lo, r)
@@ -19234,36 +19269,6 @@ fn lower_expr_method_call(lo: mut Lowerer, e: Expr) -> i32 {
                 let (fi2, fk2) = resolve_fn_name(lo, "{tname}__{e.text}")
                 fidx3 = fi2
                 fkey3 = fk2
-            }
-            if lo.uses_mem_drop and (fkey3 == "std.c::CLibrary__open" or (tname == "CLibrary" and e.text == "open")) and e.args.len() == 1 {
-                let p_str = lower_expr(mut lo, e.args[0])
-                let p_cstr = lo_emit(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.Load, IrType.Ptr, p_str, -1, -1, 0, 0, 0.0, __calxc_empty_i32_list())
-                let z0 = emit_cint(mut lo, IrType.I64, 0)
-                let one1 = emit_cint(mut lo, IrType.I64, 1)
-                let fp_la = emit_dlsym_dll_ptr(mut lo, String("kernel32.dll"), String("LoadLibraryA"))
-                let h_cl = lo_emit(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.CallIndirect, IrType.Ptr, fp_la, -1, -1, 1, 0, 0.0, [p_cstr])
-                let ok_cl = lo_emit(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.CmpNe, IrType.Bool, h_cl, z0, -1, 0, 0, 0.0, __calxc_empty_i32_list())
-                let rsl_cl = lo_emit(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.Alloca, IrType.Ptr, -1, -1, -1, 8, 0, 0.0, __calxc_empty_i32_list())
-                let b_ok_cl = lo_new_blk(mut lo.cur_fn, lo.cint_active, 0)
-                let b_er_cl = lo_new_blk(mut lo.cur_fn, lo.cint_active, 0)
-                let b_dn_cl = lo_new_blk(mut lo.cur_fn, lo.cint_active, 0)
-                lo_emit_v(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.CondBr, ok_cl, -1, -1, i64(b_ok_cl), i64(b_er_cl), __calxc_empty_i32_list())
-                lo.cur_blk = b_ok_cl
-                let box_cl = emit_alloc_record(mut lo, IrType.Ptr, [h_cl])
-                let res_ok_cl = lo_emit(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.PairNew, IrType.Ptr, one1, box_cl, -1, 0, 0, 0.0, __calxc_empty_i32_list())
-                lo_emit_v(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.Store, rsl_cl, res_ok_cl, -1, 0, 0, __calxc_empty_i32_list())
-                lo_emit_v(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.Br, -1, -1, -1, i64(b_dn_cl), 0, __calxc_empty_i32_list())
-                lo.cur_blk = b_er_cl
-                let emsg_cl = lo_emit(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.ConstStr, IrType.Str, -1, -1, -1, i64(intern_str(mut lo.mod, String("can't open library"))), 0, 0.0, __calxc_empty_i32_list())
-                let res_er_cl = lo_emit(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.PairNew, IrType.Ptr, z0, emsg_cl, -1, 0, 0, 0.0, __calxc_empty_i32_list())
-                lo_emit_v(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.Store, rsl_cl, res_er_cl, -1, 0, 0, __calxc_empty_i32_list())
-                lo_emit_v(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.Br, -1, -1, -1, i64(b_dn_cl), 0, __calxc_empty_i32_list())
-                lo.cur_blk = b_dn_cl
-                let r_cl = lo_emit(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.Load, IrType.Ptr, rsl_cl, -1, -1, 0, 0, 0.0, __calxc_empty_i32_list())
-                lo.val_inner_ty.insert(r_cl, String("std.c::CLibrary"))
-                lo.val_err_ty.insert(r_cl, String("String"))
-                lo.val_type_name.insert(r_cl, String("std.c::CLibrary ! String"))
-                return r_cl
             }
             if fidx3 >= 0 {
                 let ast_fidx3 = fidx3
@@ -20143,36 +20148,6 @@ fn lower_expr_method_call(lo: mut Lowerer, e: Expr) -> i32 {
                 rty = parse_ir_type(rtn_s_st, lo.struct_map)
             }
             let resp_v_free: i32 = if fkey == "std.http.server::Server__respond" and cargs.len() >= 3 and e.args.len() >= 2 { cargs[2] } else { -1 }
-            if lo.uses_mem_drop and fkey == "std.c::CLibrary__open" and cargs.len() >= 1 {
-                let p_str = cargs[0]
-                let p_cstr = lo_emit(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.Load, IrType.Ptr, p_str, -1, -1, 0, 0, 0.0, __calxc_empty_i32_list())
-                let z0 = emit_cint(mut lo, IrType.I64, 0)
-                let one1 = emit_cint(mut lo, IrType.I64, 1)
-                let fp_la = emit_dlsym_dll_ptr(mut lo, String("kernel32.dll"), String("LoadLibraryA"))
-                let h_cl = lo_emit(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.CallIndirect, IrType.Ptr, fp_la, -1, -1, 1, 0, 0.0, [p_cstr])
-                let ok_cl = lo_emit(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.CmpNe, IrType.Bool, h_cl, z0, -1, 0, 0, 0.0, __calxc_empty_i32_list())
-                let rsl_cl = lo_emit(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.Alloca, IrType.Ptr, -1, -1, -1, 8, 0, 0.0, __calxc_empty_i32_list())
-                let b_ok_cl = lo_new_blk(mut lo.cur_fn, lo.cint_active, 0)
-                let b_er_cl = lo_new_blk(mut lo.cur_fn, lo.cint_active, 0)
-                let b_dn_cl = lo_new_blk(mut lo.cur_fn, lo.cint_active, 0)
-                lo_emit_v(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.CondBr, ok_cl, -1, -1, i64(b_ok_cl), i64(b_er_cl), __calxc_empty_i32_list())
-                lo.cur_blk = b_ok_cl
-                let box_cl = emit_alloc_record(mut lo, IrType.Ptr, [h_cl])
-                let res_ok_cl = lo_emit(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.PairNew, IrType.Ptr, one1, box_cl, -1, 0, 0, 0.0, __calxc_empty_i32_list())
-                lo_emit_v(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.Store, rsl_cl, res_ok_cl, -1, 0, 0, __calxc_empty_i32_list())
-                lo_emit_v(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.Br, -1, -1, -1, i64(b_dn_cl), 0, __calxc_empty_i32_list())
-                lo.cur_blk = b_er_cl
-                let emsg_cl = lo_emit(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.ConstStr, IrType.Str, -1, -1, -1, i64(intern_str(mut lo.mod, String("can't open library"))), 0, 0.0, __calxc_empty_i32_list())
-                let res_er_cl = lo_emit(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.PairNew, IrType.Ptr, z0, emsg_cl, -1, 0, 0, 0.0, __calxc_empty_i32_list())
-                lo_emit_v(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.Store, rsl_cl, res_er_cl, -1, 0, 0, __calxc_empty_i32_list())
-                lo_emit_v(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.Br, -1, -1, -1, i64(b_dn_cl), 0, __calxc_empty_i32_list())
-                lo.cur_blk = b_dn_cl
-                let r_cl = lo_emit(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.Load, IrType.Ptr, rsl_cl, -1, -1, 0, 0, 0.0, __calxc_empty_i32_list())
-                lo.val_inner_ty.insert(r_cl, String("std.c::CLibrary"))
-                lo.val_err_ty.insert(r_cl, String("String"))
-                lo.val_type_name.insert(r_cl, String("std.c::CLibrary ! String"))
-                return r_cl
-            }
             let res = lo_emit(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.Call, rty, -1, -1, -1, i64(fidx), 0, 0.0, cargs)
             if resp_v_free >= 0 {
                 let ra_e = __calxc_borrow_expr(lo.pool.exprs, usize.wrap(e.args[1]))
@@ -24085,36 +24060,6 @@ fn lower_expr_method_call(lo: mut Lowerer, e: Expr) -> i32 {
                 rty = parse_ir_type(rtn_s_m, lo.struct_map)
             }
             let resp_v_free: i32 = if fkey == "std.http.server::Server__respond" and cargs.len() >= 3 and e.args.len() >= 2 { cargs[2] } else { -1 }
-            if lo.uses_mem_drop and fkey == "std.c::CLibrary__open" and cargs.len() >= 1 {
-                let p_str = cargs[0]
-                let p_cstr = lo_emit(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.Load, IrType.Ptr, p_str, -1, -1, 0, 0, 0.0, __calxc_empty_i32_list())
-                let z0 = emit_cint(mut lo, IrType.I64, 0)
-                let one1 = emit_cint(mut lo, IrType.I64, 1)
-                let fp_la = emit_dlsym_dll_ptr(mut lo, String("kernel32.dll"), String("LoadLibraryA"))
-                let h_cl = lo_emit(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.CallIndirect, IrType.Ptr, fp_la, -1, -1, 1, 0, 0.0, [p_cstr])
-                let ok_cl = lo_emit(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.CmpNe, IrType.Bool, h_cl, z0, -1, 0, 0, 0.0, __calxc_empty_i32_list())
-                let rsl_cl = lo_emit(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.Alloca, IrType.Ptr, -1, -1, -1, 8, 0, 0.0, __calxc_empty_i32_list())
-                let b_ok_cl = lo_new_blk(mut lo.cur_fn, lo.cint_active, 0)
-                let b_er_cl = lo_new_blk(mut lo.cur_fn, lo.cint_active, 0)
-                let b_dn_cl = lo_new_blk(mut lo.cur_fn, lo.cint_active, 0)
-                lo_emit_v(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.CondBr, ok_cl, -1, -1, i64(b_ok_cl), i64(b_er_cl), __calxc_empty_i32_list())
-                lo.cur_blk = b_ok_cl
-                let box_cl = emit_alloc_record(mut lo, IrType.Ptr, [h_cl])
-                let res_ok_cl = lo_emit(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.PairNew, IrType.Ptr, one1, box_cl, -1, 0, 0, 0.0, __calxc_empty_i32_list())
-                lo_emit_v(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.Store, rsl_cl, res_ok_cl, -1, 0, 0, __calxc_empty_i32_list())
-                lo_emit_v(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.Br, -1, -1, -1, i64(b_dn_cl), 0, __calxc_empty_i32_list())
-                lo.cur_blk = b_er_cl
-                let emsg_cl = lo_emit(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.ConstStr, IrType.Str, -1, -1, -1, i64(intern_str(mut lo.mod, String("can't open library"))), 0, 0.0, __calxc_empty_i32_list())
-                let res_er_cl = lo_emit(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.PairNew, IrType.Ptr, z0, emsg_cl, -1, 0, 0, 0.0, __calxc_empty_i32_list())
-                lo_emit_v(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.Store, rsl_cl, res_er_cl, -1, 0, 0, __calxc_empty_i32_list())
-                lo_emit_v(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.Br, -1, -1, -1, i64(b_dn_cl), 0, __calxc_empty_i32_list())
-                lo.cur_blk = b_dn_cl
-                let r_cl = lo_emit(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.Load, IrType.Ptr, rsl_cl, -1, -1, 0, 0, 0.0, __calxc_empty_i32_list())
-                lo.val_inner_ty.insert(r_cl, String("std.c::CLibrary"))
-                lo.val_err_ty.insert(r_cl, String("String"))
-                lo.val_type_name.insert(r_cl, String("std.c::CLibrary ! String"))
-                return r_cl
-            }
             let res = lo_emit(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.Call, rty, -1, -1, -1, i64(fidx), 0, 0.0, cargs)
             if resp_v_free >= 0 {
                 let ra_e = __calxc_borrow_expr(lo.pool.exprs, usize.wrap(e.args[1]))
@@ -28232,6 +28177,7 @@ fn lower_extern_dlsym_call(lo: mut Lowerer, cname: own String, ret_type: String,
     } else if ert == "i8" or ert == "u8" or ert == "i16" or ert == "u16" or ert == "i32" or ert == "u32" {
         res = narrow_int_to_type(mut lo, res, ert.copy())
     }
+    res = f32_from_c(mut lo, res, ert)
     if not ert.is_empty() { tag_val_from_type_name(mut lo, res, ert) }
     if is_sqlite_open and not lo.target_wasm {
         let z_sq = emit_cint(mut lo, IrType.I64, 0)
@@ -34525,7 +34471,7 @@ fn lower_expr_call(lo: mut Lowerer, e: Expr) -> i32 {
         if match ae.kind { StrLit => true, _ => false } {
             let cand = resolve_embed_file(lo, ae.text.copy())
             let (ew, esgn, etn) = embed_elem_info(lo.cur_const_type.copy())
-            if let ok(some(txt)) = read_text(cand) {
+            if let txt = read_embed(cand) {
                 let n_elems = i64.wrap(txt.len()) / ew
                 let sid = intern_str(mut lo.mod, txt)
                 let cs = lo_emit(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.ConstStr, IrType.Str, -1, -1, -1, i64(sid), 0, 0.0, __calxc_empty_i32_list())
@@ -34934,7 +34880,8 @@ fn lower_expr_call(lo: mut Lowerer, e: Expr) -> i32 {
         var eargs: List<i32> = []
         for ai in 0usize..e.args.len() {
             let pexp = if ai < efd.params.len() { efd.params[ai].type_name.copy() } else { String() }
-            eargs.push(lower_expr_with_expected(mut lo, e.args[ai], pexp))
+            let earg = lower_expr_with_expected(mut lo, e.args[ai], pexp.copy())
+            eargs.push(f32_to_c(mut lo, earg, pexp))
         }
         if cname == "cx_clock_ns" {
             return lo_emit(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.TimeNowNs, IrType.I64, -1, -1, -1, 0, 0, 0.0, __calxc_empty_i32_list())
@@ -36210,7 +36157,8 @@ fn lower_expr_inner(lo: mut Lowerer, eid: i32) -> i32 {
                         lo.cur_blk = lo_new_blk(mut lo.cur_fn, lo.cint_active, 0)
                         var wargs: List<i32> = []
                         for pi in 0usize..efd_i.params.len() {
-                            wargs.push(lo_emit(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.Param, ptypes_e[pi + 1], -1, -1, -1, i64.wrap(pi + 1), 0, 0.0, __calxc_empty_i32_list()))
+                            let wp = lo_emit(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.Param, ptypes_e[pi + 1], -1, -1, -1, i64.wrap(pi + 1), 0, 0.0, __calxc_empty_i32_list())
+                            wargs.push(f32_to_c(mut lo, wp, efd_i.params[pi].type_name))
                         }
                         let wres = lower_extern_dlsym_call(mut lo, link_i.copy(), efd_i.ret_type.copy(), wargs)
                         if match rty_e { Void => true, _ => false } {
@@ -36229,7 +36177,9 @@ fn lower_expr_inner(lo: mut Lowerer, eid: i32) -> i32 {
                     return fat
                 }
                 let fptr = emit_dlsym_rt_ptr(mut lo, link_i)
-                lo.val_type_name.insert(fptr, if lo.expected_type.starts_with("extern ") { lo.expected_type.copy() } else { "extern \"C\" fn() -> {efd_i.ret_type}" })
+                var ptns_i: List<String> = []
+                for pi in 0usize..efd_i.params.len() { ptns_i.push(efd_i.params[pi].type_name.copy()) }
+                lo.val_type_name.insert(fptr, if lo.expected_type.starts_with("extern ") { lo.expected_type.copy() } else { "extern \"C\" fn({ptns_i.join(", ")}) -> {efd_i.ret_type}" })
                 return fptr
             }
             err_at(mut lo, e.line, e.col, "unknown identifier `{e.text}`")
@@ -37779,7 +37729,7 @@ fn lower_expr_inner(lo: mut Lowerer, eid: i32) -> i32 {
                                     lo.cur_const_mod = saved_cm
                                     let ctn = find_str_str(lo.const_types, ek.copy()) ?? String()
                                     let (ew, esgn, etn) = embed_elem_info(ctn)
-                                    if let ok(some(txt)) = read_text(cand) {
+                                    if let txt = read_embed(cand) {
                                         let n_elems = i64.wrap(txt.len()) / ew
                                         let sid = intern_str(mut lo.mod, txt)
                                         let cs = lo_emit(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.ConstStr, IrType.Str, -1, -1, -1, i64(sid), 0, 0.0, __calxc_empty_i32_list())

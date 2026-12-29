@@ -1,0 +1,55 @@
+// Embedding a file that isn't UTF-8, as a compiled shader isn't (CLX-955): its length, single
+// elements and the whole array, as bytes and as words, from a build and from the cache's copy. With
+// `CALX` naming calxc.
+import std.env.{variable}
+import std.fs.{remove_dir_all, temp_dir, write, write_text}
+import std.path.{join}
+import std.process.{Command}
+
+const APP: str = #"
+    const WORDS: [u32; 3] = embed("shader.spv")
+    const BYTES: [u8; 12] = embed("shader.spv")
+    const SIGNED: [i8; 12] = embed("shader.spv")
+
+    fn main() {
+        println("{WORDS.len()} {WORDS[0]} {WORDS[2]} {WORDS}")
+        println("{BYTES.len()} {BYTES[9]} {BYTES} {SIGNED[9]}")
+    }
+    "#
+
+const SHORT: str = #"
+    const BYTES: [u8; 11] = embed("shader.spv")
+
+    fn main() {
+        println("{BYTES.len()}")
+    }
+    "#
+
+fn run(exe: String, args: List<String>, dir: String) -> String {
+    match Command.new(exe).args(args).dir(dir).output() {
+        ok(o) => {
+            let text = "{o.text()}{o.error_text()}".trim_end()
+            return if o.status.success() { text } else { "{text} [{o.status}]" }
+        },
+        err(e) => return "can't run {exe}: {e}",
+    }
+}
+
+fn main() {
+    let calx = variable("CALX") ?? String("calxc")
+    let dir = temp_dir()!
+    // SPIR-V's first word, a zero word, and bytes no UTF-8 has
+    let shader: List<u8> = [0x03, 0x02, 0x23, 0x07, 0, 0, 0, 0, 0xFF, 0xFE, 0xC0, 0x80]
+    write(join(dir.copy(), "shader.spv"), shader)!
+    write_text(join(dir.copy(), "app.calx"), APP)!
+    write_text(join(dir.copy(), "short.calx"), SHORT)!
+    for _ in 0..2 {
+        println(run(calx.copy(), ["run", "app.calx"], dir.copy()))
+        // out: 3 119734787 2160131839 [119734787, 0, 2160131839]
+        // out: 12 254 [3, 2, 35, 7, 0, 0, 0, 0, 255, 254, 192, 128] -2
+        // out: 3 119734787 2160131839 [119734787, 0, 2160131839]
+        // out: 12 254 [3, 2, 35, 7, 0, 0, 0, 0, 255, 254, 192, 128] -2
+    }
+    println("{run(calx, ["run", "short.calx"], dir.copy()).contains("is 12 bytes, so the array is `[u8; 12]`")}")    // out: true
+    remove_dir_all(dir)!
+}

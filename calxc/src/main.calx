@@ -7233,6 +7233,148 @@ fn patch_target_ir(m: mut IrModule, ct: CodegenTarget) {
     }
 }
 
+// "can't open PATH: " and the `n` bytes at `text`. The `String` those are is only a header, freed
+// again here. It isn't an `Alloca`, since x64.calx gives each of those 8 bytes, whatever its size.
+fn ir_open_error(m: mut IrModule, f: mut IrFn, blk: i32, file: i32, text: i32, n: i32) -> i32 {
+    let head_size = ir_int(mut f, blk, 24)
+    let head = emit_inst(mut f, blk, IrOp.HeapAlloc, IrType.Ptr, head_size, -1, -1, 0, 0, 0.0, [])
+    emit_void(mut f, blk, IrOp.Store, head, text, -1, 0, 0, [])
+    emit_void(mut f, blk, IrOp.Store, head, n, -1, 8, 0, [])
+    emit_void(mut f, blk, IrOp.Store, head, n, -1, 16, 0, [])
+    let pre = ir_text(mut m, mut f, blk, "can't open ")
+    let colon = ir_text(mut m, mut f, blk, ": ")
+    let e1 = emit_inst(mut f, blk, IrOp.StrConcat, IrType.Str, pre, file, -1, 0, 0, 0.0, [])
+    let e2 = emit_inst(mut f, blk, IrOp.StrConcat, IrType.Str, e1, colon, -1, 0, 0, 0.0, [])
+    let e3 = emit_inst(mut f, blk, IrOp.StrConcat, IrType.Str, e2, head, -1, 0, 0, 0.0, [])
+    emit_void(mut f, blk, IrOp.Free, head, head_size, -1, 0, 0, [])
+    return e3
+}
+
+fn ir_text(m: mut IrModule, f: mut IrFn, blk: i32, text: str) -> i32 {
+    return emit_inst(mut f, blk, IrOp.ConstStr, IrType.Str, -1, -1, -1, i64(intern_str(mut m, String(text))), 0, 0.0, [])
+}
+
+fn ir_int(f: mut IrFn, blk: i32, v: i64) -> i32 {
+    return emit_inst(mut f, blk, IrOp.ConstInt, IrType.I64, -1, -1, -1, v, 0, 0.0, [])
+}
+
+fn ir_call_c(f: mut IrFn, blk: i32, ty: IrType, callee: i32, given: own List<i32>) -> i32 {
+    return emit_inst(mut f, blk, IrOp.CallIndirect, ty, callee, -1, -1, 1, 0, 0.0, given)
+}
+
+// Returns the failed `Result` with `e`.
+fn ir_ret_err(f: mut IrFn, blk: i32, e: i32) {
+    let zero = ir_int(mut f, blk, 0)
+    let res = emit_inst(mut f, blk, IrOp.PairNew, IrType.Ptr, zero, e, -1, 0, 0, 0.0, [])
+    emit_void(mut f, blk, IrOp.Ret, res, -1, -1, 0, 0, [])
+}
+
+// Fails with Windows' words for its last error, as `system_words` in runtime/calx_clib.c gives
+// them: in English if Windows has them, and without the full stop. The last three are the addresses
+// of `GetLastError`, `FormatMessageW` and `WideCharToMultiByte`.
+fn ir_open_failed_win(m: mut IrModule, f: mut IrFn, start: i32, file: i32, last_error: i32, format: i32, to_utf8: i32) {
+    let zero = ir_int(mut f, start, 0)
+    let one = ir_int(mut f, start, 1)
+    let two = ir_int(mut f, start, 2)
+    let how = ir_int(mut f, start, 0x1200) // FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS
+    let english = ir_int(mut f, start, 0x409)
+    let len_at = emit_inst(mut f, start, IrOp.Alloca, IrType.Ptr, -1, -1, -1, 8, 0, 0.0, [])
+    // A 32-bit result leaves the high half of the register as it was
+    let low = ir_int(mut f, start, 0xFFFFFFFF)
+    let code_raw = ir_call_c(mut f, start, IrType.I64, last_error, [])
+    let code = emit_inst(mut f, start, IrOp.And, IrType.I64, code_raw, low, -1, 0, 0, 0.0, [])
+    // 512 UTF-16 units, then the at most three bytes each is in UTF-8
+    let wide_size = ir_int(mut f, start, 512)
+    let wide_bytes = ir_int(mut f, start, 1024)
+    let buf_size = ir_int(mut f, start, 1024 + 1536)
+    let wide = emit_inst(mut f, start, IrOp.HeapAlloc, IrType.Ptr, buf_size, -1, -1, 0, 0, 0.0, [])
+    let bytes = emit_inst(mut f, start, IrOp.Add, IrType.I64, wide, wide_bytes, -1, 0, 0, 0.0, [])
+    let n1_raw = ir_call_c(mut f, start, IrType.I64, format, [how, zero, code, english, wide, wide_size, zero])
+    let n1 = emit_inst(mut f, start, IrOp.And, IrType.I64, n1_raw, low, -1, 0, 0, 0.0, [])
+    emit_void(mut f, start, IrOp.Store, len_at, n1, -1, 0, 0, [])
+    let got1 = emit_inst(mut f, start, IrOp.CmpNe, IrType.Bool, n1, zero, -1, 0, 0, 0.0, [])
+    let b_any = new_block(mut f, String("co.lang"))
+    let b_trim = new_block(mut f, String("co.trim"))
+    let b_last = new_block(mut f, String("co.last"))
+    let b_cut = new_block(mut f, String("co.cut"))
+    let b_have = new_block(mut f, String("co.have"))
+    let b_none = new_block(mut f, String("co.none"))
+    emit_void(mut f, start, IrOp.CondBr, got1, -1, -1, i64(b_trim), i64(b_any), [])
+
+    let n2_raw = ir_call_c(mut f, b_any, IrType.I64, format, [how, zero, code, zero, wide, wide_size, zero])
+    let n2 = emit_inst(mut f, b_any, IrOp.And, IrType.I64, n2_raw, low, -1, 0, 0, 0.0, [])
+    emit_void(mut f, b_any, IrOp.Store, len_at, n2, -1, 0, 0, [])
+    emit_void(mut f, b_any, IrOp.Br, -1, -1, -1, i64(b_trim), 0, [])
+
+    // Line ends, spaces and full stops at the end go
+    let n = emit_inst(mut f, b_trim, IrOp.Load, IrType.I64, len_at, -1, -1, 0, 0, 0.0, [])
+    let some_left = emit_inst(mut f, b_trim, IrOp.CmpGt, IrType.Bool, n, zero, -1, 0, 0, 0.0, [])
+    emit_void(mut f, b_trim, IrOp.CondBr, some_left, -1, -1, i64(b_last), i64(b_none), [])
+    let shorter = emit_inst(mut f, b_last, IrOp.Sub, IrType.I64, n, one, -1, 0, 0, 0.0, [])
+    let last_at = emit_inst(mut f, b_last, IrOp.Mul, IrType.I64, shorter, two, -1, 0, 0, 0.0, [])
+    let last = emit_inst(mut f, b_last, IrOp.MemLoad, IrType.I64, wide, last_at, -1, 2, 0, 0.0, [])
+    var goes = emit_inst(mut f, b_last, IrOp.ConstInt, IrType.Bool, -1, -1, -1, 0, 0, 0.0, [])
+    for c in [10i64, 13, 32, 46] {
+        let code_unit = ir_int(mut f, b_last, c)
+        let same = emit_inst(mut f, b_last, IrOp.CmpEq, IrType.Bool, last, code_unit, -1, 0, 0, 0.0, [])
+        goes = emit_inst(mut f, b_last, IrOp.Or, IrType.Bool, goes, same, -1, 0, 0, 0.0, [])
+    }
+    emit_void(mut f, b_last, IrOp.CondBr, goes, -1, -1, i64(b_cut), i64(b_have), [])
+    emit_void(mut f, b_cut, IrOp.Store, len_at, shorter, -1, 0, 0, [])
+    emit_void(mut f, b_cut, IrOp.Br, -1, -1, -1, i64(b_trim), 0, [])
+
+    let utf8 = ir_int(mut f, b_have, 65001)
+    let bytes_size = ir_int(mut f, b_have, 1536)
+    let got = ir_call_c(mut f, b_have, IrType.I64, to_utf8, [utf8, zero, wide, n, bytes, bytes_size, zero, zero])
+    let n_bytes = emit_inst(mut f, b_have, IrOp.And, IrType.I64, got, low, -1, 0, 0, 0.0, [])
+    let e = ir_open_error(mut m, mut f, b_have, file, bytes, n_bytes)
+    emit_void(mut f, b_have, IrOp.Free, wide, buf_size, -1, 0, 0, [])
+    ir_ret_err(mut f, b_have, e)
+
+    emit_void(mut f, b_none, IrOp.Free, wide, buf_size, -1, 0, 0, [])
+    let why = ir_text(mut m, mut f, b_none, "Windows can't load it")
+    let why_at = emit_inst(mut f, b_none, IrOp.Load, IrType.Ptr, why, -1, -1, 0, 0, 0.0, [])
+    let why_len = emit_inst(mut f, b_none, IrOp.StrLen, IrType.I64, why, -1, -1, 0, 0, 0.0, [])
+    let e_none = ir_open_error(mut m, mut f, b_none, file, why_at, why_len)
+    ir_ret_err(mut f, b_none, e_none)
+}
+
+// Fails with what `dlerror`, at `reason`, says, as `cx_dl_load` in runtime/calx_clib.c gives it:
+// without the path it starts with. The names are the C library's, for `prepare_c_calls` to find.
+fn ir_open_failed_linux(m: mut IrModule, f: mut IrFn, start: i32, file: i32, reason: i32, strstr: i32, strlen: i32) {
+    let zero = ir_int(mut f, start, 0)
+    let colon = ir_text(mut m, mut f, start, ": ")
+    let colon_at = emit_inst(mut f, start, IrOp.Load, IrType.Ptr, colon, -1, -1, 0, 0, 0.0, [])
+    let said = ir_call_c(mut f, start, IrType.Ptr, reason, [])
+    let words_at = emit_inst(mut f, start, IrOp.Alloca, IrType.Ptr, -1, -1, -1, 8, 0, 0.0, [])
+    let b_said = new_block(mut f, String("co.said"))
+    let b_after = new_block(mut f, String("co.after"))
+    let b_have = new_block(mut f, String("co.have"))
+    let b_none = new_block(mut f, String("co.none"))
+    let any = emit_inst(mut f, start, IrOp.CmpNe, IrType.Bool, said, zero, -1, 0, 0, 0.0, [])
+    emit_void(mut f, start, IrOp.CondBr, any, -1, -1, i64(b_said), i64(b_none), [])
+
+    emit_void(mut f, b_said, IrOp.Store, words_at, said, -1, 0, 0, [])
+    let found = ir_call_c(mut f, b_said, IrType.Ptr, strstr, [said, colon_at])
+    let has_path = emit_inst(mut f, b_said, IrOp.CmpNe, IrType.Bool, found, zero, -1, 0, 0, 0.0, [])
+    emit_void(mut f, b_said, IrOp.CondBr, has_path, -1, -1, i64(b_after), i64(b_have), [])
+    let two = ir_int(mut f, b_after, 2)
+    let after = emit_inst(mut f, b_after, IrOp.Add, IrType.I64, found, two, -1, 0, 0, 0.0, [])
+    emit_void(mut f, b_after, IrOp.Store, words_at, after, -1, 0, 0, [])
+    emit_void(mut f, b_after, IrOp.Br, -1, -1, -1, i64(b_have), 0, [])
+
+    let words = emit_inst(mut f, b_have, IrOp.Load, IrType.Ptr, words_at, -1, -1, 0, 0, 0.0, [])
+    let n = ir_call_c(mut f, b_have, IrType.I64, strlen, [words])
+    let e = ir_open_error(mut m, mut f, b_have, file, words, n)
+    ir_ret_err(mut f, b_have, e)
+
+    let why = ir_text(mut m, mut f, b_none, "it can't be loaded")
+    let why_at = emit_inst(mut f, b_none, IrOp.Load, IrType.Ptr, why, -1, -1, 0, 0, 0.0, [])
+    let why_len = emit_inst(mut f, b_none, IrOp.StrLen, IrType.I64, why, -1, -1, 0, 0, 0.0, [])
+    let e_none = ir_open_error(mut m, mut f, b_none, file, why_at, why_len)
+    ir_ret_err(mut f, b_none, e_none)
+}
+
 fn patch_clib_open_ir(m: mut IrModule, target: TargetOs) {
     let is_win = match target { Windows => true, Linux => false }
     for fi in 0usize..m.fns.len() {
@@ -7243,6 +7385,10 @@ fn patch_clib_open_ir(m: mut IrModule, target: TargetOs) {
             if not is_win {
                 let zero = emit_inst(mut f, b0, IrOp.ConstInt, IrType.I64, -1, -1, -1, 0, 0, 0.0, [])
                 let chars = emit_inst(mut f, b0, IrOp.Load, IrType.Ptr, p_str, -1, -1, 0, 0, 0.0, [])
+                // Looked up first, since looking up a name clears what `dlerror` says
+                let reason = ir_dlsym_win(mut m, mut f, b0, String("msvcrt.dll"), String("dlerror"))
+                let strstr = ir_dlsym_win(mut m, mut f, b0, String("msvcrt.dll"), String("strstr"))
+                let strlen = ir_dlsym_win(mut m, mut f, b0, String("msvcrt.dll"), String("strlen"))
                 let h = emit_inst(mut f, b0, IrOp.DlOpen, IrType.Ptr, chars, -1, -1, -1, 0, 0.0, [])
                 let opened = emit_inst(mut f, b0, IrOp.CmpNe, IrType.Bool, h, zero, -1, 0, 0, 0.0, [])
                 let b_ok = new_block(mut f, String("co.ok"))
@@ -7253,12 +7399,7 @@ fn patch_clib_open_ir(m: mut IrModule, target: TargetOs) {
                 let one = emit_inst(mut f, b_ok, IrOp.ConstInt, IrType.I64, -1, -1, -1, 1, 0, 0.0, [])
                 let res = emit_inst(mut f, b_ok, IrOp.PairNew, IrType.Ptr, one, box, -1, 0, 0, 0.0, [])
                 emit_void(mut f, b_ok, IrOp.Ret, res, -1, -1, 0, 0, [])
-                let pre = emit_inst(mut f, b_no, IrOp.ConstStr, IrType.Str, -1, -1, -1, i64(intern_str(mut m, String("can't open "))), 0, 0.0, [])
-                let suf = emit_inst(mut f, b_no, IrOp.ConstStr, IrType.Str, -1, -1, -1, i64(intern_str(mut m, String(": it, or a library it needs, wasn't found or couldn't be loaded"))), 0, 0.0, [])
-                let e1 = emit_inst(mut f, b_no, IrOp.StrConcat, IrType.Str, pre, p_str, -1, 0, 0, 0.0, [])
-                let e2 = emit_inst(mut f, b_no, IrOp.StrConcat, IrType.Str, e1, suf, -1, 0, 0, 0.0, [])
-                let res_no = emit_inst(mut f, b_no, IrOp.PairNew, IrType.Ptr, zero, e2, -1, 0, 0, 0.0, [])
-                emit_void(mut f, b_no, IrOp.Ret, res_no, -1, -1, 0, 0, [])
+                ir_open_failed_linux(mut m, mut f, b_no, p_str, reason, strstr, strlen)
                 m.fns[fi] = f
                 break
             }
@@ -7268,6 +7409,10 @@ fn patch_clib_open_ir(m: mut IrModule, target: TargetOs) {
             let p_cstr = emit_inst(mut f, b0, IrOp.Load, IrType.Ptr, p_win, -1, -1, 0, 0, 0.0, [])
             let z0 = emit_inst(mut f, b0, IrOp.ConstInt, IrType.I64, -1, -1, -1, 0, 0, 0.0, [])
             let c8 = emit_inst(mut f, b0, IrOp.ConstInt, IrType.I64, -1, -1, -1, 8, 0, 0.0, [])
+            // Looked up first, so nothing comes between a failure and asking why
+            let last_error = ir_dlsym_win(mut m, mut f, b0, String("kernel32.dll"), String("GetLastError"))
+            let format = ir_dlsym_win(mut m, mut f, b0, String("kernel32.dll"), String("FormatMessageW"))
+            let to_utf8 = ir_dlsym_win(mut m, mut f, b0, String("kernel32.dll"), String("WideCharToMultiByte"))
             let fp_ex = ir_dlsym_win(mut m, mut f, b0, String("kernel32.dll"), String("LoadLibraryExA"))
             let h1 = emit_inst(mut f, b0, IrOp.CallIndirect, IrType.Ptr, fp_ex, -1, -1, 1, 0, 0.0, [p_cstr, z0, c8])
             let ok1 = emit_inst(mut f, b0, IrOp.CmpNe, IrType.Bool, h1, z0, -1, 0, 0, 0.0, [])
@@ -7292,13 +7437,7 @@ fn patch_clib_open_ir(m: mut IrModule, target: TargetOs) {
             let one2 = emit_inst(mut f, b_ok2, IrOp.ConstInt, IrType.I64, -1, -1, -1, 1, 0, 0.0, [])
             let res2 = emit_inst(mut f, b_ok2, IrOp.PairNew, IrType.Ptr, one2, box2, -1, 0, 0, 0.0, [])
             emit_void(mut f, b_ok2, IrOp.Ret, res2, -1, -1, 0, 0, [])
-            // Error: "can't open {path}: the specified module could not be found"
-            let e_pre = emit_inst(mut f, b_err, IrOp.ConstStr, IrType.Str, -1, -1, -1, i64(intern_str(mut m, String("can't open "))), 0, 0.0, [])
-            let e_suf = emit_inst(mut f, b_err, IrOp.ConstStr, IrType.Str, -1, -1, -1, i64(intern_str(mut m, String(": the specified module could not be found"))), 0, 0.0, [])
-            let e1 = emit_inst(mut f, b_err, IrOp.StrConcat, IrType.Str, e_pre, p_str, -1, 0, 0, 0.0, [])
-            let e2 = emit_inst(mut f, b_err, IrOp.StrConcat, IrType.Str, e1, e_suf, -1, 0, 0, 0.0, [])
-            let res_e = emit_inst(mut f, b_err, IrOp.PairNew, IrType.Ptr, z0, e2, -1, 0, 0, 0.0, [])
-            emit_void(mut f, b_err, IrOp.Ret, res_e, -1, -1, 0, 0, [])
+            ir_open_failed_win(mut m, mut f, b_err, p_str, last_error, format, to_utf8)
             m.fns[fi] = f
             break
         }

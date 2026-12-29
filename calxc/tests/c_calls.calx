@@ -3,10 +3,14 @@
 import std.c.{CLibrary}
 import std.env.{args, os}
 
+type Real = f32
+
 extern "C" {
     fn abs(x: i32) -> i32
     fn strlen(s: *const u8) -> usize
     fn pow(x: f64, y: f64) -> f64
+    fn sqrtf(x: f32) -> f32
+    fn powf(x: Real, y: Real) -> Real
     fn qsort(base: *u8, n: usize, size: usize, cmp: extern "C" fn(*const u8, *const u8) -> i32)
 }
 
@@ -21,6 +25,23 @@ fn many(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64, h: i64) -> i64 {
     return a + b * 10 + c * 100 + d * 1000 + e * 10000 + f * 100000 + g * 1000000 + h * 10000000
 }
 
+// `f32` and `f64` among integers, more than there are registers for on either system (CLX-941,
+// CLX-950). Every argument is a digit of the result.
+@export_c("c_calls_floats")
+fn floats(a: f32, b: i32, c: f64, d: f32, e: f32, f: f64, g: f32, h: f32, i: f32, j: f32, k: f32) -> f64 {
+    let low = f64(a) + f64(b) * 10.0 + c * 100.0 + f64(d) * 1e3 + f64(e) * 1e4 + f * 1e5
+    return low + f64(g) * 1e6 + f64(h) * 1e7 + f64(i) * 1e8 + f64(j) * 1e9 + f64(k) * 1e10
+}
+
+@export_c("c_calls_half")
+fn half(x: f32) -> f32 {
+    return x / 2.0
+}
+
+fn apply(f: fn(f32) -> f32, x: f32) -> f32 {
+    return f(x)
+}
+
 fn main() {
     let text: List<u8> = [b'c', b'a', b'l', b'x', 0]
     println("{unsafe { abs(-4) }} {unsafe { strlen(text.as_ptr()) }} {unsafe { pow(2.0, 10.0) }}")    // out: 4 4 1024.0
@@ -32,16 +53,28 @@ fn main() {
     let f: extern "C" fn(i64, i64, i64, i64, i64, i64, i64, i64) -> i64 = many
     println("{unsafe { f(1, 2, 3, 4, 5, 6, 7, 8) }} {unsafe { f.addr() == f.addr() }}")    // out: 87654321 true
 
+    println("{unsafe { sqrtf(9.0) }} {unsafe { powf(2.0, 0.5) }} {unsafe { pow(2.0, 0.5) }}")    // out: 3.0 1.4142135 1.4142135623730951
+    let g: extern "C" fn(f32, i32, f64, f32, f32, f64, f32, f32, f32, f32, f32) -> f64 = floats
+    println("{i64.round(unsafe { g(1.0, 2, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 1.0, 2.0) })}")    // out: 21987654321
+    let h: extern "C" fn(f32) -> f32 = half
+    println("{unsafe { h(5.0) }} {half(3.0)} {apply(half, 1.0)}")    // out: 2.5 1.5 0.5
+
     let name = if os() == "windows" { "ucrtbase.dll" } else if os() == "macos" { "libSystem.B.dylib" } else { "libm.so.6" }
     unsafe {
         let lib = CLibrary.open(String(name))!
         let cos = lib.symbol("cos").to_fn<extern "C" fn(f64) -> f64>()
         println("{cos(0.0)} {lib.has("cos")} {lib.has("no_such_function")}")    // out: 1.0 true false
+        let fmod = lib.symbol("fmodf").to_fn<extern "C" fn(f32, f32) -> f32>()
+        println("{fmod(7.5, 2.0)}")    // out: 1.5
         lib.close()
     }
     match unsafe { CLibrary.open("no_such_library.so") } {
         ok(_) => println("opened it"),
-        err(e) => println("{e.contains("no_such_library.so")}"),    // out: true
+        // The system's reason, which macOS has more to say in (CLX-942)
+        err(e) => {
+            let why = if os() == "windows" { "The specified module could not be found" } else { "cannot open shared object file: No such file or directory" }
+            println("{e == "can't open no_such_library.so: {why}" or (os() == "macos" and e.starts_with("can't open no_such_library.so: "))}")    // out: true
+        },
     }
     println("{args().len()}")    // out: 0
 }
