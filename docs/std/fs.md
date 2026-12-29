@@ -77,7 +77,7 @@ fn main() {
 | `Link` | `target: String`, where a link leads, as it was made, and `junction: bool`, whether it's a Windows junction |
 | `Kind` | `File`, `Dir`, `Link` (a symbolic link, or a junction on Windows) or `Other`, such as a device |
 | `Entry` | What `walk` found: `path: String`, the directory walked and the names down to it, joined as [`std.path.join`](path.md) joins them, and `kind: Kind`, what's there, without following a link |
-| `FsError` | `NotFound`, `Denied`, `Exists`, `BadPath`, `IsDirectory`, `NotEmpty`, or `Os(i32)` with the system's error code |
+| `FsError` | `NotFound`, `Denied`, `Exists`, `BadPath`, `IsDirectory`, `NotEmpty`, or `Os(i32)` with the system's error code. A network share on Windows whose server can't be reached is `Os(53)`, not `NotFound`, as what's there can't be told, and `kind` fails with it too |
 
 ## Writing in place
 

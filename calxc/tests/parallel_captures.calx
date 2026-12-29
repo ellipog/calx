@@ -1,0 +1,32 @@
+// A `parallel for` over a list, changing its elements, with more captured variables than fit in one
+// stack slot (CLX-960). What's around the loop on the stack has to be as it was. calxc only runs
+// this kind of loop on threads in a program that has std.stacks.
+import std.hint.{black_box}
+import std.stacks.{thread_id}
+
+fn change(xs: mut List<i64>, a: i64, b: i64, c: i64, d: i64, e: f64) -> i64 {
+    let p = black_box(a * 2)
+    let q = black_box(b * 3)
+    let r = black_box(c * 5)
+    var near = black_box(d * 7)
+    let half = black_box(e / 2.0)
+    parallel for x in mut xs {
+        x = x * a + b - c + d + p + q + r + i64.saturate(e + half)
+    }
+    near += 1
+    return near * 1000000 + p * 10000 + q * 100 + r + i64.saturate(half)
+}
+
+fn main() {
+    _ = thread_id()
+    var xs: List<i64> = [1, 2, 3, 4, 5, 6, 7, 8]
+    println("{change(mut xs, 3, 5, 7, 11, 5.0)} {xs}")    // out: 78061537 [75, 78, 81, 84, 87, 90, 93, 96]
+    var none_at_all: List<i64> = []
+    println("{change(mut none_at_all, 3, 5, 7, 11, 5.0)} {none_at_all}")    // out: 78061537 []
+    var many: List<i64> = [0; 1000]
+    var kept: i64 = 0
+    for i in 0i64..200 {
+        kept += change(mut many, 1, i, 2, 3, 4.0)
+    }
+    println("{kept} {many[0]} {many[999]}")    // out: 4409972400 83400 83400
+}

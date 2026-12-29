@@ -225,3 +225,4 @@ fn main() {
     // out: reused: false true, connections more: 1
     // out: HTTP/2 stream 5 on connection N reused=true
 }
+// opens: libcurl with HTTP/2

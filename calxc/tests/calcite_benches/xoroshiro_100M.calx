@@ -1,0 +1,57 @@
+// Calcite Real-World Benchmark 1: Vanilla/Calcite Xoroshiro128++ Worldgen RNG (100,000,000 draws).
+// Exact algorithm from calcite/src/random/xoroshiro.calx (XoroshiroRandom + mix_stafford13).
+
+const GOLDEN: i64 = -7046029254386353131
+const SILVER: i64 = 7640891576956012809
+
+struct XoroshiroRandom {
+    lo: i64
+    hi: i64
+    gaussian: f64 = 0.0
+    has_gaussian: bool = false
+}
+
+fn mix_stafford13(seed: i64) -> i64 {
+    var z = seed
+    z = (z ^ (z >>> 30)) * -4658895280553007687
+    z = (z ^ (z >>> 27)) * -7723592293110705685
+    return z ^ (z >>> 31)
+}
+
+impl XoroshiroRandom {
+    fn of(lo: i64, hi: i64) -> XoroshiroRandom {
+        if (lo | hi) == 0 {
+            return XoroshiroRandom { lo: GOLDEN, hi: SILVER }
+        }
+        return XoroshiroRandom { lo: lo, hi: hi }
+    }
+
+    fn new(seed: i64) -> XoroshiroRandom {
+        let lo = seed ^ SILVER
+        return XoroshiroRandom.of(mix_stafford13(lo), mix_stafford13(lo + GOLDEN))
+    }
+
+    fn next_raw(mut self) -> i64 {
+        let s0 = self.lo
+        var s1 = self.hi
+        let result = (s0 + s1).rotate_left(17) + s0
+        s1 ^= s0
+        self.lo = s0.rotate_left(49) ^ s1 ^ (s1 << 21)
+        self.hi = s1.rotate_left(28)
+        return result
+    }
+}
+
+fn bench_xoroshiro(seed: i64, iters: i64) -> i64 {
+    var rng = XoroshiroRandom.new(seed)
+    var acc: i64 = 0
+    for _ in 0..iters {
+        acc ^= rng.next_raw()
+    }
+    return acc ^ rng.lo ^ rng.hi
+}
+
+fn main() {
+    let checksum = bench_xoroshiro(123456789012345, 100000000)
+    println("{checksum}")
+}

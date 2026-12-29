@@ -1389,7 +1389,8 @@ static int overflow_in_inline(uintptr_t pc, void* context) {
 #else
     void* frames[64];
     int n = cx_trace_capture(frames, 64), i = 0;
-    while (i < n && (uintptr_t)frames[i] != pc) i++;
+    /* calx_armv7.c's walk gives it as a call's return address, a byte on. */
+    while (i < n && (uintptr_t)frames[i] != pc && (uintptr_t)frames[i] != pc + 1) i++;
     for (i++; i < n; i++) {
         uintptr_t call = (uintptr_t)frames[i] - 1;
         if (cx_trace_calx_pc(call)) return 1;
@@ -1427,6 +1428,12 @@ static int overflow_is_calx(uintptr_t pc, void* context) {
     }
 #elif defined(__APPLE__) && defined(__aarch64__)
     if (context && cx_trace_is_chkstk(pc)) return cx_trace_calx_pc(overflow_caller(context));
+#elif defined(__arm__)
+    /* A big frame isn't touched as it's made here, so the first to is often the C library's function
+     * that clears or fills an array in it. They hold nothing a jump out would leave taken. */
+    if (context && (pc - (uintptr_t)memset < 1024 || pc - (uintptr_t)memcpy < 1024 || pc - (uintptr_t)memmove < 1024)) {
+        return cx_trace_calx_pc((uintptr_t)((ucontext_t*)context)->uc_mcontext.arm_lr - 1);
+    }
 #endif
     return 0;
 }

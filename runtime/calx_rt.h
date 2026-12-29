@@ -2918,7 +2918,8 @@ CX_INT_ABS(i64, cx_u64)
 #define CX_FLOAT_MINMAX_BUILTIN 1
 #endif
 #endif
-#ifdef CX_FLOAT_MINMAX_BUILTIN
+/* clang 21 fails to compile them for 32-bit Arm ("Cannot select"), and clang 23 does (CLX-936). */
+#if defined(CX_FLOAT_MINMAX_BUILTIN) && !(defined(__arm__) && __clang_major__ < 23)
 #define CX_FLOAT_MINMAX(T, SIGNBIT)                                                                       \
     CX_INLINE cx_##T cx_min_##T(cx_##T a, cx_##T b) { return __builtin_elementwise_minimum(a, b); } \
     CX_INLINE cx_##T cx_max_##T(cx_##T a, cx_##T b) { return __builtin_elementwise_maximum(a, b); }

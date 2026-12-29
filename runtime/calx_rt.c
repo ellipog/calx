@@ -138,8 +138,11 @@ extern int __ulock_wake(uint32_t operation, void* addr, uint64_t wake_value);
 #else
 #include <linux/futex.h>
 #include <sys/syscall.h>
-#if defined(__aarch64__)
+#if defined(__aarch64__) || !defined(__GLIBC__)
 #include <sys/auxv.h>
+#endif
+#ifndef __GLIBC__
+#include <sys/resource.h>
 #endif
 #endif
 #endif
@@ -570,6 +573,9 @@ static void globals_end(void) {
  * system and overflow on another. It's address space kept for the stack, not memory: pages are
  * only taken as the stack grows into them. */
 #define CX_THREAD_STACK ((cx_usize)8 << 20)
+#if defined(__arm__)
+#define CX_ARM_GUARD ((cx_usize)2 << 20)
+#endif
 
 /* A call that goes past the end of the stack panics, as any other bug does, with the message and
  * the trace. The panic runs on stack kept for it: on Windows the end of the thread's own, which
@@ -658,6 +664,8 @@ static uintptr_t fault_pc(void* context) {
     return (uintptr_t)u->uc_mcontext.gregs[REG_RIP];
 #elif defined(__linux__) && defined(__aarch64__)
     return (uintptr_t)u->uc_mcontext.pc;
+#elif defined(__linux__) && defined(__arm__)
+    return (uintptr_t)u->uc_mcontext.arm_pc;
 #else
     (void)u;
     return 0;
@@ -665,6 +673,13 @@ static uintptr_t fault_pc(void* context) {
 }
 
 uintptr_t cx_signal_pc(void* context) { return fault_pc(context); }
+
+#if defined(__arm__)
+void cx_stack_bounds(uintptr_t* low, uintptr_t* high) {
+    *low = stack_low;
+    *high = stack_high;
+}
+#endif
 
 static void overflow_handler(int sig, siginfo_t* info, void* context) {
 #ifndef __APPLE__
@@ -677,6 +692,9 @@ static void overflow_handler(int sig, siginfo_t* info, void* context) {
 #endif
     uintptr_t at = (uintptr_t)info->si_addr, low = stack_low;
     if (info->si_code > 0 && low && at < low + 4096 && low - at <= ((uintptr_t)2 << 20)) {
+#if defined(__arm__)
+        cx_stopped_at = fault_pc(context);
+#endif
         catch_overflow(fault_pc(context), context);
 #ifdef __APPLE__
         /* Caught on macOS: the handler returns to the jump, as Darwin needs (see `catch_return`). */
@@ -712,6 +730,19 @@ static void overflow_thread_begin(void) {
         }
         pthread_attr_destroy(&attr);
     }
+#if defined(__linux__) && !defined(__GLIBC__)
+    /* For the main thread musl gives only the part of the stack used so far. It can grow to the
+     * limit, counted from its very end, which the program's path, the last thing there, is in the
+     * page of. */
+    if (getpid() == (pid_t)syscall(SYS_gettid)) {
+        const char* path = (const char*)getauxval(AT_EXECFN);
+        struct rlimit most;
+        if (path && getrlimit(RLIMIT_STACK, &most) == 0 && most.rlim_cur != RLIM_INFINITY) {
+            stack_high = ((uintptr_t)path + strlen(path) + 4096) & ~(uintptr_t)4095;
+            stack_low = most.rlim_cur < stack_high ? stack_high - (uintptr_t)most.rlim_cur : 4096;
+        }
+    }
+#endif
 #endif
     void* p = mmap(NULL, CX_PANIC_STACK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_STACK, -1, 0);
     if (p == MAP_FAILED) return;
@@ -914,6 +945,11 @@ static int start_thread(pthread_t* thread, void* (*run)(void*), void* arg, int h
     int e = pthread_attr_init(&attr);
     if (!e) {
         e = pthread_attr_setstacksize(&attr, CX_THREAD_STACK);
+#if defined(__arm__)
+        /* clang has no -fstack-clash-protection for 32-bit Arm, so a function whose frame is bigger
+         * than the pages kept below the stack could step over them. No frame is as big as this. */
+        if (!e) e = pthread_attr_setguardsize(&attr, CX_ARM_GUARD);
+#endif
         if (!e) e = pthread_create(thread, &attr, os_thread_main, s);
         pthread_attr_destroy(&attr);
     }

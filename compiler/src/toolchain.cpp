@@ -651,6 +651,34 @@ std::string find_ios_sdk(bool simulator, std::string& error) {
 #endif
 }
 
+bool find_armv7_sysroot(Toolchain& tc, std::string& error) {
+    std::string named = env("CALX_SYSROOT");
+    fs::path root = named.empty() ? fs::path(tc.home) / "toolchain" / "armv7-linux-musleabihf" : fs::path(named);
+    std::error_code ec;
+    root = fs::absolute(root, ec);
+    fs::path lib = root / "usr" / "lib";
+    for (const char* file : {"libc.a", "crt1.o", "crti.o", "crtn.o"}) {
+        if (plain_file(lib / file)) continue;
+        error = named.empty() ? "building for armv7-linux takes musl for it; set CALX_SYSROOT to a folder that has it, with usr/include and usr/lib"
+                              : "CALX_SYSROOT is " + named + ", which has no usr/lib/" + file + "; it takes musl for armv7-linux";
+        return false;
+    }
+    // Under usr/lib, in the folder clang keeps its own libraries in, whose name has its version.
+    for (fs::recursive_directory_iterator it(lib, ec), end; !ec && it != end; it.increment(ec)) {
+        std::string name = it->path().filename().string();
+        if (name == "libclang_rt.builtins-armhf.a" && (tc.builtins.empty() || it->path().string() < tc.builtins)) {
+            tc.builtins = it->path().string();
+        }
+    }
+    if (tc.builtins.empty()) {
+        error = "there's no libclang_rt.builtins-armhf.a under " + lib.string() + "; building for armv7-linux takes compiler-rt for it";
+        return false;
+    }
+    tc.sysroot = root.string();
+    tc.static_curl = plain_file(lib / "libcurl.a") && plain_file(lib / "libssl.a") && plain_file(lib / "libcrypto.a");
+    return true;
+}
+
 bool find_toolchain(Toolchain& tc, std::string& error) {
     tc.home = find_home(error);
     if (tc.home.empty()) return false;
@@ -704,6 +732,17 @@ bool find_toolchain(Toolchain& tc, std::string& error) {
         }
     }
 #endif
+    if (is_armv7(tc.target)) {
+        if (!find_armv7_sysroot(tc, error)) return false;
+        // clang starts lld by the name it has for the target, whatever the host's linker is.
+        tc.mingw = false;
+        tc.lld_beside = (dir / (std::string("ld.lld") + kExe)).string();
+        tc.lld_path = plain_file(tc.lld_beside) ? tc.lld_beside : find_on_path("ld.lld");
+        if (tc.lld_path.empty()) {
+            error = "can't find ld.lld to link for armv7-linux; install lld or put ld.lld on PATH";
+            return false;
+        }
+    }
     tc.lld = !tc.lld_path.empty();
     if (is_wasm(tc.target)) {
         auto find_wasm_tool = [&](const char* name) -> std::string {
@@ -738,6 +777,13 @@ bool find_toolchain(Toolchain& tc, std::string& error) {
     std::string version;
     if (read_file((dir.parent_path() / "VERSION").string(), version)) tc.identity += "|" + version;
     if (tc.target.os == Os::ios) tc.identity += "|" + tc.sdk;
+    if (is_armv7(tc.target)) {
+        auto stamp = [&](const fs::path& p) {
+            return "|" + p.string() + "|" + std::to_string(static_cast<long long>(fs::last_write_time(p, ec).time_since_epoch().count()));
+        };
+        tc.identity += stamp(fs::path(tc.sysroot) / "usr" / "lib" / "libc.a") + stamp(tc.builtins);
+        if (tc.static_curl) tc.identity += stamp(fs::path(tc.sysroot) / "usr" / "lib" / "libcurl.a");
+    }
 
     tc.cache = cache_dir();
     make_dirs(fs::path(tc.cache) / "obj");
@@ -2624,6 +2670,7 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
     // The processor a release build counts on, in its compile and its link, and so in every key.
     const std::string march = cpu.empty() ? std::string(release_cpu_flag(tc.target)) : cpu;
     bool wasm = is_wasm(tc.target);
+    bool armv7 = is_armv7(tc.target);
     bool library = kind == BuildKind::library;
     // CLX-334: a static library carries its own runtime, as a program does, and is archived rather
     // than linked; its host links it, with its own linker.
@@ -2666,6 +2713,24 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
         flags.push_back(clang_target_flag(tc.target));
         flags.push_back("-ffreestanding");
         flags.push_back("-fvisibility=hidden");
+        if (mode == BuildMode::debug) {
+            flags.push_back("-O0");
+            flags.push_back("-DCX_DEBUG");
+        } else {
+            flags.push_back("-O3");
+            if (!march.empty()) flags.push_back(march);
+        }
+    } else if (armv7) {
+        // musl's headers and clang's own, for hard floats and NEON, which every ARMv7-A phone and
+        // board with it has. The runtime and wide integer methods count in `__int128`, which clang has
+        // off by default on a 32-bit processor. calx_armv7.c has what it calls, and walks the stack for
+        // traces by the frame pointers, as musl has nothing that does.
+        for (const std::string& f : {clang_target_flag(tc.target), "--sysroot=" + tc.sysroot, std::string("-mfloat-abi=hard"),
+                                     std::string("-mfpu=neon"), std::string("-fforce-enable-int128"), std::string("-fno-omit-frame-pointer"),
+                                     std::string("-gline-tables-only")}) {
+            flags.push_back(f);
+        }
+        if (tc.static_curl) flags.push_back("-DCX_STATIC_CURL");
         if (mode == BuildMode::debug) {
             flags.push_back("-O0");
             flags.push_back("-DCX_DEBUG");
@@ -3082,6 +3147,7 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
     // parallel-for/catch/plugin compiles at -O2 native; data (arenas/SIMD parsing) stays -O3 native.
     bool parts_ok = wasm ? true : (part("calx_trace.c", false, 3) && part("calx_rt_data.c", false, 1) &&
                                    part("calx_rt_sys.c", false, 3) && part("calx_rt_par.c", false, 2));
+    if (parts_ok && armv7) parts_ok = part("calx_armv7.c");
     if (parts_ok && !wasm && opens) parts_ok = part("calx_lib.c");
     // Loading a shared library, which `Library` does and std.c's `CLibrary` (CLX-477).
     if (parts_ok && !wasm && has_part(rt_clib)) parts_ok = part("calx_clib.c");
@@ -3172,6 +3238,7 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
         v.flags.insert(v.flags.end(), own.begin(), own.end());
         std::string text;
         for (const std::string& f : v.flags) text += f + " ";
+        if (!pgo_key.empty()) text += "pgo:" + pgo_key + " ";
         std::string key = hash_hex({tag, hash, text, tc.identity});
         v.obj = (fs::path(obj_dir) / (key + ".o")).string();
         all_keys += " " + key;
@@ -3261,6 +3328,10 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
         std::string headers_hash = hash_hex(header_views);
         std::string foreign_text;
         for (const std::string& f : foreign_flags) foreign_text += f + " ";
+        // The flags only have the profile's path. With another profile under that path, an object
+        // from before it would be linked to modules compiled after the new one, and lld refuses
+        // two profiles in one program.
+        if (!pgo_key.empty()) foreign_text += "pgo:" + pgo_key + " ";
         for (const ForeignSource& s : linking.sources) {
             std::string text;
             if (!read_file(s.path, text)) {
@@ -3350,6 +3421,46 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
     if (wasm) {
         link_flags = {"--no-entry", "--gc-sections", "--stack-first", "-z", "stack-size=1048576"};
         if (mode == BuildMode::release) link_flags.push_back("--strip-all");
+    } else if (armv7) {
+        // A static program, so it runs on any Linux for the processor, whatever C library that has
+        // (CLX-936). The files are named, since clang looks for compiler-rt beside itself.
+        fs::path lib = fs::path(tc.sysroot) / "usr" / "lib";
+        link_flags = {clang_target_flag(tc.target), "--sysroot=" + tc.sysroot, "-fuse-ld=lld", "-static", "-nostdlib"};
+        for (const char* file : {"crt1.o", "crti.o"}) link_flags.push_back((lib / file).string());
+        link_flags.push_back("-L" + lib.string());
+        for (const std::string& dir : linking.folders) link_flags.push_back("-L" + dir);
+        for (const std::string& name : linking.libraries) link_flags.push_back("-l" + name);
+        link_flags.insert(link_flags.end(), linking.link_options.begin(), linking.link_options.end());
+        for (const std::string& f : library_files(tc.target, linking)) {
+            std::error_code ec;
+            auto size = fs::file_size(long_path(f), ec);
+            auto time = ec ? 0LL : static_cast<long long>(fs::last_write_time(long_path(f), ec).time_since_epoch().count());
+            library_stamps += f + " " + std::to_string(size) + " " + std::to_string(time) + "\n";
+            r.inputs.push_back(f);
+        }
+        // libcurl and what Alpine's is built with, those the folder has. The linker takes from each only
+        // what's called, so a program without std.http has none of it.
+        if (tc.static_curl) {
+            for (const char* name : {"curl", "ssl", "crypto", "nghttp2", "nghttp3", "ngtcp2", "ngtcp2_crypto_ossl", "ngtcp2_crypto_quictls",
+                                     "cares", "idn2", "psl", "unistring", "brotlidec", "brotlienc", "brotlicommon", "zstd", "z"}) {
+                if (plain_file(lib / ("lib" + std::string(name) + ".a"))) link_flags.push_back("-l" + std::string(name));
+            }
+        }
+        for (const std::string& f : {std::string("-lc"), tc.builtins, (lib / "crtn.o").string(), std::string("-Wl,--gc-sections")}) {
+            link_flags.push_back(f);
+        }
+        if (lto) {
+            link_flags.push_back(full_lto ? "-flto=full" : "-flto=thin");
+            link_flags.push_back("-O3");
+            for (const char* f : {"-mfloat-abi=hard", "-mfpu=neon"}) link_flags.push_back(f);
+            link_flags.push_back(march);
+            if (!full_lto) {
+                link_flags.push_back("-Xlinker");
+                link_flags.push_back("--thinlto-cache-dir=" + (fs::path(tc.cache) / "lto").string());
+                link_flags.push_back("-Xlinker");
+                link_flags.push_back("--thinlto-cache-policy=cache_size_bytes=512m");
+            }
+        }
     } else {
 #ifdef _WIN32
     if (tc.mingw) link_flags.push_back(kMingwTarget);
@@ -3564,7 +3675,7 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
         std::string jobs = lto_jobs();
 #ifdef _WIN32
         link_flags.push_back("-Xlinker");
-        link_flags.push_back(tc.mingw ? "--thinlto-jobs=" + jobs : "/opt:lldltojobs=" + jobs);
+        link_flags.push_back(tc.mingw || armv7 ? "--thinlto-jobs=" + jobs : "/opt:lldltojobs=" + jobs);
 #else
         link_flags.push_back("-Xlinker");
         link_flags.push_back("--thinlto-jobs=" + jobs);
@@ -3574,7 +3685,7 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
     // has room for. They aren't in the key either.
     if (jobs_in("CALX_JOBS") > 0 && (wasm || (tc.lld && !staticlib))) {
         if (!wasm) link_flags.push_back("-Xlinker");
-        bool link_exe = kHost.os == Os::windows && !tc.mingw && !wasm;
+        bool link_exe = kHost.os == Os::windows && !tc.mingw && !wasm && !armv7;
         link_flags.push_back((link_exe ? "/threads:" : "--threads=") + std::to_string(job_count()));
     }
     const char* suffix = staticlib ? staticlib_suffix(tc.target) : (library || cdylib) ? library_suffix(tc.target) : exe_suffix(tc.target.os);

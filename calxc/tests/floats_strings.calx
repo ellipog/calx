@@ -1,0 +1,29 @@
+fn approx_pi(steps: i64) -> f64 {
+    var sum: f64 = 0.0
+    var sign: f64 = 1.0
+    for i in 0..steps {
+        let denom = f64.nearest(i * 2 + 1)
+        sum += sign / denom
+        sign = -sign
+    }
+    return sum * 4.0
+}
+
+fn main() {
+    let pi = approx_pi(100000)
+    let scaled = i64.saturate(pi * 10000.0)
+    println("pi_scaled={scaled}")
+    assert(scaled == 31415, "pi check")
+
+    let neg = -42.5
+    let pos = neg.abs()
+    println("abs={i64.saturate(pos * 10.0)}")
+    assert(pos > 42.0 and pos < 43.0, "abs f64")
+
+    let s1 = "calx"
+    let s2 = " native"
+    let s3 = "{s1}{s2}"
+    println("str={s3} len={s3.len()} b0={s3.byte_at(0)}")
+    assert(s3 == "calx native", "str eq")
+    assert(s3 != "other", "str ne")
+}

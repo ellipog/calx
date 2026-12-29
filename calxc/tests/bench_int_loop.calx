@@ -1,0 +1,14 @@
+// 100M integer loop (non-closed-form mix so Clang can't fold to O(1)!)
+fn mix_loop(n: i64) -> i64 {
+    var acc: i64 = 1
+    var x: i64 = 3
+    for i in 0..n {
+        x = (x * 5 + i) ^ (acc >> 3)
+        acc = acc + (x & 1023)
+    }
+    return acc
+}
+
+fn main() {
+    println("{mix_loop(100000000)}")
+}

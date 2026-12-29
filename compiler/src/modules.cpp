@@ -247,7 +247,7 @@ public:
             // The calx.toml nearest the main file, and the packages it depends on (CLX-370).
             packages_from_ = package_options_.from.empty() ? path.parent_path().generic_string() : package_options_.from;
             std::size_t errors = ctx_.diags.error_count();
-            load_packages(sources_, ctx_.diags, packages_from_, packages_);
+            load_packages(sources_, ctx_.diags, packages_from_, packages_, package_options_.sealing);
             if (ctx_.diags.error_count() != errors) return order_;
             if (packages_.any()) {
                 std::string first(text(m->name.parts[0]));
@@ -257,6 +257,7 @@ public:
                 }
             }
         }
+        if (package_options_.sealing.on && !seal(m, path)) return order_;
         preload(m);
         visit(m);
         return order_;
@@ -291,6 +292,49 @@ public:
     }
 
 private:
+    // CLX-968: works out the folders a sealed build reads modules from: std's, the packages' the
+    // command trusts, those of the packages the program uses, and without a calx.toml the main
+    // file's. The main file `m`, at `path`, is in one too, and so is the folder its `module` line makes the
+    // root, or a line naming enough folders could make that any folder above it.
+    bool seal(Module* m, const fs::path& path) {
+        if (!home_.empty()) places_.push_back({real_folder((fs::path(home_) / "std").string()), true});
+        for (const std::string& t : package_options_.sealing.trusted) places_.push_back({t, true});
+        std::string own = real_folder(packages_.any() ? packages_.packages[0].dir : path.parent_path().string());
+        auto add = [&](const std::string& dir) {
+            for (const Place& p : places_) if (p.dir == dir) return;
+            places_.push_back({dir, false});
+        };
+        add(own);
+        for (const Package& p : packages_.packages) add(real_folder(p.dir));
+        if (!real_within(real_folder(root_.string()), own)) {
+            ctx_.diags.error(m->name.span, "this `module` line makes the source root a folder above the package's, which a `--sealed` "
+                                           "build doesn't read; put a calx.toml in the root");
+            return false;
+        }
+        if (!place(path, m->untrusted)) {
+            ctx_.diags.error(Span{m->file, 0, 0}, "this file is a link to one outside its package, which a `--sealed` build doesn't read");
+            return false;
+        }
+        return true;
+    }
+
+    // Whether a sealed build reads the file at `path`, and whether it's `untrusted`: the innermost of
+    // the folders it's in says, as a package can be in another's folder.
+    bool place(const fs::path& path, bool& untrusted) const {
+        std::string file = real_folder(path.string());
+        const Place* in = nullptr;
+        for (const Place& p : places_) {
+            if (real_within(file, p.dir) && (!in || p.dir.size() > in->dir.size())) in = &p;
+        }
+        untrusted = !in || !in->trusted;
+        return in != nullptr;
+    }
+
+    bool sealed_out(const fs::path& path) const {
+        bool untrusted = false;
+        return package_options_.sealing.on && !place(path, untrusted);
+    }
+
     std::string_view text(Name n) const { return ctx_.names.text(n); }
 
     std::string dotted(const Slice<Name>& parts) const {
@@ -467,6 +511,7 @@ private:
             fs::path file = base;
             for (Name p : rel) file /= std::string(text(p));
             file += ".calx";
+            if (sealed_out(file)) return;  // `find` says why
             LoadJob job;
             job.name = std::move(name);
             job.file_path = file.generic_string();
@@ -631,7 +676,14 @@ private:
             if (pit->second.diags) ctx_.diags.adopt(std::move(*pit->second.diags));
             preloaded_.erase(pit);
         } else {
-            id = exact_case(base, rel) ? sources_.load(file.generic_string()) : 0;
+            bool there = exact_case(base, rel);
+            if (there && sealed_out(file)) {
+                ctx_.diags.error(imp->import_path.span, q(name) + " is a link to a file outside the packages this program uses, which a "
+                                                                  "`--sealed` build doesn't read");
+                by_name_[name] = nullptr;
+                return nullptr;
+            }
+            id = there ? sources_.load(file.generic_string()) : 0;
         }
         if (id == 0 && is_std) {
             ctx_.diags.error(imp->import_path.span, "the standard library has no module " + q(name));
@@ -659,6 +711,7 @@ private:
             return nullptr;
         }
         if (!m) m = parse_file(ctx_, id);
+        if (package_options_.sealing.on) place(file, m->untrusted);
         std::string in_package = target == 0 ? "" : " of the package " + q(packages_.packages[target].name);
         std::string rel_name = dotted(rel);
         // A module in a folder says so, so that any file can be checked by itself, as editors
@@ -738,10 +791,17 @@ private:
         return a == std_dir.end();
     }
 
+    // A folder a sealed build reads, as `real_folder` gives it, and whether its code is trusted.
+    struct Place {
+        std::string dir;
+        bool trusted;
+    };
+
     ParseContext ctx_;
     Sources& sources_;
     std::string home_, home_error_;
     fs::path root_;
+    std::vector<Place> places_;
     struct Preloaded {
         std::uint32_t id = 0;
         Module* mod = nullptr;

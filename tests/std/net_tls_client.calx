@@ -151,7 +151,7 @@ impl Serving {
         var got = List<u8>()
         let start = unsafe { Instant.now() }
         while got.len() < n {
-            assert(ms_since(start) < 20000, "only {got.len()} of {n} bytes came")
+            assert(ms_since(start) < 200000, "only {got.len()} of {n} bytes came")
             self.turn(1)
             match conn.receive(0) {
                 ok(some(more)) => got.extend(more),

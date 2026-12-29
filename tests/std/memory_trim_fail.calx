@@ -107,3 +107,4 @@ fn main() {
     _ = unsafe { cx_alloc_trim_test(1, 0) }
     println("{runs}")    // out: 6
 }
+// opens: the C library

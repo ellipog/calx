@@ -1,0 +1,120 @@
+// Names that are something else in C or C++, in a library's header: a field or a parameter gets a `_`, as many
+// as it takes to be the only one of its name, and any other keeps its own. An exported function named with a word
+// of C++'s is there for C alone. A doc comment that ends in a backslash doesn't take the next line with it. The
+// header compiles as C99, C11, C++11 and C++20, and a C host reads and writes each field by its name there.
+// mode: once
+// file: main.calx
+import std.env.{os, script, variable}
+import std.fs.{read_text}
+import std.path.{join, parent_dir}
+import std.process.{Command}
+
+fn run(exe: String, args: List<String>, dir: String) -> String {
+    match Command.new(exe).args(args).dir(dir).output() {
+        ok(o) => {
+            let text = "{o.text()}{o.error_text()}".trim_end()
+            if not o.status.success() {
+                return "{text} [{o.status}]"
+            }
+            return if text == "" { String("ok") } else { text }
+        },
+        err(e) => return "can't run {exe}: {e}",
+    }
+}
+
+fn main() {
+    let calx = variable("CALX") ?? String("calx")
+    let clang = variable("CALX_CC") ?? String("clang")
+    let dir = parent_dir(script()!)!
+    let lib = match os() {
+        "windows" => "names.dll",
+        "macos" => "libnames.dylib",
+        _ => "libnames.so",
+    }
+    println(run(calx, ["build", "--cdylib", "names.calx", "-o", String(lib)], dir.copy()))    // out: ok
+    let header = read_text(join(dir.copy(), "names.h"))! ?? String()
+    for line in header.lines() {
+        if line.starts_with("    ") and line.ends_with(";") and not line.contains("char*") {
+            println(line.trim())
+        }
+    }
+    // out: int32_t operator_;
+    // out: int32_t virtual__;
+    // out: int32_t virtual_;
+    // out: int32_t uint8_t_;
+    // out: int32_t main;
+    // out: int32_t LEVEL_LOW_;
+    // out: int32_t SIZE_MAX_;
+    // out: size size_;
+    // out: size other;
+    // out: const node* node_;
+    // out: const node* next;
+
+    for (name, options) in [("c99", "-std=c99"), ("c11", "-std=c11"), ("c++11", "-xc++ -std=c++11"), ("c++20", "-xc++ -std=c++20")] {
+        var words: List<String> = ["-fsyntax-only", "-pedantic", "-Wall", "-Wextra", "-Werror", "-DHEADER=\"names.h\""]
+        for o in options.split(" ") {
+            words.push(o.copy())
+        }
+        words.push("host.c")
+        println("{name}: {run(clang.copy(), words, dir.copy())}")
+    }
+    // out: c99: ok
+    // out: c11: ok
+    // out: c++11: ok
+    // out: c++20: ok
+}
+
+// file: names.calx
+@repr(c, "size")
+struct Size {
+    operator: i32
+    virtual: i32
+    virtual_: i32
+    uint8_t: i32
+    main: i32
+    LEVEL_LOW: i32
+    SIZE_MAX: i32
+}
+
+@repr(c, "node")
+struct Node {
+    size: Size
+    other: Size
+    node: *const Node
+    next: *const Node
+}
+
+@repr(c, "level")
+pub enum Level: u32 {
+    Low
+}
+
+/// Two nodes, in a folder such as C:\temp\
+@export_c
+fn sum(node: *const Node, other: *const Node, size: i32, size_: i32) -> i32 {
+    unsafe {
+        return node.read().size.operator + other.read().other.virtual_ + size * size_
+    }
+}
+
+/// What's asked, or is it ??/
+@export_c
+fn delete(cx_p2: i32, _: i32, _: i32, new: i32, INT32_MIN: i32) -> i32 {
+    return cx_p2 + new + INT32_MIN
+}
+
+// file: host.c
+#include HEADER
+
+int use(void);
+int use(void) {
+    node a = {{1, 2, 3, 4, 5, 6, 0}, {7, 8, 9, 10, 11, 12, 0}, 0, 0}, b = a;
+    a.node_ = &b;
+    a.next = &a;
+    b.size_.operator_ = b.size_.virtual__ + b.size_.virtual_ + b.size_.uint8_t_ + b.size_.main + b.size_.LEVEL_LOW_;
+    level l = LEVEL_LOW;
+#ifndef __cplusplus
+    b.other.main = delete(1, 2, 3, 4, a.size_.SIZE_MAX_);
+#endif
+    return sum(&a, a.node_, 2, (int32_t)l);
+}

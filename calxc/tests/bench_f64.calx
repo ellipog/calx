@@ -1,0 +1,16 @@
+// 50M IEEE-754 f64 iterations (Leibniz pi) - tests leaf XMM2..XMM5 register allocation
+fn approx_pi(steps: i64) -> f64 {
+    var sum: f64 = 0.0
+    var sign: f64 = 1.0
+    for i in 0..steps {
+        let denom = f64.nearest(i * 2 + 1)
+        sum += sign / denom
+        sign = -sign
+    }
+    return sum * 4.0
+}
+
+fn main() {
+    let pi = approx_pi(50000000)
+    println("{i64.saturate(pi * 1000000000.0)}")
+}

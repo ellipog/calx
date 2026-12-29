@@ -144,6 +144,10 @@ CX_COLD void cx_panic_text(const char* at, const char* message);
 /* An app on iOS has far less address space to reserve: 32 heaps of 64 MiB. */
 #define PH_SLOT_SHIFT 26
 #define PH_SLOTS 32
+#elif __SIZEOF_POINTER__ == 4
+/* A 32-bit program has 3 GiB of addresses for everything: 16 heaps of 32 MiB (CLX-936). */
+#define PH_SLOT_SHIFT 25
+#define PH_SLOTS 16
 #else
 /* 1024 heaps of up to 1 GiB, in 1 TiB of addresses, which costs nothing until it's used. */
 #define PH_SLOT_SHIFT 30
@@ -889,10 +893,15 @@ cx_usize cx_alloc_trim_test(int what, cx_usize n) {
 #include <unistd.h>
 #endif
 
-/* Small blocks' pages, and the most of them the reserved range holds: 16 GiB. */
+/* Small blocks' pages, and the most of them the reserved range holds: 16 GiB, or 1 GiB of a 32-bit
+ * program's 3 GiB of addresses. */
 #define PAGE_SHIFT 16
 #define PAGE ((cx_usize)1 << PAGE_SHIFT)
+#if __SIZEOF_POINTER__ == 4
+#define ARENA_PAGES ((cx_u32)1 << 14)
+#else
 #define ARENA_PAGES ((cx_u32)1 << 18)
+#endif
 #define NO_PAGE 0xFFFFFFFFu
 /* Blocks bigger than this aren't rounded up or cached: a quarter more of 64 MiB is too much to
  * commit for nothing, and such blocks are rarely freed and made again. */

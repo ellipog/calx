@@ -23,6 +23,7 @@ struct EmitOptions {
     bool plugin_stack = false;    // `--plugin-stack`: the entry stack check without ticks (CLX-624)
     bool plugin_interrupt = false;
     bool wasm32 = false;          // wasm32 target: 32-bit usize, WASM import/export attributes, freestanding hooks (CLX-7)
+    bool ptr32 = false;           // 32-bit pointers and usize: wasm32 and armv7-linux (CLX-936)
     std::string calx_version;     // compiler version string stamped into `calx_plugin_info`
     std::string plugin_name;      // package or file name stamped into `calx_plugin_info`
     std::string plugin_version;   // package version (or "") stamped into `calx_plugin_info`
@@ -76,6 +77,15 @@ std::vector<CFile> emit_c(const Program& program, const Sources& sources, const 
 // named `name`, declaring `calx_init`, `calx_shutdown`, panic hooks, (for plugins)
 // `calx_plugin_info`, and each function the program exports with `@export_c`, in C's own types.
 enum class CHeaderKind { staticlib, cdylib, plugin };
+// How C lays out a type an `@repr(c)` struct can hold, or such a struct, with the offset of each of
+// its fields: each after the one before, at the next multiple of its own alignment.
+struct CLayout {
+    std::uint64_t size = 0;
+    std::uint64_t align = 1;
+    std::vector<std::uint64_t> offsets;
+};
+CLayout c_layout(const Type* t, std::uint64_t pointer_bytes);
+
 std::string c_header(const Program& program, const Names& names, const std::string& name,
                      CHeaderKind kind = CHeaderKind::staticlib);
 

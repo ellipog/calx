@@ -52,7 +52,8 @@ extern "C" {
 
 /// Why something with a file or directory failed.
 pub enum FsError {
-    /// Nothing is at the path, or a directory on the way to it is missing.
+    /// Nothing is at the path, or a directory on the way to it is missing. A network share on
+    /// Windows whose server can't be reached is `Os(53)` instead, as what's there can't be told.
     NotFound
     /// The system doesn't allow it, such as writing a read-only file.
     Denied

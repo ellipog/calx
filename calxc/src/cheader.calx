@@ -1,0 +1,600 @@
+// Greenfield C99 Header Emitter for Calx Libraries (--cdylib, --staticlib, --plugin).
+// Generates self-contained strict C99/C++ headers matching compiler/src/emit.cpp ABI & conventions.
+
+import ir.{CEnumDef, CStructDef}
+
+pub struct CExportSig {
+    pub sym: String
+    pub ret_c: String
+    pub param_names: List<String>
+    pub param_c_types: List<String>
+}
+
+fn is_ascii_alnum(b: u8) -> bool {
+    if b >= b'a' and b <= b'z' { return true }
+    if b >= b'A' and b <= b'Z' { return true }
+    if b >= b'0' and b <= b'9' { return true }
+    return false
+}
+
+fn to_ascii_upper(b: u8) -> u8 {
+    if b >= b'a' and b <= b'z' {
+        return u8.wrap(i64(b) - 32)
+    }
+    return b
+}
+
+fn trim_ws(raw: String) -> String {
+    var s = raw.copy()
+    while s.len() > 0 and (s.byte_at(0) == b' ' or s.byte_at(0) == b'\t' or s.byte_at(0) == b'\r' or s.byte_at(0) == b'\n') {
+        s = s[1..s.len()].copy()
+    }
+    while s.len() > 0 {
+        let last = s.byte_at(s.len() - 1)
+        if last == b' ' or last == b'\t' or last == b'\r' or last == b'\n' {
+            s = s[0..s.len() - 1].copy()
+        } else {
+            break
+        }
+    }
+    return s
+}
+
+fn make_guard(stem: String) -> String {
+    var g = String("CALX_")
+    if stem.len() == 0 {
+        g.push_str("LIB")
+    } else {
+        for i in 0usize..stem.len() {
+            let b = stem.byte_at(i)
+            if is_ascii_alnum(b) {
+                g.push(rune(to_ascii_upper(b)))
+            } else {
+                g.push(rune(b'_'))
+            }
+        }
+    }
+    g.push_str("_H")
+    return g
+}
+
+fn is_c_reserved_word(s: String) -> bool {
+    if s == "auto" or s == "break" or s == "case" or s == "char" or s == "const" { return true }
+    if s == "continue" or s == "default" or s == "do" or s == "double" or s == "else" { return true }
+    if s == "enum" or s == "extern" or s == "float" or s == "for" or s == "goto" { return true }
+    if s == "if" or s == "inline" or s == "int" or s == "long" or s == "register" { return true }
+    if s == "restrict" or s == "return" or s == "short" or s == "signed" or s == "sizeof" { return true }
+    if s == "static" or s == "struct" or s == "switch" or s == "typedef" or s == "union" { return true }
+    if s == "unsigned" or s == "void" or s == "volatile" or s == "while" or s == "bool" { return true }
+    if s == "true" or s == "false" or s == "class" or s == "new" or s == "delete" { return true }
+    if s == "this" or s == "template" or s == "namespace" or s == "nullptr" or s == "constexpr" { return true }
+    if s == "_Bool" or s == "_Complex" or s == "_Imaginary" or s == "_Alignas" or s == "_Alignof" { return true }
+    if s == "_Atomic" or s == "_Generic" or s == "_Noreturn" or s == "_Static_assert" or s == "_Thread_local" { return true }
+    if s == "alignas" or s == "alignof" or s == "static_assert" or s == "thread_local" or s == "typeof" { return true }
+    return false
+}
+
+fn is_builtin_runtime_sym(sym: String) -> bool {
+    if sym == "calx_init" or sym == "calx_shutdown" or sym == "calx_on_panic" or sym == "calx_panicked" or sym == "calx_plugin_info" {
+        return true
+    }
+    return false
+}
+
+// Find byte index of substring `needle` inside `hay`, or -1 if absent.
+fn find_substr(hay: String, needle: String) -> i64 {
+    if needle.len() == 0 or needle.len() > hay.len() { return -1 }
+    let limit = hay.len() - needle.len() + 1
+    for i in 0usize..limit {
+        var matched = true
+        for j in 0usize..needle.len() {
+            if hay.byte_at(i + j) != needle.byte_at(j) {
+                matched = false
+                break
+            }
+        }
+        if matched { return i64.wrap(i) }
+    }
+    return -1
+}
+
+// Split top-level comma-separated argument list (respecting nested parentheses).
+fn split_top_commas(s: String) -> List<String> {
+    var out: List<String> = []
+    var depth: i64 = 0
+    var start: usize = 0
+    for i in 0usize..s.len() {
+        let b = s.byte_at(i)
+        if b == b'(' { depth += 1 }
+        else if b == b')' { if depth > 0 { depth -= 1 } }
+        else if b == b',' and depth == 0 {
+            out.push(trim_ws(s[start..i].copy()))
+            start = i + 1
+        }
+    }
+    if start < s.len() {
+        let tail = trim_ws(s[start..s.len()].copy())
+        if tail.len() > 0 { out.push(tail) }
+    }
+    return out
+}
+
+// Normalize a Calx or C type string into a valid C99 type specifier/declarator.
+fn normalize_c_type(raw: String) -> String {
+    let s = trim_ws(raw)
+    if s.len() == 0 or s == "void" or s == "()" { return String("void") }
+    if s == "bool" { return String("bool") }
+    if s == "i8" { return String("int8_t") }
+    if s == "i16" { return String("int16_t") }
+    if s == "i32" { return String("int32_t") }
+    if s == "i64" { return String("int64_t") }
+    if s == "isize" { return String("ptrdiff_t") }
+    if s == "u8" { return String("uint8_t") }
+    if s == "u16" { return String("uint16_t") }
+    if s == "u32" { return String("uint32_t") }
+    if s == "u64" { return String("uint64_t") }
+    if s == "usize" { return String("size_t") }
+    if s == "f32" { return String("float") }
+    if s == "f64" { return String("double") }
+    if s.starts_with("*const ") {
+        let inn = normalize_c_type(s[7..s.len()].copy())
+        if find_substr(inn.copy(), String("(*)")) >= 0 { return inn.replace("(*)", "(*const*)") }
+        if inn.ends_with("*") { return "{inn} const*" }
+        return "const {inn}*"
+    }
+    if s.starts_with("*mut ") {
+        let inn = normalize_c_type(s[5..s.len()].copy())
+        return "{inn}*"
+    }
+    if s.starts_with("*") {
+        let inn = normalize_c_type(s[1..s.len()].copy())
+        if find_substr(inn.copy(), String("(*)")) >= 0 { return inn.replace("(*)", "(**)") }
+        return "{inn}*"
+    }
+    // Parse Calx `[unsafe] extern ["C"] fn(T1, T2) -> R` into C99 `R (*)(T1, T2)`
+    if s.starts_with("unsafe extern \"C\" fn(") or s.starts_with("extern \"C\" fn(") or s.starts_with("unsafe extern fn(") or s.starts_with("extern fn(") or s.starts_with("unsafe fn(") or s.starts_with("fn(") {
+        let lp = find_substr(s.copy(), String("("))
+        if lp >= 0 {
+            var depth: i64 = 0
+            var rp: i64 = -1
+            for i in usize.wrap(lp)..s.len() {
+                let b = s.byte_at(i)
+                if b == b'(' { depth += 1 }
+                else if b == b')' {
+                    depth -= 1
+                    if depth == 0 { rp = i64.wrap(i); break }
+                }
+            }
+            if rp > lp {
+                let inner = s[usize.wrap(lp + 1)..usize.wrap(rp)].copy()
+                let parts = split_top_commas(inner)
+                var c_params = String()
+                if parts.len() == 0 {
+                    c_params.push_str("void")
+                } else {
+                    for pi in 0usize..parts.len() {
+                        if pi > 0 { c_params.push_str(", ") }
+                        var part = parts[pi].copy()
+                        // Strip optional parameter name `name: Type` at top level
+                        var pdepth: i64 = 0
+                        for ci in 0usize..part.len() {
+                            let cb = part.byte_at(ci)
+                            if cb == b'(' { pdepth += 1 }
+                            else if cb == b')' { if pdepth > 0 { pdepth -= 1 } }
+                            else if cb == b':' and pdepth == 0 {
+                                part = trim_ws(part[ci + 1..part.len()].copy())
+                                break
+                            }
+                        }
+                        c_params.push_str(normalize_c_type(part))
+                    }
+                }
+                var ret_c = String("void")
+                if usize.wrap(rp + 1) < s.len() {
+                    let rest = trim_ws(s[usize.wrap(rp + 1)..s.len()].copy())
+                    if rest.starts_with("->") {
+                        ret_c = normalize_c_type(rest[2..rest.len()].copy())
+                    }
+                }
+                return "{ret_c} (*)({c_params})"
+            }
+        }
+    }
+    return s
+}
+
+fn sanitize_ident(name: String) -> String {
+    var nm = trim_ws(name)
+    if nm.len() == 0 or nm == "_" { return String() }
+    if is_c_reserved_word(nm.copy()) {
+        nm.push_str("_")
+    }
+    return nm
+}
+
+// Format a C99 parameter declaration, handling function pointer declarators `R (*)(...)` cleanly.
+fn format_param(ty_raw: String, name_raw: String) -> String {
+    let ty = normalize_c_type(ty_raw)
+    let nm = sanitize_ident(name_raw)
+    let fp_idx = find_substr(ty.copy(), String("(*)"))
+    if fp_idx >= 0 {
+        if nm.len() == 0 { return ty }
+        let pre = ty[0..usize.wrap(fp_idx)].copy()
+        let suf = ty[usize.wrap(fp_idx + 3)..ty.len()].copy()
+        return "{pre}(*{nm}){suf}"
+    }
+    if nm.len() == 0 {
+        return ty
+    }
+    return "{ty} {nm}"
+}
+
+// The declaration of a struct's field: `uint16_t grid[2][3]` for `[[u16; 3]; 2]`.
+fn format_field(ty_raw: String, name: String) -> String {
+    let ty = trim_ws(ty_raw)
+    if ty.starts_with("[") and ty.ends_with("]") {
+        var semi = ty.len() - 1
+        while semi > 0 and ty.byte_at(semi) != b';' { semi -= 1 }
+        return format_field(ty[1..semi].copy(), "{name}[{trim_ws(ty[semi + 1..ty.len() - 1].copy())}]")
+    }
+    let c_ty = normalize_c_type(ty)
+    let fp_idx = find_substr(c_ty.copy(), String("(*"))
+    if fp_idx < 0 { return "{c_ty} {name}" }
+    var at = usize.wrap(fp_idx) + 1
+    while at < c_ty.len() and c_ty.byte_at(at) != b')' { at += 1 }
+    return "{c_ty[0..at]}{name}{c_ty[at..c_ty.len()]}"
+}
+
+// `v` as a constant of the type in C, which a `#if` can use too.
+fn c_number(repr: String, v: i64) -> String {
+    let wide = repr == "i64" or repr == "u64" or repr == "isize" or repr == "usize"
+    if repr.starts_with("u") {
+        return if wide { "{u64.wrap(v)}ull" } else if repr == "u32" { "{v}u" } else { "{v}" }
+    }
+    let suffix = if wide { "ll" } else { "" }
+    if v >= 0 { return "{v}{suffix}" }
+    // C reads `-n` as `n` with its sign changed, and there's no `n` for the lowest.
+    if v == i64.MIN or (repr == "i32" and v == -2147483648) { return "({v + 1}{suffix} - 1)" }
+    return "({v}{suffix})"
+}
+
+fn push_doc(out: mut String, doc: String, indent: str) {
+    if doc.is_empty() { return }
+    for line in doc.split("\n") {
+        if line.is_empty() {
+            out.push_str("{indent}///\n")
+        } else {
+            // C joins a line that ends in `\` to the next, comment or not.
+            let end = if line.ends_with("\\") or line.ends_with("??/") { "." } else { "" }
+            out.push_str("{indent}/// {line}{end}\n")
+        }
+    }
+}
+
+fn push_c_enums(out: mut String, enums: List<CEnumDef>) {
+    for ed in enums {
+        out.push_str("\n")
+        push_doc(mut out, ed.doc, "")
+        out.push_str("typedef {normalize_c_type(ed.repr)} {ed.name};\n")
+        for vi in 0usize..ed.variants.len() {
+            push_doc(mut out, ed.variant_docs[vi], "")
+            out.push_str("#define {ed.variants[vi]} {c_number(ed.repr, ed.values[vi])}\n")
+        }
+    }
+}
+
+// The structs the exported functions point at, and a check that the host's compiler lays each out as
+// the library did, which a `#pragma pack` around the header would change.
+fn push_c_structs(out: mut String, structs: List<CStructDef>, guard: String) {
+    if structs.len() == 0 { return }
+    let check = "{guard}_LAYOUT"
+    let align = "{guard}_ALIGN"
+    out.push_str("\n/* Stops the compile if this compiler lays a struct below out otherwise than the library does. */\n")
+    out.push_str("#if defined(__cplusplus)\n#define {check}(ok, what) static_assert(ok, what)\n")
+    out.push_str("#define {align}(t, a, what) {check}(alignof(t) == a, what)\n")
+    out.push_str("#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L\n#define {check}(ok, what) _Static_assert(ok, what)\n")
+    out.push_str("#define {align}(t, a, what) {check}(_Alignof(t) == a, what)\n")
+    out.push_str("#else\n#define {check}(ok, what) extern char calx_layout_check[(ok) ? 1 : -1]\n")
+    out.push_str("#define {align}(t, a, what) struct calx_align_##t \{ char calx_pad; t calx_value; \}; extern char calx_align_check_##t[(offsetof(struct calx_align_##t, calx_value) == a) ? 1 : -1]\n#endif\n\n")
+    for sd in structs {
+        let word = if sd.is_union { "union" } else { "struct" }
+        out.push_str("typedef {word} {sd.name} {sd.name};\n")
+    }
+    for sd in structs {
+        out.push_str("\n")
+        push_doc(mut out, sd.doc, "")
+        let word = if sd.is_union { "union" } else { "struct" }
+        out.push_str("{word} {sd.name} \{\n")
+        var checks = String()
+        for f in sd.fields {
+            var fname = sanitize_ident(f.name)
+            for other in structs {
+                if other.name == fname { fname.push_str("_") }
+            }
+            push_doc(mut out, f.doc, "    ")
+            out.push_str("    {format_field(f.c_type, fname)};\n")
+            checks.push_str("{check}(offsetof({sd.name}, {fname}) == {f.off}, \"{sd.name}.{fname} is elsewhere here\");\n")
+        }
+        out.push_str("\};\n{check}(sizeof({sd.name}) == {sd.size}, \"{sd.name} has another size here\");\n")
+        out.push_str("{align}({sd.name}, {sd.align}, \"{sd.name} has another alignment here\");\n")
+        out.push_str(checks)
+    }
+}
+
+// Format a C99 function prototype, handling function-pointer return types cleanly.
+fn format_fn_proto(ret_raw: String, sym: String, params: String) -> String {
+    let ret_c = normalize_c_type(ret_raw)
+    let fp_idx = find_substr(ret_c.copy(), String("(*)"))
+    if fp_idx >= 0 {
+        let pre = ret_c[0..usize.wrap(fp_idx)].copy()
+        let suf = ret_c[usize.wrap(fp_idx + 3)..ret_c.len()].copy()
+        return "{pre}(*{sym}({params})){suf};"
+    }
+    return "{ret_c} {sym}({params});"
+}
+
+fn dec_i64(v: i64) -> String {
+    if v == 0 { return String("0") }
+    var neg = false
+    var u: u64 = 0u64
+    if v < 0 {
+        neg = true
+        u = u64.wrap(0 - v)
+    } else {
+        u = u64.wrap(v)
+    }
+    var rev: List<u8> = []
+    while u > 0u64 {
+        rev.push(u8.wrap(48u64 + (u % 10u64)))
+        u = u / 10u64
+    }
+    var out = String()
+    if neg { out.push(rune(b'-')) }
+    var i = rev.len()
+    while i > 0 {
+        i -= 1
+        out.push(rune(rev[i]))
+    }
+    return out
+}
+
+pub fn emit_c_header_full(
+    stem: String,
+    is_plugin: bool,
+    on_load_name: String,
+    exports: List<CExportSig>,
+    structs: List<CStructDef>,
+    enums: List<CEnumDef>,
+) -> String {
+    let guard = make_guard(stem.copy())
+    var out = String()
+
+    if is_plugin {
+        out.push_str("/* {stem}.h: the C functions of the Calx plugin {stem}, which `calx build --plugin` made.\n")
+        out.push_str(" * It's made again with the plugin, so edits to it don't last.\n")
+        out.push_str(" *\n")
+        out.push_str(" * Call calx_plugin_info() first, before calx_init(), to inspect abi_version, trusted_required\n")
+        out.push_str(" * and the exported symbol table. If the plugin is accepted, call calx_init() before calling any\n")
+        out.push_str(" * exported function, and calx_shutdown() after the last call.\n")
+        out.push_str(" *\n")
+        out.push_str(" * The plugin counts a tick at each turn of a loop and each function it enters (--fuel). A Calx\n")
+        out.push_str(" * host binds it with std.plugin's bind() before calx_init(), and another host can give it a\n")
+        out.push_str(" * calx_host table of its own through the descriptor's bind (see calx_host below).\n")
+        out.push_str(" *\n")
+        out.push_str(" * A panic in the plugin doesn't end the process: the call it happened in returns, with the value\n")
+        out.push_str(" * its `on_panic` gives or else 0, false or NULL, and the host hears of it through calx_on_panic()\n")
+        out.push_str(" * and calx_panicked(). */\n")
+    } else {
+        out.push_str("/* {stem}.h: the C functions of the Calx library {stem}, which `calx build --cdylib` / `calx build --staticlib` made.\n")
+        out.push_str(" * It's made again with the library, so edits to it don't last.\n")
+        out.push_str(" *\n")
+        if on_load_name.len() > 0 {
+            out.push_str(" * The library starts itself as it's loaded and runs {on_load_name}, its @on_load function,\n")
+            out.push_str(" * so calling calx_init() does nothing while it runs. Call calx_shutdown() after the last call,\n")
+            out.push_str(" * once any threads the library started have stopped.\n")
+        } else {
+            out.push_str(" * Call calx_init() before anything else in the library, and calx_shutdown() after the last call,\n")
+            out.push_str(" * once any threads the library started have stopped.\n")
+        }
+        out.push_str(" *\n")
+        out.push_str(" * A panic in the library doesn't end the process: the call it happened in returns, with the value\n")
+        out.push_str(" * its `on_panic` gives or else 0, false or NULL, and the host hears of it through calx_on_panic()\n")
+        out.push_str(" * and calx_panicked(). */\n")
+    }
+
+    out.push_str("#ifndef {guard}\n")
+    out.push_str("#define {guard}\n\n")
+    out.push_str("#include <stdbool.h>\n")
+    out.push_str("#include <stddef.h>\n")
+    out.push_str("#include <stdint.h>\n\n")
+    out.push_str("#ifdef __cplusplus\n")
+    out.push_str("extern \"C\" \{\n")
+    out.push_str("#endif\n\n")
+
+    if is_plugin {
+        out.push_str("#ifndef CALX_PLUGIN_ABI_VERSION\n")
+        out.push_str("#define CALX_PLUGIN_ABI_VERSION 1u\n")
+        out.push_str("#endif\n")
+        out.push_str("#ifndef CALX_HOST_ABI_VERSION\n")
+        out.push_str("#define CALX_HOST_ABI_VERSION 1u\n")
+        out.push_str("#endif\n\n")
+
+        out.push_str("#ifndef CALX_PLUGIN_TYPES_DEFINED\n")
+        out.push_str("#define CALX_PLUGIN_TYPES_DEFINED\n\n")
+
+        out.push_str("/* One C-ABI symbol exported by the plugin. */\n")
+        out.push_str("typedef struct calx_plugin_symbol \{\n")
+        out.push_str("    const char* name;\n")
+        out.push_str("    void* addr;\n")
+        out.push_str("\} calx_plugin_symbol;\n\n")
+
+        out.push_str("/* Host runtime state for a bound plugin call. */\n")
+        out.push_str("typedef struct calx_host_call \{\n")
+        out.push_str("    int64_t fuel;\n")
+        out.push_str("    int64_t fuel_given;\n")
+        out.push_str("    uintptr_t stack_floor;\n")
+        out.push_str("    uintptr_t heap_lo;\n")
+        out.push_str("    size_t heap_span;\n")
+        out.push_str("    size_t heap_limit;\n")
+        out.push_str("    bool heap;\n")
+        out.push_str("    bool catching;\n")
+        out.push_str("    void (*abandon)(void);\n")
+        out.push_str("\} calx_host_call;\n\n")
+
+        out.push_str("typedef struct calx_host_frame \{\n")
+        out.push_str("    const uint8_t* text;\n")
+        out.push_str("    size_t len;\n")
+        out.push_str("    uint32_t values;\n")
+        out.push_str("    int64_t value[4];\n")
+        out.push_str("\} calx_host_frame;\n\n")
+
+        out.push_str("typedef struct calx_host_panic \{\n")
+        out.push_str("    const char* location;\n")
+        out.push_str("    const char* message;\n")
+        out.push_str("    const char* trace;\n")
+        out.push_str("    const calx_host_frame* context;\n")
+        out.push_str("    uint32_t context_count, context_more;\n")
+        out.push_str("    uint32_t out_of_fuel;\n")
+        out.push_str("\} calx_host_panic;\n\n")
+
+        out.push_str("typedef struct calx_host_trace_segment \{\n")
+        out.push_str("    void* const* frames;\n")
+        out.push_str("    uint32_t count;\n")
+        out.push_str("    int32_t mode;\n")
+        out.push_str("    int32_t ending;\n")
+        out.push_str("\} calx_host_trace_segment;\n\n")
+
+        out.push_str("typedef struct calx_host \{\n")
+        out.push_str("    uint32_t abi_version;\n")
+        out.push_str("    uint32_t struct_size;\n")
+        out.push_str("    void (*enter)(calx_host_call* call);\n")
+        out.push_str("    void (*spend)(int64_t ticks);\n")
+        out.push_str("    void* (*heap_alloc)(size_t n);\n")
+        out.push_str("    void (*heap_free)(void* p, size_t n);\n")
+        out.push_str("    void* (*heap_realloc)(void* p, size_t old, size_t n, size_t keep);\n")
+        out.push_str("    bool (*take_panic)(const calx_host_panic* panic);\n")
+        out.push_str("    void (*raise)(void);\n")
+        out.push_str("    int64_t (*registration)(uint32_t op, uint32_t index, int64_t value);\n")
+        out.push_str("    void (*meter)(int64_t* fuel);\n")
+        out.push_str("    void (*scope)(const int64_t* reserved_ticks, const int64_t* budget);\n")
+        out.push_str("    bool (*take_panic_frames)(const calx_host_panic* panic, const calx_host_trace_segment* segments,\n")
+        out.push_str("                              uint32_t segment_count);\n")
+        out.push_str("    const uint32_t* (*interrupt)(void);\n")
+        out.push_str("    uint64_t* (*interrupt_position)(void);\n")
+        out.push_str("    uint64_t* (*interrupt_timing)(void);\n")
+        out.push_str("\} calx_host;\n\n")
+
+        out.push_str("/* Static metadata stamped into the plugin binary by `calx build --plugin`. */\n")
+        out.push_str("typedef struct calx_plugin_descriptor \{\n")
+        out.push_str("    uint32_t abi_version;\n")
+        out.push_str("    uint32_t struct_size;\n")
+        out.push_str("    bool trusted_required;\n")
+        out.push_str("    bool fuel;\n")
+        out.push_str("    uint8_t reserved[6];\n")
+        out.push_str("    const char* calx_version;\n")
+        out.push_str("    const char* name;\n")
+        out.push_str("    const char* version;\n")
+        out.push_str("    size_t symbol_count;\n")
+        out.push_str("    const calx_plugin_symbol* symbols;\n")
+        out.push_str("    int32_t (*bind)(const calx_host* host);\n")
+        out.push_str("\} calx_plugin_descriptor;\n\n")
+
+        out.push_str("#endif /* CALX_PLUGIN_TYPES_DEFINED */\n\n")
+
+        out.push_str("/* Returns the plugin's descriptor. Safe to call before calx_init(). */\n")
+        out.push_str("const calx_plugin_descriptor* calx_plugin_info(void);\n\n")
+    }
+
+    out.push_str("/* Starts the library's runtime. Calling it again while it runs does nothing; after calx_shutdown(),\n")
+    out.push_str(" * it starts it again. */\n")
+    out.push_str("void calx_init(void);\n\n")
+
+    out.push_str("/* Ends the library's runtime. Returns 101 if a panic had stopped the library, or 0 otherwise. */\n")
+    out.push_str("int calx_shutdown(void);\n\n")
+
+    out.push_str("#ifndef CALX_PANIC_DEFINED\n")
+    out.push_str("#define CALX_PANIC_DEFINED\n")
+    out.push_str("/* A panic captured at the C ABI boundary. */\n")
+    out.push_str("typedef struct calx_panic \{\n")
+    out.push_str("    const char* message;\n")
+    out.push_str("    const char* location;\n")
+    out.push_str("    const char* trace;\n")
+    out.push_str("    const char* function;\n")
+    out.push_str("    const char* context;\n")
+    out.push_str("\} calx_panic;\n")
+    out.push_str("#endif /* CALX_PANIC_DEFINED */\n\n")
+
+    out.push_str("/* Registers a panic hook called before a panicking @export_c call returns. Pass NULL to clear. */\n")
+    out.push_str("void calx_on_panic(void (*hook)(void* ctx, const calx_panic* panic), void* ctx);\n\n")
+
+    out.push_str("/* Returns the panic that stopped the library, or NULL if none has. */\n")
+    out.push_str("const calx_panic* calx_panicked(void);\n")
+
+    push_c_enums(mut out, enums)
+    push_c_structs(mut out, structs, guard.copy())
+
+    // Exported @export_c function prototypes (deduplicating runtime symbols & duplicate param names)
+    var emitted_syms = Set<String>()
+    for i in 0usize..exports.len() {
+        let sym = exports[i].sym.copy()
+        if sym.len() == 0 or is_builtin_runtime_sym(sym.copy()) or emitted_syms.contains(sym.copy()) {
+            continue
+        }
+        emitted_syms.insert(sym.copy())
+        out.push_str("\n")
+        var params = String()
+        let n_params = exports[i].param_c_types.len()
+        if n_params == 0 {
+            params.push_str("void")
+        } else {
+            var seen_pnames = Set<String>()
+            for pi in 0usize..n_params {
+                if pi > 0 { params.push_str(", ") }
+                var pname = if pi < exports[i].param_names.len() {
+                    sanitize_ident(exports[i].param_names[pi].copy())
+                } else {
+                    String()
+                }
+                if pname.len() > 0 {
+                    if seen_pnames.contains(pname.copy()) {
+                        pname = "{pname}_{dec_i64(i64.wrap(pi))}"
+                    }
+                    seen_pnames.insert(pname.copy())
+                }
+                params.push_str(format_param(exports[i].param_c_types[pi].copy(), pname))
+            }
+        }
+        let proto = format_fn_proto(exports[i].ret_c.copy(), sym, params)
+        out.push_str("{proto}\n")
+    }
+
+    out.push_str("\n#ifdef __cplusplus\n")
+    out.push_str("\}\n")
+    out.push_str("#endif\n\n")
+    out.push_str("#endif\n")
+
+    return out
+}
+
+pub fn emit_c_header(stem: String, is_plugin: bool, exports: List<CExportSig>) -> String {
+    let empty_structs: List<CStructDef> = []
+    let empty_enums: List<CEnumDef> = []
+    return emit_c_header_full(stem, is_plugin, String(), exports, empty_structs, empty_enums)
+}
+
+// `LowPower` as `LOW_POWER` and `HTTPServer` as `HTTP_SERVER`.
+pub fn c_constant(name: String) -> String {
+    var out = String()
+    for i in 0usize..name.len() {
+        let b = name.byte_at(i)
+        let is_up = b >= b'A' and b <= b'Z'
+        if i > 0 and is_up {
+            let p = name.byte_at(i - 1)
+            let after_low = (p >= b'a' and p <= b'z') or (p >= b'0' and p <= b'9')
+            let before_low = i + 1 < name.len() and name.byte_at(i + 1) >= b'a' and name.byte_at(i + 1) <= b'z'
+            if after_low or (p >= b'A' and p <= b'Z' and before_low) { out.push('_') }
+        }
+        out.push(rune(if b >= b'a' and b <= b'z' { b - 32 } else { b }))
+    }
+    return out
+}

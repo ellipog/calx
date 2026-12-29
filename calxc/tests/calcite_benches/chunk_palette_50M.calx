@@ -1,0 +1,37 @@
+// Calcite Real-World Benchmark 3: Minecraft 16x16x16 Bit-Packed Chunk Section Palette Unpack & Count.
+// Unpacks 12,000 chunk sections (49,152,000 block states at 6 bits/entry, 10 entries per u64 word).
+
+fn unpack_section(packed: List<i64>, palette: List<i64>) -> i64 {
+    var sum: i64 = 0
+    let mask: i64 = 63
+    let plen = palette.len()
+    for wi in 0usize..packed.len() {
+        var word = packed[wi]
+        for _ in 0..10 {
+            let pidx = usize.wrap(word & mask)
+            if pidx < plen {
+                sum += palette[pidx]
+            }
+            word = word >>> 6
+        }
+    }
+    return sum
+}
+
+fn main() {
+    var palette: List<i64> = []
+    for i in 0i64..64 {
+        palette.push((i * 131 + 17) & 4095)
+    }
+    var packed: List<i64> = []
+    var state: i64 = 0x5A5A5A5A12345678
+    for _ in 0..410 {
+        state = (state * 6364136223846793005) + 1442695040888963407
+        packed.push(state)
+    }
+    var total: i64 = 0
+    for s in 0i64..12000 {
+        total += unpack_section(packed, palette) ^ s
+    }
+    println("{total}")
+}

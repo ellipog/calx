@@ -1921,6 +1921,21 @@ static int send_later(net* n, net_slot* s) {
     return 1;
 }
 
+static void readable(net* n, net_slot* s);
+
+/* Closes a connection a send failed on. What the other end sent before it went is still with the
+ * system, which gives it out after the error, so it's read first (CLX-930): what's there by now and
+ * no more, as one that only stopped reading may go on sending. Nothing is sent meanwhile. What came
+ * on a socket another program was handed is that program's. */
+static void send_failed(net* n, net_slot* s) {
+    int left = 0;
+    s->writable = 0;
+    if (!s->shared && s->state == CONN_OPEN && ioctl(s->fd, FIONREAD, &left) == 0) {
+        for (int turns = left / NET_TURN + 1; turns > 0 && s->state == CONN_OPEN; turns--) readable(n, s);
+    }
+    lost(n, s);
+}
+
 static void flush(net* n, net_slot* s) {
     if (s->state == CONN_CONNECTING || s->state == CONN_CLOSED) return;
     for (;;) {
@@ -1932,7 +1947,7 @@ static void flush(net* n, net_slot* s) {
             } else if (r < 0 && errno == EINTR) {
                 continue;
             } else if (r == 0 || !send_later(n, s)) {
-                lost(n, s);
+                send_failed(n, s);
                 return;
             }
         }
@@ -1948,10 +1963,13 @@ static void flush(net* n, net_slot* s) {
                 s->file_left -= (cx_u64)r;
             } else if (r < 0 && errno == EINTR) {
                 continue;
-            } else if (r == 0 || !send_later(n, s)) {
-                /* An error, or a file shorter than the range, which would leave the other end
-                 * waiting for the rest. */
+            } else if (r == 0) {
+                /* A file shorter than the range, which would leave the other end waiting for the
+                 * rest. */
                 lost(n, s);
+                return;
+            } else if (!send_later(n, s)) {
+                send_failed(n, s);
                 return;
             }
         }

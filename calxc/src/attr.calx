@@ -1,0 +1,3621 @@
+// General compile-time `@attribute` macro expander for calxc (D57, D124).
+// Supports ALL stdlib attributes (@json, @json_enum, @toml, @toml_enum, @cli, @choices, @yaml)
+// AND arbitrary user-defined `@attribute` functions via `std.meta` + native self-invocation.
+
+import std.env.{args, os, variable}
+import sealed.{Seal, is_literal_arg, real_exe, seal_closure, this_exe}
+import std.fs.{is_file, make_dir_all, read_text, remove_dir_all, remove_file, temp_dir, write, write_text}
+
+extern "C" {
+    fn rename(old_p: *const u8, new_p: *const u8) -> i32
+    fn cx_clock_unix_ms() -> i64
+    fn cx_crypto_random(p: *u8, n: usize)
+}
+import std.path
+import std.process.{Command}
+import std.time.{Instant}
+import ast.{AstPool, AttrUse, Diag, EnumDecl, Expr, FnDecl, ImportDecl, Stmt, StructDecl, StructField}
+import cache.{c_str_nul, cache_allowed, cache_dir, cache_enabled, default_compiler_sig}
+import parser.{parse_source_standalone}
+
+fn __calxc_borrow_str_val(s: String) -> String { return s.copy() }
+fn __calxc_borrow_expr(xs: List<Expr>, idx: usize) -> Expr { return xs[idx].copy() }
+fn __calxc_borrow_stmt(xs: List<Stmt>, idx: usize) -> Stmt { return xs[idx].copy() }
+fn __calxc_borrow_fn(xs: List<FnDecl>, idx: usize) -> FnDecl { return xs[idx].copy() }
+fn __calxc_borrow_struct(xs: List<StructDecl>, idx: usize) -> StructDecl { return xs[idx].copy() }
+fn __calxc_borrow_enum(xs: List<EnumDecl>, idx: usize) -> EnumDecl { return xs[idx].copy() }
+
+fn calx_str_lit(s: String) -> String {
+    let n = s.len()
+    var needs_esc = false
+    for i in 0usize..n {
+        let c = s.byte_at(i)
+        if c == b'\\' or c == b'"' or c == b'\n' or c == b'\r' or c == b'\t' or c == b'{' or c == b'}' or c == 0u8 {
+            needs_esc = true
+            break
+        }
+    }
+    if not needs_esc {
+        return "\"{s}\""
+    }
+    var out: List<u8> = [b'"']
+    for i in 0usize..n {
+        let c = s.byte_at(i)
+        if c == b'\\' { out.push(b'\\'); out.push(b'\\') }
+        else if c == b'"' { out.push(b'\\'); out.push(b'"') }
+        else if c == b'\n' { out.push(b'\\'); out.push(b'n') }
+        else if c == b'\r' { out.push(b'\\'); out.push(b'r') }
+        else if c == b'\t' { out.push(b'\\'); out.push(b't') }
+        else if c == b'{' { out.push(b'\\'); out.push(b'{') }
+        else if c == b'}' { out.push(b'\\'); out.push(b'}') }
+        else if c == 0u8 { out.push(b'\\'); out.push(b'0') }
+        else { out.push(c) }
+    }
+    out.push(b'"')
+    return String.from_utf8(out) ?? String("\"\"")
+}
+
+fn str_list_expr(xs: List<String>) -> String {
+    if xs.len() == 0 { return String("List<String>()") }
+    var out = String("[")
+    for i in 0usize..xs.len() {
+        if i > 0 { out.push_str(", ") }
+        out.push_str("String({calx_str_lit(xs[i].copy())})")
+    }
+    out.push(']')
+    return out
+}
+
+fn trim_s(s: String) -> String {
+    var lo: usize = 0
+    var hi = s.len()
+    while lo < hi and (s.byte_at(lo) == b' ' or s.byte_at(lo) == b'\t' or s.byte_at(lo) == b'\r' or s.byte_at(lo) == b'\n') { lo += 1 }
+    while hi > lo and (s.byte_at(hi - 1) == b' ' or s.byte_at(hi - 1) == b'\t' or s.byte_at(hi - 1) == b'\r' or s.byte_at(hi - 1) == b'\n') { hi -= 1 }
+    if lo >= hi { return String() }
+    return s[lo..hi].copy()
+}
+
+fn utf8_prefix(s: String, max_bytes: usize) -> String {
+    if s.len() <= max_bytes { return s.copy() }
+    var cut = max_bytes
+    while cut > 0 and (s.byte_at(cut) & 0xC0) == 0x80 {
+        cut -= 1
+    }
+    return s[0..cut].copy()
+}
+
+fn attr_fnv64_bytes(h_in: u64, s: String) -> u64 {
+    var h = h_in
+    let n = s.len()
+    for i in 0usize..n {
+        h = (h ^ u64(s.byte_at(i))) * 1099511628211u64
+    }
+    return (h ^ 0xFFu64) * 1099511628211u64
+}
+
+fn attr_hex64(v: u64) -> String {
+    let digits = "0123456789abcdef"
+    var out: List<u8> = []
+    out.reserve(16)
+    var sh: u64 = 60
+    for _ in 0usize..16 {
+        let nib = usize.wrap((v >> sh) & 15u64)
+        out.push(digits.byte_at(nib))
+        if sh >= 4 { sh -= 4 }
+    }
+    return String.from_utf8(out) ?? String("0000000000000000")
+}
+
+fn attr_cache_enabled() -> bool {
+    return cache_enabled()
+}
+
+fn attr_cache_dir() -> String {
+    let cd = cache_dir()
+    if cd.is_empty() { return String() }
+    return path.join(cd, String("attr_runners"))
+}
+
+fn attr_find_std_dir(self_exe: String, base_dir: String) -> String {
+    if let cs = variable("CALX_STD") {
+        if not cs.is_empty() {
+            if is_file(path.join(cs.copy(), String("math.calx"))) or is_file(path.join(cs.copy(), String("meta.calx"))) {
+                return cs
+            }
+        }
+    }
+    if is_file(String("std/math.calx")) { return String("std") }
+    if is_file(String("../std/math.calx")) { return String("../std") }
+    if is_file(String("../../std/math.calx")) { return String("../../std") }
+    if let ch = variable("CALX_HOME") {
+        if not ch.is_empty() {
+            let cand = path.join(ch, String("std"))
+            if is_file(path.join(cand.copy(), String("math.calx"))) { return cand }
+        }
+    }
+    var probe = base_dir.copy()
+    for _ in 0..8 {
+        let cand = path.join(probe.copy(), String("std"))
+        if is_file(path.join(cand.copy(), String("math.calx"))) { return cand }
+        if let parent = path.parent_dir(probe.copy()) {
+            if parent == probe or parent.is_empty() { break }
+            probe = parent
+        } else {
+            break
+        }
+    }
+    if not self_exe.is_empty() {
+        var eprobe = path.parent_dir(self_exe) ?? String()
+        for _ in 0..6 {
+            if eprobe.is_empty() { break }
+            let cand = path.join(eprobe.copy(), String("std"))
+            if is_file(path.join(cand.copy(), String("math.calx"))) { return cand }
+            if let parent = path.parent_dir(eprobe.copy()) {
+                if parent == eprobe or parent.is_empty() { break }
+                eprobe = parent
+            } else {
+                break
+            }
+        }
+    }
+    return String()
+}
+
+fn attr_compute_runner_cache_key(pool: AstPool, self_exe: String, base_dir: String, target_wasm: bool, used_attr_mods: Set<String>, src: String) -> (bool, String) {
+    var h: u64 = 14695981039346656037u64
+    h = attr_fnv64_bytes(h, String("attr_run_v2"))
+    h = attr_fnv64_bytes(h, self_exe.copy())
+    h = attr_fnv64_bytes(h, default_compiler_sig())
+    let calx_std_env = variable("CALX_STD") ?? String()
+    let calx_home_env = variable("CALX_HOME") ?? String()
+    h = attr_fnv64_bytes(h, calx_std_env)
+    h = attr_fnv64_bytes(h, calx_home_env)
+    if target_wasm { h = (h ^ 1u64) * 1099511628211u64 }
+    h = attr_fnv64_bytes(h, src)
+    let std_dir = attr_find_std_dir(self_exe.copy(), base_dir.copy())
+    h = attr_fnv64_bytes(h, std_dir.copy())
+    // Collect transitive closure of ALL modules (both user & std.*) imported by `used_attr_mods` and hash their sources
+    var mods = Set<String>()
+    var q: List<String> = []
+    for m in used_attr_mods {
+        if m.is_empty() { return (false, String()) }
+        if not mods.contains(m) {
+            mods.insert(m.copy())
+            q.push(m.copy())
+        }
+    }
+    if not mods.contains("std.meta") {
+        mods.insert(String("std.meta"))
+        q.push(String("std.meta"))
+    }
+    var qi: usize = 0
+    while qi < q.len() {
+        let cur = __calxc_borrow_str_val(q[qi])
+        qi += 1
+        for ii in 0usize..pool.imports.len() {
+            let plen = pool.imports[ii].path.len()
+            if plen == 0 { continue }
+            let mp = if pool.imports[ii].mod_path.is_empty() { __calxc_borrow_str_val(pool.module_name) } else { __calxc_borrow_str_val(pool.imports[ii].mod_path) }
+            if mp != cur { continue }
+            var dst = String()
+            for pi in 0usize..plen {
+                if pi > 0 { dst.push('.') }
+                dst.push_str(pool.imports[ii].path[pi])
+            }
+            if not mods.contains(dst) {
+                mods.insert(dst.copy())
+                q.push(dst)
+            }
+        }
+    }
+    // Sort `q` so hash is deterministic across import orders
+    for si in 1usize..q.len() {
+        let key_s = q[si].copy()
+        var j = si
+        while j > 0 and q[j - 1] > key_s {
+            q[j] = q[j - 1].copy()
+            j -= 1
+        }
+        q[j] = key_s
+    }
+    for mi in 0usize..q.len() {
+        let m = __calxc_borrow_str_val(q[mi])
+        if m == "std" { continue }
+        var fpath = String()
+        if m.starts_with("std.") {
+            if std_dir.is_empty() {
+                // Cannot hash stdlib attribute sources without locating `std/` -> disable runner cache safely
+                return (false, String())
+            }
+            let sub_rel = m[4..m.len()].replace(".", "/")
+            let s1 = path.join(std_dir.copy(), "{sub_rel}.calx")
+            if is_file(s1.copy()) {
+                fpath = s1
+            } else {
+                let s2 = path.join(std_dir.copy(), "{sub_rel}/mod.calx")
+                if is_file(s2.copy()) { fpath = s2 }
+            }
+            if fpath.is_empty() {
+                if used_attr_mods.contains(m) { return (false, String()) }
+                continue
+            }
+        } else {
+            let rel = m.replace(".", "/")
+            let c1 = path.join(base_dir.copy(), "{rel}.calx")
+            if is_file(c1.copy()) {
+                fpath = c1
+            } else {
+                let c2 = path.join(base_dir.copy(), "{rel}/mod.calx")
+                if is_file(c2.copy()) { fpath = c2 }
+            }
+            if fpath.is_empty() { return (false, String()) }
+        }
+        match read_text(fpath) {
+            ok(some(txt)) => {
+                h = attr_fnv64_bytes(h, m)
+                h = attr_fnv64_bytes(h, txt)
+            },
+            _ => return (false, String()),
+        }
+    }
+    return (true, attr_hex64(h))
+}
+
+fn attr_remove_exe_and_pdb(exe_path: String, is_win: bool) {
+    if exe_path.is_empty() { return }
+    match remove_file(exe_path.copy()) { ok => {}, err(_) => {} }
+    if is_win and exe_path.ends_with(".exe") {
+        match remove_file("{exe_path[0..exe_path.len() - 4]}.pdb") { ok => {}, err(_) => {} }
+    }
+}
+
+fn attr_cleanup_tmp(runner_dat: String, cleanup_dir: String, runner_path: String, exe_path: String, cleanup_exe: bool, is_win: bool, tmp_mod_files: List<String>) {
+    if not runner_dat.is_empty() { match remove_file(runner_dat) { ok => {}, err(_) => {} } }
+    if not cleanup_dir.is_empty() {
+        match remove_dir_all(cleanup_dir) { ok => {}, err(_) => {} }
+    } else if not runner_path.is_empty() {
+        match remove_file(runner_path) { ok => {}, err(_) => {} }
+    }
+    if cleanup_exe {
+        attr_remove_exe_and_pdb(exe_path, is_win)
+    }
+    for ti in 0usize..tmp_mod_files.len() {
+        match remove_file(tmp_mod_files[ti].copy()) { ok => {}, err(_) => {} }
+    }
+}
+
+fn hash_path_hex(s: String) -> String {
+    let h = attr_fnv64_bytes(14695981039346656037u64, s)
+    return attr_hex64(h)
+}
+
+fn is_ident_byte(c: u8) -> bool {
+    return (c >= b'a' and c <= b'z') or (c >= b'A' and c <= b'Z') or (c >= b'0' and c <= b'9') or c == b'_'
+}
+
+fn attr_mods_scan_flags(pool: AstPool, used_attr_mods: Set<String>) -> (bool, bool) {
+    // Fast check: `std.cli` always uses `.doc`; for other modules, BFS direct imports in a single scan
+    var need_doc = used_attr_mods.contains("std.cli")
+    var uses_print = false
+    var mods = Set<String>()
+    var q: List<String> = []
+    for m in used_attr_mods {
+        if not mods.contains(m) {
+            mods.insert(m.copy())
+            q.push(m.copy())
+        }
+    }
+    var qi: usize = 0
+    while qi < q.len() {
+        let cur = __calxc_borrow_str_val(q[qi])
+        qi += 1
+        for ii in 0usize..pool.imports.len() {
+            let plen = pool.imports[ii].path.len()
+            if plen == 0 { continue }
+            let mp = if pool.imports[ii].mod_path.is_empty() { __calxc_borrow_str_val(pool.module_name) } else { __calxc_borrow_str_val(pool.imports[ii].mod_path) }
+            if mp != cur { continue }
+            var dst = String()
+            for pi in 0usize..plen {
+                if pi > 0 { dst.push('.') }
+                dst.push_str(pool.imports[ii].path[pi])
+            }
+            if dst == "std.meta" or dst == "std.io" or dst == "std.env" or dst == "std.process" { continue }
+            if not mods.contains(dst) {
+                mods.insert(dst.copy())
+                q.push(dst)
+            }
+        }
+    }
+    // Check if any function in those modules accesses `.doc` / destructures `doc`, or calls `print`/`println`/`write`
+    var stack_s: List<i32> = []
+    var stack_e: List<i32> = []
+    var last_fmod = String()
+    var last_in_mods = false
+    for fi in 0usize..pool.fns.len() {
+        let fd = __calxc_borrow_fn(pool.fns, fi)
+        let fmod = if fd.mod_name.is_empty() { __calxc_borrow_str_val(pool.module_name) } else { __calxc_borrow_str_val(fd.mod_name) }
+        if fmod != last_fmod {
+            last_fmod = fmod.copy()
+            last_in_mods = mods.contains(fmod)
+        }
+        if not last_in_mods { continue }
+        for si in 0usize..fd.body.len() { stack_s.push(fd.body[si]) }
+        while stack_s.len() > 0 or stack_e.len() > 0 {
+            while stack_s.len() > 0 {
+                let sid = stack_s.pop() ?? -1
+                if sid < 0 { continue }
+                let st = __calxc_borrow_stmt(pool.stmts, usize.wrap(sid))
+                if not need_doc and match st.kind { LetStruct => true, _ => false } {
+                    for ni in 0usize..st.names.len() {
+                        if st.names[ni] == "doc" or st.names[ni].starts_with("doc:") or st.names[ni].ends_with(":doc") { need_doc = true; break }
+                    }
+                }
+                if st.target >= 0 { stack_e.push(st.target) }
+                if st.value >= 0 { stack_e.push(st.value) }
+                if st.cond >= 0 { stack_e.push(st.cond) }
+                if st.range_lo >= 0 and match st.kind { ForRange => true, _ => false } { stack_e.push(st.range_lo) }
+                if st.range_hi >= 0 and match st.kind { ForRange => true, _ => false } { stack_e.push(st.range_hi) }
+                for bi in 0usize..st.body.len() { stack_s.push(st.body[bi]) }
+                for bi in 0usize..st.else_body.len() { stack_s.push(st.else_body[bi]) }
+            }
+            while stack_e.len() > 0 {
+                let eid = stack_e.pop() ?? -1
+                if eid < 0 { continue }
+                let ex = __calxc_borrow_expr(pool.exprs, usize.wrap(eid))
+                if not need_doc and match ex.kind { Field | OptField => ex.text == "doc", _ => false } { need_doc = true }
+                if not uses_print and match ex.kind { Call | Ident => ex.text == "print" or ex.text == "println" or ex.text == "write", _ => false } { uses_print = true }
+                if need_doc and uses_print { return (true, true) }
+                if ex.lhs >= 0 { stack_e.push(ex.lhs) }
+                if ex.rhs >= 0 { stack_e.push(ex.rhs) }
+                if ex.third >= 0 { stack_e.push(ex.third) }
+                if ex.args.len() > 0 {
+                    if match ex.kind { BlockExpr | LoopExpr | Closure => true, _ => false } {
+                        for ai in 0usize..ex.args.len() { stack_s.push(ex.args[ai]) }
+                    } else {
+                        for ai in 0usize..ex.args.len() { stack_e.push(ex.args[ai]) }
+                    }
+                }
+                for ai in 0usize..ex.arms.len() {
+                    if ex.arms[ai].guard_expr >= 0 { stack_e.push(ex.arms[ai].guard_expr) }
+                    if ex.arms[ai].body_expr >= 0 { stack_e.push(ex.arms[ai].body_expr) }
+                    for bi in 0usize..ex.arms[ai].body_stmts.len() { stack_s.push(ex.arms[ai].body_stmts[bi]) }
+                }
+            }
+        }
+    }
+    return (need_doc, uses_print)
+}
+
+fn attr_decode_plain_str_arg(raw: String) -> (bool, String) {
+    let s = trim_s(raw)
+    let n = s.len()
+    if n < 2 or s.byte_at(0) != b'"' or s.byte_at(n - 1) != b'"' { return (false, String()) }
+    for i in 1usize..(n - 1) {
+        let b = s.byte_at(i)
+        if b == b'\\' or b == b'"' or b == b'{' { return (false, String()) }
+    }
+    return (true, s[1..n - 1].copy())
+}
+
+// =========================================================================
+// Native Zero-Subprocess Expander for `std.json.{json, json_enum}`
+// Produces byte-for-byte identical Calx code to `std/json.calx`!
+// =========================================================================
+
+struct NativeTypeRef {
+    kind: i32       // 0=Named, 1=Optional, 2=Other
+    text: String
+    name: String
+    args: List<NativeTypeRef>
+}
+
+fn parse_native_ty_exp(raw: String) -> NativeTypeRef {
+    let s = trim_s(raw)
+    if s.is_empty() or s == "void" or s == "()" {
+        return NativeTypeRef { kind: 2, text: String("()"), name: String(), args: [] }
+    }
+    if s.len() > 1 and s.byte_at(s.len() - 1) == b'?' {
+        let inn = parse_native_ty_exp(s[0..s.len() - 1].copy())
+        return NativeTypeRef { kind: 1, text: "{inn.text}?", name: String(), args: [inn] }
+    }
+    if s.starts_with("[") or s.starts_with("(") or s.starts_with("*") or s.starts_with("dyn ") or s == "Self" or is_all_digits(s.copy()) or s.starts_with("fn(") or s.starts_with("unsafe fn(") or s.starts_with("extern ") {
+        return NativeTypeRef { kind: 2, text: s, name: String(), args: [] }
+    }
+    var lt: usize = s.len()
+    for i in 0usize..s.len() { if s.byte_at(i) == b'<' { lt = i; break } }
+    if lt < s.len() and s.ends_with(">") {
+        let bname = trim_s(s[0..lt].copy())
+        let parts = split_top_level(s[lt + 1..s.len() - 1].copy(), b',')
+        var targs: List<NativeTypeRef> = []
+        var full = bname.copy()
+        full.push('<')
+        for i in 0usize..parts.len() {
+            if i > 0 { full.push_str(", ") }
+            let sub = parse_native_ty_exp(parts[i].copy())
+            full.push_str(sub.text)
+            targs.push(sub)
+        }
+        full.push('>')
+        return NativeTypeRef { kind: 0, text: full, name: bname, args: targs }
+    }
+    return NativeTypeRef { kind: 0, text: s.copy(), name: s, args: [] }
+}
+
+fn parse_native_ty(pool: AstPool, lut: AttrLookup, cur_mod: String, own_tparams: List<String>, raw: String) -> NativeTypeRef {
+    if is_prim_type_fast_a(raw) {
+        return NativeTypeRef { kind: 0, text: raw.copy(), name: raw.copy(), args: [] }
+    }
+    let exp = expand_type_alias(pool, lut, cur_mod, own_tparams, raw, 0)
+    return parse_native_ty_exp(exp)
+}
+
+fn nj_ascii_lower(s: String) -> String {
+    var out: List<u8> = []
+    out.reserve(s.len())
+    for i in 0usize..s.len() {
+        let b = s.byte_at(i)
+        if b >= b'A' and b <= b'Z' { out.push(b + 32u8) } else { out.push(b) }
+    }
+    return String.from_utf8(out) ?? s.copy()
+}
+
+fn nj_int_range(n: String) -> (bool, String, String) {
+    if n == "i8" { return (true, String("-128"), String("127")) }
+    if n == "i16" { return (true, String("-32768"), String("32767")) }
+    if n == "i32" { return (true, String("-2147483648"), String("2147483647")) }
+    if n == "i64" { return (true, String("-9223372036854775807 - 1"), String("9223372036854775807")) }
+    if n == "u8" { return (true, String("0"), String("255")) }
+    if n == "u16" { return (true, String("0"), String("65535")) }
+    if n == "u32" { return (true, String("0"), String("4294967295")) }
+    return (false, String(), String())
+}
+
+fn nj_write_key(before: String, key: String) -> String {
+    for i in 0usize..key.len() {
+        let b = key.byte_at(i)
+        if b < 0x20 or b == 34 or b == 92 or b == 123 or b == 125 {
+            return "out.push_str(\"\\{before}\")\njson_write_string(mut out, \"{key}\")\nout.push(':')\n"
+        }
+    }
+    let open = if before == "," { "," } else { "\\\{" }
+    return "out.push_str(\"{open}\\\"{key}\\\":\")\n"
+}
+
+struct NativeJsonWriter {
+    owner_lower: String
+    helpers: String
+    next: usize
+    uses: List<String>
+    err: String
+}
+
+fn nj_use(w: mut NativeJsonWriter, name: String) {
+    for i in 0usize..w.uses.len() {
+        if w.uses[i] == name { return }
+    }
+    w.uses.push(name.copy())
+}
+
+fn nj_fresh(w: mut NativeJsonWriter) -> String {
+    w.next += 1
+    return "json_{w.owner_lower}_{w.next}"
+}
+
+fn nj_add_helper(w: mut NativeJsonWriter, code: String) {
+    w.helpers.push_str(code)
+    w.helpers.push('\n')
+}
+
+fn nj_to_json(w: mut NativeJsonWriter, t: NativeTypeRef, value: String) -> String {
+    if not w.err.is_empty() { return String() }
+    if t.kind == 1 {
+        let inner = nj_to_json(mut w, t.args[0].copy(), String("x"))
+        if not w.err.is_empty() { return String() }
+        let name = nj_fresh(mut w)
+        nj_add_helper(mut w, "fn {name}(v: {t.text}) -> Json \{\n    return match v \{\n        some(x) => {inner},\n        none => Json.Null,\n    \}\n\}")
+        return "{name}({value})"
+    }
+    if t.kind != 0 {
+        w.err = "`@json` can't write a `{t.text}` field yet: it writes numbers, `bool`, `String`, `Json`, lists, maps with `String` keys, optionals, and types with `@json` of their own"
+        return String()
+    }
+    let n = t.name.copy()
+    if n == "bool" { return "Json.Bool({value})" }
+    if n == "i64" { return "Json.Int({value})" }
+    if n == "i8" or n == "i16" or n == "i32" or n == "u8" or n == "u16" or n == "u32" {
+        return "Json.Int(i64({value}))"
+    }
+    if n == "u64" or n == "usize" {
+        nj_use(mut w, String("json_from_u64"))
+        return if n == "u64" { "json_from_u64({value})" } else { "json_from_u64(u64({value}))" }
+    }
+    if n == "f64" { return "Json.Float({value})" }
+    if n == "f32" { return "Json.Float(f64({value}))" }
+    if n == "String" { return "Json.Str({value}.copy())" }
+    if n == "Json" { return "{value}.copy()" }
+    if n == "List" and t.args.len() == 1 {
+        let inner = nj_to_json(mut w, t.args[0].copy(), String("x"))
+        if not w.err.is_empty() { return String() }
+        let name = nj_fresh(mut w)
+        nj_add_helper(mut w, "fn {name}(v: {t.text}) -> Json \{\n    var out = List<Json>()\n    out.reserve(v.len())\n    for x in v \{\n        out.push({inner})\n    \}\n    return Json.Array(out)\n\}")
+        return "{name}({value})"
+    }
+    if (n == "Map" or n == "LinkedMap" or n == "SortedMap") and t.args.len() == 2 {
+        if t.args[0].text != "String" {
+            w.err = "`@json` writes maps with `String` keys, since JSON's keys are text, not `{t.text}`"
+            return String()
+        }
+        let inner = nj_to_json(mut w, t.args[1].copy(), String("x"))
+        if not w.err.is_empty() { return String() }
+        let name = nj_fresh(mut w)
+        nj_add_helper(mut w, "fn {name}(v: {t.text}) -> Json \{\n    var out = LinkedMap<String, Json>()\n    out.reserve(v.len())\n    for (k, x) in v \{\n        out.insert(k.copy(), {inner})\n    \}\n    return Json.Object(out)\n\}")
+        return "{name}({value})"
+    }
+    if t.args.len() > 0 {
+        w.err = "`@json` can't write a `{t.text}` field yet"
+        return String()
+    }
+    return "{value}.to_json()"
+}
+
+fn nj_write_text(w: mut NativeJsonWriter, t: NativeTypeRef, value: String) -> String {
+    if not w.err.is_empty() { return String() }
+    if t.kind == 1 {
+        let inner = nj_write_text(mut w, t.args[0].copy(), String("x"))
+        if not w.err.is_empty() { return String() }
+        let name = nj_fresh(mut w)
+        nj_add_helper(mut w, "fn {name}(out: mut String, v: {t.text}) \{\n    if let x = v \{\n        {inner}\n    \} else \{\n        out.push_str(\"null\")\n    \}\n\}")
+        return "{name}(mut out, {value})"
+    }
+    let n = t.name.copy()
+    if n == "bool" { return "out.push_str(if {value} \{ \"true\" \} else \{ \"false\" \})" }
+    let (is_ir, _, _) = nj_int_range(n.copy())
+    if is_ir or n == "u64" or n == "usize" {
+        return "out.push_str(\"\{{value}\}\")"
+    }
+    if n == "f64" or n == "f32" {
+        nj_use(mut w, String("json_write_f64"))
+        return if n == "f64" { "json_write_f64(mut out, {value})" } else { "json_write_f64(mut out, f64({value}))" }
+    }
+    if n == "String" {
+        nj_use(mut w, String("json_write_string"))
+        return "json_write_string(mut out, {value})"
+    }
+    if n == "Json" {
+        nj_use(mut w, String("json_write_value"))
+        return "json_write_value(mut out, {value})"
+    }
+    if n == "List" and t.args.len() == 1 {
+        let inner = nj_write_text(mut w, t.args[0].copy(), String("x"))
+        if not w.err.is_empty() { return String() }
+        let name = nj_fresh(mut w)
+        nj_add_helper(mut w, "fn {name}(out: mut String, v: {t.text}) \{\n    out.push('[')\n    var more = false\n    for x in v \{\n        if more \{\n            out.push(',')\n        \}\n        more = true\n        {inner}\n    \}\n    out.push(']')\n\}")
+        return "{name}(mut out, {value})"
+    }
+    if (n == "Map" or n == "LinkedMap" or n == "SortedMap") and t.args.len() == 2 {
+        nj_use(mut w, String("json_write_string"))
+        let inner = nj_write_text(mut w, t.args[1].copy(), String("x"))
+        if not w.err.is_empty() { return String() }
+        let name = nj_fresh(mut w)
+        nj_add_helper(mut w, "fn {name}(out: mut String, v: {t.text}) \{\n    out.push('\{')\n    var more = false\n    for (k, x) in v \{\n        if more \{\n            out.push(',')\n        \}\n        more = true\n        json_write_string(mut out, k)\n        out.push(':')\n        {inner}\n    \}\n    out.push('\}')\n\}")
+        return "{name}(mut out, {value})"
+    }
+    return "{value}.write_json_text(mut out)"
+}
+
+fn nj_reader(w: mut NativeJsonWriter, t: NativeTypeRef, put: String, close: String, depth: String) -> String {
+    if not w.err.is_empty() { return String() }
+    if t.kind == 1 {
+        nj_use(mut w, String("json_read_null"))
+        let inner = nj_reader(mut w, t.args[0].copy(), "{put}some(", "){close}", depth)
+        if not w.err.is_empty() { return String() }
+        return "if json_read_null(text, mut at) \{\n{put}none{close}\n\} else \{\n{inner}\n\}"
+    }
+    if t.kind != 0 {
+        w.err = "`@json` can't read a `{t.text}` field yet"
+        return String()
+    }
+    let n = t.name.copy()
+    var get = String()
+    var value = String("json_v")
+    let (is_ir, lo, hi) = nj_int_range(n.copy())
+    if n == "bool" {
+        nj_use(mut w, String("json_read_bool"))
+        get = String("json_read_bool(text, mut at)")
+    } else if is_ir {
+        nj_use(mut w, String("json_read_int"))
+        get = "json_read_int(text, mut at, {lo}, {hi})"
+        if n != "i64" { value = "{n}.wrap(json_v)" }
+    } else if n == "u64" or n == "usize" {
+        nj_use(mut w, String("json_read_u64"))
+        get = String("json_read_u64(text, mut at)")
+        if n == "usize" { value = String("usize.wrap(json_v)") }
+    } else if n == "f64" or n == "f32" {
+        nj_use(mut w, String("json_read_f64"))
+        get = String("json_read_f64(text, mut at)")
+        if n == "f32" { value = String("f32.nearest(json_v)") }
+    } else if n == "String" {
+        nj_use(mut w, String("json_read_str"))
+        get = String("json_read_str(text, mut at)")
+    } else if n == "Json" {
+        nj_use(mut w, String("json_read_value"))
+        get = "json_read_value(text, mut at, {depth})"
+    } else if n == "List" and t.args.len() == 1 {
+        let inner = nj_reader(mut w, t.args[0].copy(), String("json_out.push("), String(")"), String("depth + 1"))
+        if not w.err.is_empty() { return String() }
+        let name = nj_fresh(mut w)
+        nj_use(mut w, String("json_read_array"))
+        nj_use(mut w, String("json_read_empty"))
+        nj_use(mut w, String("json_read_more"))
+        nj_add_helper(mut w, "fn {name}(text: String, at: mut usize, depth: usize) -> {t.text}? \{\n    if not json_read_array(text, mut at, depth) \{\n        return none\n    \}\n    var json_out = {t.text}()\n    var json_more = not json_read_empty(text, mut at, 93)\n    while json_more \{\n        {inner}\n        let json_next = json_read_more(text, mut at, 93) else return none\n        json_more = json_next\n    \}\n    return some(json_out)\n\}")
+        get = "{name}(text, mut at, {depth})"
+    } else if (n == "Map" or n == "LinkedMap" or n == "SortedMap") and t.args.len() == 2 {
+        let inner = nj_reader(mut w, t.args[1].copy(), String("json_out.insert(text[json_key..json_end].copy(), "), String(")"), String("depth + 1"))
+        if not w.err.is_empty() { return String() }
+        let name = nj_fresh(mut w)
+        nj_use(mut w, String("json_read_object"))
+        nj_use(mut w, String("json_read_empty"))
+        nj_use(mut w, String("json_read_key"))
+        nj_use(mut w, String("json_read_more"))
+        nj_add_helper(mut w, "fn {name}(text: String, at: mut usize, depth: usize) -> {t.text}? \{\n    if not json_read_object(text, mut at, depth) \{\n        return none\n    \}\n    var json_out = {t.text}()\n    var json_end: usize = 0\n    var json_more = not json_read_empty(text, mut at, 125)\n    while json_more \{\n        let json_key = json_read_key(text, mut at, mut json_end) else return none\n        {inner}\n        let json_next = json_read_more(text, mut at, 125) else return none\n        json_more = json_next\n    \}\n    return some(json_out)\n\}")
+        get = "{name}(text, mut at, {depth})"
+    } else if t.args.len() > 0 {
+        w.err = "`@json` can't read a `{t.text}` field yet"
+        return String()
+    } else {
+        get = "{n}.read_json(text, mut at, {depth})"
+    }
+    return "let json_v = {get} else return none\n{put}{value}{close}"
+}
+
+fn nj_from_json(w: mut NativeJsonWriter, t: NativeTypeRef, value: String, what: String) -> String {
+    if not w.err.is_empty() { return String() }
+    if t.kind == 1 {
+        let inner = nj_from_json(mut w, t.args[0].copy(), String("v"), String("path"))
+        if not w.err.is_empty() { return String() }
+        let name = nj_fresh(mut w)
+        let param = if inner.contains("path") { "path" } else { "_path" }
+        nj_add_helper(mut w, "fn {name}(v: Json, {param}: String) -> {t.text} ! JsonError \{\n    if let Json.Null = v \{\n        return none\n    \}\n    return some({inner})\n\}")
+        return "try {name}({value}, {what})"
+    }
+    if t.kind != 0 {
+        w.err = "`@json` can't read a `{t.text}` field yet: it reads numbers, `bool`, `String`, `Json`, lists, maps with `String` keys, optionals, and types with `@json` of their own"
+        return String()
+    }
+    let n = t.name.copy()
+    if n == "bool" { nj_use(mut w, String("json_bool")); return "try json_bool({value}, {what})" }
+    let (is_ir, lo, hi) = nj_int_range(n.copy())
+    if is_ir {
+        nj_use(mut w, String("json_int"))
+        if n == "i64" { return "try json_int({value}, {what}, {lo}, {hi})" }
+        return "{n}.wrap(try json_int({value}, {what}, {lo}, {hi}))"
+    }
+    if n == "u64" or n == "usize" {
+        nj_use(mut w, String("json_u64"))
+        if n == "u64" { return "try json_u64({value}, {what})" }
+        return "usize.wrap(try json_u64({value}, {what}))"
+    }
+    if n == "f64" { nj_use(mut w, String("json_f64")); return "try json_f64({value}, {what})" }
+    if n == "f32" { nj_use(mut w, String("json_f64")); return "f32.nearest(try json_f64({value}, {what}))" }
+    if n == "String" { nj_use(mut w, String("json_string")); return "try json_string({value}, {what})" }
+    if n == "Json" { return "{value}.copy()" }
+    if n == "List" and t.args.len() == 1 {
+        let inner = nj_from_json(mut w, t.args[0].copy(), String("x"), String("\"\{path\}[\{i\}]\""))
+        if not w.err.is_empty() { return String() }
+        let each = if t.args[0].text == "Json" { "x in items" } else { "(i, x) in items.enumerate()" }
+        let name = nj_fresh(mut w)
+        nj_add_helper(mut w, "fn {name}(v: Json, path: String) -> {t.text} ! JsonError \{\n    if let Json.Array(items) = v \{\n        var out = {t.text}()\n        out.reserve(items.len())\n        for {each} \{\n            out.push({inner})\n        \}\n        return out\n    \}\n    fail json_expected(v, \"an array\", path)\n\}")
+        return "try {name}({value}, {what})"
+    }
+    if (n == "Map" or n == "LinkedMap" or n == "SortedMap") and t.args.len() == 2 {
+        if t.args[0].text != "String" {
+            w.err = "`@json` reads maps with `String` keys, since JSON's keys are text, not `{t.text}`"
+            return String()
+        }
+        let inner = nj_from_json(mut w, t.args[1].copy(), String("x"), String("\"\{path\}.\{k\}\""))
+        if not w.err.is_empty() { return String() }
+        let name = nj_fresh(mut w)
+        nj_add_helper(mut w, "fn {name}(v: Json, path: String) -> {t.text} ! JsonError \{\n    if let Json.Object(members) = v \{\n        var out = {t.text}()\n        for (k, x) in members \{\n            out.insert(k.copy(), {inner})\n        \}\n        return out\n    \}\n    fail json_expected(v, \"an object\", path)\n\}")
+        return "try {name}({value}, {what})"
+    }
+    if t.args.len() > 0 {
+        w.err = "`@json` can't read a `{t.text}` field yet"
+        return String()
+    }
+    return "try {n}.from_json_at({value}, {what})"
+}
+
+fn expand_native_json_struct(pool: AstPool, lut: AttrLookup, sd: StructDecl) -> (List<String>, String) {
+    if sd.type_params.len() > 0 {
+        return ([], String("`@json` can't write a generic struct's JSON yet"))
+    }
+    var w = NativeJsonWriter { owner_lower: nj_ascii_lower(sd.name.copy()), helpers: String(), next: 0, uses: [], err: String() }
+    var to = String()
+    var keys: List<String> = []
+    var text = String()
+    var from = String()
+    var slots = String()
+    var reads = String()
+    var takes = String()
+    var made = String()
+    for fi in 0usize..sd.fields.len() {
+        let f = sd.fields[fi].copy()
+        var key = f.name.copy()
+        for ai in 0usize..f.attrs.len() {
+            if f.attrs[ai].name == "json_key" {
+                if f.attrs[ai].args.len() != 1 or not f.attrs[ai].args[0].starts_with("\"") or f.attrs[ai].args[0].len() < 2 {
+                    return ([], String("`@json_key` takes the key, as a string: `@json_key(\"serverPort\")`"))
+                }
+                let a0 = f.attrs[ai].args[0].copy()
+                key = a0[1..a0.len() - 1].copy()
+                break
+            }
+        }
+        let fty = parse_native_ty(pool, lut, sd.mod_name.copy(), sd.type_params.copy(), f.type_name.copy())
+        let at = "\"\{path\}.{key}\""
+        let put = nj_to_json(mut w, fty.copy(), "self.{f.name}")
+        if not w.err.is_empty() { return ([], w.err) }
+        to.push_str("        out.insert(\"{key}\", {put})\n")
+        for ki in 0usize..keys.len() {
+            if keys[ki] == key {
+                return ([], "`@json` can't write two fields as the member `{key}`; give one another name with `@json_key`")
+            }
+        }
+        keys.push(key.copy())
+        let before = if text.is_empty() { String("\{") } else { String(",") }
+        text.push_str(nj_write_key(before, key.copy()))
+        let wt = nj_write_text(mut w, fty.copy(), "self.{f.name}")
+        if not w.err.is_empty() { return ([], w.err) }
+        text.push_str(wt)
+        text.push('\n')
+        let get = nj_from_json(mut w, fty.copy(), "members[\"{key}\"]", at.copy())
+        if not w.err.is_empty() { return ([], w.err) }
+        var missing = String()
+        let optional = fty.kind == 1
+        if optional {
+            missing.push_str("none")
+        } else if not f.default_text.is_empty() {
+            missing.push_str(f.default_text)
+        } else {
+            nj_use(mut w, String("json_missing"))
+            missing.push_str("    fail json_missing({at})")
+        }
+        from.push_str("            {f.name}: if members.contains(\"{key}\") \{ {get} \} else \{ {missing} \},\n")
+        let slot = "json_f_{f.name}"
+        let slot_type = if optional { fty.text.copy() } else { "{fty.text}?" }
+        slots.push_str("        var {slot}: {slot_type} = none\n")
+        let read = if optional {
+            nj_reader(mut w, fty.copy(), "{slot} = ", String(), String("depth + 1"))
+        } else {
+            nj_reader(mut w, fty.copy(), "{slot} = some(", String(")"), String("depth + 1"))
+        }
+        if not w.err.is_empty() { return ([], w.err) }
+        if not reads.is_empty() { reads.push_str(" else ") }
+        reads.push_str("if text[json_key..json_end] == \"{key}\" \{\n{read}\n            \}")
+        if optional {
+            made.push_str("            {f.name}: {slot},\n")
+        } else if not f.default_text.is_empty() {
+            made.push_str("            {f.name}: {slot} ?? {f.default_text},\n")
+        } else {
+            takes.push_str("        let json_r_{f.name} = {slot} else return none\n")
+            made.push_str("            {f.name}: json_r_{f.name},\n")
+        }
+    }
+    let skip = "if not json_read_skip(text, mut at, depth + 1) \{\n                return none\n            \}"
+    let key_name = if reads.is_empty() { "_json_key" } else { "json_key" }
+    if reads.is_empty() { reads.push_str(skip) } else { reads.push_str(" else \{\n{skip}\n            \}") }
+    nj_use(mut w, String("Json"))
+    nj_use(mut w, String("JsonError"))
+    nj_use(mut w, String("json_expected"))
+    nj_use(mut w, String("FromJson"))
+    nj_use(mut w, String("from_text as json_from_text"))
+    nj_use(mut w, String("json_read_object"))
+    nj_use(mut w, String("json_read_empty"))
+    nj_use(mut w, String("json_read_key"))
+    nj_use(mut w, String("json_read_more"))
+    nj_use(mut w, String("json_read_skip"))
+    text.push_str("out.push('\}')")
+    let body = "        {text.replace("\n", "\n        ")}"
+    var imp_line = String("import std.json.\{")
+    for ui in 0usize..w.uses.len() {
+        if ui > 0 { imp_line.push_str(", ") }
+        imp_line.push_str(w.uses[ui])
+    }
+    imp_line.push('}')
+    var items: List<String> = [imp_line]
+    var main_code = String()
+    main_code.push_str("impl {sd.name} \{\n")
+    main_code.push_str("    pub fn to_json(self) -> Json \{\n        var out = LinkedMap<String, Json>()\n{to}        return Json.Object(out)\n    \}\n\n")
+    main_code.push_str("    pub fn to_json_text(self) -> String \{\n        var out = String()\n        self.write_json_text(mut out)\n        return out\n    \}\n\n")
+    main_code.push_str("    pub fn write_json_text(self, out: mut String) \{\n{body}\n    \}\n\n")
+    main_code.push_str("    pub fn from_json_text(text: String) -> {sd.name} ! JsonError \{\n        return try json_from_text<{sd.name}>(text)\n    \}\n\}\n\n")
+    main_code.push_str("impl FromJson for {sd.name} \{\n")
+    main_code.push_str("    fn from_json(value: Json) -> {sd.name} ! JsonError \{\n        return try {sd.name}.from_json_at(value, \"{sd.name}\")\n    \}\n\n")
+    main_code.push_str("    fn from_json_at(value: Json, path: String) -> {sd.name} ! JsonError \{\n        if let Json.Object(members) = value \{\n            return {sd.name} \{\n{from}            \}\n        \}\n        fail json_expected(value, \"an object\", path)\n    \}\n\n")
+    main_code.push_str("    fn read_json(text: String, at: mut usize, depth: usize) -> {sd.name}? \{\n        if not json_read_object(text, mut at, depth) \{\n            return none\n        \}\n{slots}        var json_end: usize = 0\n        var json_more = not json_read_empty(text, mut at, 125)\n        while json_more \{\n            let {key_name} = json_read_key(text, mut at, mut json_end) else return none\n            {reads}\n            let json_next = json_read_more(text, mut at, 125) else return none\n            json_more = json_next\n        \}\n{takes}        return some({sd.name} \{\n{made}        \})\n    \}\n\}")
+    items.push(main_code)
+    if not w.helpers.is_empty() { items.push(w.helpers) }
+    return (items, String())
+}
+
+fn expand_native_json_enum(ed: EnumDecl) -> (List<String>, String) {
+    if ed.type_params.len() > 0 {
+        return ([], String("`@json_enum` can't write a generic enum's JSON"))
+    }
+    if ed.variants.len() == 0 {
+        return ([], "`@json_enum` writes an enum as the name of its variant, and `{ed.name}` has none")
+    }
+    var to = String()
+    var text = String()
+    var from = String()
+    var read = String()
+    var names = String()
+    for vi in 0usize..ed.variants.len() {
+        let vn = ed.variants[vi].copy()
+        let pt_csv = if vi < ed.variant_types.len() { ed.variant_types[vi].copy() } else { String() }
+        let pf_csv = if vi < ed.variant_fields.len() { ed.variant_fields[vi].copy() } else { String() }
+        if not pt_csv.is_empty() or not pf_csv.is_empty() {
+            return ([], "`@json_enum` writes an enum as the name of its variant, so its variants can't hold anything, as `{vn}` does")
+        }
+        to.push_str("            {ed.name}.{vn} => \"{vn}\",\n")
+        text.push_str("            {ed.name}.{vn} => \"\\\"{vn}\\\"\",\n")
+        from.push_str("            if s == \"{vn}\" \{ return {ed.name}.{vn} \}\n")
+        read.push_str("        if text[json_start..json_end] == \"{vn}\" \{ return some({ed.name}.{vn}) \}\n")
+        if not names.is_empty() { names.push_str(", ") }
+        names.push_str("`{vn}`")
+    }
+    var items: List<String> = [String("import std.json.\{Json, JsonError, json_not_one_of, FromJson, json_read_name\}")]
+    var code = String()
+    code.push_str("impl {ed.name} \{\n    pub fn to_json(self) -> Json \{\n        return Json.Str(match self \{\n{to}        \})\n    \}\n\n")
+    code.push_str("    pub fn write_json_text(self, out: mut String) \{\n        out.push_str(match self \{\n{text}        \})\n    \}\n\}\n\n")
+    code.push_str("impl FromJson for {ed.name} \{\n    fn from_json(value: Json) -> {ed.name} ! JsonError \{\n        return try {ed.name}.from_json_at(value, \"{ed.name}\")\n    \}\n\n")
+    code.push_str("    fn from_json_at(value: Json, path: String) -> {ed.name} ! JsonError \{\n        if let Json.Str(s) = value \{\n{from}        \}\n        fail json_not_one_of(value, \"{names}\", path)\n    \}\n\n")
+    code.push_str("    fn read_json(text: String, at: mut usize, depth: usize) -> {ed.name}? \{\n        var json_end: usize = 0\n        let json_start = json_read_name(text, mut at, mut json_end) else return none\n{read}        return none\n    \}\n\}")
+    items.push(code)
+    return (items, String())
+}
+
+fn text_mentions_ident(hay: String, needle: String) -> bool {
+    if needle.is_empty() or hay.len() < needle.len() { return false }
+    let limit = hay.len() - needle.len()
+    var i: usize = 0
+    while i <= limit {
+        var eq = true
+        for k in 0usize..needle.len() {
+            if hay.byte_at(i + k) != needle.byte_at(k) { eq = false; break }
+        }
+        if eq {
+            let left_ok = i == 0 or not is_ident_byte(hay.byte_at(i - 1))
+            let right_ok = i + needle.len() == hay.len() or not is_ident_byte(hay.byte_at(i + needle.len()))
+            if left_ok and right_ok { return true }
+        }
+        i += 1
+    }
+    return false
+}
+
+fn generated_defines_name(codes: List<String>, name: String) -> bool {
+    for ci in 0usize..codes.len() {
+        let sub = parse_source_standalone(String("<attr_gen>"), codes[ci].copy(), String())
+        for i in 0usize..sub.structs.len() {
+            if sub.structs[i].name == name { return true }
+        }
+        for i in 0usize..sub.enums.len() {
+            if sub.enums[i].name == name { return true }
+        }
+        for i in 0usize..sub.fns.len() {
+            if sub.fns[i].owner_type.is_empty() and sub.fns[i].name == name { return true }
+        }
+        for i in 0usize..sub.consts.len() {
+            if sub.consts[i].name == name { return true }
+        }
+        for i in 0usize..sub.interfaces.len() {
+            if sub.interfaces[i].name == name { return true }
+        }
+        for i in 0usize..sub.type_alias_decls.len() {
+            if sub.type_alias_decls[i].name == name { return true }
+        }
+    }
+    return false
+}
+
+fn pool_mentions_name(pool: AstPool, name: String) -> bool {
+    for i in 0usize..pool.exprs.len() {
+        if pool.exprs[i].text == name { return true }
+        if not pool.exprs[i].type_arg.is_empty() and text_mentions_ident(pool.exprs[i].type_arg.copy(), name.copy()) { return true }
+    }
+    for i in 0usize..pool.stmts.len() {
+        if not pool.stmts[i].type_name.is_empty() and text_mentions_ident(pool.stmts[i].type_name.copy(), name.copy()) { return true }
+    }
+    for i in 0usize..pool.structs.len() {
+        let sd = pool.structs[i].copy()
+        for fi in 0usize..sd.fields.len() {
+            if text_mentions_ident(sd.fields[fi].type_name.copy(), name.copy()) { return true }
+        }
+    }
+    for i in 0usize..pool.enums.len() {
+        let ed = pool.enums[i].copy()
+        for vi in 0usize..ed.variant_types.len() {
+            if text_mentions_ident(ed.variant_types[vi].copy(), name.copy()) { return true }
+        }
+    }
+    for i in 0usize..pool.fns.len() {
+        let fd = pool.fns[i].copy()
+        if text_mentions_ident(fd.ret_type.copy(), name.copy()) { return true }
+        for pi in 0usize..fd.params.len() {
+            if text_mentions_ident(fd.params[pi].type_name.copy(), name.copy()) { return true }
+        }
+    }
+    for i in 0usize..pool.extern_fns.len() {
+        let fd = pool.extern_fns[i].copy()
+        if text_mentions_ident(fd.ret_type.copy(), name.copy()) { return true }
+        for pi in 0usize..fd.params.len() {
+            if text_mentions_ident(fd.params[pi].type_name.copy(), name.copy()) { return true }
+        }
+    }
+    for i in 0usize..pool.consts.len() {
+        if text_mentions_ident(pool.consts[i].type_name.copy(), name.copy()) { return true }
+    }
+    for i in 0usize..pool.type_alias_decls.len() {
+        if text_mentions_ident(pool.type_alias_decls[i].rhs.copy(), name.copy()) { return true }
+    }
+    return false
+}
+
+fn split_top_level(s: String, sep: u8) -> List<String> {
+    var out: List<String> = []
+    var depth: i32 = 0
+    var start: usize = 0
+    for i in 0usize..s.len() {
+        let c = s.byte_at(i)
+        if c == b'<' or c == b'(' or c == b'[' { depth += 1 }
+        else if c == b'>' or c == b')' or c == b']' { if depth > 0 { depth -= 1 } }
+        else if depth == 0 and c == sep {
+            out.push(trim_s(s[start..i].copy()))
+            start = i + 1
+        }
+    }
+    if start <= s.len() {
+        let tail = trim_s(s[start..s.len()].copy())
+        if not tail.is_empty() { out.push(tail) }
+    }
+    return out
+}
+
+fn is_all_digits(s: String) -> bool {
+    if s.is_empty() { return false }
+    for i in 0usize..s.len() {
+        let c = s.byte_at(i)
+        if c < b'0' or c > b'9' { return false }
+    }
+    return true
+}
+
+fn is_ident_start_byte(c: u8) -> bool {
+    return (c >= b'a' and c <= b'z') or (c >= b'A' and c <= b'Z') or c == b'_'
+}
+
+fn list_has_str_attr(xs: List<String>, needle: String) -> bool {
+    for i in 0usize..xs.len() {
+        if xs[i] == needle { return true }
+    }
+    return false
+}
+
+fn subst_type_params_attr(rhs: String, params: List<String>, targs: List<String>) -> String {
+    if params.len() == 0 or params.len() != targs.len() { return rhs.copy() }
+    var out = String()
+    var i: usize = 0
+    while i < rhs.len() {
+        let c = rhs.byte_at(i)
+        if is_ident_start_byte(c) {
+            let prev_dot = i > 0 and rhs.byte_at(i - 1) == b'.'
+            let start = i
+            i += 1
+            while i < rhs.len() and is_ident_byte(rhs.byte_at(i)) { i += 1 }
+            let tok = rhs[start..i].copy()
+            var replaced = false
+            if not prev_dot {
+                for pi in 0usize..params.len() {
+                    if params[pi] == tok {
+                        out.push_str(targs[pi])
+                        replaced = true
+                        break
+                    }
+                }
+            }
+            if not replaced { out.push_str(tok) }
+        } else {
+            out.push(rune(c))
+            i += 1
+        }
+    }
+    return out
+}
+
+struct AttrLookup {
+    root_mod: String
+    mod_imp_map: Map<String, String>
+    item_imp_mod: Map<String, String>
+    item_imp_orig: Map<String, String>
+    alias_mod_map: Map<String, i32>
+    alias_uniq_map: Map<String, i32>
+    enum_by_name: Map<String, i32>
+    enum_by_mod_name: Map<String, i32>
+}
+
+fn norm_mod_attr(m: String, root_mod: String) -> String {
+    if m.is_empty() { return root_mod.copy() }
+    return m.copy()
+}
+
+fn build_attr_lookup(pool: AstPool, active_mods: Set<String>) -> AttrLookup {
+    let root_mod = pool.module_name.copy()
+    let n_imp = pool.imports.len()
+    var mod_imp_map = Map<String, String>()
+    var item_imp_mod = Map<String, String>()
+    var item_imp_orig = Map<String, String>()
+    var alias_mod_map = Map<String, i32>()
+    var alias_uniq_map = Map<String, i32>()
+    var enum_by_name = Map<String, i32>()
+    var enum_by_mod_name = Map<String, i32>()
+    let est_imp = if active_mods.len() * 16 < n_imp { active_mods.len() * 16 + 32 } else { n_imp + 16 }
+    if est_imp > 32 {
+        mod_imp_map.reserve(est_imp / 2 + 16)
+        item_imp_mod.reserve(est_imp)
+        item_imp_orig.reserve(est_imp)
+    }
+    let n_en = pool.enums.len()
+    if n_en > 16 {
+        enum_by_name.reserve(n_en * 2)
+        enum_by_mod_name.reserve(n_en * 2)
+    }
+    for ei in 0usize..n_en {
+        let ed = __calxc_borrow_enum(pool.enums, ei)
+        enum_by_name.insert(ed.name.copy(), i32.wrap(ei))
+        enum_by_mod_name.insert("{ed.mod_name}::{ed.name}", i32.wrap(ei))
+    }
+    let n_ta = pool.type_alias_decls.len()
+    var last_imod = String()
+    var last_imod_act = false
+    for ii in 0usize..n_imp {
+        let plen = pool.imports[ii].path.len()
+        if plen == 0 { continue }
+        let imod = if pool.imports[ii].mod_path.is_empty() { __calxc_borrow_str_val(root_mod) } else { __calxc_borrow_str_val(pool.imports[ii].mod_path) }
+        if imod != last_imod {
+            last_imod = imod.copy()
+            last_imod_act = active_mods.contains(imod)
+        }
+        if not last_imod_act { continue }
+        var tmod = String()
+        for pi in 0usize..plen {
+            if pi > 0 { tmod.push('.') }
+            tmod.push_str(pool.imports[ii].path[pi])
+        }
+        let ilen = pool.imports[ii].items.len()
+        if ilen == 0 {
+            let mkey = if not pool.imports[ii].alias.is_empty() { __calxc_borrow_str_val(pool.imports[ii].alias) } else { __calxc_borrow_str_val(pool.imports[ii].path[plen - 1]) }
+            mod_imp_map.insert("{imod}::{mkey}", tmod)
+        } else {
+            let ialen = pool.imports[ii].item_aliases.len()
+            for k in 0usize..ilen {
+                let orig = __calxc_borrow_str_val(pool.imports[ii].items[k])
+                let loc = if k < ialen and not pool.imports[ii].item_aliases[k].is_empty() { __calxc_borrow_str_val(pool.imports[ii].item_aliases[k]) } else { __calxc_borrow_str_val(orig) }
+                let ikey = "{imod}::{loc}"
+                item_imp_mod.insert(ikey.copy(), __calxc_borrow_str_val(tmod))
+                item_imp_orig.insert(ikey, orig)
+            }
+        }
+    }
+    for ti in 0usize..n_ta {
+        let nm = __calxc_borrow_str_val(pool.type_alias_decls[ti].name)
+        let amod = if pool.type_alias_decls[ti].mod_name.is_empty() { __calxc_borrow_str_val(root_mod) } else { __calxc_borrow_str_val(pool.type_alias_decls[ti].mod_name) }
+        alias_mod_map.insert("{amod}::{nm}", i32.wrap(ti))
+        if alias_uniq_map.contains(nm) {
+            alias_uniq_map.insert(nm, -2)
+        } else {
+            alias_uniq_map.insert(nm, i32.wrap(ti))
+        }
+    }
+    return AttrLookup {
+        root_mod: root_mod,
+        mod_imp_map: mod_imp_map,
+        item_imp_mod: item_imp_mod,
+        item_imp_orig: item_imp_orig,
+        alias_mod_map: alias_mod_map,
+        alias_uniq_map: alias_uniq_map,
+        enum_by_name: enum_by_name,
+        enum_by_mod_name: enum_by_mod_name,
+    }
+}
+
+fn find_type_alias_idx(pool: AstPool, lut: AttrLookup, cur_mod: String, raw_base: String) -> i32 {
+    if pool.type_alias_decls.len() == 0 or raw_base.is_empty() { return -1 }
+    let nmod = norm_mod_attr(cur_mod, lut.root_mod.copy())
+    var dot: usize = raw_base.len()
+    for i in 0usize..raw_base.len() {
+        if raw_base.byte_at(i) == b'.' { dot = i; break }
+    }
+    if dot < raw_base.len() and dot > 0 and dot + 1 < raw_base.len() {
+        let mp = raw_base[0..dot].copy()
+        let aname = raw_base[dot + 1..raw_base.len()].copy()
+        if let tmod = lut.mod_imp_map.find("{nmod}::{mp}") {
+            if let ti = lut.alias_mod_map.get("{norm_mod_attr(tmod.copy(), lut.root_mod.copy())}::{aname}") {
+                return ti
+            }
+        }
+        return -1
+    }
+    // 1. Same module
+    if let ti = lut.alias_mod_map.get("{nmod}::{raw_base}") {
+        return ti
+    }
+    // 2. Imported item (with optional alias)
+    let ikey = "{nmod}::{raw_base}"
+    if let tmod = lut.item_imp_mod.find(ikey.copy()) {
+        if let orig = lut.item_imp_orig.find(ikey) {
+            if let ti = lut.alias_mod_map.get("{norm_mod_attr(tmod.copy(), lut.root_mod.copy())}::{orig}") {
+                return ti
+            }
+        }
+    }
+    // 3. Unique fallback by name
+    if let ti = lut.alias_uniq_map.get(raw_base) {
+        if ti >= 0 { return ti }
+    }
+    return -1
+}
+
+fn expand_type_alias(pool: AstPool, lut: AttrLookup, cur_mod: String, own_tparams: List<String>, raw: String, depth: i32) -> String {
+    let s = trim_s(raw)
+    if depth > 16 or pool.type_alias_decls.len() == 0 or s.is_empty() or s == "void" or s == "()" {
+        return s
+    }
+    if s.ends_with("?") and s.len() > 1 {
+        let inn = expand_type_alias(pool, lut, cur_mod, own_tparams, s[0..s.len() - 1].copy(), depth + 1)
+        return "{inn}?"
+    }
+    if s.starts_with("[") and s.ends_with("]") and s.len() >= 2 {
+        let inside = s[1..s.len() - 1].copy()
+        let parts = split_top_level(inside, b';')
+        if parts.len() == 2 {
+            let elem = expand_type_alias(pool, lut, cur_mod, own_tparams, parts[0].copy(), depth + 1)
+            return "[{elem}; {parts[1]}]"
+        }
+        return s
+    }
+    if s.starts_with("(") and s.ends_with(")") and s.len() >= 2 {
+        let inside = s[1..s.len() - 1].copy()
+        let parts = split_top_level(inside, b',')
+        var out = String("(")
+        for i in 0usize..parts.len() {
+            if i > 0 { out.push_str(", ") }
+            out.push_str(expand_type_alias(pool, lut, cur_mod.copy(), own_tparams.copy(), parts[i].copy(), depth + 1))
+        }
+        out.push(')')
+        return out
+    }
+    if s.starts_with("*const ") {
+        let inn = expand_type_alias(pool, lut, cur_mod, own_tparams, s[7..s.len()].copy(), depth + 1)
+        return "*const {inn}"
+    }
+    if s.starts_with("*") and s.len() > 1 {
+        let inn = expand_type_alias(pool, lut, cur_mod, own_tparams, s[1..s.len()].copy(), depth + 1)
+        return "*{inn}"
+    }
+    if s.starts_with("dyn ") or s.starts_with("fn(") or s.starts_with("unsafe fn(") or s.starts_with("extern ") or s == "Self" or is_all_digits(s.copy()) {
+        return s
+    }
+    var lt: usize = s.len()
+    for i in 0usize..s.len() {
+        if s.byte_at(i) == b'<' { lt = i; break }
+    }
+    if lt < s.len() and s.ends_with(">") {
+        let bname = trim_s(s[0..lt].copy())
+        let inside = s[lt + 1..s.len() - 1].copy()
+        let parts = split_top_level(inside, b',')
+        var exp_args: List<String> = []
+        for i in 0usize..parts.len() {
+            exp_args.push(expand_type_alias(pool, lut, cur_mod.copy(), own_tparams.copy(), parts[i].copy(), depth + 1))
+        }
+        if not list_has_str_attr(own_tparams.copy(), bname.copy()) {
+            let aidx = find_type_alias_idx(pool, lut, cur_mod.copy(), bname.copy())
+            if aidx >= 0 {
+                let tad = pool.type_alias_decls[usize.wrap(aidx)].copy()
+                if tad.type_params.len() == exp_args.len() {
+                    let sub = subst_type_params_attr(tad.rhs.copy(), tad.type_params.copy(), exp_args)
+                    return expand_type_alias(pool, lut, tad.mod_name.copy(), List<String>(), sub, depth + 1)
+                }
+            }
+        }
+        var out = bname
+        out.push('<')
+        for i in 0usize..exp_args.len() {
+            if i > 0 { out.push_str(", ") }
+            out.push_str(exp_args[i])
+        }
+        out.push('>')
+        return out
+    }
+    if not list_has_str_attr(own_tparams.copy(), s.copy()) {
+        let aidx = find_type_alias_idx(pool, lut, cur_mod.copy(), s.copy())
+        if aidx >= 0 {
+            let tad = pool.type_alias_decls[usize.wrap(aidx)].copy()
+            if tad.type_params.len() == 0 {
+                return expand_type_alias(pool, lut, tad.mod_name.copy(), List<String>(), tad.rhs.copy(), depth + 1)
+            }
+        }
+    }
+    return s
+}
+
+fn emit_type_ref_expanded(raw: String) -> String {
+    let s = trim_s(raw)
+    if s.is_empty() or s == "void" or s == "()" {
+        return String("__tr(TypeKind.Tuple, String(\"()\"), String(), String(), List<TypeRef>())")
+    }
+    if s.ends_with("?") and s.len() > 1 {
+        let inn = s[0..s.len() - 1].copy()
+        return "__to({emit_type_ref_expanded(inn)})"
+    }
+    if s.starts_with("[") and s.ends_with("]") and s.len() >= 2 {
+        let inside = s[1..s.len() - 1].copy()
+        let parts = split_top_level(inside, b';')
+        if parts.len() == 2 {
+            return "__tr(TypeKind.Array, String({calx_str_lit(s)}), String(), String({calx_str_lit(parts[1].copy())}), [{emit_type_ref_expanded(parts[0].copy())}])"
+        }
+    }
+    if s.starts_with("(") and s.ends_with(")") and s.len() >= 2 {
+        let inside = s[1..s.len() - 1].copy()
+        let parts = split_top_level(inside, b',')
+        var targs_s = String("List<TypeRef>()")
+        if parts.len() > 0 {
+            targs_s = String("[")
+            for i in 0usize..parts.len() {
+                if i > 0 { targs_s.push_str(", ") }
+                targs_s.push_str(emit_type_ref_expanded(parts[i].copy()))
+            }
+            targs_s.push(']')
+        }
+        return "__tr(TypeKind.Tuple, String({calx_str_lit(s)}), String(), String(), {targs_s})"
+    }
+    if s.starts_with("*const ") {
+        let inn = s[7..s.len()].copy()
+        return "__tr(TypeKind.Pointer, String({calx_str_lit(s)}), String(), String(), [{emit_type_ref_expanded(inn)}])"
+    }
+    if s.starts_with("*") and s.len() > 1 {
+        let inn = s[1..s.len()].copy()
+        return "__tr(TypeKind.Pointer, String({calx_str_lit(s)}), String(), String(), [{emit_type_ref_expanded(inn)}])"
+    }
+    if s.starts_with("dyn ") {
+        let inm = trim_s(s[4..s.len()].copy())
+        return "__tr(TypeKind.Dyn, String({calx_str_lit(s)}), String({calx_str_lit(inm)}), String(), List<TypeRef>())"
+    }
+    if s == "Self" {
+        return String("__tr(TypeKind.SelfType, String(\"Self\"), String(\"Self\"), String(), List<TypeRef>())")
+    }
+    if is_all_digits(s.copy()) {
+        return "__tr(TypeKind.Length, String({calx_str_lit(s.copy())}), String({calx_str_lit(s.copy())}), String({calx_str_lit(s)}), List<TypeRef>())"
+    }
+    if s.starts_with("fn(") or s.starts_with("unsafe fn(") or s.starts_with("extern ") {
+        return "__tr(TypeKind.Function, String({calx_str_lit(s)}), String(), String(), List<TypeRef>())"
+    }
+    // Named or Generic<A, B>
+    var lt: usize = s.len()
+    for i in 0usize..s.len() {
+        if s.byte_at(i) == b'<' { lt = i; break }
+    }
+    if lt < s.len() and s.ends_with(">") {
+        let bname = trim_s(s[0..lt].copy())
+        let inside = s[lt + 1..s.len() - 1].copy()
+        let parts = split_top_level(inside, b',')
+        if bname == "List" and parts.len() == 1 {
+            return "__tl({emit_type_ref_expanded(parts[0].copy())})"
+        }
+        var targs_s = String("List<TypeRef>()")
+        if parts.len() > 0 {
+            targs_s = String("[")
+            for i in 0usize..parts.len() {
+                if i > 0 { targs_s.push_str(", ") }
+                targs_s.push_str(emit_type_ref_expanded(parts[i].copy()))
+            }
+            targs_s.push(']')
+        }
+        return "__tr(TypeKind.Named, String({calx_str_lit(s)}), String({calx_str_lit(bname)}), String(), {targs_s})"
+    }
+    return "__tn({calx_str_lit(s)})"
+}
+
+fn is_prim_type_fast_a(s: String) -> bool {
+    let n = s.len()
+    if n < 2 or n > 6 { return false }
+    let b0 = s.byte_at(0)
+    if b0 == b'S' { return s == "String" }
+    if b0 == b'i' { return s == "i32" or s == "i64" or s == "i16" or s == "i8" or s == "isize" }
+    if b0 == b'u' { return s == "u8" or s == "u16" or s == "u32" or s == "u64" or s == "usize" }
+    if b0 == b'b' { return s == "bool" }
+    if b0 == b'f' { return s == "f32" or s == "f64" }
+    if b0 == b's' { return s == "str" }
+    if b0 == b'c' { return s == "char" }
+    return false
+}
+
+fn emit_type_ref(pool: AstPool, lut: AttrLookup, cur_mod: String, own_tparams: List<String>, raw: String) -> String {
+    if is_prim_type_fast_a(raw) { return "__tn(\"{raw}\")" }
+    if raw.ends_with("?") and raw.len() > 2 {
+        let inn = raw[0..raw.len() - 1].copy()
+        if is_prim_type_fast_a(inn) { return "__to(__tn(\"{inn}\"))" }
+    } else if raw.starts_with("List<") and raw.ends_with(">") and raw.len() > 6 {
+        let inn = raw[5..raw.len() - 1].copy()
+        if is_prim_type_fast_a(inn) { return "__tl(__tn(\"{inn}\"))" }
+    }
+    let expanded = expand_type_alias(pool, lut, cur_mod, own_tparams, raw, 0)
+    return emit_type_ref_expanded(expanded)
+}
+
+fn emit_attr_uses(attrs: List<AttrUse>) -> String {
+    if attrs.len() == 0 { return String("List<AttributeUse>()") }
+    var out = String("[")
+    for i in 0usize..attrs.len() {
+        if i > 0 { out.push_str(", ") }
+        let a = attrs[i].copy()
+        if a.args.len() == 0 {
+            out.push_str("__au0(\"{a.name}\")")
+        } else {
+            out.push_str("__au(\"{a.name}\", {str_list_expr(a.args)})")
+        }
+    }
+    out.push(']')
+    return out
+}
+
+fn emit_fields(pool: AstPool, lut: AttrLookup, cur_mod: String, own_tparams: List<String>, fields: List<StructField>) -> String {
+    if fields.len() == 0 { return String("List<Field>()") }
+    var out = String("[")
+    for i in 0usize..fields.len() {
+        if i > 0 { out.push_str(", ") }
+        let f = fields[i].copy()
+        let pb = if f.is_pub { "true" } else { "false" }
+        let ty_e = emit_type_ref(pool, lut, cur_mod.copy(), own_tparams.copy(), f.type_name)
+        if f.default_text.is_empty() and f.attrs.len() == 0 and f.doc.is_empty() {
+            out.push_str("__f(\"{f.name}\", {ty_e}, {pb})")
+        } else if f.attrs.len() == 0 and f.doc.is_empty() {
+            out.push_str("__fd(\"{f.name}\", {ty_e}, {pb}, {calx_str_lit(f.default_text)})")
+        } else if f.default_text.is_empty() and f.doc.is_empty() {
+            out.push_str("__fa(\"{f.name}\", {ty_e}, {pb}, {emit_attr_uses(f.attrs)})")
+        } else {
+            out.push_str("Field \{ name: String(\"{f.name}\"), ty: {ty_e}, is_pub: {pb}, default: String({calx_str_lit(f.default_text)}), attributes: {emit_attr_uses(f.attrs)}, doc: String({calx_str_lit(f.doc)}) \}")
+        }
+    }
+    out.push(']')
+    return out
+}
+
+fn emit_struct_decl(pool: AstPool, lut: AttrLookup, sd: StructDecl) -> String {
+    let pb = if sd.is_pub { "true" } else { "false" }
+    let fs = emit_fields(pool, lut, sd.mod_name.copy(), sd.type_params.copy(), sd.fields)
+    if sd.type_params.len() == 0 and sd.lengths.len() == 0 and sd.doc.is_empty() {
+        return "__sd(\"{sd.name}\", {pb}, {fs})"
+    }
+    return "StructDecl \{ name: String(\"{sd.name}\"), is_pub: {pb}, generics: {str_list_expr(sd.type_params.copy())}, lengths: {str_list_expr(sd.lengths)}, fields: {fs}, doc: String({calx_str_lit(sd.doc)}) \}"
+}
+
+fn emit_enum_decl(pool: AstPool, lut: AttrLookup, ed: EnumDecl) -> String {
+    let pb = if ed.is_pub { "true" } else { "false" }
+    var vars = String("List<Variant>()")
+    if ed.variants.len() > 0 {
+        vars = String("[")
+        for vi in 0usize..ed.variants.len() {
+            if vi > 0 { vars.push_str(", ") }
+            let vn = ed.variants[vi].copy()
+            let vdoc = if vi < ed.variant_docs.len() { ed.variant_docs[vi].copy() } else { String() }
+            let vval = if vi < ed.variant_val_texts.len() { ed.variant_val_texts[vi].copy() } else { String() }
+            let pt_csv = if vi < ed.variant_types.len() { ed.variant_types[vi].copy() } else { String() }
+            let pf_csv = if vi < ed.variant_fields.len() { ed.variant_fields[vi].copy() } else { String() }
+            var pay = String("List<TypeRef>()")
+            var flds = String("List<Field>()")
+            if not pt_csv.is_empty() {
+                let ptypes = split_top_level(pt_csv, b',')
+                if pf_csv.is_empty() {
+                    pay = String("[")
+                    for pi in 0usize..ptypes.len() {
+                        if pi > 0 { pay.push_str(", ") }
+                        pay.push_str(emit_type_ref(pool, lut, ed.mod_name.copy(), ed.type_params.copy(), ptypes[pi].copy()))
+                    }
+                    pay.push(']')
+                } else {
+                    let fnames = split_top_level(pf_csv, b',')
+                    flds = String("[")
+                    for pi in 0usize..ptypes.len() {
+                        if pi > 0 { flds.push_str(", ") }
+                        let fnm = if pi < fnames.len() { fnames[pi].copy() } else { "f{pi}" }
+                        flds.push_str("Field \{ name: String({calx_str_lit(fnm)}), ty: {emit_type_ref(pool, lut, ed.mod_name.copy(), ed.type_params.copy(), ptypes[pi].copy())}, is_pub: true, default: String(), attributes: List<AttributeUse>(), doc: String() \}")
+                    }
+                    flds.push(']')
+                }
+            }
+            if pt_csv.is_empty() and vval.is_empty() and vdoc.is_empty() {
+                vars.push_str("__v({calx_str_lit(vn)})")
+            } else if pf_csv.is_empty() and vval.is_empty() and vdoc.is_empty() {
+                vars.push_str("__vp({calx_str_lit(vn)}, {pay})")
+            } else {
+                vars.push_str("Variant \{ name: String({calx_str_lit(vn)}), payload: {pay}, fields: {flds}, value: String({calx_str_lit(vval)}), doc: String({calx_str_lit(vdoc)}) \}")
+            }
+        }
+        vars.push(']')
+    }
+    if ed.type_params.len() == 0 and ed.lengths.len() == 0 and ed.repr_type.is_empty() and ed.doc.is_empty() {
+        return "__ed({calx_str_lit(ed.name)}, {pb}, {vars})"
+    }
+    return "EnumDecl \{ name: String({calx_str_lit(ed.name)}), is_pub: {pb}, generics: {str_list_expr(ed.type_params)}, lengths: {str_list_expr(ed.lengths)}, variants: {vars}, repr: String({calx_str_lit(ed.repr_type)}), doc: String({calx_str_lit(ed.doc)}) \}"
+}
+
+fn emit_fn_decl(pool: AstPool, lut: AttrLookup, fd: FnDecl) -> String {
+    let pb = if fd.is_pub { "true" } else { "false" }
+    let uns = if fd.is_unsafe { "true" } else { "false" }
+    var params = String("List<Param>()")
+    if fd.params.len() > 0 {
+        params = String("[")
+        for pi in 0usize..fd.params.len() {
+            if pi > 0 { params.push_str(", ") }
+            let pr = fd.params[pi].copy()
+            let md = if pr.is_mut { "Mode.Mut" } else if pr.is_own { "Mode.Own" } else { "Mode.Read" }
+            let isf = if pr.is_self { "true" } else { "false" }
+            let pty = if pr.is_self and pr.type_name.is_empty() { String("Self") } else { pr.type_name.copy() }
+            params.push_str("Param \{ name: String({calx_str_lit(pr.name)}), mode: {md}, is_self: {isf}, ty: {emit_type_ref(pool, lut, fd.mod_name.copy(), fd.type_params.copy(), pty)}, default: String({calx_str_lit(pr.default_text)}) \}")
+        }
+        params.push(']')
+    }
+    var res_tn = fd.ret_type.copy()
+    var err_tn = String()
+    var can_fail = false
+    for ci in 0usize..res_tn.len() {
+        if res_tn.byte_at(ci) == b'!' {
+            can_fail = true
+            err_tn = trim_s(res_tn[ci + 1..res_tn.len()].copy())
+            res_tn = trim_s(res_tn[0..ci].copy())
+            break
+        }
+    }
+    let cf = if can_fail { "true" } else { "false" }
+    return "FnDecl \{ name: String({calx_str_lit(fd.name)}), is_pub: {pb}, is_unsafe: {uns}, generics: {str_list_expr(fd.type_params.copy())}, lengths: {str_list_expr(fd.lengths)}, params: {params}, result: {emit_type_ref(pool, lut, fd.mod_name.copy(), fd.type_params.copy(), res_tn)}, error: {emit_type_ref(pool, lut, fd.mod_name.copy(), fd.type_params, err_tn)}, can_fail: {cf}, doc: String({calx_str_lit(fd.doc)}) \}"
+}
+
+fn enc_s(out: mut String, s: String) {
+    out.push_str("{s.len()}:")
+    out.push_str(s)
+}
+
+fn enc_n(out: mut String, n: usize) {
+    out.push_str("{n}:")
+}
+
+fn enc_sl(out: mut String, xs: List<String>) {
+    enc_n(mut out, xs.len())
+    for i in 0usize..xs.len() { enc_s(mut out, xs[i]) }
+}
+
+fn enc_ty_exp(out: mut String, raw: String) {
+    let s = trim_s(raw)
+    if s.is_empty() or s == "void" or s == "()" {
+        out.push('T'); enc_s(mut out, String("()")); enc_n(mut out, 0); return
+    }
+    if s.len() > 1 and s.byte_at(s.len() - 1) == b'?' {
+        out.push('O'); enc_ty_exp(mut out, s[0..s.len() - 1].copy()); return
+    }
+    if s.starts_with("[") and s.ends_with("]") and s.len() >= 2 {
+        let parts = split_top_level(s[1..s.len() - 1].copy(), b';')
+        if parts.len() == 2 {
+            out.push('A'); enc_s(mut out, s); enc_s(mut out, parts[1].copy()); enc_ty_exp(mut out, parts[0].copy()); return
+        }
+    }
+    if s.starts_with("(") and s.ends_with(")") and s.len() >= 2 {
+        let parts = split_top_level(s[1..s.len() - 1].copy(), b',')
+        out.push('T'); enc_s(mut out, s); enc_n(mut out, parts.len())
+        for i in 0usize..parts.len() { enc_ty_exp(mut out, parts[i].copy()) }
+        return
+    }
+    if s.starts_with("*const ") {
+        out.push('P'); enc_s(mut out, s.copy()); enc_ty_exp(mut out, s[7..s.len()].copy()); return
+    }
+    if s.starts_with("*") and s.len() > 1 {
+        out.push('P'); enc_s(mut out, s.copy()); enc_ty_exp(mut out, s[1..s.len()].copy()); return
+    }
+    if s.starts_with("dyn ") {
+        out.push('D'); enc_s(mut out, s.copy()); enc_s(mut out, trim_s(s[4..s.len()].copy())); return
+    }
+    if s == "Self" { out.push('S'); return }
+    if is_all_digits(s.copy()) { out.push('K'); enc_s(mut out, s); return }
+    if s.starts_with("fn(") or s.starts_with("unsafe fn(") or s.starts_with("extern ") {
+        out.push('F'); enc_s(mut out, s); return
+    }
+    var lt: usize = s.len()
+    for i in 0usize..s.len() { if s.byte_at(i) == b'<' { lt = i; break } }
+    if lt < s.len() and s.ends_with(">") {
+        let bname = trim_s(s[0..lt].copy())
+        let parts = split_top_level(s[lt + 1..s.len() - 1].copy(), b',')
+        if bname == "List" and parts.len() == 1 {
+            out.push('L'); enc_ty_exp(mut out, parts[0].copy()); return
+        }
+        out.push('G'); enc_s(mut out, s); enc_s(mut out, bname); enc_n(mut out, parts.len())
+        for i in 0usize..parts.len() { enc_ty_exp(mut out, parts[i].copy()) }
+        return
+    }
+    out.push('N'); enc_s(mut out, s)
+}
+
+fn enc_ty(out: mut String, pool: AstPool, lut: AttrLookup, cur_mod: String, own_tparams: List<String>, raw: String) {
+    if is_prim_type_fast_a(raw) { out.push('N'); enc_s(mut out, raw); return }
+    if raw.len() > 2 and raw.byte_at(raw.len() - 1) == b'?' {
+        let inn = raw[0..raw.len() - 1].copy()
+        if is_prim_type_fast_a(inn) { out.push('O'); out.push('N'); enc_s(mut out, inn); return }
+    } else if raw.starts_with("List<") and raw.ends_with(">") and raw.len() > 6 {
+        let inn = raw[5..raw.len() - 1].copy()
+        if is_prim_type_fast_a(inn) { out.push('L'); out.push('N'); enc_s(mut out, inn); return }
+    }
+    if pool.type_alias_decls.len() == 0 {
+        enc_ty_exp(mut out, raw)
+    } else {
+        enc_ty_exp(mut out, expand_type_alias(pool, lut, cur_mod, own_tparams, raw, 0))
+    }
+}
+
+fn enc_fields(out: mut String, pool: AstPool, lut: AttrLookup, cur_mod: String, own_tparams: List<String>, fields: List<StructField>, need_doc: bool) {
+    enc_n(mut out, fields.len())
+    for i in 0usize..fields.len() {
+        enc_s(mut out, __calxc_borrow_str_val(fields[i].name))
+        enc_ty(mut out, pool, lut, cur_mod, own_tparams, __calxc_borrow_str_val(fields[i].type_name))
+        out.push(if fields[i].is_pub { '1' } else { '0' })
+        enc_s(mut out, __calxc_borrow_str_val(fields[i].default_text))
+        enc_n(mut out, fields[i].attrs.len())
+        for ai in 0usize..fields[i].attrs.len() {
+            enc_s(mut out, __calxc_borrow_str_val(fields[i].attrs[ai].name))
+            enc_sl(mut out, fields[i].attrs[ai].args)
+        }
+        if need_doc { enc_s(mut out, __calxc_borrow_str_val(fields[i].doc)) } else { out.push_str("0:") }
+    }
+}
+
+fn enc_struct_decl(out: mut String, pool: AstPool, lut: AttrLookup, sd: StructDecl, need_doc: bool) {
+    enc_s(mut out, sd.name)
+    out.push(if sd.is_pub { '1' } else { '0' })
+    enc_sl(mut out, sd.type_params)
+    enc_sl(mut out, sd.lengths)
+    enc_fields(mut out, pool, lut, sd.mod_name.copy(), sd.type_params.copy(), sd.fields, need_doc)
+    if need_doc { enc_s(mut out, sd.doc) } else { out.push_str("0:") }
+}
+
+fn enc_enum_decl(out: mut String, pool: AstPool, lut: AttrLookup, ed: EnumDecl, need_doc: bool) {
+    enc_s(mut out, ed.name)
+    out.push(if ed.is_pub { '1' } else { '0' })
+    enc_sl(mut out, ed.type_params)
+    enc_sl(mut out, ed.lengths)
+    enc_n(mut out, ed.variants.len())
+    for vi in 0usize..ed.variants.len() {
+        enc_s(mut out, ed.variants[vi])
+        let vdoc = if need_doc and vi < ed.variant_docs.len() { ed.variant_docs[vi].copy() } else { String() }
+        let vval = if vi < ed.variant_val_texts.len() { ed.variant_val_texts[vi].copy() } else { String() }
+        let pt_csv = if vi < ed.variant_types.len() { ed.variant_types[vi].copy() } else { String() }
+        let pf_csv = if vi < ed.variant_fields.len() { ed.variant_fields[vi].copy() } else { String() }
+        if pt_csv.is_empty() {
+            enc_n(mut out, 0); enc_n(mut out, 0)
+        } else {
+            let ptypes = split_top_level(pt_csv, b',')
+            if pf_csv.is_empty() {
+                enc_n(mut out, ptypes.len())
+                for pi in 0usize..ptypes.len() {
+                    enc_ty(mut out, pool, lut, ed.mod_name.copy(), ed.type_params.copy(), ptypes[pi].copy())
+                }
+                enc_n(mut out, 0)
+            } else {
+                enc_n(mut out, 0)
+                let fnames = split_top_level(pf_csv, b',')
+                enc_n(mut out, ptypes.len())
+                for pi in 0usize..ptypes.len() {
+                    let fnm = if pi < fnames.len() { fnames[pi].copy() } else { "f{pi}" }
+                    enc_s(mut out, fnm)
+                    enc_ty(mut out, pool, lut, ed.mod_name.copy(), ed.type_params.copy(), ptypes[pi].copy())
+                    out.push('1')
+                    enc_s(mut out, String())
+                    enc_n(mut out, 0)
+                    enc_s(mut out, String())
+                }
+            }
+        }
+        enc_s(mut out, vval)
+        enc_s(mut out, vdoc)
+    }
+    enc_s(mut out, ed.repr_type)
+    if need_doc { enc_s(mut out, ed.doc) } else { out.push_str("0:") }
+}
+
+fn emit_compact_decoder(src: mut String) {
+    src.push_str("fn __ru(s: str, p: mut usize) -> usize \{\n")
+    src.push_str("    var n: usize = 0\n")
+    src.push_str("    while p < s.len() \{\n")
+    src.push_str("        let b = s.byte_at(p)\n")
+    src.push_str("        p += 1\n")
+    src.push_str("        if b == b':' \{ break \}\n")
+    src.push_str("        n = n * 10 + usize(b - b'0')\n")
+    src.push_str("    \}\n")
+    src.push_str("    return n\n")
+    src.push_str("\}\n")
+    src.push_str("fn __rs(s: str, p: mut usize) -> String \{\n")
+    src.push_str("    let n = __ru(s, mut p)\n")
+    src.push_str("    if n == 0 \{ return String() \}\n")
+    src.push_str("    let r = String(s[p..p + n])\n")
+    src.push_str("    p += n\n")
+    src.push_str("    return r\n")
+    src.push_str("\}\n")
+    src.push_str("fn __rb(s: str, p: mut usize) -> bool \{ let b = s.byte_at(p) == b'1'; p += 1; return b \}\n")
+    src.push_str("fn __rsl(s: str, p: mut usize) -> List<String> \{\n")
+    src.push_str("    let n = __ru(s, mut p)\n")
+    src.push_str("    var out: List<String> = []\n")
+    src.push_str("    for _ in 0usize..n \{ out.push(__rs(s, mut p)) \}\n")
+    src.push_str("    return out\n")
+    src.push_str("\}\n")
+    src.push_str("fn __rt(s: str, p: mut usize) -> TypeRef \{\n")
+    src.push_str("    let tag = s.byte_at(p); p += 1\n")
+    src.push_str("    if tag == b'N' \{ let nm = __rs(s, mut p); return TypeRef \{ kind: TypeKind.Named, text: nm.copy(), name: nm, args: List<TypeRef>(), len: String() \} \}\n")
+    src.push_str("    if tag == b'O' \{ let t = __rt(s, mut p); let tx = \"\{t.text\}?\"; return TypeRef \{ kind: TypeKind.Optional, text: tx, name: String(), args: [t], len: String() \} \}\n")
+    src.push_str("    if tag == b'L' \{ let t = __rt(s, mut p); let tx = \"List<\{t.text\}>\"; return TypeRef \{ kind: TypeKind.Named, text: tx, name: String(\"List\"), args: [t], len: String() \} \}\n")
+    src.push_str("    if tag == b'G' \{ let tx = __rs(s, mut p); let nm = __rs(s, mut p); let n = __ru(s, mut p); var a: List<TypeRef> = []; for _ in 0usize..n \{ a.push(__rt(s, mut p)) \}; return TypeRef \{ kind: TypeKind.Named, text: tx, name: nm, args: a, len: String() \} \}\n")
+    src.push_str("    if tag == b'A' \{ let tx = __rs(s, mut p); let ln = __rs(s, mut p); let t = __rt(s, mut p); return TypeRef \{ kind: TypeKind.Array, text: tx, name: String(), args: [t], len: ln \} \}\n")
+    src.push_str("    if tag == b'T' \{ let tx = __rs(s, mut p); let n = __ru(s, mut p); var a: List<TypeRef> = []; for _ in 0usize..n \{ a.push(__rt(s, mut p)) \}; return TypeRef \{ kind: TypeKind.Tuple, text: tx, name: String(), args: a, len: String() \} \}\n")
+    src.push_str("    if tag == b'P' \{ let tx = __rs(s, mut p); let t = __rt(s, mut p); return TypeRef \{ kind: TypeKind.Pointer, text: tx, name: String(), args: [t], len: String() \} \}\n")
+    src.push_str("    if tag == b'D' \{ let tx = __rs(s, mut p); let nm = __rs(s, mut p); return TypeRef \{ kind: TypeKind.Dyn, text: tx, name: nm, args: List<TypeRef>(), len: String() \} \}\n")
+    src.push_str("    if tag == b'S' \{ return TypeRef \{ kind: TypeKind.SelfType, text: String(\"Self\"), name: String(\"Self\"), args: List<TypeRef>(), len: String() \} \}\n")
+    src.push_str("    if tag == b'K' \{ let ln = __rs(s, mut p); return TypeRef \{ kind: TypeKind.Length, text: ln.copy(), name: ln.copy(), args: List<TypeRef>(), len: ln \} \}\n")
+    src.push_str("    let tx = __rs(s, mut p); return TypeRef \{ kind: TypeKind.Function, text: tx, name: String(), args: List<TypeRef>(), len: String() \}\n")
+    src.push_str("\}\n")
+    src.push_str("fn __rf(s: str, p: mut usize) -> Field \{\n")
+    src.push_str("    let nm = __rs(s, mut p); let ty = __rt(s, mut p); let pb = __rb(s, mut p); let df = __rs(s, mut p)\n")
+    src.push_str("    let na = __ru(s, mut p); var ats: List<AttributeUse> = []\n")
+    src.push_str("    for _ in 0usize..na \{ let an = __rs(s, mut p); let aa = __rsl(s, mut p); ats.push(AttributeUse \{ name: an, args: aa \}) \}\n")
+    src.push_str("    let dc = __rs(s, mut p)\n")
+    src.push_str("    return Field \{ name: nm, ty: ty, is_pub: pb, default: df, attributes: ats, doc: dc \}\n")
+    src.push_str("\}\n")
+    src.push_str("fn __rsd(s: str, p: mut usize) -> StructDecl \{\n")
+    src.push_str("    let nm = __rs(s, mut p); let pb = __rb(s, mut p); let gs = __rsl(s, mut p); let ls = __rsl(s, mut p)\n")
+    src.push_str("    let nf = __ru(s, mut p); var fs: List<Field> = []\n")
+    src.push_str("    for _ in 0usize..nf \{ fs.push(__rf(s, mut p)) \}\n")
+    src.push_str("    return StructDecl \{ name: nm, is_pub: pb, generics: gs, lengths: ls, fields: fs, doc: __rs(s, mut p) \}\n")
+    src.push_str("\}\n")
+    src.push_str("fn __red(s: str, p: mut usize) -> EnumDecl \{\n")
+    src.push_str("    let nm = __rs(s, mut p); let pb = __rb(s, mut p); let gs = __rsl(s, mut p); let ls = __rsl(s, mut p)\n")
+    src.push_str("    let nv = __ru(s, mut p); var vs: List<Variant> = []\n")
+    src.push_str("    for _ in 0usize..nv \{\n")
+    src.push_str("        let vn = __rs(s, mut p)\n")
+    src.push_str("        let np = __ru(s, mut p); var ps: List<TypeRef> = []; for _ in 0usize..np \{ ps.push(__rt(s, mut p)) \}\n")
+    src.push_str("        let nf = __ru(s, mut p); var fs: List<Field> = []; for _ in 0usize..nf \{ fs.push(__rf(s, mut p)) \}\n")
+    src.push_str("        let vv = __rs(s, mut p); let vd = __rs(s, mut p)\n")
+    src.push_str("        vs.push(Variant \{ name: vn, payload: ps, fields: fs, value: vv, doc: vd \})\n")
+    src.push_str("    \}\n")
+    src.push_str("    let rp = __rs(s, mut p); let dc = __rs(s, mut p)\n")
+    src.push_str("    return EnumDecl \{ name: nm, is_pub: pb, generics: gs, lengths: ls, variants: vs, repr: rp, doc: dc \}\n")
+    src.push_str("\}\n")
+    src.push_str("extern \"C\" \{\n")
+    src.push_str("    fn cx_arg(i: usize) -> *const u8\n")
+    src.push_str("    fn cx_arg_len(i: usize) -> usize\n")
+    src.push_str("    fn cx_fs_open(path: *const u8, len: usize, write: u32) -> i64\n")
+    src.push_str("    fn cx_fs_size(h: i64) -> i64\n")
+    src.push_str("    fn cx_fs_read(h: i64, to: *u8, n: usize) -> i64\n")
+    src.push_str("    fn cx_fs_close(h: i64) -> i32\n")
+    src.push_str("\}\n")
+    src.push_str("fn __load_dat() -> String \{\n")
+    src.push_str("    let p = unsafe \{ cx_arg(1) \}\n")
+    src.push_str("    let pl = unsafe \{ cx_arg_len(1) \}\n")
+    src.push_str("    let h = unsafe \{ cx_fs_open(p, pl, 0u32) \}\n")
+    src.push_str("    if h < 0 \{ return String() \}\n")
+    src.push_str("    let sz = unsafe \{ cx_fs_size(h) \}\n")
+    src.push_str("    if sz <= 0 \{ unsafe \{ _ = cx_fs_close(h) \}; return String() \}\n")
+    src.push_str("    var buf: List<u8> = []\n")
+    src.push_str("    let n = usize.wrap(sz)\n")
+    src.push_str("    buf.reserve(n)\n")
+    src.push_str("    var got: usize = 0\n")
+    src.push_str("    while got < n \{\n")
+    src.push_str("        let r = unsafe \{ cx_fs_read(h, buf.as_mut_ptr().add(got), n - got) \}\n")
+    src.push_str("        if r <= 0 \{ break \}\n")
+    src.push_str("        got += usize.wrap(r)\n")
+    src.push_str("        unsafe \{ buf.set_len(got) \}\n")
+    src.push_str("    \}\n")
+    src.push_str("    unsafe \{ _ = cx_fs_close(h) \}\n")
+    src.push_str("    return decode_lossy(buf, 0, buf.len())\n")
+    src.push_str("\}\n")
+    src.push_str("fn __pu(o: mut String, n: usize) \{\n")
+    src.push_str("    if n < 10 \{ o.push(rune(u8.wrap(48 + n))); o.push(':'); return \}\n")
+    src.push_str("    var buf: [u8; 24] = [0u8; 24]\n")
+    src.push_str("    var k: usize = 0\n")
+    src.push_str("    var v = n\n")
+    src.push_str("    while v > 0 \{ buf[k] = u8.wrap(48 + (v % 10)); v = v / 10; k += 1 \}\n")
+    src.push_str("    while k > 0 \{ k -= 1; o.push(rune(buf[k])) \}\n")
+    src.push_str("    o.push(':')\n")
+    src.push_str("\}\n")
+    src.push_str("fn __ans_to(o: mut String, g: own Generated) \{\n")
+    src.push_str("    o.push_str(\"\\0calx answer\\02:ok\")\n")
+    src.push_str("    let ni = \"\{g.items.len()\}\"\n")
+    src.push_str("    __pu(mut o, ni.len())\n")
+    src.push_str("    o.push_str(ni)\n")
+    src.push_str("    for item in g.items \{ __pu(mut o, item.len()); o.push_str(item) \}\n")
+    src.push_str("    let nr = \"\{g.required.len()\}\"\n")
+    src.push_str("    __pu(mut o, nr.len())\n")
+    src.push_str("    o.push_str(nr)\n")
+    src.push_str("    for r in g.required \{ __pu(mut o, r.name.len()); o.push_str(r.name); __pu(mut o, r.message.len()); o.push_str(r.message) \}\n")
+    src.push_str("\}\n")
+    src.push_str("fn __ref_to(o: mut String, e: own String) \{\n")
+    src.push_str("    o.push_str(\"\\0calx answer\\03:err\")\n")
+    src.push_str("    __pu(mut o, e.len())\n")
+    src.push_str("    o.push_str(e)\n")
+    src.push_str("\}\n")
+    src.push_str("fn __ans(g: own Generated) \{\n")
+    src.push_str("    var o = String()\n")
+    src.push_str("    o.reserve(2048)\n")
+    src.push_str("    __ans_to(mut o, g)\n")
+    src.push_str("    print(o)\n")
+    src.push_str("\}\n")
+    src.push_str("fn __emit(r: Generated ! String) \{ match r \{ ok(g) => __ans(g), err(e) => refuse(e) \} \}\n")
+    src.push_str("fn __emit_to(o: mut String, r: Generated ! String) \{ match r \{ ok(g) => __ans_to(mut o, g), err(e) => __ref_to(mut o, e) \} \}\n")
+}
+
+fn format_import(imp: ImportDecl) -> String {
+    if imp.path.len() == 0 { return String() }
+    var s = String("import ")
+    for i in 0usize..imp.path.len() {
+        if i > 0 { s.push('.') }
+        s.push_str(imp.path[i])
+    }
+    if imp.items.len() > 0 {
+        s.push_str(".\{")
+        for i in 0usize..imp.items.len() {
+            if i > 0 { s.push_str(", ") }
+            s.push_str(imp.items[i])
+            if i < imp.item_aliases.len() and imp.item_aliases[i] != imp.items[i] and not imp.item_aliases[i].is_empty() {
+                s.push_str(" as {imp.item_aliases[i]}")
+            }
+        }
+        s.push('}')
+    } else if not imp.alias.is_empty() {
+        s.push_str(" as {imp.alias}")
+    }
+    return s
+}
+
+fn attr_short_name(s: String) -> String {
+    var last: usize = 0
+    for i in 0usize..s.len() {
+        if s.byte_at(i) == b'.' { last = i + 1 }
+    }
+    return s[last..s.len()].copy()
+}
+
+struct PendingUse {
+    decl_kind: i32  // 0=struct, 1=enum, 2=fn
+    decl_idx: usize
+    mod_name: String
+    line: i64
+    attr: AttrUse
+    fn_idx: usize
+}
+
+// Parse `len:bytes` piece from `std.meta.answer` / `std.meta.refuse` wire format
+fn read_piece(buf: String, pos: mut usize) -> String {
+    var n: usize = 0
+    while pos < buf.len() and buf.byte_at(pos) != b':' {
+        let c = buf.byte_at(pos)
+        if c >= b'0' and c <= b'9' {
+            n = n * 10 + usize(c - b'0')
+        }
+        pos += 1
+    }
+    if pos < buf.len() and buf.byte_at(pos) == b':' { pos += 1 }
+    let end_p = if pos + n <= buf.len() { pos + n } else { buf.len() }
+    let res = buf[pos..end_p].copy()
+    pos = end_p
+    return res
+}
+
+fn parse_usize_str(s: String) -> usize {
+    var n: usize = 0
+    for i in 0usize..s.len() {
+        let c = s.byte_at(i)
+        if c >= b'0' and c <= b'9' { n = n * 10 + usize(c - b'0') }
+    }
+    return n
+}
+
+fn is_builtin_attr_name_a(name: String) -> bool {
+    return name == "test" or name == "export" or name == "export_c" or name == "on_load" or name == "target" or name == "track_caller" or name == "handle" or name == "attribute" or name == "repr" or name == "link" or name == "link_name" or name == "import_module" or name == "inline" or name == "cold" or name == "deprecated" or name == "allow" or name == "cfg" or name == "doc" or name == "no_mangle"
+}
+
+fn cli_is_target_wasm() -> bool {
+    let argv = args()
+    var i: usize = 0
+    while i < argv.len() {
+        let a = argv[i].copy()
+        if a == "--target" and i + 1 < argv.len() {
+            let tv = argv[i + 1].copy()
+            if tv == "wasm32" or tv == "wasm" { return true }
+            return false
+        } else if a == "--target=wasm32" or a == "--target=wasm" {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+fn fn_has_target_val(attrs: List<AttrUse>, want: str) -> bool {
+    let quoted = "\"{want}\""
+    for ai in 0usize..attrs.len() {
+        if attrs[ai].name == "target" and attrs[ai].args.len() > 0 {
+            let a0 = trim_s(attrs[ai].args[0].copy())
+            if a0 == quoted or a0 == want { return true }
+        }
+    }
+    return false
+}
+
+fn fn_excluded_by_target(attrs: List<AttrUse>, target_wasm: bool) -> bool {
+    if target_wasm {
+        return fn_has_target_val(attrs, "native")
+    }
+    return fn_has_target_val(attrs, "wasm32")
+}
+
+fn swap_target_attrs_for_wasm(src: String) -> String {
+    let ph = "__CALXC_TGT_PH__"
+    var s = src.replace("@target(\"wasm32\")", ph)
+    s = s.replace("@target(\"native\")", "@target(\"wasm32\")")
+    s = s.replace(ph, "@target(\"native\")")
+    return s
+}
+
+fn pkg_root_of(mod_name: String) -> String {
+    for i in 0usize..mod_name.len() {
+        if mod_name.byte_at(i) == b'.' { return mod_name[0..i].copy() }
+    }
+    return mod_name.copy()
+}
+
+fn lookup_attr_by_import_mod(attr_by_mod_fn: Map<String, usize>, use_mod: String, tmod: String, orig: String) -> i64 {
+    if let fidx = attr_by_mod_fn.get("{tmod}::{orig}") {
+        return i64.wrap(fidx)
+    }
+    if not use_mod.is_empty() {
+        if let fidx = attr_by_mod_fn.get("{use_mod}.{tmod}::{orig}") {
+            return i64.wrap(fidx)
+        }
+        let pkg = pkg_root_of(use_mod)
+        if not pkg.is_empty() {
+            if let fidx = attr_by_mod_fn.get("{pkg}.{tmod}::{orig}") {
+                return i64.wrap(fidx)
+            }
+        }
+    }
+    return -1
+}
+
+fn resolve_attr_use_fn(lut: AttrLookup, use_mod: String, attr_name: String, attr_by_mod_fn: Map<String, usize>, attr_unqual: Map<String, usize>) -> i64 {
+    let nmod = norm_mod_attr(use_mod.copy(), lut.root_mod.copy())
+    var dot: usize = attr_name.len()
+    for i in 0usize..attr_name.len() {
+        if attr_name.byte_at(i) == b'.' { dot = i; break }
+    }
+    if dot < attr_name.len() and dot > 0 and dot + 1 < attr_name.len() {
+        let mp = attr_name[0..dot].copy()
+        let fn_nm = attr_name[dot + 1..attr_name.len()].copy()
+        if let tmod = lut.mod_imp_map.find("{nmod}::{mp}") {
+            let fidx = lookup_attr_by_import_mod(attr_by_mod_fn, use_mod.copy(), tmod.copy(), fn_nm.copy())
+            if fidx >= 0 { return fidx }
+        }
+        if let fidx = attr_by_mod_fn.get("{mp}::{fn_nm}") {
+            return i64.wrap(fidx)
+        }
+        return -1
+    }
+    // Check explicit item imports in `use_mod` first (honors `import m.{a as b}` and non-attribute shadows!)
+    let ikey = "{nmod}::{attr_name}"
+    if let tmod = lut.item_imp_mod.find(ikey.copy()) {
+        if let orig = lut.item_imp_orig.find(ikey) {
+            let fidx = lookup_attr_by_import_mod(attr_by_mod_fn, use_mod.copy(), tmod.copy(), orig.copy())
+            if fidx >= 0 { return fidx }
+            return -1
+        }
+    }
+    // Check same-module definition
+    if let fidx = attr_by_mod_fn.get("{use_mod}::{attr_name}") {
+        return i64.wrap(fidx)
+    }
+    // Built-in attribute names (like `@target`) are ONLY user attributes if explicitly imported or defined in `use_mod`
+    if is_builtin_attr_name_a(attr_name.copy()) {
+        return -1
+    }
+    if let fidx = attr_unqual.get(attr_name) {
+        return i64.wrap(fidx)
+    }
+    return -1
+}
+
+fn attr_line_matches_name(trimmed: String, attr_name: String) -> bool {
+    if trimmed.len() < 2 or trimmed.byte_at(0) != b'@' { return false }
+    var pos: usize = 1
+    while pos < trimmed.len() {
+        let b = trimmed.byte_at(pos)
+        if not ((b >= b'a' and b <= b'z') or (b >= b'A' and b <= b'Z') or (b >= b'0' and b <= b'9') or b == b'_' or b == b'.') {
+            break
+        }
+        pos += 1
+    }
+    let found = trimmed[1..pos].copy()
+    if found == attr_name { return true }
+    if found.ends_with(".{attr_name}") { return true }
+    let short_a = attr_short_name(attr_name)
+    if found == short_a or found.ends_with(".{short_a}") { return true }
+    return false
+}
+
+fn find_attr_line_a(file_path: String, base_dir: String, mod_name: String, decl_line: i64, attr_name: String) -> i64 {
+    if decl_line <= 1 { return decl_line }
+    var target_file = file_path.copy()
+    if not mod_name.is_empty() and not base_dir.is_empty() {
+        let rel = "{mod_name.replace(".", "/")}.calx"
+        let cand = path.join(base_dir, rel)
+        if is_file(cand.copy()) {
+            target_file = cand
+        }
+    }
+    let src = match read_text(target_file) {
+        ok(some(s)) => s,
+        _ => return decl_line,
+    }
+    var lines: List<String> = []
+    var ls: usize = 0
+    while ls <= src.len() {
+        var le = ls
+        while le < src.len() and src.byte_at(le) != b'\n' { le += 1 }
+        var ln = src[ls..le].copy()
+        if ln.ends_with("\r") { ln = ln[0..ln.len() - 1].copy() }
+        lines.push(ln)
+        if le >= src.len() { break }
+        ls = le + 1
+    }
+    let d_idx = usize.wrap(decl_line - 1)
+    if d_idx < lines.len() {
+        let dl = trim_s(lines[d_idx].copy())
+        if attr_line_matches_name(dl, attr_name.copy()) {
+            return decl_line
+        }
+    }
+    var scan: i64 = decl_line - 2
+    let min_scan: i64 = if decl_line > 30 { decl_line - 30 } else { 0 }
+    while scan >= min_scan {
+        let u = usize.wrap(scan)
+        if u < lines.len() {
+            let tr = trim_s(lines[u].copy())
+            if tr.is_empty() or tr.starts_with("//") {
+                scan -= 1
+                continue
+            }
+            if tr.starts_with("@") {
+                if attr_line_matches_name(tr, attr_name.copy()) {
+                    return scan + 1
+                }
+                scan -= 1
+                continue
+            }
+            break
+        }
+        scan -= 1
+    }
+    return decl_line
+}
+
+fn attr_a_an(ty: String) -> String {
+    if ty.is_empty() { return String("a ``") }
+    let b0 = ty.byte_at(0)
+    if b0 == b'a' or b0 == b'e' or b0 == b'i' or b0 == b'o' or b0 == b'A' or b0 == b'E' or b0 == b'I' or b0 == b'O' {
+        return "an `{ty}`"
+    }
+    return "a `{ty}`"
+}
+
+fn attr_is_int_type(t: String) -> bool {
+    return t == "i8" or t == "i16" or t == "i32" or t == "i64" or t == "isize" or t == "u8" or t == "u16" or t == "u32" or t == "u64" or t == "usize"
+}
+
+fn attr_is_ident_str(s: String) -> bool {
+    if s.is_empty() { return false }
+    let b0 = s.byte_at(0)
+    if not ((b0 >= b'a' and b0 <= b'z') or (b0 >= b'A' and b0 <= b'Z') or b0 == b'_') { return false }
+    for i in 1usize..s.len() {
+        let b = s.byte_at(i)
+        if not ((b >= b'a' and b <= b'z') or (b >= b'A' and b <= b'Z') or (b >= b'0' and b <= b'9') or b == b'_') { return false }
+    }
+    return true
+}
+
+fn validate_attr_use_args(pool: AstPool, lut: AttrLookup, afd: FnDecl, u: PendingUse) -> String {
+    if afd.params.len() == 0 { return String() }
+    let n_ep = afd.params.len() - 1
+    var given: List<bool> = []
+    var vals: List<String> = []
+    for _ in 0usize..n_ep {
+        given.push(false)
+        vals.push(String())
+    }
+    var pos_idx: usize = 0
+    for ai in 0usize..u.attr.args.len() {
+        let raw = trim_s(u.attr.args[ai].copy())
+        if raw.is_empty() { continue }
+        var colon_pos: usize = raw.len()
+        if raw.byte_at(0) != b'"' and raw.byte_at(0) != b'#' {
+            for ci in 0usize..raw.len() {
+                let b = raw.byte_at(ci)
+                if b == b':' {
+                    if ci + 1 < raw.len() and raw.byte_at(ci + 1) == b':' { break }
+                    colon_pos = ci
+                    break
+                }
+                if b == b'(' or b == b'[' or b == b'{' or b == b'"' or b == b'.' { break }
+            }
+        }
+        var is_named = false
+        var key = String()
+        var val = raw.copy()
+        if colon_pos < raw.len() {
+            let kcand = trim_s(raw[0..colon_pos].copy())
+            if attr_is_ident_str(kcand.copy()) {
+                is_named = true
+                key = kcand
+                val = trim_s(raw[colon_pos + 1..raw.len()].copy())
+            }
+        }
+        if is_named {
+            var found_pi: i32 = -1
+            for pi in 0usize..n_ep {
+                if afd.params[pi + 1].name == key {
+                    found_pi = i32.wrap(pi)
+                    break
+                }
+            }
+            if found_pi < 0 {
+                return "`@{u.attr.name}` has no parameter `{key}`"
+            }
+            let upi = usize.wrap(found_pi)
+            if given[upi] {
+                return "`{key}` is given twice"
+            }
+            given[upi] = true
+            vals[upi] = val
+        } else {
+            if pos_idx >= n_ep {
+                let plural = if n_ep == 1 { "argument" } else { "arguments" }
+                return "`@{u.attr.name}` takes {n_ep} {plural}"
+            }
+            if given[pos_idx] {
+                return "`{afd.params[pos_idx + 1].name}` is given twice"
+            }
+            given[pos_idx] = true
+            vals[pos_idx] = val
+            pos_idx += 1
+        }
+    }
+    for pi in 0usize..n_ep {
+        let p = afd.params[pi + 1].copy()
+        if not given[pi] {
+            if p.default_expr < 0 and p.default_text.is_empty() {
+                return "`@{u.attr.name}` needs its `{p.name}` argument"
+            }
+            continue
+        }
+        var pty = trim_s(p.type_name.copy())
+        var v = vals[pi].copy()
+        if pty.ends_with("?") and pty.len() > 1 {
+            if v == "none" { continue }
+            pty = pty[0..pty.len() - 1].copy()
+            if v.starts_with("some(") and v.ends_with(")") and v.len() > 6 {
+                v = trim_s(v[5..v.len() - 1].copy())
+            }
+        }
+        if pty == "String" or pty == "str" {
+            let is_str = (v.starts_with("\"") and v.ends_with("\"")) or v.starts_with("#\"") or v.starts_with("##\"") or v.starts_with("String(\"")
+            if not is_str {
+                return "`@{u.attr.name}`'s `{p.name}` is a `{pty}`, so it takes a string literal"
+            }
+        } else if pty == "bool" {
+            if v != "true" and v != "false" {
+                return "`@{u.attr.name}`'s `{p.name}` is a `bool`, so it takes `true` or `false`"
+            }
+        } else if attr_is_int_type(pty.copy()) {
+            var idx: usize = 0
+            var is_neg = false
+            if idx < v.len() and v.byte_at(idx) == b'-' {
+                is_neg = true
+                idx += 1
+            }
+            if idx >= v.len() or v.byte_at(idx) < b'0' or v.byte_at(idx) > b'9' {
+                return "`@{u.attr.name}`'s `{p.name}` is {attr_a_an(pty)}, so it takes an integer literal"
+            }
+            var dig_end = idx
+            var is_hex = false
+            if idx + 1 < v.len() and v.byte_at(idx) == b'0' and (v.byte_at(idx + 1) == b'x' or v.byte_at(idx + 1) == b'X') {
+                is_hex = true
+                dig_end = idx + 2
+                while dig_end < v.len() {
+                    let b = v.byte_at(dig_end)
+                    if (b >= b'0' and b <= b'9') or (b >= b'a' and b <= b'f') or (b >= b'A' and b <= b'F') or b == b'_' { dig_end += 1 } else { break }
+                }
+            } else {
+                while dig_end < v.len() {
+                    let b = v.byte_at(dig_end)
+                    if (b >= b'0' and b <= b'9') or b == b'_' { dig_end += 1 } else { break }
+                }
+            }
+            let suf = if dig_end < v.len() { v[dig_end..v.len()].copy() } else { String() }
+            if not suf.is_empty() {
+                if attr_is_int_type(suf.copy()) {
+                    if suf != pty {
+                        return "`@{u.attr.name}`'s `{p.name}` is {attr_a_an(pty)}, not `{suf}`"
+                    }
+                } else {
+                    return "`@{u.attr.name}`'s `{p.name}` is {attr_a_an(pty)}, so it takes an integer literal"
+                }
+            }
+            var mag: u64 = 0
+            var ovf = false
+            let dstart = if is_hex { idx + 2 } else { idx }
+            let base_v: u64 = if is_hex { 16 } else { 10 }
+            for di in dstart..dig_end {
+                let b = v.byte_at(di)
+                if b == b'_' { continue }
+                let d: u64 = if b >= b'0' and b <= b'9' { u64(b - b'0') } else if b >= b'a' and b <= b'f' { u64(b - b'a' + 10) } else { u64(b - b'A' + 10) }
+                if mag > 1844674407370955161u64 { ovf = true } else { mag = mag * base_v + d }
+            }
+            var fits = not ovf
+            if pty == "u8" { fits = fits and not is_neg and mag <= 255u64 }
+            else if pty == "u16" { fits = fits and not is_neg and mag <= 65535u64 }
+            else if pty == "u32" { fits = fits and not is_neg and mag <= 4294967295u64 }
+            else if pty == "u64" or pty == "usize" { fits = fits and not is_neg }
+            else if pty == "i8" { fits = fits and (if is_neg { mag <= 128u64 } else { mag <= 127u64 }) }
+            else if pty == "i16" { fits = fits and (if is_neg { mag <= 32768u64 } else { mag <= 32767u64 }) }
+            else if pty == "i32" { fits = fits and (if is_neg { mag <= 2147483648u64 } else { mag <= 2147483647u64 }) }
+            else if pty == "i64" or pty == "isize" { fits = fits and (if is_neg { mag <= 9223372036854775808u64 } else { mag <= 9223372036854775807u64 }) }
+            if not fits {
+                return "{v} doesn't fit in {attr_a_an(pty)}"
+            }
+        } else {
+            let pshort = attr_short_name(pty.copy())
+            var eidx: i32 = -1
+            if let ei_m = lut.enum_by_mod_name.get("{afd.mod_name}::{pshort}") {
+                eidx = ei_m
+            } else if let ei_u = lut.enum_by_name.get(pshort) {
+                eidx = ei_u
+            }
+            if eidx >= 0 {
+                let ed = __calxc_borrow_enum(pool.enums, usize.wrap(eidx))
+                let prefix = "{pshort}."
+                var vname = String()
+                var matched_enum = false
+                if v.starts_with(prefix.copy()) {
+                    matched_enum = true
+                    vname = v[prefix.len()..v.len()].copy()
+                } else {
+                    let dot_p = ".{pshort}."
+                    if let dp = v.find(dot_p) {
+                        matched_enum = true
+                        vname = v[dp + dot_p.len()..v.len()].copy()
+                    }
+                }
+                if not matched_enum {
+                    let first_v = if ed.variants.len() > 0 { ed.variants[0].copy() } else { String("...") }
+                    return "`@{u.attr.name}`'s `{p.name}` is a `{pshort}`, so it takes one of its variants, such as `{pshort}.{first_v}`"
+                }
+                var has_var = false
+                for vi in 0usize..ed.variants.len() {
+                    if ed.variants[vi] == vname { has_var = true; break }
+                }
+                if not has_var {
+                    return "`{pshort}` has no variant `{vname}`"
+                }
+            }
+        }
+    }
+    return String()
+}
+
+// The name a sealed build keeps a runner under: its text, the trusted modules in it, and std's.
+fn sealed_runner_key(seal: Seal, mods: List<String>, self_exe: String, src: String) -> (bool, String) {
+    var h: u64 = 14695981039346656037u64
+    h = attr_fnv64_bytes(h, String("sealed_v1"))
+    h = attr_fnv64_bytes(h, self_exe)
+    h = attr_fnv64_bytes(h, default_compiler_sig())
+    h = attr_fnv64_bytes(h, seal.std_dir.copy())
+    h = attr_fnv64_bytes(h, src)
+    for mi in 0usize..mods.len() {
+        if let file = seal.files.find(mods[mi].copy()) {
+            match read_text(file.copy()) {
+                ok(some(txt)) => {
+                    h = attr_fnv64_bytes(h, mods[mi].copy())
+                    h = attr_fnv64_bytes(h, file.copy())
+                    h = attr_fnv64_bytes(h, txt)
+                },
+                _ => return (false, String()),
+            }
+        }
+    }
+    return (true, attr_hex64(h))
+}
+
+pub fn expand_attributes(pool: AstPool, file_path: String, base_dir: String, seal: Seal) -> (List<String>, List<String>, List<Diag>) {
+    let prof = (variable("CALXC_PROFILE") ?? String()) == "1"
+    let t0 = if prof { unsafe { Instant.now() } } else { unsafe { Instant.now() } }
+    var gen_mods: List<String> = []
+    var gen_codes: List<String> = []
+    var diags: List<Diag> = []
+
+    let target_wasm = cli_is_target_wasm()
+
+    // 1. Discover all active `@attribute` functions in the loaded AST (zero-copy fast skip when attrs is empty!)
+    var attr_by_mod_fn = Map<String, usize>()
+    var attr_unqual = Map<String, usize>()
+    for fi in 0usize..pool.fns.len() {
+        let fd = __calxc_borrow_fn(pool.fns, fi)
+        if fd.attrs.len() == 0 or not fd.owner_type.is_empty() { continue }
+        var is_attr_def = false
+        for ai in 0usize..fd.attrs.len() {
+            if fd.attrs[ai].name == "attribute" { is_attr_def = true; break }
+        }
+        if is_attr_def {
+            if fn_excluded_by_target(fd.attrs, target_wasm) { continue }
+            attr_by_mod_fn.insert("{fd.mod_name}::{fd.name}", fi)
+            attr_unqual.insert(fd.name.copy(), fi)
+        }
+    }
+    let t1 = if prof { unsafe { Instant.now() } } else { t0 }
+    if attr_by_mod_fn.len() == 0 {
+        return (gen_mods, gen_codes, diags)
+    }
+    let rmod_a = pool.module_name.copy()
+    var active_mods = Set<String>()
+    var last_am = String()
+    for si in 0usize..pool.structs.len() {
+        let sd = __calxc_borrow_struct(pool.structs, si)
+        if sd.attrs.len() > 0 {
+            let am = if sd.mod_name.is_empty() { __calxc_borrow_str_val(rmod_a) } else { __calxc_borrow_str_val(sd.mod_name) }
+            if am != last_am {
+                last_am = am.copy()
+                if not active_mods.contains(am) { active_mods.insert(am.copy()) }
+            }
+        }
+    }
+    for ei in 0usize..pool.enums.len() {
+        let ed = __calxc_borrow_enum(pool.enums, ei)
+        if ed.attrs.len() > 0 {
+            let am = if ed.mod_name.is_empty() { __calxc_borrow_str_val(rmod_a) } else { __calxc_borrow_str_val(ed.mod_name) }
+            if am != last_am {
+                last_am = am.copy()
+                if not active_mods.contains(am) { active_mods.insert(am.copy()) }
+            }
+        }
+    }
+    for fi in 0usize..pool.fns.len() {
+        let fd = __calxc_borrow_fn(pool.fns, fi)
+        if fd.attrs.len() > 0 {
+            let am = if fd.mod_name.is_empty() { __calxc_borrow_str_val(rmod_a) } else { __calxc_borrow_str_val(fd.mod_name) }
+            if am != last_am {
+                last_am = am.copy()
+                if not active_mods.contains(am) { active_mods.insert(am.copy()) }
+            }
+        }
+    }
+    let lut = build_attr_lookup(pool, active_mods)
+    let t2 = if prof { unsafe { Instant.now() } } else { t0 }
+
+    // 2. Collect all attribute uses on structs, enums, and active functions in O(1) per attribute!
+    var uses: List<PendingUse> = []
+    for si in 0usize..pool.structs.len() {
+        let sd = __calxc_borrow_struct(pool.structs, si)
+        if sd.attrs.len() == 0 { continue }
+        if fn_excluded_by_target(sd.attrs, target_wasm) and resolve_attr_use_fn(lut, __calxc_borrow_str_val(sd.mod_name), String("target"), attr_by_mod_fn, attr_unqual) < 0 {
+            continue
+        }
+        for ai in 0usize..sd.attrs.len() {
+            let an = __calxc_borrow_str_val(sd.attrs[ai].name)
+            if an == "attribute" { continue }
+            let fidx = resolve_attr_use_fn(lut, __calxc_borrow_str_val(sd.mod_name), an, attr_by_mod_fn, attr_unqual)
+            if fidx >= 0 {
+                uses.push(PendingUse { decl_kind: 0, decl_idx: si, mod_name: sd.mod_name.copy(), line: sd.line, attr: sd.attrs[ai].copy(), fn_idx: usize.wrap(fidx) })
+            }
+        }
+    }
+    for ei in 0usize..pool.enums.len() {
+        let ed = __calxc_borrow_enum(pool.enums, ei)
+        if ed.attrs.len() == 0 { continue }
+        if fn_excluded_by_target(ed.attrs, target_wasm) and resolve_attr_use_fn(lut, __calxc_borrow_str_val(ed.mod_name), String("target"), attr_by_mod_fn, attr_unqual) < 0 {
+            continue
+        }
+        for ai in 0usize..ed.attrs.len() {
+            let an = __calxc_borrow_str_val(ed.attrs[ai].name)
+            if an == "attribute" { continue }
+            let fidx = resolve_attr_use_fn(lut, __calxc_borrow_str_val(ed.mod_name), an, attr_by_mod_fn, attr_unqual)
+            if fidx >= 0 {
+                uses.push(PendingUse { decl_kind: 1, decl_idx: ei, mod_name: ed.mod_name.copy(), line: ed.line, attr: ed.attrs[ai].copy(), fn_idx: usize.wrap(fidx) })
+            }
+        }
+    }
+    for fi in 0usize..pool.fns.len() {
+        let fd = __calxc_borrow_fn(pool.fns, fi)
+        if fd.attrs.len() == 0 { continue }
+        if fn_excluded_by_target(fd.attrs, target_wasm) and resolve_attr_use_fn(lut, __calxc_borrow_str_val(fd.mod_name), String("target"), attr_by_mod_fn, attr_unqual) < 0 {
+            continue
+        }
+        for ai in 0usize..fd.attrs.len() {
+            let an = __calxc_borrow_str_val(fd.attrs[ai].name)
+            if an == "attribute" { continue }
+            let fidx = resolve_attr_use_fn(lut, __calxc_borrow_str_val(fd.mod_name), an, attr_by_mod_fn, attr_unqual)
+            if fidx >= 0 {
+                uses.push(PendingUse { decl_kind: 2, decl_idx: fi, mod_name: fd.mod_name.copy(), line: fd.line, attr: fd.attrs[ai].copy(), fn_idx: usize.wrap(fidx) })
+            }
+        }
+    }
+    let t3 = if prof { unsafe { Instant.now() } } else { t0 }
+    if uses.len() == 0 {
+        if prof {
+            eprintln("  [prof:attr] defs={attr_by_mod_fn.len()} uses=0 scan={t1.secs_since(t0)*1000.0:.1}ms lut={t2.secs_since(t1)*1000.0:.1}ms collect={t3.secs_since(t2)*1000.0:.1}ms")
+        }
+        return (gen_mods, gen_codes, diags)
+    }
+
+    // 2b. Fast-path native expansion for `std.json.{json, json_enum}` (0 subprocess, 0 `std.json` compile in runner!)
+    var is_native_use: List<bool> = []
+    var native_codes: List<List<String>> = []
+    var runner_use_idxs: List<usize> = []
+    for ui in 0usize..uses.len() {
+        let u = uses[ui].copy()
+        let afd = __calxc_borrow_fn(pool.fns, u.fn_idx)
+        // Validate declaration kind against attribute's first parameter before compiling runner
+        if afd.params.len() > 0 {
+            let p0 = attr_short_name(trim_s(afd.params[0].type_name.copy()))
+            if p0 == "StructDecl" and u.decl_kind != 0 {
+                let dline = find_attr_line_a(file_path.copy(), base_dir.copy(), u.mod_name.copy(), u.line, u.attr.name.copy())
+                diags.push(Diag { file: file_path.copy(), line: dline, col: 1, msg: "`@{u.attr.name}` is for a struct, since its first parameter is a `StructDecl`" })
+                is_native_use.push(true)
+                native_codes.push([])
+                continue
+            }
+            if p0 == "EnumDecl" and u.decl_kind != 1 {
+                let dline = find_attr_line_a(file_path.copy(), base_dir.copy(), u.mod_name.copy(), u.line, u.attr.name.copy())
+                diags.push(Diag { file: file_path.copy(), line: dline, col: 1, msg: "`@{u.attr.name}` is for an enum, since its first parameter is an `EnumDecl`" })
+                is_native_use.push(true)
+                native_codes.push([])
+                continue
+            }
+            if p0 == "FnDecl" and u.decl_kind != 2 {
+                let dline = find_attr_line_a(file_path.copy(), base_dir.copy(), u.mod_name.copy(), u.line, u.attr.name.copy())
+                diags.push(Diag { file: file_path.copy(), line: dline, col: 1, msg: "`@{u.attr.name}` is for a function, since its first parameter is a `FnDecl`" })
+                is_native_use.push(true)
+                native_codes.push([])
+                continue
+            }
+            var aerr = validate_attr_use_args(pool, lut, afd, u)
+            for ai in 0usize..u.attr.args.len() {
+                if seal.on and aerr.is_empty() and not trim_s(u.attr.args[ai].copy()).is_empty() and not is_literal_arg(u.attr.args[ai].copy()) {
+                    aerr = "`@{u.attr.name}` takes literals, so a `--sealed` build doesn't take `{u.attr.args[ai]}`"
+                }
+            }
+            if not aerr.is_empty() {
+                let dline = find_attr_line_a(file_path.copy(), base_dir.copy(), u.mod_name.copy(), u.line, u.attr.name.copy())
+                diags.push(Diag { file: file_path.copy(), line: dline, col: 1, msg: aerr })
+                is_native_use.push(true)
+                native_codes.push([])
+                continue
+            }
+        }
+        if afd.mod_name == "std.json" and u.attr.args.len() == 0 and ((afd.name == "json" and u.decl_kind == 0) or (afd.name == "json_enum" and u.decl_kind == 1)) {
+            let (nc, nerr) = if afd.name == "json" {
+                expand_native_json_struct(pool, lut, __calxc_borrow_struct(pool.structs, u.decl_idx))
+            } else {
+                expand_native_json_enum(__calxc_borrow_enum(pool.enums, u.decl_idx))
+            }
+            if not nerr.is_empty() {
+                let nline = find_attr_line_a(file_path.copy(), base_dir.copy(), u.mod_name.copy(), u.line, u.attr.name.copy())
+                diags.push(Diag { file: file_path.copy(), line: nline, col: 1, msg: nerr })
+                is_native_use.push(true)
+                native_codes.push([])
+            } else {
+                is_native_use.push(true)
+                native_codes.push(nc)
+            }
+        } else {
+            is_native_use.push(false)
+            native_codes.push([])
+            runner_use_idxs.push(ui)
+        }
+    }
+
+    var t4 = t3
+    var t4b = t3
+    var t5 = t3
+    var runner_codes: List<List<String>> = []
+    var use_gen_start: List<usize> = []
+    var use_gen_end: List<usize> = []
+    var req_uidxs: List<usize> = []
+    var req_names: List<String> = []
+    var req_msgs: List<String> = []
+
+    if runner_use_idxs.len() > 0 {
+    // 3. Generate a batched native runner `.calx` file ONLY for non-native uses
+    var used_attr_mods = Set<String>()
+    var used_decl_mods = Set<String>()
+    var needed_types = Set<String>()
+    var needed_arg_texts = List<String>()
+    var src = String()
+    src.reserve(runner_use_idxs.len() * 192 + 4096)
+    src.push_str("import std.meta.\{TypeKind, TypeRef, AttributeUse, Field, StructDecl, Variant, EnumDecl, Decl, Mode, Param, FnDecl, Generated, answer, refuse\}\n")
+    var seen_imp = Set<String>()
+    var seen_mod_items = Set<String>()
+    var has_local_import = false
+    var wasm_mod_remap = Map<String, String>()
+    var tmp_mod_files: List<String> = []
+    if target_wasm and not seal.on {
+        let fh = hash_path_hex(file_path.copy())
+        for ri in 0usize..runner_use_idxs.len() {
+            let ui = runner_use_idxs[ri]
+            let afd = pool.fns[uses[ui].fn_idx].copy()
+            if not afd.mod_name.is_empty() and not afd.mod_name.starts_with("std.") and afd.mod_name != "std" and fn_has_target_val(afd.attrs, "wasm32") {
+                if not wasm_mod_remap.contains(afd.mod_name) {
+                    let mod_rel = afd.mod_name.replace(".", "/")
+                    let cand1 = path.join(base_dir.copy(), "{mod_rel}.calx")
+                    if is_file(cand1.copy()) {
+                        if let ok(some(orig_txt)) = read_text(cand1.copy()) {
+                            let tmp_m = "__calxc_wtgt_{fh}_{tmp_mod_files.len()}"
+                            let tmp_p = path.join(base_dir.copy(), "{tmp_m}.calx")
+                            var swapped = swap_target_attrs_for_wasm(orig_txt)
+                            swapped = swapped.replace("module {afd.mod_name}", "module {tmp_m}")
+                            if let ok = write(tmp_p.copy(), swapped.to_bytes()) {
+                                wasm_mod_remap.insert(afd.mod_name.copy(), tmp_m)
+                                tmp_mod_files.push(tmp_p)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for ri in 0usize..runner_use_idxs.len() {
+        let ui = runner_use_idxs[ri]
+        let afd = __calxc_borrow_fn(pool.fns, uses[ui].fn_idx)
+        if not afd.mod_name.is_empty() {
+            if not used_attr_mods.contains(afd.mod_name) {
+                used_attr_mods.insert(afd.mod_name.copy())
+            }
+            if not afd.mod_name.starts_with("std.") and afd.mod_name != "std" {
+                has_local_import = true
+            }
+            let eff_mod = if let rm = wasm_mod_remap.find(afd.mod_name.copy()) { rm.copy() } else { afd.mod_name.copy() }
+            let imp_line = "import {eff_mod}.\{ {afd.name} as __attr_fn_{uses[ui].fn_idx} \}"
+            if not seen_imp.contains(imp_line) {
+                seen_imp.insert(imp_line.copy())
+                src.push_str(imp_line)
+                src.push('\n')
+            }
+        }
+        if not used_decl_mods.contains(uses[ui].mod_name) {
+            used_decl_mods.insert(uses[ui].mod_name.copy())
+        }
+        for ai in 0usize..uses[ui].attr.args.len() {
+            needed_arg_texts.push(uses[ui].attr.args[ai].copy())
+        }
+        for pi in 0usize..afd.params.len() {
+            var ptn = trim_s(afd.params[pi].type_name.copy())
+            if ptn.ends_with("?") and ptn.len() > 1 {
+                ptn = ptn[0..ptn.len() - 1].copy()
+            }
+            let pshort = attr_short_name(ptn.copy())
+            if pshort != "StructDecl" and pshort != "EnumDecl" and pshort != "FnDecl" and pshort != "Decl" and pshort != "String" and pshort != "str" and pshort != "bool" and pshort != "i32" and pshort != "i64" and pshort != "u32" and pshort != "u64" and pshort != "usize" and not pshort.is_empty() {
+                needed_types.insert(pshort)
+            }
+            for ci in 0usize..ptn.len() {
+                if ptn.byte_at(ci) == b'.' {
+                    let qual = ptn[0..ci].copy()
+                    if not qual.is_empty() { needed_types.insert(qual) }
+                    break
+                }
+            }
+        }
+    }
+    var run_mods: List<String> = []
+    if seal.on {
+        var bad = String()
+        run_mods = seal_closure(pool, seal, used_attr_mods, mut bad)
+        if not bad.is_empty() {
+            let u0 = uses[runner_use_idxs[0]].copy()
+            diags.push(Diag { file: file_path.copy(), line: u0.line, col: 1, msg: "`@{u0.attr.name}` can't run in a `--sealed` build: the attributes need the module `{bad}`, whose package's folder isn't named with `--trust-package`" })
+        }
+        if diags.len() > 0 { return ([], [], diags) }
+    }
+    let (need_doc, uses_print) = attr_mods_scan_flags(pool, used_attr_mods)
+    // Pre-collect all identifiers referenced in attribute arg expressions (outside strings) into an O(1) Set!
+    var arg_idents = Set<String>()
+    for ai in 0usize..needed_arg_texts.len() {
+        let s = __calxc_borrow_str_val(needed_arg_texts[ai])
+        let slen = s.len()
+        var idx: usize = 0
+        while idx < slen {
+            let b = s.byte_at(idx)
+            if b == b'"' {
+                idx += 1
+                while idx < slen {
+                    let c = s.byte_at(idx)
+                    if c == b'\\' and idx + 1 < slen { idx += 2; continue }
+                    idx += 1
+                    if c == b'"' { break }
+                }
+                continue
+            }
+            if b == b'r' and idx + 1 < slen and (s.byte_at(idx + 1) == b'"' or s.byte_at(idx + 1) == b'#') {
+                var j = idx + 1
+                var hashes: usize = 0
+                while j < slen and s.byte_at(j) == b'#' { hashes += 1; j += 1 }
+                if j < slen and s.byte_at(j) == b'"' {
+                    j += 1
+                    while j < slen {
+                        if s.byte_at(j) == b'"' {
+                            var ok_end = true
+                            for h in 0usize..hashes {
+                                if j + 1 + h >= slen or s.byte_at(j + 1 + h) != b'#' { ok_end = false; break }
+                            }
+                            if ok_end { j = j + 1 + hashes; break }
+                        }
+                        j += 1
+                    }
+                    idx = j
+                    continue
+                }
+            }
+            if b == b'\'' {
+                idx += 1
+                while idx < slen {
+                    let c = s.byte_at(idx)
+                    if c == b'\\' and idx + 1 < slen { idx += 2; continue }
+                    idx += 1
+                    if c == b'\'' { break }
+                }
+                continue
+            }
+            if (b >= b'a' and b <= b'z') or (b >= b'A' and b <= b'Z') or b == b'_' {
+                let st = idx
+                idx += 1
+                while idx < slen and is_ident_byte(s.byte_at(idx)) { idx += 1 }
+                let id_s = s[st..idx].copy()
+                if not arg_idents.contains(id_s) { arg_idents.insert(id_s) }
+                continue
+            }
+            idx += 1
+        }
+    }
+    for ii in 0usize..pool.imports.len() {
+        if pool.imports[ii].path.len() == 0 { continue }
+        let from_attr_mod = used_attr_mods.contains(pool.imports[ii].mod_path)
+        let from_decl_mod = used_decl_mods.contains(pool.imports[ii].mod_path)
+        if not from_attr_mod and not from_decl_mod { continue }
+        let imp = pool.imports[ii].copy()
+        if imp.path.len() >= 2 and imp.path[0] == "std" and imp.path[1] == "meta" { continue }
+        let mstem = imp.path[imp.path.len() - 1].copy()
+        var mdot = String()
+        for pi in 0usize..imp.path.len() {
+            if pi > 0 { mdot.push('.') }
+            mdot.push_str(imp.path[pi])
+        }
+        var keep = false
+        if needed_types.contains(mstem) or (not imp.alias.is_empty() and needed_types.contains(imp.alias)) {
+            keep = true
+        }
+        if not keep {
+            for k in 0usize..imp.items.len() {
+                let it = imp.items[k].copy()
+                let loc = if k < imp.item_aliases.len() and not imp.item_aliases[k].is_empty() { imp.item_aliases[k].copy() } else { it.copy() }
+                if needed_types.contains(it) or needed_types.contains(loc) or (from_decl_mod and arg_idents.contains(loc)) {
+                    keep = true
+                    break
+                }
+            }
+        }
+        if not keep and from_decl_mod and imp.items.len() == 0 {
+            let mkey = if not imp.alias.is_empty() { imp.alias.copy() } else { mstem.copy() }
+            if arg_idents.contains(mkey) { keep = true }
+        }
+        if not keep { continue }
+        if imp.path[0] != "std" { has_local_import = true }
+        if imp.items.len() > 0 {
+            var new_items: List<String> = []
+            for k in 0usize..imp.items.len() {
+                let it = imp.items[k].copy()
+                let loc = if k < imp.item_aliases.len() and not imp.item_aliases[k].is_empty() { imp.item_aliases[k].copy() } else { it.copy() }
+                let mik = "{mdot}::{it}::{loc}"
+                if not seen_mod_items.contains(mik) {
+                    seen_mod_items.insert(mik)
+                    if loc != it { new_items.push("{it} as {loc}") } else { new_items.push(it) }
+                }
+            }
+            if new_items.len() > 0 {
+                src.push_str("import {mdot}.\{")
+                for k in 0usize..new_items.len() {
+                    if k > 0 { src.push_str(", ") }
+                    src.push_str(new_items[k])
+                }
+                src.push_str("\}\n")
+            }
+        } else {
+            let line = format_import(imp)
+            if not line.is_empty() and not seen_imp.contains(line) {
+                seen_imp.insert(line.copy())
+                src.push_str(line)
+                src.push('\n')
+            }
+        }
+    }
+    let use_compact = runner_use_idxs.len() >= 16
+    let buf_output = use_compact and not uses_print and runner_use_idxs.len() >= 32
+    var has_fn_use = false
+    if use_compact {
+        src.push_str("import std.text.utf8.\{decode_lossy\}\n")
+        for ri in 0usize..runner_use_idxs.len() {
+            if uses[runner_use_idxs[ri]].decl_kind == 2 { has_fn_use = true; break }
+        }
+    }
+    if not use_compact or has_fn_use {
+        src.push_str("fn __tr(kind: TypeKind, text: String, name: String, len: String, args: List<TypeRef>) -> TypeRef \{\n")
+        src.push_str("    return TypeRef \{ kind: kind, text: text, name: name, args: args, len: len \}\n")
+        src.push_str("\}\n")
+        src.push_str("fn __tn(s: str) -> TypeRef \{\n")
+        src.push_str("    let st = String(s)\n")
+        src.push_str("    return TypeRef \{ kind: TypeKind.Named, text: st.copy(), name: st, args: List<TypeRef>(), len: String() \}\n")
+        src.push_str("\}\n")
+        src.push_str("fn __to(t: TypeRef) -> TypeRef \{\n")
+        src.push_str("    let tx = \"\{t.text\}?\"\n")
+        src.push_str("    return TypeRef \{ kind: TypeKind.Optional, text: tx, name: String(), args: [t], len: String() \}\n")
+        src.push_str("\}\n")
+        src.push_str("fn __tl(t: TypeRef) -> TypeRef \{\n")
+        src.push_str("    let tx = \"List<\{t.text\}>\"\n")
+        src.push_str("    return TypeRef \{ kind: TypeKind.Named, text: tx, name: String(\"List\"), args: [t], len: String() \}\n")
+        src.push_str("\}\n")
+    }
+    var compact_blob = String()
+    if use_compact {
+        emit_compact_decoder(mut src)
+        compact_blob.reserve(runner_use_idxs.len() * 96 + 512)
+        // Data-driven dispatch: collapse identical `(fn, decl_kind, fixed_args)` call sites into ~5-10 match arms!
+        // Struct/enum metadata + String/bool literal args stream from an external `.dat` file so `runner.calx` is ~4 KB
+        // and stays bit-for-bit identical across edits to non-macro files (100% warm runner cache hit!).
+        var op_map = Map<String, usize>()
+        var op_arms: List<String> = []
+        for ri in 0usize..runner_use_idxs.len() {
+            let ui = runner_use_idxs[ri]
+            let u = uses[ui].copy()
+            let afd = __calxc_borrow_fn(pool.fns, u.fn_idx)
+            let takes_decl = afd.params.len() > 0 and (afd.params[0].type_name == "Decl" or afd.params[0].type_name.ends_with(".Decl"))
+            let can_fail = afd.ret_type.contains("!")
+            let rt_t = if can_fail { trim_s(afd.ret_type.copy()) } else { String() }
+            let rt_fast = can_fail and (rt_t == "Generated ! String" or rt_t == "std.meta.Generated ! String")
+            var op_key = "{u.fn_idx}|{u.decl_kind}|{if takes_decl { 1 } else { 0 }}|{if can_fail { 1 } else { 0 }}|{if rt_fast { 1 } else { 0 }}"
+            if u.decl_kind == 2 { op_key.push_str("|fn:{u.decl_idx}") }
+            var arg_modes: List<i32> = [] // 0=fixed, 1=str_data, 2=bool_data
+            var arg_svals: List<String> = []
+            for ai in 0usize..u.attr.args.len() {
+                var mode: i32 = 0
+                var sval = String()
+                if u.decl_kind != 2 and ai + 1 < afd.params.len() {
+                    let pt = trim_s(afd.params[ai + 1].type_name.copy())
+                    if pt == "String" {
+                        let (is_ps, dec_s) = attr_decode_plain_str_arg(u.attr.args[ai].copy())
+                        if is_ps { mode = 1; sval = dec_s }
+                    } else if pt == "bool" {
+                        let ts = trim_s(u.attr.args[ai].copy())
+                        if ts == "true" or ts == "false" { mode = 2; sval = ts }
+                    }
+                }
+                arg_modes.push(mode)
+                arg_svals.push(sval)
+                if mode == 1 { op_key.push_str("|S") }
+                else if mode == 2 { op_key.push_str("|B") }
+                else { op_key.push_str("|F:{u.attr.args[ai]}") }
+            }
+            var op_id: usize = 0
+            if let existing = op_map.get(op_key) {
+                op_id = existing
+            } else {
+                op_id = op_arms.len()
+                op_map.insert(op_key, op_id)
+                var arm = String()
+                var d_var = String("__d")
+                if u.decl_kind == 0 {
+                    arm.push_str("let __d = __rsd(__D, mut __p); ")
+                } else if u.decl_kind == 1 {
+                    arm.push_str("let __d = __red(__D, mut __p); ")
+                } else {
+                    d_var = emit_fn_decl(pool, lut, __calxc_borrow_fn(pool.fns, u.decl_idx))
+                }
+                if takes_decl {
+                    d_var = if u.decl_kind == 0 { "Decl.Struct({d_var})" }
+                        else if u.decl_kind == 1 { "Decl.Enum({d_var})" }
+                        else { "Decl.Fn({d_var})" }
+                }
+                var call_args = d_var
+                for ai in 0usize..u.attr.args.len() {
+                    if arg_modes[ai] == 1 {
+                        arm.push_str("let __a{ai} = __rs(__D, mut __p); ")
+                        call_args.push_str(", __a{ai}")
+                    } else if arg_modes[ai] == 2 {
+                        arm.push_str("let __a{ai} = __rb(__D, mut __p); ")
+                        call_args.push_str(", __a{ai}")
+                    } else {
+                        call_args.push_str(", {u.attr.args[ai]}")
+                    }
+                }
+                let call_name = if not afd.mod_name.is_empty() { "__attr_fn_{u.fn_idx}" } else { afd.name.copy() }
+                if buf_output {
+                    if can_fail {
+                        if rt_fast {
+                            arm.push_str("__emit_to(mut __out, {call_name}({call_args}))")
+                        } else {
+                            arm.push_str("match {call_name}({call_args}) \{ ok(g) => __ans_to(mut __out, g), err(e) => __ref_to(mut __out, e) \}")
+                        }
+                    } else {
+                        arm.push_str("__ans_to(mut __out, {call_name}({call_args}))")
+                    }
+                } else {
+                    if can_fail {
+                        if rt_fast {
+                            arm.push_str("__emit({call_name}({call_args}))")
+                        } else {
+                            arm.push_str("match {call_name}({call_args}) \{ ok(g) => __ans(g), err(e) => refuse(e) \}")
+                        }
+                    } else {
+                        arm.push_str("__ans({call_name}({call_args}))")
+                    }
+                }
+                op_arms.push(arm)
+            }
+            enc_n(mut compact_blob, op_id)
+            if u.decl_kind == 0 {
+                enc_struct_decl(mut compact_blob, pool, lut, __calxc_borrow_struct(pool.structs, u.decl_idx), need_doc)
+            } else if u.decl_kind == 1 {
+                enc_enum_decl(mut compact_blob, pool, lut, __calxc_borrow_enum(pool.enums, u.decl_idx), need_doc)
+            }
+            for ai in 0usize..arg_modes.len() {
+                if arg_modes[ai] == 1 {
+                    enc_s(mut compact_blob, arg_svals[ai])
+                } else if arg_modes[ai] == 2 {
+                    compact_blob.push(if arg_svals[ai] == "true" { '1' } else { '0' })
+                }
+            }
+        }
+        src.push_str("fn main() \{\n")
+        src.push_str("    let __D = __load_dat()\n")
+        src.push_str("    var __p: usize = 0\n")
+        src.push_str("    let __n = __D.len()\n")
+        if buf_output {
+            src.push_str("    var __out = String()\n")
+            src.push_str("    __out.reserve(65536)\n")
+        }
+        src.push_str("    while __p < __n \{\n")
+        src.push_str("        let __op = i64.wrap(__ru(__D, mut __p))\n")
+        src.push_str("        match __op \{\n")
+        for oi in 0usize..op_arms.len() {
+            src.push_str("            {oi} => \{ {op_arms[oi]} \},\n")
+        }
+        src.push_str("            _ => \{\},\n")
+        src.push_str("        \}\n")
+        src.push_str("    \}\n")
+        if buf_output {
+            src.push_str("    if not __out.is_empty() \{ print(__out) \}\n")
+        }
+        src.push_str("\}\n")
+    } else {
+        src.push_str("fn __au(n: str, a: List<String>) -> AttributeUse \{ return AttributeUse \{ name: String(n), args: a \} \}\n")
+        src.push_str("fn __au0(n: str) -> AttributeUse \{ return AttributeUse \{ name: String(n), args: List<String>() \} \}\n")
+        src.push_str("fn __f(n: str, ty: TypeRef, p: bool) -> Field \{\n")
+        src.push_str("    return Field \{ name: String(n), ty: ty, is_pub: p, default: String(), attributes: List<AttributeUse>(), doc: String() \}\n")
+        src.push_str("\}\n")
+        src.push_str("fn __fd(n: str, ty: TypeRef, p: bool, d: str) -> Field \{\n")
+        src.push_str("    return Field \{ name: String(n), ty: ty, is_pub: p, default: String(d), attributes: List<AttributeUse>(), doc: String() \}\n")
+        src.push_str("\}\n")
+        src.push_str("fn __fa(n: str, ty: TypeRef, p: bool, a: List<AttributeUse>) -> Field \{\n")
+        src.push_str("    return Field \{ name: String(n), ty: ty, is_pub: p, default: String(), attributes: a, doc: String() \}\n")
+        src.push_str("\}\n")
+        src.push_str("fn __sd(n: str, p: bool, fs: List<Field>) -> StructDecl \{\n")
+        src.push_str("    return StructDecl \{ name: String(n), is_pub: p, generics: List<String>(), lengths: List<String>(), fields: fs, doc: String() \}\n")
+        src.push_str("\}\n")
+        src.push_str("fn __v(n: str) -> Variant \{\n")
+        src.push_str("    return Variant \{ name: String(n), payload: List<TypeRef>(), fields: List<Field>(), value: String(), doc: String() \}\n")
+        src.push_str("\}\n")
+        src.push_str("fn __vp(n: str, ps: List<TypeRef>) -> Variant \{\n")
+        src.push_str("    return Variant \{ name: String(n), payload: ps, fields: List<Field>(), value: String(), doc: String() \}\n")
+        src.push_str("\}\n")
+        src.push_str("fn __ed(n: str, p: bool, vs: List<Variant>) -> EnumDecl \{\n")
+        src.push_str("    return EnumDecl \{ name: String(n), is_pub: p, generics: List<String>(), lengths: List<String>(), variants: vs, repr: String(), doc: String() \}\n")
+        src.push_str("\}\n")
+        let batch_sz: usize = 12
+        let n_batches = (runner_use_idxs.len() + batch_sz - 1) / batch_sz
+        for bi in 0usize..n_batches {
+            src.push_str("fn __ab_{bi}() \{\n")
+            let lo = bi * batch_sz
+            var hi = lo + batch_sz
+            if hi > runner_use_idxs.len() { hi = runner_use_idxs.len() }
+            for ri in lo..hi {
+                let ui = runner_use_idxs[ri]
+                let u = uses[ui].copy()
+                let afd = __calxc_borrow_fn(pool.fns, u.fn_idx)
+                let takes_decl = afd.params.len() > 0 and (afd.params[0].type_name == "Decl" or afd.params[0].type_name.ends_with(".Decl"))
+                let can_fail = afd.ret_type.contains("!")
+                var d_expr = if u.decl_kind == 0 {
+                    emit_struct_decl(pool, lut, __calxc_borrow_struct(pool.structs, u.decl_idx))
+                } else if u.decl_kind == 1 {
+                    emit_enum_decl(pool, lut, __calxc_borrow_enum(pool.enums, u.decl_idx))
+                } else {
+                    emit_fn_decl(pool, lut, __calxc_borrow_fn(pool.fns, u.decl_idx))
+                }
+                if takes_decl {
+                    d_expr = if u.decl_kind == 0 { "Decl.Struct({d_expr})" }
+                        else if u.decl_kind == 1 { "Decl.Enum({d_expr})" }
+                        else { "Decl.Fn({d_expr})" }
+                }
+                var call_args = d_expr
+                for ai in 0usize..u.attr.args.len() {
+                    call_args.push_str(", {u.attr.args[ai]}")
+                }
+                let call_name = if not afd.mod_name.is_empty() { "__attr_fn_{u.fn_idx}" } else { afd.name.copy() }
+                if can_fail {
+                    src.push_str("    match {call_name}({call_args}) \{\n")
+                    src.push_str("        ok(g) => answer(g),\n")
+                    src.push_str("        err(e) => refuse(e),\n")
+                    src.push_str("    \}\n")
+                } else {
+                    src.push_str("    answer({call_name}({call_args}))\n")
+                }
+            }
+            src.push_str("\}\n")
+        }
+        src.push_str("fn main() \{\n")
+        for bi in 0usize..n_batches {
+            src.push_str("    __ab_{bi}()\n")
+        }
+        src.push_str("\}\n")
+    }
+
+    // Filename MUST end with `__calxc_attr_run.calx` so lower.calx skips recursive attribute expansion.
+    let self_exe = if seal.on { real_exe() } else { this_exe() }
+    let is_win = os() == "windows"
+    let exe_ext = if is_win { ".exe" } else { "" }
+    let t_uid = unsafe { Instant.now() }
+    let uid_ns = t_uid.nanos_since(t0)
+    let unix_ms = unsafe { cx_clock_unix_ms() }
+    var rnd_bytes: List<u8> = [0u8; 8]
+    unsafe { cx_crypto_random(rnd_bytes.as_mut_ptr(), 8) }
+    let cli_sig = args().join("|")
+    var ph_acc = attr_fnv64_bytes(14695981039346656037u64, "{file_path}|{cli_sig}|{uid_ns}|{unix_ms}|{src.len()}|{compact_blob.len()}")
+    for ri in 0usize..8 {
+        ph_acc = (ph_acc ^ u64(rnd_bytes[ri])) * 1099511628211u64
+    }
+    let phash = attr_hex64(ph_acc)
+    let runner_fname = "calxc_{phash}___calxc_attr_run.calx"
+    let runner_exe_fname = "calxc_{phash}___calxc_attr_run{exe_ext}"
+    var cached_exe = String()
+    var cache_hit = false
+    if (attr_cache_enabled() or (seal.on and cache_allowed())) and tmp_mod_files.len() == 0 {
+        let cdir = attr_cache_dir()
+        if not cdir.is_empty() {
+            let (cok, ckey) = if seal.on { sealed_runner_key(seal, run_mods, self_exe.copy(), src) } else { attr_compute_runner_cache_key(pool, self_exe.copy(), base_dir.copy(), target_wasm, used_attr_mods, src) }
+            if cok {
+                let cand_exe = path.join(cdir.copy(), "ar_{ckey}{exe_ext}")
+                if is_file(cand_exe.copy()) {
+                    cached_exe = cand_exe
+                    cache_hit = true
+                } else {
+                    match make_dir_all(cdir) {
+                        ok => { cached_exe = cand_exe },
+                        err(_) => {},
+                    }
+                }
+            }
+        }
+    }
+
+    var runner_path = String()
+    var runner_exe = String()
+    var cleanup_dir = String()
+    var cleanup_exe = false
+    if not cache_hit {
+        var wrote_ok = false
+        var write_err_msg = String()
+        // A sealed build's is never in the program's folder, whose files the system or calxc could take
+        // for its own.
+        if has_local_import and not seal.on {
+            let cand = path.join(base_dir.copy(), runner_fname.copy())
+            match write_text(cand.copy(), src) {
+                ok => {
+                    runner_path = cand
+                    runner_exe = path.join(base_dir.copy(), runner_exe_fname.copy())
+                    cleanup_exe = true
+                    wrote_ok = true
+                },
+                err(e) => { write_err_msg = "{e}" },
+            }
+        }
+        if not wrote_ok {
+            match temp_dir() {
+                ok(td) => {
+                    let cand = path.join(td.copy(), runner_fname.copy())
+                    if seal.on {
+                        var list = String()
+                        for ti in 0usize..seal.trusted_mods.len() {
+                            if let mf = seal.files.find(seal.trusted_mods[ti].copy()) { list.push_str("{seal.trusted_mods[ti]}\t{mf}\n") }
+                        }
+                        match write_text("{cand}.mods", list) { ok => {}, err(_) => {} }
+                    }
+                    match write_text(cand.copy(), src) {
+                        ok => {
+                            runner_path = cand
+                            runner_exe = path.join(td.copy(), runner_exe_fname.copy())
+                            cleanup_dir = td
+                            wrote_ok = true
+                        },
+                        err(e) => {
+                            match remove_dir_all(td) { ok => {}, err(_) => {} }
+                            write_err_msg = "{e}"
+                        },
+                    }
+                },
+                err(e) => {
+                    if not has_local_import and not seal.on {
+                        let cand = path.join(base_dir.copy(), runner_fname.copy())
+                        match write_text(cand.copy(), src) {
+                            ok => {
+                                runner_path = cand
+                                runner_exe = path.join(base_dir.copy(), runner_exe_fname.copy())
+                                cleanup_exe = true
+                                wrote_ok = true
+                            },
+                            err(e2) => { write_err_msg = "{e2}" },
+                        }
+                    } else {
+                        write_err_msg = "{e}"
+                    }
+                },
+            }
+        }
+        if not wrote_ok {
+            for ti in 0usize..tmp_mod_files.len() {
+                match remove_file(tmp_mod_files[ti].copy()) { ok => {}, err(_) => {} }
+            }
+            diags.push(Diag { file: file_path.copy(), line: 1, col: 1, msg: "cannot write attribute runner: {write_err_msg}" })
+            return (gen_mods, gen_codes, diags)
+        }
+    }
+    var runner_dat = String()
+    if use_compact {
+        let dat_cand = if not runner_path.is_empty() {
+            "{runner_path}.dat"
+        } else if seal.on {
+            "{cached_exe}_{phash}.dat"
+        } else {
+            path.join(base_dir.copy(), "calxc_{phash}___calxc_attr_run.dat")
+        }
+        match write(dat_cand.copy(), compact_blob.to_bytes()) {
+            ok => { runner_dat = dat_cand },
+            err(_) => {
+                if not cached_exe.is_empty() {
+                    let dat_c2 = "{cached_exe}_{phash}.dat"
+                    match write(dat_c2.copy(), compact_blob.to_bytes()) {
+                        ok => { runner_dat = dat_c2 },
+                        err(e) => {
+                            attr_cleanup_tmp(String(), cleanup_dir, runner_path, runner_exe, cleanup_exe, is_win, tmp_mod_files)
+                            diags.push(Diag { file: file_path.copy(), line: 1, col: 1, msg: "cannot write attribute data: {e}" })
+                            return (gen_mods, gen_codes, diags)
+                        },
+                    }
+                } else {
+                    attr_cleanup_tmp(String(), cleanup_dir, runner_path, runner_exe, cleanup_exe, is_win, tmp_mod_files)
+                    diags.push(Diag { file: file_path.copy(), line: 1, col: 1, msg: String("cannot write attribute data") })
+                    return (gen_mods, gen_codes, diags)
+                }
+            },
+        }
+    }
+    t4 = if prof { unsafe { Instant.now() } } else { t0 }
+    t4b = t4
+    var exec_exe = cached_exe.copy()
+    if not cache_hit {
+        let build_target = if not cached_exe.is_empty() { "{cached_exe}.{phash}.tmp{exe_ext}" } else { runner_exe.copy() }
+        var build_cmd = Command.new(self_exe.copy()).arg("build").arg("-O0").arg("--no-line").arg(runner_path.copy()).arg("-o").arg(build_target.copy()).env("CALXC_PROFILE", "0").env("CALXC_NO_CACHE", "1")
+        if seal.on {
+            build_cmd = build_cmd.arg("--sealed").env("CALXC_SEALED_RUNNER", "1")
+            for ti in 0usize..seal.trusted.len() { build_cmd = build_cmd.arg("--trust-package").arg(seal.trusted[ti].copy()) }
+        }
+        let build_ok = match build_cmd.output() {
+            ok(bo) => {
+                if not bo.status.success() {
+                    attr_cleanup_tmp(runner_dat, cleanup_dir, runner_path, build_target, true, is_win, tmp_mod_files)
+                    let err_txt = trim_s(bo.error_text())
+                    let std_txt = trim_s(bo.text())
+                    let detail = if not err_txt.is_empty() and not std_txt.is_empty() {
+                        "{err_txt}\n{std_txt}"
+                    } else if not err_txt.is_empty() {
+                        err_txt
+                    } else {
+                        std_txt
+                    }
+                    if not detail.is_empty() {
+                        diags.push(Diag { file: file_path.copy(), line: 1, col: 1, msg: "attribute expansion failed: {utf8_prefix(detail, 400)}" })
+                    } else {
+                        diags.push(Diag { file: file_path.copy(), line: 1, col: 1, msg: String("attribute expansion failed") })
+                    }
+                    return (gen_mods, gen_codes, diags)
+                }
+                true
+            },
+            err(e) => {
+                attr_cleanup_tmp(runner_dat, cleanup_dir, runner_path, build_target, true, is_win, tmp_mod_files)
+                diags.push(Diag { file: file_path.copy(), line: 1, col: 1, msg: "cannot run attribute expander: {e}" })
+                return (gen_mods, gen_codes, diags)
+            },
+        }
+        _ = build_ok
+        if not cached_exe.is_empty() {
+            // Atomically publish the compiled runner to the shared cache path so concurrent
+            // compilations of the same file (e.g. `check` + `check --json`) never collide.
+            let old_ren = c_str_nul(build_target)
+            let new_ren = c_str_nul(cached_exe)
+            let ren_rc = unsafe { rename(old_ren.as_ptr(), new_ren.as_ptr()) }
+            if ren_rc == 0 {
+                if is_win and build_target.ends_with(".exe") {
+                    match remove_file("{build_target[0..build_target.len() - 4]}.pdb") { ok => {}, err(_) => {} }
+                }
+                exec_exe = cached_exe.copy()
+                cleanup_exe = false
+            } else if is_file(cached_exe.copy()) {
+                attr_remove_exe_and_pdb(build_target, is_win)
+                exec_exe = cached_exe.copy()
+                cleanup_exe = false
+            } else {
+                exec_exe = build_target
+                cleanup_exe = true
+            }
+        } else {
+            exec_exe = build_target
+        }
+    }
+    t4b = if prof { unsafe { Instant.now() } } else { t0 }
+    var exec_cmd = Command.new(exec_exe.copy()).env("CALXC_PROFILE", "0")
+    if use_compact { exec_cmd = exec_cmd.arg(runner_dat.copy()) }
+    let out_txt = match exec_cmd.output() {
+        ok(o) => {
+            attr_cleanup_tmp(runner_dat, cleanup_dir, runner_path, exec_exe, cleanup_exe, is_win, tmp_mod_files)
+            if not o.status.success() {
+                let err_txt = trim_s(o.error_text())
+                let raw_std = o.text()
+                let std_txt = trim_s(raw_std.copy())
+                // Count how many `\0calx answer\0` markers completed before the panic so we pinpoint the exact failing attribute use.
+                let pmarker = String("\0calx answer\0")
+                var done_cnt: usize = 0
+                var pscan: usize = 0
+                while pscan + pmarker.len() <= raw_std.len() {
+                    if raw_std.byte_at(pscan) == 0u8 {
+                        var peq = true
+                        for pmi in 1usize..pmarker.len() {
+                            if raw_std.byte_at(pscan + pmi) != pmarker.byte_at(pmi) { peq = false; break }
+                        }
+                        if peq {
+                            done_cnt += 1
+                            pscan += pmarker.len()
+                            continue
+                        }
+                    }
+                    pscan += 1
+                }
+                if done_cnt < runner_use_idxs.len() and (err_txt.contains("panic") or std_txt.contains("panic")) {
+                    let fu = uses[runner_use_idxs[done_cnt]].copy()
+                    let fdname = if fu.decl_kind == 0 {
+                        pool.structs[fu.decl_idx].name.copy()
+                    } else if fu.decl_kind == 1 {
+                        pool.enums[fu.decl_idx].name.copy()
+                    } else {
+                        pool.fns[fu.decl_idx].name.copy()
+                    }
+                    let fline = find_attr_line_a(file_path.copy(), base_dir.copy(), fu.mod_name.copy(), fu.line, fu.attr.name.copy())
+                    diags.push(Diag { file: file_path.copy(), line: fline, col: 1, msg: "`@{fu.attr.name}` stopped while it generated code for `{fdname}`" })
+                    return (gen_mods, gen_codes, diags)
+                }
+                let detail = if not err_txt.is_empty() and not std_txt.is_empty() {
+                    "{err_txt}\n{std_txt}"
+                } else if not err_txt.is_empty() {
+                    err_txt
+                } else {
+                    std_txt
+                }
+                if not detail.is_empty() {
+                    diags.push(Diag { file: file_path.copy(), line: 1, col: 1, msg: "attribute expansion failed: {utf8_prefix(detail, 400)}" })
+                } else {
+                    diags.push(Diag { file: file_path.copy(), line: 1, col: 1, msg: String("attribute expansion failed") })
+                }
+                return (gen_mods, gen_codes, diags)
+            }
+            o.text()
+        },
+        err(e) => {
+            attr_cleanup_tmp(runner_dat, cleanup_dir, runner_path, exec_exe, cleanup_exe, is_win, tmp_mod_files)
+            diags.push(Diag { file: file_path.copy(), line: 1, col: 1, msg: "cannot run attribute expander: {e}" })
+            return (gen_mods, gen_codes, diags)
+        },
+    }
+
+    t5 = if prof { unsafe { Instant.now() } } else { t0 }
+    // 4. Parse `\0calx answer\0` records in order matching `runner_use_idxs`
+    let marker = String("\0calx answer\0")
+    var pos: usize = 0
+    var ridx: usize = 0
+    while ridx < runner_use_idxs.len() and pos < out_txt.len() {
+        var found: usize = out_txt.len()
+        var scan = pos
+        while scan + marker.len() <= out_txt.len() {
+            if out_txt.byte_at(scan) != 0u8 { scan += 1; continue }
+            var eq = true
+            for mi in 1usize..marker.len() {
+                if out_txt.byte_at(scan + mi) != marker.byte_at(mi) { eq = false; break }
+            }
+            if eq { found = scan; break }
+            scan += 1
+        }
+        if found >= out_txt.len() { break }
+        let orig_ui = runner_use_idxs[ridx]
+        if found > pos {
+            let printed = out_txt[pos..found].copy()
+            let pu = uses[orig_ui].copy()
+            let pname = if pu.decl_kind == 0 {
+                pool.structs[pu.decl_idx].name.copy()
+            } else if pu.decl_kind == 1 {
+                pool.enums[pu.decl_idx].name.copy()
+            } else {
+                pool.fns[pu.decl_idx].name.copy()
+            }
+            let pline = find_attr_line_a(file_path.copy(), base_dir.copy(), pu.mod_name.copy(), pu.line, pu.attr.name.copy())
+            var pfile = file_path.copy()
+            if not pu.mod_name.is_empty() and pu.mod_name != rmod_a {
+                let mrel = pu.mod_name.replace(".", "/")
+                let c1 = path.join(base_dir.copy(), "{mrel}.calx")
+                if is_file(c1.copy()) { pfile = c1 }
+            }
+            let pbody = if printed.ends_with("\r\n") {
+                printed[0..printed.len() - 2].copy()
+            } else if printed.ends_with("\n") {
+                printed[0..printed.len() - 1].copy()
+            } else {
+                printed
+            }
+            if not pbody.starts_with("  [prof:") {
+                eprintln("`@{pu.attr.name}`, for `{pname}` at {pfile}:{pline}, printed:\n{pbody}")
+            }
+        }
+        pos = found + marker.len()
+        let status = read_piece(out_txt, mut pos)
+        var r_items: List<String> = []
+        if status == "ok" {
+            let n_items = parse_usize_str(read_piece(out_txt, mut pos))
+            for _ in 0usize..n_items {
+                r_items.push(read_piece(out_txt, mut pos))
+            }
+            let n_req = parse_usize_str(read_piece(out_txt, mut pos))
+            for _ in 0usize..n_req {
+                let rname = read_piece(out_txt, mut pos)
+                let rmsg = read_piece(out_txt, mut pos)
+                req_uidxs.push(orig_ui)
+                req_names.push(rname)
+                req_msgs.push(rmsg)
+            }
+        } else {
+            let msg = read_piece(out_txt, mut pos)
+            let rline = find_attr_line_a(file_path.copy(), base_dir.copy(), uses[orig_ui].mod_name.copy(), uses[orig_ui].line, uses[orig_ui].attr.name.copy())
+            diags.push(Diag { file: file_path.copy(), line: rline, col: 1, msg: msg })
+        }
+        runner_codes.push(r_items)
+        ridx += 1
+    }
+    }
+
+    // Reassemble all generated items in exact deterministic `uses` order!
+    var r_cur: usize = 0
+    for ui in 0usize..uses.len() {
+        let g_start = gen_codes.len()
+        if is_native_use[ui] {
+            for ni in 0usize..native_codes[ui].len() {
+                gen_mods.push(uses[ui].mod_name.copy())
+                gen_codes.push(native_codes[ui][ni].copy())
+            }
+        } else {
+            if r_cur < runner_codes.len() {
+                for ni in 0usize..runner_codes[r_cur].len() {
+                    gen_mods.push(uses[ui].mod_name.copy())
+                    gen_codes.push(runner_codes[r_cur][ni].copy())
+                }
+            }
+            r_cur += 1
+        }
+        use_gen_start.push(g_start)
+        use_gen_end.push(gen_codes.len())
+    }
+
+    // 5. Validate `require_use` records (CLX-713)
+    if req_names.len() > 0 and (variable("CALX_TIMINGS_DETAIL") ?? String()) == "1" {
+        eprintln("[incr] fallback: an attribute requires uses")
+    }
+    for ri in 0usize..req_names.len() {
+        let ru = req_uidxs[ri]
+        let rname = req_names[ri].copy()
+        let rmsg = req_msgs[ri].copy()
+        let u = uses[ru].copy()
+        let uline = find_attr_line_a(file_path.copy(), base_dir.copy(), u.mod_name.copy(), u.line, u.attr.name.copy())
+        if trim_s(rmsg.copy()).is_empty() {
+            diags.push(Diag { file: file_path.copy(), line: uline, col: 1, msg: "`@{u.attr.name}` asks for `{rname}` to be used, with no message to give when it isn't" })
+            continue
+        }
+        var own_codes: List<String> = []
+        if ru < use_gen_start.len() {
+            for gi in use_gen_start[ru]..use_gen_end[ru] {
+                own_codes.push(gen_codes[gi].copy())
+            }
+        }
+        if not generated_defines_name(own_codes, rname.copy()) {
+            let dname = if u.decl_kind == 0 {
+                pool.structs[u.decl_idx].name.copy()
+            } else if u.decl_kind == 1 {
+                pool.enums[u.decl_idx].name.copy()
+            } else {
+                pool.fns[u.decl_idx].name.copy()
+            }
+            diags.push(Diag { file: file_path.copy(), line: uline, col: 1, msg: "`@{u.attr.name}` asks for `{rname}` to be used, but the code it generated for `{dname}` has no type, function or constant `{rname}`" })
+            continue
+        }
+        var used_outside = pool_mentions_name(pool, rname.copy())
+        if not used_outside {
+            for gi in 0usize..gen_codes.len() {
+                if ru < use_gen_start.len() and gi >= use_gen_start[ru] and gi < use_gen_end[ru] {
+                    continue
+                }
+                if text_mentions_ident(gen_codes[gi].copy(), rname.copy()) {
+                    used_outside = true
+                    break
+                }
+            }
+        }
+        if not used_outside {
+            diags.push(Diag { file: file_path.copy(), line: uline, col: 1, msg: rmsg })
+        }
+    }
+    // Coalesce ALL generated snippets by module, deduplicating leading `import ` lines onto line 1
+    // so `parse_source_append` runs ONCE per affected module instead of 1,000+ times!
+    var coal_mods: List<String> = []
+    var coal_imps: List<String> = []
+    var coal_bodies: List<String> = []
+    var seen_mod_imp = Set<String>()
+    var mod_slot = Map<String, usize>()
+    for gi in 0usize..gen_codes.len() {
+        let gm = __calxc_borrow_str_val(gen_mods[gi])
+        let gc = __calxc_borrow_str_val(gen_codes[gi])
+        var slot: usize = 0
+        if let s = mod_slot.get(gm) {
+            slot = s
+        } else {
+            slot = coal_mods.len()
+            mod_slot.insert(gm.copy(), slot)
+            coal_mods.push(gm.copy())
+            coal_imps.push(String())
+            coal_bodies.push(String())
+        }
+        if not gc.contains("import ") {
+            if not coal_bodies[slot].is_empty() { coal_bodies[slot].push('\n') }
+            coal_bodies[slot].push_str(gc)
+        } else {
+            var ls: usize = 0
+            let gn = gc.len()
+            while ls < gn {
+                var le = ls
+                while le < gn and gc.byte_at(le) != b'\n' { le += 1 }
+                let raw_l = gc[ls..le].copy()
+                let tr_l = trim_s(raw_l.copy())
+                if tr_l.starts_with("import ") {
+                    let ik = "{gm}::{tr_l}"
+                    if not seen_mod_imp.contains(ik) {
+                        seen_mod_imp.insert(ik)
+                        if not coal_imps[slot].is_empty() { coal_imps[slot].push(' ') }
+                        coal_imps[slot].push_str(tr_l)
+                    }
+                } else {
+                    if not coal_bodies[slot].is_empty() { coal_bodies[slot].push('\n') }
+                    coal_bodies[slot].push_str(raw_l)
+                }
+                ls = le + 1
+            }
+        }
+    }
+    var coal_codes: List<String> = []
+    for ci in 0usize..coal_mods.len() {
+        if coal_imps[ci].is_empty() {
+            var body_out = coal_bodies[ci].copy()
+            if uses.len() == 1 and coal_mods.len() == 1 and not is_native_use[0] and not body_out.contains("//") and not body_out.contains("#\"") {
+                let u0 = uses[0].copy()
+                let uline0 = find_attr_line_a(file_path.copy(), base_dir.copy(), u0.mod_name.copy(), u0.line, u0.attr.name.copy())
+                var nl_cnt: i32 = 0
+                for bi in 0usize..body_out.len() {
+                    if body_out.byte_at(bi) == b'\n' { nl_cnt += 1 }
+                }
+                if uline0 > 1 and nl_cnt > 0 and nl_cnt <= 5 {
+                    var flat = String()
+                    var p_i: i64 = 1
+                    while p_i < uline0 { flat.push('\n'); p_i += 1 }
+                    flat.push_str(body_out.replace("\r", " ").replace("\n", " "))
+                    body_out = flat
+                }
+            }
+            coal_codes.push(body_out)
+        } else {
+            var full = coal_imps[ci].copy()
+            full.push('\n')
+            full.push_str(coal_bodies[ci])
+            coal_codes.push(full)
+        }
+    }
+    if coal_codes.len() > 0 {
+        var need_rename = false
+        for ci in 0usize..coal_codes.len() {
+            if has_generic_fn_header(coal_codes[ci]) {
+                need_rename = true
+                break
+            }
+        }
+        if need_rename {
+            var colliding_types = Set<String>()
+            for si in 0usize..pool.structs.len() {
+                colliding_types.insert(pool.structs[si].name.copy())
+            }
+            for ei in 0usize..pool.enums.len() {
+                colliding_types.insert(pool.enums[ei].name.copy())
+            }
+            for ti in 0usize..pool.type_alias_decls.len() {
+                colliding_types.insert(pool.type_alias_decls[ti].name.copy())
+            }
+            if colliding_types.len() > 0 {
+                for ci in 0usize..coal_codes.len() {
+                    if has_generic_fn_header(coal_codes[ci]) {
+                        coal_codes[ci] = alpha_rename_colliding_gen_tparams(coal_codes[ci].copy(), colliding_types)
+                    }
+                }
+            }
+        }
+    }
+    if prof {
+        let t6 = unsafe { Instant.now() }
+        eprintln("  [prof:attr] defs={attr_by_mod_fn.len()} uses={uses.len()} gen={gen_codes.len()}->{coal_codes.len()} scan={t1.secs_since(t0)*1000.0:.1}ms lut={t2.secs_since(t1)*1000.0:.1}ms collect={t3.secs_since(t2)*1000.0:.1}ms gen_src={t4.secs_since(t3)*1000.0:.1}ms run={t5.secs_since(t4)*1000.0:.1}ms(b={t4b.secs_since(t4)*1000.0:.1} e={t5.secs_since(t4b)*1000.0:.1}) parse_out={t6.secs_since(t5)*1000.0:.1}ms")
+    }
+    return (coal_mods, coal_codes, diags)
+}
+
+fn has_generic_fn_header(code: String) -> bool {
+    let n = code.len()
+    var i: usize = 0
+    while i + 5 < n {
+        if code.byte_at(i) == b'f' and code.byte_at(i + 1) == b'n' and code.byte_at(i + 2) == b' ' and (i == 0 or not attr_is_id_cont(code.byte_at(i - 1))) {
+            var j = i + 3
+            while j < n and (code.byte_at(j) == b' ' or code.byte_at(j) == b'\t') { j += 1 }
+            if j < n and attr_is_id_start(code.byte_at(j)) {
+                while j < n and attr_is_id_cont(code.byte_at(j)) { j += 1 }
+                if j < n and code.byte_at(j) == b'<' { return true }
+            }
+            i = j
+            continue
+        }
+        i += 1
+    }
+    return false
+}
+
+fn attr_is_id_start(b: u8) -> bool {
+    return (b >= b'a' and b <= b'z') or (b >= b'A' and b <= b'Z') or b == b'_'
+}
+
+fn attr_is_id_cont(b: u8) -> bool {
+    return attr_is_id_start(b) or (b >= b'0' and b <= b'9')
+}
+
+fn attr_skip_lit_or_comment(s: String, i: usize) -> usize {
+    let n = s.len()
+    if i >= n { return i }
+    let b = s.byte_at(i)
+    if b == b'/' and i + 1 < n {
+        let b1 = s.byte_at(i + 1)
+        if b1 == b'/' {
+            var j = i + 2
+            while j < n and s.byte_at(j) != b'\n' { j += 1 }
+            return j
+        }
+        if b1 == b'*' {
+            var j = i + 2
+            while j + 1 < n and not (s.byte_at(j) == b'*' and s.byte_at(j + 1) == b'/') { j += 1 }
+            return if j + 1 < n { j + 2 } else { n }
+        }
+    }
+    if b == b'#' {
+        var h: usize = 0
+        while i + h < n and s.byte_at(i + h) == b'#' { h += 1 }
+        if i + h < n and s.byte_at(i + h) == b'"' {
+            var j = i + h + 1
+            while j < n {
+                if s.byte_at(j) == b'"' {
+                    var m: usize = 0
+                    while m < h and j + 1 + m < n and s.byte_at(j + 1 + m) == b'#' { m += 1 }
+                    if m == h { return j + 1 + h }
+                }
+                j += 1
+            }
+            return n
+        }
+    }
+    if b == b'"' {
+        var j = i + 1
+        while j < n {
+            let c = s.byte_at(j)
+            if c == b'\\' { j += 2; continue }
+            if c == b'"' { return j + 1 }
+            j += 1
+        }
+        return n
+    }
+    if b == b'\'' {
+        var j = i + 1
+        if j < n and s.byte_at(j) == b'\\' { j += 2 } else if j < n { j += 1 }
+        if j < n and s.byte_at(j) == b'\'' { return j + 1 }
+        return i
+    }
+    return i
+}
+
+fn alpha_rename_colliding_gen_tparams(code: String, colliding: Set<String>) -> String {
+    let n = code.len()
+    var out = String()
+    var copied_up_to: usize = 0
+    var did_rewrite = false
+    var i: usize = 0
+    var fn_seq: i64 = 0
+    while i < n {
+        let b = code.byte_at(i)
+        if b == b'/' or b == b'"' or b == b'#' or b == b'\'' {
+            let skipped = attr_skip_lit_or_comment(code, i)
+            if skipped > i {
+                i = skipped
+                continue
+            }
+        }
+        if b == b'f' and i + 2 < n and code.byte_at(i + 1) == b'n' and not attr_is_id_cont(code.byte_at(i + 2)) and (i == 0 or not attr_is_id_cont(code.byte_at(i - 1))) {
+            var j = i + 2
+            while j < n and (code.byte_at(j) == b' ' or code.byte_at(j) == b'\t' or code.byte_at(j) == b'\r' or code.byte_at(j) == b'\n') { j += 1 }
+            if j < n and attr_is_id_start(code.byte_at(j)) {
+                while j < n and attr_is_id_cont(code.byte_at(j)) { j += 1 }
+                while j < n and (code.byte_at(j) == b' ' or code.byte_at(j) == b'\t') { j += 1 }
+                if j < n and code.byte_at(j) == b'<' {
+                    let lt_pos = j
+                    var depth: i32 = 1
+                    j += 1
+                    while j < n and depth > 0 {
+                        let c = code.byte_at(j)
+                        if c == b'<' { depth += 1 }
+                        else if c == b'>' { depth -= 1 }
+                        j += 1
+                    }
+                    let gt_end = j
+                    var renames = Map<String, String>()
+                    var k = lt_pos + 1
+                    let inner_end = if gt_end > 0 { gt_end - 1 } else { lt_pos + 1 }
+                    var d2: i32 = 0
+                    var seg_start = k
+                    while k <= inner_end {
+                        let at_end = k == inner_end
+                        let c = if at_end { b',' } else { code.byte_at(k) }
+                        if not at_end {
+                            if c == b'<' or c == b'(' or c == b'[' { d2 += 1 }
+                            else if c == b'>' or c == b')' or c == b']' { if d2 > 0 { d2 -= 1 } }
+                        }
+                        if d2 == 0 and c == b',' {
+                            let seg = trim_s(code[seg_start..k].copy())
+                            if not seg.is_empty() and not seg.starts_with("const ") {
+                                var p: usize = 0
+                                while p < seg.len() and attr_is_id_cont(seg.byte_at(p)) { p += 1 }
+                                if p > 0 {
+                                    let tp = seg[0..p].copy()
+                                    if colliding.contains(tp) {
+                                        renames.insert(tp.copy(), "__calx_gtp_{fn_seq}_{tp}")
+                                    }
+                                }
+                            }
+                            seg_start = k + 1
+                        }
+                        k += 1
+                    }
+                    if renames.len() > 0 {
+                        var p_d: i32 = 0
+                        var scan = gt_end
+                        while scan < n {
+                            let sk = attr_skip_lit_or_comment(code, scan)
+                            if sk > scan { scan = sk; continue }
+                            let c = code.byte_at(scan)
+                            if c == b'(' or c == b'[' or c == b'<' { p_d += 1 }
+                            else if c == b')' or c == b']' or c == b'>' { if p_d > 0 { p_d -= 1 } }
+                            else if p_d == 0 and c == b'{' { break }
+                            else if p_d == 0 and c == b';' { break }
+                            scan += 1
+                        }
+                        var fn_end = scan
+                        if scan < n and code.byte_at(scan) == b'{' {
+                            var bd: i32 = 1
+                            scan += 1
+                            while scan < n and bd > 0 {
+                                let sk = attr_skip_lit_or_comment(code, scan)
+                                if sk > scan { scan = sk; continue }
+                                let c = code.byte_at(scan)
+                                if c == b'{' { bd += 1 }
+                                else if c == b'}' { bd -= 1 }
+                                scan += 1
+                            }
+                            fn_end = scan
+                        }
+                        did_rewrite = true
+                        out.push_str(code[copied_up_to..lt_pos])
+                        var r = lt_pos
+                        var seg_c = lt_pos
+                        var prev_dot = false
+                        while r < fn_end {
+                            let sk = attr_skip_lit_or_comment(code, r)
+                            if sk > r {
+                                prev_dot = false
+                                r = sk
+                                continue
+                            }
+                            let c = code.byte_at(r)
+                            if attr_is_id_start(c) {
+                                var re = r + 1
+                                while re < fn_end and attr_is_id_cont(code.byte_at(re)) { re += 1 }
+                                if not prev_dot {
+                                    let id = code[r..re].copy()
+                                    if let rn = renames.find(id) {
+                                        out.push_str(code[seg_c..r])
+                                        out.push_str(rn)
+                                        seg_c = re
+                                    }
+                                }
+                                prev_dot = false
+                                r = re
+                                continue
+                            }
+                            if c == b'.' {
+                                prev_dot = true
+                            } else if c != b' ' and c != b'\t' and c != b'\r' and c != b'\n' {
+                                prev_dot = false
+                            }
+                            r += 1
+                        }
+                        if seg_c < fn_end { out.push_str(code[seg_c..fn_end]) }
+                        copied_up_to = fn_end
+                        i = fn_end
+                        fn_seq += 1
+                        continue
+                    }
+                    i = gt_end
+                    continue
+                }
+            }
+        }
+        i += 1
+    }
+    if not did_rewrite { return code.copy() }
+    if copied_up_to < n { out.push_str(code[copied_up_to..n]) }
+    return out
+}
