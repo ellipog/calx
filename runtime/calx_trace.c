@@ -30,7 +30,8 @@ static int ends_with(const char* s, const char* end) {
  * is `t__Box__get`, and `std.lz4.compress_into` is `std_lz4__compress_into`. The module comes
  * from the file, std/lz4.calx, where its path matches; a `parallel for` body, `cx_par_t__main_1`,
  * is shown as the function it's in. What follows a '.', which the optimizer adds to a function it
- * moved or split, isn't part of it. 0 for a function that isn't Calx's. */
+ * moved or split, isn't part of it, and neither is the hash a generic instance's name can end with,
+ * '_' and 16 hex digits. 0 for a function that isn't Calx's. */
 static int calx_name(const char* c, const char* file, char* out, size_t cap) {
     char name[256];
     size_t len = strcspn(c, ".");
@@ -77,7 +78,9 @@ static int calx_name(const char* c, const char* file, char* out, size_t cap) {
     }
     size_t j = (size_t)snprintf(out, cap, "%s", module);
     for (const char* p = own; *p && j + 1 < cap; p++) {
-        if (p[0] == '_' && p[1] == '_') {
+        if (p[0] == '_' && strspn(p + 1, "0123456789abcdef") == 16 && (!p[17] || (p[17] == '_' && p[18] == '_'))) {
+            p += 16;
+        } else if (p[0] == '_' && p[1] == '_') {
             out[j++] = '.';
             p++;
         } else {

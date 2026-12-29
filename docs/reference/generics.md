@@ -423,6 +423,6 @@ An error in a generic definition is reported once, where it's written, and its u
 
 ## In C
 
-Each set of types makes one copy of the function or type, named after them. After the module's prefix, `choose<i64>` is `choose__i64`, `Pair<i32, str>` is `Pair_i32_str`, `doubled` for three elements is `doubled__n3`, and `Grid<8>` is `Grid_n8`. Only the copies a program uses are made, and those names are what profilers and debuggers show.
+Each set of types makes one copy of the function or type, named after them. After the module's prefix, `choose<i64>` is `choose__i64`, `Pair<i32, str>` is `Pair_i32_str`, `doubled` for three elements is `doubled__n3`, and `Grid<8>` is `Grid_n8`. Where that doesn't say everything, as for a struct, whose module isn't in it, the name ends with `_` and a hash of the types in full, which panics' stack traces leave out. Only the copies a program uses are made, and those names are what profilers and debuggers show.
 
 There's no boxing and no table of functions, so a generic call costs what a direct call costs, and clang can inline it. The front end checks each definition once and each copy's body once more, which keeps generic code quick to build (D64).

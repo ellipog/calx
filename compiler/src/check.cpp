@@ -859,10 +859,7 @@ public:
             ctx_.arena.adopt(std::move(S_.fn_inst_arena));
             if (!S_.wave_new_types.empty()) {
                 std::sort(S_.wave_new_types.begin(), S_.wave_new_types.end(), type_less);
-                for (Type* t : S_.wave_new_types) {
-                    Item* g = t->generic;
-                    t->item->c_name = g->module ? c_name_in(g->module, {mangle(t)}) : unique_c_name("cx_" + mangle(t));
-                }
+                for (Type* t : S_.wave_new_types) t->item->c_name = type_instance_c_name(t);
                 S_.wave_new_types.clear();
             }
             if (!S_.wave_new_fns.empty()) {
@@ -4410,6 +4407,97 @@ private:
         }
     }
 
+    // What a type is, all of it: `mangle` leaves out which module a name is from, so two types can
+    // have the same one there, and never here.
+    void spell(const Type* t, std::string& s) const {
+        auto inner = [&](const char* kind, const Type* e) {
+            s += kind;
+            s += '<';
+            spell(e, s);
+            s += '>';
+        };
+        auto named = [&](const Item* g, const Slice<Type*>& args) {
+            if (g->module) s += g->module->prefix;
+            s += "::";
+            s += text(g->name);
+            for (const Type* a : args) inner("", a);
+        };
+        switch (t->kind) {
+            case TypeKind::struct_: case TypeKind::enum_: named(t->generic ? t->generic : t->item, t->args); return;
+            case TypeKind::dyn:
+                s += "dyn ";
+                named(iface_root(t->item), t->item->type_args);
+                return;
+            case TypeKind::closure:
+                s += "closure ";
+                s += t->item->c_name;
+                return;
+            case TypeKind::optional: inner("optional", t->elem); return;
+            case TypeKind::array:
+                inner("array", t->elem);
+                s += t->size ? std::string(t->size->name) : std::to_string(t->length);
+                return;
+            case TypeKind::length: s += std::to_string(t->length); return;
+            case TypeKind::list: inner(t->heap ? "heap" : t->shared ? "shared" : t->boxed ? "box" : t->arena_list ? "arena_list" : "list", t->elem); return;
+            case TypeKind::deque: inner("deque", t->elem); return;
+            case TypeKind::slot_map: inner("slot_map", t->elem); return;
+            case TypeKind::handle: inner("handle", t->elem); return;
+            case TypeKind::sender: inner("sender", t->elem); return;
+            case TypeKind::receiver: inner("receiver", t->elem); return;
+            case TypeKind::pointer: inner(t->is_const ? "const_ptr" : "ptr", t->elem); return;
+            case TypeKind::map:
+                inner(("map" + std::to_string(static_cast<int>(t->table))).c_str(), t->key);
+                inner("", t->elem);
+                return;
+            case TypeKind::set: inner(("set" + std::to_string(static_cast<int>(t->table))).c_str(), t->elem); return;
+            case TypeKind::tuple:
+                s += "tuple";
+                for (const Type* e : t->elems) inner("", e);
+                return;
+            case TypeKind::fn_:
+                s += t->c_abi ? "c_fn" : t->unsafe_fn ? "unsafe_fn" : "fn";
+                for (std::size_t i = 0; i < t->elems.size(); i++) inner(std::to_string(t->modes[i]).c_str(), t->elems[i]);
+                inner("to", t->elem);
+                return;
+            default: s += t->name; return;  // the primitives, text, parameters
+        }
+    }
+
+    // A type that `mangle` says all of, in one word, so a name made of such ones needs no more.
+    static bool plain_name(const Type* t) {
+        switch (t->kind) {
+            case TypeKind::unit: case TypeKind::bool_: case TypeKind::int_: case TypeKind::char_: case TypeKind::rune:
+            case TypeKind::float_: case TypeKind::str: case TypeKind::string: case TypeKind::length: return true;
+            default: return false;
+        }
+    }
+
+    // An instance's name ends with a hash of what it's an instance of and of its arguments, unless
+    // the name says it all. A number in the order instances are met would tell two of the same name
+    // apart too, but an incremental build only meets those of the modules it checks, and would link
+    // a call to an object where the other one has that name.
+    std::string hashed(std::string name, std::string_view of, const Slice<Type*>& args) const {
+        std::string s(of);
+        for (const Type* a : args) {
+            s += ", ";
+            spell(a, s);
+        }
+        std::uint64_t h = 14695981039346656037ull;
+        for (unsigned char c : s) h = (h ^ c) * 1099511628211ull;
+        char buf[20];
+        std::snprintf(buf, sizeof buf, "_%016llx", static_cast<unsigned long long>(h));
+        return std::move(name) + buf;
+    }
+
+    std::string_view type_instance_c_name(const Type* t) {
+        const Item* g = t->generic;
+        std::string s = mangle(t);
+        bool plain = text(g->name).find('_') == std::string_view::npos;
+        for (const Type* a : t->args) plain = plain && plain_name(a);
+        if (!plain) s = hashed(std::move(s), text(g->name), t->args);
+        return g->module ? c_name_in(g->module, {s}) : unique_c_name("cx_" + s);
+    }
+
     std::string instance_name(const Item* f) const {
         const Item* o = f->origin ? f->origin : f;
         std::string s = f->impl_type ? std::string(f->impl_type->name) + "." : "";
@@ -4524,7 +4612,7 @@ private:
             it->c_name = {};  // assigned deterministically at the wave barrier
             S_.wave_new_types.push_back(t);
         } else {
-            it->c_name = g->module ? c_name_in(g->module, {mangle(t)}) : unique_c_name("cx_" + mangle(t));
+            it->c_name = type_instance_c_name(t);
         }
         type_instances_.emplace(key, t);
         instances_.push_back(t);
@@ -4767,6 +4855,11 @@ private:
         base += text(f->name);
         std::size_t own = f->generics.size();
         for (std::size_t k = args.size() - own; k < args.size(); k++) base += "__" + mangle(args[k]);
+        // Impls for two types of the same name have functions of the same name too, which `c_name`
+        // tells apart.
+        bool plain = !it->impl_type && text(f->name).find("__") == std::string_view::npos;
+        for (const Type* a : args) plain = plain && plain_name(a);
+        if (!plain) base = hashed(std::move(base), f->c_name, it->type_args);
         return c_name_in(f->module, {base});
     }
 
