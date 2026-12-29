@@ -457,13 +457,15 @@ void set_test_environment(const Options& opt, const std::string& mark) {
         seed = std::to_string((static_cast<std::uint64_t>(rd()) << 32) ^ rd());
     }
     auto put = [](const char* name, const std::string& value) {
-        if (!value.empty()) set_environment(name, value);
+        // One that isn't given is taken out, as a test can run `calx test` itself.
+        if (value.empty()) unset_environment(name);
+        else set_environment(name, value);
     };
     put("CALX_TEST_SEED", seed);
     put("CALX_TEST_INPUTS", opt.test_inputs);
     put("CALX_TEST_WORKERS", opt.test_workers);
     put("CALX_TEST_REPLAY", opt.test_replay);
-    if (opt.test_save) put("CALX_TEST_SAVE", "1");
+    put("CALX_TEST_SAVE", opt.test_save ? "1" : "");
     put("CALX_TEST_COMMAND", test_command(opt));
     // Absolute, as a test can go to another folder first.
     std::error_code ec;

@@ -332,16 +332,23 @@ impl Source {
 
     // The next choice given again, or the plainest where there's none, or it isn't one of these.
     fn again(mut self, most: u64, of: Of) -> u64 {
+        return self.again_within(most, most, of)
+    }
+
+    // The same where only those up to `limit` can be made just now.
+    fn again_within(mut self, limit: u64, most: u64, of: Of) -> u64 {
         var n: u64 = 0
         var led: usize = 0
         if self.at < self.given.len() {
-            if self.given[self.at] <= most and self.level() <= ALL_PLAIN {
+            if self.given[self.at] <= limit and self.level() <= ALL_PLAIN {
                 n = self.given[self.at]
             }
         } else if self.next < self.led.len() {
             if let c = of.choice(self.led[self.next]) {
-                n = c
-                led = 1
+                if c <= limit {
+                    n = c
+                    led = 1
+                }
             }
         }
         self.at += 1
@@ -500,9 +507,7 @@ impl Source {
             return i
         }
         if ends > 0 and ended {
-            self.at += 1
-            self.write(0, u64(n) - 1, of)
-            return 0
+            return usize.wrap(self.again_within(u64(ends) - 1, u64(n) - 1, of))
         }
         let i = self.pick(n)
         if i >= ends {
@@ -1459,9 +1464,12 @@ pub fn same<T: Equal + Display>(got: T, expected: T) {
     }
 }
 
-// The function at `address`, for the code `@property` writes.
+// The address of the function `f`, for the code `@property` writes. 0 for what can't be one.
 pub fn check_place<F>(f: F) -> u64 {
-    return unsafe { addr_of(f).cast<u64>().read() }
+    unsafe {
+        let at = addr_of(f)
+        return if at.add(1).addr() - at.addr() == 8 { at.cast<u64>().read() } else { 0 }
+    }
 }
 
 // Where the function that starts at `address` is, as a panic's trace says it: `shapes.calx:16`. Empty
@@ -2107,8 +2115,8 @@ fn named(at: String) -> String {
 
 /// Tests that `holds` doesn't panic for `inputs` values that `make` makes. A failing one is made
 /// smaller, printed, and stops the test. So does running out of time, since what wasn't tried wasn't
-/// tested: `milliseconds` is how long it may take, not counting one input that never ends, which
-/// `calx test --timeout` is for.
+/// tested: `milliseconds` is how long it may take, which is looked at between inputs, so
+/// one that never ends isn't stopped.
 @track_caller
 pub fn check<T: Display, F: Fn(T)>(make: fn(mut Source) -> T, holds: F, inputs: usize = 100,
     milliseconds: u64 = 300000) {
@@ -2739,8 +2747,8 @@ pub fn property(decl: FnDecl, inputs: usize = 100, milliseconds: usize = 300000)
     }
     var w = Writer.of_function(decl.name)
     w.use_name("Source as CheckSource")
-    w.use_name("check_property")
-    w.use_name("check_place")
+    w.use_name("check_property as check_run_property")
+    w.use_name("check_place as check_place_of")
     var types = List<String>()
     var made = List<String>()
     var shown = List<String>()
@@ -2804,8 +2812,8 @@ pub fn property(decl: FnDecl, inputs: usize = 100, milliseconds: usize = 300000)
     g.add(#"
         @test
         fn #{decl.name}_holds() {
-            check_property("#{decl.name}_holds", #{make}, |v| check_call_#{decl.name}(v), |v| check_written_#{decl.name}(v),
-                #{inputs}, #{milliseconds}, check_place(#{decl.name}))
+            check_run_property("#{decl.name}_holds", #{make}, |v| check_call_#{decl.name}(v), |v| check_written_#{decl.name}(v),
+                #{inputs}, #{milliseconds}, check_place_of(#{decl.name}))
         }
         "#)
     return g

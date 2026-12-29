@@ -5,7 +5,7 @@ description: Tests that hold for many made-up inputs, with failing ones made sma
 
 # `std.check`
 
-Tests a rule with inputs it makes up, rather than a few written by hand, as Hypothesis does for Python and proptest for Rust. When one fails, it's made as small as it can be, then printed with the command that runs it again.
+Tests a rule with inputs it makes up, rather than a few written by hand, as Hypothesis does for Python and proptest for Rust. When one fails, it's made smaller, then printed with the command that runs it again.
 
 ```calx
 import std.check.{property}
@@ -41,7 +41,7 @@ FAIL  few_sides_holds: exit status 101
 
 A property that gives `false` is named with the line it starts at, or that of its first statement in a release build. One that panics is named with where it did, and `same(got, expected)` says what it got and what it should have.
 
-The inputs follow from a seed made from the test's name, so a test that passes keeps passing until the code changes. [`calx test`](../reference/command.md#testing) takes `--seed N` for others, `--seed random` for others each time, `--inputs N` for more, `--replay` for one, and `--save` to keep what fails in `shapes.cases`, whose inputs are tried first from then on.
+The inputs follow from a seed made from the test's name, so a test that passes keeps passing until the code changes. [`calx test`](../reference/command.md#testing) takes `--seed N` for others, `--seed random` for others each time, `--inputs N` for more, `--replay` for one, and `--save` to keep what fails in `shapes.cases`, whose inputs are tried first from then on. A test's calls of `check` are told apart by their order, so make them from one thread.
 
 What `--replay` takes has three parts: the version of how an input is written down, `1`; a hash of what could be chosen at each step, which is the version of the function that made it; and the choices.
 

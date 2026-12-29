@@ -122,6 +122,7 @@ std::string why_not_started();
 
 // Sets a variable the programs calx starts see.
 void set_environment(const char* name, const std::string& value);
+void unset_environment(const char* name);
 
 // Sets this process's environment for the program `calx run` starts next: CALX, this compiler's
 // path, for a script that builds or checks with the compiler that ran it, as Python's

@@ -1151,7 +1151,7 @@ static cx_u64 test_monotonic_ns(void) {
 
 cx_i64 cx_test_start(int argc, char** argv) {
     cx_start(argc, argv);
-    /* `calx test --workers N`, and `--compare`, which runs each test on one and on many. */
+    /* `calx test --workers N`. */
     const char* workers = getenv("CALX_TEST_WORKERS");
     if (workers) {
         cx_usize n = 0;

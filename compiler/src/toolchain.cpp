@@ -828,6 +828,14 @@ void set_environment(const char* name, const std::string& value) {
 #endif
 }
 
+void unset_environment(const char* name) {
+#ifdef _WIN32
+    SetEnvironmentVariableW(widen(name).c_str(), nullptr);
+#else
+    unsetenv(name);
+#endif
+}
+
 void set_run_environment(const std::string& source) {
     fs::path self = self_exe();
 #ifdef _WIN32
