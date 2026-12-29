@@ -50,7 +50,8 @@ class Effects {
 public:
     // `limits_count` is whether the time a check may take, such as one of std.model's, counts as reading
     // the clock. It can change what a check that ran out of it says, but not that a test passed.
-    Effects(const Program& program, const Names& names, Reach& reach, bool limits_count);
+    // `library` is whether it's a library that's built, whose `@export` functions another program calls.
+    Effects(const Program& program, const Names& names, Reach& reach, bool limits_count, bool library);
 
     // What `f` depends on, each effect with a shortest way to it. With `given`, whatever it does only
     // through the services and functions it's given doesn't count.
@@ -74,6 +75,8 @@ private:
     // With `handed`, those are the types it's given, and otherwise the ones it's generic over.
     std::vector<EffectPath> of(const Item* f, bool given, bool& dead, const std::unordered_set<const Type*>* handed);
     const Own& own(const Item* f);
+    bool is_panic(const Type* t) const;
+    bool holds_panic(const Type* t, std::unordered_set<const Type*>& looked) const;
     std::uint16_t c_function(const Item* f) const;
 
     const Program& prog_;
@@ -83,9 +86,9 @@ private:
     // The program's own C functions, any of which can be made an `unsafe fn(...)` value.
     std::vector<const Item*> c_functions_;
     std::unordered_set<const Item*> emitted_;
-    // The `fn(...)`s a library's `@export` functions take, and whether one takes a `dyn` or a pointer.
-    std::vector<const Type*> hosts_fns_;
-    bool hosts_any_ = false;
+    // The `fn(...)`s and `dyn`s that can come from outside the program: what the one that uses a
+    // library gives it, and what's found in a library that's opened.
+    std::unordered_set<const Type*> foreign_;
     std::unordered_map<const Item*, Own> own_;
 };
 

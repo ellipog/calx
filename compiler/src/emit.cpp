@@ -1762,6 +1762,11 @@ public:
                 for (const Type* t : *list) add_type(t);
             }
             r.shown.insert(r.shown.end(), u->shows.begin(), u->shows.end());
+            for (const auto* list : {&u->eqs, &u->cmps, &u->hashes, &u->sorts}) {
+                r.compared.insert(r.compared.end(), list->begin(), list->end());
+            }
+            for (const Type* t : u->tables) r.compared.push_back(table_key(t));
+            for (const Type* t : u->heaps) r.compared.push_back(t->elem);
             // A pointer or a view it only passes on: what's behind it isn't used here, but what a
             // drop or a comparison elsewhere does with it is noted there.
             for (const DynTable* d : u->dyns) {

@@ -83,6 +83,7 @@ struct Reached {
     std::vector<const Item*> consts;
     std::vector<const Type*> types;
     std::vector<const Type*> shown;    // the types it prints with a function of their own
+    std::vector<const Type*> compared; // the types it compares, orders or hashes with one, a table's keys among them
 };
 class Reach {
 public:

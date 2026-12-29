@@ -138,6 +138,7 @@ struct Walk {
         for (Stmt* s : b->stmts) {
             expr(s->iter_next);
             pattern(s->pattern);
+            if constexpr (std::is_invocable_v<F&, Stmt*>) each(s);
         }
         each_child(b, [this](Expr* c) { expr(c); }, [this](Block* c) { block(c); });
     }
@@ -210,6 +211,45 @@ void hold(const Type* t, Held& out, std::unordered_set<const Type*>& seen) {
     }
 }
 
+// Every `fn(...)` and `dyn` that whoever gives a value of `t` can give: in it, and in what calling one
+// of those gives back or fills in.
+void gather(const Type* t, std::unordered_set<const Type*>& out, std::unordered_set<const Type*>& seen) {
+    if (!t || !seen.insert(t).second) return;
+    if (t->kind == TypeKind::fn_) {
+        out.insert(t);
+        gather(t->elem, out, seen);
+        for (std::size_t i = 0; i < t->elems.size(); i++) {
+            if (i < t->modes.size() && t->modes[i] == static_cast<std::uint8_t>(ParamMode::mut)) gather(t->elems[i], out, seen);
+        }
+        return;
+    }
+    if (t->kind == TypeKind::dyn) out.insert(t);
+    if (t->kind == TypeKind::dyn || t->kind == TypeKind::tuple) {
+        for (const Type* x : t->elems) {
+            // The interface's own functions are a part of the `dyn`, and not values by themselves.
+            if (t->kind == TypeKind::tuple) {
+                gather(x, out, seen);
+                continue;
+            }
+            gather(x->elem, out, seen);
+            for (std::size_t i = 0; i < x->elems.size(); i++) {
+                if (i < x->modes.size() && x->modes[i] == static_cast<std::uint8_t>(ParamMode::mut)) gather(x->elems[i], out, seen);
+            }
+        }
+        return;
+    }
+    if (t->kind == TypeKind::struct_ && t->item) {
+        for (const FieldDecl& f : t->item->fields) gather(f.resolved, out, seen);
+    } else if (t->kind == TypeKind::enum_ && t->item) {
+        for (const VariantDecl& v : t->item->variants) {
+            for (const Type* x : v.types) gather(x, out, seen);
+        }
+    } else {
+        gather(t->elem, out, seen);
+        gather(t->key, out, seen);
+    }
+}
+
 }  // namespace
 
 std::string_view effect_name(int bit) { return kWords[bit].name; }
@@ -223,18 +263,19 @@ std::uint16_t effect_named(std::string_view name) {
     return 0;
 }
 
-Effects::Effects(const Program& program, const Names& names, Reach& reach, bool limits_count)
+Effects::Effects(const Program& program, const Names& names, Reach& reach, bool limits_count, bool library)
     : prog_(program), names_(names), reach_(reach), limits_count_(limits_count), emitted_(program.fns.begin(), program.fns.end()) {
-    std::unordered_set<const Type*> held;
-    Held given;
+    std::unordered_set<const Type*> seen;
     for (const Item* f : program.fns) {
-        if (!f->exported) continue;
-        for (const Param& p : f->params) {
-            if (p.local) hold(p.local->type, given, held);
+        if (library && f->exported) {
+            for (const Param& p : f->params) {
+                if (p.local) gather(p.local->type, foreign_, seen);
+            }
         }
+        walk(f, [&](Expr* e) {
+            if (e->kind == ExprKind::call && e->call == CallKind::builtin_method && e->bmethod == BMethod::lib_find) gather(e->type, foreign_, seen);
+        });
     }
-    hosts_any_ = given.any;
-    hosts_fns_ = std::move(given.fns);
     for (const Module* m : program.modules) {
         if (m->builtin || (!m->name.parts.empty() && names.text(m->name.parts[0]) == "std")) continue;
         for (const Item* it : m->items) {
@@ -279,6 +320,37 @@ std::uint16_t Effects::c_function(const Item* f) const {
     return f->module && f->module->builtin ? 0 : fx_native;
 }
 
+bool Effects::is_panic(const Type* t) const {
+    return t && t->kind == TypeKind::struct_ && t->item && names_.text(t->item->name) == "Panic" && module_of(t->item) == "std.panic";
+}
+
+bool Effects::holds_panic(const Type* t, std::unordered_set<const Type*>& looked) const {
+    if (!t || !looked.insert(t).second) return false;
+    if (is_panic(t)) return true;
+    if (t->kind == TypeKind::struct_ && t->item) {
+        for (const FieldDecl& f : t->item->fields) {
+            if (holds_panic(f.resolved, looked)) return true;
+        }
+        return false;
+    }
+    if (t->kind == TypeKind::enum_ && t->item) {
+        for (const VariantDecl& v : t->item->variants) {
+            for (const Type* x : v.types) {
+                if (holds_panic(x, looked)) return true;
+            }
+        }
+        return false;
+    }
+    if (t->kind == TypeKind::tuple) {
+        for (const Type* x : t->elems) {
+            if (holds_panic(x, looked)) return true;
+        }
+        return false;
+    }
+    if (t->kind == TypeKind::fn_ || t->kind == TypeKind::dyn) return false;
+    return holds_panic(t->elem, looked) || holds_panic(t->key, looked);
+}
+
 const Effects::Own& Effects::own(const Item* f) {
     auto [at, fresh] = own_.try_emplace(f);
     Own& o = at->second;
@@ -305,21 +377,24 @@ const Effects::Own& Effects::own(const Item* f) {
     // like take from one is the place, which isn't theirs.
     std::string home = module_of(written);
     auto reads = [&](const Type* t, std::uint32_t field) {
-        if (!t || t->kind != TypeKind::struct_ || !t->item || field >= t->item->fields.size()) return;
-        if (names_.text(t->item->name) != "Panic" || module_of(t->item) != "std.panic") return;
+        if (!is_panic(t) || field >= t->item->fields.size()) return;
         if (home.rfind("std.", 0) == 0 && home != "std.panic") return;
         std::string_view n = names_.text(t->item->fields[field].name);
         if (n == "context" || n == "thread" || n == "trace") {
             add(fx_globals, "reads a panic's `" + std::string(n) + "`, which is up to its callers");
         }
     };
-    walk(f, Each{[&](Pattern* p) {
+    // A field that's given another value isn't read.
+    std::unordered_set<const Expr*> written_to;
+    walk(f, Each{[&](Stmt* s) {
+        if (s->kind == StmtKind::assign && !s->compound) written_to.insert(s->target);
+    }, [&](Pattern* p) {
         if (p->kind != PatternKind::record) return;
         for (const FieldPattern& x : p->fields) {
             if (!x.pattern || x.pattern->kind != PatternKind::wildcard) reads(p->type, x.index);
         }
     }, [&](Expr* e) {
-        if (e->kind == ExprKind::field && e->lhs && !e->is_tuple_index) reads(e->lhs->type, e->field_index);
+        if (e->kind == ExprKind::field && e->lhs && !e->is_tuple_index && !written_to.count(e)) reads(e->lhs->type, e->field_index);
         if (e->kind != ExprKind::call) return;
         if (e->call == CallKind::builtin_method) {
             // The standard library's own are how it finds memory that threads share, which counts as that.
@@ -443,6 +518,14 @@ std::vector<EffectPath> Effects::of(const Item* root, bool given, bool& dead, co
                     if (values_seen.insert({t, k}).second) values.push_back({t, k, at});
                 }
                 r = &reach_.fn(f);
+                if (!(found & fx_globals)) {
+                    std::unordered_set<const Type*> looked;
+                    for (const Type* t : r->compared) {
+                        if ((found & fx_globals) || !holds_panic(t, looked)) continue;
+                        found |= fx_globals;
+                        out.push_back({6, path(at), "compares a whole panic, whose `context` is up to its callers"});
+                    }
+                }
             }
             for (const Item* g : r->fns) push_fn(g, at);
             for (const Item* c : r->consts) push_const(c, at);
@@ -464,12 +547,11 @@ std::vector<EffectPath> Effects::of(const Item* root, bool given, bool& dead, co
         if (!outside) continue;
         open[i] = false;
         std::uint16_t before = found;
-        // One that a library's `@export` functions take can be of the program that opens it.
-        bool of_host = t->kind == TypeKind::dyn && hosts_any_;
-        for (const Type* x : hosts_fns_) of_host = of_host || same_shape(x, t);
-        if (of_host && !(found & fx_native)) {
+        bool of_another = false;
+        for (const Type* x : foreign_) of_another = of_another || same_shape(x, t);
+        if (of_another && !(found & fx_native)) {
             found |= fx_native;
-            out.push_back({9, path(at), "calls what the program that uses this library gives it"});
+            out.push_back({9, path(at), "calls what another program or library can give it"});
         }
         if (t->kind == TypeKind::dyn) {
             for (const Reach::Table& table : reach_.tables()) {
@@ -567,7 +649,7 @@ void check_effects(const Program& program, const Sources& sources, const Names& 
     // Nothing's worked out for a program that says nothing.
     if (!says_effects(program.modules)) return;
     Reach reach(program, sources, names, options);
-    Effects effects(program, names, reach, true);
+    Effects effects(program, names, reach, true, options.library);
     // Each instance of a generic function is checked, and the first that fails is enough.
     std::unordered_set<const Item*> failed;
     for (const Item* f : program.fns) {
@@ -618,7 +700,7 @@ void check_effects(const Program& program, const Sources& sources, const Names& 
 std::string list_effects(const Program& program, const Sources& sources, const Names& names, const EmitOptions& options,
                          bool json) {
     Reach reach(program, sources, names, options);
-    Effects effects(program, names, reach, true);
+    Effects effects(program, names, reach, true, options.library);
     const Module* main = program.modules.back();
     struct Row {
         const Item* fn;

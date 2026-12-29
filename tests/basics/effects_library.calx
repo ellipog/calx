@@ -35,6 +35,28 @@ pub fn handed(f: fn(i64) -> i64) -> i64 { return f(1) }
 pub fn plain(a: i64) -> i64 { return a * 2 }
 "#
 
+// Another program can give what its own `dyn` or function value gives back too. A type that no `@export`
+// function takes is the library's own.
+const HOSTED: str = #"
+interface Host { fn log(self, s: str) }
+interface Shape { fn area(self) -> i64 }
+interface Own { fn size(self) -> i64 }
+struct Square { a: i64 }
+impl Own for Square { fn size(self) -> i64 { return self.a } }
+
+@export
+pub fn init(h: dyn Host) { h.log("up") }
+@export
+pub fn call(f: fn(i64) -> i64) -> i64 { return f(1) }
+@export
+pub fn made(make: fn() -> Box<dyn Shape>) -> i64 { return area(make().value) }
+@export
+pub fn plain(a: i64) -> i64 { return size(Square { a }) }
+
+fn area(s: dyn Shape) -> i64 { return s.area() }
+fn size(s: dyn Own) -> i64 { return s.size() }
+"#
+
 const BREAKS: str = #"
 import std.time.{Timestamp}
 
@@ -66,13 +88,28 @@ fn main() {
     let breaks = "{dir}/breaks.calx"
     let large = "{dir}/large.calx"
     write_text(library, LIBRARY)!
+    let hosted = "{dir}/hosted.calx"
     write_text(breaks, BREAKS)!
+    write_text(hosted, HOSTED)!
     write_text(large, many())!
 
     let said = calx(["check", "--lib", library.copy()])
     println("{said.contains("`call` is `@deterministic`, but it can run code Calx can't look into")}")    // out: true
     println("{said.contains("`ask` is `@deterministic`, but it can run code Calx can't look into")}")    // out: true
     println("{said.contains("2 errors")}")    // out: true
+
+    print("{calx(["effects", "--lib", hosted.copy()])}")
+    // out: Square.size  none
+    // out: init         native: calls what another program or library can give it
+    // out: call         native: calls what another program or library can give it
+    // out: made         native: calls what another program or library can give it
+    // out: plain        none
+    // out: area         native: calls what another program or library can give it
+    // out: size         none
+
+    // In a program, `@export` changes nothing.
+    write_text(hosted, "{HOSTED}\nfn main() \{ println(\"\{plain(1)\}\") \}\n")!
+    println("{calx(["effects", hosted.copy()]).contains("native")}")    // out: false
 
     // It's listed though the program doesn't pass its own check, and for a system it isn't on.
     print("{calx(["effects", breaks.copy()])}")

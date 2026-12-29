@@ -349,7 +349,8 @@ fn main() {
 - **A check that stops when its time runs out reads the clock**, such as [`std.model`](../std/model.md)'s, since a slower machine can get another answer.
 - **A generic function is checked for each type it's used with**, and so not at all where it isn't used.
 - **A type's own `==`, order, hash and `drop` count** in a function that uses the type. Its `Display` counts where one is printed.
-- **On an `@export` function**, a function value or a `dyn` it calls can come from the program that uses the library, and counts as `"native"`. `@effects("given")` allows it.
+- **A function value or a `dyn` from another program or library** is `"native"`: one that a library's `@export` functions are given, or that's found in a library the program opens. It counts wherever one of that type is called. `@effects("given")` allows it.
+- **`caller()` doesn't count.** It's the place of the call, which is the same each run.
 - **It costs nothing when the program runs.** The C is the same with it and without. A build takes longer: with one of these anywhere, each build looks at the whole program again.
 
 Where a module imports an attribute of that name from a library, it's the library's on a struct, an enum or a function. On a method it's always the compiler's.

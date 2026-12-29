@@ -59,8 +59,26 @@ fn shown(n: i64) -> String {    // error: `shown` is `@deterministic`, but it ca
     }
 }
 
+@deterministic
+fn same(n: i64, other: Panic) -> bool {    // error: `same` is `@deterministic`, but it can use what the whole program shares
+    return match isolate(|| boom(n)) {
+        ok(_) => false,
+        err(p) => p == other,
+    }
+}
+
+// A field that's given another value isn't read.
+@deterministic
+fn stripped(p: own Panic) -> Panic {
+    var q = p
+    q.context = []
+    return q
+}
+
 fn main() {
     push_context("here")
+    let made = Panic { message: "a", location: "b", trace: "", thread: "main", context: [] }
+    println("{same(1, made)} {stripped(made).message}")
     println("{message(1)} {by_pattern(1)} {context_of(1)} {thread_of(1)} {trace_of(1)} {shown(1)}")
     pop_context()
 }
