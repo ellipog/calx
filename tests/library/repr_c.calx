@@ -1,0 +1,193 @@
+// `@repr(c)` lays a struct out as C does, and a library's header declares it, with checks that the
+// host's compiler lays it out the same way. The host is compiled as C and as C++, reads and writes
+// every kind of field, and is refused where something changed the layout.
+// mode: once
+// file: main.calx
+import std.env.{os, script, variable}
+import std.fs.{read_text}
+import std.path.{join, parent_dir}
+import std.process.{Command}
+
+fn run(exe: String, args: List<String>, dir: String) -> String {
+    match Command.new(exe).args(args).dir(dir).output() {
+        ok(o) => {
+            let text = "{o.text()}{o.error_text()}".trim_end()
+            return if o.status.success() { text } else { "{text} [{o.status}]" }
+        },
+        err(e) => return "can't run {exe}: {e}",
+    }
+}
+
+fn main() {
+    let calx = variable("CALX") ?? String("calx")
+    let clang = variable("CALX_CC") ?? String("clang")
+    let dir = parent_dir(script()!)!
+    let windows = os() == "windows"
+    let lib = match os() {
+        "windows" => "shapes.dll",
+        "macos" => "libshapes.dylib",
+        _ => "libshapes.so",
+    }
+    println("built:{run(calx, ["build", "--cdylib", "shapes.calx", "-o", String(lib)], dir.copy())}")    // out: built:
+
+    let header = read_text(join(dir.copy(), "shapes.h"))! ?? String()
+    var inside = false
+    for line in header.lines() {
+        inside = inside or line.starts_with("struct app_") or line.starts_with("union app_")
+        if inside {
+            println(line)
+        }
+        inside = inside and line != "\};"
+    }
+    // out: struct app_point {
+    // out:     float x;
+    // out:     float y;
+    // out: };
+    // out: union app_extra {
+    // out:     int64_t whole;
+    // out:     app_point at;
+    // out: };
+    // out: struct app_item {
+    // out:     uint8_t kind;
+    // out:     uint64_t id;
+    // out:     app_point corners[2];
+    // out:     uint8_t tag[3];
+    // out:     double weight;
+    // out:     /// The next item, or null.
+    // out:     app_item* next;
+    // out:     bool (*seen)(uint8_t*, const app_item*);
+    // out:     uint8_t* ctx;
+    // out:     bool last;
+    // out:     int16_t class_;
+    // out:     app_extra extra;
+    // out: };
+
+    for (name, options) in [("c11", "-std=c11"), ("cxx", "-xc++")] {
+        let exe = "{name}{if windows { ".exe" } else { "" }}"
+        var words: List<String> = [String(options), "-Wall", "-Wextra", "-Werror", "host.c"]
+        if windows {
+            words.extend(["-xnone", "shapes.lib"])
+        } else {
+            words.extend(["-L", ".", "-lshapes"])
+            words.push(if os() == "macos" { "-Wl,-rpath,@loader_path" } else { "-Wl,-rpath,$ORIGIN" })
+        }
+        words.extend(["-o", exe.copy()])
+        println("{name}:{run(clang.copy(), words, dir.copy())}")
+        println(run(join(dir.copy(), exe), [], dir.copy()))
+    }
+    // out: c11:
+    // out: sum 1218 seen 7 changed 8 null -1 status 0
+    // out: cxx:
+    // out: sum 1218 seen 7 changed 8 null -1 status 0
+
+    // A host whose packing isn't the library's doesn't compile, rather than read the wrong bytes.
+    let packed = run(clang.copy(), ["-fsyntax-only", "-std=c11", "-DPACKED", "host.c"], dir.copy())
+    println("{packed.contains("app_item has another size here")} {packed.contains("app_item.id is elsewhere here")}")
+    // out: true true
+
+    // Packing preserves both offsets and the size of app_point. Only its alignment changes.
+    let c99 = run(clang.copy(), ["-fsyntax-only", "-std=c99", "-DPACKED", "host.c"], dir.copy())
+    let cpp = run(clang, ["-fsyntax-only", "-xc++", "-std=c++17", "-DPACKED", "host.c"], dir)
+    println("{c99.contains("calx_align_check_app_point")}")
+    // out: true
+    for text in [packed, cpp] {
+        println("{text.contains("app_point has another alignment here")} {text.contains("app_point has another size here")}")
+    }
+    // out: true false
+    // out: true false
+}
+
+// file: shapes.calx
+/// Where a corner is.
+@repr(c, "app_point")
+pub struct Point {
+    pub x: f32
+    pub y: f32
+}
+
+@repr(c_union, "app_extra")
+struct Extra {
+    whole: i64
+    at: Point
+}
+
+/// One item, whose fields C sees in this order.
+@repr(c, "app_item")
+struct Item {
+    kind: u8
+    id: u64
+    corners: [Point; 2]
+    tag: [u8; 3]
+    weight: f64
+    /// The next item, or null.
+    next: *Item
+    seen: extern "C" fn(*u8, *const Item) -> bool
+    ctx: *u8
+    last: bool
+    class: i16
+    extra: Extra
+}
+
+/// Adds up an item, tells its `seen`, and changes the one after it. Gives -1 for null.
+@export_c
+fn item_sum(item: *const Item) -> i64 {
+    if unsafe { item.is_null() } {
+        return -1
+    }
+    let it = unsafe { item.read() }
+    var sum = i64.wrap(it.id) + i64(it.kind) + i64(it.class) + i64.saturate(it.weight) + unsafe { it.extra.whole }
+    for p in it.corners {
+        sum += i64.saturate(p.x + p.y)
+    }
+    for b in it.tag {
+        sum += i64(b)
+    }
+    unsafe {
+        if not it.next.is_null() {
+            var after = it.next.read()
+            after.class += 1
+            it.next.write(after)
+        }
+        _ = (it.seen)(it.ctx, item)
+    }
+    return sum
+}
+
+// file: host.c
+#ifdef PACKED
+#pragma pack(1)
+#endif
+#include <stdio.h>
+#include <string.h>
+#include "shapes.h"
+
+static bool seen(uint8_t* ctx, const app_item* item) {
+    *(int*)(void*)ctx = item->kind;
+    return true;
+}
+
+int main(void) {
+    int kind = 0;
+    app_item first, second;
+    calx_init();
+    memset(&first, 0, sizeof first);
+    memset(&second, 0, sizeof second);
+    second.class_ = 7;
+    first.kind = 7;
+    first.id = 1000;
+    first.corners[1].x = 3.5f;
+    first.corners[1].y = 1.5f;
+    first.tag[2] = 6;
+    first.weight = 90.75;
+    first.next = &second;
+    first.seen = seen;
+    first.ctx = (uint8_t*)&kind;
+    first.last = true;
+    first.class_ = 10;
+    first.extra.whole = 100;
+    long long sum = (long long)item_sum(&first);
+    long long null = (long long)item_sum(NULL);
+    int status = calx_shutdown();
+    printf("sum %lld seen %d changed %d null %lld status %d\n", sum, kind, second.class_, null, status);
+    return 0;
+}

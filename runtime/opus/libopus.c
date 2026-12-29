@@ -28,6 +28,22 @@
 /* What opus_get_version_string gives after "libopus ", as configure sets it from package_version. */
 #define PACKAGE_VERSION "1.5.2"
 
+#if defined(__arm__)
+/* Without a 64-bit processor libopus multiplies in 32-bit steps that round otherwise, so its sound
+ * would differ a little from every other system's. arch.h asks for LP64, and is included here with it
+ * said, after the system's headers, which mean something else by it (CLX-936). */
+#include <limits.h>
+#include <math.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#define __LP64__ 1
+#include "celt/arch.h"
+#undef __LP64__
+#endif
+
 #include "celt/bands.c"
 #include "celt/celt.c"
 #include "celt/celt_encoder.c"

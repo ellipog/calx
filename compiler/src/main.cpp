@@ -130,6 +130,8 @@ const std::vector<HelpGroup>& help_groups() {
           {"--cdylib", "", "build a C-ABI shared library and its C header, to load dynamically or link"},
           {"--plugin", "", "build a standalone C-ABI plugin (`--safe-only` by default, always with `--fuel`) with `calx_plugin_info` metadata"},
           {"--safe-only", "", "forbid `unsafe` and `extern` outside `std` and blessed SDK glue modules"},
+          {"--sealed", "", "build source nobody trusts: `--safe-only`, and no `@attribute` functions, `embed`, C or git of its own"},
+          {"--trust-package", "DIR", "with `--sealed`, trust the package in the folder DIR"},
           {"--allow-unsafe", "", "allow `unsafe` and `extern` in a `--plugin` build, stamping `trusted_required = true`"},
           {"--allow-unsafe-module", "MOD", "bless module `MOD` (or prefix) as SDK ABI glue allowed to use `unsafe` under `--safe-only`"},
           {"--xcframework", "", "build a static library for an iPhone and the simulator, in an XCFramework Xcode links"},
@@ -235,6 +237,10 @@ int usage(bool asked = false) {
         "  --plugin    build a standalone C-ABI plugin (--safe-only by default, always with --fuel)\n"
         "              with calx_plugin_info\n"
         "  --safe-only forbid unsafe and extern outside std and blessed SDK glue modules\n"
+        "  --sealed    build source nobody trusts: --safe-only, and no @attribute functions, embed,\n"
+        "              C or git of its own\n"
+        "  --trust-package DIR\n"
+        "              with --sealed, trust the package in the folder DIR\n"
         "  --allow-unsafe\n"
         "              permit unsafe and extern in a --plugin build, stamping trusted_required = true\n"
         "  --allow-unsafe-module MOD\n"
@@ -275,6 +281,7 @@ struct Options {
     bool safe_only = false;  // `--safe-only`, forbid `unsafe`/`extern` outside `std` and blessed modules
     bool allow_unsafe = false;  // `--allow-unsafe`, opt-in for trusted `--plugin` builds
     std::vector<std::string> allow_unsafe_modules;  // `--allow-unsafe-module MOD`
+    Sealing sealing;  // `--sealed`, and `--trust-package DIR` (CLX-968)
     bool xcframework = false;  // `--xcframework`: a static library for iOS, both kinds, for Xcode (CLX-408)
     bool fuel = false;  // `--fuel`: a tick at each loop turn and function entry, for std.plugin's budgets (CLX-6)
     bool plugin_stack = false;
@@ -289,8 +296,29 @@ struct Options {
     std::vector<std::string> library_folders;
 
     bool is_clib() const { return staticlib || cdylib || plugin; }
-    bool effective_safe_only() const { return safe_only || (plugin && !allow_unsafe); }
+    bool effective_safe_only() const { return safe_only || sealing.on || (plugin && !allow_unsafe); }
 };
+
+// `--trust-package DIR` or `--trust-package=DIR` at `argv[i]` (CLX-968): 1 if it was one, 0 if it's
+// something else, and 2, the status to stop with, if DIR isn't a package's folder.
+int trust_package_option(int argc, char** argv, int& i, Options& opt) {
+    std::string a = argv[i];
+    std::string v;
+    if (a.rfind("--trust-package=", 0) == 0) v = a.substr(16);
+    else if (a != "--trust-package") return 0;
+    else v = i + 1 < argc ? argv[++i] : "";
+    if (v.empty() || v[0] == '-') {
+        std::fprintf(stderr, "calx: --trust-package takes a package's folder, such as `--trust-package vendor/sdk`\n");
+        return 2;
+    }
+    std::string dir = real_folder(v);
+    if (!file_exists(dir + "/calx.toml")) {
+        std::fprintf(stderr, "calx: --trust-package takes a package's folder, and there's no calx.toml in %s\n", v.c_str());
+        return 2;
+    }
+    opt.sealing.trusted.push_back(std::move(dir));
+    return 1;
+}
 
 int allow_unsafe_module_option(int argc, char** argv, int& i, Options& opt) {
     std::string a = argv[i];
@@ -314,6 +342,7 @@ CheckOptions check_options_for(const Options& opt, const PackageSet* packages) {
     co.c_library_kind = opt.plugin ? "plugin" : opt.cdylib ? "shared library" : "static library";
     co.plugin = opt.plugin;
     co.safe_only = opt.effective_safe_only();
+    co.sealed = opt.sealing.on;
     co.allow_unsafe_modules = opt.allow_unsafe_modules;
     co.target = opt.target;
     if (packages && packages->any()) {
@@ -336,6 +365,7 @@ EmitOptions emit_options_for(const Options& opt) {
     eo.plugin_stack = opt.plugin_stack;
     eo.plugin_interrupt = opt.plugin_interrupt;
     eo.wasm32 = is_wasm(opt.target);
+    eo.ptr32 = is_32bit(opt.target);
     eo.calx_version = CALX_VERSION;
     return eo;
 }
@@ -993,6 +1023,7 @@ struct Front {
         loader = std::make_unique<ModuleLoader>(pc, sources, home, home_error);
         PackageOptions po;
         po.enabled = packages;
+        po.sealing = opt.sealing;
         loader->use_packages(po);
         loader->load(file);
         double load_ms = ms(t0);
@@ -1009,6 +1040,7 @@ struct Front {
             if (opt.command == "expand") xo.shown = &shown;
             xo.answer_file = &expand_answer;
             xo.printed = &expand_printed;
+            xo.sealing = opt.sealing;
             if (capture_incr) {
                 xo.closure_modules = &attr_closure_mods;
                 xo.generated_by_module = &generated_by_mod;
@@ -1404,6 +1436,8 @@ std::vector<std::string> record_key_strings(const Options& opt) {
                                     env("DEVELOPER_DIR")};  // which Xcode, whose SDKs a build for iOS takes
     if (opt.is_clib()) key.push_back("clib:" + std::filesystem::path(build_output_path(opt)).filename().string());
     for (const std::string& m : opt.allow_unsafe_modules) key.push_back("--allow-unsafe-module=" + m);
+    if (opt.sealing.on) key.push_back("--sealed");
+    for (const std::string& t : opt.sealing.trusted) key.push_back("--trust-package=" + t);
     for (const std::string& l : opt.libraries) key.push_back("-l" + l);
     for (const std::string& f : opt.library_folders) key.push_back("-L" + f);
     return key;
@@ -1453,6 +1487,14 @@ RunPath run_path(const Options& opt, bool serve, const std::string& exe) {
     const char* kind = opt.command == "test" ? "test" : "program";
     const char* mode = opt.mode == BuildMode::release ? "release" : "debug";
     return RunPath(exe, {"run", where, kind, mode}, name);
+}
+
+// What starts a program built for another system, with its path and arguments after it: the
+// program CALX_RUNNER names, such as QEMU's `qemu-arm`, or "" if there's none or the program is
+// for this one (CLX-936).
+std::string runner_of(const Options& opt) {
+    const char* v = opt.target == kHost ? nullptr : std::getenv("CALX_RUNNER");
+    return v ? v : "";
 }
 
 // What `run`, `build` and `test` do with the program they built, or found unchanged in the cache,
@@ -1547,7 +1589,10 @@ int finish(const Options& opt, bool serve, const std::string& exe, const std::ve
     // Its full path is `std.env.script()`, as Python's `__file__` is, and this compiler's is in
     // CALX, as Python's `sys.executable` is.
     if (!serve) set_run_environment(opt.input);
-    int status = run_last(run, serve ? opt.command : opt.input, &at);
+    // The runner is argv[0] itself, so it gets its own path there.
+    std::string runner = runner_of(opt);
+    if (!runner.empty()) run.insert(run.begin(), runner);
+    int status = run_last(run, !runner.empty() ? "" : serve ? opt.command : opt.input, &at);
     if (status < 0) {
         cant_run(at.path());
         return 1;
@@ -1775,6 +1820,10 @@ int main(int argc, char** argv) {
             opt.plugin_interrupt = true;
         } else if (a == "--safe-only") {
             opt.safe_only = true;
+        } else if (a == "--sealed") {
+            opt.sealing.on = true;
+        } else if (int got = trust_package_option(argc, argv, i, opt)) {
+            if (got == 2) return 2;
         } else if (a == "--allow-unsafe") {
             opt.allow_unsafe = true;
         } else if (int got = allow_unsafe_module_option(argc, argv, i, opt)) {
@@ -1883,12 +1932,27 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "calx: --safe-only forbids `unsafe` and `extern`, and --allow-unsafe permits them; pick one\n");
         return 2;
     }
+    if (opt.sealing.on && (opt.allow_unsafe || !opt.allow_unsafe_modules.empty())) {
+        std::fprintf(stderr, "calx: --sealed goes by the package code is from, not its module's name; name the package's folder with "
+                             "`--trust-package` in place of `%s`\n", opt.allow_unsafe ? "--allow-unsafe" : "--allow-unsafe-module");
+        return 2;
+    }
+    if (!opt.sealing.trusted.empty() && !opt.sealing.on) {
+        std::fprintf(stderr, "calx: --trust-package is for `--sealed` builds; every package is trusted without it\n");
+        return 2;
+    }
+    if (opt.sealing.on && opt.command != "build" && opt.command != "check" && opt.command != "emit-c" && opt.command != "expand") {
+        std::fprintf(stderr, "calx: --sealed is about what a build does, and `calx %s` runs the program too; use it with `build`, `check`, "
+                             "`emit-c` or `expand`\n", opt.command.c_str());
+        return 2;
+    }
     if (opt.allow_unsafe && !opt.plugin) {
         std::fprintf(stderr, "calx: --allow-unsafe is for `--plugin` builds, which enforce `--safe-only` by default\n");
         return 2;
     }
     // CLX-409: what's built for another system runs there, not here, so it's built, or checked.
-    if (opt.target != kHost && opt.command != "build" && opt.command != "check" && opt.command != "emit-c") {
+    // With CALX_RUNNER, `calx run` starts it with that, such as an emulator (CLX-936).
+    if (opt.target != kHost && !(opt.command == "run" && !runner_of(opt).empty()) && opt.command != "build" && opt.command != "check" && opt.command != "emit-c") {
         std::fprintf(stderr, "calx: a program built for %s doesn't run on this %s; build it with `calx build --target %s`%s\n",
                      target_name(opt.target).c_str(), target_label(kHost).c_str(), target_name(opt.target).c_str(),
                      opt.target.os == Os::ios ? ", or `--staticlib` for an app to link" : "");
@@ -1905,6 +1969,11 @@ int main(int argc, char** argv) {
         const char* flag = opt.library ? "--lib" : opt.staticlib ? "--staticlib" : opt.cdylib ? "--cdylib" : "--plugin";
         std::fprintf(stderr, "calx: wasm32 builds a .wasm module directly; leave out `%s` and export functions with `@export_c`\n",
                      flag);
+        return 2;
+    }
+    // Everything is linked into a program for armv7-linux, which can't open a library (CLX-936).
+    if ((opt.library || opt.staticlib || opt.cdylib || opt.plugin) && is_armv7(opt.target)) {
+        std::fprintf(stderr, "calx: only programs can be built for armv7-linux so far, not libraries or plugins\n");
         return 2;
     }
     // The wasm32 runtime has no fuel counter, stack floor or std.plugin calls to stop a run with.
@@ -1934,8 +2003,9 @@ int main(int argc, char** argv) {
     // program it made, which is still in the cache, without reading or checking anything.
     std::int64_t started = stamp_now();
     std::string record;
-    // Nothing's checked out around code given on the command line or by an editor (CLX-847).
-    std::string main_file = opt.command == "eval" || serve || opt.stdin_text ? std::string() : opt.input;
+    // Nothing's checked out around code given on the command line or by an editor (CLX-847). A sealed
+    // build doesn't ask, as a repository's own settings can name programs for git to run (CLX-968).
+    std::string main_file = opt.command == "eval" || serve || opt.stdin_text || opt.sealing.on ? std::string() : opt.input;
     if ((opt.command == "run" || opt.command == "build" || opt.command == "test" || opt.command == "check") &&
         !opt.stdin_text && !opt.xcframework && (!opt.json || opt.command == "check")) {
         record = record_for(opt);

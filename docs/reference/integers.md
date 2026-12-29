@@ -34,7 +34,7 @@ fn main() {
 - An integer literal takes its type from where it's used: `let x: u8 = 200`, `wide + 1` where `wide` is an `i64`, or an argument of type `u16`. When nothing gives it a type, it's an `i32`.
 - A suffix fixes the type: `5i64`, `255u8`, `3usize`.
 - A literal must fit its type, or it's a compile error. That includes hex: Java's `int` literal `0x9E3779B9` is a bit pattern that doesn't fit in an `i32`, so Calx writes it `i32.wrap(0x9E3779B9u32)`.
-- A `usize` literal must fit in 32 bits, since `usize` is 32 bits on `wasm32`.
+- A `usize` literal must fit in 32 bits, since `usize` is 32 bits on `wasm32` and `armv7-linux`.
 - `-128i8` is one literal, so the minimum of each type can be written directly.
 
 ```calx

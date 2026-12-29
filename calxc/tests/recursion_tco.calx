@@ -1,0 +1,29 @@
+fn fib(n: i64) -> i64 {
+    if n <= 1 {
+        return n
+    }
+    return fib(n - 1) + fib(n - 2)
+}
+
+fn sum_tail(n: i64, acc: i64) -> i64 {
+    if n <= 0 {
+        return acc
+    }
+    return sum_tail(n - 1, acc + n)
+}
+
+fn add6(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> i64 {
+    return a + b * 2 + c * 3 + d * 4 + e * 5 + f * 6
+}
+
+fn main() {
+    let f25 = fib(25)
+    println("fib(25)={f25}")
+    let t = sum_tail(100000, 0)
+    println("sum_tail(100000)={t}")
+    let s6 = add6(1, 2, 3, 4, 5, 6)
+    println("add6={s6}")
+    assert(f25 == 75025, "fib25")
+    assert(t == 5000050000, "sum_tail")
+    assert(s6 == 91, "add6")
+}

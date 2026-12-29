@@ -1,0 +1,92 @@
+// What calxc makes for Linux (CLX-937, CLX-938): programs that can be started, linked with C's
+// libraries only when they call C, and an error where C can't be called yet. For Linux on x64, with
+// `CALX` naming calxc and clang to build a library.
+// file: main.calx
+import std.env.{script, variable}
+import std.fs.{make_dir_all, metadata, read}
+import std.path.{join, parent_dir}
+import std.process.{Command}
+
+fn run(exe: String, args: List<String>, dir: String) -> String {
+    match Command.new(exe).args(args).dir(dir).output() {
+        ok(o) => {
+            let text = "{o.text()}{o.error_text()}".trim_end()
+            return if o.status.success() { text } else { "{text} [{o.status}]" }
+        },
+        err(e) => return "can't run {exe}: {e}",
+    }
+}
+
+fn has(bytes: List<u8>, text: str) -> bool {
+    let want = text.bytes()
+    for i in 0usize..bytes.len() - want.len() {
+        var same = true
+        for k in 0usize..want.len() {
+            if bytes[i + k] != want[k] { same = false; break }
+        }
+        if same { return true }
+    }
+    return false
+}
+
+fn main() {
+    let calx = variable("CALX") ?? String("calxc")
+    let dir = parent_dir(script()!)!
+    let out = join(dir.copy(), "out")
+    make_dir_all(out.copy())!
+
+    println(run(calx.copy(), ["run", "plain.calx", "--", "a b", "c"], dir.copy()))    // out: [a b, c]
+    println(run(calx.copy(), ["build", "plain.calx", "-o", "out/plain"], dir.copy()))    // out:
+    println(run(join(out.copy(), "plain"), ["d"], dir.copy()))    // out: [d]
+    println("{(metadata(join(out.copy(), "plain"))!.mode & 0o111) == 0o111}")    // out: true
+    println("static: {not has(read(join(out.copy(), "plain"))!, "ld-linux")}")    // out: static: true
+
+    let made = run(variable("CALX_CC") ?? String("clang"), ["-shared", "-fPIC", "three.c", "-o", "out/libthree.so"], dir.copy())
+    if not made.is_empty() { println("building libthree.so: {made}") }
+    println(run(calx.copy(), ["build", "-L", "out", "linked.calx", "-o", "out/linked"], dir.copy()))    // out:
+    println(run(join(out.copy(), "linked"), [], dir.copy()))    // out: 3 7 2.5 1.5 21.25
+    println("dynamic: {has(read(join(out.copy(), "linked"))!, "ld-linux")}")    // out: dynamic: true
+
+    // An error rather than a program whose calls give 0
+    let arm = run(calx.copy(), ["build", "--target", "linux-arm64", "linked.calx", "-L", "out", "-o", "out/arm"], dir.copy())
+    println("{arm.contains("`three`")} {arm.contains("yet")}")    // out: true true
+    let lib = run(calx.copy(), ["build", "--cdylib", "lib.calx", "-o", "out/lib.so"], dir.copy())
+    println("{lib.contains("`abs`")} {lib.contains("yet")}")    // out: true true
+}
+
+// file: plain.calx
+import std.env.{args}
+
+fn main() {
+    println("{args()}")
+}
+
+// file: linked.calx
+@link("three")
+extern "C" {
+    fn three() -> i32
+    fn calls_back(f: extern "C" fn(i32, f64, f32) -> f64) -> f64
+}
+
+@export_c("linux_programs_floats")
+fn floats(a: i32, b: f64, c: f32) -> f64 {
+    print(" {a} {b} {c} ")
+    return f64(a) * b + f64(c) * 2.5
+}
+
+fn main() {
+    print("{unsafe { three() }}")
+    println("{unsafe { calls_back(floats) }}")
+}
+
+// file: lib.calx
+extern "C" fn abs(x: i32) -> i32
+
+@export_c("linux_programs_size")
+pub fn size(x: i32) -> i32 {
+    return unsafe { abs(x) }
+}
+
+// file: three.c
+int three(void) { return 3; }
+double calls_back(double (*f)(int, double, float)) { return f(7, 2.5, 1.5f); }

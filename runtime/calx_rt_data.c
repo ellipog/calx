@@ -167,7 +167,7 @@ cx_String cx_string_from(cx_str s) {
 /* A long key takes the string's buffer, cut to the text's length so the key knows its size, or a
  * copy of bytes the string doesn't own: a literal's, an interned string's or a view's (CLX-316). */
 cx_skey cx_skey_long(cx_String s) {
-    if (s.len >> 56) cx_panic_capacity();
+    if ((cx_u64)s.len >> 56) cx_panic_capacity();
     cx_skey k;
     if ((cx_isize)s.cap > 0) {
         k.h.ptr = s.cap == s.len ? s.ptr : (cx_u8*)cx_realloc(s.ptr, s.cap, s.len);

@@ -1,0 +1,702 @@
+// Greenfield single-pass flat-array Lexer for Calx.
+// Produces a contiguous List<Token> with exact byte offsets and 1-based line/col spans.
+
+pub enum TokKind {
+    Eof
+    Ident
+    IntLit
+    FloatLit
+    StrLit
+    RawStrLit
+    CharLit
+    ByteLit
+    // Keywords
+    KwFn
+    KwPub
+    KwLet
+    KwVar
+    KwConst
+    KwStruct
+    KwEnum
+    KwImpl
+    KwInterface
+    KwExtern
+    KwFail
+    KwModule
+    KwImport
+    KwIf
+    KwElse
+    KwWhile
+    KwFor
+    KwIn
+    KwLoop
+    KwBreak
+    KwContinue
+    KwReturn
+    KwMatch
+    KwTrue
+    KwFalse
+    KwNone
+    KwAnd
+    KwOr
+    KwNot
+    KwMut
+    KwOwn
+    KwUnsafe
+    KwAs
+    KwTry
+    KwType
+    // Delimiters
+    LParen
+    RParen
+    LBrace
+    RBrace
+    LBracket
+    RBracket
+    Comma
+    Colon
+    ColonColon
+    Semi
+    Dot
+    DotDot
+    DotDotEq
+    Arrow
+    FatArrow
+    At
+    Question
+    QuestionQuestion
+    Bang
+    // Operators
+    Plus
+    Minus
+    Star
+    Slash
+    Percent
+    Eq
+    EqEq
+    NotEq
+    Lt
+    LtEq
+    Gt
+    GtEq
+    Amp
+    Pipe
+    Caret
+    Tilde
+    Shl
+    Shr
+    UShr
+    PlusEq
+    MinusEq
+    StarEq
+    SlashEq
+    PercentEq
+    AmpEq
+    PipeEq
+    CaretEq
+    ShlEq
+    ShrEq
+    UShrEq
+    Error
+}
+
+pub struct Token {
+    pub kind: TokKind
+    pub start: i64
+    pub len: i64
+    pub line: i64
+    pub col: i64
+}
+
+fn is_alpha(b: u8) -> bool {
+    return (b >= b'a' and b <= b'z') or (b >= b'A' and b <= b'Z') or b == b'_'
+}
+
+fn is_digit(b: u8) -> bool {
+    return b >= b'0' and b <= b'9'
+}
+
+fn is_hex(b: u8) -> bool {
+    return is_digit(b) or (b >= b'a' and b <= b'f') or (b >= b'A' and b <= b'F')
+}
+
+fn is_alnum(b: u8) -> bool {
+    return is_alpha(b) or is_digit(b)
+}
+
+fn keyword_kind(s: String) -> TokKind {
+    let n = s.len()
+    if n < 2 or n > 9 { return TokKind.Ident }
+    let c0 = s.byte_at(0)
+    if c0 == b'a' {
+        if s == "and" { return TokKind.KwAnd }
+        if s == "as" { return TokKind.KwAs }
+    } else if c0 == b'b' {
+        if s == "break" { return TokKind.KwBreak }
+    } else if c0 == b'c' {
+        if s == "const" { return TokKind.KwConst }
+        if s == "continue" { return TokKind.KwContinue }
+    } else if c0 == b'e' {
+        if s == "else" { return TokKind.KwElse }
+        if s == "enum" { return TokKind.KwEnum }
+        if s == "extern" { return TokKind.KwExtern }
+    } else if c0 == b'f' {
+        if s == "fn" { return TokKind.KwFn }
+        if s == "for" { return TokKind.KwFor }
+        if s == "fail" { return TokKind.KwFail }
+        if s == "false" { return TokKind.KwFalse }
+    } else if c0 == b'i' {
+        if s == "if" { return TokKind.KwIf }
+        if s == "in" { return TokKind.KwIn }
+        if s == "impl" { return TokKind.KwImpl }
+        if s == "import" { return TokKind.KwImport }
+        if s == "interface" { return TokKind.KwInterface }
+    } else if c0 == b'l' {
+        if s == "let" { return TokKind.KwLet }
+        if s == "loop" { return TokKind.KwLoop }
+    } else if c0 == b'm' {
+        if s == "mut" { return TokKind.KwMut }
+        if s == "match" { return TokKind.KwMatch }
+        if s == "module" { return TokKind.KwModule }
+    } else if c0 == b'n' {
+        if s == "not" { return TokKind.KwNot }
+        if s == "none" { return TokKind.KwNone }
+    } else if c0 == b'o' {
+        if s == "or" { return TokKind.KwOr }
+        if s == "own" { return TokKind.KwOwn }
+    } else if c0 == b'p' {
+        if s == "pub" { return TokKind.KwPub }
+    } else if c0 == b'r' {
+        if s == "return" { return TokKind.KwReturn }
+    } else if c0 == b's' {
+        if s == "struct" { return TokKind.KwStruct }
+    } else if c0 == b't' {
+        if s == "true" { return TokKind.KwTrue }
+        if s == "try" { return TokKind.KwTry }
+        if s == "type" { return TokKind.KwType }
+    } else if c0 == b'u' {
+        if s == "unsafe" { return TokKind.KwUnsafe }
+    } else if c0 == b'v' {
+        if s == "var" { return TokKind.KwVar }
+    } else if c0 == b'w' {
+        if s == "while" { return TokKind.KwWhile }
+    }
+    return TokKind.Ident
+}
+
+fn hex_digit_val(b: u8) -> i64 {
+    if b >= b'0' and b <= b'9' { return i64(b - b'0') }
+    if b >= b'a' and b <= b'f' { return i64(b - b'a') + 10 }
+    if b >= b'A' and b <= b'F' { return i64(b - b'A') + 10 }
+    return -1
+}
+
+fn hex_char(v: i64) -> u8 {
+    if v < 10 { return u8.wrap(i64(b'0') + v) }
+    return u8.wrap(i64(b'A') + (v - 10))
+}
+
+pub fn tok_text(src: String, t: Token) -> String {
+    if t.len <= 0 {
+        return String()
+    }
+    let lo = usize.wrap(t.start)
+    let hi = usize.wrap(t.start + t.len)
+    let raw = src[lo..hi].copy()
+    if match t.kind { ByteLit => true, _ => false } {
+        // Normalize valid Calx byte escapes `b'\{'`, `b'\}'`, and ASCII `b'\u{HH}'`
+        if raw.len() == 5 and raw.byte_at(0) == b'b' and raw.byte_at(1) == b'\'' and raw.byte_at(2) == b'\\' and raw.byte_at(4) == b'\'' {
+            let ec = raw.byte_at(3)
+            if ec == b'{' { return String("b'\{'") }
+            if ec == b'}' { return String("b'\}'") }
+        }
+        if raw.len() >= 8 and raw.byte_at(0) == b'b' and raw.byte_at(1) == b'\'' and raw.byte_at(2) == b'\\' and raw.byte_at(3) == b'u' and raw.byte_at(4) == b'{' and raw.byte_at(raw.len() - 2) == b'}' and raw.byte_at(raw.len() - 1) == b'\'' {
+            let hex = raw[5..raw.len() - 2].copy()
+            if hex.len() >= 1 and hex.len() <= 6 {
+                var cp: i64 = 0
+                var ok_h = true
+                for hi_i in 0usize..hex.len() {
+                    let dv = hex_digit_val(hex.byte_at(hi_i))
+                    if dv < 0 { ok_h = false; break }
+                    cp = (cp << 4) | dv
+                }
+                if ok_h and cp >= 0 and cp <= 127 {
+                    var out = String("b'\\x")
+                    out.push(rune(hex_char((cp >> 4) & 15)))
+                    out.push(rune(hex_char(cp & 15)))
+                    out.push('\'')
+                    return out
+                }
+            }
+        }
+    }
+    return raw
+}
+
+pub fn lex(src: String) -> List<Token> {
+    var out: List<Token> = []
+    let n = i64.wrap(src.len())
+    var i: i64 = 0
+    var line: i64 = 1
+    var col: i64 = 1
+
+    // Skip UTF-8 BOM if present
+    if n >= 3 and src.byte_at(0) == 0xEF and src.byte_at(1) == 0xBB and src.byte_at(2) == 0xBF {
+        i = 3
+    }
+    // Skip Unix shebang line `#!...` at start of file
+    if i + 1 < n and src.byte_at(usize.wrap(i)) == b'#' and src.byte_at(usize.wrap(i + 1)) == b'!' {
+        while i < n and src.byte_at(usize.wrap(i)) != b'\n' {
+            i += 1
+        }
+    }
+
+    while i < n {
+        let b = src.byte_at(usize.wrap(i))
+        // Whitespace
+        if b == b' ' or b == b'\t' or b == b'\r' {
+            i += 1
+            col += 1
+            continue
+        }
+        if b == b'\n' {
+            i += 1
+            line += 1
+            col = 1
+            continue
+        }
+        // Line comment
+        if b == b'/' and i + 1 < n and src.byte_at(usize.wrap(i + 1)) == b'/' {
+            i += 2
+            col += 2
+            while i < n and src.byte_at(usize.wrap(i)) != b'\n' {
+                i += 1
+                col += 1
+            }
+            continue
+        }
+        // Nested block comment
+        if b == b'/' and i + 1 < n and src.byte_at(usize.wrap(i + 1)) == b'*' {
+            var depth: i64 = 1
+            i += 2
+            col += 2
+            while i < n and depth > 0 {
+                let c = src.byte_at(usize.wrap(i))
+                if c == b'/' and i + 1 < n and src.byte_at(usize.wrap(i + 1)) == b'*' {
+                    depth += 1
+                    i += 2
+                    col += 2
+                } else if c == b'*' and i + 1 < n and src.byte_at(usize.wrap(i + 1)) == b'/' {
+                    depth -= 1
+                    i += 2
+                    col += 2
+                } else if c == b'\n' {
+                    i += 1
+                    line += 1
+                    col = 1
+                } else {
+                    i += 1
+                    col += 1
+                }
+            }
+            continue
+        }
+
+        let start = i
+        let sline = line
+        let scol = col
+
+        // Byte literal b'x' (supports escapes like b'\n', b'\'', b'\x03')
+        if b == b'b' and i + 1 < n and src.byte_at(usize.wrap(i + 1)) == b'\'' {
+            i += 2
+            col += 2
+            while i < n {
+                let c = src.byte_at(usize.wrap(i))
+                if c == b'\\' and i + 1 < n {
+                    i += 2
+                    col += 2
+                } else if c == b'\'' {
+                    i += 1
+                    col += 1
+                    break
+                } else {
+                    i += 1
+                    col += 1
+                }
+            }
+            out.push(Token { kind: TokKind.ByteLit, start: start, len: i - start, line: sline, col: scol })
+            continue
+        }
+
+        // Char literal 'x'
+        if b == b'\'' {
+            i += 1
+            col += 1
+            while i < n {
+                let c = src.byte_at(usize.wrap(i))
+                if c == b'\\' and i + 1 < n {
+                    i += 2
+                    col += 2
+                } else if c == b'\'' {
+                    i += 1
+                    col += 1
+                    break
+                } else {
+                    i += 1
+                    col += 1
+                }
+            }
+            out.push(Token { kind: TokKind.CharLit, start: start, len: i - start, line: sline, col: scol })
+            continue
+        }
+
+        // Raw string literal #"..."#, ##"..."##
+        if b == b'#' {
+            var hcnt: i64 = 0
+            while i + hcnt < n and src.byte_at(usize.wrap(i + hcnt)) == b'#' {
+                hcnt += 1
+            }
+            if i + hcnt < n and src.byte_at(usize.wrap(i + hcnt)) == b'"' {
+                i += hcnt + 1
+                col += hcnt + 1
+                while i < n {
+                    let c = src.byte_at(usize.wrap(i))
+                    if c == b'"' {
+                        var mcnt: i64 = 0
+                        while mcnt < hcnt and i + 1 + mcnt < n and src.byte_at(usize.wrap(i + 1 + mcnt)) == b'#' {
+                            mcnt += 1
+                        }
+                        if mcnt == hcnt {
+                            let next_is_brace = i + 1 + hcnt < n and src.byte_at(usize.wrap(i + 1 + hcnt)) == b'{'
+                            if not next_is_brace {
+                                i += 1 + hcnt
+                                col += 1 + hcnt
+                                break
+                            }
+                        }
+                    }
+                    if c == b'\n' {
+                        i += 1; line += 1; col = 1
+                    } else {
+                        i += 1; col += 1
+                    }
+                }
+                out.push(Token { kind: TokKind.RawStrLit, start: start, len: i - start, line: sline, col: scol })
+                continue
+            }
+        }
+
+        // String literal "..." (supports escaped quotes and nested {...} interpolation braces with inner strings/chars/raw strings!)
+        if b == b'"' {
+            i += 1
+            col += 1
+            var brace_depth: i64 = 0
+            var in_inner_str = false
+            var in_inner_char = false
+            while i < n {
+                let c = src.byte_at(usize.wrap(i))
+                if c == b'\\' and i + 1 < n {
+                    i += 2
+                    col += 2
+                } else if in_inner_char {
+                    if c == b'\'' { in_inner_char = false }
+                    if c == b'\n' { i += 1; line += 1; col = 1 } else { i += 1; col += 1 }
+                } else if in_inner_str {
+                    if c == b'"' { in_inner_str = false }
+                    if c == b'\n' { i += 1; line += 1; col = 1 } else { i += 1; col += 1 }
+                } else if brace_depth > 0 and c == b'\'' {
+                    in_inner_char = true
+                    i += 1
+                    col += 1
+                } else if brace_depth > 0 and c == b'#' {
+                    var rh: i64 = 0
+                    while i + rh < n and src.byte_at(usize.wrap(i + rh)) == b'#' { rh += 1 }
+                    if i + rh < n and src.byte_at(usize.wrap(i + rh)) == b'"' {
+                        i += rh + 1; col += rh + 1
+                        while i < n {
+                            let rc = src.byte_at(usize.wrap(i))
+                            if rc == b'"' {
+                                var rm: i64 = 0
+                                while rm < rh and i + 1 + rm < n and src.byte_at(usize.wrap(i + 1 + rm)) == b'#' { rm += 1 }
+                                if rm == rh {
+                                    i += 1 + rh; col += 1 + rh
+                                    break
+                                }
+                            }
+                            if rc == b'\n' { i += 1; line += 1; col = 1 } else { i += 1; col += 1 }
+                        }
+                    } else {
+                        i += 1; col += 1
+                    }
+                } else if c == b'"' {
+                    if brace_depth == 0 {
+                        i += 1
+                        col += 1
+                        break
+                    } else {
+                        in_inner_str = true
+                        i += 1
+                        col += 1
+                    }
+                } else if c == b'{' {
+                    if i + 1 < n and src.byte_at(usize.wrap(i + 1)) == b'{' and brace_depth == 0 {
+                        i += 2
+                        col += 2
+                    } else {
+                        brace_depth += 1
+                        i += 1
+                        col += 1
+                    }
+                } else if c == b'}' {
+                    if brace_depth > 0 {
+                        brace_depth -= 1
+                    }
+                    i += 1
+                    col += 1
+                } else if c == b'\n' {
+                    i += 1
+                    line += 1
+                    col = 1
+                } else {
+                    i += 1
+                    col += 1
+                }
+            }
+            out.push(Token { kind: TokKind.StrLit, start: start, len: i - start, line: sline, col: scol })
+            continue
+        }
+
+        // Identifiers & Keywords
+        if is_alpha(b) {
+            i += 1
+            col += 1
+            while i < n and is_alnum(src.byte_at(usize.wrap(i))) {
+                i += 1
+                col += 1
+            }
+            let word = src[usize.wrap(start)..usize.wrap(i)].copy()
+            let k = keyword_kind(word)
+            out.push(Token { kind: k, start: start, len: i - start, line: sline, col: scol })
+            continue
+        }
+
+        // Numbers (int or float, with 0x/0b/0o and type suffixes)
+        if is_digit(b) {
+            var is_float = false
+            if b == b'0' and i + 1 < n {
+                let nx = src.byte_at(usize.wrap(i + 1))
+                if nx == b'x' or nx == b'X' or nx == b'b' or nx == b'B' or nx == b'o' or nx == b'O' {
+                    i += 2
+                    col += 2
+                    while i < n and (is_hex(src.byte_at(usize.wrap(i))) or src.byte_at(usize.wrap(i)) == b'_') {
+                        i += 1
+                        col += 1
+                    }
+                    // Optional integer suffix (u8, i32, u64, usize, etc.)
+                    while i < n and is_alnum(src.byte_at(usize.wrap(i))) {
+                        i += 1
+                        col += 1
+                    }
+                    out.push(Token { kind: TokKind.IntLit, start: start, len: i - start, line: sline, col: scol })
+                    continue
+                }
+            }
+            while i < n and (is_digit(src.byte_at(usize.wrap(i))) or src.byte_at(usize.wrap(i)) == b'_') {
+                i += 1
+                col += 1
+            }
+            // Fractional part (don't eat `..` range operator!)
+            if i + 1 < n and src.byte_at(usize.wrap(i)) == b'.' and is_digit(src.byte_at(usize.wrap(i + 1))) {
+                is_float = true
+                i += 1
+                col += 1
+                while i < n and (is_digit(src.byte_at(usize.wrap(i))) or src.byte_at(usize.wrap(i)) == b'_') {
+                    i += 1
+                    col += 1
+                }
+            }
+            // Exponent part
+            if i < n and (src.byte_at(usize.wrap(i)) == b'e' or src.byte_at(usize.wrap(i)) == b'E') {
+                is_float = true
+                i += 1
+                col += 1
+                if i < n and (src.byte_at(usize.wrap(i)) == b'+' or src.byte_at(usize.wrap(i)) == b'-') {
+                    i += 1
+                    col += 1
+                }
+                while i < n and (is_digit(src.byte_at(usize.wrap(i))) or src.byte_at(usize.wrap(i)) == b'_') {
+                    i += 1
+                    col += 1
+                }
+            }
+            // Optional numeric suffix (i32, u64, usize, f64, f32)
+            if i < n and is_alpha(src.byte_at(usize.wrap(i))) {
+                let suf_b = src.byte_at(usize.wrap(i))
+                if suf_b == b'f' {
+                    is_float = true
+                }
+                while i < n and is_alnum(src.byte_at(usize.wrap(i))) {
+                    i += 1
+                    col += 1
+                }
+            }
+            let nk = if is_float { TokKind.FloatLit } else { TokKind.IntLit }
+            out.push(Token { kind: nk, start: start, len: i - start, line: sline, col: scol })
+            continue
+        }
+
+        // Multi-char & single-char punctuation/operators
+        let b1: u8 = if i + 1 < n { src.byte_at(usize.wrap(i + 1)) } else { 0u8 }
+        let b2: u8 = if i + 2 < n { src.byte_at(usize.wrap(i + 2)) } else { 0u8 }
+        let b3: u8 = if i + 3 < n { src.byte_at(usize.wrap(i + 3)) } else { 0u8 }
+
+        if b == b'>' and b1 == b'>' and b2 == b'>' and b3 == b'=' {
+            out.push(Token { kind: TokKind.UShrEq, start: start, len: 4, line: sline, col: scol })
+            i += 4; col += 4; continue
+        }
+        if b == b'<' and b1 == b'<' and b2 == b'=' {
+            out.push(Token { kind: TokKind.ShlEq, start: start, len: 3, line: sline, col: scol })
+            i += 3; col += 3; continue
+        }
+        if b == b'>' and b1 == b'>' and b2 == b'=' {
+            out.push(Token { kind: TokKind.ShrEq, start: start, len: 3, line: sline, col: scol })
+            i += 3; col += 3; continue
+        }
+        if b == b'.' and b1 == b'.' and b2 == b'=' {
+            out.push(Token { kind: TokKind.DotDotEq, start: start, len: 3, line: sline, col: scol })
+            i += 3; col += 3; continue
+        }
+        if b == b'>' and b1 == b'>' and b2 == b'>' {
+            out.push(Token { kind: TokKind.UShr, start: start, len: 3, line: sline, col: scol })
+            i += 3; col += 3; continue
+        }
+        if b == b'.' and b1 == b'.' {
+            out.push(Token { kind: TokKind.DotDot, start: start, len: 2, line: sline, col: scol })
+            i += 2; col += 2; continue
+        }
+        if b == b'-' and b1 == b'>' {
+            out.push(Token { kind: TokKind.Arrow, start: start, len: 2, line: sline, col: scol })
+            i += 2; col += 2; continue
+        }
+        if b == b'=' and b1 == b'>' {
+            out.push(Token { kind: TokKind.FatArrow, start: start, len: 2, line: sline, col: scol })
+            i += 2; col += 2; continue
+        }
+        if b == b'=' and b1 == b'=' {
+            out.push(Token { kind: TokKind.EqEq, start: start, len: 2, line: sline, col: scol })
+            i += 2; col += 2; continue
+        }
+        if b == b'!' and b1 == b'=' {
+            out.push(Token { kind: TokKind.NotEq, start: start, len: 2, line: sline, col: scol })
+            i += 2; col += 2; continue
+        }
+        if b == b'<' and b1 == b'=' {
+            out.push(Token { kind: TokKind.LtEq, start: start, len: 2, line: sline, col: scol })
+            i += 2; col += 2; continue
+        }
+        if b == b'>' and b1 == b'=' {
+            out.push(Token { kind: TokKind.GtEq, start: start, len: 2, line: sline, col: scol })
+            i += 2; col += 2; continue
+        }
+        if b == b'<' and b1 == b'<' {
+            out.push(Token { kind: TokKind.Shl, start: start, len: 2, line: sline, col: scol })
+            i += 2; col += 2; continue
+        }
+        if b == b'>' and b1 == b'>' {
+            out.push(Token { kind: TokKind.Shr, start: start, len: 2, line: sline, col: scol })
+            i += 2; col += 2; continue
+        }
+        if b == b':' and b1 == b':' {
+            out.push(Token { kind: TokKind.ColonColon, start: start, len: 2, line: sline, col: scol })
+            i += 2; col += 2; continue
+        }
+        if b == b'?' and b1 == b'?' {
+            out.push(Token { kind: TokKind.QuestionQuestion, start: start, len: 2, line: sline, col: scol })
+            i += 2; col += 2; continue
+        }
+        if b == b'+' and b1 == b'=' {
+            out.push(Token { kind: TokKind.PlusEq, start: start, len: 2, line: sline, col: scol })
+            i += 2; col += 2; continue
+        }
+        if b == b'-' and b1 == b'=' {
+            out.push(Token { kind: TokKind.MinusEq, start: start, len: 2, line: sline, col: scol })
+            i += 2; col += 2; continue
+        }
+        if b == b'*' and b1 == b'=' {
+            out.push(Token { kind: TokKind.StarEq, start: start, len: 2, line: sline, col: scol })
+            i += 2; col += 2; continue
+        }
+        if b == b'/' and b1 == b'=' {
+            out.push(Token { kind: TokKind.SlashEq, start: start, len: 2, line: sline, col: scol })
+            i += 2; col += 2; continue
+        }
+        if b == b'%' and b1 == b'=' {
+            out.push(Token { kind: TokKind.PercentEq, start: start, len: 2, line: sline, col: scol })
+            i += 2; col += 2; continue
+        }
+        if b == b'&' and b1 == b'=' {
+            out.push(Token { kind: TokKind.AmpEq, start: start, len: 2, line: sline, col: scol })
+            i += 2; col += 2; continue
+        }
+        if b == b'|' and b1 == b'=' {
+            out.push(Token { kind: TokKind.PipeEq, start: start, len: 2, line: sline, col: scol })
+            i += 2; col += 2; continue
+        }
+        if b == b'^' and b1 == b'=' {
+            out.push(Token { kind: TokKind.CaretEq, start: start, len: 2, line: sline, col: scol })
+            i += 2; col += 2; continue
+        }
+
+        // Interior UTF-8 BOM (0xEF 0xBB 0xBF after offset 0) -> single 3-byte Error token
+        if b == 0xEF and i + 2 < n and b1 == 0xBB and b2 == 0xBF {
+            out.push(Token { kind: TokKind.Error, start: start, len: 3, line: sline, col: scol })
+            i += 3
+            col += 1
+            continue
+        }
+        // Any other non-ASCII byte >= 0x80 -> advance across full UTF-8 codepoint so tok_text never panics
+        if b >= 0x80 {
+            var clen: i64 = 1
+            if (b & 0xE0) == 0xC0 and i + 2 <= n { clen = 2 }
+            else if (b & 0xF0) == 0xE0 and i + 3 <= n { clen = 3 }
+            else if (b & 0xF8) == 0xF0 and i + 4 <= n { clen = 4 }
+            out.push(Token { kind: TokKind.Error, start: start, len: clen, line: sline, col: scol })
+            i += clen
+            col += 1
+            continue
+        }
+
+        let sk = if b == b'(' { TokKind.LParen }
+            else if b == b')' { TokKind.RParen }
+            else if b == b'{' { TokKind.LBrace }
+            else if b == b'}' { TokKind.RBrace }
+            else if b == b'[' { TokKind.LBracket }
+            else if b == b']' { TokKind.RBracket }
+            else if b == b',' { TokKind.Comma }
+            else if b == b':' { TokKind.Colon }
+            else if b == b';' { TokKind.Semi }
+            else if b == b'.' { TokKind.Dot }
+            else if b == b'@' { TokKind.At }
+            else if b == b'?' { TokKind.Question }
+            else if b == b'!' { TokKind.Bang }
+            else if b == b'+' { TokKind.Plus }
+            else if b == b'-' { TokKind.Minus }
+            else if b == b'*' { TokKind.Star }
+            else if b == b'/' { TokKind.Slash }
+            else if b == b'%' { TokKind.Percent }
+            else if b == b'=' { TokKind.Eq }
+            else if b == b'<' { TokKind.Lt }
+            else if b == b'>' { TokKind.Gt }
+            else if b == b'&' { TokKind.Amp }
+            else if b == b'|' { TokKind.Pipe }
+            else if b == b'^' { TokKind.Caret }
+            else if b == b'~' { TokKind.Tilde }
+            else { TokKind.Error }
+        out.push(Token { kind: sk, start: start, len: 1, line: sline, col: scol })
+        i += 1
+        col += 1
+    }
+
+    out.push(Token { kind: TokKind.Eof, start: n, len: 0, line: line, col: col })
+    return out
+}

@@ -1,0 +1,115 @@
+// Calcite Real-World Benchmark 7: 16x16x16 Chunk Section 3D Light Propagation BFS (500 full sections).
+// Exact Minecraft/Calcite 6-neighbor voxel light engine flood-fill using packed indices and ring queue.
+
+fn propagate_section(opacity: List<i64>, light: mut List<i64>, queue: mut List<i64>, seed: i64) -> i64 {
+    for i in 0usize..4096 {
+        light[i] = 0
+    }
+    var head: usize = 0
+    var tail: usize = 0
+    // Place 8 bright light sources (level 15) across the 16x16x16 section
+    var st = seed ^ 0x1E3779B97F4A7C15
+    for _ in 0..8 {
+        st = (st * 6364136223846793005i64) + 1442695040888963407i64
+        let idx = usize.wrap((st >>> 20) & 4095)
+        light[idx] = 15
+        queue[tail] = i64.wrap(idx)
+        tail += 1
+    }
+    while head < tail {
+        let cur = usize.wrap(queue[head])
+        head += 1
+        let lv = light[cur]
+        if lv <= 1 { continue }
+        let x = cur & 15
+        let z = (cur >> 4) & 15
+        let y = (cur >> 8) & 15
+        // -X
+        if x > 0 {
+            let nb = cur - 1
+            let nl = lv - opacity[nb]
+            if nl > light[nb] {
+                light[nb] = nl
+                queue[tail] = i64.wrap(nb)
+                tail += 1
+            }
+        }
+        // +X
+        if x < 15 {
+            let nb = cur + 1
+            let nl = lv - opacity[nb]
+            if nl > light[nb] {
+                light[nb] = nl
+                queue[tail] = i64.wrap(nb)
+                tail += 1
+            }
+        }
+        // -Z
+        if z > 0 {
+            let nb = cur - 16
+            let nl = lv - opacity[nb]
+            if nl > light[nb] {
+                light[nb] = nl
+                queue[tail] = i64.wrap(nb)
+                tail += 1
+            }
+        }
+        // +Z
+        if z < 15 {
+            let nb = cur + 16
+            let nl = lv - opacity[nb]
+            if nl > light[nb] {
+                light[nb] = nl
+                queue[tail] = i64.wrap(nb)
+                tail += 1
+            }
+        }
+        // -Y
+        if y > 0 {
+            let nb = cur - 256
+            let nl = lv - opacity[nb]
+            if nl > light[nb] {
+                light[nb] = nl
+                queue[tail] = i64.wrap(nb)
+                tail += 1
+            }
+        }
+        // +Y
+        if y < 15 {
+            let nb = cur + 256
+            let nl = lv - opacity[nb]
+            if nl > light[nb] {
+                light[nb] = nl
+                queue[tail] = i64.wrap(nb)
+                tail += 1
+            }
+        }
+    }
+    var sum: i64 = 0
+    for i in 0usize..4096 {
+        sum += light[i] * i64.wrap((i & 15) + 1)
+    }
+    return sum
+}
+
+fn main() {
+    var opacity: List<i64> = [1; 4096]
+    // Scatter stone pillars (opacity 15) and water/leaves (opacity 2)
+    var st: i64 = 0x4AFEBABE12345678
+    for i in 0usize..4096 {
+        st = (st * 6364136223846793005i64) + 1442695040888963407i64
+        let r = (st >>> 24) & 31
+        if r == 0 {
+            opacity[i] = 15
+        } else if r < 5 {
+            opacity[i] = 2
+        }
+    }
+    var light: List<i64> = [0; 4096]
+    var queue: List<i64> = [0; 65536]
+    var total: i64 = 0
+    for s in 0i64..500 {
+        total += propagate_section(opacity, mut light, mut queue, s * 1337 + 42)
+    }
+    println("{total}")
+}

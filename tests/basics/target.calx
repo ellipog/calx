@@ -65,7 +65,7 @@ fn main() {
 
     // A name that isn't a target, and none at all.
     println(refused(calx.copy(), ["build", "--target", "riscv64-linux", "hello.calx"], dir.copy()))
-    // out: calx: `riscv64-linux` isn't a target; the targets are x86_64-windows, aarch64-windows, x86_64-linux, aarch64-linux, aarch64-macos, aarch64-ios, aarch64-ios-sim and wasm32, or the triples Rust gives them, such as wasm32-unknown-unknown [exited with status 2]
+    // out: calx: `riscv64-linux` isn't a target; the targets are x86_64-windows, aarch64-windows, x86_64-linux, aarch64-linux, armv7-linux, aarch64-macos, aarch64-ios, aarch64-ios-sim and wasm32, or the triples Rust gives them, such as wasm32-unknown-unknown [exited with status 2]
     println(refused(calx.copy(), ["build", "hello.calx", "--target"], dir.copy()))
     // out: calx: --target takes the system to build for, such as `--target aarch64-ios` [exited with status 2]
 
@@ -73,6 +73,14 @@ fn main() {
     let other = if arch() == "x86_64" { "aarch64-linux" } else { "x86_64-linux" }
     let elsewhere = refused(calx.copy(), ["build", "--target", String(other), "hello.calx"], dir.copy())
     println("{elsewhere.contains("this calx runs on {host}")} {elsewhere.contains("building for {other} from here isn't supported yet")}")    // out: true true
+
+    // Linux on 32-bit Arm is checked from any system, and built given a C library for it, but only
+    // programs are (CLX-936).
+    let arm = run(calx.copy(), ["check", "--target", "armv7-linux", "hello.calx"], dir.copy())
+    let no_libc = Command.new(calx.copy()).args(["build", "--target", "armv7-linux", "hello.calx"]).dir(dir.copy()).env("CALX_SYSROOT", dir.copy()).output()!
+    let arm_lib = refused(calx.copy(), ["build", "--lib", "--target", "armv7-linux", "core.calx"], dir.copy())
+    println("{arm.status} {no_libc.error_text().contains("which has no usr/lib/libc.a")} {arm_lib.contains("only programs")}")
+    // out: exited with status 0 true true
 
     // iOS: a Mac builds a static library for an iPhone and for the simulator, each its own
     // platform's objects, but runs neither, nor builds a library for a program to open there.

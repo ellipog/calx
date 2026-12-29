@@ -64,6 +64,33 @@ fn main() {
 - SDK ABI glue modules can be blessed with `--allow-unsafe-module MOD` (matching `MOD` and `MOD.*`) or in the main package's `calx.toml` with `allow_unsafe_modules = ["sdk.abi"]` under `[package]`.
 - A trusted plugin can opt in with `calx build --plugin --allow-unsafe`, which stamps `trusted_required = true` into the binary's `calx_plugin_info` descriptor so a host can inspect the binary before initializing it ([standalone plugins](embedding.md#standalone-plugins-plugin)).
 
+## Sealed builds (`--sealed`)
+
+Building a program can run its code and read files it names: an [`@attribute`](attributes.md) function runs in the compiler's place with all of `std`, [`embed`](variables.md#file-constants) puts any file the compiler can read in the program, and a calx.toml can have C compiled and git run. `--safe-only` stops none of that. `--sealed` does, so a server can build a plugin someone uploaded (CLX-968):
+
+```sh
+calx build --target wasm32 --release --sealed --trust-package vendor/sdk upload/plugin.calx -o plugin.wasm
+```
+
+Only `std` and the packages the command names with `--trust-package` are trusted. For everything else, each of these is an error, and it's found before any of the program runs:
+
+- An `@attribute` function, whether it's used or not, and one an attribute wrote.
+- `embed`, whether the file is there or not, and in the code an attribute wrote.
+- What `--safe-only` forbids. The program's `allow_unsafe_modules` has no effect.
+- A `[c]` table in calx.toml.
+- A dependency from git, of a trusted package too: give it as a `path`.
+- A dependency whose folder is outside the program's package, unless it's a trusted one or a trusted package's.
+- A module, calx.toml or calx.lock that's a link to a file outside the packages the program uses.
+- A `module` line that makes the source root a folder above the program's package.
+
+The program's package is the folder of the nearest calx.toml at or above the main file, or the main file's own folder without one, so put uploaded source in a folder with a calx.toml, or in one with none above it.
+
+`--trust-package DIR` goes by the folder a file is really in, not the names the program chooses. A program with its own `sdk/attrs.calx` isn't trusted as `sdk`, and one whose calx.toml points `sdk` at another folder gets that folder's rules. A trusted package's attributes run, so they have to be safe with any argument: one that opened a file its argument names would open it for the program. What they write has the rules of the module it's written into.
+
+A sealed build doesn't ask git about the source, so [`std.build_info`](../std/build-info.md) has no commit or branch. `--allow-unsafe` and `--allow-unsafe-module` can't be given with it. A calx from before `--sealed` stops at the unknown option, so it never builds without these rules.
+
+It's about the build. What the program does when it runs is up to what runs it: a `wasm32` module reaches only what its host gives it, and a native program or library reaches everything its user can. How long a build takes and how much memory it uses aren't limited either.
+
 ## `unsafe` functions
 
 `unsafe fn` declares a function that only `unsafe` code can call. It's for a safe-looking function whose caller must know something the compiler can't check, or that reaches what safe Calx mustn't see, such as [the clock](../std/time.md).
@@ -299,13 +326,153 @@ fn main() {
 
 - The function's name is its C name, unless [`@link_name`](#another-name-or-other-types) gives another.
 - It has no body, and can't be generic.
-- Its parameters and result are C types: integers, floats, `bool`, pointers, and [C function types](#c-function-values). It can return nothing.
+- Its parameters and result are C types: integers, floats, `bool`, [C function types](#c-function-values), and pointers to those or to an [`@repr(c)` struct](#structs-c-reads). It can return nothing.
 - Its parameters are plain values, so they can't be `mut` or `own`. Pass a pointer instead.
 - Calling it needs `unsafe`.
 - Like any function, it's private to its module unless `pub`, and one that's never used is an error.
 - A C function has one signature. Two modules can both declare it, but the same way, or it's an error, unless one is marked [`@link_name`](#another-name-or-other-types).
 
-The only foreign ABI is `"C"`. `@repr(c)` structs are designed but not built ([spec](../CALX_SPEC.md#ffi)), so a struct goes to C as a pointer to memory C lays out.
+The only foreign ABI is `"C"`.
+
+### Structs C reads
+
+`@repr(c)` lays a struct out as C lays out one with the same fields: in the order they're written, each at the next multiple of its alignment. Other structs' fields are put in the order that wastes the least room, which C can't know. C gets a pointer to one:
+
+```calx
+import std.memory.{uninit}
+
+/// C's `struct tm`, as far as every system has it.
+@repr(c, "tm")
+struct Calendar {
+    sec: i32
+    min: i32
+    hour: i32
+    mday: i32
+    mon: i32
+    year: i32
+    wday: i32
+    yday: i32
+    isdst: i32
+    room: [i64; 4]    // what some systems keep after it
+}
+
+extern "C" fn mktime(t: *Calendar) -> i64
+
+fn main() {
+    var t = unsafe { uninit<Calendar>() }
+    t.sec = 0
+    t.min = 0
+    t.hour = 12
+    t.mday = 32    // the 32nd of January
+    t.mon = 0
+    t.year = 126
+    t.isdst = -1
+    _ = unsafe { mktime(addr_of(mut t)) }
+    println("{t.mon + 1}/{t.mday}")    // out: 2/1
+}
+```
+
+- Its fields are what C has: integers, floats, `bool`, pointers, `extern "C" fn`s, other `@repr(c)` structs, and arrays `[T; N]` of any of those but pointers, which [no other type holds](#pointers): write a field for each. An enum isn't, since C can put a number in it that no variant has: hold the number, and read it with [`try_from`](enums.md#representations). `@repr(c)` on the enum gives C [names for its numbers](embedding.md#enums).
+- A C function or an `@export_c` one takes a pointer to it, not the struct itself.
+- It's an ordinary struct otherwise. It isn't generic, and it has at least one field.
+- C's compiler leaves gaps so that each field is aligned, and what's in a gap is never set. Order the fields from the largest to the smallest, or name the gap as a field, such as `reserved: u32`, if the bytes are compared or sent somewhere.
+- A library's [header](embedding.md#structs) declares it, by its own name or the one given: `@repr(c, "app_config")`.
+- [`std.c`](../std/c.md#cs-types) has C's names for the types, such as `c.int` and `c.size_t`, for fields copied from a C header.
+
+A pointer field can have a null default, `null_ptr()`, and `uninit<T>()` from [`std.memory`](../std/memory.md) makes a struct for C to fill in. C's arrays are a pointer and a count, which `as_ptr()` and `len()` of a list or an array give. A pointer can go through [`cast`](#pointers), as here, where each struct in a chain starts with the same two fields:
+
+```calx
+@repr(c)
+struct Base {
+    kind: i32
+    next: *const Base
+}
+
+@repr(c)
+struct Point {
+    x: f32
+    y: f32
+}
+
+@repr(c)
+struct Outline {
+    kind: i32 = 1
+    next: *const Base = null_ptr()
+    points: *const Point = null_ptr()
+    count: u32 = 0
+}
+
+@repr(c)
+struct Name {
+    kind: i32 = 2
+    next: *const Base = null_ptr()
+    letters: [u8; 4]
+}
+
+fn main() {
+    let points = [Point { x: 0.0, y: 1.0 }, Point { x: 2.0, y: 3.0 }]
+    let name = Name { letters: [97, 98, 99, 0] }
+    unsafe {
+        let outline = Outline {
+            next: addr_of(name).cast<Base>(),
+            points: points.as_ptr(),
+            count: u32.wrap(points.len()),
+        }
+        println("{outline.next.read().kind} {outline.points.read_at(1).y}")    // out: 2 3.0
+    }
+}
+```
+
+### Unions
+
+`@repr(c_union)` makes a struct a C union: its fields all start at the same place, it's as large as the largest of them, and it's aligned as the most aligned one is. A struct that holds one is laid out around it as C lays it out.
+
+```calx
+@repr(c_union)
+struct Number {
+    whole: i64
+    part: f64
+}
+
+@repr(c)
+struct Value {
+    kind: u8
+    of: Number
+}
+
+fn text(v: Value) -> String {
+    unsafe {
+        return if v.kind == 0 { "{v.of.whole}" } else { "{v.of.part}" }
+    }
+}
+
+fn main() {
+    println(text(Value { kind: 0, of: Number { whole: 7 } }))    // out: 7
+    println(text(Value { kind: 1, of: Number { part: 0.5 } }))    // out: 0.5
+}
+```
+
+- A literal gives one field, and its fields have no defaults. What the other fields' bytes hold past that one isn't set.
+- Using a field needs `unsafe`, since nothing says which one the union holds. Reading another reads the same bytes as that field's type.
+- It can't be compared, shown, hashed or taken apart by a pattern, and neither can a struct that holds one, unless the struct [writes its own](comparing.md#writing-your-own).
+- Its name in C can be given: `@repr(c_union, "app_number")`.
+- The rest is as for an `@repr(c)` struct: the same field types, and C takes a pointer to it.
+
+```calx
+@repr(c_union)
+struct Number {
+    whole: i64
+    part: f64
+}
+
+extern "C" fn take(n: Number)    // error: `Number` isn't a C type; a C function takes integers, floats, `bool`, pointers and `extern "C" fn` types; pass a pointer to it
+
+fn main() {
+    let n = Number { whole: 1 }
+    println("{n.whole}")    // error: `whole` is a field of `Number`, a C union, which can hold another of its fields, so using it needs `unsafe`
+    unsafe { take(n) }
+}
+```
 
 ### Another name or other types
 
@@ -432,7 +599,7 @@ fn main() {
 - Its parameters and result are C types, plain values, as a C function's are. Text and lists go as a pointer and a length.
 - It can't fail, be generic, be `unsafe`, be `@track_caller` or `@export`, or never return.
 - A panic in it ends the process in a program, as any panic does. In a [static library](embedding.md#panics) it doesn't: the call returns to C, and the host hears why (CLX-407). It returns its result type's zero then, `0`, `false` or a null pointer, or what `on_panic:` gives, a constant of its result type, an integer or a `bool`: `@export_c(on_panic: -1)`, or `@export_c("lib_send", on_panic: -1)` with a name.
-- Its C name is a C identifier, not a word of C's such as `int`, not one starting with `cx_` or `calx_`, which are the runtime's, and no other function's.
+- Its C name is a C identifier, not a word of C's such as `int` or a type of its headers' such as `size_t`, not one starting with `cx_` or `calx_`, which are the runtime's, and no other function's.
 - The function itself is still a Calx function, which Calx code calls as any other.
 
 ```calx

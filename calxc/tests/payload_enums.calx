@@ -1,0 +1,33 @@
+// Differential parity test for Payload Enums + Match Destructuring + Guards!
+
+enum Shape {
+    Circle(f64)
+    Rect(f64, f64)
+    Label(str, i64)
+    Empty
+}
+
+fn describe(s: Shape) -> String {
+    return match s {
+        Circle(r) if r > 5.0 => String("big-circle"),
+        Circle(r) => "circle:{i64.saturate(r * 10.0)}",
+        Rect(w, h) if w == h => "square:{i64.saturate(w)}",
+        Rect(w, h) => "rect:{i64.saturate(w * h)}",
+        Label(txt, n) => "{txt}#{n}",
+        Empty => String("empty"),
+    }
+}
+
+fn main() {
+    let shapes: List<Shape> = [
+        Shape.Circle(2.5),
+        Shape.Circle(10.0),
+        Shape.Rect(4.0, 4.0),
+        Shape.Rect(3.0, 7.0),
+        Shape.Label("calx", 42),
+        Shape.Empty,
+    ]
+    for i in 0usize..shapes.len() {
+        println("{describe(shapes[i])}")
+    }
+}

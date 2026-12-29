@@ -23,6 +23,80 @@
 
 namespace calx {
 
+// Names provided by <stdint.h>, including macros a header would expand in a declaration.
+static bool c_limit(std::string_view n) {
+    std::size_t end = n.rfind('_');
+    if (end == std::string_view::npos) return false;
+    std::string_view last = n.substr(end + 1), first = n.substr(0, end);
+    if (last != "MIN" && last != "MAX" && last != "C") return false;
+    if (first == "SIZE") return last == "MAX";
+    if (first == "PTRDIFF" || first == "WCHAR" || first == "WINT" || first == "SIG_ATOMIC") return last != "C";
+    if (first.starts_with('U')) {
+        if (last == "MIN") return false;
+        first.remove_prefix(1);
+    }
+    if (!first.starts_with("INT")) return false;
+    first.remove_prefix(3);
+    if (first == "MAX") return true;
+    if (last != "C") {
+        if (first == "PTR") return true;
+        if (first.starts_with("_LEAST")) first.remove_prefix(6);
+        else if (first.starts_with("_FAST")) first.remove_prefix(5);
+    }
+    return first == "8" || first == "16" || first == "32" || first == "64";
+}
+
+CWord c_word_kind(std::string_view s) {
+    static const std::unordered_map<std::string_view, CWord> words = [] {
+        std::unordered_map<std::string_view, CWord> all;
+        for (std::string_view w :
+             {"auto", "break", "case", "char", "const", "continue", "default", "do", "double", "else", "enum", "extern", "float",
+              "for", "goto", "if", "inline", "int", "long", "register", "restrict", "return", "short", "signed", "sizeof", "static",
+              "struct", "switch", "typedef", "union", "unsigned", "void", "volatile", "while", "bool", "true", "false", "_Bool",
+              "_Complex", "_Imaginary", "_Alignas", "_Alignof", "_Atomic", "_Generic", "_Noreturn", "_Static_assert",
+              "_Thread_local", "asm", "typeof", "main", "unix", "linux", "i386"}) all.emplace(w, CWord::c);
+        for (std::string_view w :
+             {"alignas", "alignof", "and", "and_eq", "bitand", "bitor", "catch", "char8_t", "char16_t", "char32_t", "class", "co_await",
+              "co_return", "co_yield", "compl", "concept", "const_cast", "consteval", "constexpr", "constinit", "decltype", "delete",
+              "dynamic_cast", "explicit", "export", "friend", "mutable", "namespace", "new", "noexcept", "not", "not_eq", "nullptr",
+              "operator", "or", "or_eq", "private", "protected", "public", "reinterpret_cast", "requires", "static_assert",
+              "static_cast", "template", "this", "thread_local", "throw", "try", "typeid", "typename", "using", "virtual", "xor",
+              "xor_eq"}) all.emplace(w, CWord::cpp);
+        for (std::string_view w : {"size_t", "ptrdiff_t", "wchar_t", "max_align_t", "nullptr_t", "NULL", "offsetof", "intptr_t",
+                                   "uintptr_t", "intmax_t", "uintmax_t"}) all.emplace(w, CWord::type);
+        return all;
+    }();
+    if (auto w = words.find(s); w != words.end()) return w->second;
+    if (c_limit(s)) return CWord::type;
+    // `uint32_t`, `int_least8_t`, `int_fast16_t`.
+    if (s.size() > 2 && s.substr(s.size() - 2) == "_t") {
+        std::string_view n = s.substr(0, s.size() - 2);
+        if (n.substr(0, 1) == "u") n.remove_prefix(1);
+        if (n.substr(0, 3) == "int") {
+            n.remove_prefix(3);
+            if (n.substr(0, 6) == "_least") n.remove_prefix(6);
+            else if (n.substr(0, 5) == "_fast") n.remove_prefix(5);
+            if (n == "8" || n == "16" || n == "32" || n == "64") return CWord::type;
+        }
+    }
+    return CWord::none;
+}
+
+std::string c_constant(std::string_view name) {
+    auto lower = [](char c) { return std::islower(static_cast<unsigned char>(c)) || std::isdigit(static_cast<unsigned char>(c)); };
+    auto upper = [](char c) { return std::isupper(static_cast<unsigned char>(c)) != 0; };
+    std::string out;
+    for (std::size_t i = 0; i < name.size(); i++) {
+        // A capital starts a word after a small letter, and before one: `HTTPServer` is HTTP_SERVER.
+        if (i > 0 && upper(name[i]) && (lower(name[i - 1]) || (upper(name[i - 1]) && i + 1 < name.size() &&
+                                                                std::islower(static_cast<unsigned char>(name[i + 1]))))) {
+            out += '_';
+        }
+        out += static_cast<char>(std::toupper(static_cast<unsigned char>(name[i])));
+    }
+    return out;
+}
+
 namespace {
 
 // Reusable worker pool scoped to a single `Checker::check()` run so Windows doesn't spawn and
@@ -633,6 +707,7 @@ public:
         for (Item* f : all_fns_) check_signature(f);
         collect_exports();
         collect_c_exports();
+        collect_c_structs();
         collect_on_load();
         collect_drops();
         collect_tests();
@@ -1500,6 +1575,7 @@ private:
 
     bool module_allows_unsafe(const Module* m) const {
         if (!m) return false;
+        if (S_.check_opt.sealed) return !m->untrusted;  // where it's from, not what it's called
         if (is_std_module(m)) return true;
         if (S_.check_opt.allow_unsafe_modules.empty()) return false;
         std::string name = module_name(m);
@@ -1520,6 +1596,10 @@ private:
         S_.uses_unsafe.store(true, std::memory_order_relaxed);
         if (S_.check_opt.safe_only) {
             if (safe_only_suppress_ > 0) return false;
+            if (S_.check_opt.sealed) {
+                error(sp, what + " isn't allowed in `--sealed` builds, but in a package whose folder is named with `--trust-package`");
+                return false;
+            }
             std::string mod = m ? module_name(m) : std::string();
             std::string hint = mod.empty()
                 ? "; pass `--allow-unsafe` for a trusted plugin"
@@ -2136,8 +2216,9 @@ private:
                         error(at, q(n) + " isn't a name C can call: it's letters, digits and `_`, and doesn't start with a digit");
                     } else if (n.substr(0, 3) == "cx_" || n.substr(0, 5) == "calx_") {
                         error(at, "names that start with `cx_` or `calx_` are the runtime's, so a function can't be exported as " + q(n));
-                    } else if (c_keyword(n)) {
-                        error(at, q(n) + " is a word of C's, so C can't call a function by it");
+                    } else if (CWord w = c_word_kind(n); w == CWord::c || w == CWord::type) {
+                        error(at, q(n) + (w == CWord::c ? " is a word of C's, so C can't call a function by it"
+                                                        : " is in C's own headers, so C can't call a function by it"));
                     } else if (auto [pos, fresh] = export_c_names_.emplace(n, it); !fresh) {
                         error(at, "a function is already exported to C as " + q(n));
                         note(pos->second->name_span, "that one is here");
@@ -2201,6 +2282,10 @@ private:
                 } else {
                     it->is_handle = true;
                 }
+                continue;
+            }
+            if (name == "repr" && !a.from_library) {
+                check_repr(it, a, owner);
                 continue;
             }
             if (name == "inline" || name == "noinline" || name == "cold") {
@@ -2399,6 +2484,7 @@ private:
         current_item_ = saved;
         s->resolving = false;
         s->resolved = true;
+        if (s->repr_c) check_repr_fields(s);
         report_unused_params(s, "isn't used by any field");
         fill_unfilled(s);
     }
@@ -2409,6 +2495,20 @@ private:
         std::size_t mark = push_env(s);
         for (FieldDecl& f : s->fields) {
             if (!f.default_value) continue;
+            // A pointer's default is `null_ptr()`, as C's structs have for what's left out. Nothing
+            // is reached through it, so the default needs no `unsafe`, and neither does a literal
+            // that leaves the field to it.
+            const Expr* v = f.default_value;
+            if (f.resolved && f.resolved->kind == TypeKind::pointer && v->kind == ExprKind::call &&
+                v->callee->kind == ExprKind::name && v->callee->path.parts.size() == 1 &&
+                text(v->callee->path.parts[0]) == "null_ptr") {
+                bool used = unsafe_used_;
+                unsafe_depth_++;
+                check(f.default_value, f.resolved);
+                unsafe_depth_--;
+                unsafe_used_ = used;
+                continue;
+            }
             // A literal of constants is known as a constant is, so it can be one too (CLX-248).
             Type* t = check(f.default_value, f.resolved);
             if (!is_bad(t) && !known(f.default_value)) {
@@ -4896,28 +4996,33 @@ private:
     }
 
     // Whether C has the type: integers, floats, `bool`, C functions' addresses (CLX-333) and
-    // pointers to them.
+    // pointers to them or to `@repr(c)` structs.
     static bool c_type(const Type* t) {
         switch (t->kind) {
             case TypeKind::int_: case TypeKind::float_: case TypeKind::bool_: return true;
-            case TypeKind::pointer: return c_type(t->elem);
+            case TypeKind::pointer: return c_struct(t->elem) || c_type(t->elem);
             case TypeKind::fn_: return t->c_abi;
             default: return false;
         }
     }
 
-    static constexpr const char* kCTypes = "integers, floats, `bool`, pointers and `extern \"C\" fn` types";
+    static bool c_struct(const Type* t) { return t->kind == TypeKind::struct_ && t->item && t->item->repr_c; }
 
-    // C's keywords, and `main`, which no exported function can be named.
-    static bool c_keyword(std::string_view s) {
-        static const std::unordered_set<std::string_view> words = {
-            "auto", "break", "case", "char", "const", "continue", "default", "do", "double", "else", "enum", "extern",
-            "float", "for", "goto", "if", "inline", "int", "long", "register", "restrict", "return", "short", "signed",
-            "sizeof", "static", "struct", "switch", "typedef", "union", "unsigned", "void", "volatile", "while", "bool",
-            "true", "false", "_Bool", "_Complex", "_Imaginary", "_Alignas", "_Alignof", "_Atomic", "_Generic", "_Noreturn",
-            "_Static_assert", "_Thread_local", "asm", "typeof", "main"};
-        return words.count(s) != 0;
+    // What a field of an `@repr(c)` struct can be: a C type, another such struct, or an array of either.
+    static bool c_field(const Type* t) {
+        return t->kind == TypeKind::array ? !t->size && t->length > 0 && c_field(t->elem) : c_struct(t) || c_type(t);
     }
+
+    // What an error adds about a type C hasn't got: a struct can be made one it has.
+    std::string c_type_help(const Type* t) const {
+        if (c_struct(t)) return "; pass a pointer to it";
+        if (t->kind == TypeKind::struct_ || (t->kind == TypeKind::pointer && t->elem->kind == TypeKind::struct_)) {
+            return "; a pointer to a struct marked `@repr(c)` is one";
+        }
+        return "";
+    }
+
+    static constexpr const char* kCTypes = "integers, floats, `bool`, pointers and `extern \"C\" fn` types";
 
     // CLX-331: `@link("mpv")` or `@link(framework: "Cocoa")`, with `os: "windows"` after it for
     // one system's, on an `extern` block or a C function: the library the program links when it
@@ -5011,10 +5116,202 @@ private:
             error(a.args[0].span, q(n) + " isn't a C function's name: it's letters, digits and `_`, and doesn't start with a digit");
         } else if (n.substr(0, 3) == "cx_" || n.substr(0, 5) == "calx_") {
             error(a.args[0].span, "names that start with `cx_` or `calx_` are the runtime's, so `@link_name` can't call " + q(n));
-        } else if (c_keyword(n)) {
+        } else if (c_word_kind(n) == CWord::c) {
             error(a.args[0].span, q(n) + " is a word of C's, so no C function has that name");
         } else {
             it->link_name = n;
+        }
+    }
+
+    // `@repr(c)` or `@repr(c, "replay_packet")` on a struct: C lays one out the same way, so a C
+    // function or an `@export_c` one can take a pointer to it, by that name in a library's header.
+    // On an enum: the header has its numbers, so C can write them by name.
+    void check_repr(Item* it, const Attribute& a, const Item* owner) {
+        bool is_enum = it->kind == ItemKind::enum_;
+        std::string what = is_enum ? "enum" : "struct";
+        if ((it->kind != ItemKind::struct_ && !is_enum) || owner) {
+            error(a.span, "`@repr(c)` is for a struct, one that C is given a pointer to, or an enum, whose numbers C is given");
+            return;
+        }
+        if (it->repr_c) {
+            error(a.span, "`@repr` is already on " + q(text(it->name)));
+            return;
+        }
+        auto named = [&](const Arg& arg, std::string_view s) {
+            const Expr* e = arg.value;
+            return !arg.name && e && e->kind == ExprKind::name && e->path.parts.size() == 1 && text(e->path.parts[0]) == s;
+        };
+        bool is_union = !a.args.empty() && named(a.args[0], "c_union");
+        if (is_union && is_enum) {
+            error(a.span, "`@repr(c_union)` is for a struct, whose fields then share their bytes as a C union's do");
+            return;
+        }
+        auto word = [&](const Arg& arg) { return is_union || named(arg, "c"); };
+        auto plain = [](const Arg& arg) {
+            const Expr* e = arg.value;
+            return !arg.name && e && e->kind == ExprKind::string_lit && e->parts->interpolations.empty() && e->literal->parts.size() == 1;
+        };
+        if (a.args.empty() || a.args.size() > 2 || !word(a.args[0]) || (a.args.size() == 2 && !plain(a.args[1]))) {
+            error(a.span, "`@repr` takes `c`, and then the " + what + "'s name in C if it isn't its own, such as `@repr(c)` or "
+                          "`@repr(c, \"app_config\")`");
+            return;
+        }
+        if (!it->generics.empty()) {
+            error(a.span, is_enum ? "an `@repr(c)` enum can't be generic, since C has one set of numbers for it"
+                                  : "an `@repr(c)` struct can't be generic, since C has one layout for it");
+            return;
+        }
+        if (is_enum && !it->repr) {
+            error(a.span, "an `@repr(c)` enum needs a representation, so that C and Calx agree on its width, such as " +
+                              q("enum " + std::string(text(it->name)) + ": u32"));
+            return;
+        }
+        std::string_view n = a.args.size() == 2 ? a.args[1].value->literal->parts[0].text : text(it->name);
+        Span at = a.args.size() == 2 ? a.args[1].span : it->name_span;
+        bool ident = !n.empty() && !(n[0] >= '0' && n[0] <= '9');
+        for (char c : n) ident = ident && (std::isalnum(static_cast<unsigned char>(c)) || c == '_');
+        if (!ident) {
+            error(at, q(n) + " isn't a name C can call a" + (is_enum ? "n " : " ") + what +
+                          ": it's letters, digits and `_`, and doesn't start with a digit");
+        } else if (n.substr(0, 3) == "cx_" || n.substr(0, 5) == "calx_" ||
+                   (is_enum && (c_constant(n).substr(0, 3) == "CX_" || c_constant(n).substr(0, 5) == "CALX_"))) {
+            error(at, "names that start with `cx_` or `calx_` are the runtime's, so a" + std::string(is_enum ? "n " : " ") + what +
+                          " can't be " + q(n) + " in C");
+        } else if (CWord w = c_word_kind(n); w != CWord::none) {
+            error(at, q(n) + (w == CWord::c ? " is a word of C's, so C" : w == CWord::cpp ? " is a word of C++'s, so C++" : " is in C's own headers, so C") +
+                          " can't call a" + (is_enum ? "n " : " ") + what + " by it");
+        } else {
+            it->repr_c = true;
+            it->c_union = is_union;
+            it->repr_name = n;
+        }
+    }
+
+    // An `@repr(c)` struct has a field, as C's must, and C has the types of all of them.
+    void check_repr_fields(Item* s) {
+        if (s->fields.empty()) {
+            error(s->name_span, "an `@repr(c)` struct needs a field, since C has no empty structs");
+        }
+        for (const FieldDecl& f : s->fields) {
+            const Type* t = f.resolved;
+            if (s->c_union && f.default_value) {
+                error(f.default_value->span, "a union's field can't have a default, since a union holds one field at a time");
+            }
+            if (!t || is_bad(t) || c_field(t)) continue;
+            std::string help;
+            if (t->kind == TypeKind::enum_ && !t->has_data) {
+                help = ". C could put a number in it that no variant has, so hold the number, and use " +
+                       q(std::string(t->name) + ".try_from") + " to read it";
+            } else if (t->kind == TypeKind::struct_) {
+                help = "; mark " + q(t->name) + " `@repr(c)` too";
+            }
+            error(f.type->span, "C has no " + name_of(t) + ", so a field of an `@repr(c)` struct can't be one: it's an integer, "
+                                "a float, a `bool`, a pointer, an `extern \"C\" fn`, another `@repr(c)` struct or an array of one of "
+                                "those" + help);
+        }
+    }
+
+    // The `@repr(c)` structs a library's `@export_c` functions name, for the header, each after those
+    // it holds, though not those it only points at. Two of one name would be one struct to C.
+    void collect_c_structs() {
+        std::unordered_map<std::string_view, Item*> names;
+        std::unordered_set<const Type*> seen;
+        std::vector<Item*> found;
+        auto go = [&](auto& self, const Type* t) -> void {
+            if (!t || !seen.insert(t).second) return;
+            for (const Type* e : t->elems) self(self, e);
+            if (t->elem) self(self, t->elem);
+            if (!c_struct(t)) return;
+            Item* s = t->item;
+            for (const FieldDecl& f : s->fields) {
+                if (f.resolved) self(self, f.resolved);
+            }
+            if (auto [pos, fresh] = names.emplace(s->repr_name, s); !fresh) {
+                error(s->name_span, "the header would have two structs named " + q(s->repr_name) + "; give one another name, as in "
+                                    "`@repr(c, \"name\")`");
+                note(pos->second->name_span, "the other is here");
+                return;
+            }
+            if (auto f = export_c_names_.find(s->repr_name); f != export_c_names_.end()) {
+                error(s->name_span, "the header would have a struct and a function named " + q(s->repr_name) + "; give one another name");
+                note(f->second->name_span, "the function is here");
+            }
+            found.push_back(s);
+        };
+        for (const Item* f : prog_.c_exports) {
+            for (const Param& p : f->params) {
+                if (p.local) go(go, p.local->type);
+            }
+            go(go, f->result_type);
+        }
+        std::unordered_set<const Item*> placed;
+        auto place = [&](auto& self, Item* s) -> void {
+            if (!placed.insert(s).second) return;
+            for (const FieldDecl& f : s->fields) {
+                const Type* t = f.resolved;
+                while (t && t->kind == TypeKind::array) t = t->elem;
+                if (t && c_struct(t)) self(self, t->item);
+            }
+            prog_.c_structs.push_back(s);
+        };
+        for (Item* s : found) place(place, s);
+        collect_c_enums(names);
+    }
+
+    // The `@repr(c)` enums of the library's modules, for the header. An `@export_c` function takes
+    // and gives their numbers, not the enums, so any of them may be one C uses. Each name the header
+    // defines has to be the only one: C would take a second for the first, or not compile.
+    void collect_c_enums(std::unordered_map<std::string_view, Item*>& types) {
+        if (prog_.c_exports.empty()) return;
+        std::unordered_map<std::string, Span> constants;
+        for (Module* m : prog_.modules) {
+            for (Item* en : m->items) {
+                if (en->kind != ItemKind::enum_ || !en->repr_c) continue;
+                const Type* t = en->declared;
+                if (!t || !t->repr || t->has_data) continue;
+                if (auto [pos, fresh] = types.emplace(en->repr_name, en); !fresh) {
+                    error(en->name_span, "the header would have two types named " + q(en->repr_name) + "; give one another name, as in "
+                                         "`@repr(c, \"name\")`");
+                    note(pos->second->name_span, "the other is here");
+                    continue;
+                }
+                if (auto f = export_c_names_.find(en->repr_name); f != export_c_names_.end()) {
+                    error(en->name_span, "the header would have an enum and a function named " + q(en->repr_name) +
+                                             "; give one another name");
+                    note(f->second->name_span, "the function is here");
+                    continue;
+                }
+                if (auto c = constants.find(std::string(en->repr_name)); c != constants.end()) {
+                    error(en->name_span, "the header would have two things named " + q(en->repr_name) + "; give one another name");
+                    note(c->second, "the other is here");
+                    continue;
+                }
+                std::string prefix = c_constant(en->repr_name) + "_";
+                for (const VariantDecl& v : en->variants) {
+                    std::string_view own = text(v.name);
+                    bool ascii = true;
+                    for (char c : own) ascii = ascii && (std::isalnum(static_cast<unsigned char>(c)) || c == '_');
+                    if (!ascii) {
+                        error(v.span, "a variant of an `@repr(c)` enum is a constant in C, so its name has only `a` to `z`, digits "
+                                      "and `_`");
+                        continue;
+                    }
+                    std::string n = prefix + c_constant(own);
+                    if (c_limit(n)) {
+                        error(v.span, q(n) + " is a constant of C's own; give the enum another name in C, as in `@repr(c, \"name\")`");
+                        continue;
+                    }
+                    auto [pos, fresh] = constants.emplace(n, v.span);
+                    const Span* other = fresh ? nullptr : &pos->second;
+                    if (auto f = export_c_names_.find(n); !other && f != export_c_names_.end()) other = &f->second->name_span;
+                    if (auto s = types.find(n); !other && s != types.end()) other = &s->second->name_span;
+                    if (other) {
+                        error(v.span, "the header would have two things named " + q(n) + "; give one another name");
+                        note(*other, "the other is here");
+                    }
+                }
+                prog_.c_enums.push_back(en);
+            }
         }
     }
 
@@ -5128,14 +5425,16 @@ private:
                 error(p.span, what + " takes plain values, so its parameters can't be `mut` or `own`; pass a pointer");
             }
             if (p.local && !is_bad(p.local->type) && !c_type(p.local->type)) {
-                error(p.type->span, name_of(p.local->type) + " isn't a C type; " + what + " takes " + kCTypes);
+                error(p.type->span, name_of(p.local->type) + " isn't a C type; " + what + " takes " + kCTypes +
+                                        c_type_help(p.local->type));
             }
         }
         Type* r = f->result_type;
         // `-> never` is C's `noreturn`, as `exit` is.
         bool never_ok = f->is_extern;
         if (f->result && !is_bad(r) && r->kind != TypeKind::unit && !(never_ok && r->kind == TypeKind::never) && !c_type(r)) {
-            error(f->result->span, name_of(r) + " isn't a C type; " + what + " returns one of " + kCTypes + ", or nothing");
+            error(f->result->span, name_of(r) + " isn't a C type; " + what + " returns one of " + kCTypes + ", or nothing" +
+                                       c_type_help(r));
         }
     }
 
@@ -8411,6 +8710,8 @@ private:
         }
         if (t->is_result) return false;
         if (hand(t, prop)) return true;
+        // Which of a C union's fields it holds isn't known.
+        if (t->kind == TypeKind::struct_ && t->item->c_union) return false;
         // Java's `hashCode` of a class is what the class writes, so there's nothing to derive.
         if (prop == p_java_hash) return false;
         // A `Hash` of everything it holds could differ for values its own `Equal` calls equal.
@@ -9172,7 +9473,7 @@ private:
         return t->bits == 64 ? INT64_MIN : -(std::int64_t{1} << (t->bits - 1));
     }
 
-    int int_bits(const Type* t) const { return t->is_usize ? (is_wasm(S_.target) ? 32 : 64) : t->bits; }
+    int int_bits(const Type* t) const { return t->is_usize ? (is_32bit(S_.target) ? 32 : 64) : t->bits; }
 
     std::uint64_t int_max(const Type* t) const {
         int b = int_bits(t);
@@ -9610,6 +9911,14 @@ private:
                 if (s->fields[i].name == e->member) {
                     e->field_index = i;
                     if (!field_visible(s, s->fields[i])) private_field(e->span, s, s->fields[i]);
+                    if (s->c_union) {
+                        if (unsafe_depth_ == 0) {
+                            error(e->span, q(text(e->member)) + " is a field of " + name_of(base) + ", a C union, which can hold "
+                                           "another of its fields, so using it needs `unsafe`");
+                            return T.error;
+                        }
+                        unsafe_used_ = true;
+                    }
                     return s->fields[i].resolved;
                 }
             }
@@ -10112,7 +10421,10 @@ private:
             values[index] = v;
         }
         bool missing = false;
-        for (std::uint32_t i = 0; i < s->fields.size(); i++) {
+        if (s->c_union && e->parts->fields.size() != 1) {
+            error(e->span, q(text(s->name)) + " is a C union, which holds one field at a time, so give it one");
+        }
+        for (std::uint32_t i = 0; i < s->fields.size() && !s->c_union; i++) {
             if (!given[i] && !s->fields[i].default_value) {
                 if (!field_visible(s, s->fields[i])) {
                     error(e->span, q(text(s->name)) + " can only be built in " + q(module_name(s->module)) + ", since its field " +
@@ -10742,6 +11054,12 @@ private:
                 return false;
             }
             use_item(t->item);
+            if (t->item->c_union) {
+                error(p->span, name_of(t) + " is a C union, which holds one field at a time, so a pattern can't take it apart; "
+                                   "read the field it holds in `unsafe`");
+                bind_names(p);
+                return false;
+            }
             // CLX-332: taking it apart would leave nothing for its `drop` to run on.
             if (t->item->drop_fn) {
                 error(p->span, name_of(t) + " has a `drop`, which runs on the whole value, so a pattern can't take it apart; "
@@ -12738,6 +13056,12 @@ private:
         Item* s = t->item;
         use_item(s->origin ? s->origin : s);
         e->call = CallKind::construct;
+        if (s->c_union) {
+            error(e->span, name_of(t) + " is a C union, which holds one field at a time; give it one, as in " +
+                               q(std::string(t->name) + " { " + std::string(s->fields.empty() ? "field" : text(s->fields[0].name)) + ": value }"));
+            check_args(e);
+            return T.error;
+        }
         if (!e->args.empty()) {
             error(e->span, "build " + a_type(t) + " with " + q(std::string(t->name) + " { field: value }") +
                                "; " + q(std::string(t->name) + "()") + " takes no arguments");
@@ -12893,6 +13217,14 @@ private:
         const char* form = "`embed` is a constant's whole value, an array of integers the file fills: "
                            "`const DATA: [u8; 1024] = embed(\"data.bin\")`";
         Item* c = current_item_;
+        // CLX-968: before the file is looked for, so an error doesn't say whether it's there. The checker
+        // comes here after the attributes have run, so it's the same in the code they generated.
+        const Module* in = c ? c->module : scope_ ? scope_->module : nullptr;
+        if (S_.check_opt.sealed && (!in || in->untrusted)) {
+            error(e->span, "`embed` puts a file of this computer's in the program, so it isn't allowed in `--sealed` builds, but in a "
+                           "package whose folder is named with `--trust-package`");
+            return T.error;
+        }
         if (!c || c->kind != ItemKind::const_ || c->value != e || !expected || expected->kind != TypeKind::array ||
             !is_int(expected->elem)) {
             error(e->span, form);
@@ -15910,6 +16242,11 @@ private:
             }
             for (const auto& [n, imp] : scope->modules) {
                 if (wasm && imp.module && !wasm_os_module_reason(module_name(imp.module)).empty()) continue;
+                // One with functions for C is in the program for those, whoever names them.
+                if (imp.module && std::any_of(prog_.c_exports.begin(), prog_.c_exports.end(),
+                                              [&](const Item* f) { return f->module == imp.module; })) {
+                    continue;
+                }
                 if (!imp.used) error(imp.span, q(text(n)) + " is imported but never used");
             }
         }

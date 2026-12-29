@@ -20,7 +20,8 @@ namespace {
 
 std::string q(std::string_view s) { return "`" + std::string(s) + "`"; }
 
-// The attributes the compiler knows itself.
+// The attributes the compiler knows itself, but for those whose name a library may have taken for one of
+// its own before: where a module imports that one, it's the library's.
 bool builtin_attribute(std::string_view n) {
     return n == "track_caller" || n == "export" || n == "attribute" || n == "handle" ||
            n == "inline" || n == "noinline" || n == "cold";
@@ -144,9 +145,12 @@ public:
         : ctx_(ctx), sources_(sources), loader_(loader), opt_(opt) {}
 
     bool run() {
+        // Before anything of the program's is built or run, and again for what the attributes made.
+        if (opt_.sealing.on && !refuse_untrusted()) return false;
         find_uses();
         if (uses_.empty()) return !ctx_.diags.has_errors();
         check_cycles();
+        if (opt_.sealing.on) refuse_untrusted_closure();
         if (ctx_.diags.has_errors()) return false;
         std::string request;
         put_count(request, uses_.size());
@@ -180,10 +184,36 @@ public:
             return false;
         }
         if (opt_.answer_file) *opt_.answer_file = saved;
-        return apply(answer);
+        return apply(answer) && (!opt_.sealing.on || refuse_untrusted());
     }
 
 private:
+    // CLX-968: an attribute runs while the program builds, with all of std, so in a sealed build only
+    // std's and the trusted packages' can be there at all.
+    bool refuse_untrusted() {
+        for (Module* m : loader_.modules()) {
+            if (!m->untrusted) continue;
+            for (Item* it : m->items) {
+                if (it->kind != ItemKind::fn) continue;
+                for (const Attribute& a : it->attributes) {
+                    if (a.name.parts.size() != 1 || text(a.name.parts[0]) != "attribute") continue;
+                    error(a.span, "an `@attribute` function runs while the program builds, so a `--sealed` build doesn't take " +
+                                      q(text(it->name)) + " unless its package's folder is named with `--trust-package`");
+                }
+            }
+        }
+        return !ctx_.diags.has_errors();
+    }
+
+    // The modules a trusted attribute needs run with it, so they're trusted ones too.
+    void refuse_untrusted_closure() {
+        for (const Module* m : closure_) {
+            if (!m->untrusted) continue;
+            error(uses_[0].attr->span, attr_name(uses_[0]) + " can't run in a `--sealed` build: the attributes need the module " +
+                                           q(dotted(m->name.parts)) + ", whose package's folder isn't named with `--trust-package`");
+        }
+    }
+
     std::string_view text(Name n) const { return ctx_.names.text(n); }
 
     std::string span_text(Span s) const {
@@ -238,12 +268,13 @@ private:
                 bool can_have = it->kind == ItemKind::struct_ || it->kind == ItemKind::enum_ ||
                                 (it->kind == ItemKind::fn && !it->is_extern);
                 if (!can_have) continue;
-                for (const Attribute& a : it->attributes) {
+                for (Attribute& a : it->attributes) {
                     if (a.name.parts.size() != 1 || builtin_attribute(text(a.name.parts[0]))) continue;
                     Module* from = nullptr;
                     Item* f = lookup(m, a.name.parts[0], from);
                     // Anything else is the checker's to explain.
                     if (!f || f->kind != ItemKind::fn || !has_attribute(f, ctx_.names, "attribute")) continue;
+                    a.from_library = true;
                     if (from == m) {
                         ctx_.diags.error(a.span, q("@" + std::string(text(f->name))) +
                                                      " is defined in this module, so it can't be used here: the compiler "
@@ -794,7 +825,14 @@ private:
         po.enabled = loader_.packages().any();
         po.from = loader_.packages_from();
         po.any = true;
+        po.sealing = opt_.sealing;
         std::vector<Module*> modules = load_program(ctx, sources, file, opt_.home, opt_.home_error, po);
+        for (const Module* m : modules) {
+            if (m->file == file || !m->untrusted) continue;
+            error(uses_[0].attr->span, attr_name(uses_[0]) + " can't run in a `--sealed` build with the module " +
+                                           q(sources.file(m->file).path));
+            return false;
+        }
         Program program;
         if (!diags.has_errors()) check_program(CheckContext{sources, names, arena, diags, types}, modules, program, true);
         if (diags.has_errors()) {

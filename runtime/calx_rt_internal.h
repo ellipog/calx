@@ -8,6 +8,19 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#if defined(__arm__)
+/* Walking the stack on 32-bit Arm Linux (calx_armv7.c). */
+extern _Thread_local uintptr_t cx_stopped_at;
+void cx_stack_bounds(uintptr_t* low, uintptr_t* high);
+int cx_walk_frames(const uintptr_t* fp, uintptr_t low, uintptr_t high, void** frames, int cap);
+int cx_backtrace(void** frames, int cap);
+#endif
+
+#if defined(__linux__)
+/* `getrandom`, or on Linux before 3.17, which hasn't got it, `/dev/urandom` (calx_rt_sys.c). */
+long cx_linux_random(void* to, size_t n);
+#endif
+
 #define CTX_FRAMES 16
 #define CTX_TEXT 64
 #define CTX_VALUES 4

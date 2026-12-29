@@ -82,6 +82,11 @@ bool within(const fs::path& inner, const fs::path& outer) {
     return a == b || (a.size() > b.size() && a.compare(0, b.size(), b) == 0 && (a[b.size()] == '/' || b.back() == '/'));
 }
 
+// Whether `path` names another computer's folder, `//host/share`. Only looking at one connects to it.
+bool names_a_host(const std::string& path) {
+    return path.size() >= 2 && (path[0] == '/' || path[0] == '\\') && (path[1] == '/' || path[1] == '\\');
+}
+
 const std::set<std::string>& keywords() {
     static const std::set<std::string> k = {
 #define X(name, text) text,
@@ -459,7 +464,8 @@ private:
 
 class Resolver {
 public:
-    Resolver(Sources& sources, Diagnostics& diags, PackageSet& out) : sources_(sources), diags_(diags), out_(out), git_(diags) {}
+    Resolver(Sources& sources, Diagnostics& diags, PackageSet& out, const Sealing& sealing)
+        : sources_(sources), diags_(diags), out_(out), git_(diags), sealing_(sealing) {}
 
     void run(const fs::path& toml) {
         std::size_t errors = diags_.error_count();
@@ -516,8 +522,21 @@ private:
         bool queued = false;
     };
 
+    // Whether a sealed build can read `path`, a calx.toml or calx.lock, which is really in its own
+    // folder: a link could show another file's lines in an error.
+    bool readable(const std::string& path, Span from) {
+        if (!sealing_.on || !is_file(to_path(path))) return true;
+        fs::path p = to_path(path), dir = p.parent_path();
+        if (within(p, dir.empty() ? fs::path(".") : dir)) return true;
+        diags_.error(from, q(path) + " links to a file outside its package, which a `--sealed` build doesn't read");
+        return false;
+    }
+
     // Reads and checks the calx.toml at `path`.
     bool manifest(const std::string& path, Span from, Manifest& m) {
+        if (!readable(path, from)) return false;
+        fs::path folder = to_path(path).parent_path();
+        bool untrusted = sealing_.on && !sealing_.trusts(identity(folder.empty() ? fs::path(".") : folder));
         toml::Value root;
         std::size_t errors = diags_.error_count();
         std::uint32_t id = read_toml(sources_, diags_, path, root, from);
@@ -532,6 +551,9 @@ private:
                 package = &v;
             } else if (k == "dependencies" && v.kind == toml::Kind::table) {
                 deps = &v;
+            } else if (k == "c" && untrusted) {
+                diags_.error(key_span(id, v), "a `--sealed` build compiles and links no C for a package it isn't told to trust; take "
+                                              "[c] out, or name this package's folder with `--trust-package`");
             } else if (k == "c" && v.kind == toml::Kind::table) {
                 c_build(id, to_path(path).parent_path(), v, m);
             } else if (k == "package" || k == "dependencies" || k == "c") {
@@ -807,6 +829,15 @@ private:
     int add(std::size_t from, const DepSpec& d) {
         Node n;
         std::string source;
+        if (sealing_.on && d.git) {
+            diags_.error(d.where, "a `--sealed` build runs no git; give " + q(d.name) + " as a `path`, and name its folder with `--trust-package`");
+            return -1;
+        }
+        if (sealing_.on && !allowed(from, d)) {
+            diags_.error(d.where, q(d.path) + ", the path given for " + q(d.name) + ", is outside this package, so a `--sealed` build "
+                                      "doesn't read it unless its folder is named with `--trust-package`");
+            return -1;
+        }
         if (!d.git) {
             fs::path dir = (nodes_[from].dir / to_path(d.path)).lexically_normal();
             if (!nodes_[from].repo.empty() && !within(dir, nodes_[from].repo)) {
@@ -897,6 +928,15 @@ private:
         return static_cast<int>(index);
     }
 
+    // Whether a sealed build can look where `d`'s path points: a folder in the main package's or one the
+    // command trusts. A trusted package's own dependencies are where it says.
+    bool allowed(std::size_t from, const DepSpec& d) {
+        if (sealing_.trusts(identity(nodes_[from].dir))) return true;
+        if (names_a_host(d.path)) return false;
+        fs::path dir = (nodes_[from].dir / to_path(d.path)).lexically_normal();
+        return sealing_.trusts(identity(dir)) || within(dir, nodes_[0].dir);
+    }
+
     void conflict(std::size_t from, const DepSpec& d, std::size_t other, const std::string& source) {
         const Package& o = out_.packages[other];
         std::string here = out_.packages[from].name;
@@ -942,6 +982,7 @@ private:
 
     bool read_lock(const std::string& path) {
         if (!is_file(to_path(path))) return true;
+        if (!readable(path, Span{})) return false;
         toml::Value root;
         std::uint32_t id = read_toml(sources_, diags_, path, root, Span{});
         std::size_t errors = diags_.error_count();
@@ -1031,6 +1072,7 @@ private:
     Diagnostics& diags_;
     PackageSet& out_;
     Git git_;
+    const Sealing& sealing_;
     std::vector<Node> nodes_;
     std::map<std::string, std::size_t> by_name_;
     std::map<std::string, std::size_t> by_identity_;
@@ -1044,7 +1086,23 @@ private:
 
 }  // namespace
 
-void load_packages(Sources& sources, Diagnostics& diags, const std::string& from, PackageSet& out) {
+bool Sealing::trusts(const std::string& folder) const {
+    return std::find(trusted.begin(), trusted.end(), folder) != trusted.end();
+}
+
+std::string real_folder(const std::string& path) {
+    std::error_code ec;
+    fs::path whole = fs::absolute(to_path(path.empty() ? "." : path), ec).lexically_normal();
+    // `folder/` is the folder, whose last name is empty.
+    if (!whole.has_filename() && whole.has_relative_path()) whole = whole.parent_path();
+    return identity(ec ? to_path(path) : whole);
+}
+
+bool real_within(const std::string& a, const std::string& b) {
+    return a == b || (!b.empty() && a.size() > b.size() && a.compare(0, b.size(), b) == 0 && (a[b.size()] == '/' || b.back() == '/'));
+}
+
+void load_packages(Sources& sources, Diagnostics& diags, const std::string& from, PackageSet& out, const Sealing& sealing) {
     out = PackageSet{};
     std::error_code ec;
     fs::path dir = fs::absolute(to_path(from.empty() ? "." : from), ec).lexically_normal();
@@ -1052,7 +1110,7 @@ void load_packages(Sources& sources, Diagnostics& diags, const std::string& from
     for (;;) {
         fs::path toml = dir / "calx.toml";
         if (is_file(toml)) {
-            Resolver(sources, diags, out).run(toml);
+            Resolver(sources, diags, out, sealing).run(toml);
             return;
         }
         out.missing.push_back(from_path(toml));
