@@ -12775,12 +12775,14 @@ $dropall    m->len = 0;
                 return sub_c < o.sub_c;
             }
         };
-        std::map<GKey, std::pair<std::string, std::uint64_t>> merged;
+        // In the order they're met: the map's is that of addresses, which differs from run to run.
+        std::vector<std::pair<GKey, std::pair<std::string, std::uint64_t>>> merged;
+        std::map<GKey, std::size_t> merged_at;
         for (const Req& r : reqs) {
             GKey k{r.list, r.aff.base, r.aff.scale, r.aff.sub_c};
-            auto it = merged.find(k);
-            if (it == merged.end()) merged.emplace(k, std::make_pair(r.place_c, r.aff.add_c));
-            else if (r.aff.add_c > it->second.second) it->second.second = r.aff.add_c;
+            auto [it, is_new] = merged_at.emplace(k, merged.size());
+            if (is_new) merged.emplace_back(k, std::make_pair(r.place_c, r.aff.add_c));
+            else if (std::uint64_t& most = merged[it->second].second.second; r.aff.add_c > most) most = r.aff.add_c;
         }
         for (const auto& [k, val] : merged) {
             std::string len = "(" + val.first + ").len";
