@@ -1,0 +1,158 @@
+// A part of what a call gives, unwrapped on the spot: `f()!.name`. The value is kept until its
+// statement ends and dropped once, and a part of it is read where it is, as `copy` does through
+// its address.
+
+@handle
+struct Ticket {
+    n: i32
+}
+
+impl Ticket {
+    fn drop(mut self) {
+        println("drop {self.n}")
+    }
+}
+
+struct Name {
+    text: String
+}
+
+impl Name {
+    fn twice(self) -> String {
+        return "{self.text}{self.text}"
+    }
+}
+
+struct Hand {
+    ticket: Ticket
+    who: Name
+    more: Name?
+    all: List<Name>
+    names: [String; 2]
+    by: Map<String, Name>
+}
+
+fn full(n: i32) -> Hand {
+    var by = Map<String, Name>()
+    by.insert("k", Name { text: "k{n}" })
+    return Hand {
+        ticket: Ticket { n: n },
+        who: Name { text: "w{n}" },
+        more: some(Name { text: "m{n}" }),
+        all: [Name { text: "x{n}" }],
+        names: ["a{n}", "b{n}"],
+        by: by,
+    }
+}
+
+fn hand(n: i32) -> Hand? {
+    println("hand {n}")
+    return if n > 0 { some(full(n)) } else { none }
+}
+
+fn read(n: i32) -> Hand ! String {
+    println("read {n}")
+    return if n > 0 { full(n) } else { fail "no hand" }
+}
+
+fn check(n: i32) ! String {
+    println("check {n}")
+    if n < 0 { fail "less than nothing" }
+}
+
+fn pair(n: i32) -> (i32, String, List<Name>)? {
+    return if n > 0 { some((n, "p{n}", [Name { text: "q{n}" }, Name { text: "r{n}" }])) } else { none }
+}
+
+struct Spot {
+    x: i32
+    y: i32
+}
+
+impl Spot {
+    fn sum(self) -> i32 {
+        return self.x + self.y
+    }
+}
+
+fn spot(n: i32) -> (Spot, i32)? {
+    return if n > 0 { some((Spot { x: n, y: 1 }, n)) } else { none }
+}
+
+fn main() {
+    // A field, one inside another, and one under an optional, a list, an array and a map.
+    let who = hand(1)!.who.copy()
+    // out: hand 1
+    // out: drop 1
+    let text = hand(2)!.who.text.copy()
+    // out: hand 2
+    // out: drop 2
+    let more = hand(3)!.more!.text.copy()
+    // out: hand 3
+    // out: drop 3
+    let first = hand(4)!.all[0].text.copy()
+    // out: hand 4
+    // out: drop 4
+    let name = hand(5)!.names[1].copy()
+    // out: hand 5
+    // out: drop 5
+    let key = hand(6)!.by["k"].text.copy()
+    // out: hand 6
+    // out: drop 6
+    println("{who.text} {text} {more} {first} {name} {key}")    // out: w1 w2 m3 x4 b5 k6
+
+    // An optional under a call that gives none.
+    let under = full(7).more!.text.copy()    // out: drop 7
+    // A result.
+    let from_result = read(8)!.who.text.copy()
+    // out: read 8
+    // out: drop 8
+    // A tuple, whose parts are found by number.
+    println("{under} {from_result} {pair(1)!.1.copy()} {pair(2)!.2[1].text.copy()} {pair(3)!.2.copy().len()}")
+    // out: m7 w8 p1 r2 2
+
+    // Methods that take the part, and a part that's moved out, whose rest is dropped.
+    println("{hand(9)!.who.twice()} {hand(10)!.all[0].twice()} {hand(11)!.names.len()}")
+    // out: hand 9
+    // out: hand 10
+    // out: hand 11
+    // out: w9w9 x10x10 2
+    // out: drop 11
+    // out: drop 10
+    // out: drop 9
+    let moved = hand(12)!.who
+    // out: hand 12
+    // out: drop 12
+    println(moved.text)    // out: w12
+
+    // A result that holds nothing has no part to read.
+    check(1)!    // out: check 1
+    match pair(1)!.0 {
+        1 => check(2)!,    // out: check 2
+        _ => {},
+    }
+
+    // A value of plain numbers isn't kept.
+    println("{spot(4)!.0.sum()} {spot(5)!.0.x} {spot(6)!.1}")    // out: 5 5 6
+
+    // In a condition, a loop and a closure.
+    if hand(13)!.who.text.copy() == "w13" { println("same") }
+    // out: hand 13
+    // out: drop 13
+    // out: same
+    var all: List<String> = []
+    for n in 14..16 { all.push(hand(n)!.who.text.copy()) }
+    // out: hand 14
+    // out: drop 14
+    // out: hand 15
+    // out: drop 15
+    let names = [16, 17].map(|n| hand(n)!.names[0].copy())
+    // out: hand 16
+    // out: drop 16
+    // out: hand 17
+    // out: drop 17
+    println("{all} {names}")    // out: [w14, w15] [a16, a17]
+
+    println(hand(0)!.who.text.copy())    // panic: unwrap
+    // out: hand 0
+}

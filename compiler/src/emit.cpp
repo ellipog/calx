@@ -8314,6 +8314,13 @@ $dropall    m->len = 0;
         return (e->kind == ExprKind::name || e->kind == ExprKind::self) && e->ref == Ref::local;
     }
 
+    // Whether `e` is a part of a new value that's kept for the statement, as `f()!.name` of one that's only looked at.
+    // It has an address in C as a place has.
+    bool in_temporary(const Expr* e) const {
+        while (e->kind == ExprKind::field || e->kind == ExprKind::index || e->kind == ExprKind::unwrap) e = e->lhs;
+        return e->temp && !frames_.empty();
+    }
+
     // An array constant named as it is, `TABLE` or `Type.TABLE`: a C constant that can be read in
     // place, where copying one of an embedded file's megabytes would overflow the stack.
     static bool const_array(const Expr* e) {
@@ -9058,7 +9065,7 @@ $dropall    m->len = 0;
                     return "({ " + ctype(e->type) + " " + r + "; " + r + ".has = 0; " + r + "; })";
                 }
                 return "((" + ctype(e->type) + "){0})";
-            case ExprKind::unwrap: return is_place(e) && !e->lhs->moves ? place(e) : unwrap(e);
+            case ExprKind::unwrap: return (is_place(e) && !e->lhs->moves) || in_temporary(e) ? place(e) : unwrap(e);
             case ExprKind::try_: return try_value(e);
             case ExprKind::optional_field: return optional_field(e);
             case ExprKind::block:
@@ -9094,7 +9101,7 @@ $dropall    m->len = 0;
             case ExprKind::unwrap: {
                 const Type* lt = e->lhs->type;
                 // `f()!.len()` on a result with no value has nothing to point at.
-                if (lt->is_result && lt->item->variants[0].types.empty()) return "(" + expr(e) + ")";
+                if (lt->is_result && lt->item->variants[0].types.empty()) return "(" + unwrap(e) + ")";
                 std::string p = tmp(), at = place(e->lhs);
                 if (lt->is_result) {
                     return "(*({ __typeof__(&" + at + ") " + p + " = &" + at + "; if (__builtin_expect(" + p +
