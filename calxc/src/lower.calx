@@ -3,6 +3,7 @@
 // if-let, tuples & destructuring, Option/Result/??, List/Map/Set, String builders & slicing, std.env/fs/path/process/time.
 
 import std.env.{started_as, variable}
+import sealed.{OUTSIDE, Seal, open_seal, real, refuse_attributes, seal_trusts_dir, seal_module, seal_on, seal_package_dir, seal_place, seal_trusts, this_exe}
 
 extern "C" {
     fn cx_arg_count() -> usize
@@ -8034,6 +8035,8 @@ fn emit_raw_ptr_store(lo: mut Lowerer, recv: i32, boff: i32, vv: i32, inn: Strin
 }
 
 fn resolve_embed_file(lo: Lowerer, rel: String) -> String {
+    let from = if lo.cur_const_mod.is_empty() { lo.cur_mod.copy() } else { lo.cur_const_mod.copy() }
+    if not seal_trusts_dir(find_str_str(lo.mod_dirs, from) ?? lo.base_dir.copy()) { return String() }
     if not lo.cur_const_mod.is_empty() {
         if let mdir = find_str_str(lo.mod_dirs, lo.cur_const_mod.copy()) {
             let c = path.join(mdir, rel.copy())
@@ -27908,12 +27911,12 @@ fn resolve_rt_dll_path() -> String {
     if let env_p = variable(String("CALX_RT_DLL")) {
         if not env_p.is_empty() and is_file(env_p.copy()) { return env_p }
     }
-    if let ep_dir = path.parent_dir(started_as()) {
+    if let ep_dir = path.parent_dir(this_exe()) {
         let p1 = if ep_dir.contains("\\") { "{ep_dir}\\calx_rt.dll" } else { "{ep_dir}/calx_rt.dll" }
         if is_file(p1.copy()) { return p1 }
     }
-    if is_file(String("build\\calxc\\calx_rt.dll")) { return String("build\\calxc\\calx_rt.dll") }
-    if let ep_dir = path.parent_dir(started_as()) {
+    if not seal_on() and is_file(String("build\\calxc\\calx_rt.dll")) { return String("build\\calxc\\calx_rt.dll") }
+    if let ep_dir = path.parent_dir(this_exe()) {
         return if ep_dir.contains("\\") { "{ep_dir}\\calx_rt.dll" } else { "{ep_dir}/calx_rt.dll" }
     }
     return String("build\\calxc\\calx_rt.dll")
@@ -42210,6 +42213,18 @@ fn resolve_import_file(imp_path: List<String>, base_dir: String, src_root: Strin
     return String()
 }
 
+// The file a trusted module's import is: beside it, in its own package, or in a dependency, and never
+// the program's. The program attributes run in has each one's file from the build it's for.
+fn sealed_import(s: Seal, imp_path: List<String>, from: String, dep_dirs: Map<String, String>) -> String {
+    if s.runner { return find_str_str(s.files, join_mod_path(imp_path)) ?? String() }
+    let file = find_str_str(s.files, from) ?? String()
+    let here = path.parent_dir(file.copy()) ?? String()
+    if here.is_empty() { return String() }
+    let near = resolve_import_file(imp_path.copy(), here, String(), String(), Map<String, String>(), String(), false)
+    if not near.is_empty() { return near }
+    return resolve_import_file(imp_path, seal_package_dir(s, file), String(), String(), dep_dirs, String(), false)
+}
+
 fn fn_matches_target(fd: FnDecl, target_wasm: bool) -> bool {
     for ai in 0usize..fd.attrs.len() {
         if fd.attrs[ai].name == "target" and fd.attrs[ai].args.len() > 0 {
@@ -42593,7 +42608,12 @@ pub fn lower_program_opts(file_path: String, src: own String, test_mode: bool, o
     scan_interface_default_consts(src, mut iface_def_ints, mut iface_def_strs, mut iface_def_cnames)
     scan_impl_assoc_types(src, mut impl_assoc_types)
     __calxc_ast_begin()
+    var seal = open_seal(file_path.copy())
     var pre_diags: List<Diag> = []
+    if not seal.err.is_empty() {
+        pre_diags.push(Diag { file: seal.err_file.copy(), line: seal.err_line, col: 1, msg: seal.err.copy() })
+        return (new_module(), pre_diags)
+    }
     scan_empty_import_lists(src, file_path.copy(), mut pre_diags)
     var pool = parse_source(file_path.copy(), src)
     for pdi in 0usize..pre_diags.len() {
@@ -42625,6 +42645,11 @@ pub fn lower_program_opts(file_path: String, src: own String, test_mode: bool, o
     for _ in 0usize..pool.consts.len() {
         const_mod_list.push(root_mod.copy())
     }
+    if seal.on and not seal.runner {
+        var why = seal_module(mut seal, root_mod.copy(), file_path.copy())
+        if root_mod == "std" or root_mod.starts_with("std.") { why = String("`std` is the standard library's name, so a program's modules can't use it") }
+        if not why.is_empty() { pool.diags.push(Diag { file: file_path.copy(), line: 1, col: 1, msg: why }) }
+    }
     let base_dir = path.parent_dir(file_path.copy()) ?? String(".")
     var mod_dirs = Map<String, String>()
     var mod_srcs = Map<String, String>()
@@ -42640,6 +42665,7 @@ pub fn lower_program_opts(file_path: String, src: own String, test_mode: bool, o
     var dep_dirs = Map<String, String>()
     var pprobe = base_dir.copy()
     for _ in 0..8 {
+        if seal.runner { break }
         let toml_p = path.join(pprobe.copy(), String("calx.toml"))
         if is_file(toml_p.copy()) {
             pkg_root = pprobe.copy()
@@ -42699,10 +42725,15 @@ pub fn lower_program_opts(file_path: String, src: own String, test_mode: bool, o
         }
         mod_root = mroot
         if src_root.is_empty() { src_root = mod_root.copy() }
+        if seal.on and seal_place(seal, mod_root.copy()) == OUTSIDE {
+            pool.diags.push(Diag { file: file_path.copy(), line: 1, col: 1, msg: String("this `module` line makes the source root a folder above the package's, which a `--sealed` build doesn't read; put a calx.toml in the root") })
+        }
     }
+    if seal.on and pool.diags.len() > 0 { return (new_module(), pool.diags) }
     // Auto-discover repo `std/` directory for pure-Calx stdlib imports!
-    var std_dir = String()
-    if is_file(String("std/math.calx")) { std_dir = String("std") }
+    var std_dir = seal.std_dir.copy()
+    if seal.on {}
+    else if is_file(String("std/math.calx")) { std_dir = String("std") }
     else if is_file(String("../std/math.calx")) { std_dir = String("../std") }
     else if is_file(String("../../std/math.calx")) { std_dir = String("../../std") }
     if std_dir.is_empty() {
@@ -42745,9 +42776,9 @@ pub fn lower_program_opts(file_path: String, src: own String, test_mode: bool, o
             if is_file(path.join(cand.copy(), String("math.calx"))) { std_dir = cand }
         }
     }
-    let is_self_host = file_path.ends_with("calxc/src/main.calx") or file_path.ends_with("calxc\\src\\main.calx")
+    let is_self_host = not seal.on and (file_path.ends_with("calxc/src/main.calx") or file_path.ends_with("calxc\\src\\main.calx"))
     var visited = Set<String>()
-    visited.insert(file_path.replace("\\", "/"))
+    visited.insert(if seal.on { real(file_path) } else { file_path.replace("\\", "/") })
     let n_jobs_wave = calxc_jobs_count()
     var ser_tok_intern: List<String> = []
     var resolved_global_mods = Set<String>()
@@ -42801,7 +42832,7 @@ pub fn lower_program_opts(file_path: String, src: own String, test_mode: bool, o
             imp_idx += 1
             let is_std_imp = imp.path[0] == "std"
             let sub_mod = join_mod_path(imp.path.copy())
-            if resolved_global_mods.contains(sub_mod) {
+            if not seal.on and resolved_global_mods.contains(sub_mod) {
                 __calxc_scratch_end()
                 continue
             }
@@ -42812,12 +42843,13 @@ pub fn lower_program_opts(file_path: String, src: own String, test_mode: bool, o
                 __calxc_scratch_end()
                 continue
             }
-            var full = resolve_import_file(imp.path.copy(), base_dir.copy(), src_root.copy(), pkg_root.copy(), dep_dirs.copy(), std_dir.copy(), is_self_host)
-            if full.is_empty() and not is_std_imp and not mod_root.is_empty() {
+            let by_seal = seal.on and not is_std_imp and (seal.runner or seal_trusts(seal, imp.mod_path.copy()))
+            var full = if by_seal { sealed_import(seal, imp.path.copy(), imp.mod_path.copy(), dep_dirs.copy()) } else { resolve_import_file(imp.path.copy(), base_dir.copy(), src_root.copy(), pkg_root.copy(), dep_dirs.copy(), std_dir.copy(), is_self_host) }
+            if not by_seal and full.is_empty() and not is_std_imp and not mod_root.is_empty() {
                 full = resolve_import_file(imp.path.copy(), mod_root.copy(), String(), String(), dep_dirs.copy(), std_dir.copy(), is_self_host)
             }
             let resolved_globally = not full.is_empty() or is_std_imp
-            if full.is_empty() and not is_std_imp and not imp.mod_path.is_empty() {
+            if not by_seal and full.is_empty() and not is_std_imp and not imp.mod_path.is_empty() {
                 if let imp_dir = find_str_str(mod_dirs, imp.mod_path.copy()) {
                     full = resolve_import_file(imp.path.copy(), imp_dir, String(), String(), dep_dirs.copy(), std_dir.copy(), is_self_host)
                 }
@@ -42835,7 +42867,17 @@ pub fn lower_program_opts(file_path: String, src: own String, test_mode: bool, o
                 __calxc_scratch_end()
                 continue
             }
-            let norm_full = full.replace("\\", "/")
+            if seal.on {
+                __calxc_main_enter()
+                let why = seal_module(mut seal, fresh_main_str(sub_mod), fresh_main_str(full))
+                if not why.is_empty() { pool.diags.push(Diag { file: fresh_main_str(file_path.copy()), line: imp.line, col: 1, msg: why.copy() }) }
+                __calxc_main_exit()
+                if not why.is_empty() {
+                    __calxc_scratch_end()
+                    continue
+                }
+            }
+            let norm_full = if seal.on { real(full) } else { full.replace("\\", "/") }
             if visited.contains(norm_full) {
                 if resolved_globally {
                     __calxc_main_enter()
@@ -42845,7 +42887,7 @@ pub fn lower_program_opts(file_path: String, src: own String, test_mode: bool, o
                 __calxc_scratch_end()
                 continue
             }
-            let is_dep_imp = imp.path.len() >= 1 and dep_dirs.contains(imp.path[0].copy())
+            let is_dep_imp = by_seal or (imp.path.len() >= 1 and dep_dirs.contains(imp.path[0].copy()))
             let sub_dir_sc = path.parent_dir(full.copy()) ?? String(".")
             __calxc_main_enter()
             visited.insert(fresh_main_str(norm_full))
@@ -43212,10 +43254,19 @@ pub fn lower_program_opts(file_path: String, src: own String, test_mode: bool, o
     if prof {
         eprintln("  [prof:parse] waves={wave_count} par_files={wave_par_files} resolve={wave_resolve_ms:.1}ms par={wave_par_ms:.1}ms merge={wave_merge_ms:.1}ms")
     }
+    // Nothing of an untrusted package's runs, so nothing's run for a program with an error either.
+    if seal.on {
+        if not seal.runner { refuse_attributes(pool, seal, mod_files, mut pre_diags) }
+        for pdi in 0usize..pre_diags.len() { pool.diags.push(pre_diags[pdi].copy()) }
+        if pool.diags.len() > 0 {
+            __calxc_ast_pause()
+            return (new_module(), pool.diags)
+        }
+    }
     // Run `expand_attributes` in SCRATCH_ARENA so its intermediate strings/lists never bloat AST_ARENA!
     if not (file_path.ends_with("__calxc_attr_run.calx") or is_self_host) {
         __calxc_scratch_begin()
-        let (sc_mods, sc_codes, sc_diags) = expand_attributes(pool, file_path.copy(), base_dir.copy())
+        let (sc_mods, sc_codes, sc_diags) = expand_attributes(pool, file_path.copy(), base_dir.copy(), seal)
         __calxc_main_enter()
         var gen_mods: List<String> = []
         var gen_codes: List<String> = []
@@ -43243,12 +43294,20 @@ pub fn lower_program_opts(file_path: String, src: own String, test_mode: bool, o
         while imp_idx < pool.imports.len() {
             let imp = pool.imports[imp_idx].copy()
             imp_idx += 1
-            let full = resolve_import_file(imp.path.copy(), base_dir.copy(), src_root.copy(), pkg_root.copy(), dep_dirs.copy(), std_dir.copy(), is_self_host)
+            let by_seal = seal.on and imp.path.len() > 0 and imp.path[0] != "std" and seal_trusts(seal, imp.mod_path.copy())
+            let full = if by_seal { sealed_import(seal, imp.path.copy(), imp.mod_path.copy(), dep_dirs.copy()) } else { resolve_import_file(imp.path.copy(), base_dir.copy(), src_root.copy(), pkg_root.copy(), dep_dirs.copy(), std_dir.copy(), is_self_host) }
             if full.is_empty() { continue }
-            let norm_full = full.replace("\\", "/")
+            let sub_mod = join_mod_path(imp.path.copy())
+            if seal.on {
+                let why = seal_module(mut seal, sub_mod.copy(), full.copy())
+                if not why.is_empty() {
+                    pool.diags.push(Diag { file: file_path.copy(), line: imp.line, col: 1, msg: why })
+                    continue
+                }
+            }
+            let norm_full = if seal.on { real(full) } else { full.replace("\\", "/") }
             if visited.contains(norm_full) { continue }
             visited.insert(norm_full)
-            let sub_mod = join_mod_path(imp.path.copy())
             let sub_dir = path.parent_dir(full.copy()) ?? String(".")
             __calxc_scratch_begin()
             if let ok(some(sub_src)) = read_text(full.copy()) {
@@ -43258,6 +43317,12 @@ pub fn lower_program_opts(file_path: String, src: own String, test_mode: bool, o
             } else {
                 __calxc_scratch_end()
             }
+        }
+        // And what the attributes wrote, with the modules it needs.
+        if seal.on {
+            var post_diags: List<Diag> = []
+            refuse_attributes(pool, seal, mod_files, mut post_diags)
+            for pdi in 0usize..post_diags.len() { pool.diags.push(post_diags[pdi].copy()) }
         }
     }
 
@@ -43272,7 +43337,10 @@ pub fn lower_program_opts(file_path: String, src: own String, test_mode: bool, o
         return (new_module(), pool.diags)
     }
     __calxc_ast_mark()
-    let chk_diags = check_ast(pool, opts)
+    var chk_opts = opts.copy()
+    chk_opts.sealed = seal.on and not seal.runner
+    chk_opts.trusted_mods = seal.trusted_mods.copy()
+    let chk_diags = check_ast(pool, chk_opts)
     __calxc_ast_pause()
     if chk_diags.len() > 0 {
         return (new_module(), chk_diags)

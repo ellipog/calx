@@ -64,6 +64,33 @@ fn main() {
 - SDK ABI glue modules can be blessed with `--allow-unsafe-module MOD` (matching `MOD` and `MOD.*`) or in the main package's `calx.toml` with `allow_unsafe_modules = ["sdk.abi"]` under `[package]`.
 - A trusted plugin can opt in with `calx build --plugin --allow-unsafe`, which stamps `trusted_required = true` into the binary's `calx_plugin_info` descriptor so a host can inspect the binary before initializing it ([standalone plugins](embedding.md#standalone-plugins-plugin)).
 
+## Sealed builds (`--sealed`)
+
+Building a program can run its code and read files it names: an [`@attribute`](attributes.md) function runs in the compiler's place with all of `std`, [`embed`](variables.md#file-constants) puts any file the compiler can read in the program, and a calx.toml can have C compiled and git run. `--safe-only` stops none of that. `--sealed` does, so a server can build a plugin someone uploaded (CLX-968):
+
+```sh
+calx build --target wasm32 --release --sealed --trust-package vendor/sdk upload/plugin.calx -o plugin.wasm
+```
+
+Only `std` and the packages the command names with `--trust-package` are trusted. For everything else, each of these is an error, and it's found before any of the program runs:
+
+- An `@attribute` function, whether it's used or not, and one an attribute wrote.
+- `embed`, whether the file is there or not, and in the code an attribute wrote.
+- What `--safe-only` forbids. The program's `allow_unsafe_modules` has no effect.
+- A `[c]` table in calx.toml.
+- A dependency from git, of a trusted package too: give it as a `path`.
+- A dependency whose folder is outside the program's package, unless it's a trusted one or a trusted package's.
+- A module, calx.toml or calx.lock that's a link to a file outside the packages the program uses.
+- A `module` line that makes the source root a folder above the program's package.
+
+The program's package is the folder of the nearest calx.toml at or above the main file, or the main file's own folder without one, so put uploaded source in a folder with a calx.toml, or in one with none above it.
+
+`--trust-package DIR` goes by the folder a file is really in, not the names the program chooses. A program with its own `sdk/attrs.calx` isn't trusted as `sdk`, and one whose calx.toml points `sdk` at another folder gets that folder's rules. A trusted package's attributes run, so they have to be safe with any argument: one that opened a file its argument names would open it for the program. What they write has the rules of the module it's written into.
+
+A sealed build doesn't ask git about the source, so [`std.build_info`](../std/build-info.md) has no commit or branch. `--allow-unsafe` and `--allow-unsafe-module` can't be given with it. A calx from before `--sealed` stops at the unknown option, so it never builds without these rules.
+
+It's about the build. What the program does when it runs is up to what runs it: a `wasm32` module reaches only what its host gives it, and a native program or library reaches everything its user can. How long a build takes and how much memory it uses aren't limited either.
+
 ## `unsafe` functions
 
 `unsafe fn` declares a function that only `unsafe` code can call. It's for a safe-looking function whose caller must know something the compiler can't check, or that reaches what safe Calx mustn't see, such as [the clock](../std/time.md).

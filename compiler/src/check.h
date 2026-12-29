@@ -154,6 +154,7 @@ struct CheckOptions {
     const char* c_library_kind = "static library";  // for diagnostics: "static library", "shared library", or "plugin"
     bool plugin = false;          // `--plugin`, which has no `@on_load` (CLX-736)
     bool safe_only = false;       // `--safe-only` (default for `--plugin`): forbid `unsafe`/`extern` outside `std` and blessed modules
+    bool sealed = false;          // `--sealed`: no `embed`, `unsafe` or `extern` in a module that's `untrusted` (CLX-968)
     std::vector<std::string> allow_unsafe_modules;  // blessed SDK ABI glue module names or prefixes
     Target target = kHost;        // `--target`: target OS and architecture (CLX-7)
     Completion* completion = nullptr;  // `calx lsp`: what an editor asks for, or null

@@ -8,7 +8,7 @@
   1. **Stage-0 bootstrap** (builds `calxc_stage1` from `calxc/src/main.calx`), and
   2. **Differential parity oracle** (`calxc verify` runs both `calxc` and legacy `calx` side-by-side to catch compiler errors and assert identical outputs and exit codes).
 
-## Pipeline (18 Modules in `calxc/src/`)
+## Pipeline (19 Modules in `calxc/src/`)
 
 ```
 Source (.calx)
@@ -16,6 +16,7 @@ Source (.calx)
                     PE resource & PDB post-processing, parallel [c] companion DLL builder)
   -> token.calx    (single-pass flat-array lexer, escapes + string interpolation)
   -> ast.calx      (dense u32-indexed arena AST pool — zero pointer chasing)
+  -> sealed.calx   (what a `--sealed` build takes from which folder)
   -> parser.calx   (recursive descent + Pratt precedence parser + file:line:col diagnostics)
   -> attr.calx     (compile-time @attribute expansion via std.meta + cached native runners)
   -> check.calx    (semantic check options & safety/library/plugin mode validation)
@@ -55,6 +56,15 @@ Source (.calx)
 # Differential check against the legacy compiler (compile errors + stdout + exit code):
 ./build/calxc/calxc.exe verify tests/basics/hello.calx
 ```
+
+## Sealed builds
+
+`--sealed` and `--trust-package DIR` have the rules of [calx's](../docs/reference/unsafe.md#sealed-builds-sealed), for `build`, `check` and `emit-c`. calxc also has some of its own, each an error:
+
+- An untrusted package's calx.toml has only `[package]` and `[dependencies]`, with strings, numbers, `true`, `false` and lists of strings without escapes, and each dependency as `name = { path = "folder" }`.
+- Two packages can't have modules a program imports by the same name.
+
+It finds std in `CALX_HOME`, with itself or in `~/.calx`, never in the folder it's started in or around the source. Whole programs aren't cached. `tests/packages/sealed.calx` tests both compilers: `CALX=build/calxc/calxc calx run tests/packages/sealed.calx`.
 
 ## C on Linux
 

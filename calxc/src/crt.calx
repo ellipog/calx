@@ -3,7 +3,8 @@
 // needs it and then kept in the cache. For a Windows program it's calx_rt.dll.
 
 import std.c.{CLibrary}
-import std.env.{os, started_as, variable}
+import std.env.{os, variable}
+import sealed.{seal_on, this_exe}
 import std.fs.{is_dir, is_file, list, make_dir_all, read, remove_dir_all, rename, write_text}
 import std.path
 import std.process.{Command}
@@ -278,11 +279,12 @@ pub fn linux_runtime(names: List<String>) -> String ! String {
     if let given = variable("CALX_RT_SO") {
         if is_file(given.copy()) { return abs_path(given) }
     }
-    let beside = path.join(path.parent_dir(abs_path(started_as())) ?? String(), String("libcalx_rt.so"))
+    let beside = path.join(path.parent_dir(abs_path(this_exe())) ?? String(), String("libcalx_rt.so"))
     if is_file(beside.copy()) { return beside }
     if os() != "linux" { return String() }
 
-    let dir = runtime_dir([path.parent_dir(abs_path(started_as())) ?? String(), abs_path(String("."))])
+    // The folder calxc is started in may be an untrusted program's, whose C isn't to be built.
+    let dir = runtime_dir([path.parent_dir(abs_path(this_exe())) ?? String(), if seal_on() { String() } else { abs_path(String(".")) }])
     if dir.is_empty() { fail String(NO_SOURCE) }
     let sqlite = has_prefix(names, String("cx_sqlite"))
     let opus = has_prefix(names, String("cx_opus"))

@@ -739,6 +739,7 @@ struct Module {
     bool builtin = false;     // `std.core`, which the compiler holds, not a file (D102)
     bool is_stub = false;     // incremental: loaded from cached stripped interface stub
     bool has_target = false;  // some functions may be absent from the checked tree
+    bool untrusted = false;   // `--sealed`: from a package the command doesn't name with `--trust-package`
 };
 
 // Calls `fe` on each expression directly inside `e`, and `fb` on each block.

@@ -1,0 +1,632 @@
+// What a `--sealed` build takes from where (CLX-968), with the same rules as the C++ compiler's.
+//
+// The source being built chooses its modules' names, its dependencies' names and where they point,
+// so what a module may do goes by the folder its file is really in, links followed: std's and those
+// `--trust-package` names are trusted, the program's own packages are only read, and nothing else is.
+
+import std.env.{args, os, started_as, variable}
+import std.fs.{is_file, read_text}
+import std.path
+import ast.{AstPool, Diag}
+
+extern "C" {
+    fn cx_fs_real_path(path: *const u8, len: usize) -> i32
+    fn cx_fs_absolute(path: *const u8, len: usize) -> i32
+    fn cx_fs_result_len() -> usize
+    fn cx_fs_result_copy(to: *u8)
+    fn cx_proc_exe() -> i32
+    fn cx_proc_result_len() -> usize
+    fn cx_proc_result_copy(to: *u8)
+}
+
+pub const OUTSIDE: i32 = 0
+pub const UNTRUSTED: i32 = 1
+pub const TRUSTED: i32 = 2
+
+// The file attributes run in, which calxc writes and builds itself. It has the names and files of
+// the trusted modules beside it, in a file with `.mods` added.
+const RUNNER: str = "__calxc_attr_run.calx"
+
+pub struct Seal {
+    pub on: bool
+    pub runner: bool
+    pub std_dir: String
+    pub trusted: List<String> // `--trust-package`'s folders
+    pub home: String // the folder of the program's package
+    dirs: List<String>
+    dir_trust: List<bool>
+    pub files: Map<String, String> // each module's file
+    pub trusted_mods: List<String>
+    // Why the program can't be built, and where
+    pub err: String
+    pub err_file: String
+    pub err_line: i64
+}
+
+pub fn no_seal() -> Seal {
+    return Seal {
+        on: false,
+        runner: false,
+        std_dir: String(),
+        trusted: [],
+        home: String(),
+        dirs: [],
+        dir_trust: [],
+        files: Map<String, String>(),
+        trusted_mods: [],
+        err: String(),
+        err_file: String(),
+        err_line: 0,
+    }
+}
+
+// The commands that take `--sealed`. What `run` is given may be the program's.
+fn takes_sealed(cmd: String) -> bool {
+    return cmd == "build" or cmd == "check" or cmd == "emit-c"
+}
+
+pub fn seal_on() -> bool {
+    let argv = args()
+    if argv.len() == 0 or not takes_sealed(argv[0].copy()) { return false }
+    for i in 1usize..argv.len() {
+        if argv[i] == "--sealed" { return true }
+    }
+    return false
+}
+
+fn trust_args() -> List<String> {
+    var out: List<String> = []
+    let argv = args()
+    var i: usize = 1
+    while i < argv.len() {
+        if argv[i] == "--trust-package" and i + 1 < argv.len() {
+            out.push(argv[i + 1].copy())
+            i += 1
+        } else if argv[i].starts_with("--trust-package=") {
+            out.push(argv[i][16..argv[i].len()].copy())
+        }
+        i += 1
+    }
+    return out
+}
+
+fn fs_result() -> String {
+    var buf: List<u8> = [0u8; unsafe { cx_fs_result_len() }]
+    if buf.len() == 0 { return String() }
+    unsafe { cx_fs_result_copy(buf.as_mut_ptr()) }
+    return String.from_utf8(buf) ?? String()
+}
+
+// What's really at `p`, links followed and with `/`s, or nothing if there's nothing there.
+pub fn real(p: String) -> String {
+    let q = if p.is_empty() { String(".") } else { p.copy() }
+    if unsafe { cx_fs_real_path(q.as_ptr(), q.len()) } == 0 { return String() }
+    return slashes(fs_result())
+}
+
+// `p` from the root, with `.` and `..` taken out by its names alone.
+fn absolute(p: String) -> String {
+    if unsafe { cx_fs_absolute(p.as_ptr(), p.len()) } == 0 { return String() }
+    return slashes(fs_result())
+}
+
+fn slashes(p: String) -> String {
+    if os() != "windows" { return p.copy() }
+    return p.replace("\\", "/")
+}
+
+fn within(inner: String, outer: String) -> bool {
+    if inner.is_empty() or outer.is_empty() { return false }
+    if inner == outer { return true }
+    return if outer.ends_with("/") { inner.starts_with(outer) } else { inner.starts_with("{outer}/") }
+}
+
+// calxc's own file, which argv's first text may not say: found on the PATH, it's only a name.
+pub fn real_exe() -> String {
+    if unsafe { cx_proc_exe() } == 0 { return String() }
+    var buf: List<u8> = [0u8; unsafe { cx_proc_result_len() }]
+    if buf.len() == 0 { return String() }
+    unsafe { cx_proc_result_copy(buf.as_mut_ptr()) }
+    return String.from_utf8(buf) ?? String()
+}
+
+// std's folder: CALX_HOME's, the one calxc is installed with or in the repo of, or `~/.calx`'s. The
+// folder calxc is started in and those around the source are the program's to fill.
+fn sealed_std() -> String {
+    var tries: List<String> = []
+    let home = variable("CALX_HOME") ?? String()
+    if not home.is_empty() { tries.push("{home}/std") }
+    var dir = path.parent_dir(real(real_exe())) ?? String()
+    for _ in 0..6 {
+        if dir.is_empty() { break }
+        tries.push(if dir.ends_with("/") { "{dir}std" } else { "{dir}/std" })
+        let up = path.parent_dir(dir.copy()) ?? String()
+        if up == dir { break }
+        dir = up
+    }
+    let user = variable("USERPROFILE") ?? (variable("HOME") ?? String())
+    if not user.is_empty() { tries.push("{user}/.calx/std") }
+    for i in 0usize..tries.len() {
+        if is_file("{tries[i]}/math.calx") { return real(tries[i].copy()) }
+    }
+    return String()
+}
+
+fn put_dir(s: mut Seal, dir: String, trusted: bool) {
+    if dir.is_empty() { return }
+    for i in 0usize..s.dirs.len() {
+        if s.dirs[i] == dir { return }
+    }
+    s.dirs.push(dir.copy())
+    s.dir_trust.push(trusted)
+}
+
+// The index of the innermost of the folders `file` is really in, or -1. A package can be in
+// another's folder.
+fn dir_of(s: Seal, file: String) -> i64 {
+    let f = real(file)
+    var best: i64 = -1
+    for i in 0usize..s.dirs.len() {
+        if within(f.copy(), s.dirs[i].copy()) and (best < 0 or s.dirs[i].len() > s.dirs[usize.wrap(best)].len()) { best = i64.wrap(i) }
+    }
+    return best
+}
+
+// Whether the file is outside every folder the build reads, or in one that's trusted or not.
+pub fn seal_place(s: Seal, file: String) -> i32 {
+    let i = dir_of(s, file)
+    if i < 0 { return OUTSIDE }
+    return if s.dir_trust[usize.wrap(i)] { TRUSTED } else { UNTRUSTED }
+}
+
+// The folder of the package `file` is in.
+pub fn seal_package_dir(s: Seal, file: String) -> String {
+    let i = dir_of(s, file)
+    return if i < 0 { String() } else { s.dirs[usize.wrap(i)].copy() }
+}
+
+pub fn seal_trusts(s: Seal, mod_name: String) -> bool {
+    for i in 0usize..s.trusted_mods.len() {
+        if s.trusted_mods[i] == mod_name { return true }
+    }
+    return false
+}
+
+// Takes `file` as the module `mod_name`. Gives why it can't be, or nothing.
+pub fn seal_module(s: mut Seal, mod_name: String, file: String) -> String {
+    let place = seal_place(s, file.copy())
+    if place == OUTSIDE {
+        return "`{mod_name}` is a link to a file outside the packages this program uses, which a `--sealed` build doesn't read"
+    }
+    if s.runner and place != TRUSTED {
+        return "an attribute can't run in a `--sealed` build with the module `{mod_name}`, whose package's folder isn't named with `--trust-package`"
+    }
+    let there = real(file)
+    if let had = s.files.find(mod_name.copy()) {
+        if had == there { return String() }
+        return "two packages have a module `{mod_name}`, which calxc can't tell apart in a `--sealed` build; rename one"
+    }
+    s.files.insert(mod_name.copy(), there)
+    if place == TRUSTED { s.trusted_mods.push(mod_name.copy()) }
+    return String()
+}
+
+fn stop(s: mut Seal, file: String, line: i64, msg: String) {
+    if not s.err.is_empty() { return }
+    s.err = msg.copy()
+    s.err_file = file.copy()
+    s.err_line = line
+}
+
+fn trim(t: String) -> String {
+    var lo: usize = 0
+    var hi = t.len()
+    while lo < hi and (t.byte_at(lo) == b' ' or t.byte_at(lo) == b'\t') { lo += 1 }
+    while hi > lo and (t.byte_at(hi - 1) == b' ' or t.byte_at(hi - 1) == b'\t') { hi -= 1 }
+    return t[lo..hi].copy()
+}
+
+// The line without a comment at its end.
+fn without_comment(line: String) -> String {
+    var quoted = false
+    for i in 0usize..line.len() {
+        let b = line.byte_at(i)
+        if b == b'"' { quoted = not quoted }
+        if b == b'#' and not quoted { return trim(line[0..i].copy()) }
+    }
+    return trim(line)
+}
+
+fn is_key(t: String) -> bool {
+    if t.is_empty() { return false }
+    for i in 0usize..t.len() {
+        let b = t.byte_at(i)
+        if not ((b >= b'a' and b <= b'z') or (b >= b'A' and b <= b'Z') or (b >= b'0' and b <= b'9') or b == b'_' or b == b'-') { return false }
+    }
+    return true
+}
+
+// The text between the quotes when all of `t` is one string without an escape.
+fn plain_string(t: String) -> String? {
+    if t.len() < 2 or t.byte_at(0) != b'"' or t.byte_at(t.len() - 1) != b'"' { return none }
+    for i in 1usize..t.len() - 1 {
+        if t.byte_at(i) == b'"' or t.byte_at(i) == b'\\' { return none }
+    }
+    return some(t[1..t.len() - 1].copy())
+}
+
+// Whether `t` is strings with commas between them, and `closes` whether a `]` ends it.
+fn is_list_part(t: String, closes: mut bool) -> bool {
+    var i: usize = 0
+    while i < t.len() {
+        let b = t.byte_at(i)
+        i += 1
+        if b == b' ' or b == b'\t' or b == b',' { continue }
+        if b == b']' {
+            closes = true
+            return trim(t[i..t.len()].copy()).is_empty()
+        }
+        if b != b'"' { return false }
+        while i < t.len() and t.byte_at(i) != b'"' {
+            if t.byte_at(i) == b'\\' { return false }
+            i += 1
+        }
+        if i >= t.len() { return false }
+        i += 1
+    }
+    return true
+}
+
+// A path other programs are given, on Windows in a script, so only of characters no shell reads.
+fn is_plain_path(p: String) -> bool {
+    if p.is_empty() { return false }
+    for i in 0usize..p.len() {
+        let b = p.byte_at(i)
+        let ok_b = (b >= b'a' and b <= b'z') or (b >= b'A' and b <= b'Z') or (b >= b'0' and b <= b'9') or b >= 0x80u8 or b == b'_' or b == b'-' or b == b'.' or b == b'/' or b == b' ' or b == b':' or b == b'+' or b == b'~'
+        if not ok_b { return false }
+    }
+    // `//host/share` is another computer's folder, and only looking at one connects to it.
+    return not p.starts_with("//")
+}
+
+// The path of `{ path = "..." }`, or nothing when it has anything else.
+fn dep_path(v: String) -> String {
+    if not v.starts_with("\{") or not v.ends_with("\}") or v.len() < 2 { return String() }
+    let inside = trim(v[1..v.len() - 1].copy())
+    if not inside.starts_with("path") { return String() }
+    let rest = trim(inside[4..inside.len()].copy())
+    if not rest.starts_with("=") { return String() }
+    return plain_string(trim(rest[1..rest.len()].copy())) ?? String()
+}
+
+fn is_trusted_dir(s: Seal, dir: String) -> bool {
+    for i in 0usize..s.trusted.len() {
+        if s.trusted[i] == dir { return true }
+    }
+    return false
+}
+
+// Reads the calx.toml in `dir` and gives the folders of its dependencies. An untrusted package's is
+// held to the few shapes every reader of it in calxc takes the same way.
+fn read_toml(s: mut Seal, dir: String) -> List<String> {
+    var deps: List<String> = []
+    let file = if dir.is_empty() or dir == "." { String("calx.toml") } else { path.join(dir.copy(), String("calx.toml")) }
+    let here = real(dir.copy())
+    let trusted = is_trusted_dir(s, here.copy())
+    for name in ["calx.toml", "calx.lock"] {
+        let f = if dir.is_empty() or dir == "." { String(name) } else { path.join(dir.copy(), String(name)) }
+        if is_file(f.copy()) and not within(real(f.copy()), here.copy()) {
+            stop(mut s, f.copy(), 1, "`{f}` links to a file outside its package, which a `--sealed` build doesn't read")
+            return deps
+        }
+    }
+    let text = match read_text(file.copy()) {
+        ok(some(t)) => t,
+        _ => {
+            stop(mut s, file.copy(), 1, "can't read `{file}`")
+            return deps
+        },
+    }
+    var section = String()
+    var in_list = false
+    var line_no: i64 = 0
+    for whole in text.split("\n") {
+        line_no += 1
+        let raw = if whole.ends_with("\r") { whole[0..whole.len() - 1].copy() } else { whole.copy() }
+        for i in 0usize..raw.len() {
+            if raw.byte_at(i) < b' ' and raw.byte_at(i) != b'\t' {
+                stop(mut s, file.copy(), line_no, String("a `--sealed` build doesn't read a control character in a calx.toml"))
+                return deps
+            }
+        }
+        let line = without_comment(raw)
+        if line.is_empty() { continue }
+        if in_list {
+            var closes = false
+            if not is_list_part(line, mut closes) and not trusted {
+                stop(mut s, file.copy(), line_no, String("calxc's `--sealed` takes a list here with nothing but strings without escapes in it"))
+                return deps
+            }
+            if closes or (trusted and line.contains("]")) { in_list = false }
+            continue
+        }
+        if line.starts_with("[") {
+            section = line.copy()
+            if trusted { continue }
+            if line.starts_with("[c]") or line.starts_with("[c.") {
+                stop(mut s, file.copy(), line_no, String("a `--sealed` build compiles and links no C for a package it isn't told to trust; take [c] out, or name this package's folder with `--trust-package`"))
+                return deps
+            }
+            if line != "[package]" and line != "[dependencies]" {
+                stop(mut s, file.copy(), line_no, "calxc's `--sealed` takes no table but [package] and [dependencies] in a calx.toml, not {line}")
+                return deps
+            }
+            continue
+        }
+        var eq: usize = 0
+        while eq < line.len() and line.byte_at(eq) != b'=' { eq += 1 }
+        let key = trim(line[0..eq].copy())
+        let value = if eq < line.len() { trim(line[eq + 1..line.len()].copy()) } else { String() }
+        if section != "[dependencies]" {
+            if trusted {
+                in_list = value.starts_with("[") and not value.contains("]")
+                continue
+            }
+            var closes = false
+            let is_list = value.starts_with("[")
+            let fine = if is_list { is_list_part(value[1..value.len()].copy(), mut closes) } else { is_key(value.copy()) or plain_string(value.copy()) != none }
+            if not is_key(key) or not fine or section != "[package]" {
+                stop(mut s, file.copy(), line_no, String("calxc's `--sealed` takes a key here with one string, number, `true` or `false`, or a list of strings, without escapes"))
+                return deps
+            }
+            in_list = is_list and not closes
+            continue
+        }
+        if value.contains("git") and dep_path(value.copy()).is_empty() {
+            stop(mut s, file.copy(), line_no, "a `--sealed` build runs no git; give `{key}` as a `path`, and name its folder with `--trust-package`")
+            return deps
+        }
+        let rel = dep_path(value)
+        if not is_key(key.copy()) or not is_plain_path(rel.copy()) {
+            stop(mut s, file.copy(), line_no, String("calxc's `--sealed` takes a dependency as `name = \{ path = \"folder\" \}`, of letters, digits, spaces and `/._-+~:`"))
+            return deps
+        }
+        let to = path.join(dir.copy(), rel.copy())
+        let there = real(to.copy())
+        // A link before a `..` leads elsewhere than the names say, and calxc reads by both.
+        if not there.is_empty() and there != real(absolute(to.copy())) {
+            stop(mut s, file.copy(), line_no, "`{rel}`, the path given for `{key}`, goes through a link and back, which a `--sealed` build doesn't follow")
+            return deps
+        }
+        let named = is_trusted_dir(s, there.copy())
+        if not trusted and not named and not within(there.copy(), s.home.copy()) {
+            stop(mut s, file.copy(), line_no, "`{rel}`, the path given for `{key}`, is outside this package, so a `--sealed` build doesn't read it unless its folder is named with `--trust-package`")
+            return deps
+        }
+        deps.push(to)
+    }
+    return deps
+}
+
+// Works out the folders a sealed build of `input` reads, before anything else of the program's is
+// looked at. `err` says why it can't be built.
+pub fn open_seal(input: String) -> Seal {
+    var s = no_seal()
+    if not seal_on() { return s }
+    s.on = true
+    s.std_dir = sealed_std()
+    if s.std_dir.is_empty() {
+        stop(mut s, input.copy(), 1, String("a `--sealed` build found no `std` with calxc, in CALX_HOME or in ~/.calx"))
+        return s
+    }
+    let std_place = s.std_dir.copy()
+    put_dir(mut s, std_place, true)
+    let named = trust_args()
+    for i in 0usize..named.len() {
+        let dir = real(named[i].copy())
+        s.trusted.push(dir.copy())
+        put_dir(mut s, dir, true)
+    }
+    let norm = input.replace("\\", "/")
+    let folder = path.parent_dir(input.copy()) ?? String(".")
+    if norm.ends_with(RUNNER) and (variable("CALXC_SEALED_RUNNER") ?? String()) == "1" {
+        s.runner = true
+        s.home = real(folder)
+        let home_place = s.home.copy()
+        put_dir(mut s, home_place, false)
+        if let ok(some(list)) = read_text("{input}.mods") {
+            for line in list.split("\n") {
+                let at = line.find("\t")
+                if let tab = at { s.files.insert(line[0..tab].copy(), line[tab + 1..line.len()].copy()) }
+            }
+        }
+        return s
+    }
+    if norm.ends_with(RUNNER) or norm.ends_with("calxc/src/main.calx") {
+        stop(mut s, input.copy(), 1, String("calxc keeps this file's name for itself, so a `--sealed` build doesn't take it"))
+        return s
+    }
+    // The calx.toml nearest the main file, as the rest of calxc looks for it.
+    var root = String()
+    var probe = folder.copy()
+    for _ in 0..8 {
+        let toml = if probe == "." { String("calx.toml") } else { path.join(probe.copy(), String("calx.toml")) }
+        if is_file(toml) {
+            root = if probe.is_empty() { String(".") } else { probe.copy() }
+            break
+        }
+        let up = path.parent_dir(probe.copy()) ?? probe.copy()
+        if up == probe { break }
+        probe = up
+    }
+    s.home = real(if root.is_empty() { folder } else { root.copy() })
+    if not root.is_empty() {
+        var queue: List<String> = [root]
+        var next: usize = 0
+        while next < queue.len() {
+            let dir = queue[next].copy()
+            next += 1
+            let there = real(dir.copy())
+            var seen = false
+            for i in 0usize..next - 1 {
+                if real(queue[i].copy()) == there { seen = true }
+            }
+            let has_toml = is_file(if dir == "." { String("calx.toml") } else { path.join(dir.copy(), String("calx.toml")) })
+            if seen or not has_toml { continue }
+            put_dir(mut s, there, false)
+            let deps = read_toml(mut s, dir)
+            if not s.err.is_empty() { return s }
+            for i in 0usize..deps.len() { queue.push(deps[i].copy()) }
+        }
+    }
+    let home_place = s.home.copy()
+    put_dir(mut s, home_place, false)
+    if seal_place(s, input.copy()) == OUTSIDE {
+        stop(mut s, input.copy(), 1, String("this file is a link to one outside its package, which a `--sealed` build doesn't read"))
+    }
+    return s
+}
+
+// Whether the package in `dir` is one whose C a sealed build compiles.
+pub fn seal_takes_c(dir: String) -> bool {
+    if not seal_on() { return true }
+    let there = real(dir)
+    let named = trust_args()
+    for i in 0usize..named.len() {
+        if real(named[i].copy()) == there { return true }
+    }
+    return false
+}
+
+// Whether `dir` is in std or a trusted package, for what's looked up without a `Seal`, such as the file
+// an `embed` reads. The checker has refused an untrusted module's by then.
+pub fn seal_trusts_dir(dir: String) -> bool {
+    if not seal_on() { return true }
+    let there = real(dir)
+    if within(there.copy(), sealed_std()) { return true }
+    let named = trust_args()
+    for i in 0usize..named.len() {
+        if within(there.copy(), real(named[i].copy())) { return true }
+    }
+    return false
+}
+
+// calxc's own file, as it was started or, in a sealed build, as the system has it.
+pub fn this_exe() -> String {
+    return if seal_on() { real_exe() } else { started_as() }
+}
+
+// Refuses each `@attribute` function of an untrusted module, used or not: it would run while the
+// program builds, with all of std.
+pub fn refuse_attributes(pool: AstPool, s: Seal, shown: Map<String, String>, out: mut List<Diag>) {
+    for fi in 0usize..pool.fns.len() {
+        let n = pool.fns[fi].attrs.len()
+        if n == 0 or seal_trusts(s, pool.fns[fi].mod_name.copy()) { continue }
+        for ai in 0usize..n {
+            if pool.fns[fi].attrs[ai].name != "attribute" { continue }
+            let file = if let f = shown.find(pool.fns[fi].mod_name.copy()) { f.copy() } else { pool.file_path.copy() }
+            out.push(Diag {
+                file: file,
+                line: pool.fns[fi].line,
+                col: 1,
+                msg: "an `@attribute` function runs while the program builds, so a `--sealed` build doesn't take `{pool.fns[fi].name}` unless its package's folder is named with `--trust-package`",
+            })
+            break
+        }
+    }
+}
+
+// The modules that run with the attributes of `start`, each one's imports with it. `bad` is one of
+// them that isn't trusted.
+pub fn seal_closure(pool: AstPool, s: Seal, start: Set<String>, bad: mut String) -> List<String> {
+    var seen = Set<String>()
+    var queue: List<String> = []
+    for m in start {
+        seen.insert(m.copy())
+        queue.push(m.copy())
+    }
+    var next: usize = 0
+    while next < queue.len() {
+        let cur = queue[next].copy()
+        next += 1
+        let has_file = s.files.contains(cur.copy())
+        // A module of std that's part of calxc has no file, and no code either.
+        if not seal_trusts(s, cur.copy()) and (has_file or not cur.starts_with("std.")) { bad = cur.copy() }
+        for ii in 0usize..pool.imports.len() {
+            if pool.imports[ii].path.len() == 0 or pool.imports[ii].mod_path != cur { continue }
+            let to = pool.imports[ii].path.join(".")
+            if not seen.contains(to) {
+                seen.insert(to.copy())
+                queue.push(to)
+            }
+        }
+    }
+    queue.sort()
+    return queue
+}
+
+fn is_name_byte(b: u8) -> bool {
+    return (b >= b'a' and b <= b'z') or (b >= b'A' and b <= b'Z') or (b >= b'0' and b <= b'9') or b == b'_'
+}
+
+// Whether all of `t` is one string with nothing in it to work out.
+fn is_text_literal(t: String) -> bool {
+    var hashes: usize = 0
+    while hashes < t.len() and t.byte_at(hashes) == b'#' { hashes += 1 }
+    var i = hashes
+    if i >= t.len() or t.byte_at(i) != b'"' { return false }
+    i += 1
+    while i < t.len() {
+        let b = t.byte_at(i)
+        if b == b'"' {
+            var n: usize = 0
+            while n < hashes and i + 1 + n < t.len() and t.byte_at(i + 1 + n) == b'#' { n += 1 }
+            if n == hashes { return i + 1 + hashes == t.len() }
+            i += 1
+        } else if hashes > 0 {
+            if b == b'#' and i + 1 < t.len() and t.byte_at(i + 1) == b'{' { return false }
+            i += 1
+        } else if b == b'\\' {
+            // `\u{65}` has a brace that isn't one of an interpolated value.
+            if i + 2 < t.len() and t.byte_at(i + 1) == b'u' and t.byte_at(i + 2) == b'{' {
+                while i < t.len() and t.byte_at(i) != b'}' and t.byte_at(i) != b'"' { i += 1 }
+                if i >= t.len() or t.byte_at(i) != b'}' { return false }
+                i += 1
+            } else {
+                i += 2
+            }
+        } else if b == b'{' or b == b'}' {
+            return false
+        } else {
+            i += 1
+        }
+    }
+    return false
+}
+
+// Whether what a program gives an attribute is a literal and no more. It's written into the program
+// that runs the attributes, where `"a" + f() + "b"` would call `f`.
+pub fn is_literal_arg(arg: String) -> bool {
+    var v = trim(arg)
+    // `name: value`
+    var n: usize = 0
+    while n < v.len() and is_name_byte(v.byte_at(n)) { n += 1 }
+    if n > 0 and n < v.len() {
+        var c = n
+        while c < v.len() and v.byte_at(c) == b' ' { c += 1 }
+        if c < v.len() and v.byte_at(c) == b':' { v = trim(v[c + 1..v.len()].copy()) }
+    }
+    if v.starts_with("some(") and v.ends_with(")") { v = trim(v[5..v.len() - 1].copy()) }
+    if v.is_empty() { return false }
+    let b0 = v.byte_at(0)
+    if b0 == b'"' or b0 == b'#' { return is_text_literal(v) }
+    // A number, `true`, `false`, `none`, or one of an enum's names, `Access.Op`.
+    let from: usize = if b0 == b'-' { 1 } else { 0 }
+    if from == v.len() or v.byte_at(from) == b'.' { return false }
+    for i in from..v.len() {
+        let b = v.byte_at(i)
+        if not is_name_byte(b) and b != b'.' { return false }
+        if b == b'.' and from == 1 { return false }
+    }
+    return true
+}

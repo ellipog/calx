@@ -49,6 +49,23 @@ struct Package {
     std::map<std::string, CBuild> c_os;
 };
 
+// CLX-968: what a `--sealed` build takes from where. A file's package is the one whose folder it's
+// really in, links followed, since the source being built chooses its modules' names, its
+// dependencies' names and where they point.
+struct Sealing {
+    bool on = false;
+    std::vector<std::string> trusted;  // `--trust-package`: the packages' folders, as `real_folder` gives them
+
+    // Whether `folder`, a package's, is one the command names.
+    bool trusts(const std::string& folder) const;
+};
+
+// `path` with links followed, and on Windows its letters' case as the disk has it, with `/`s.
+std::string real_folder(const std::string& path);
+
+// Whether `inner` is `outer` or under it, both from `real_folder`.
+bool real_within(const std::string& inner, const std::string& outer);
+
 struct PackageSet {
     // The packages, the one whose calx.toml was found first. Empty when there's no calx.toml.
     std::vector<Package> packages;
@@ -68,8 +85,9 @@ struct PackageSet {
 // cache as it is, with no git at all; one it doesn't, or a commit not yet fetched, is fetched with
 // `git` from PATH, and calx.lock is written with what it was pinned to. Errors, such as a missing
 // field, a path that isn't there or two packages of one name, go to `diags`. With no calx.toml,
-// `out` is left with no packages and nothing is an error.
-void load_packages(Sources& sources, Diagnostics& diags, const std::string& from, PackageSet& out);
+// `out` is left with no packages and nothing is an error. When `sealing` is on, a package it doesn't
+// trust can't have a `[c]` table, a dependency from git, or one outside the main package's folder.
+void load_packages(Sources& sources, Diagnostics& diags, const std::string& from, PackageSet& out, const Sealing& sealing = {});
 
 // CLX-371: adds to `out` what the packages' `[c]` tables give for `os`, each system's table after
 // the one for all: the files to compile with their options, the headers in the packages' own folders
