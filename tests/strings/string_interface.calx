@@ -1,0 +1,53 @@
+// `String` can implement an interface, as `str`, the numbers and lists can, so a generic function
+// takes one as it is.
+interface Shout {
+    fn shout(self) -> String
+    fn quiet() -> Self
+}
+
+impl Shout for String {
+    fn shout(self) -> String {
+        return "{self}!"
+    }
+    fn quiet() -> String {
+        return String("...")
+    }
+}
+
+impl Shout for i32 {
+    fn shout(self) -> String {
+        return "{self}"
+    }
+    fn quiet() -> i32 {
+        return 0
+    }
+}
+
+impl<T: Shout> Shout for List<T> {
+    fn shout(self) -> String {
+        var out = String()
+        for x in self {
+            out.push_str(x.shout())
+        }
+        return out
+    }
+    fn quiet() -> List<T> {
+        return [T.quiet()]
+    }
+}
+
+fn twice<T: Shout>(x: T) -> String {
+    return "{x.shout()} {x.shout()}"
+}
+
+fn quiet<T: Shout>() -> T {
+    return T.quiet()
+}
+
+fn main() {
+    let s = String("hey")
+    let list: List<String> = [String("a"), String("b")]
+    println("{s.shout()} {twice(s)}")    // out: hey! hey! hey!
+    println("{twice(list)} {twice(7)}")    // out: a!b! a!b! 7 7
+    println("{quiet<List<String>>().shout()} {quiet<String>()}")    // out: ...! ...
+}
