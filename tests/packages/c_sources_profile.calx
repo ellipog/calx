@@ -1,0 +1,55 @@
+// A package's C is compiled again when the file CALX_PGO names has another profile in it, as the
+// program's own modules are: its object was kept under the profile's path alone, and lld refuses to
+// link objects compiled after two profiles.
+// mode: once
+import std.env.{os, variable}
+import std.fs.{remove_dir_all, separator, temp_dir, write, write_text}
+import std.process.{Command}
+
+// A profile without a function in it, in LLVM's format: 'lprofi' between two marks, the version, a
+// number nobody reads, the hash's kind and where the table begins, then a table with one empty slot.
+fn profile(number: u8) -> List<u8> {
+    var bytes: List<u8> = [255, 108, 112, 114, 111, 102, 105, 129]
+    for value in [3u8, number, 0, 40, 1, 0, 0] {
+        bytes.push(value)
+        for _ in 0..7 {
+            bytes.push(0)
+        }
+    }
+    return bytes
+}
+
+// Whether the build compiled glue.c, and what the program says.
+fn build(dir: String, name: String) -> (bool, String) {
+    let program = "{name}{if os() == "windows" { ".exe" } else { "" }}"
+    var cmd = Command.new(variable("CALX") ?? String("calx")).dir(dir.copy())
+    cmd = cmd.args(["build", "--release", "--verbose", "main.calx", "-o", program.copy()])
+    cmd = cmd.env("CALX_CACHE", "{dir}{separator()}cache").env("CALX_PGO", "one.profdata")
+    let done = cmd.output()!
+    let compiled = done.error_text().lines().any(|line| line.contains(" -c ") and line.contains("glue.c"))
+    if not done.status.success() {
+        return (compiled, done.error_text())
+    }
+    let said = Command.new("{dir}{separator()}{program}").output()!
+    return (compiled, said.text().trim_end().copy())
+}
+
+fn main() {
+    let dir = temp_dir()!
+    let s = separator()
+    write_text("{dir}{s}calx.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[c]\nsources = [\"glue.c\"]\n")!
+    write_text("{dir}{s}glue.c", "int glue_add(int a, int b) \{ return a + b; \}\n")!
+    write_text("{dir}{s}main.calx", "extern \"C\" fn glue_add(a: i32, b: i32) -> i32\n\nfn main() \{\n    println(\"\{unsafe \{ glue_add(40, 2) \}\}\")\n\}\n")!
+
+    write("{dir}{s}one.profdata", profile(1))!
+    let (first, one) = build(dir.copy(), "a")
+    println("{first} {one}")                 // out: true 42
+    write("{dir}{s}one.profdata", profile(2))!
+    let (second, two) = build(dir.copy(), "b")
+    println("{second} {two}")                // out: true 42
+    write("{dir}{s}one.profdata", profile(1))!
+    let (third, three) = build(dir.copy(), "c")
+    println("{third} {three}")               // out: false 42
+
+    remove_dir_all(dir)!
+}
