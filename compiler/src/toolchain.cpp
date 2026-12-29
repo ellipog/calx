@@ -3230,6 +3230,7 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
         v.flags.insert(v.flags.end(), own.begin(), own.end());
         std::string text;
         for (const std::string& f : v.flags) text += f + " ";
+        if (!pgo_key.empty()) text += "pgo:" + pgo_key + " ";
         std::string key = hash_hex({tag, hash, text, tc.identity});
         v.obj = (fs::path(obj_dir) / (key + ".o")).string();
         all_keys += " " + key;
@@ -3319,6 +3320,10 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
         std::string headers_hash = hash_hex(header_views);
         std::string foreign_text;
         for (const std::string& f : foreign_flags) foreign_text += f + " ";
+        // The flags only have the profile's path. With another profile under that path, an object
+        // from before it would be linked to modules compiled after the new one, and lld refuses
+        // two profiles in one program.
+        if (!pgo_key.empty()) foreign_text += "pgo:" + pgo_key + " ";
         for (const ForeignSource& s : linking.sources) {
             std::string text;
             if (!read_file(s.path, text)) {
