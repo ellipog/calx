@@ -117,7 +117,7 @@ A state that `owes` something says that an answer, a delivery or a turn is still
 | --- | --- |
 | Nothing said | It stays possible: from every state that owes something there's a way to one that doesn't. Whether that way is ever taken isn't asked |
 | `comes: true` | It happens in the end, whichever steps are taken. Steps that go round without it are `Owed` |
-| `within: some(n)` | It happens in at most `n` steps, whichever they are. `fair` changes nothing here |
+| `within: some(n)` | It happens in at most `n` steps, whichever they are. It takes the place of `comes`, which asks for less. `fair` changes nothing here |
 
 Many protocols only come to an end if luck does. A message that can be lost each time it's sent may be lost for ever, and `comes` finds that. If that's not to count, `fair` says which steps can't be put off for ever, and the answer names them:
 
@@ -185,7 +185,7 @@ With a `depth`, something owed near the end of it may come later. Then the answe
 | `depth` | How many steps from the start. A check that gets there says what it covered, and passes |
 | `states`, `steps` | How many states to look at, and how many steps to take |
 | `milliseconds` | How long it may take. The clock is looked at before each step, so only a step that takes long can go past it |
-| `memory` | How many bytes the process may use, looked at about once a millisecond, and before the table of states grows |
+| `memory` | How many bytes the process may use, looked at about once a millisecond, and once the table of states has grown, which can go past it by about as much again |
 | `keep` | Goes depth first and keeps only this many states |
 
 One that comes to any of the others than `depth` is `Inconclusive`, and so fails.
@@ -204,5 +204,4 @@ A machine and the code it describes come apart as the code changes. `verify_agai
 | `take(mut self, step)` | Does what the step says |
 | `agrees(self, s)` | Panics if it isn't as the machine says |
 
-It's one check with one answer, so the limits are for both parts, but for `steps`, of which each has as many. With a `depth`, the real code is taken that far too, and if all the states are within it, through the steps out of the last of them as well. A failure says which steps the two come apart after, and `--replay` takes them again in both. Each state is come to by the fewest steps there from the start, not by every way there is, so real code that remembers how it got there may differ on another. And the machine says which steps there are, so what the real code can do and the machine can't isn't found. It looks at every state as it is, without `canonical`.
-
+It's one check with one answer, so the limits are for both parts, but for `steps`, of which each has as many. The real code is taken from the start for every step, and all of those count, so a long chain of states runs out of them sooner than the machine does. With a `depth`, the real code is taken that far too, and if all the states are within it, through the steps out of the last of them as well. A failure says which steps the two come apart after, and `--replay` takes them again in both. Each state is come to by the fewest steps there from the start, not by every way there is, so real code that remembers how it got there may differ on another. And the machine says which steps there are, so what the real code can do and the machine can't isn't found. It looks at every state as it is, without `canonical`.

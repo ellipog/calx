@@ -16919,6 +16919,7 @@ private:
         if (mod == "std.image.jpeg") return "JPEG encoding and decoding aren't available when targeting `wasm32`";
         if (mod == "std.opus") return "libopus isn't available when targeting `wasm32`";
         if (mod == "std.panic") return "panic hooks and isolation aren't available when targeting `wasm32`";
+        if (mod == "std.model") return "it catches panics, which isn't available when targeting `wasm32`";
         if (mod == "std.plugin") return "plugin heaps and isolated calls aren't available when targeting `wasm32`";
         return {};
     }

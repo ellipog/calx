@@ -391,7 +391,7 @@ fn main() {
     assert(frugal.outcome == Outcome.Inconclusive("milliseconds: 100") and frugal.steps <= 51, "{frugal}")
     fails(|| verify_against<Climb, RealClimb>(Climb { n: 0, pause: 0 }, Limits { steps: 200 }))
     // One step in the real code takes longer than there is, so it's the only one.
-    fails(|| verify_against<Climb, RealClimb>(Climb { n: 0, pause: 1200000000 }, Limits { milliseconds: 1000 }))
+    fails(|| verify_against<Climb, RealClimb>(Climb { n: 0, pause: 2200000000 }, Limits { milliseconds: 2000 }))
     // out: within 1: Bounded(1), 3 states, 2 steps, [], more beyond
     // out: within 2: Failed: nothing more can happen, and `finished` doesn't say it may stop, 6 states, 6 steps, [0, 1]
     // out: within 3: Failed: nothing more can happen, and `finished` doesn't say it may stop, 7 states, 7 steps, [0, 1]
@@ -446,6 +446,6 @@ fn main() {
     // out: the machine has no answer: it ran out of steps: 200, after 36 ways through the real code
     // out: the check ran out of what it was allowed
     // out: note: verified: all 62 states, 120 steps between them, 31 deep
-    // out: the machine has no answer: it ran out of milliseconds: 1000, after 1 way through the real code
+    // out: the machine has no answer: it ran out of milliseconds: 2000, after 1 way through the real code
     // out: the check ran out of what it was allowed
 }

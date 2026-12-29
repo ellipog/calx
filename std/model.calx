@@ -79,12 +79,14 @@ pub struct Limits {
     pub states: usize = 2000000,
     /// The most steps taken, over all the states.
     pub steps: usize = 50000000,
-    /// The most memory the process may use, in bytes. It's looked at about once a millisecond, so
-    /// what one adds to it can go past this.
+    /// The most memory the process may use, in bytes. It's looked at about once a millisecond, and once the
+    /// table of states has grown, so what one adds to it can go past this, by about as much again at most
+    /// for the table.
     pub memory: u64 = 2000000000,
     /// The longest it may take, in milliseconds, looked at before each step.
     pub milliseconds: u64 = 60000,
-    /// The most steps until nothing is owed, whatever they are.
+    /// The most steps until nothing is owed, whatever they are. It asks for more than `comes`, which it
+    /// takes the place of.
     pub within: usize? = none,
     /// Asks that what's owed comes in the end, whatever happens, and not only that it stays possible.
     /// Then the steps can't go round without it, but for ways that put off a step for ever that
@@ -129,7 +131,7 @@ pub struct Report {
     pub start: usize,
     /// For a failure, which of `steps()` each step to it was.
     pub path: List<usize>,
-    /// Whether no way to a failure has fewer steps than `path`. With `Limits.keep`, a check that runs
+    /// For a `Failed`, whether no way to one has fewer steps than `path`. With `Limits.keep`, a check that runs
     /// out while it looks for a shorter one gives the one it has.
     pub fewest: bool,
     /// For something owed that never comes, where in `path` the steps start that can go round
@@ -178,8 +180,10 @@ fn stands_for<S: Machine + Hash + Equal>(n: S, c: S) -> bool {
     }
 }
 
-// Whether what can happen in two states is the same, but for names.
+// Whether what can happen in two states is the same, but for names. It panics if `b` breaks a rule, as `a`
+// doesn't.
 fn alike<S: Machine + Hash + Equal>(a: S, b: S) -> bool {
+    b.holds()
     if b.canonical() != b or a.finished() != b.finished() or a.owes() != b.owes() {
         return false
     }
@@ -435,6 +439,7 @@ impl<S: Machine + Hash + Equal> Search<S> {
                     let i = self.add(c, reached_by(NOWHERE, k, 0)) else return
                     if not fits {
                         self.wrong(i, none, NOT_ALIKE, "")
+                        self.report.start = k
                         return
                     }
                     // There can be many starts before the first step, or no steps at all.
@@ -474,7 +479,7 @@ impl<S: Machine + Hash + Equal> Search<S> {
                     self.report.outcome = Outcome.Bounded(depth - 1)
                     self.report.beyond = true
                     self.owed(level[0].0)
-                    self.follows(starts, depth - 1)
+                    self.follows(starts, depth - 1, goal)
                     return
                 }
             }
@@ -483,7 +488,7 @@ impl<S: Machine + Hash + Equal> Search<S> {
         let n = self.reached.len()
         self.owed(n)
         let steps = self.report.depth * 2 + 8
-        self.follows(starts, steps)
+        self.follows(starts, steps, goal)
     }
 
     // Once a step out of a state of `level` has gone wrong: a state after it there that's wrong itself
@@ -985,19 +990,17 @@ impl<S: Machine + Hash + Equal> Search<S> {
         return []
     }
 
-    // Holds ways that take no state for another to what's known, once it has an answer.
-    fn follows(mut self, starts: List<S>, most: usize) {
+    // Holds ways that take no state for another to what's known, once it has an answer. In a search, one
+    // that's a `goal` was taken for another that isn't.
+    fn follows<G: Fn(S) -> bool>(mut self, starts: List<S>, most: usize, goal: G) {
         match self.report.outcome {
             Verified => {},
             Bounded(_) => {},
             _ => return,
         }
-        if not self.checks {
-            return
-        }
-        let odd = strays(starts, most, self.report.steps, mut self.budget, |s, owes| {
-            match self.known.get(s.canonical()) {
-                some(i) => self.owing[usize(i)] == owes,
+        let odd = strays(starts, most, self.report.steps, self.checks, mut self.budget, |s, owes| {
+            match self.known.get(kept_as(s, self.checks)) {
+                some(i) => if self.checks { self.owing[usize(i)] == owes } else { not goal(s) },
                 none => false,
             }
         })
@@ -1087,6 +1090,10 @@ impl<S: Hash + Equal> Kept<S> {
             self.young = 1 - self.young
             self.let_go = self.let_go or not self.halves[self.young].is_empty()
             self.halves[self.young].clear()
+            if self.most == 1 {
+                self.halves[1 - self.young].clear()
+                self.let_go = true
+            }
         }
         self.halves[self.young].insert(s, past)
     }
@@ -1200,9 +1207,7 @@ impl<S: Machine + Hash + Equal> Deep<S> {
         if self.report.beyond or self.report.unsettled {
             self.report.outcome = Outcome.Bounded(self.limits.depth ?? self.report.depth)
         }
-        if self.checks {
-            self.follows(starts)
-        }
+        self.follows(starts, goal)
     }
 
     // Goes on from the start as far as the bound. It ends early, with an outcome, if it runs out.
@@ -1272,7 +1277,7 @@ impl<S: Machine + Hash + Equal> Deep<S> {
     // Whether a state was looked at in a way that says as much as looking at it now would, `depth`
     // steps from the start and with something owed for `owed` steps.
     fn covered(self, past: Past, depth: usize, owed: u32) -> bool {
-        return usize(past.depth) <= depth and (self.limits.within == none or past.owed >= owed)
+        return usize(past.depth) <= depth and (self.limits.within == none or not self.checks or past.owed >= owed)
     }
 
     // Looks at the state the way has come to, and adds it to the way unless there's no need to go on
@@ -1359,12 +1364,12 @@ impl<S: Machine + Hash + Equal> Deep<S> {
         return some(false)
     }
 
-    fn follows(mut self, starts: List<S>) {
+    fn follows<G: Fn(S) -> bool>(mut self, starts: List<S>, goal: G) {
         let steps = self.limits.depth ?? (self.report.depth * 2 + 8)
-        if let (start, path) = strays(starts, steps, self.report.steps, mut self.budget, |s, owes| {
-            match self.kept.get(s.canonical()) {
-                some(past) => (past.owed != NOT_OWED) == owes,
-                none => self.kept.let_go,
+        if let (start, path) = strays(starts, steps, self.report.steps, self.checks, mut self.budget, |s, owes| {
+            match self.kept.get(kept_as(s, self.checks)) {
+                some(past) => if self.checks { (past.owed != NOT_OWED) == owes } else { not goal(s) },
+                none => self.kept.let_go and not goal(s),
             }
         }) {
             self.report.start = start
@@ -1383,7 +1388,7 @@ const MOST_FOLLOWED: usize = 20000
 // comes across to what's `known`: a `==` that leaves out something that matters, or a `canonical`,
 // would have hidden it. The steps are chosen by a fixed rule, `most` of them at once, until there were
 // as many as the search took, or enough. Gives the steps to the first thing that isn't known.
-fn strays<S: Machine + Equal, K: Fn(S, bool) -> bool>(starts: List<S>, most: usize, taken: usize, budget: mut Budget, known: K) -> (usize, List<usize>)? {
+fn strays<S: Machine + Equal, K: Fn(S, bool) -> bool>(starts: List<S>, most: usize, taken: usize, checks: bool, budget: mut Budget, known: K) -> (usize, List<usize>)? {
     var left = taken.max(FEWEST_FOLLOWED).min(MOST_FOLLOWED)
     var h = mix(1, 1)
     while left > 0 and budget.out() == none {
@@ -1398,17 +1403,17 @@ fn strays<S: Machine + Equal, K: Fn(S, bool) -> bool>(starts: List<S>, most: usi
                 err(_) => return some((start, path)),
             }
             let stops = seen.steps.is_empty()
-            if (stops and (seen.owes or not seen.finished)) or not known(s, seen.owes) {
+            if (checks and stops and (seen.owes or not seen.finished)) or not known(s, seen.owes) {
                 return some((start, path))
             }
-            if stops or path.len() == most or left == 0 {
+            if stops or path.len() == most or left == 0 or budget.out() != none {
                 break
             }
             left -= 1
             h = mix(h, u64(path.len()))
             let k = usize.wrap(h % u64(seen.steps.len()))
             path.push(k)
-            match go_on(s, seen.steps[k], true) {
+            match go_on(s, seen.steps[k], checks) {
                 ok((n, _, _)) => {
                     s = n
                 },
@@ -1618,8 +1623,7 @@ fn again<S: Machine + Hash + Equal + Display, F: Fn(List<usize>)>(starts: List<S
     }
     var why = place(w.why, w.at)
     if not w.wrong {
-        let end = end_of(starts[first], w)
-        if not end.steps().is_empty() or end.finished() {
+        let what = wrong_at(end_of(starts[first], w)) else {
             if let err(e) = isolate(|| real(w.steps)) {
                 println("the real code and {name} come apart again with the steps {from}:")
                 show(w, none)
@@ -1628,12 +1632,27 @@ fn again<S: Machine + Hash + Equal + Display, F: Fn(List<usize>)>(starts: List<S
             }
             return true
         }
-        why = String(STUCK)
+        why = what
     }
     println("{name} fails again with the steps {from}:")
     show(w, none)
     println("  {why}")
     panic("the machine breaks a rule")
+}
+
+// What's wrong with the state that a way ends in, though each step to it went well.
+fn wrong_at<S: Machine + Hash + Equal>(s: S) -> String? {
+    let seen = match look_ahead(s) {
+        ok(v) => v,
+        err(e) => return some(place(e.message, e.location)),
+    }
+    if seen.steps.is_empty() and not seen.finished {
+        return some(String(STUCK))
+    }
+    return match isolate(|| s.canonical()) {
+        ok(c) => if stands_for(s, c) { none } else { some(String(NOT_ALIKE)) },
+        err(e) => some(place(e.message, e.location)),
+    }
 }
 
 fn end_of<S: Machine>(start: S, w: Way) -> S {
@@ -1713,7 +1732,7 @@ fn checked<S: Machine + Hash + Equal + Display, F: Fn(List<usize>)>(starts: List
                 "; there may be more beyond, which weren't looked at"
             }
             note("holds up to {steps_of(depth)} ({looked}){owed}{beyond}")
-            return some(Passed { name: name, ask: ask, part: part, bounded: true })
+            return some(Passed { name: name, ask: ask, part: part, bounded: r.beyond })
         },
         Inconclusive(what) => {
             let far = "after {looked} up to {r.depth} deep, none of them wrong"

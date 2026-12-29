@@ -1,0 +1,222 @@
+// Answers of std.model that would be wrong if it took a machine's word for what it can try: a `canonical`
+// that hides a broken rule, a `==` that hides a state from `reaches`, a replay that only looks at the steps,
+// and limits that have to count in every search (CLX-996).
+import std.model.{Beside, Limits, Machine, explore, explore_from, reaches, verify_against}
+import std.panic.{isolate}
+
+// `holds` tells apart two states that `canonical` makes one.
+struct Two {
+    at: [i32; 2],
+    x: i32,
+    y: i32,
+    alike: bool,
+}
+
+impl Machine for Two {
+    type Step = i32
+
+    fn steps(self) -> List<i32> {
+        if self.at == [0, 0] {
+            return [0, 1]
+        }
+        var out = List<i32>()
+        if self.at[0] > 10 or self.at[1] > 10 {
+            return out
+        }
+        if self.x == 28 and self.y == 1 {
+            out.push(4)
+            out.push(5)
+        }
+        if self.x < 30 {
+            out.push(2)
+        }
+        if self.y < 30 {
+            out.push(3)
+        }
+        return out
+    }
+
+    fn take(mut self, step: i32) {
+        match step {
+            0 => self.at = [1, 2],
+            1 => self.at = [2, 1],
+            2 => self.x += 1,
+            3 => self.y += 1,
+            4 => self.at[0] += 10,
+            _ => self.at[1] += 10,
+        }
+    }
+
+    fn holds(self) {
+        assert(self.at != [2, 11], "two and eleven")
+    }
+
+    fn finished(self) -> bool {
+        return true
+    }
+
+    fn canonical(self) -> Two {
+        var c = self
+        if self.alike and c.at[0] > c.at[1] {
+            c.at = [self.at[1], self.at[0]]
+        }
+        return c
+    }
+}
+
+// Its `==` leaves out which way it went, which decides where it ends.
+struct Fork {
+    at: u32,
+    left: bool,
+}
+
+impl Equal for Fork {
+    fn eq(self, other: Fork) -> bool {
+        return self.at == other.at
+    }
+}
+
+impl Hash for Fork {
+    fn hash(self, h: mut Hasher) {
+        h.add(self.at)
+    }
+}
+
+impl Machine for Fork {
+    type Step = str
+
+    fn steps(self) -> List<str> {
+        return match self.at {
+            0 => ["right", "left"],
+            1 => ["on"],
+            _ => [],
+        }
+    }
+
+    fn take(mut self, step: str) {
+        self.left = self.left or step == "left"
+        self.at = if self.at == 0 { 1 } else if self.left { 7 } else { 8 }
+    }
+
+    fn finished(self) -> bool {
+        return self.at > 1
+    }
+}
+
+// Goes round three states. Something is owed in those from `from` on.
+struct Round {
+    n: i32,
+    from: i32,
+}
+
+impl Machine for Round {
+    type Step = i32
+
+    fn steps(self) -> List<i32> {
+        return [1]
+    }
+
+    fn take(mut self, step: i32) {
+        self.n = (self.n + step) % 3
+    }
+
+    fn owes(self) -> bool {
+        return self.n >= self.from
+    }
+}
+
+// The same in code of its own.
+struct RealRound {
+    n: i32,
+}
+
+impl Beside<Round> for RealRound {
+    fn start(s: Round) -> RealRound {
+        return RealRound { n: s.n }
+    }
+
+    fn take(mut self, step: i32) {
+        self.n = (self.n + step) % 3
+    }
+
+    fn agrees(self, s: Round) {
+        assert(self.n == s.n, "it's at {self.n}, not {s.n}")
+    }
+}
+
+// `canonical` takes 7 for 0, but 7 can't go on.
+struct Start {
+    n: i32,
+}
+
+impl Machine for Start {
+    type Step = i32
+
+    fn steps(self) -> List<i32> {
+        return if self.n < 3 { [1] } else { [] }
+    }
+
+    fn take(mut self, step: i32) {
+        self.n += step
+    }
+
+    fn finished(self) -> bool {
+        return true
+    }
+
+    fn canonical(self) -> Start {
+        return Start { n: self.n % 7 }
+    }
+}
+
+fn say<F: Fn() -> bool>(name: str, f: F) {
+    match isolate(f) {
+        ok(b) => println("{name}: {b}"),
+        err(e) => println("{name}: {e.message}"),
+    }
+}
+
+fn main() {
+    let keeps: [usize?; 2] = [none, some(100000)]
+    for keep in keeps {
+        for alike in [false, true] {
+            let r = explore(Two { at: [0, 0], x: 0, y: 0, alike: alike }, Limits { keep: keep })
+            if let Failed { why, .. } = r.outcome {
+                println("{why}")
+            } else {
+                println("{r.outcome}")
+            }
+        }
+    }
+    // out: assertion failed: two and eleven
+    // out: `canonical` gives a state for this one in which other things can happen
+    // out: assertion failed: two and eleven
+    // out: `canonical` gives a state for this one in which other things can happen
+
+    let f = Fork { at: 0, left: false }
+    say("reaches 8", || reaches(f, |s| s.at == 8))
+    say("reaches 7", || reaches(f, |s| s.at == 7))
+    say("reaches 7, few kept", || reaches(f, |s| s.at == 7, Limits { keep: some(100) }))
+    say("gone left at 1", || reaches(f, |s| s.at == 1 and s.left))
+    // out: reaches 8: true
+    // out: reaches 7: a state that was taken for one already looked at goes on in another way, so `==` or `canonical` leaves out something that matters, or a step depends on something that isn't in the state
+    // out: reaches 7, few kept: a state that was taken for one already looked at goes on in another way, so `==` or `canonical` leaves out something that matters, or a step depends on something that isn't in the state
+    // out: gone left at 1: a state that was taken for one already looked at goes on in another way, so `==` or `canonical` leaves out something that matters, or a step depends on something that isn't in the state
+
+    // What's owed is nothing to `reaches`, so it doesn't go round for as long as it is.
+    say("goes round", || reaches(Round { n: 0, from: 0 }, |s| s.n == 9, Limits { keep: some(100), within: some(5), steps: 1000 }))
+    // out: goes round: false
+
+    // All the states are within two steps, so the steps out of the last are taken in the real code too.
+    for keep in keeps {
+        verify_against<Round, RealRound>(Round { n: 0, from: 1 }, Limits { depth: some(2), keep: keep })
+    }
+    // out: note: verified: all 3 states, 3 steps between them, 2 deep
+    // out: note: the real code agrees after each of the 3 steps between 3 states
+    // out: note: holds up to 2 steps (3 looks at a state), though not whether what's owed there comes
+    // out: note: the real code agrees after each of the 3 steps between 3 states
+
+    let starts: List<Start> = [Start { n: 0 }, Start { n: 7 }]
+    println("{explore_from(starts).start} {explore_from(starts, Limits { keep: some(10) }).start}")
+    // out: 1 1
+}
