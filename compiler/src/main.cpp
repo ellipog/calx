@@ -448,8 +448,9 @@ std::string test_command(const Options& opt) {
     return c;
 }
 
-// Tells the tests how they were asked to run, which std.check reads.
-void set_test_environment(const Options& opt) {
+// Tells the tests how they were asked to run, which std.check reads, and `mark`, which begins each
+// line std.check prints for `calx test`, so nothing a test prints itself is taken for one.
+void set_test_environment(const Options& opt, const std::string& mark) {
     std::string seed = opt.test_seed;
     if (seed == "random") {
         std::random_device rd;
@@ -464,7 +465,12 @@ void set_test_environment(const Options& opt) {
     put("CALX_TEST_REPLAY", opt.test_replay);
     if (opt.test_save) put("CALX_TEST_SAVE", "1");
     put("CALX_TEST_COMMAND", test_command(opt));
-    put("CALX_TEST_CASES", cases_file(opt.input));
+    // Absolute, as a test can go to another folder first.
+    std::error_code ec;
+    std::filesystem::path cases = std::filesystem::absolute(cases_file(opt.input), ec);
+    put("CALX_TEST_CASES", ec ? cases_file(opt.input) : cases.string());
+    put("CALX_TEST_CASES_NAME", cases_file(opt.input));
+    put("CALX_TEST_MARK", mark);
 }
 
 CheckOptions check_options_for(const Options& opt, const PackageSet* packages) {
@@ -677,7 +683,7 @@ std::vector<std::size_t> pick_tests(const std::vector<std::string>& names, const
 }
 
 // CLX-87: report tests in source order. Each panic or crash fails only its own test.
-int run_tests(const std::string& exe, const std::vector<std::string>& names, const Options& opt) {
+int run_tests(const std::string& exe, const std::vector<std::string>& names, const Options& opt, const std::string& mark) {
     std::vector<std::string> to_save;
     auto t0 = std::chrono::steady_clock::now();
     int status = 0;
@@ -1109,7 +1115,7 @@ int run_tests(const std::string& exe, const std::vector<std::string>& names, con
             r = std::move(results[k]);
         }
         // An input for another test, or for a check this one no longer makes, tries nothing.
-        if (r.status == 0 && !opt.test_replay.empty() && r.output.find("replay: held") == std::string::npos) {
+        if (r.status == 0 && !opt.test_replay.empty() && r.output.find(mark + "replay: held") == std::string::npos) {
             r.status = 1;
             r.output += "nothing in it took the input of --replay, so it tested nothing\n";
         }
@@ -1122,12 +1128,13 @@ int run_tests(const std::string& exe, const std::vector<std::string>& names, con
             passed++;
             if (c.color) std::printf("  %s %s%s\n", term::tick(c).c_str(), term::pad(name, name_width).c_str(), took.c_str());
             else std::printf("ok    %s\n", name.c_str());
-            // A passing test can report how much it tried on lines beginning with "note: ".
-            for (std::size_t at = 0; (at = r.output.find("note: ", at)) != std::string::npos;) {
+            // What std.check has to say about a test that passes.
+            const std::string note = mark + "note: ";
+            for (std::size_t at = 0; (at = r.output.find(note, at)) != std::string::npos;) {
                 std::size_t end = std::min(r.output.find('\n', at), r.output.size());
                 std::string line = r.output.substr(at, end - at);
                 if (!line.empty() && line.back() == '\r') line.pop_back();
-                if (at == 0 || r.output[at - 1] == '\n') std::printf("      %s\n", line.c_str() + 6);
+                std::printf("      %s\n", line.c_str() + note.size());
                 at = end;
             }
         } else {
@@ -1148,9 +1155,12 @@ int run_tests(const std::string& exe, const std::vector<std::string>& names, con
                 if (end == std::string::npos) end = r.output.size();
                 std::string line = r.output.substr(at, end - at);
                 if (!line.empty() && line.back() == '\r') line.pop_back();
-                if (opt.test_save && line.rfind("save: ", 0) == 0) {
-                    to_save.push_back(line.substr(6));
-                    line = "  saved in " + cases_file(opt.input);
+                if (std::size_t own = line.find(mark); own != std::string::npos) {
+                    line.erase(own, mark.size());
+                    if (opt.test_save && line.compare(own, 6, "save: ") == 0) {
+                        to_save.push_back(line.substr(own + 6));
+                        line.replace(own, std::string::npos, "  saved in " + cases_file(opt.input));
+                    }
                 }
                 std::printf("%s%s\n", margin.c_str(), line.c_str());
                 at = end + 1;
@@ -1772,8 +1782,10 @@ int finish(const Options& opt, bool serve, const std::string& exe, const std::ve
     if (opt.verbose) std::fprintf(stderr, "running %s\n", at.path().c_str());
     if (opt.command == "test") {
         set_run_environment(opt.input);
-        set_test_environment(opt);
-        return run_tests(at.path(), tests, opt);
+        std::random_device rd;
+        const std::string mark = "calx-" + std::to_string(rd()) + "-" + std::to_string(rd()) + " ";
+        set_test_environment(opt, mark);
+        return run_tests(at.path(), tests, opt, mark);
     }
     std::vector<std::string> run = {at.path()};
     run.insert(run.end(), opt.program_args.begin(), opt.program_args.end());

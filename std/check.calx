@@ -15,7 +15,7 @@
 /// passing until the code changes. `calx test --seed N` tries others.
 module std.check
 
-import std.check.cases.{Asked, Input, Token, asked, kept_inputs, mix, next_part, nth_seed, one_line, replayed, save_input, short, test_name, text_hash}
+import std.check.cases.{Asked, Input, Token, asked, kept_inputs, mix, next_part, note, nth_seed, one_line, replayed, save_input, short, test_name, text_hash}
 import std.meta.{Decl, EnumDecl, Field, FnDecl, Generated, StructDecl, TypeKind, TypeRef}
 import std.panic.{Panic, isolate, isolate_unsafe}
 import std.random.{Random}
@@ -1897,7 +1897,7 @@ fn go<R: Fn(Source) -> Trial, S: Fn(Source) -> Told>(name: String, ask: Asked, l
             no_input(name, String("can't go on with the input it was given"), r, place_of(address, of), none)
         }
         if not is_kept(r.choices, r.shape, r.end_shape, given.token) and not (r.failed and starts(r.choices, given.token)) {
-            println("note: {name}'s inputs have changed since, and this one is made in another way now: --replay {token_of(part, tell(Source.from_choices(choices))).text()}")
+            note("{name}'s inputs have changed since, and this one is made in another way now: --replay {token_of(part, tell(Source.from_choices(choices))).text()}")
         }
         if r.failed {
             let home = failure_place(address, of, r)
@@ -1919,18 +1919,18 @@ fn go<R: Fn(Source) -> Trial, S: Fn(Source) -> Told>(name: String, ask: Asked, l
             let again = made_again(k, since + left, tell)
             left = left.saturating_sub(unsafe { cx_clock_ns() } - since)
             let choices = again else {
-                println("note: {name}'s inputs have changed, and no way was found to make one saved in {file} again, so it isn't tried: {was}")
+                note("{name}'s inputs have changed, and no way was found to make one saved in {ask.file_name} again, so it isn't tried: {was}")
                 lost += 1
                 continue
             }
             let r = run(Source.from_choices(choices.copy()))
             if r.unmade {
-                no_input(name, "can't go on with an input saved in {file}", r, place_of(address, of), none)
+                no_input(name, "can't go on with an input saved in {ask.file_name}", r, place_of(address, of), none)
             }
             let moved = not is_kept(r.choices, r.shape, r.end_shape, k.token) and not (r.failed and starts(r.choices, k.token))
             if r.failed {
                 let home = failure_place(address, of, r)
-                println("{name} fails again with an input saved in {file}:")
+                println("{name} fails again with an input saved in {ask.file_name}:")
                 println("    {show_of(tell, r.choices)}")
                 println("  {place(r, home)}")
                 say_sooner(r, k.token)
@@ -1941,9 +1941,9 @@ fn go<R: Fn(Source) -> Trial, S: Fn(Source) -> Told>(name: String, ask: Asked, l
                 end_test(String("the property doesn't hold"), home)
             }
             if moved {
-                println("note: {name}'s inputs have changed since one was saved in {file}, which is made in another way now, and {if r.refused { "is passed over" } else { "holds" }}: {was}")
+                note("{name}'s inputs have changed since one was saved in {ask.file_name}, which is made in another way now, and {if r.refused { "is passed over" } else { "holds" }}: {was}")
             } else if r.refused {
-                println("note: {name} passes over an input saved in {file}: {was}")
+                note("{name} passes over an input saved in {ask.file_name}: {was}")
             }
         }
     }

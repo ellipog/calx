@@ -60,27 +60,38 @@ fn save_line(ask: Asked, name: String, line: String) {
     if not ask.saves {
         return
     }
-    let file = ask.file.copy() ?? String("the file")
+    let file = ask.file_name.copy()
     if line.len() > MOST_LINE {
         println("  not saved in {file}: the input takes {line.len()} bytes, and one kept there takes {MOST_LINE} at most")
         return
     }
-    let had = if ask.file == none { List<String>() } else { lines_of(file, name) }
+    let had = if let path = ask.file { lines_of(path, name) } else { List<String>() }
     if had.len() >= MOST_KEPT and not had.contains(line) {
         println("  not saved in {file}: it keeps {MOST_KEPT} for a test at most, and has that many for {name}")
         return
     }
     // `calx test` writes these to the file, so tests that fail at once don't both.
-    println("save: {line}")
+    println("{mark()}save: {line}")
 }
 
 /// Prints that the input of `--replay` was one of this test's, and held. `calx test` fails a test
 /// that passes without a line for it, since it tried nothing.
 pub fn replayed(what: String) {
-    println("note: {what}")
+    note(what)
     if test_name() != none {
-        println("replay: held")
+        println("{mark()}replay: held")
     }
+}
+
+/// Prints a line that `calx test` shows for a test that passes too.
+pub fn note(what: String) {
+    println("{mark()}note: {what}")
+}
+
+// What a line for `calx test` begins with, which it makes up for each run, so nothing a test prints
+// itself is taken for one. Nothing in a program of its own.
+fn mark() -> String {
+    return env.variable("CALX_TEST_MARK") ?? String()
 }
 
 /// How a test was asked to run, which `calx test` says in the environment.
@@ -89,13 +100,15 @@ pub struct Asked {
     pub cases: usize,
     pub replay: String?,
     pub file: String?,
+    /// The file as messages name it.
+    pub file_name: String,
     pub saves: bool,
     pub command: String,
 }
 
 pub fn asked(cases: usize) -> Asked {
     var a = Asked { seed: none, cases: cases, replay: env.variable("CALX_TEST_REPLAY"),
-        file: env.variable("CALX_TEST_CASES"), saves: env.variable("CALX_TEST_SAVE") != none,
+        file: env.variable("CALX_TEST_CASES"), file_name: env.variable("CALX_TEST_CASES_NAME") ?? String("the file"), saves: env.variable("CALX_TEST_SAVE") != none,
         command: env.variable("CALX_TEST_COMMAND") ?? String("calx test FILE") }
     if let text = env.variable("CALX_TEST_SEED") {
         a.seed = u64.parse(text)
