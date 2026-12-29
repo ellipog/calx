@@ -1741,6 +1741,88 @@ private:
         Uses uses;
     };
 
+public:
+    // --- what each part of the program uses, for `Reach` ----------------------------------------
+
+    static Reached reach_of(std::initializer_list<const Uses*> all) {
+        Reached r;
+        std::unordered_set<const void*> seen;
+        auto add_type = [&](const Type* t) {
+            if (t && seen.insert(t).second) r.types.push_back(t);
+        };
+        for (const Uses* u : all) {
+            for (const Item* g : u->fns) {
+                if (seen.insert(g).second) r.fns.push_back(g);
+            }
+            for (const Item* c : u->consts) {
+                if (seen.insert(c).second) r.consts.push_back(c);
+            }
+            for (const auto* list : {&u->types, &u->names, &u->eqs, &u->shows, &u->cmps, &u->hashes, &u->sorts, &u->drops,
+                                     &u->copies, &u->tables, &u->heaps, &u->slot_maps}) {
+                for (const Type* t : *list) add_type(t);
+            }
+            // A pointer or a view it only passes on: what's behind it isn't used here, but what a
+            // drop or a comparison elsewhere does with it is noted there.
+            for (const DynTable* d : u->dyns) {
+                add_type(d->dyn);
+                add_type(d->t);
+            }
+        }
+        return r;
+    }
+
+    Reached reach_fn(Item* f) {
+        if (f->is_extern) return {};
+        // The emitter writes `isolate` and the rest itself, and what they call is a closure's type.
+        FnOut o = emit_fn(f);
+        return reach_of({&o.sig_uses, &o.uses});
+    }
+
+    Reached reach_const(Item* c) {
+        ConstOut o = emit_const(c);
+        return reach_of({&o.uses});
+    }
+
+    // What a value of `t` holds, and what its drop, its `==` and the rest that's written for it call.
+    Reached reach_type(const Type* t) {
+        Reached r;
+        auto add = [&](const Type* x) {
+            if (x) r.types.push_back(x);
+        };
+        auto call = [&](const Item* f) {
+            if (f) r.fns.push_back(f);
+        };
+        if (t->kind == TypeKind::struct_ && t->item) {
+            for (const FieldDecl& f : t->item->fields) add(f.resolved);
+            call(t->item->drop_fn);
+        } else if (t->kind == TypeKind::enum_ && t->item) {
+            for (const VariantDecl& v : t->item->variants) {
+                for (const Type* x : v.types) add(x);
+            }
+        } else if (t->kind != TypeKind::fn_ && t->kind != TypeKind::dyn) {
+            for (const Type* x : held(t)) add(x);
+            if (t->kind == TypeKind::sender || t->kind == TypeKind::receiver) add(t->elem);
+            if (t->kind == TypeKind::closure) call(t->item);
+        }
+        for (int prop = 0; prop < kProps; prop++) call(hand(t, prop));
+        return r;
+    }
+
+    // Every table there is, which takes the C of every function not looked at yet.
+    template <class Known>
+    std::vector<Reach::Table> reach_tables(const Known& known) {
+        for (Item* f : prog_.fns) {
+            if (!known(f)) (void)emit_fn(f);
+        }
+        for (Item* c : prog_.consts) {
+            if (!known(c)) (void)emit_const(c);
+        }
+        std::vector<Reach::Table> out;
+        for (const auto& [key, d] : dyn_tables_) out.push_back({d->dyn, d->fns});
+        return out;
+    }
+
+private:
     // A C function's prototype. Its C name goes to the linker through an asm label, so the Calx
     // name it's called by in C can't meet anything a header declares.
     std::string c_declaration(const Item* f) const {
@@ -13361,6 +13443,37 @@ CFile emit_on_load_file(const Program& program, const Names& names) {
 }
 
 }  // namespace
+
+struct Reach::Impl : Emitter {
+    using Emitter::Emitter;
+};
+
+Reach::Reach(const Program& program, const Sources& sources, const Names& names, const EmitOptions& options)
+    : impl_(std::make_unique<Impl>(program, sources, names, options)) {}
+
+Reach::~Reach() = default;
+
+const Reached& Reach::fn(const Item* f) {
+    std::unique_ptr<Reached>& r = known_[f];
+    if (!r) r = std::make_unique<Reached>(impl_->reach_fn(const_cast<Item*>(f)));
+    return *r;
+}
+
+const Reached& Reach::constant(const Item* c) {
+    std::unique_ptr<Reached>& r = known_[c];
+    if (!r) r = std::make_unique<Reached>(impl_->reach_const(const_cast<Item*>(c)));
+    return *r;
+}
+
+const Reached& Reach::type(const Type* t) {
+    std::unique_ptr<Reached>& r = known_[t];
+    if (!r) r = std::make_unique<Reached>(impl_->reach_type(t));
+    return *r;
+}
+
+std::vector<Reach::Table> Reach::tables() {
+    return impl_->reach_tables([&](const Item* f) { return known_.count(f) != 0; });
+}
 
 std::vector<CFile> emit_c(const Program& program, const Sources& sources, const Names& names, const EmitOptions& options,
                           IncrementalEmit* incr) {
