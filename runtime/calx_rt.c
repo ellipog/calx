@@ -1463,6 +1463,9 @@ void lib_forget_panic(void);
 int catch_ever;
 
 #ifdef CX_DEBUG
+#if defined(CX_STATICLIB) && !defined(_WIN32)
+static pid_t lib_first_pid; /* the process `calx_init` first ran in */
+#endif
 /* For a debug build's leak check as the runtime ends: the blocks still allocated, or 0 when they
  * can't be told from a leak. A thread `Thread.spawn` started that's still running owns what it
  * holds, and stops where it is, and once `isolate` has caught a panic, what the code inside made
@@ -1471,6 +1474,10 @@ int catch_ever;
  * what's counted is what's left. Counted first, the blocks of a thread that ended between the two
  * were taken for a leak, and the report of where each was allocated found none left (CLX-488). */
 static cx_usize leak_count(void) {
+#if defined(CX_STATICLIB) && !defined(_WIN32)
+    /* In a process the host forked, what the threads that aren't in it held is left. */
+    if (lib_first_pid != getpid()) return 0;
+#endif
     if (__atomic_load_n(&services_live, __ATOMIC_ACQUIRE)) return 0;
     if (__atomic_load_n(&catch_ever, __ATOMIC_ACQUIRE)) return 0;
     /* A plugin's heap the program never freed counts as one, whatever it holds (CLX-74). */
@@ -1500,6 +1507,9 @@ CX_EXPORT_C void calx_init(void) {
 #endif
         /* The host's threads call in whenever they like, so output always takes the lock. */
         __atomic_store_n(&out_shared, 1, __ATOMIC_RELEASE);
+#if defined(CX_STATICLIB) && defined(CX_DEBUG) && !defined(_WIN32)
+        if (!lib_first_pid) lib_first_pid = getpid();
+#endif
 #ifdef CX_STATICLIB
         /* Stopped by a panic, and not shut down: what it printed goes out first, and what its
          * `Global`s hold is dropped, so the new run starts with them empty, as after a shutdown. */

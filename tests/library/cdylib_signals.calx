@@ -41,7 +41,7 @@ fn main() {
             words.push("--release")
         }
         println("{mode}: {run(calx.copy(), words, dir.copy())}")
-        for part in ["again", "restart", "busy", "since"] {
+        for part in ["again", "restart", "busy", "since", "ignored"] {
             println(run(host.copy(), [join(dir.copy(), lib), String(part)], dir.copy()))
         }
     }
@@ -50,11 +50,13 @@ fn main() {
     // out: [put back][put back][put back]restart: library 3, host 3, waiting threads told 3, gone 1, as it was 3
     // out: [put back]busy: stopped in time 1
     // out: [put back]since: library 0, host 1
+    // out: [put back]ignored: still 1
     // out: release: ok
     // out: [put back][put back][put back]again: library 3, host 3, waiting threads told 3, gone 3, as it was 3
     // out: [put back][put back][put back]restart: library 3, host 3, waiting threads told 3, gone 1, as it was 3
     // out: [put back]busy: stopped in time 1
     // out: [put back]since: library 0, host 1
+    // out: [put back]ignored: still 1
 }
 
 // file: core.calx
@@ -247,6 +249,25 @@ static int parts(const char* path, const char* part) {
         ask();
         comes_to(&host_heard, 1);
         printf("since: library %d, host %d\n", library_heard, READ(host_heard));
+    } else if (!strcmp(part, "ignored")) {
+        int still = 1;
+#ifndef _WIN32
+        /* A signal the host ignores is ignored after too, also when it's said with SA_SIGINFO. */
+        struct sigaction ignore, now;
+        memset(&ignore, 0, sizeof ignore);
+        ignore.sa_handler = SIG_IGN;
+        ignore.sa_flags = SA_SIGINFO;
+        sigaction(SIGTERM, &ignore, NULL);
+#endif
+        init();
+        listens(heard);
+        down();
+        comes_to(&told, 1);
+#ifndef _WIN32
+        still = sigaction(SIGTERM, NULL, &now) == 0 && now.sa_handler == SIG_IGN;
+        if (still) ask();
+#endif
+        printf("ignored: still %d\n", still);
     }
     return 0;
 }

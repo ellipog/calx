@@ -504,10 +504,10 @@ void cx_signal_hold(void) {
 
 #ifdef CX_STATICLIB
 /* Whether nothing is at `at` any more, as a handler of another library's that was unloaded since. */
-static int unmapped(const void* at) {
+static int unmapped(uintptr_t at) {
     long page = sysconf(_SC_PAGESIZE);
     if (page <= 0) return 0;
-    return msync((void*)((uintptr_t)at / (uintptr_t)page * (uintptr_t)page), (size_t)page, MS_ASYNC) != 0 && errno == ENOMEM;
+    return msync((void*)(at / (uintptr_t)page * (uintptr_t)page), (size_t)page, MS_ASYNC) != 0 && errno == ENOMEM;
 }
 
 static void lib_signals(int over) {
@@ -523,9 +523,9 @@ static void lib_signals(int over) {
         if (!(h & (1u << k)) || sigaction(signal_of[k], NULL, &now) != 0) continue;
         if ((now.sa_flags & SA_SIGINFO) || now.sa_handler != on_signal) continue;
         struct sigaction was = was_of[k];
-        const void* at = (was.sa_flags & SA_SIGINFO) ? (const void*)(uintptr_t)was.sa_sigaction : (const void*)(uintptr_t)was.sa_handler;
-        int real = (was.sa_flags & SA_SIGINFO) || (was.sa_handler != SIG_DFL && was.sa_handler != SIG_IGN);
-        if (real && unmapped(at)) {
+        /* SIG_DFL and SIG_IGN can come with SA_SIGINFO too, and mean the same with it. */
+        uintptr_t at = (was.sa_flags & SA_SIGINFO) ? (uintptr_t)was.sa_sigaction : (uintptr_t)was.sa_handler;
+        if (at != (uintptr_t)SIG_DFL && at != (uintptr_t)SIG_IGN && unmapped(at)) {
             memset(&was, 0, sizeof was);
             was.sa_handler = SIG_DFL;
             sigemptyset(&was.sa_mask);

@@ -314,6 +314,9 @@ typedef struct par_pool {
     par_line** lines;            /* each worker's, by its number, which only the owner reads */
     cx_usize lines_cap;
     cx_usize started;            /* worker threads started */
+#if defined(CX_STATICLIB) && !defined(_WIN32)
+    pid_t pid; /* the process that uses it, 0 before any, or -1 while a forked one empties it; last (`par_here`) */
+#endif
 } par_pool;
 
 static par_pool par_main = {.top = {.panic = PAR_NONE}};
@@ -3044,38 +3047,7 @@ static void par_aligned_free(void* q) {
 #endif
 }
 
-#if defined(CX_STATICLIB) && !defined(_WIN32)
-/* The process the main pool's workers were started in. */
-static pid_t par_main_pid;
-static void par_free_jobs(par_pool* p);
-
-/* In a process a host forked, none of the main pool's workers is there, only what they left: forgets
- * them, rather than wait for them. Gives whether it was so. */
-static int par_forked(par_pool* p) {
-    if (!p->started || par_main_pid == getpid()) return 0;
-    for (cx_usize k = 0; k < p->started; k++) par_aligned_free(p->lines[k]);
-    free(p->lines);
-    p->lines = NULL;
-    p->lines_cap = p->started = 0;
-    p->alive = p->stop = 0;
-    p->taken = p->open = 0;
-    p->top.word &= ~1u;
-    p->top.panic = PAR_NONE;
-    for (int k = 0; k < PAR_NESTED; k++) {
-        p->nest[k].word &= ~1u;
-        p->nest[k].active = 0;
-    }
-    return 1;
-}
-#endif
-
 static void par_start_workers(par_pool* p, cx_usize threads) {
-#if defined(CX_STATICLIB) && !defined(_WIN32)
-    if (p == &par_main && p->started + 1 < threads) {
-        (void)par_forked(p);
-        par_main_pid = getpid();
-    }
-#endif
     while (p->started + 1 < threads) {
         if (p->started == p->lines_cap) {
             cx_usize cap = p->lines_cap ? p->lines_cap * 2 : 16;
@@ -3372,8 +3344,39 @@ static void par_top(par_pool* p, cx_usize threads, cx_u64 base, cx_u64 n, par_bo
     if (!par_order || site) par_learn(site, body, m.ticks, m.iters);
 }
 
+#if defined(CX_STATICLIB) && !defined(_WIN32)
+/* Before a thread takes `p`. In a process a host forked, neither the workers nor a thread that had the
+ * pool is there, only what they left in it: the first thread to come empties it, rather than wait for
+ * them, so that it's as a new one. */
+static void par_here(par_pool* p) {
+    pid_t me = getpid();
+    for (;;) {
+        pid_t was = __atomic_load_n(&p->pid, __ATOMIC_ACQUIRE);
+        if (was == me) return;
+        if (was == -1) {
+            par_yield();
+            continue;
+        }
+        if (!__atomic_compare_exchange_n(&p->pid, &was, was ? -1 : me, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) continue;
+        if (!was) return;
+        for (cx_usize k = 0; k < p->started; k++) par_aligned_free(p->lines[k]);
+        free(p->lines);
+        par_free_jobs(p);
+        cx_usize target = p->target;
+        memset(p, 0, offsetof(par_pool, pid));
+        p->target = target;
+        p->top.panic = PAR_NONE;
+        __atomic_store_n(&p->pid, me, __ATOMIC_RELEASE);
+        return;
+    }
+}
+#else
+#define par_here(p) ((void)0)
+#endif
+
 /* Waits until no other thread runs a loop on `p`, and takes it. */
 static void par_take(par_pool* p) {
+    par_here(p);
     for (unsigned spins = 0;; spins++) {
         cx_u32 was = 0;
         if (__atomic_compare_exchange_n(&p->busy, &was, 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
@@ -3398,6 +3401,7 @@ static void par_give(par_pool* p) {
  * chunks call could be waiting for it. So do the loops of a call still going as the library stops,
  * whose workers are ending. */
 static int par_take_main(par_pool* p) {
+    par_here(p);
     cx_u32 was = 0;
     if (!__atomic_compare_exchange_n(&p->busy, &was, 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return 0;
     if (__atomic_load_n(&lib_runs, __ATOMIC_ACQUIRE) > __atomic_load_n(&lib_stopped, __ATOMIC_SEQ_CST)) return 1;
@@ -3423,9 +3427,6 @@ void cx_rt_par_end_main(void) {
     if (par_depth) return;
 #ifdef _WIN32
     if (cx_rt_os_ending()) return;
-#else
-    /* A thread that had the pool as the host forked isn't there to give it back. */
-    if (par_forked(&par_main)) par_main.busy = par_main.busy_sleepers = 0;
 #endif
     par_take(&par_main);
     par_end_workers(&par_main);
