@@ -153,6 +153,20 @@ fn main() {
     // out: drop 17
     println("{all} {names}")    // out: [w14, w15] [a16, a17]
 
+    // An argument with a `match` or a loop in it.
+    println("{pair(match all.len() { 2 => 5, _ => 6 })!.1} {pair(match all.len() { 2 => 5, _ => 6 })!.1.len()}")    // out: p5 2
+    let looped = hand({
+        var n = 18
+        loop {
+            n += 1
+            if n > 19 { break }
+        }
+        n
+    })!.who.text.copy()
+    // out: hand 20
+    // out: drop 20
+    println(looped)    // out: w20
+
     println(hand(0)!.who.text.copy())    // panic: unwrap
     // out: hand 0
 }

@@ -9104,11 +9104,12 @@ $dropall    m->len = 0;
                 if (lt->is_result && lt->item->variants[0].types.empty()) return "(" + unwrap(e) + ")";
                 std::string p = tmp(), at = place(e->lhs);
                 if (lt->is_result) {
-                    return "(*({ __typeof__(&" + at + ") " + p + " = &" + at + "; if (__builtin_expect(" + p +
+                    return "(*({ __auto_type " + p + " = &" + at + "; if (__builtin_expect(" + p +
                            "->tag != " + int_const(lt->repr, 0) + ", 0)) cx_panic_unwrap_err(" + location(e->span) +
                            "); &" + p + "->u.v0." + variant_field(lt, 0, 0) + "; }))";
                 }
-                return "(*({ __typeof__(&" + at + ") " + p + " = &" + at + "; if (__builtin_expect(!" + p +
+                // `at` is written once: a `match` in it has a label, which C allows once in a function.
+                return "(*({ __auto_type " + p + " = &" + at + "; if (__builtin_expect(!" + p +
                        (is_niche_opt(e->lhs->type) ? "->v.ptr" : "->has") + ", 0)) cx_panic_unwrap(" + location(e->span) + "); &" + p + "->v; }))";
             }
             default: return "(" + expr(e) + ")";
