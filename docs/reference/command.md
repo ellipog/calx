@@ -225,6 +225,7 @@ the same: 9 events, and the same panic, `assertion failed: turn 3 went wrong`
 A log that a test wrote knows its name, so `calx replay failed.log tests.calx` runs that test, and a name after the file runs another, which then plays the log. It takes the whole name. Nothing is written over the log that's played. `--release` builds the program optimized, and arguments after `--` go to it. `--json` prints the answer as a line of JSON.
 
 It exits with 0 if everything was the same, the panic and where it was with it, 1 if something differs, as when two logs were given and their `about` does, 2 if it was asked wrong or can't read a file, and 3 if it can't tell: the log is damaged or of another version, or the program doesn't build or never asked for it. Ctrl+C stops the program too. In a terminal, a signal sent to `calx replay` alone ends `calx test` but can leave the test it runs going.
+
 ## What a function depends on
 
 `calx effects` lists what each function of a file can depend on besides its arguments, and the calls that lead there:

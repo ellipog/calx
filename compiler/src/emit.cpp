@@ -1761,6 +1761,7 @@ public:
                                      &u->copies, &u->tables, &u->heaps, &u->slot_maps}) {
                 for (const Type* t : *list) add_type(t);
             }
+            r.shown.insert(r.shown.end(), u->shows.begin(), u->shows.end());
             // A pointer or a view it only passes on: what's behind it isn't used here, but what a
             // drop or a comparison elsewhere does with it is noted there.
             for (const DynTable* d : u->dyns) {
@@ -1775,7 +1776,10 @@ public:
         if (f->is_extern) return {};
         // The emitter writes `isolate` and the rest itself, and what they call is a closure's type.
         FnOut o = emit_fn(f);
-        return reach_of({&o.sig_uses, &o.uses});
+        Reached r = reach_of({&o.sig_uses, &o.uses});
+        // C's `main` shows the error of one that fails.
+        if ((f == prog_.main || f->is_test) && f->result_type->is_result) r.shown.push_back(f->result_type->args[1]);
+        return r;
     }
 
     Reached reach_const(Item* c) {
@@ -1804,7 +1808,16 @@ public:
             if (t->kind == TypeKind::sender || t->kind == TypeKind::receiver) add(t->elem);
             if (t->kind == TypeKind::closure) call(t->item);
         }
-        for (int prop = 0; prop < kProps; prop++) call(hand(t, prop));
+        for (int prop = 0; prop < kProps; prop++) {
+            if (prop != prop_display) call(hand(t, prop));
+        }
+        return r;
+    }
+
+    Reached reach_shown(const Type* t) {
+        Reached r;
+        if (const Item* h = hand(t, prop_display)) r.fns.push_back(h);
+        else r.shown = held(t);
         return r;
     }
 
@@ -13471,8 +13484,18 @@ const Reached& Reach::type(const Type* t) {
     return *r;
 }
 
-std::vector<Reach::Table> Reach::tables() {
-    return impl_->reach_tables([&](const Item* f) { return known_.count(f) != 0; });
+const Reached& Reach::shown(const Type* t) {
+    std::unique_ptr<Reached>& r = known_shown_[t];
+    if (!r) r = std::make_unique<Reached>(impl_->reach_shown(t));
+    return *r;
+}
+
+const std::vector<Reach::Table>& Reach::tables() {
+    if (!tables_) {
+        tables_ = std::make_unique<std::vector<Table>>(
+            impl_->reach_tables([&](const Item* f) { return known_.count(f) != 0; }));
+    }
+    return *tables_;
 }
 
 std::vector<CFile> emit_c(const Program& program, const Sources& sources, const Names& names, const EmitOptions& options,

@@ -120,6 +120,22 @@ fn less_than_it_may() -> i64 {
     return stamp()
 }
 
+// A type's own `Display` counts where one is printed, and not where one is only used.
+struct Dated {
+    n: i64
+}
+
+impl Display for Dated {
+    fn show(self) {
+        print("{self.n} {unsafe { Timestamp.now() }.unix_ms > 0}")
+    }
+}
+
+@deterministic
+fn next_dated(d: Dated) -> List<Dated> {
+    return [Dated { n: d.n + 1 }]
+}
+
 // A C function's effects are what its declaration says, for one or for a block of them.
 @deterministic
 extern "C" fn abs(a: i32) -> i32
@@ -153,6 +169,7 @@ fn main() {
     // out: true
     // out: 6 true 3 true true 3
     var fs = List<fn(i64) -> i64>()
+    println("{next_dated(Dated { n: 1 })[0].n}")    // out: 2
     println("{keep(mut fs, |x| x + stamp())} {apply(|x| x + xs[0])}")    // out: 1 7
     shout()
 }

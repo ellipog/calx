@@ -1,0 +1,88 @@
+// What a library's `@export` functions are given can be of the program that uses it. `calx effects` lists
+// a function that breaks its own limit, and what's built for another system. Many functions that call a
+// `dyn` don't make a check slow.
+// mode: once
+import std.env.{variable}
+import std.fs.{remove_dir_all, temp_dir, write_text}
+import std.process.{Command}
+import std.time.{Instant}
+
+fn calx(args: List<String>) -> String {
+    let exe = variable("CALX") ?? String("calx")
+    match Command.new(exe).args(args).output() {
+        ok(o) => return "{o.text()}{o.error_text()}",
+        err(e) => return "calx couldn't run: {e}",
+    }
+}
+
+const LIBRARY: str = #"
+interface Shape { fn area(self) -> i64 }
+
+@export
+@deterministic
+pub fn call(f: fn(i64) -> i64) -> i64 { return f(1) }
+
+@export
+@deterministic
+pub fn ask(s: dyn Shape) -> i64 { return s.area() }
+
+@export
+@effects("given")
+pub fn handed(f: fn(i64) -> i64) -> i64 { return f(1) }
+
+@export
+@deterministic
+pub fn plain(a: i64) -> i64 { return a * 2 }
+"#
+
+const BREAKS: str = #"
+import std.time.{Timestamp}
+
+@deterministic
+fn stamp() -> i64 { return unsafe { Timestamp.now() }.unix_ms }
+
+fn main() { println("{stamp()}") }
+"#
+
+// 400 functions that call a `dyn`, and 4,000 beside them.
+fn many() -> String {
+    var s = String("interface Shape \{ fn area(self) -> i64 \}\nstruct Square \{ a: i64 \}\nimpl Shape for Square \{ fn area(self) -> i64 \{ return self.a \} \}\n")
+    var uses = String()
+    for i in 0..4000 {
+        s.push_str("fn plain{i}(a: i64) -> i64 \{ return a + {i} \}\n")
+        uses.push_str("    n += plain{i}(n)\n")
+    }
+    for i in 0..400 {
+        s.push_str("@deterministic\nfn asks{i}(s: dyn Shape) -> i64 \{ return s.area() + {i} \}\n")
+        uses.push_str("    n += asks{i}(square)\n")
+    }
+    s.push_str("fn main() \{\n    var n = 0i64\n    let square = Square \{ a: 1 \}\n{uses}    println(\"\{n\}\")\n\}\n")
+    return s
+}
+
+fn main() {
+    let dir = temp_dir()!
+    let library = "{dir}/library.calx"
+    let breaks = "{dir}/breaks.calx"
+    let large = "{dir}/large.calx"
+    write_text(library, LIBRARY)!
+    write_text(breaks, BREAKS)!
+    write_text(large, many())!
+
+    let said = calx(["check", "--lib", library.copy()])
+    println("{said.contains("`call` is `@deterministic`, but it can run code Calx can't look into")}")    // out: true
+    println("{said.contains("`ask` is `@deterministic`, but it can run code Calx can't look into")}")    // out: true
+    println("{said.contains("2 errors")}")    // out: true
+
+    // It's listed though the program doesn't pass its own check, and for a system it isn't on.
+    print("{calx(["effects", breaks.copy()])}")
+    // out: stamp  clock: std.time.Timestamp.now
+    // out: main   clock: stamp > std.time.Timestamp.now
+    println("{calx(["effects", "--target", "wasm32", breaks.copy()]).contains("clock: stamp")}")    // out: true
+
+    let started = unsafe { Instant.now() }
+    let answer = calx(["check", large.copy()])
+    let secs = unsafe { Instant.now() }.secs_since(started)
+    println("{answer}{if secs < 10.0 { String("in time") } else { "{secs} s" }}")    // out: in time
+    remove_dir_all(dir)!
+}

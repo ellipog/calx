@@ -1275,7 +1275,8 @@ struct Front {
             CheckOptions co = check_options_for(opt, &loader->packages());
             check_program(CheckContext{sources, names, arena, diags, types}, modules, program, co,
                           capture_incr ? &incr_check : nullptr);
-            if (!diags.has_errors()) check_effects(program, sources, names, emit_options_for(opt), diags);
+            // `calx effects` lists what a function depends on, whether it may or not.
+            if (!diags.has_errors() && opt.command != "effects") check_effects(program, sources, names, emit_options_for(opt), diags);
         }
         double check_ms = ms(t2);
         if (detail) {
@@ -2147,17 +2148,18 @@ int main(int argc, char** argv) {
                              "binds it; build the library with `--plugin` to count its ticks against a host's std.plugin budget\n");
         return 2;
     }
-    if (opt.staticlib && opt.command != "build" && opt.command != "check" && opt.command != "emit-c") {
+    const bool only_builds = opt.command == "build" || opt.command == "check" || opt.command == "emit-c" || opt.command == "effects";
+    if (opt.staticlib && !only_builds) {
         std::fprintf(stderr, "calx: a static library doesn't run by itself; build it with `calx build --staticlib`, and link it "
                              "into a program\n");
         return 2;
     }
-    if (opt.cdylib && opt.command != "build" && opt.command != "check" && opt.command != "emit-c") {
+    if (opt.cdylib && !only_builds) {
         std::fprintf(stderr, "calx: a shared library doesn't run by itself; build it with `calx build --cdylib`, and load or link it "
                              "from a program\n");
         return 2;
     }
-    if (opt.plugin && opt.command != "build" && opt.command != "check" && opt.command != "emit-c") {
+    if (opt.plugin && !only_builds) {
         std::fprintf(stderr, "calx: a plugin doesn't run by itself; build it with `calx build --plugin`, and load it from a host\n");
         return 2;
     }
@@ -2174,9 +2176,9 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "calx: --trust-package is for `--sealed` builds; every package is trusted without it\n");
         return 2;
     }
-    if (opt.sealing.on && opt.command != "build" && opt.command != "check" && opt.command != "emit-c" && opt.command != "expand") {
+    if (opt.sealing.on && !only_builds && opt.command != "expand") {
         std::fprintf(stderr, "calx: --sealed is about what a build does, and `calx %s` runs the program too; use it with `build`, `check`, "
-                             "`emit-c` or `expand`\n", opt.command.c_str());
+                             "`emit-c`, `effects` or `expand`\n", opt.command.c_str());
         return 2;
     }
     if (opt.allow_unsafe && !opt.plugin) {
@@ -2185,7 +2187,7 @@ int main(int argc, char** argv) {
     }
     // CLX-409: what's built for another system runs there, not here, so it's built, or checked.
     // With CALX_RUNNER, `calx run` starts it with that, such as an emulator (CLX-936).
-    if (opt.target != kHost && !(opt.command == "run" && !runner_of(opt).empty()) && opt.command != "build" && opt.command != "check" && opt.command != "emit-c") {
+    if (opt.target != kHost && !(opt.command == "run" && !runner_of(opt).empty()) && !only_builds) {
         std::fprintf(stderr, "calx: a program built for %s doesn't run on this %s; build it with `calx build --target %s`%s\n",
                      target_name(opt.target).c_str(), target_label(kHost).c_str(), target_name(opt.target).c_str(),
                      opt.target.os == Os::ios ? ", or `--staticlib` for an app to link" : "");

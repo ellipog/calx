@@ -83,6 +83,9 @@ private:
     // The program's own C functions, any of which can be made an `unsafe fn(...)` value.
     std::vector<const Item*> c_functions_;
     std::unordered_set<const Item*> emitted_;
+    // The `fn(...)`s a library's `@export` functions take, and whether one takes a `dyn` or a pointer.
+    std::vector<const Type*> hosts_fns_;
+    bool hosts_any_ = false;
     std::unordered_map<const Item*, Own> own_;
 };
 

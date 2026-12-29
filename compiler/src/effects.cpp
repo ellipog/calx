@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <deque>
 #include <set>
+#include <type_traits>
 #include <unordered_set>
 
 namespace calx {
@@ -108,7 +109,7 @@ const char* words_of_method(BMethod m) {
 }
 
 // Goes over everything in a function's body, what a loop over an iterator calls and the defaults a call
-// fills in among it.
+// fills in among it, and its patterns where `F` takes those.
 template <class F>
 struct Walk {
     F& each;
@@ -120,14 +121,33 @@ struct Walk {
             for (const Arg& w : e->args) written = written || w.value == a;
             if (!written && a != (e->callee ? e->callee->lhs : nullptr)) expr(a);
         }
+        pattern(e->parts->let_pattern);
+        for (const MatchArm& a : e->parts->arms) pattern(a.pattern);
         each_child(e, [this](Expr* c) { expr(c); }, [this](Block* b) { block(b); });
+    }
+    void pattern(Pattern* p) {
+        if constexpr (std::is_invocable_v<F&, Pattern*>) {
+            if (!p) return;
+            each(p);
+            for (Pattern* x : p->elems) pattern(x);
+            for (const FieldPattern& f : p->fields) pattern(f.pattern);
+        }
     }
     void block(Block* b) {
         if (!b) return;
-        for (Stmt* s : b->stmts) expr(s->iter_next);
+        for (Stmt* s : b->stmts) {
+            expr(s->iter_next);
+            pattern(s->pattern);
+        }
         each_child(b, [this](Expr* c) { expr(c); }, [this](Block* c) { block(c); });
     }
 };
+template <class... Fs>
+struct Each : Fs... {
+    using Fs::operator()...;
+};
+template <class... Fs>
+Each(Fs...) -> Each<Fs...>;
 template <class F>
 void walk(const Item* f, F&& each) {
     Walk<F> w{each};
@@ -205,6 +225,16 @@ std::uint16_t effect_named(std::string_view name) {
 
 Effects::Effects(const Program& program, const Names& names, Reach& reach, bool limits_count)
     : prog_(program), names_(names), reach_(reach), limits_count_(limits_count), emitted_(program.fns.begin(), program.fns.end()) {
+    std::unordered_set<const Type*> held;
+    Held given;
+    for (const Item* f : program.fns) {
+        if (!f->exported) continue;
+        for (const Param& p : f->params) {
+            if (p.local) hold(p.local->type, given, held);
+        }
+    }
+    hosts_any_ = given.any;
+    hosts_fns_ = std::move(given.fns);
     for (const Module* m : program.modules) {
         if (m->builtin || (!m->name.parts.empty() && names.text(m->name.parts[0]) == "std")) continue;
         for (const Item* it : m->items) {
@@ -271,7 +301,25 @@ const Effects::Own& Effects::own(const Item* f) {
         std::pair<const Type*, std::uint32_t> v{t, k};
         if (std::find(o.values.begin(), o.values.end(), v) == o.values.end()) o.values.push_back(v);
     };
-    walk(f, [&](Expr* e) {
+    // What a caught panic says of its callers and its thread is as `context()`. What std.check and the
+    // like take from one is the place, which isn't theirs.
+    std::string home = module_of(written);
+    auto reads = [&](const Type* t, std::uint32_t field) {
+        if (!t || t->kind != TypeKind::struct_ || !t->item || field >= t->item->fields.size()) return;
+        if (names_.text(t->item->name) != "Panic" || module_of(t->item) != "std.panic") return;
+        if (home.rfind("std.", 0) == 0 && home != "std.panic") return;
+        std::string_view n = names_.text(t->item->fields[field].name);
+        if (n == "context" || n == "thread" || n == "trace") {
+            add(fx_globals, "reads a panic's `" + std::string(n) + "`, which is up to its callers");
+        }
+    };
+    walk(f, Each{[&](Pattern* p) {
+        if (p->kind != PatternKind::record) return;
+        for (const FieldPattern& x : p->fields) {
+            if (!x.pattern || x.pattern->kind != PatternKind::wildcard) reads(p->type, x.index);
+        }
+    }, [&](Expr* e) {
+        if (e->kind == ExprKind::field && e->lhs && !e->is_tuple_index) reads(e->lhs->type, e->field_index);
         if (e->kind != ExprKind::call) return;
         if (e->call == CallKind::builtin_method) {
             // The standard library's own are how it finds memory that threads share, which counts as that.
@@ -287,7 +335,7 @@ const Effects::Own& Effects::own(const Item* f) {
         } else if (e->call == CallKind::dyn) {
             calls(e->callee->lhs->type, e->field_index);
         }
-    });
+    }});
     return o;
 }
 
@@ -301,6 +349,7 @@ std::vector<EffectPath> Effects::of(const Item* root, bool given, bool& dead, co
     std::unordered_map<const void*, Seen> seen;
     std::deque<const void*> work;
     std::unordered_map<const void*, const Type*> types;
+    std::unordered_map<const void*, const Type*> shown;  // by a place in the type that isn't its own
     std::unordered_map<const void*, const Item*> consts;
     std::vector<EffectPath> out;
     std::uint16_t found = 0;
@@ -340,6 +389,14 @@ std::vector<EffectPath> Effects::of(const Item* root, bool given, bool& dead, co
             work.push_back(t);
         }
     };
+    auto push_shown = [&](const Type* t, const void* from) {
+        if (handed.count(t)) return;
+        const void* key = reinterpret_cast<const char*>(t) + 1;
+        if (seen.try_emplace(key, Seen{from, nullptr}).second) {
+            shown[key] = t;
+            work.push_back(key);
+        }
+    };
     auto push_const = [&](const Item* c, const void* from) {
         if (seen.try_emplace(c, Seen{from, nullptr}).second) {
             consts[c] = c;
@@ -368,6 +425,8 @@ std::vector<EffectPath> Effects::of(const Item* root, bool given, bool& dead, co
             const Reached* r;
             if (auto t = types.find(at); t != types.end()) {
                 r = &reach_.type(t->second);
+            } else if (auto s = shown.find(at); s != shown.end()) {
+                r = &reach_.shown(s->second);
             } else if (auto c = consts.find(at); c != consts.end()) {
                 r = &reach_.constant(c->second);
             } else {
@@ -388,13 +447,12 @@ std::vector<EffectPath> Effects::of(const Item* root, bool given, bool& dead, co
             for (const Item* g : r->fns) push_fn(g, at);
             for (const Item* c : r->consts) push_const(c, at);
             for (const Type* t : r->types) push_type(t, at);
+            for (const Type* t : r->shown) push_shown(t, at);
         }
     };
     drain();
     // One from outside can be any the program makes with that type. Those bring more in, until
     // nothing new does.
-    std::vector<Reach::Table> tables;
-    bool have_tables = false;
     std::vector<bool> open;
     for (std::size_t i = 0; !given && i < values.size(); i++) {
         open.resize(values.size(), true);
@@ -406,10 +464,15 @@ std::vector<EffectPath> Effects::of(const Item* root, bool given, bool& dead, co
         if (!outside) continue;
         open[i] = false;
         std::uint16_t before = found;
+        // One that a library's `@export` functions take can be of the program that opens it.
+        bool of_host = t->kind == TypeKind::dyn && hosts_any_;
+        for (const Type* x : hosts_fns_) of_host = of_host || same_shape(x, t);
+        if (of_host && !(found & fx_native)) {
+            found |= fx_native;
+            out.push_back({9, path(at), "calls what the program that uses this library gives it"});
+        }
         if (t->kind == TypeKind::dyn) {
-            if (!have_tables) tables = reach_.tables();
-            have_tables = true;
-            for (const Reach::Table& table : tables) {
+            for (const Reach::Table& table : reach_.tables()) {
                 if (table.dyn == t && which < table.fns.size()) push_fn(table.fns[which], at);
             }
         } else {

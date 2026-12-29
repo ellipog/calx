@@ -345,12 +345,14 @@ fn main() {
 - **On an interface's method**, it holds for each `impl` of it, and a call through the interface counts as no more than it allows. An `impl` that says something of its own has to keep to both.
 - **On a C function**, or on an `extern "C"` block, it's what the function does. The compiler takes its word for it, since it can't look. A C function without one is `"native"`.
 - **What it can do counts, not what it does.** A function that reads a file in one branch can use files. One that calls a function value it can't follow has the effects of each function in the program that the value could be.
-- **Printing and logging with [`std.log`](../std/log.md) don't count**, since the program can't see what became of it. Reading its level, setting its destination or asking for the current panic context with `panic.context` counts as `"globals"`.
+- **Printing and logging with [`std.log`](../std/log.md) don't count**, since the program can't see what became of it. Reading its level, setting its destination or reading the panic context, with `panic.context` or as the `context`, `thread` or `trace` of a caught `Panic`, counts as `"globals"`.
 - **A check that stops when its time runs out reads the clock**, such as [`std.model`](../std/model.md)'s, since a slower machine can get another answer.
 - **A generic function is checked for each type it's used with**, and so not at all where it isn't used.
-- **It costs nothing when the program runs.** The C is the same with it and without.
+- **A type's own `==`, order, hash and `drop` count** in a function that uses the type. Its `Display` counts where one is printed.
+- **On an `@export` function**, a function value or a `dyn` it calls can come from the program that uses the library, and counts as `"native"`. `@effects("given")` allows it.
+- **It costs nothing when the program runs.** The C is the same with it and without. A build takes longer: with one of these anywhere, each build looks at the whole program again.
 
-A module that imports an attribute of that name from a library gets the library's.
+Where a module imports an attribute of that name from a library, it's the library's on a struct, an enum or a function. On a method it's always the compiler's.
 
 It's about what a function asks for, not about how `unsafe` code uses memory: code that reads memory it shouldn't can still give something else each time.
 
