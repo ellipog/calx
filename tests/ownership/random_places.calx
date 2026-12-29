@@ -1,0 +1,238 @@
+// Large values made by blocks, `if`s and `match`es inside one another, written at random, with a closure
+// borrowing some: which one a variable gets, what's in it, and when the others are dropped are the same in
+// debug, in release, where each is made straight where it goes, and in what's worked out here. A name is
+// used again wherever it can be, so what a branch calls its value is often what the variable is called.
+// CALX_TEST_INPUTS makes it more programs, and CALX_TEST_SEED others.
+// mode: once
+import std.check.{Source, check}
+import std.env.{variable}
+import std.fs.{remove_dir_all, temp_dir, write_text}
+import std.process.{Command}
+
+const HEAD: str = #"
+@handle
+pub struct Big {
+    id: i32
+    n: [u64; 12]
+}
+
+impl Big {
+    fn drop(mut self) {
+        println("- {self.id} {self.n[7]}")
+    }
+}
+
+@noinline
+fn make(id: i32) -> Big {
+    println("+ {id}")
+    return Big { id: id, n: [1; 12] }
+}
+
+@noinline
+pub fn wrap(b: own Big, keep: bool) -> Big? {
+    return if keep { some(b) } else { none }
+}
+
+pub fn call<F: Fn() -> i32>(f: F) -> i32 {
+    return f()
+}
+
+"#
+
+/// A `Big` while the program is worked out.
+struct Val {
+    id: i32
+    n: i32
+}
+
+struct Program {
+    text: String
+    out: String
+}
+
+struct Maker {
+    s: Source
+    // What the program prints.
+    out: String
+    // The names code can't use again here.
+    seen: List<String>
+    ids: i32
+    left: i32
+}
+
+impl Maker {
+    fn say(mut self, live: bool, line: String) {
+        if live {
+            self.out.push_str("{line}\n")
+        }
+    }
+
+    fn gone(mut self, live: bool, v: Val) {
+        self.say(live, "- {v.id} {v.n}")
+    }
+
+    /// A name that isn't taken here, though it may be taken elsewhere.
+    fn name(mut self) -> String {
+        let free = ["a", "b", "c"].filter(|x| not self.seen.any(|y| y == x))
+        if free.is_empty() {
+            self.ids += 1
+            return "x{self.ids}"
+        }
+        return String(free[self.s.pick(free.len())])
+    }
+
+    /// `n > 0` or the like, and what it is: `n` is 5.
+    fn test(mut self) -> (String, bool) {
+        let at = i32.wrap(self.s.pick(10))
+        return ("n > {at}", 5 > at)
+    }
+
+    /// An expression, and what it is if the program gets there.
+    fn value(mut self, live: bool, pad: String) -> (String, Val) {
+        self.left -= 1
+        let what = if self.left < 0 { 0usize } else { self.s.pick(5) }
+        let inner = "{pad}    "
+        match what {
+            1 | 4 => return self.block(live, pad),
+            2 => {
+                let (test, yes) = self.test()
+                let (a, x) = self.tail(live and yes, inner.copy())
+                let (b, y) = self.tail(live and not yes, inner)
+                return ("if {test} \{\n{a}{pad}\} else \{\n{b}{pad}\}", if yes { x } else { y })
+            },
+            3 => {
+                let (from, x) = self.value(live, inner.copy())
+                let (test, yes) = self.test()
+                if not yes {
+                    self.gone(live, x)
+                }
+                let name = self.name()
+                let (b, y) = self.value(live and not yes, inner.copy())
+                return ("match wrap({from}, {test}) \{\n{inner}some({name}) => {name},\n{inner}none => {b},\n{pad}\}", if yes { x } else { y })
+            },
+            _ => {
+                self.ids += 1
+                let id = self.ids
+                self.say(live, "+ {id}")
+                return ("make({id})", Val { id: id, n: 1 })
+            },
+        }
+    }
+
+    /// What goes in the braces of an `if`: a value, or statements and a value.
+    fn tail(mut self, live: bool, pad: String) -> (String, Val) {
+        if self.s.pick(3) == 0 {
+            let (text, v) = self.value(live, pad.copy())
+            return ("{pad}{text}\n", v)
+        }
+        return self.statements(live, pad)
+    }
+
+    fn block(mut self, live: bool, pad: String) -> (String, Val) {
+        let (text, v) = self.statements(live, "{pad}    ")
+        return ("\{\n{text}{pad}\}", v)
+    }
+
+    /// One or two variables, looked at or changed, and the one that's the value.
+    fn statements(mut self, live: bool, pad: String) -> (String, Val) {
+        var text = String()
+        let (a, x) = self.variable(live, pad.copy(), mut text)
+        var out = (a.copy(), x)
+        if self.s.pick(2) == 0 {
+            text.push_str("{pad}{a}\n")
+        } else {
+            let (b, y) = self.variable(live, pad.copy(), mut text)
+            let first = match self.s.pick(3) {
+                0 => {
+                    text.push_str("{pad}{a}\n")
+                    true
+                },
+                1 => {
+                    text.push_str("{pad}{b}\n")
+                    false
+                },
+                _ => {
+                    let (test, yes) = self.test()
+                    text.push_str("{pad}if {test} \{ {a} \} else \{ {b} \}\n")
+                    yes
+                },
+            }
+            self.gone(live, if first { y } else { x })
+            if not first {
+                out = (b, y)
+            }
+            _ = self.seen.pop()
+        }
+        _ = self.seen.pop()
+        return (text, out.1)
+    }
+
+    /// `let` or `var`, and a use of it.
+    fn variable(mut self, live: bool, pad: String, text: mut String) -> (String, Val) {
+        let (from, made) = self.value(live, pad.copy())
+        var v = made
+        let name = self.name()
+        let how = self.s.pick(3)
+        text.push_str("{pad}{if how == 0 { "var" } else { "let" }} {name} = {from}\n")
+        if how == 0 {
+            text.push_str("{pad}{name}.n[7] += 1\n")
+            v.n += 1
+        }
+        let shown = if how == 1 { "call(|| {name}.id)" } else { "{name}.id" }
+        text.push_str("{pad}println(\"{name} \{{shown}\} \{{name}.n[7]\}\")\n")
+        self.say(live, "{name} {v.id} {v.n}")
+        self.seen.push(name.copy())
+        return (name, v)
+    }
+}
+
+fn program(s: mut Source) -> Program {
+    var m = Maker { s: s.copy(), out: String(), seen: [], ids: 0, left: 0 }
+    var text = String(HEAD)
+    var calls = String()
+    let count = 1 + m.s.pick(6)
+    for i in 0..count {
+        m.left = 8
+        m.seen.clear()
+        m.say(true, "f{i} 5")
+        var body = String()
+        let (_, x) = m.variable(true, String("    "), mut body)
+        let (_, y) = m.variable(true, String("    "), mut body)
+        m.gone(true, y)
+        m.gone(true, x)
+        text.push_str("@noinline\nfn f{i}(n: i32) \{\n    println(\"f{i} \{n\}\")\n{body}\}\n\n")
+        calls.push_str("    f{i}(5)\n")
+    }
+    s = m.s
+    return Program { text: "{text}fn main() \{\n{calls}\}\n", out: m.out }
+}
+
+impl Display for Program {
+    fn show(self) {
+        print(self.text)
+    }
+}
+
+fn runs(p: Program) {
+    let dir = temp_dir()!
+    write_text("{dir}/p.calx", p.text)!
+    var wrong = String()
+    for mode in ["--debug", "--release"] {
+        var cmd = Command.new(variable("CALX") ?? String("calx")).arg("run")
+        if mode == "--release" {
+            cmd = cmd.arg(mode)
+        }
+        let out = cmd.arg("{dir}/p.calx").output()!
+        let got = out.text().replace("\r", "")
+        if got != p.out or not out.status.success() {
+            wrong.push_str("{mode}: expected\n{p.out}and got\n{got}{out.error_text()}\n")
+        }
+    }
+    remove_dir_all(dir)!
+    assert(wrong.is_empty(), wrong)
+}
+
+fn main() {
+    check(program, runs, inputs: 12)
+    println("the same")    // out: the same
+}

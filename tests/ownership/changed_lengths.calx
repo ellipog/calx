@@ -1,0 +1,70 @@
+// An index is checked against the length its list has once the index is worked out, whatever working
+// it out did to the list. The length was read first in some of these, so an element that was gone
+// passed the check.
+import std.panic.{isolate}
+
+fn shorter(xs: mut List<String>, n: usize) -> usize {
+    xs.clear()
+    xs.push("the only one left")
+    return n
+}
+
+fn fresh(xs: mut Deque<String>, n: usize) -> usize {
+    xs = Deque<String>()
+    xs.push_last("the only one left")
+    return n
+}
+
+fn three() -> List<String> {
+    return ["one of three names", "another of three names", "the last of three names"]
+}
+
+// A deque whose first element is near the end of what it has room for.
+fn turned() -> Deque<String> {
+    var d = Deque<String>()
+    for i in 0..60 {
+        d.push_last("name {i}")
+        if d.len() > 3 {
+            _ = d.pop_first()
+        }
+    }
+    return d
+}
+
+fn refused<F: Fn() -> String>(what: str, step: F) {
+    match isolate(step) {
+        ok(s) => println("{what} gave {s}"),
+        err(e) => println("{what}: {e.message}"),
+    }
+}
+
+fn main() {
+    var xs = three()
+    println("{xs[shorter(mut xs, 0)..shorter(mut xs, 1)]}")    // out: [the only one left]
+    xs = three()
+    println("{xs[shorter(mut xs, 0)..]} {xs.len()}")    // out: [the only one left] 1
+    xs = three()
+    println("{xs.remove(shorter(mut xs, 0))}, then {xs.len()}")    // out: the only one left, then 0
+    xs = three()
+    println("{xs.swap_remove(shorter(mut xs, 0))}, then {xs.len()}")    // out: the only one left, then 0
+    xs = three()
+    println(xs.join("{shorter(mut xs, 3)}"))    // out: the only one left
+    var more: List<String> = []
+    xs = three()
+    more.extend(xs[0..shorter(mut xs, 1)])
+    println("{more}")    // out: [the only one left]
+    var d = turned()
+    println(d[0])    // out: name 57
+    println("{d[fresh(mut d, 0)]} {d.len()}")    // out: the only one left 1
+
+    refused("index", || { var a = three(); a[shorter(mut a, 2)].copy() })
+    refused("slice", || { var a = three(); a[0..shorter(mut a, 3)].join(" ") })
+    refused("remove", || { var a = three(); a.remove(shorter(mut a, 2)) })
+    refused("swap_remove", || { var a = three(); a.swap_remove(shorter(mut a, 1)) })
+    refused("deque", || { var a = turned(); a[fresh(mut a, 1)].copy() })
+    // out: index: index 2 is out of bounds for length 1
+    // out: slice: the range 0..3 is out of bounds for length 1
+    // out: remove: index 2 is out of bounds for length 1
+    // out: swap_remove: index 1 is out of bounds for length 1
+    // out: deque: index 1 is out of bounds for length 1
+}

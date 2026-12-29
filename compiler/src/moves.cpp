@@ -116,6 +116,14 @@ private:
         // `over` is an argument, or the receiver, of the call being worked out, which gets a view of
         // it, until the call is done (CLX-572).
         bool arg = false;
+        // Nothing the checker's rules for a loop and a string know of, so a change of it is refused
+        // here: a loop's separator or an end of its range, what a `match` looks at, and a place
+        // reached through a `!`.
+        bool looked = false;
+        // A loop's separator or an end of its range, not what it goes over.
+        bool aside = false;
+        // A `match`'s guard is being worked out, and the arms after it look at `over` too.
+        bool guard = false;
     };
 
     std::string_view text(Name n) const { return ctx_.names.text(n); }
@@ -329,10 +337,8 @@ private:
             } else if (b->by) {
                 error(e->span, "can't move " + name_of(l) + " while " + name_of(b->by) + " is a view into it");
                 note(b->at, name_of(b->by) + " is a view into " + name_of(l) + " here");
-            } else if (b->shown) {
-                error(e->span, "can't move " + name_of(l) + shown_after(b));
             } else {
-                error(e->span, "can't move " + name_of(l) + " while a `for` loop goes over " + looped(b));
+                error(e->span, "can't move " + name_of(l) + still_read(b, b->path.empty() ? "it" : q(place_text(b->over))));
             }
             return;
         }
@@ -356,8 +362,7 @@ private:
                            : b->arg          ? argument_after(b)
                            : b->by && b->arena ? " while " + name_of(b->by) + " holds memory from it"
                            : b->by           ? " while " + name_of(b->by) + " is a view into it"
-                           : b->shown ? shown_after(b)
-                                      : " while a `for` loop goes over " + looped(b)));
+                           : still_read(b, b->path.empty() ? "it" : q(place_text(b->over)))));
             return;
         }
         set(l, moved);
@@ -445,34 +450,80 @@ private:
         return nullptr;
     }
 
-    // What a `for` loop goes over, for a message about its whole root: `it`, or the field.
-    std::string looped(const Borrow* b) const { return b->path.empty() ? "it" : q(place_text(b->over)); }
-    // Why a string's part keeps what's moved, for the end of a message.
-    std::string shown_after(const Borrow* b) const {
-        return " after " + q("{" + place_text(b->over) + "}") +
-               " in the same string, which shows it as it is once every part is worked out; work this part out first, into a variable";
+    // Why a loop, a string or a `match` keeps `it` as it is, for the end of a message.
+    std::string still_read(const Borrow* b, const std::string& it) const {
+        if (b->shown) {
+            return " after " + q("{" + place_text(b->over) + "}") +
+                   " in the same string, which shows it as it is once every part is worked out; work this part out first, into a variable";
+        }
+        if (b->guard) return " in a guard: the `match` still looks at " + it + " for the arms after it";
+        return std::string(" while a `for` loop ") + (b->aside ? "looks at " : "goes over ") + it;
     }
 
     // The fields from a place's root to its first index or `!`, as the checker's loop rule counts them.
     static std::vector<std::uint32_t> field_path(const Expr* e) {
         std::vector<std::uint32_t> path;
         for (; e->kind == ExprKind::field || e->kind == ExprKind::index || e->kind == ExprKind::unwrap; e = e->lhs) {
-            if (e->kind != ExprKind::field) path.clear();
-            else path.push_back(e->field_index);
+            if (e->kind == ExprKind::field) path.push_back(e->field_index);
+            else path.clear();
         }
         std::reverse(path.begin(), path.end());
         return path;
     }
 
-    // A change to the place rooted at `l`. A `for` loop's own rule is the checker's, and so is
-    // `match mut`'s.
-    void check_change(Local* l, Span at) {
+    // Whether a place is reached through a `!`, as `o.x!.names` is.
+    static bool through_unwrap(const Expr* e) {
+        for (; !is_local_name(e); e = e->lhs) {
+            if (e->kind == ExprKind::unwrap) return true;
+        }
+        return false;
+    }
+
+    // A change to the place `e`, at `path` in `l`. A rule for what a `for` loop goes over is the
+    // checker's, and so is `match mut`'s.
+    void check_change(Local* l, const Expr* e, const std::vector<std::uint32_t>& path) {
         for (const Borrow& b : borrows_) {
-            if (b.root != l || !b.by || b.arena || b.part) continue;
-            error(at, name_of(l) + " can't be changed while " + name_of(b.by) + " is a view into it");
-            note(b.at, name_of(b.by) + " is a view into " + name_of(l) + " here");
+            if (b.root != l) continue;
+            if (b.looked) {
+                if (!overlap(b.path, path)) continue;
+                std::string what = place_text(e), over = place_text(b.over);
+                error(e->span, q(what) + " can't be changed" + still_read(&b, over == what ? "it" : q(over)));
+                return;
+            }
+            if (!b.by || b.arena || b.part) continue;
+            viewed(b, l, e->span);
             return;
         }
+    }
+
+    void viewed(const Borrow& b, const Local* l, Span at) {
+        error(at, name_of(l) + " can't be changed while " + name_of(b.by) + " is a view into it");
+        note(b.at, name_of(b.by) + " is a view into " + name_of(l) + " here");
+    }
+
+    // A closure that changes `l`, given to what's being worked out, which may call it at once. It
+    // may read the field a loop looks at while it changes a different field.
+    void closure_changes(Expr* closure, Local* l) {
+        std::vector<std::vector<std::uint32_t>> paths;
+        for (const Borrow& b : borrows_) {
+            if (b.root != l || b.arena || b.part || b.closure || (!b.by && !b.looked)) continue;
+            if (paths.empty()) {
+                for (const Expr* place : closure->item->capture_writes) {
+                    if (place_root(place) == l) paths.push_back(field_path(place));
+                }
+            }
+            bool reaches = paths.empty();
+            for (const auto& p : paths) reaches = reaches || overlap(b.by && b.over ? field_path(b.over) : b.path, p);
+            if (!reaches) continue;
+            if (b.by) {
+                viewed(b, l, closure->span);
+            } else {
+                std::string over = q(place_text(b.over));
+                error(closure->span, name_of(l) + " can't be changed" + still_read(&b, over == name_of(l) ? "it" : over));
+            }
+            break;
+        }
+        changed(l);
     }
 
     // How a place is written, for messages: `p.name`, `xs[...]`.
@@ -752,6 +803,13 @@ private:
         return nullptr;
     }
 
+    // The place `e` reads, where it is, once what comes after it is worked out: itself, or the text
+    // a part is of. Null for a new value, and for what lasts as long as the program.
+    static const Expr* read_later(Expr* e) {
+        while (Expr* b = part_base(e)) e = b;
+        return place_root(e) ? e : nullptr;
+    }
+
     // The names a pattern binds, or false when one can change, as a `mut` or a `var` can.
     static bool names_of(const Pattern* p, std::vector<const Local*>& out) {
         if (!p) return true;
@@ -976,7 +1034,7 @@ private:
                 part_of_[l] = whole;
                 if (place && place->kind == ExprKind::index && place->map_find) found_[l] = place_text(place->lhs);
                 if (root && !scan_) {
-                    Borrow b{root, l, p->span, nullptr, {}, false};
+                    Borrow b{root, l, p->span, place, {}, false};
                     if (why == ViewOf::mut_part && place) {
                         b.path = field_path(place);
                         b.part = true;
@@ -1033,7 +1091,7 @@ private:
                 return;
             }
             changed(l);
-            check_change(l, t->span);
+            check_change(l, t, {});
             if (!copyable(l->type)) {
                 // A `mut` parameter always holds the caller's value.
                 std::uint8_t x = owns_local(l) ? get(l) : live;
@@ -1062,7 +1120,7 @@ private:
         }
         if (!inside && w.fields_only) clear_parts(l, w.path);
         use(t, l, w.path);
-        check_change(l, t->span);
+        check_change(l, t, w.path);
         s->drop_old = !copyable(t->type);
     }
 
@@ -1184,10 +1242,28 @@ private:
             if (s->range_of->lhs) expr(s->range_of->lhs, Use::view);
             if (s->range_of->rhs) expr(s->range_of->rhs, Use::view);
         }
+        // The separator and the ends are read on every pass, where they are.
+        auto look = [&](Expr* x) {
+            const Expr* at = x ? read_later(x) : nullptr;
+            if (!at || copyable(at->type)) return;
+            borrows_.push_back({place_root(at), nullptr, x->span, at, field_path(at)});
+            borrows_.back().looked = borrows_.back().aside = true;
+        };
+        auto over = [&](Local* l, const Expr* x) {
+            if (!l) return;
+            borrows_.push_back({l, nullptr, x->span, x, field_path(x)});
+            borrows_.back().looked = through_unwrap(x);
+        };
         auto iteration = [&] {
             scopes_.emplace_back();
-            if (root) borrows_.push_back({root, nullptr, it->span, it, field_path(it), false});
-            if (zip_root) borrows_.push_back({zip_root, nullptr, s->zip_with->span, s->zip_with, field_path(s->zip_with), false});
+            std::size_t held = borrows_.size();
+            over(root, it);
+            over(zip_root, s->zip_with);
+            look(s->text_sep);
+            if (s->range_of) {
+                look(s->range_of->lhs);
+                look(s->range_of->rhs);
+            }
             if (s->local) {
                 // `for x in mut xs`: a view, even of a number, since a change goes to the element.
                 s->local->owns = !s->iter_mut && copyable(s->local->type);
@@ -1198,8 +1274,7 @@ private:
             }
             block(s->body, Use::view);
             unborrow_scope();
-            if (zip_root) borrows_.pop_back();
-            if (root) borrows_.pop_back();
+            borrows_.resize(held);
             end_scope();
             return st_;
         };
@@ -1259,7 +1334,10 @@ private:
                 for (Expr* x : e->parts->interpolations) {
                     expr(x, Use::view);
                     Local* root = place_root(x);
-                    if (root && !copyable(x->type)) borrows_.push_back({root, nullptr, x->span, x, field_path(x), true});
+                    if (root && !copyable(x->type)) {
+                        borrows_.push_back({root, nullptr, x->span, x, field_path(x), true});
+                        borrows_.back().looked = through_unwrap(x);
+                    }
                 }
                 borrows_.resize(held);
                 if (!e->parts->interpolations.empty()) rvalue(e, u);
@@ -1336,6 +1414,10 @@ private:
                             kept_whole_.insert(l);
                         }
                         if (!scan_) use(e, l);
+                        if (std::find(e->item->changes.begin(), e->item->changes.end(), l) != e->item->changes.end()) {
+                            if (scan_) touched_.insert(l);
+                            else closure_changes(e, l);
+                        }
                         borrows_.push_back({l, nullptr, e->span, nullptr, {}, false, false, true});
                     }
                 }
@@ -1432,7 +1514,7 @@ private:
         use(e, l, w.path);
         if (u == Use::change) {
             e->changes = true;
-            check_change(l, e->span);
+            check_change(l, e, w.path);
         }
         if (keep || u == Use::change) changed(l);
         if (!keep) return;
@@ -1469,14 +1551,13 @@ private:
                 argument_views(e, b);
                 return;
             }
-            std::string over = b->by || b->path.empty() ? r : place_text(b->over);
-            if (b->shown) {
-                error(e->span, "can't move " + q(place_text(e)) + shown_after(b));
+            if (!b->by) {
+                std::string over = b->path.empty() ? r : place_text(b->over);
+                error(e->span, "can't move " + q(place_text(e)) + still_read(b, over == place_text(e) ? "it" : q(over)));
                 return;
             }
-            error(e->span, "can't move " + q(place_text(e)) + " while " +
-                               (b->by ? name_of(b->by) + (b->arena ? " holds memory from " + q(place_text(b->over)) : " is a view into " + q(r))
-                                      : "a `for` loop goes over " + (over == place_text(e) ? std::string("it") : q(over))));
+            error(e->span, "can't move " + q(place_text(e)) + " while " + name_of(b->by) +
+                               (b->arena ? " holds memory from " + q(place_text(b->over)) : " is a view into " + q(r)));
         } else {
             // A field of a local that owns its value moves out, and is zeroed.
             st_.parts.push_back({id(l), w.path, false, e->span});
@@ -1550,20 +1631,33 @@ private:
             case CallKind::some:
                 for (const Arg& a : e->args) expr(a.value, Use::consume);
                 break;
-            case CallKind::context:
+            case CallKind::context: {
                 // The call's result, then the text, each moved into the `Error` (CLX-95). The text is
-                // worked out only if the call fails, so a place is only read, and copied then.
+                // worked out only if the call fails, so a place is only read, and copied then, and
+                // what the rest of it moves is still there if it doesn't.
                 expr(e->callee->lhs, Use::consume);
+                State before = st_;
                 for (const Arg& a : e->args) {
                     ExprKind k = a.value->kind;
                     bool place = k == ExprKind::name || k == ExprKind::field || k == ExprKind::index || k == ExprKind::self;
                     expr(a.value, place ? Use::view : Use::consume);
                 }
+                st_ = join(before, st_);
                 break;
+            }
             case CallKind::builtin_method: builtin_method(e); break;
             // CLX-717: `addr_of` takes its place's address where it is, and `addr_of(mut x)` may
             // change it through the pointer, as `as_mut_ptr` does.
             case CallKind::builtin:
+                if (e->builtin == Builtin::assert_ && e->args.size() == 2) {
+                    // The message is worked out only when it fails, and then the program ends, so
+                    // what comes after has everything the message moves.
+                    expr(e->args[0].value, Use::view);
+                    State before = st_;
+                    expr(e->args[1].value, Use::view);
+                    st_ = before;
+                    break;
+                }
                 for (const Arg& a : e->args) {
                     bool pointed = e->builtin == Builtin::addr_of && a.is_mut;
                     expr(a.value, pointed ? Use::change : Use::view);
@@ -1841,12 +1935,31 @@ private:
         State out = dead_state();
         for (MatchArm& a : e->parts->arms) {
             st_ = start;
-            scopes_.emplace_back();
             a.consumes = a.consumes && (whole || hidden);
-            if (a.consumes) take(whole ? root : hidden, v);
+            Local* taken = !a.consumes ? nullptr : whole ? root : hidden;
+            if (taken) take(taken, v);
+            if (a.guard) {
+                // The names only look at the value until the guard is true, since the arms after this
+                // one look at it when it isn't. What the guard moved or changed stays so for them.
+                scopes_.emplace_back();
+                bind(a.pattern, false, taken ? nullptr : root, place_text(v), by_mut ? ViewOf::mut_part : ViewOf::part, v);
+                bool looks = root && !copyable(v->type);
+                if (looks) {
+                    borrows_.push_back({root, nullptr, v->span, v, field_path(v)});
+                    borrows_.back().looked = borrows_.back().guard = true;
+                }
+                condition(a.guard);
+                if (looks) borrows_.pop_back();
+                unborrow_scope();
+                end_scope();
+                State then = st_;
+                if (taken) set(taken, live);
+                start = join(start, st_);
+                st_ = then;
+            }
+            scopes_.emplace_back();
             bind(a.pattern, a.consumes, a.consumes || !root ? nullptr : root, place_text(v),
                  by_mut ? ViewOf::mut_part : ViewOf::part, v);
-            if (a.guard) condition(a.guard);
             expr(a.body, bu);
             a.drops = drops_from(scopes_.size() - 1);
             unborrow_scope();

@@ -1,0 +1,230 @@
+// A generic `@handle` struct's `drop` runs once for each value, whatever types it was made with:
+// at the end of its scope, where it moved to, on an early return, on an error, in a list, in a field
+// and inside another one of its own kind. Each set of types has its own copy of the function.
+
+extern "C" {
+    fn malloc(n: usize) -> *u8
+    fn free(p: *u8)
+}
+
+@handle
+struct Own<T: Display> {
+    at: *u8
+    value: T
+}
+
+impl<T: Display> Own<T> {
+    fn make(value: own T) -> Own<T> {
+        return unsafe { Own { at: malloc(16), value: value } }
+    }
+}
+
+// The parameter can have another name here.
+impl<U: Display> Own<U> {
+    fn drop(mut self) {
+        println("free {self.value}")
+        unsafe { free(self.at) }
+    }
+}
+
+impl<T: Display> Display for Own<T> {
+    fn show(self) {
+        print("<{self.value}>")
+    }
+}
+
+// Two types and a length.
+@handle
+struct Pair<K: Display, V, const N: usize> {
+    id: K
+    items: [V; N]
+}
+
+impl<A: Display, B, const M: usize> Pair<A, B, M> {
+    fn drop(mut self) {
+        println("pair {self.id} of {self.items.len()}")
+    }
+}
+
+struct Holder {
+    first: Own<i32>
+    second: Own<String>
+}
+
+enum Slot {
+    nothing
+    full(Own<bool>)
+}
+
+fn name(s: Slot) -> str {
+    match s {
+        nothing => return "nothing"
+        full(_) => return "full"
+    }
+}
+
+// Only its `drop` makes an `Own<u16>`, and that only for the types it has here, so nothing else
+// asks for that one's `drop`.
+@handle
+struct Outer<T: Display> {
+    value: T
+}
+
+impl<T: Display> Outer<T> {
+    fn drop(mut self) {
+        let inner = Own.make(7u16)
+        println("outer {self.value}, inner {inner.value}")
+    }
+}
+
+fn finish<T: Display>(x: own Own<T>) {
+    println("finishing {x}")
+}
+
+fn early(flag: bool) -> i32 {
+    let a = Own.make(10)
+    if flag {
+        return a.value
+    }
+    let b = Own.make(20i64)
+    return a.value + i32.wrap(b.value)
+}
+
+fn fails(n: i32) -> i32 ! String {
+    if n < 0 {
+        fail "negative"
+    }
+    return n
+}
+
+fn tries(n: i32) -> i32 ! String {
+    let a = Own.make(1.5)
+    let got = try fails(n)
+    println("got {got} with {a.value}")
+    return got
+}
+
+fn pick(flag: bool) -> Own<f64> {
+    let a = Own.make(2.5)
+    let b = Own.make(3.5)
+    if flag {
+        return a
+    }
+    return b
+}
+
+fn main() {
+    {
+        let p = Own.make(String("text"))
+        println("{p}")
+    }
+    // out: <text>
+    // out: free text
+
+    var q = Own.make(5)
+    q = Own.make(6)
+    // out: free 5
+    finish(q)
+    // out: finishing <6>
+    // out: free 6
+
+    _ = early(true)
+    // out: free 10
+    _ = early(false)
+    // out: free 20
+    // out: free 10
+
+    match tries(1) {
+        ok(v) => println("ok {v}")
+        err(e) => println("err {e}")
+    }
+    // out: got 1 with 1.5
+    // out: free 1.5
+    // out: ok 1
+    match tries(-1) {
+        ok(v) => println("ok {v}")
+        err(e) => println("err {e}")
+    }
+    // out: free 1.5
+    // out: err negative
+
+    println("{pick(true).value}")
+    // out: free 3.5
+    // out: 2.5
+    // out: free 2.5
+
+    var list: List<Own<i32>> = []
+    for i in 0..3 {
+        list.push(Own.make(i))
+    }
+    _ = list.pop()
+    // out: free 2
+    list.clear()
+    // out: free 0
+    // out: free 1
+    println("cleared")
+    // out: cleared
+
+    {
+        let h = Holder { first: Own.make(1), second: Own.make(String("s")) }
+        println("holding {h.first} {h.second}")
+    }
+    // out: holding <1> <s>
+    // out: free 1
+    // out: free s
+
+    {
+        let s = Slot.full(Own.make(true))
+        let e = Slot.nothing
+        println("{name(s)} {name(e)}")
+    }
+    // out: full nothing
+    // out: free true
+
+    // One inside another: the outer one's own first, then what its fields hold.
+    {
+        let n = Own.make(Own.make(Own.make(1)))
+        println("{n}")
+    }
+    // out: <<<1>>>
+    // out: free <<1>>
+    // out: free <1>
+    // out: free 1
+
+    {
+        let p = Pair { id: String("x"), items: [Own.make(1), Own.make(2)] }
+        println("{p.items[1]}")
+    }
+    // out: <2>
+    // out: pair x of 2
+    // out: free 1
+    // out: free 2
+
+    {
+        let o = Outer { value: 'c' }
+        println("made {o.value}")
+    }
+    // out: made c
+    // out: outer c, inner 7
+    // out: free 7
+
+    {
+        let b = Box(Own.make(1i8))
+        println("{b.value}")
+        var m: Map<String, Own<u32>> = Map()
+        m.insert(String("a"), Own.make(1u32))
+        m[String("a")] = Own.make(2u32)
+        println("{m.len()}")
+    }
+    // out: <1>
+    // out: free 1
+    // out: 1
+    // out: free 2
+    // out: free 1
+
+    // Nothing to give back: every field is zero.
+    var bytes = List<u8>()
+    let zero = unsafe { Own { at: bytes.as_mut_ptr(), value: 0 } }
+    println("{zero}")
+    // out: <0>
+}

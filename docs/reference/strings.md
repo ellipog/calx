@@ -206,7 +206,7 @@ fn main() {
 }
 ```
 
-- In such a loop, each part is a view of the text, so the text can't change while the loop goes over it, as with a list, and a part can't be moved out of the loop: `kept.push(cell)` is an error. Keep a copy, `cell.copy()`, or anything made from it, such as `cell.trim()` or `"{cell}"`.
+- In such a loop, each part is a view of the text, so neither the text nor what `split` looks for can change while the loop goes over it, as with a list, and a part can't be moved out of the loop: `kept.push(cell)` is an error. Keep a copy, `cell.copy()`, or anything made from it, such as `cell.trim()` or `"{cell}"`.
 
 ## Changing the case
 

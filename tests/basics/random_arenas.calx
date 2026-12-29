@@ -1,0 +1,266 @@
+// Programs written at random put a reset of an arena, another in its place, a function that resets it, or a
+// move of it or of the struct it's in, anywhere among the lists made from it, in blocks and loops. Those that
+// come while a list from that arena is in scope are refused, each at its line, saying which list holds it, and
+// nothing else is; a program without them runs, and its lists hold what they were given. A list in scope
+// counts even if it isn't used again.
+// CALX_TEST_INPUTS makes it more programs, and CALX_TEST_SEED others.
+// mode: once
+import std.check.{Source, check}
+import std.env.{variable}
+import std.fs.{remove_dir_all, temp_dir, write_text}
+import std.process.{Command}
+
+/// Where an arena is: a variable, or a field of one.
+const PLACES: [str; 3] = ["a", "b", "r.scratch"]
+
+enum Wrong {
+    Nothing
+    Changed
+    Moved
+}
+
+struct Writer {
+    s: Source
+    /// The lists in scope: their arena, and what they hold.
+    lists: List<(usize, List<i64>)>
+    names: List<usize>
+    made: usize
+    text: String
+    out: String
+    left: usize
+    wrong: Wrong
+}
+
+struct Program {
+    text: String
+    out: String
+}
+
+impl Display for Program {
+    fn show(self) {
+        println(self.text)
+    }
+}
+
+impl Writer {
+    fn line(mut self, depth: usize, text: String) {
+        for _ in 0..depth {
+            self.text.push_str("    ")
+        }
+        self.text.push_str("{text}\n")
+    }
+
+    /// The first list in scope that holds memory from arena `a`.
+    fn holder(self, a: usize) -> usize? {
+        for i in 0..self.lists.len() {
+            if self.lists[i].0 == a {
+                return some(self.names[i])
+            }
+        }
+        return none
+    }
+
+    fn change(mut self, depth: usize) {
+        let a = self.s.pick(3)
+        let at = PLACES[a]
+        let how = self.s.pick(5)
+        let whole = a == 2 and how == 3
+        let from = if whole { "`r.scratch`" } else { "it" }
+        if let x = self.holder(a) {
+            if self.wrong == Wrong.Moved {
+                // Moves are only looked at in a program with nothing else wrong, so it leaves right after.
+                self.line(depth, String("if r.n == 99 \{"))
+                self.line(depth + 1, "println(\"\{keep({at})\}\")    // WRONG can't move `{at}` while `x{x}` holds memory from {if a == 2 { "`r.scratch`" } else { "it" }}")
+                self.line(depth + 1, String("return"))
+                self.line(depth, String("\}"))
+            }
+            if self.wrong != Wrong.Changed {
+                return
+            }
+        }
+        let text = match how {
+            0 => "{at}.reset()",
+            1 => "{at} = Arena({self.s.pick(3) * 40})",
+            2 => "wipe(mut {at})",
+            3 => if whole { String("ticks(mut r)") } else { "wipe(mut {at})" },
+            _ => "{at} = Arena(24)",
+        }
+        if let x = self.holder(a) {
+            self.line(depth, "{text}    // WRONG `{if whole { "r" } else { at }}` can't be changed while `x{x}` holds memory from {from}")
+            return
+        }
+        if how == 4 {
+            self.line(depth, "println(\"\{keep({at})\}\")")
+            self.out.push_str("true\n")
+        }
+        self.line(depth, text)
+    }
+
+    fn block(mut self, depth: usize) {
+        let outer = self.lists.len()
+        for _ in 0..1 + self.s.pick(6) {
+            if self.left == 0 {
+                break
+            }
+            self.left -= 1
+            let what = self.s.pick(6)
+            if what == 0 {
+                let a = self.s.pick(3)
+                let n = self.s.pick(30)
+                let id = self.made
+                self.made += 1
+                self.line(depth, "var x{id} = {PLACES[a]}.list<i64>()")
+                self.line(depth, "fill(mut x{id}, {n}, {id})")
+                var held: List<i64> = []
+                for i in 0..n {
+                    held.push(i64.wrap(i * 7 + id))
+                }
+                self.lists.push((a, held))
+                self.names.push(id)
+            } else if what <= 2 {
+                self.change(depth)
+            } else if what == 3 and depth < 5 {
+                self.line(depth, String("if a.used() < 1000000 \{"))
+                self.block(depth + 1)
+                self.line(depth, String("\}"))
+            } else if not self.lists.is_empty() {
+                let i = self.s.pick(self.lists.len())
+                let id = self.names[i]
+                self.lists[i].1.push(i64.wrap(id))
+                self.line(depth, "x{id}.push({id})")
+                self.line(depth, "show(x{id})")
+                self.shown(i)
+            } else {
+                self.line(depth, String("r.n += 1"))
+            }
+        }
+        // Each is looked at where its block ends, after anything made since.
+        while self.lists.len() > outer {
+            let last = self.lists.len() - 1
+            let id = self.names[last]
+            self.line(depth, "show(x{id})")
+            self.shown(last)
+            _ = self.lists.pop()
+            _ = self.names.pop()
+        }
+    }
+
+    fn shown(mut self, i: usize) {
+        var sum: i64 = 0
+        for x in self.lists[i].1 {
+            sum = sum * 31 + x
+        }
+        let n = self.lists[i].1.len()
+        self.out.push_str("{n} {sum}\n")
+    }
+}
+
+const HEAD: str = #"
+pub struct Region {
+    n: i32
+    scratch: Arena
+}
+
+pub fn wipe(a: mut Arena) {
+    a.reset()
+}
+
+pub fn keep(a: own Arena) -> bool {
+    return a.used() < 1000000
+}
+
+pub fn ticks(r: mut Region) {
+    r.scratch.reset()
+    r.n += 1
+}
+
+pub fn fill(xs: mut ArenaList<i64>, n: usize, from: i64) {
+    for i in 0..n {
+        xs.push(i64.wrap(i) * 7 + from)
+    }
+}
+
+pub fn show(xs: ArenaList<i64>) {
+    var sum: i64 = 0
+    for x in xs {
+        sum = sum * 31 + x
+    }
+    println("{xs.len()} {sum}")
+}
+"#
+
+fn program(s: mut Source, wrong: Wrong) -> Program {
+    var w = Writer { s: s.copy(), lists: [], names: [], made: 0, text: String(HEAD), out: String(), left: 0, wrong: wrong }
+    let fns = 1 + w.s.pick(8)
+    for i in 0..fns {
+        w.left = 30
+        w.text.push_str("\nfn f{i}() \{\n    var a = Arena()\n    var b = Arena(64)\n    var r = Region \{ n: 0, scratch: Arena(16) \}\n    if a.used() == 0 \{\n")
+        w.block(2)
+        // So that each is changed and used.
+        w.text.push_str("    \}\n    a.reset()\n    b.reset()\n    ticks(mut r)\n    println(\"\{a.used()\} \{b.used()\} \{r.n > 0\}\")\n\}\n")
+        w.out.push_str("0 0 true\n")
+    }
+    w.text.push_str("\nfn main() \{\n")
+    for i in 0..fns {
+        w.text.push_str("    f{i}()\n")
+    }
+    w.text.push_str("\}\n")
+    s = w.s
+    return Program { text: w.text, out: w.out }
+}
+
+fn right_one(s: mut Source) -> Program {
+    return program(mut s, Wrong.Nothing)
+}
+
+fn changed(s: mut Source) -> Program {
+    return program(mut s, Wrong.Changed)
+}
+
+fn moved(s: mut Source) -> Program {
+    return program(mut s, Wrong.Moved)
+}
+
+/// What calx says of `p`, given `words`, in one text.
+fn said(p: Program, words: List<String>) -> String {
+    let dir = temp_dir()!
+    write_text("{dir}/p.calx", p.text)!
+    let out = Command.new(variable("CALX") ?? String("calx")).args(words).arg("{dir}/p.calx").output()!
+    remove_dir_all(dir)!
+    return "{out.text()}{out.error_text()}{if out.status.success() { String() } else { "[{out.status}]\n" }}".replace("\r", "")
+}
+
+fn runs(p: Program) {
+    for mode in ["--debug", "--release"] {
+        let words: List<String> = if mode == "--debug" { ["run"] } else { ["run", String(mode)] }
+        let got = said(p, words)
+        assert(got == p.out, "{mode}: expected\n{p.out}and got\n{got}")
+    }
+}
+
+fn refused(p: Program) {
+    let got = said(p, ["check"])
+    var wrong = String()
+    var count = 0
+    for (i, line) in p.text.lines().enumerate() {
+        let here = got.lines().filter(|l| l.contains(".calx:{i + 1}:") and l.contains(" error: "))
+        if let (_, what) = line.split_once("// WRONG ") {
+            count += 1
+            if here.len() != 1 or not here[0].contains(what) {
+                wrong.push_str("line {i + 1}: {line.trim()}: {here}\n")
+            }
+        } else if not here.is_empty() {
+            wrong.push_str("line {i + 1}: {line.trim()}: {here}\n")
+        }
+    }
+    assert(wrong.is_empty(), "{wrong}{got}")
+    assert(count > 0 or got.is_empty(), got)
+}
+
+fn main() {
+    check(right_one, runs, inputs: 6)
+    println("run")    // out: run
+    check(changed, refused, inputs: 15)
+    check(moved, refused, inputs: 15)
+    println("refused")    // out: refused
+}

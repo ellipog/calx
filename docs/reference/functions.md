@@ -219,6 +219,36 @@ fn main() {
 }
 ```
 
+For an assignment into a list, Calx evaluates the index once, before the right-hand side. It stores through the list as it stands when that side finishes. A call on the right can grow the list and move its elements without leaving the store pointing at the old memory.
+
+```calx
+struct Node {
+    value: i32
+    next: usize
+}
+
+struct Graph {
+    nodes: List<Node>
+}
+
+impl Graph {
+    fn add(mut self, value: i32) -> usize {
+        self.nodes.push(Node { value: value, next: 0 })
+        return self.nodes.len() - 1
+    }
+}
+
+fn main() {
+    var g = Graph { nodes: [] }
+    let first = g.add(1)
+    g.nodes[first].next = g.add(2)
+    println("{g.nodes[g.nodes[first].next].value}")
+    // out: 2
+}
+```
+
+A loop evaluates its inputs once, from left to right. In `for p in s.split(sep())`, the loop reads `s` after `sep` returns.
+
 ## Functions as values
 
 A function's name without a call is the function as a value (D122). Its type is written as the function is declared, without the names: `fn(i32) -> i32`, `fn(mut List<i32>, own String)`, `fn(str) -> u32 ! ParseError`. The modes are part of the type, so a `fn(mut List<i32>)` and a `fn(List<i32>)` are different types.

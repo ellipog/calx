@@ -705,7 +705,6 @@ fn main() {
 - Only a `@handle` struct has one, since a value that could be copied would be dropped once for each copy. It's never called by hand: to end a value early, pass it to a function that takes it with `own`.
 - A value moved away isn't dropped where it was, and one whose fields are all zero, such as one that never got a handle, isn't dropped at all.
 - A pattern can't take a struct with a `drop` apart, since `drop` runs on the whole value. Read its fields instead.
-- A generic struct can't have one yet.
 
 ## In C
 

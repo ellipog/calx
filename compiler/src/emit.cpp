@@ -13,6 +13,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -3295,13 +3296,13 @@ private:
             case BMethod::push: return head + el + " " + v + " = " + value(e->args[0].value, et) + "; " + l + "_push(" + p + ", " + v + "); })";
             case BMethod::pop: {
                 std::string o = ctype(e->type);
-                return head + o + " " + r + " = {0}; " + (is_niche_opt(e->type) ? "(void)" : r + ".has = ") +
+                return head + o + " " + r + " = " + zeros(e->type) + "; " + (is_niche_opt(e->type) ? "(void)" : r + ".has = ") +
                        l + "_pop(" + p + ", &" + r + ".v); " + r + "; })";
             }
             case BMethod::peek: {
                 std::string o = ctype(e->type);
                 return "({ const " + l + "* " + p + " = " + address(recv) + "; " + p + "->len ? " +
-                       opt_some_init(e->type, o, p + "->ptr[0]") + " : (" + o + "){0}; })";
+                       opt_some_init(e->type, o, p + "->ptr[0]") + " : (" + o + ")" + zeros(e->type) + "; })";
             }
             case BMethod::remove: {
                 // Java's `remove(o)`: the first equal one along the array.
@@ -3348,17 +3349,17 @@ private:
             case BMethod::capacity: return "(" + expr(recv) + ").cap";
             case BMethod::insert: return head + el + " " + v + " = " + value(e->args[0].value, et) + "; " + m + "_insert(" + p + ", " + v + "); })";
             case BMethod::remove:
-                return head + "cx_handle " + v + " = " + arg(0) + "; " + o + " " + r + " = {0}; " +
+                return head + "cx_handle " + v + " = " + arg(0) + "; " + o + " " + r + " = " + zeros(e->type) + "; " +
                        (is_niche_opt(e->type) ? "(void)" : r + ".has = ") + m + "_take(" + p + ", " + v + ", &" + r + ".v); " + r + "; })";
             case BMethod::contains: return view + "cx_handle " + v + " = " + arg(0) + "; " + m + "_find(" + p + ", " + v + ") != 0; })";
             case BMethod::get:
                 return view + "cx_handle " + v + " = " + arg(0) + "; const " + el + "* " + f + " = " + m + "_find(" + p + ", " + v + "); " + o +
-                       " " + r + " = {0}; if (" + f + ") { " + r + ".v = *" + f + "; " + opt_mark_has(e->type, r) + "} " + r + "; })";
+                       " " + r + " = " + zeros(e->type) + "; if (" + f + ") { " + r + ".v = *" + f + "; " + opt_mark_has(e->type, r) + "} " + r + "; })";
             case BMethod::clear: return head + m + "_clear(" + p + "); })";
             case BMethod::reserve: return head + "cx_usize " + v + " = " + arg(0) + "; " + m + "_reserve(" + p + ", " + v + "); })";
             case BMethod::handles:
                 // A list just big enough.
-                return view + o + " " + r + " = {0}; if (" + p + "->count) { " + r + ".ptr = (cx_handle*)cx_alloc(" + p +
+                return view + o + " " + r + " = " + zeros(e->type) + "; if (" + p + "->count) { " + r + ".ptr = (cx_handle*)cx_alloc(" + p +
                        "->count * sizeof(cx_handle)); " + r + ".len = " + r + ".cap = " + p + "->count; " + m + "_handles(" + p + ", " + r +
                        ".ptr); } " + r + "; })";
             default: return "0";
@@ -3445,29 +3446,29 @@ private:
             case BMethod::contains: return view + look(e->args[0].value) + tc + "_has(" + p + ", " + key + "); })";
             case BMethod::get:
                 return view + look(e->args[0].value) + "const " + ctype(t->elem) + "* " + r + " = " + tc + "_at(" + p + ", " + key + "); " + r +
-                       " ? " + opt_some_init(e->type, o, "*" + r) + " : (" + o + "){0}; })";
+                       " ? " + opt_some_init(e->type, o, "*" + r) + " : (" + o + ")" + zeros(e->type) + "; })";
             case BMethod::remove:
                 if (!map) return head + look(e->args[0].value) + "(void)" + tc + "_del(" + p + ", " + key + "); })";
-                return head + look(e->args[0].value) + o + " " + r + " = {0}; " + (is_niche_opt(e->type) ? "(void)" : r + ".has = ") +
+                return head + look(e->args[0].value) + o + " " + r + " = " + zeros(e->type) + "; " + (is_niche_opt(e->type) ? "(void)" : r + ".has = ") +
                        tc + "_del(" + p + ", " + key + ", &" + r + ".v); " + r + "; })";
             case BMethod::clear: return tc + "_clear(" + address(recv) + ")";
             case BMethod::first:
-                return view + o + " " + r + " = {0}; if (" + p + "->root) { " + r + ".v = ((const " + lf + "*)" + p + "->first)->k[0]; " +
+                return view + o + " " + r + " = " + zeros(e->type) + "; if (" + p + "->root) { " + r + ".v = ((const " + lf + "*)" + p + "->first)->k[0]; " +
                        opt_mark_has(e->type, r) + "} " + r + "; })";
             case BMethod::last: {
                 std::string l = tmp();
-                return view + o + " " + r + " = {0}; if (" + p + "->root) { const " + lf + "* " + l + " = (const " + lf + "*)" + p +
+                return view + o + " " + r + " = " + zeros(e->type) + "; if (" + p + "->root) { const " + lf + "* " + l + " = (const " + lf + "*)" + p +
                        "->last; " + r + ".v = " + l + "->k[" + l + "->n - 1]; " + opt_mark_has(e->type, r) + "} " + r + "; })";
             }
             case BMethod::pop_first: case BMethod::pop_last: {
                 std::string last = e->bmethod == BMethod::pop_last ? "1" : "0";
-                return head + o + " " + r + " = {0}; " + (is_niche_opt(e->type) ? "(void)" : r + ".has = ") + tc + "_pop(" + p + ", " + last + ", " +
+                return head + o + " " + r + " = " + zeros(e->type) + "; " + (is_niche_opt(e->type) ? "(void)" : r + ".has = ") + tc + "_pop(" + p + ", " + last + ", " +
                        (map ? "&" + r + ".v.f0, &" + r + ".v.f1" : "&" + r + ".v") + "); " + r + "; })";
             }
             case BMethod::ceiling: case BMethod::higher: case BMethod::floor: case BMethod::lower: {
                 const char* how = e->bmethod == BMethod::ceiling ? "0" : e->bmethod == BMethod::higher ? "1" : e->bmethod == BMethod::floor ? "2" : "3";
                 return view + look(e->args[0].value) + "const " + ctype(k) + "* " + r + " = " + tc + "_near(" + p + ", " + key + ", " + how +
-                       "); " + r + " ? " + opt_some_init(e->type, o, "*" + r) + " : (" + o + "){0}; })";
+                       "); " + r + " ? " + opt_some_init(e->type, o, "*" + r) + " : (" + o + ")" + zeros(e->type) + "; })";
             }
             default: return "0";
         }
@@ -3944,7 +3945,7 @@ $dropall    cx_jt_clear(&m->t);
             case BMethod::contains: return view + found(e->args[0].value) + i + " >= 0; })";
             case BMethod::get: {
                 std::string o = ctype(e->type);
-                return view + found(e->args[0].value) + i + " < 0 ? (" + o + "){0} : " + opt_some_init(e->type, o, slot + ".f1") + "; })";
+                return view + found(e->args[0].value) + i + " < 0 ? (" + o + ")" + zeros(e->type) + " : " + opt_some_init(e->type, o, slot + ".f1") + "; })";
             }
             case BMethod::remove: {
                 std::string s = InOrder() << head << look(e->args[0].value) << "cx_i32 " << i << " = " << table_fn("take", t) << "(" << p << ", " << key << ", " <<
@@ -3952,7 +3953,7 @@ $dropall    cx_jt_clear(&m->t);
                 std::string drop_key = is_copy(k) ? std::string() : drop_fn(k) + "(&" + slot_key(t, slot) + "); ";
                 if (!map) return s + "if (" + i + " >= 0) { " + drop_key + release + "} })";
                 std::string o = ctype(e->type), r = tmp();
-                return s + o + " " + r + " = {0}; if (" + i + " >= 0) { " + r + ".v = " + slot + ".f1; " + opt_mark_has(e->type, r) + drop_key +
+                return s + o + " " + r + " = " + zeros(e->type) + "; if (" + i + " >= 0) { " + r + ".v = " + slot + ".f1; " + opt_mark_has(e->type, r) + drop_key +
                        release + "} " + r + "; })";
             }
             case BMethod::clear: return table_fn("clear", t) + "(" + address(recv) + ")";
@@ -4392,7 +4393,7 @@ $dropall    m->len = 0;
             case BMethod::contains: return view + found(e->args[0].value) + i + " >= 0; })";
             case BMethod::get: {
                 std::string o = ctype(e->type);
-                return view + found(e->args[0].value) + i + " < 0 ? (" + o + "){0} : " +
+                return view + found(e->args[0].value) + i + " < 0 ? (" + o + ")" + zeros(e->type) + " : " +
                        opt_some_init(e->type, o, p + "->slots[" + i + "].f1") + "; })";
             }
             case BMethod::remove: {
@@ -4403,7 +4404,7 @@ $dropall    m->len = 0;
                 std::string drop_key = is_copy(k) ? std::string() : drop_fn(k) + "(&" + slot_key(t, sl) + "); ";
                 if (!map) return s + "if (" + i + ") { " + drop_key + "} })";
                 std::string o = ctype(e->type), r = tmp();
-                return s + o + " " + r + " = {0}; if (" + i + ") { " + r + ".v = " + sl + ".f1; " + opt_mark_has(e->type, r) + drop_key + "} " +
+                return s + o + " " + r + " = " + zeros(e->type) + "; if (" + i + ") { " + r + ".v = " + sl + ".f1; " + opt_mark_has(e->type, r) + drop_key + "} " +
                        r + "; })";
             }
             case BMethod::clear: return table_fn("clear", t) + "(" + address(recv) + ")";
@@ -4415,7 +4416,7 @@ $dropall    m->len = 0;
                 // The order the loop went over the keys in, as their places in a loop over the table.
                 Type* mt = e->args[0].value->type;
                 std::string v = tmp(), r = tmp();
-                return head + ctype(mt) + " " + v + " = " + value(e->args[0].value, mt) + "; " + ctype(e->type) + " " + r + " = {0}; " +
+                return head + ctype(mt) + " " + v + " = " + value(e->args[0].value, mt) + "; " + ctype(e->type) + " " + r + " = " + zeros(e->type) + "; " +
                        r + ".ptr = " + table_fn("rmark", t) + "(" + p + ", " + v + ".ptr, " + v + ".len, " + location(e->span) + "); " + r +
                        ".len = " + r + ".cap = " + v + ".len; " + r + "; })";
             }
@@ -4469,7 +4470,7 @@ $dropall    m->len = 0;
             case BMethod::contains: return view + found(e->args[0].value) + i + " != CX_NOT_FOUND; })";
             case BMethod::get: {
                 std::string o = ctype(e->type);
-                return view + found(e->args[0].value) + i + " == CX_NOT_FOUND ? (" + o + "){0} : " +
+                return view + found(e->args[0].value) + i + " == CX_NOT_FOUND ? (" + o + ")" + zeros(e->type) + " : " +
                        opt_some_init(e->type, o, slot + ".f1") + "; })";
             }
             case BMethod::remove: {
@@ -4479,7 +4480,7 @@ $dropall    m->len = 0;
                                                     : drop_fn(k) + "(&" + slot_key(t, slot) + "); ";
                 if (!map) return s + "if (" + i + " != CX_NOT_FOUND) { " + drop_key + erase + "} })";
                 std::string o = ctype(e->type), r = tmp();
-                return s + o + " " + r + " = {0}; if (" + i + " != CX_NOT_FOUND) { " + r + ".v = " + slot + ".f1; " +
+                return s + o + " " + r + " = " + zeros(e->type) + "; if (" + i + " != CX_NOT_FOUND) { " + r + ".v = " + slot + ".f1; " +
                        opt_mark_has(e->type, r) + drop_key + erase + "} " + r + "; })";
             }
             case BMethod::clear: return table_fn("clear", t) + "(" + address(recv) + ")";
@@ -4491,7 +4492,7 @@ $dropall    m->len = 0;
                 std::string o = ctype(e->type), at = tmp();
                 return view + "cx_u32 " + at + " = cx_lk_end(" + p + "->ctrl, " + p + "->mask, " +
                        (e->bmethod == BMethod::first ? "1" : "0") + "); " + at + " ? " +
-                       opt_some_init(e->type, o, key_value(t, slot_key(t, own_slot(t, p + "->", at + " - 1")))) + " : (" + o + "){0}; })";
+                       opt_some_init(e->type, o, key_value(t, slot_key(t, own_slot(t, p + "->", at + " - 1")))) + " : (" + o + ")" + zeros(e->type) + "; })";
             }
             case BMethod::pop_first: case BMethod::pop_last: {
                 // A String key comes out as a string of its own (CLX-316).
@@ -4499,7 +4500,7 @@ $dropall    m->len = 0;
                 std::string taken = !skey(t) ? slot
                                     : map    ? "(" + ctype(t->entry) + "){ .f0 = cx_skey_take(&" + slot + ".f0), .f1 = " + slot + ".f1 }"
                                              : "cx_skey_take(&" + slot + ")";
-                return head + o + " " + r + " = {0}; cx_usize " + i + " = (cx_usize)cx_lk_end(" + p + "->ctrl, " + p + "->mask, " +
+                return head + o + " " + r + " = " + zeros(e->type) + "; cx_usize " + i + " = (cx_usize)cx_lk_end(" + p + "->ctrl, " + p + "->mask, " +
                        (e->bmethod == BMethod::pop_first ? "1" : "0") + ") - 1; if (" + i + " != CX_NOT_FOUND) { " + r + ".v = " + taken +
                        "; " + opt_mark_has(e->type, r) + erase + "} " + r + "; })";
             }
@@ -5424,6 +5425,15 @@ $dropall    m->len = 0;
         return where + " \"\\000\" " + c_string_literal(name);
     }
 
+    // The parts one after another. What's between braces is worked out in the order it's written, which
+    // the operands of `+` aren't, so the names of the temporaries, and the order they're dropped in, are
+    // the same whatever compiler built this one.
+    static std::string pieces(std::initializer_list<std::string> parts) {
+        std::string s;
+        for (const std::string& p : parts) s += p;
+        return s;
+    }
+
     std::string tmp() { return "cx_t" + std::to_string(++tmp_); }
 
     // Runs `body` with the output redirected, and returns what it wrote.
@@ -5653,7 +5663,7 @@ $dropall    m->len = 0;
             }
             return;
         }
-        line(ctype(f->result_type) + " cx_r = {0};");
+        line(ctype(f->result_type) + " cx_r = " + zeros(f->result_type) + ";");
         line((is_niche_opt(f->result_type) ? "(void)" : "cx_r.has = ") + std::string("cx_global_take(cx_c, &cx_r.v, ") + at + ");");
         line("return cx_r;");
     }
@@ -6131,7 +6141,8 @@ $dropall    m->len = 0;
             decls += "#line " + std::to_string(saved_want_line) + "\n";
         }
         out_.insert(at, decls);
-        for (auto it = f.temps.rbegin(); it != f.temps.rend(); ++it) line(drop_fn(it->second) + "(&" + it->first + ");");
+        for (auto it = f.temps.rbegin(); it != f.temps.rend(); ++it)
+            if (!is_copy(it->second)) line(drop_fn(it->second) + "(&" + it->first + ");");
     }
 
     // A condition, with its own temporaries dropped once it's worked out.
@@ -6144,7 +6155,8 @@ $dropall    m->len = 0;
         std::string s = "({ ", r = tmp();
         for (const auto& [name, t] : f.temps) s += ctype(t) + " " + name + " = " + zero(t) + "; ";
         s += "cx_bool " + r + " = " + c + "; ";
-        for (auto it = f.temps.rbegin(); it != f.temps.rend(); ++it) s += drop_fn(it->second) + "(&" + it->first + "); ";
+        for (auto it = f.temps.rbegin(); it != f.temps.rend(); ++it)
+            if (!is_copy(it->second)) s += drop_fn(it->second) + "(&" + it->first + "); ";
         return s + r + "; })";
     }
 
@@ -6154,7 +6166,7 @@ $dropall    m->len = 0;
         for (Local* l : ls) {
             if (l->stack_parts) {
                 std::string n = local_name(l);
-                if (!l->stack_parts->view_parts)
+                if (!views_parts(l->stack_parts))
                     line("for (cx_usize cx_i = 0; cx_i < " + n + ".len; cx_i++) cx_drop_String(&" + n + ".ptr[cx_i]);");
                 continue;
             }
@@ -6166,7 +6178,8 @@ $dropall    m->len = 0;
     void exit_drops(std::size_t from, const Slice<Local*>& ls) {
         for (std::size_t i = frames_.size(); i-- > from;) {
             const Frame& f = frames_[i];
-            for (auto it = f.temps.rbegin(); it != f.temps.rend(); ++it) line(drop_fn(it->second) + "(&" + it->first + ");");
+            for (auto it = f.temps.rbegin(); it != f.temps.rend(); ++it)
+                if (!is_copy(it->second)) line(drop_fn(it->second) + "(&" + it->first + ");");
         }
         drops(ls);
     }
@@ -7100,9 +7113,22 @@ $dropall    m->len = 0;
             Type* at = it->type;
             bool list = at->kind == TypeKind::list;
             std::string arr = tmp(), i = tmp();
-            // A variable is read in place, since the loop can't change it. Anything else is
-            // evaluated once, into the ownership pass's local when it owns memory.
-            if (s->iter_mut) {
+            // A split's separator, the other list in a zip or either end of a sorted range can
+            // replace the collection. Save its indexes in order, but find it after the arguments.
+            Expr* r = s->range_of;
+            Expr* first = r ? r->lhs : (s->text_sep ? s->text_sep : s->zip_with);
+            Expr* last = r ? r->rhs : nullptr;
+            bool delay = (first || last) && is_place(it) && place_root_local(it) &&
+                         ((first && disturbs(first, it)) || (last && disturbs(last, it)));
+            std::vector<const Expr*> keys;
+            if (delay) {
+                std::vector<Operand> later;
+                if (first) later.push_back({first, first->type});
+                if (last) later.push_back({last, last->type});
+                std::string decls;
+                hold_indexes(it, later, decls, keys);
+                if (!decls.empty()) line(decls);
+            } else if (s->iter_mut) {
                 // `for x in mut xs`: the place, worked out once. Nothing but `x` reaches it in the
                 // body, so its length and memory stay as they are (D116).
                 line(ctype(at) + "* " + arr + " = &" + place(it) + ";");
@@ -7118,16 +7144,54 @@ $dropall    m->len = 0;
                 line(ctype(at) + " " + val + " = " + value(it, at) + ";");
                 line("const " + ctype(at) + "* " + arr + " = &" + val + ";");
             }
+            std::string sep, arr2, lo, hi;
+            if (s->text_sep) {
+                sep = tmp();
+                line("cx_str " + sep + " = " + text_view(s->text_sep) + ";");
+            }
+            if (Expr* z = s->zip_with) {
+                Type* zt = z->type;
+                arr2 = tmp();
+                if (is_place(z) && !effects(z)) {
+                    line("const " + ctype(zt) + "* " + arr2 + " = &" + place(z) + ";");
+                } else {
+                    std::string val = tmp();
+                    line(ctype(zt) + " " + val + " = " + value(z, zt) + ";");
+                    line("const " + ctype(zt) + "* " + arr2 + " = &" + val + ";");
+                }
+            }
+            if (r && r->lhs) {
+                lo = tmp();
+                std::string key;
+                if (str_key(at)) {
+                    key = text_before(r->lhs, r->rhs);
+                } else if (Expr* k = r->lhs; r->rhs && !is_copy(k->type) && can_copy(k->type) && is_place(k) && !k->temp && disturbs(r->rhs, k)) {
+                    // The end can free what the start owns.
+                    std::string decls;
+                    key = kept_copy({k, k->type}, decls);
+                    line(decls);
+                } else {
+                    key = lookup_value(k, at);
+                }
+                line(lookup_ctype(at) + " " + lo + " = " + key + ";");
+            }
+            if (r && r->rhs) {
+                hi = tmp();
+                line(lookup_ctype(at) + " " + hi + " = " + lookup_value(r->rhs, at) + ";");
+            }
+            if (delay) {
+                line("const " + ctype(at) + "* " + arr + " = &" + place(it) + ";");
+                for (const Expr* k : keys) held_indexes_.erase(k);
+            }
             std::string elem_at;
             bool bins = false;  // two loops: a Java table bin by bin, then along each bin, or a table a group at a time
             if (s->text_iter == BMethod::split || s->text_iter == BMethod::lines || s->text_iter == BMethod::split_whitespace) {
                 // Each part is found as the loop goes, a view of the text's bytes: a `str`, or a
                 // `String` with the capacity that says it doesn't own them, so it's never freed and
                 // `copy` copies it. The loop can't change the text, so the views stay good.
-                std::string src = tmp(), pos = tmp(), part = tmp(), sep = tmp(), next;
+                std::string src = tmp(), pos = tmp(), part = tmp(), next;
                 line("cx_str " + src + " = {(const cx_u8*)" + arr + "->ptr, " + arr + "->len};");
                 if (s->text_iter == BMethod::split) {
-                    line("cx_str " + sep + " = " + text_view(s->text_sep) + ";");
                     next = "cx_text_split_next(" + src + ", " + sep + ", &" + pos + ", &" + part + ")";
                 } else {
                     next = std::string(s->text_iter == BMethod::lines ? "cx_text_lines_next(" : "cx_text_words_next(") + src + ", &" + pos +
@@ -7209,13 +7273,10 @@ $dropall    m->len = 0;
             } else if (is_table(at) && at->table == TableKind::sorted) {
                 if (uses_) uses_->add_table(at);
                 // In key order, along the leaves, from where a range starts and until it ends (D112).
-                std::string lf = sorted_leaf(at), l = tmp(), from = tmp(), lo = tmp(), hi = tmp();
-                Expr* r = s->range_of;
+                std::string lf = sorted_leaf(at), l = tmp(), from = tmp();
                 std::string key_at = l + "->k[" + i + "]";
                 elem_at = at->kind == TypeKind::map ? "((" + ctype(at->entry) + "){ .f0 = " + key_at + ", .f1 = " + l + "->v[" + i + "] })" : key_at;
                 if (s->map_values) elem_at = l + "->v[" + i + "]";
-                if (r && r->lhs) line(lookup_ctype(at) + " " + lo + " = " + lookup_value(r->lhs, at) + ";");
-                if (r && r->rhs) line(lookup_ctype(at) + " " + hi + " = " + lookup_value(r->rhs, at) + ";");
                 // As Java's `subMap` throws and Rust's `range` panics.
                 if (r && r->lhs && r->rhs) {
                     line("if (__builtin_expect(" + sorted_less(at, hi, lo) + ", 0)) cx_panic_range(" + location(r->span) + ");");
@@ -7287,18 +7348,9 @@ $dropall    m->len = 0;
                 }
                 line("cx_usize " + n + " = " + (list ? arr + "->len" : std::to_string(at->length)) + ";");
                 if (s->zip_with) {
-                    // The other is read in place too, and the loop stops at the shorter one.
-                    Expr* z = s->zip_with;
-                    Type* zt = z->type;
+                    // The loop stops at the shorter one.
+                    Type* zt = s->zip_with->type;
                     bool zlist = zt->kind == TypeKind::list;
-                    std::string arr2 = tmp();
-                    if (is_place(z) && !effects(z)) {
-                        line("const " + ctype(zt) + "* " + arr2 + " = &" + place(z) + ";");
-                    } else {
-                        std::string val = tmp();
-                        line(ctype(zt) + " " + val + " = " + value(z, zt) + ";");
-                        line("const " + ctype(zt) + "* " + arr2 + " = &" + val + ";");
-                    }
                     std::string n2 = zlist ? arr2 + "->len" : std::to_string(zt->length);
                     line("if (" + n2 + " < " + n + ") " + n + " = " + n2 + ";");
                     elem_at = "((" + ctype(item_t) + "){ .f0 = " + elem_at + ", .f1 = " + arr2 + (zlist ? "->ptr[" : "->v[") + i + "] })";
@@ -7988,7 +8040,7 @@ $dropall    m->len = 0;
     // through, rather than a copy of the whole value (CLX-508).
     std::string pointed_place(Expr* v) {
         std::string p = tmp();
-        line("const " + ctype(v->type) + "* " + p + " = &" + place(v) + ";");
+        line("const " + ctype(v->type) + "* " + p + " = " + address(v) + ";");
         return "(*" + p + ")";
     }
 
@@ -7996,7 +8048,7 @@ $dropall    m->len = 0;
     // come from a table's lookup through a `const` pointer, though the table isn't (CLX-233).
     std::string part_place(Expr* v) {
         std::string p = tmp();
-        line(ctype(v->type) + "* " + p + " = (" + ctype(v->type) + "*)&" + mut_place(v) + ";");
+        line(ctype(v->type) + "* " + p + " = (" + ctype(v->type) + "*)" + mut_address(v) + ";");
         return "(*" + p + ")";
     }
 
@@ -8231,7 +8283,7 @@ $dropall    m->len = 0;
             bool finds = place_has_effects(target);
             if (finds && (effects(s->value) || in_turn({{target, t, Pass::mut_address}, {s->value, t}}, 0)[0])) {
                 std::string p = tmp(), v = tmp();
-                line(InOrder() << "{ " << ctype(t) << "* " << p << " = &" << place(target) << "; " << ctype(t) << " " << v << " = " <<
+                line(InOrder() << "{ " << ctype(t) << "* " << p << " = " << place_address(target) << "; " << ctype(t) << " " << v << " = " <<
                      value(s->value, t) << "; *" << p << " = " << v << "; }");
             } else if (!finds && through_memory(target) && effects(s->value)) {
                 // A box's value: the new value can give the box other memory.
@@ -8245,7 +8297,7 @@ $dropall    m->len = 0;
         // `a op= b`: the place's parts, then its old value, then `b`.
         if (effects(s->value) || place_has_effects(target)) {
             std::string p = tmp(), old = tmp(), v = tmp();
-            line(InOrder() << "{ " << ctype(t) << "* " << p << " = &" << place(target) << "; " << ctype(t) << " " << old << " = *" << p << "; " <<
+            line(InOrder() << "{ " << ctype(t) << "* " << p << " = " << place_address(target) << "; " << ctype(t) << " " << old << " = *" << p << "; " <<
                  ctype(s->value->type) << " " << v << " = " << value(s->value, s->value->type) << "; *" << p << " = " <<
                  operate(s->op, t, s->value->type, old, v, s->value, s->span) << "; }");
         } else {
@@ -8359,11 +8411,34 @@ $dropall    m->len = 0;
         return (e->kind == ExprKind::name || e->kind == ExprKind::self) && e->ref == Ref::local;
     }
 
-    // Whether `e` is a part of a new value that's kept for the statement, as `f()!.name` of one that's only looked at.
-    // It has an address in C as a place has.
-    bool in_temporary(const Expr* e) const {
-        while (e->kind == ExprKind::field || e->kind == ExprKind::index || e->kind == ExprKind::unwrap) e = e->lhs;
-        return e->temp && !frames_.empty();
+    // Whether it's a field, an element or an unwrapped value of a new value kept in a temporary for
+    // the statement, as `find()!.names[0]` is.
+    static bool in_temp(const Expr* e) {
+        while ((e->kind == ExprKind::field || e->kind == ExprKind::index || e->kind == ExprKind::unwrap) && !e->temp) e = e->lhs;
+        return e->temp;
+    }
+
+    // Whether the C of `place(e)` is something C can take the address of.
+    bool has_address(Expr* e) {
+        if (is_place(e) || in_temp(e) || e->ref == Ref::const_) return true;
+        switch (e->kind) {
+            case ExprKind::field: return !is_panic_trace(e) && has_address(e->lhs);
+            // An element of anything but an array is behind a pointer.
+            case ExprKind::index:
+                return (e->lhs->type->kind != TypeKind::array && e->lhs->type->kind != TypeKind::simd) || has_address(e->lhs);
+            case ExprKind::array_lit: return e->parts->repeat ? e->parts->elems[0]->has_bits && e->parts->elems[0]->const_bits == 0 : !effects(e);
+            case ExprKind::string_lit: return e->parts->interpolations.empty();
+            default: return false;
+        }
+    }
+
+    // `v`, the operand `e`, for a C statement that also reads the length or the like of a collection
+    // `e` can change, which C may do first: it's worked out in `decls` then.
+    std::string settled(Expr* e, const std::string& v, std::string& decls) {
+        if (!effects(e)) return v;
+        std::string t = tmp();
+        decls += ctype(e->type) + " " + t + " = " + v + "; ";
+        return t;
     }
 
     // An array constant named as it is, `TABLE` or `Type.TABLE`: a C constant that can be read in
@@ -8583,27 +8658,37 @@ $dropall    m->len = 0;
         return text ? "cx_sv(" + t + ")" : t;
     }
 
-    // Before the place `e` is found, when `x` is worked out after its indexes and before it's used:
-    // the indexes go into variables `decls` declares, which stand for them until `keys` are taken out
-    // of `held_indexes_`, unless none of them has an effect or depends on `x`. `x` can give a list or
-    // a map on the way other memory, so the place is found after it.
-    // With `twice` the place is found twice, so an index that makes a value, as a text key does, is kept too.
     void hold_indexes(Expr* e, Expr* x, std::string& decls, std::vector<const Expr*>& keys, bool twice = false) {
+        Operand op{x, x->type};
+        hold_indexes(e, std::span<const Operand>(&op, 1), decls, keys, twice);
+    }
+
+    // Before the place `e` is found, when more operands follow its indexes and precede its use:
+    // the indexes go into variables `decls` declares, which stand for them until `keys` are taken out
+    // of `held_indexes_`, unless none of them has an effect or depends on a later operand.
+    // Even an argument that leaves the collection alone can replace a key.
+    // With `twice` the place is found twice, so an index that makes a value, as a text key does, is kept too.
+    void hold_indexes(Expr* e, std::span<const Operand> later, std::string& decls, std::vector<const Expr*>& keys,
+                      bool twice = false) {
         bool needed = false;
         std::vector<Expr*> found;
         for (; e->kind != ExprKind::name && e->kind != ExprKind::self; e = e->lhs) {
-            if (e->kind != ExprKind::index || e->box_value || e->rhs->has_bits || is_constant(e->rhs)) continue;
+            if (e->kind != ExprKind::index || e->box_value || e->rhs->has_bits || is_constant(e->rhs) || held_indexes_.count(e->rhs))
+                continue;
             found.push_back(e);
             needed = needed || effects(e->rhs) || (twice && !is_place(e->rhs));
             touches(e->rhs, [&](const Local* l, const Expr* y, Touch) {
-                if (!needed && l && y) needed = disturbs(x, y);
+                if (!needed && l && y) {
+                    needed = std::any_of(later.begin(), later.end(), [&](const Operand& x) { return disturbs(x.e, y); });
+                }
             });
         }
         for (std::size_t i = needed ? found.size() : 0; i-- > 0;) {
             const Type* at = found[i]->lhs->type;
             Expr* k = found[i]->rhs;
             bool text = is_table(at) && str_key(at);
-            std::vector<Operand> ops{{k, k->type, text ? Pass::text : Pass::value}, {x, x->type}};
+            std::vector<Operand> ops{{k, k->type, text ? Pass::text : Pass::value}};
+            ops.insert(ops.end(), later.begin(), later.end());
             for (std::size_t j = 0; j < i; j++) ops.push_back({found[j]->rhs, found[j]->rhs->type});
             std::string t;
             if (changed_later(ops, 0) && can_copy(k->type)) {
@@ -8676,6 +8761,22 @@ $dropall    m->len = 0;
             const Operand& o = ops[i];
             bool in_order = i < last || (i == last && held) || turn[static_cast<std::size_t>(i)];
             bool is_addr = o.pass == Pass::address || o.pass == Pass::mut_address;
+            // A borrowed element has no stable address across a later argument that
+            // can move the collection. Save its keys now, then take the address after
+            // the remaining arguments have run. Copy arguments keep their earlier value.
+            if (is_addr && in_place(o) && through_memory(o.e) && !o.copied && !o.e->parts->to_dyn) {
+                auto j = std::find_if(ops.begin() + i + 1, ops.end(), [&](const Operand& later) {
+                    return later.e->kind != ExprKind::closure && disturbs(later.e, o.e);
+                });
+                if (j != ops.end()) {
+                    std::vector<const Expr*> keys;
+                    hold_indexes(o.e, std::span<const Operand>(ops).subspan(static_cast<std::size_t>(i + 1)), decls, keys);
+                    out.push_back(o.pass == Pass::mut_address ? mut_address(o.e) : place_address(o.e));
+                    for (const Expr* k : keys) held_indexes_.erase(k);
+                    held = true;
+                    continue;
+                }
+            }
             if (is_addr && o.e->parts->to_dyn) {
                 out.push_back(dyn_view(o.e, in_order, o.copied, decls));
                 continue;
@@ -8700,7 +8801,7 @@ $dropall    m->len = 0;
                 // A `str` for a `String` is a new `String` viewing its bytes, kept in a temporary.
                 if ((is_place(o.e) || o.e->temp) && !o.e->str_view && !o.copied) {
                     // A temporary is a place that lasts until the statement ends.
-                    std::string a = "&" + (is_mut ? mut_place(o.e) : place(o.e));
+                    std::string a = is_mut ? mut_address(o.e) : place_address(o.e);
                     if (in_order && (o.e->temp || place_has_effects(o.e))) {
                         std::string t = tmp();
                         decls += (is_mut ? "" : "const ") + ctype(o.want) + "* " + t + " = " + a + "; ";
@@ -8804,6 +8905,11 @@ $dropall    m->len = 0;
         return expr(e);
     }
 
+    static const char* zeros(const Type* t) {
+        while (t->kind == TypeKind::optional) t = t->elem;
+        return starts_empty(t) ? "{}" : "{0}";
+    }
+
     std::string zero(const Type* t) {
         switch (t->kind) {
             case TypeKind::struct_: case TypeKind::array: case TypeKind::str: case TypeKind::optional:
@@ -8811,7 +8917,7 @@ $dropall    m->len = 0;
             case TypeKind::set: case TypeKind::arena: case TypeKind::sender: case TypeKind::receiver: case TypeKind::thread:
             case TypeKind::library: case TypeKind::dyn: case TypeKind::slot_map: case TypeKind::handle:
             case TypeKind::simd:
-                return "(" + ctype(t) + (starts_empty(t) ? "){}" : "){0}");
+                return "(" + ctype(t) + ")" + zeros(t);
             case TypeKind::enum_: return t->has_data ? "(" + ctype(t) + "){0}" : "(" + ctype(t) + ")0";
             default: return "(" + ctype(t) + ")0";
         }
@@ -8854,7 +8960,14 @@ $dropall    m->len = 0;
         if (d == -HUGE_VAL) return f32 ? "(-__builtin_inff())" : "(-__builtin_inf())";
         char buf[64];
         std::snprintf(buf, sizeof buf, "%a", d);
+        // Windows' C library writes `0x1.8000000000000p+0` for what others' write `0x1.8p+0`.
         std::string s = buf;
+        if (std::size_t dot = s.find('.'); dot != std::string::npos) {
+            std::size_t p = s.find('p'), keep = p;
+            while (s[keep - 1] == '0') keep--;
+            if (keep - 1 == dot) keep = dot;
+            s.erase(keep, p - keep);
+        }
         if (f32) s += "f";
         return "(" + s + ")";
     }
@@ -8929,7 +9042,7 @@ $dropall    m->len = 0;
         const DynTable& d = dyn_table(e);
         std::string c = ctype(e->type), a;
         if ((is_place(e) || e->temp) && !copied) {
-            a = "&" + place(e);
+            a = place_address(e);
             if (in_order && (e->temp || place_has_effects(e))) {
                 std::string t = tmp();
                 decls += c + "* " + t + " = " + a + "; ";
@@ -9110,8 +9223,8 @@ $dropall    m->len = 0;
                     std::string r = tmp();
                     return "({ " + ctype(e->type) + " " + r + "; " + r + ".has = 0; " + r + "; })";
                 }
-                return "((" + ctype(e->type) + "){0})";
-            case ExprKind::unwrap: return (is_place(e) && !e->lhs->moves) || in_temporary(e) ? place(e) : unwrap(e);
+                return "((" + ctype(e->type) + ")" + zeros(e->type) + ")";
+            case ExprKind::unwrap: return (is_place(e) && !e->lhs->moves) || (in_temp(e->lhs) && !frames_.empty()) ? place(e) : unwrap(e);
             case ExprKind::try_: return try_value(e);
             case ExprKind::optional_field: return optional_field(e);
             case ExprKind::block:
@@ -9142,8 +9255,8 @@ $dropall    m->len = 0;
                 if (uses_ && is_named_type(t)) uses_->add_type(t);
                 return "(*" + local_name(l) + ")";
             }
-            case ExprKind::field: return place_or_value(e);
-            case ExprKind::index: return place_or_value(e);
+            case ExprKind::field: return place_or_value(e, true);
+            case ExprKind::index: return place_or_value(e, true);
             case ExprKind::unwrap: {
                 const Type* lt = e->lhs->type;
                 // `f()!.len()` on a result with no value has nothing to point at.
@@ -9162,12 +9275,22 @@ $dropall    m->len = 0;
         }
     }
 
-    // The address of a place, or of a temporary. An array that is neither, as one a call gives, or one with a call
-    // among its elements, may be a C value that has no address. It's kept in a compound literal, which lasts as long
-    // as the block around it.
-    std::string address(Expr* e) {
-        if (e->type->kind == TypeKind::array && !is_place(e) && !e->temp && !const_array(e)) {
-            return "((" + ctype(e->type) + "[1]){ " + expr(e) + " })";
+    // The address of a place, or of a temporary, which a `Copy` value that isn't in one gets here.
+    std::string address(Expr* e) { return has_address(e) ? place_address(e) : "&" + temp_of(e); }
+
+    // The same for a pointer that isn't used after the C block it's declared in. An array lives in that block
+    // then, as one kept until the statement ends takes room on the stack each time this is called.
+    std::string address_inside(Expr* e) {
+        if (e->type->kind != TypeKind::array || has_address(e)) return address(e);
+        return "((" + ctype(e->type) + "[1]){ " + expr(e) + " })";
+    }
+    // The address of a place. C has none for a vector's lane, but the lanes are where an array's
+    // elements would be.
+    std::string place_address(Expr* e) {
+        if (e->kind == ExprKind::index && e->lhs->type->kind == TypeKind::simd) {
+            Type* v = e->lhs->type;
+            return pieces({"((" + ctype(v->elem) + "*)&" + place(e->lhs), " + cx_index(" + expr(e->rhs) + ", " +
+                           std::to_string(v->length) + "u, " + location(e->rhs->span) + "))"});
         }
         return "&" + place(e);
     }
@@ -9290,9 +9413,12 @@ $dropall    m->len = 0;
         return place(e);
     }
 
-    std::string mut_address(Expr* e) { return "&" + mut_place(e); }
+    std::string mut_address(Expr* e) { return is_panic_trace(e) ? "&" + mut_place(e) : place_address(e); }
 
-    std::string place_or_value(Expr* e) {
+    // A field or an element. With `placed`, that of a value in a temporary is where it is, not a copy.
+    std::string place_or_value(Expr* e, bool placed = false) {
+        // Part of a SIMD value has no address in C.
+        placed = placed && in_temp(e) && !(e->kind == ExprKind::index && e->lhs->type->kind == TypeKind::simd);
         if (is_panic_trace(e)) {
             if (uses_) uses_->add_type(e->lhs->type);
             std::string b = tmp();
@@ -9305,8 +9431,21 @@ $dropall    m->len = 0;
         }
         if (e->kind == ExprKind::field) {
             if (uses_) uses_->add_type(e->lhs->type);
-            std::string base = is_place(e->lhs) ? place(e->lhs) : "(" + expr(e->lhs) + ")";
+            std::string base = is_place(e->lhs) || placed ? place(e->lhs) : "(" + expr(e->lhs) + ")";
             return base + member(e->lhs->type, e->field_index);
+        }
+        // An index can itself move the collection holding the indexed list.
+        if (e->rhs && !e->box_value && is_place(e->lhs) && through_memory(e->lhs) &&
+            !held_indexes_.count(e->rhs) && disturbs(e->rhs, e->lhs)) {
+            std::vector<const Expr*> keys;
+            std::string decls;
+            hold_indexes(e, e->rhs, decls, keys);
+            if (held_indexes_.count(e->rhs)) {
+                std::string at = place_address(e);
+                for (const Expr* k : keys) held_indexes_.erase(k);
+                return "(*" + wrap(decls, at) + ")";
+            }
+            for (const Expr* k : keys) held_indexes_.erase(k);
         }
         // index
         Type* at = e->lhs->type;
@@ -9397,7 +9536,13 @@ $dropall    m->len = 0;
         }
         std::string base;
         std::string decls;
-        if (is_place(e->lhs)) {
+        if (placed && effects(e->rhs)) {
+            // The array is found first, then the index.
+            std::string b = tmp();
+            return pieces({"(*({ " + ctype(at) + "* " + b + " = " + address(e->lhs), "; &" + b + "->v[cx_index(" + expr(e->rhs) + ", " +
+                   std::to_string(at->length) + "u, " + location(e->rhs->span) + ")]; }))"});
+        }
+        if (is_place(e->lhs) || placed) {
             base = place(e->lhs);
             if (effects(e->rhs) && through_memory(e->lhs)) {
                 // The array is found first, then the index.
@@ -9898,12 +10043,12 @@ $dropall    m->len = 0;
                 // The new list is the old one's length, and each element is the closure's value.
                 Type* ut = e->type->elem;
                 std::string u = ctype(ut);
-                return out + ctype(e->type) + " " + r + " = {0}; if (" + p + "->len) { " + r + ".ptr = (" + u + "*)cx_alloc(" + p +
+                return out + ctype(e->type) + " " + r + " = " + zeros(e->type) + "; if (" + p + "->len) { " + r + ".ptr = (" + u + "*)cx_alloc(" + p +
                        "->len * sizeof(" + u + ")); " + r + ".cap = " + p + "->len; } " + loop + r + ".ptr[" + i + "] = " + call +
                        "; " + r + ".len = " + p + "->len; " + r + "; })";
             }
             case BMethod::list_filter:
-                return out + ctype(e->type) + " " + r + " = {0}; " + loop + "if (" + call + ") { if (" + r + ".len == " + r +
+                return out + ctype(e->type) + " " + r + " = " + zeros(e->type) + "; " + loop + "if (" + call + ") { if (" + r + ".len == " + r +
                        ".cap) " + r + ".ptr = (" + el + "*)cx_grow(" + r + ".ptr, &" + r + ".cap, " + r + ".len, 1, sizeof(" + el +
                        ")); " + r + ".ptr[" + r + ".len++] = " + copy + "; } " + r + "; })";
             case BMethod::list_retain: {
@@ -9920,10 +10065,10 @@ $dropall    m->len = 0;
             case BMethod::list_count:
                 return out + "cx_usize " + r + " = 0; " + loop + r + " += (" + call + ") != 0; " + r + "; })";
             case BMethod::list_find:
-                return out + ctype(e->type) + " " + r + " = {0}; " + loop + "if (" + call + ") { " + r + ".v = " + copy + "; " +
+                return out + ctype(e->type) + " " + r + " = " + zeros(e->type) + "; " + loop + "if (" + call + ") { " + r + ".v = " + copy + "; " +
                        opt_mark_has(e->type, r) + "break; } " + r + "; })";
             case BMethod::list_position:
-                return out + ctype(e->type) + " " + r + " = {0}; " + loop + "if (" + call + ") { " + r + ".v = " + i + "; " + r +
+                return out + ctype(e->type) + " " + r + " = " + zeros(e->type) + "; " + loop + "if (" + call + ") { " + r + ".v = " + i + "; " + r +
                        ".has = 1; break; } " + r + "; })";
             case BMethod::sort_by: case BMethod::sort_by_key: {
                 // Floats by `total_cmp`, ascending or descending, are radix sorted as their bits.
@@ -9947,7 +10092,7 @@ $dropall    m->len = 0;
         std::vector<std::string> ops = sequence({{recv, t, Pass::address}, {fa, fa->type, Pass::value}}, decls);
         std::string p = tmp(), f = tmp(), r = tmp(), o = ctype(e->type);
         return "({ " + decls + "const " + ctype(t) + "* " + p + " = " + ops[0] + "; " + ctype(ft) + " " + f + " = " + ops[1] + "; " +
-               o + " " + r + " = {0}; if (" + opt_has(t, p, true) + ") { " + r + ".v = " + call_given(ft, f, {given(t->elem, p + "->v")}) + "; " +
+               o + " " + r + " = " + zeros(e->type) + "; if (" + opt_has(t, p, true) + ") { " + r + ".v = " + call_given(ft, f, {given(t->elem, p + "->v")}) + "; " +
                opt_mark_has(e->type, r) + "} " + r + "; })";
     }
 
@@ -10138,7 +10283,7 @@ $dropall    m->len = 0;
                                 ? "(*cx_panic_trace_read(&" + t + ".v.trace, " + t + ".v.raw_trace))"
                                 : t + ".v" + member(lt->elem, e->field_index);
         std::string some = ft == e->type ? field : opt_some_init(e->type, o, field);
-        return "({ " + ctype(lt) + " " + t + " = " + expr(e->lhs) + "; " + opt_has(lt, t) + " ? " + some + " : (" + o + "){0}; })";
+        return "({ " + ctype(lt) + " " + t + " = " + expr(e->lhs) + "; " + opt_has(lt, t) + " ? " + some + " : (" + o + ")" + zeros(e->type) + "; })";
     }
 
     // `==` and `!=` on optionals: equal when both are `none`, or both hold equal values.
@@ -10416,8 +10561,12 @@ $dropall    m->len = 0;
         }
         std::string x = expr(a);
         switch (e->conv) {
-            case Conv::exact:
-            case Conv::nearest: return "((" + ctype(to) + ")" + x + ")";
+            case Conv::exact: return "((" + ctype(to) + ")" + x + ")";
+            case Conv::nearest:
+                // A constant initializer needs a C constant expression.
+                if (!e->is_const && to->bits == 32 && from->kind == TypeKind::int_ && from->bits == 64)
+                    return std::string(from->is_signed ? "cx_i64_to_f32(" : "cx_u64_to_f32(") + x + ")";
+                return "((" + ctype(to) + ")" + x + ")";
             case Conv::wrap:
                 // Through the unsigned type of the target's width, so the low bits are kept.
                 if (to->is_signed) return "((" + ctype(to) + ")(" + unsigned_of(to) + ")" + x + ")";
@@ -10590,7 +10739,7 @@ $dropall    m->len = 0;
                                      : "((union { cx_u64 u; cx_f64 f; }){ .u = " + value(a, a->type) + " }).f";
             case PrimMethod::from_utf8:
                 // The string takes the list's memory, which has the same layout.
-                return "({ " + ctype(a->type) + " " + v + " = " + value(a, a->type) + "; " + o + " " + r + " = {0}; if (cx_utf8_valid(" +
+                return "({ " + ctype(a->type) + " " + v + " = " + value(a, a->type) + "; " + o + " " + r + " = " + zeros(e->type) + "; if (cx_utf8_valid(" +
                        v + ".ptr, " + v + ".len)) { " + r + ".v.ptr = " + v + ".ptr; " + r + ".v.len = " + v + ".len; " + r +
                        ".v.cap = " + v + ".cap; " + r + ".has = 1; } else { cx_free(" + v + ".ptr, " + v + ".cap); } " + r + "; })";
             default: return "0";
@@ -10841,7 +10990,7 @@ $dropall    m->len = 0;
             }
             case ExprKind::none_lit:
                 if (uses_) uses_->add_type(want);
-                out = "{0}";
+                out = zeros(want);
                 return true;
             case ExprKind::call: {
                 if (e->call != CallKind::some || want->kind != TypeKind::optional || e->args.size() != 1) return false;
@@ -10998,17 +11147,17 @@ $dropall    m->len = 0;
                 return head + el + " " + v + " = " + arg(0, et) + "; if (__builtin_expect(" + p + "->len >= " + p + "->cap, 0)) " + grow("1") + p + "->head = (" +
                        p + "->head ? " + p + "->head : " + p + "->cap) - 1; " + p + "->ptr[" + p + "->head] = " + v + "; " + p + "->len++; })";
             case BMethod::pop_first:
-                return head + o + " " + r + " = {0}; if (" + p + "->len) { " + r + ".v = " + p + "->ptr[" + p + "->head]; " +
+                return head + o + " " + r + " = " + zeros(e->type) + "; if (" + p + "->len) { " + r + ".v = " + p + "->ptr[" + p + "->head]; " +
                        opt_mark_has(e->type, r) + p + "->head = " + p + "->head + 1 == " + p + "->cap ? 0 : " + p + "->head + 1; " + p + "->len--; } " +
                        r + "; })";
             case BMethod::pop_last:
-                return head + o + " " + r + " = {0}; if (" + p + "->len) { " + p + "->len--; " + at(p + "->len") + r + ".v = " + p +
+                return head + o + " " + r + " = " + zeros(e->type) + "; if (" + p + "->len) { " + p + "->len--; " + at(p + "->len") + r + ".v = " + p +
                        "->ptr[" + i + "]; " + opt_mark_has(e->type, r) + "} " + r + "; })";
             case BMethod::first:
-                return view + o + " " + r + " = {0}; if (" + p + "->len) { " + r + ".v = " + p + "->ptr[" + p + "->head]; " +
+                return view + o + " " + r + " = " + zeros(e->type) + "; if (" + p + "->len) { " + r + ".v = " + p + "->ptr[" + p + "->head]; " +
                        opt_mark_has(e->type, r) + "} " + r + "; })";
             case BMethod::last:
-                return view + o + " " + r + " = {0}; if (" + p + "->len) { " + at(p + "->len - 1") + r + ".v = " + p + "->ptr[" + i +
+                return view + o + " " + r + " = " + zeros(e->type) + "; if (" + p + "->len) { " + at(p + "->len - 1") + r + ".v = " + p + "->ptr[" + i +
                        "]; " + opt_mark_has(e->type, r) + "} " + r + "; })";
             case BMethod::clear:
                 return head + (is_copy(et) ? std::string() : each(drop_fn(et) + "(&" + p + "->ptr[$j]);")) + p + "->len = 0; " + p +
@@ -11023,14 +11172,31 @@ $dropall    m->len = 0;
         }
     }
 
+    // A view of the text has to last across the next operand too. If the owner can
+    // change in that operand, the bytes wait in a temporary of the whole statement.
+    std::string text_before(Expr* text, Expr* next, Expr* last = nullptr) {
+        if (next || last) {
+            const Expr* at = text_of(text);
+            if (at->type->kind == TypeKind::string && is_place(at) && !at->temp &&
+                ((next && disturbs(next, at)) || (last && disturbs(last, at)))) {
+                std::string decls;
+                std::string v = kept_copy({text, text->type, Pass::text}, decls);
+                return wrap(decls, v);
+            }
+        }
+        return text_view(text);
+    }
+
     // `s.split(x).join(sep)`, `s.lines().join(sep)` or `s.split_whitespace().join(sep)`: the parts
     // go straight into the new text, with no list of them made.
     std::string join_parts(Expr* e) {
         Expr* parts = e->callee->lhs;
         std::string src = tmp(), split = tmp(), sep = tmp(), r = tmp(), at = tmp(), part = tmp(), first = tmp(), next;
-        std::string out = "({ cx_str " + src + " = " + text_view(parts->callee->lhs) + "; ";
+        Expr* delimiter = parts->bmethod == BMethod::split ? parts->args[0].value : nullptr;
+        Expr* separator = e->args[0].value;
+        std::string out = "({ cx_str " + src + " = " + text_before(parts->callee->lhs, delimiter, separator) + "; ";
         if (parts->bmethod == BMethod::split) {
-            out += "cx_str " + split + " = " + text_view(parts->args[0].value) + "; ";
+            out += "cx_str " + split + " = " + text_before(delimiter, separator) + "; ";
             next = "cx_text_split_next(" + src + ", " + split + ", &" + at + ", &" + part + ")";
         } else {
             next = std::string(parts->bmethod == BMethod::lines ? "cx_text_lines_next(" : "cx_text_words_next(") + src + ", &" + at +
@@ -11042,19 +11208,38 @@ $dropall    m->len = 0;
                r + "; })";
     }
 
-    // A `List<String>` the runtime built, as a `cx_StringList`, in the list type's own layout.
     // A part of text, `view`, a `cx_str`, as a `String` that's kept: a copy, or a `String` that
     // views the same bytes where the ownership pass saw that's safe (CLX-293).
     // A part of the `var` String it's given to is a view while the var holds one, and a copy while
     // it owns its bytes, which the assignment frees (CLX-310).
+    // A later offset or separator can replace the source in the very statement
+    // that binds the result. A view into text_before's temporary cannot escape it.
+    static bool lasting_part(const Expr* e) {
+        const Expr* base = text_of(e->kind == ExprKind::slice ? e->lhs : e->callee->lhs);
+        if (base->type->kind != TypeKind::string || !is_place(base)) return true;
+        while (e != base) {
+            if (e->kind == ExprKind::slice) {
+                if (disturbs(e->rhs, base)) return false;
+                e = e->lhs;
+            } else {
+                for (const Arg& arg : e->args) if (disturbs(arg.value, base)) return false;
+                e = e->callee->lhs;
+            }
+        }
+        return true;
+    }
+
+    static bool views_parts(const Expr* e) { return e->view_parts && lasting_part(e); }
+
     std::string keep_part(const Expr* e, const std::string& view) {
-        if (e->parts->part_of_var) {
+        if (e->parts->part_of_var && lasting_part(e)) {
             std::string v = tmp();
             return "({ cx_str " + v + " = " + view + "; cx_string_part_of(" + v + ", " + local_name(e->parts->part_of_var) + ".cap); })";
         }
-        return (e->view_parts ? "cx_str_view(" : "cx_string_from(") + view + ")";
+        return (views_parts(e) ? "cx_str_view(" : "cx_string_from(") + view + ")";
     }
 
+    // A `List<String>` the runtime built, as a `cx_StringList`, in the list type's own layout.
     std::string string_list(const std::string& call, const Type* t) {
         std::string r = tmp();
         return "({ cx_StringList " + r + " = " + call + "; (" + ctype(t) + "){ .ptr = " + r + ".ptr, .len = " + r + ".len, .cap = " + r +
@@ -11085,7 +11270,8 @@ $dropall    m->len = 0;
     // A part, as a `cx_str` of the bytes it's a part of.
     std::string part_view(Expr* e) {
         if (e->kind == ExprKind::slice) return slice_view(e);
-        std::string p = tmp(), view = "({ cx_str " + p + " = " + text_view(e->callee->lhs) + "; ";
+        Expr* next = e->args.empty() ? nullptr : e->args[0].value;
+        std::string p = tmp(), view = "({ cx_str " + p + " = " + text_before(e->callee->lhs, next) + "; ";
         switch (e->bmethod) {
             case BMethod::text_trim: return view + "cx_text_trim(" + p + ", 3); })";
             case BMethod::text_trim_start: return view + "cx_text_trim(" + p + ", 1); })";
@@ -11095,31 +11281,61 @@ $dropall    m->len = 0;
         }
     }
 
-    // `s[a..b]` as a `cx_str` of the same bytes. The text is found first and then the offsets, in
-    // Java's order. A `String` that's a place is reached through a pointer and viewed after the
-    // offsets are worked out, so it's viewed as they leave it.
-    // `xs[a..b]` of a list or an array: a new list of copies of those elements, in one allocation
-    // (CLX-111). The list, then the ends, are worked out in order.
-    std::string list_slice(Expr* e) {
+    // A list or string inside a collection can move when the slice bounds are
+    // computed. Evaluate its indexes in turn but locate the element afterwards.
+    static bool slice_moves(Expr* e) {
+        return is_place(e->lhs) && through_memory(e->lhs) && disturbs(e->rhs, e->lhs);
+    }
+
+    // Where the elements of `xs[a..b]` are: the declarations that work out the list, then the ends, in
+    // order, and check them; the names of the two ends; and the address of the first element.
+    struct SliceRange {
+        std::string decls, lo, end, src;
+    };
+    SliceRange slice_range(Expr* e) {
         Expr* base = e->lhs;
         Expr* r = e->rhs;
         Type* bt = base->type;
-        Type* et = bt->elem;
-        std::string lt = ctype(e->type), el = ctype(et);
         // An array isn't copied either: it's read as the ends leave it, as an index leaves it.
         std::vector<Operand> ops = {{base, bt, bt->kind == TypeKind::array ? Pass::mut_address : Pass::address}};
         if (r->lhs) ops.push_back({r->lhs, r->lhs->type});
         if (r->rhs) ops.push_back({r->rhs, r->rhs->type});
-        std::string decls;
-        std::vector<std::string> v = sequence(ops, decls);
-        std::string b = tmp(), lo = tmp(), end = tmp(), n = tmp(), out = tmp(), i = tmp();
+        SliceRange out;
+        std::vector<std::string> v;
+        if (slice_moves(e)) {
+            std::vector<const Expr*> keys;
+            hold_indexes(base, r, out.decls, keys);
+            std::string at = address(base);
+            for (const Expr* k : keys) held_indexes_.erase(k);
+            ops.erase(ops.begin());
+            v = sequence(ops, out.decls, true);
+            v.insert(v.begin(), at);
+        } else {
+            v = sequence(ops, out.decls);
+            if (r->rhs) v.back() = settled(r->rhs, v.back(), out.decls);
+        }
+        std::string b = tmp();
+        out.lo = tmp();
+        out.end = tmp();
         bool array = bt->kind == TypeKind::array;
         std::string len = array ? std::to_string(bt->length) : b + "->len";
-        std::string src = b + (array ? "->v" : "->ptr") + " + " + lo;
-        std::string s = "({ " + decls + "const " + ctype(bt) + "* " + b + " = " + v[0] + "; cx_usize " + lo + " = " +
-                        (r->lhs ? v[1] : std::string("0")) + "; cx_usize " + end + " = cx_slice_end(" + lo + ", " +
-                        (r->rhs ? v.back() : len) + ", " + (r->rhs && r->inclusive ? "1" : "0") + ", " + len + ", " +
-                        location(e->span) + "); cx_usize " + n + " = " + end + " - " + lo + "; " + lt + " " + out + " = {0}; if (" +
+        out.src = b + (array ? "->v" : "->ptr") + " + " + out.lo;
+        out.decls += "const " + ctype(bt) + "* " + b + " = " + v[0] + "; cx_usize " + out.lo + " = " +
+                     (r->lhs ? v[1] : std::string("0")) + "; cx_usize " + out.end + " = cx_slice_end(" + out.lo + ", " +
+                     (r->rhs ? v.back() : len) + ", " + (r->rhs && r->inclusive ? "1" : "0") + ", " + len + ", " +
+                     location(e->span) + "); ";
+        return out;
+    }
+
+    // `xs[a..b]` of a list or an array: a new list of copies of those elements, in one allocation
+    // (CLX-111).
+    std::string list_slice(Expr* e) {
+        Type* et = e->lhs->type->elem;
+        std::string lt = ctype(e->type), el = ctype(et);
+        SliceRange r = slice_range(e);
+        std::string n = tmp(), out = tmp(), i = tmp();
+        const std::string& src = r.src;
+        std::string s = "({ " + r.decls + "cx_usize " + n + " = " + r.end + " - " + r.lo + "; " + lt + " " + out + " = {0}; if (" +
                         n + ") { " + out + ".ptr = (" + el + "*)cx_alloc(" + n + " * sizeof(" + el + ")); " + out + ".len = " + out +
                         ".cap = " + n + "; ";
         if (is_copy(et)) {
@@ -11131,6 +11347,9 @@ $dropall    m->len = 0;
         return s + "} " + out + "; })";
     }
 
+    // `s[a..b]` as a `cx_str` of the same bytes. The text is found first and then the offsets, in
+    // Java's order. A `String` that's a place is reached through a pointer and viewed after the
+    // offsets are worked out, so it's viewed as they leave it.
     std::string slice_view(Expr* e) {
         Expr* base = e->lhs;
         Expr* r = e->rhs;
@@ -11138,14 +11357,19 @@ $dropall    m->len = 0;
         bool owned_place = base->type->kind == TypeKind::string && is_place(base);
         std::string p;
         if (owned_place) {
-            p = tmp();
-            out += "const cx_String* " + p + " = &" + place(base) + "; ";
+            if (slice_moves(e)) {
+                std::vector<const Expr*> keys;
+                hold_indexes(base, r, out, keys);
+                p = place_address(base);
+                for (const Expr* k : keys) held_indexes_.erase(k);
+            } else {
+                p = tmp();
+                out += "const cx_String* " + p + " = &" + place(base) + "; ";
+            }
         } else {
             // A part of a part is a view of the first text, unless the offsets can change that:
             // then the first part is copied.
-            bool later = (r->lhs && effects(r->lhs)) || (r->rhs && effects(r->rhs));
-            bool copy = later && is_part(base) && base->type->kind == TypeKind::string;
-            out += "cx_str " + b + " = " + (copy ? "cx_sv(" + expr(base) + ")" : text_view(base)) + "; ";
+            out += "cx_str " + b + " = " + text_before(base, r) + "; ";
         }
         out += "cx_usize " + lo + " = " + (r->lhs ? value(r->lhs, r->lhs->type) : std::string("0")) + "; ";
         if (r->rhs) out += "cx_usize " + hi + " = " + value(r->rhs, r->rhs->type) + "; ";
@@ -11314,14 +11538,14 @@ $dropall    m->len = 0;
             }
             case BMethod::queue_next: case BMethod::queue_wait: {
                 std::string o = tmp(), ot = ctype(e->type);
-                return "({ " + ot + " " + o + " = {0}; " + (is_niche_opt(e->type) ? "(void)" : o + ".has = ") + "cx_queue_" + (e->bmethod == BMethod::queue_next ? "next" : "wait") +
+                return "({ " + ot + " " + o + " = " + zeros(e->type) + "; " + (is_niche_opt(e->type) ? "(void)" : o + ".has = ") + "cx_queue_" + (e->bmethod == BMethod::queue_next ? "next" : "wait") +
                        "(" + address(recv) + ", &" + o + ".v, " + location(e->span) + "); " + o + "; })";
             }
             case BMethod::queue_wait_for: {
                 std::string decls, o = tmp(), ot = ctype(e->type);
                 Expr* ns = e->args[0].value;
                 std::vector<std::string> v = sequence({{recv, t, Pass::mut_address}, {ns, ns->type}}, decls);
-                return wrap(decls, "({ " + ot + " " + o + " = {0}; " + (is_niche_opt(e->type) ? "(void)" : o + ".has = ") + "cx_queue_wait_for(" + v[0] + ", &" + o +
+                return wrap(decls, "({ " + ot + " " + o + " = " + zeros(e->type) + "; " + (is_niche_opt(e->type) ? "(void)" : o + ".has = ") + "cx_queue_wait_for(" + v[0] + ", &" + o +
                                        ".v, " + v[1] + ", " + location(e->span) + "); " + o + "; })");
             }
             case BMethod::queue_sender: return "cx_queue_sender(" + address(recv) + ")";
@@ -11535,10 +11759,19 @@ $dropall    m->len = 0;
         if (e->bmethod >= BMethod::simd_splat && e->bmethod <= BMethod::simd_trunc_i32x8) return simd_builtin(e);
         Expr* recv = e->callee->lhs;
         Type* t = recv->type;
-        auto arg = [&](std::size_t i, Type* want) { return value(e->args[i].value, want); };
-        // A `str` or a `String` argument, as a `str`.
+        // For a method whose arguments relocate the receiver, keep the
+        // arguments, then find the receiver where they left it.
+        std::vector<std::string> saved;
+        auto arg = [&](std::size_t i, Type* want) {
+            return saved.empty() ? value(e->args[i].value, want) : saved[i + 1];
+        };
         auto text_arg = [&](std::size_t i) {
-            return text_view(e->args[i].value);
+            return saved.empty() ? text_view(e->args[i].value) : saved[i + 1];
+        };
+        auto changes_receiver = [&] {
+            return is_place(recv) && std::any_of(e->args.begin(), e->args.end(), [&](const Arg& a) {
+                return disturbs(a.value, recv);
+            });
         };
         if (e->bmethod == BMethod::thread_spawn) return spawn(e);
         if (e->bmethod == BMethod::lib_open) return library_method(e);
@@ -11707,7 +11940,23 @@ $dropall    m->len = 0;
         if (t->kind == TypeKind::string || t->kind == TypeKind::str) {
             bool owned = t->kind == TypeKind::string;
             std::string head = "({ cx_String* " + p + " = " + mut_address(recv) + "; ";
-            std::string view = "({ cx_str " + p + " = " + text_view(recv) + "; ";
+            Expr* next = e->args.empty() ? nullptr : e->args[0].value;
+            Expr* last = e->args.size() < 2 ? nullptr : e->args[1].value;
+            std::string view;
+            if (owned && changes_receiver() && e->bmethod != BMethod::trim_prefix && e->bmethod != BMethod::trim_suffix) {
+                std::vector<Operand> ops{{recv, t, Pass::mut_address}};
+                for (const Arg& a : e->args) {
+                    Type* type = a.value->type;
+                    bool text = type->kind == TypeKind::string || type->kind == TypeKind::str;
+                    ops.push_back({a.value, type, text ? Pass::text : Pass::value});
+                }
+                std::string decls;
+                saved = sequence(ops, decls, true);
+                head = "({ " + decls + "cx_String* " + p + " = " + saved[0] + "; ";
+                view = "({ " + decls + "cx_str " + p + " = cx_sv(*" + saved[0] + "); ";
+            } else {
+                view = "({ cx_str " + p + " = " + text_before(recv, next, last) + "; ";
+            }
             // A part is only looked at, so it isn't copied to be measured.
             auto whole = [&] { return is_part(recv) ? text_view(recv) : expr(recv); };
             switch (e->bmethod) {
@@ -11721,7 +11970,7 @@ $dropall    m->len = 0;
                 }
                 case BMethod::push: return head + "cx_string_push_rune(" + p + ", " + arg(0, e->args[0].value->type) + "); })";
                 case BMethod::push_str:
-                    if (e->print_into) {
+                    if (e->print_into && saved.empty()) {
                         // `s.push_str("..{x}..")`: the parts print into `s`, as `write!` does in
                         // Rust, with no string built and copied between.
                         std::string decls, out;
@@ -11767,17 +12016,17 @@ $dropall    m->len = 0;
                     // A `let`'s, into the buffer on the stack declared with it (CLX-314).
                     if (e->parts->split_first && stack_parts_.first == e)
                         return string_list(view + "cx_text_split_into(" + p + ", " + text_arg(0) + ", " + std::to_string(e->parts->split_first) +
-                                               ", " + (e->view_parts ? "1" : "0") + ", " + stack_parts_.second + "); })",
+                                               ", " + (views_parts(e) ? "1" : "0") + ", " + stack_parts_.second + "); })",
                                            e->type);
                     if (e->parts->split_first)
                         return string_list(view + "cx_text_split_first(" + p + ", " + text_arg(0) + ", " + std::to_string(e->parts->split_first) +
-                                               ", " + (e->view_parts ? "1" : "0") + "); })",
+                                               ", " + (views_parts(e) ? "1" : "0") + "); })",
                                            e->type);
-                    return string_list(view + "cx_text_split(" + p + ", " + text_arg(0) + ", " + (e->view_parts ? "1" : "0") + "); })",
+                    return string_list(view + "cx_text_split(" + p + ", " + text_arg(0) + ", " + (views_parts(e) ? "1" : "0") + "); })",
                                        e->type);
                 case BMethod::split_whitespace:
-                    return string_list(view + "cx_text_split_whitespace(" + p + ", " + (e->view_parts ? "1" : "0") + "); })", e->type);
-                case BMethod::lines: return string_list(view + "cx_text_lines(" + p + ", " + (e->view_parts ? "1" : "0") + "); })", e->type);
+                    return string_list(view + "cx_text_split_whitespace(" + p + ", " + (views_parts(e) ? "1" : "0") + "); })", e->type);
+                case BMethod::lines: return string_list(view + "cx_text_lines(" + p + ", " + (views_parts(e) ? "1" : "0") + "); })", e->type);
                 case BMethod::split_once: {
                     std::string o = ctype(e->type), pair = ctype(e->type->elem), sep = tmp(), k = tmp();
                     std::string rest = "(cx_str){" + p + ".ptr + " + k + " + " + sep + ".len, " + p + ".len - " + k + " - " + sep + ".len}";
@@ -11828,7 +12077,18 @@ $dropall    m->len = 0;
         }
         Type* et = t->elem;
         std::string l = ctype(t), el = ctype(et);
-        std::string head = "({ " + l + "* " + p + " = " + address(recv) + "; ";
+        std::string head;
+        if ((e->bmethod == BMethod::push || e->bmethod == BMethod::insert || e->bmethod == BMethod::swap ||
+             e->bmethod == BMethod::remove || e->bmethod == BMethod::swap_remove || e->bmethod == BMethod::reserve ||
+             e->bmethod == BMethod::set_len || e->bmethod == BMethod::truncate) && through_memory(recv) && changes_receiver()) {
+            std::vector<Operand> ops{{recv, t, Pass::mut_address}};
+            for (const Arg& a : e->args) ops.push_back({a.value, a.value->type});
+            std::string decls;
+            saved = sequence(ops, decls, true);
+            head = "({ " + decls + l + "* " + p + " = " + saved[0] + "; ";
+        } else {
+            head = "({ " + l + "* " + p + " = " + address_inside(recv) + "; ";
+        }
         auto grow = [&](const std::string& extra) {
             if (t->arena_list) {
                 return p + "->ptr = (" + el + "*)cx_arena_grow(" + p + "->arena, " + p + "->ptr, &" + p + "->cap, " + p + "->len, " +
@@ -11878,14 +12138,15 @@ $dropall    m->len = 0;
                        "->ptr[" + p + "->len++] = " + v + "; })";
             case BMethod::pop: {
                 std::string o = ctype(e->type);
-                return head + p + "->len ? " + opt_some_init(e->type, o, p + "->ptr[--" + p + "->len]") + " : (" + o + "){0}; })";
+                return head + p + "->len ? " + opt_some_init(e->type, o, p + "->ptr[--" + p + "->len]") + " : (" + o + ")" + zeros(e->type) + "; })";
             }
             case BMethod::clear: return head + drop_from("0") + p + "->len = 0; })";
             case BMethod::extend: {
-                // The list, then what's added, in order; one copy of the bytes for `Copy` elements.
+                // The list, then what's added, in order; one copy of the bytes for `Copy` elements. A
+                // slice whose ends change the list it's of is made first, as a list.
                 Expr* from = e->args[0].value;
                 Type* at = from->type;
-                Type* ft = from->kind == ExprKind::slice && from->lhs->type ? from->lhs->type : nullptr;
+                Type* ft = from->kind == ExprKind::slice && !slice_moves(from) ? from->lhs->type : nullptr;
                 if (ft && (ft->kind == TypeKind::list || ft->kind == TypeKind::array) && is_copy(et)) {
                     // `xs.extend(ys[a..b])`: the elements are copied from where they are, with the
                     // same bounds check a slice makes, and no list made of them first (CLX-308).
@@ -11896,6 +12157,7 @@ $dropall    m->len = 0;
                     if (r->rhs) sops.push_back({r->rhs, r->rhs->type});
                     std::string decls, b = tmp(), lo = tmp(), end = tmp(), n = tmp();
                     std::vector<std::string> v = sequence(sops, decls);
+                    if (r->rhs) v.back() = settled(r->rhs, v.back(), decls);
                     bool farr = ft->kind == TypeKind::array;
                     std::string flen = farr ? std::to_string(ft->length) : b + "->len";
                     return "({ " + decls + l + "* " + p + " = " + v[0] + "; const " + ctype(ft) + "* " + b + " = " + v[1] + "; cx_usize " +
@@ -12022,7 +12284,7 @@ $dropall    m->len = 0;
             case BMethod::list_min: case BMethod::list_max: {
                 bool most = e->bmethod == BMethod::list_max;
                 std::string o = ctype(e->type), r = tmp(), b = tmp();
-                std::string look = "({ const " + l + "* " + p + " = " + address(recv) + "; " + o + " " + r + " = {0}; if (" + len + ") { ";
+                std::string look = "({ const " + l + "* " + p + " = " + address(recv) + "; " + o + " " + r + " = " + zeros(e->type) + "; if (" + len + ") { ";
                 std::string here = ptr + "[" + i + "]";
                 if (et->kind == TypeKind::float_) {
                     // Java's `Math.min` and `Math.max` over them all: NaN if any is NaN, and `-0.0`

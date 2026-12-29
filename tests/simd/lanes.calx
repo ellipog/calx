@@ -1,0 +1,250 @@
+// Each lane of a vector does what the scalar operation does, to the bit: every vector type, with every
+// operator, method, comparison and shift, on lanes at the edges and at random, where any NaN is as good as
+// another. Then a loop written both ways gives the same for every length up to two vectors and one more,
+// from places that aren't aligned. In debug, in release, and in release for the least processor there is, which
+// on x86-64 has no AVX2.
+// mode: once
+import std.env.{arch, os, variable}
+import std.fs.{remove_dir_all, temp_dir, write_text}
+import std.process.{Command, output_all}
+
+const HEAD: str = #"
+import std.random.{Random}
+
+fn same_f32(a: f32, b: f32) -> bool {
+    return a.to_bits() == b.to_bits() or (a.is_nan() and b.is_nan())
+}
+
+fn same_f64(a: f64, b: f64) -> bool {
+    return a.to_bits() == b.to_bits() or (a.is_nan() and b.is_nan())
+}
+
+const FLOATS: [f64; 15] = [0.0, -0.0, 1.0, -1.0, 0.5, 1.5, 2.5, -2.5, 16777216.0, 1.0e38, -1.0e300, 1.0e-310, f64.NAN, f64.INFINITY, f64.NEG_INFINITY]
+
+fn made_f64(r: mut Random) -> f64 {
+    return match r.below(4) {
+        0 => f64.from_bits(r.next_u64()),
+        1 => f64.nearest(r.range(-1000, 1000)) / 8.0,
+        _ => FLOATS[r.index(FLOATS.len())],
+    }
+}
+
+fn made_f32(r: mut Random) -> f32 {
+    return match r.below(4) {
+        0 => f32.from_bits(r.next_u32()),
+        1 => f32.nearest(r.range(-1000, 1000)) / 8.0,
+        2 => f32.from_bits(r.next_u32() % 9),
+        _ => f32.nearest(FLOATS[r.index(FLOATS.len())]),
+    }
+}
+"#
+
+const MADE: str = #"
+fn same_T(a: T, b: T) -> bool {
+    return a == b
+}
+
+fn made_T(r: mut Random) -> T {
+    return match r.below(4) {
+        0 => T.wrap(r.next_u64()),
+        1 => T.MIN + T.wrap(r.below(3)),
+        2 => T.MAX - T.wrap(r.below(3)),
+        _ => T.wrap(r.below(5)) - T.wrap(r.below(3)),
+    }
+}
+"#
+
+const BOTH: str = #"
+fn check_V(r: mut Random) {
+    var a = V.zero()
+    var b = V.zero()
+    var c = V.zero()
+    for i in 0usize..N {
+        a[i] = made_T(mut r)
+        b[i] = if r.below(4) == 0 { a[i] } else { made_T(mut r) }
+        c[i] = made_T(mut r)
+    }
+    let which = "V {a} {b} {c}"
+    let sum = a + b
+    let less = a - b
+    let product = a * b
+    let lower = a.min(b)
+    let upper = a.max(b)
+    let marks = [a.eq(b), a.ne(b), a.lt(b), a.le(b), a.gt(b), a.ge(b)]
+    let picked = a.lt(b).select(a, b)
+    let within = c.clamp(lower, upper)
+    for i in 0usize..N {
+        let x = a[i]
+        let y = b[i]
+        assert(SAME(sum[i], x + y), "+ {i} {which}")
+        assert(SAME(less[i], x - y), "- {i} {which}")
+        assert(SAME(product[i], x * y), "* {i} {which}")
+        assert(SAME(lower[i], x.min(y)), "min {i} {which}")
+        assert(SAME(upper[i], x.max(y)), "max {i} {which}")
+        let right = [x == y, x != y, x < y, x <= y, x > y, x >= y]
+        for k in 0usize..6 {
+            assert(marks[k][i] == if right[k] { -1 } else { 0 }, "comparison {k} at {i} {which}")
+        }
+        assert(SAME(picked[i], if x < y { x } else { y }), "select {i} {which}")
+        assert(SAME(within[i], c[i].max(x.min(y)).min(x.max(y))), "clamp {i} {which}")
+    }
+    let bits = a.lt(b).movemask()
+    for i in 0usize..N {
+        assert(((bits >> i) & 1 == 1) == (a[i] < b[i]), "movemask {i} {which}")
+    }
+    assert(a.lt(b).any() == (bits != 0) and a.lt(b).all() == (bits.count_ones() == N), "any and all {which}")
+MORE
+}
+"#
+
+const FLOAT: str = #"
+    let q = a / b
+    let turned = -a
+    let size = a.abs()
+    let root = a.sqrt()
+    let down = a.floor()
+    let up = a.ceil()
+    let near = a.rint()
+    let fused = a.mul_add(b, c)
+    let bitwise = a.to_bits()
+    for i in 0usize..N {
+        let x = a[i]
+        assert(SAME(q[i], x / b[i]), "/ {i} {which}")
+        assert(SAME(turned[i], -x) and SAME(size[i], x.abs()), "- or abs {i} {which}")
+        assert(SAME(root[i], x.sqrt()), "sqrt {i} {which}")
+        assert(SAME(down[i], x.floor()) and SAME(up[i], x.ceil()) and SAME(near[i], x.rint()), "rounding {i} {which}")
+        assert(SAME(fused[i], x.mul_add(b[i], c[i])), "mul_add {i} {which}")
+        assert(bitwise[i] == x.to_bits(), "to_bits {i} {which}")
+        if not x.is_nan() and not b[i].is_nan() and (x != 0.0 or b[i] != 0.0) {
+            assert(SAME(a.fast_min(b)[i], x.min(b[i])) and SAME(a.fast_max(b)[i], x.max(b[i])), "fast {i} {which}")
+        }
+    }
+"#
+
+const INT: str = #"
+    let both = a & b
+    let either = a | b
+    let one = a ^ b
+    let other = ~a
+    let left = a << b
+    let right = a >> b
+    var total: T = 0
+    for i in 0usize..N {
+        let x = a[i]
+        let y = b[i]
+        assert(both[i] == x & y and either[i] == x | y and one[i] == x ^ y and other[i] == ~x, "bits {i} {which}")
+        // A narrow type has no shift of its own: it's the wide one's, cut to size.
+        let n = u64.wrap(y) % BITS
+        assert(left[i] == T.wrap(WIDE(x) << n) and right[i] == T.wrap(WIDE(x) >> n), "shift {i} {which}")
+        total += x
+    }
+    assert(a.reduce_add() == total, "reduce_add {which}")
+    for n in 0..BITS {
+        let up = a << n
+        let down = a >> n
+        for i in 0usize..N {
+            assert(up[i] == T.wrap(WIDE(a[i]) << n) and down[i] == T.wrap(WIDE(a[i]) >> n), "shift by {n}, {i} {which}")
+        }
+    }
+"#
+
+const SIGNED: str = #"
+    for i in 0usize..N {
+        assert((-a)[i] == -a[i] and a.abs()[i] == a[i].abs(), "- or abs {i} {which}")
+    }
+"#
+
+const KERNEL: str = #"
+fn kernel_V(r: mut Random) {
+    for len in 0usize..=2 * N + 1 {
+        for skip in 0usize..4 {
+            var a = List<T>()
+            var b = List<T>()
+            for _ in 0..len + skip {
+                a.push(made_T(mut r))
+                b.push(made_T(mut r))
+            }
+            var by_lane: List<T> = [ZERO; len]
+            var by_one: List<T> = [ZERO; len]
+            lanes_V(a, b, skip, mut by_lane)
+            for i in 0..len {
+                by_one[i] = (a[i + skip] * THREE + b[i + skip]) - a[i + skip] * b[i + skip]
+            }
+            for i in 0..len {
+                assert(SAME(by_lane[i], by_one[i]), "V, {len} long from {skip}, at {i}")
+            }
+        }
+    }
+}
+
+// A mix of two runs from `skip` elements in, by lanes with the rest one at a time.
+fn lanes_V(a: List<T>, b: List<T>, skip: usize, out: mut List<T>) {
+    let len = out.len()
+    let k = V.splat(THREE)
+    var i: usize = 0
+    while i + N <= len {
+        unsafe {
+            let x = V.load(a.as_ptr().add(i + skip))
+            let y = V.load(b.as_ptr().add(i + skip))
+            ((x * k + y) - x * y).store(out.as_mut_ptr().add(i))
+        }
+        i += N
+    }
+    for j in i..len {
+        out[j] = (a[j + skip] * THREE + b[j + skip]) - a[j + skip] * b[j + skip]
+    }
+}
+"#
+
+const TYPES: [str; 10] = ["f32", "f64", "i8", "u8", "i16", "u16", "i32", "u32", "i64", "u64"]
+
+// The text for one type, with vectors of 128 and of 256 bits.
+fn of_type(t: str) -> String {
+    let float = t.starts_with("f")
+    let bits = usize.parse(t[1..])!
+    let more = if float { String(FLOAT) } else if t.starts_with("i") { "{INT}\n{SIGNED}" } else { String(INT) }
+    var out = if float { String() } else { String(MADE) }
+    for n in [128 / bits, 256 / bits] {
+        out.push_str("\n{BOTH}\n{KERNEL}\n".replace("MORE", more).replace("V.", "{t}x{n}.").replace("_V", "_{t}x{n}").replace("\"V", "\"{t}x{n}").replace("N", "{n}"))
+    }
+    // The narrowest type that shifts and holds each value as it is, which can be its own.
+    out = match t {
+        "i32" | "i64" | "u32" | "u64" => out.replace("T.wrap(WIDE(", "(("),
+        _ => out.replace("WIDE(", if t.starts_with("i") { "i32(" } else { "u32(" }),
+    }
+    if t == "u64" {
+        out = out.replace("u64.wrap(y)", "y").replace("T.wrap(", "(")
+    } else if t.starts_with("u") {
+        out = out.replace("u64.wrap(y)", "u64(y)")
+    }
+    return out.replace("BITS", "{bits}").replace("ZERO", if float { "0.0" } else { "0" }).replace("THREE", if float { "3.0" } else { "3" }).replace("SAME(", "same_{t}(").replace("_T", "_{t}").replace("T.", "{t}.").replace("<T>", "<{t}>").replace(": T", ": {t}").replace("-> T", "-> {t}")
+}
+
+fn main() {
+    let rounds = u64.parse(variable("CALX_TEST_INPUTS") ?? String("300"))!
+    var text = String(HEAD)
+    var calls = String()
+    for t in TYPES {
+        text.push_str("\n{of_type(t)}")
+        let bits = usize.parse(t[1..])!
+        for n in [128 / bits, 256 / bits] {
+            calls.push_str("    for _ in 0..{rounds} \{\n        check_{t}x{n}(mut r)\n    \}\n    kernel_{t}x{n}(mut r)\n")
+        }
+    }
+    text.push_str("\nfn main() \{\n    var r = Random.new(3)\n{calls}    println(\"all lanes agree\")\n\}\n")
+    let dir = temp_dir()!
+    write_text("{dir}/lanes.calx", text)!
+    let calx = variable("CALX") ?? String("calx")
+    var runs = List<Command>()
+    let least = String(if arch() == "x86_64" { "x86-64-v2" } else if os() == "macos" { "apple-m1" } else { "armv8-a" })
+    for options in [List<String>(), ["--release"], ["--release", "--cpu", least]] {
+        runs.push(Command.new(calx.copy()).arg("run").args(options.copy()).arg("{dir}/lanes.calx"))
+    }
+    for r in output_all(runs, 3)! {
+        println("{r.text().trim_end()}{r.error_text()}")
+    }
+    remove_dir_all(dir)!
+    // out: all lanes agree
+    // out: all lanes agree
+    // out: all lanes agree
+}

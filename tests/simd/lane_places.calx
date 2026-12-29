@@ -1,0 +1,94 @@
+// A lane is a place like an array's element: it can be given what a call gives, added to, and passed as
+// `mut` or as a `dyn`, wherever its vector is. An index past the end panics before the value is worked out.
+import std.panic.{isolate}
+
+struct Holder {
+    v: f32x4
+    n: u16x8
+}
+
+interface Named {
+    fn name(self) -> String
+
+    fn bump(mut self)
+}
+
+impl Named for i64 {
+    fn name(self) -> String {
+        return "n{self}"
+    }
+
+    fn bump(mut self) {
+        self += 10
+    }
+}
+
+fn both(x: dyn Named, y: dyn Named) {
+    println("{x.name()} {y.name()}")
+}
+
+@noinline
+fn half(x: f32) -> f32 {
+    return x / 2.0f32
+}
+
+fn raise(x: mut f32) {
+    x += 1.0f32
+}
+
+fn said(x: f32) -> f32 {
+    print("said {x} ")
+    return x
+}
+
+fn swap(v: mut i64x2, at: usize) {
+    let other = 1 - at
+    let kept = v[at]
+    v[at] = v[other]
+    v[other] = kept * 1
+}
+
+fn place(at: usize) -> usize {
+    print("at {at} ")
+    return at
+}
+
+fn main() {
+    var a = f32x4.zero()
+    for i in 0usize..4 {
+        a[i] = half(f32.nearest(i32.wrap(i)))
+    }
+    a[place(3)] += said(1.0f32)
+    raise(mut a[1])
+    println("{a}")    // out: at 3 said 1.0 [0.0, 1.5, 1.0, 2.5]
+
+    var h = Holder { v: a, n: u16x8.splat(7) }
+    var xs = [f64x4.zero(), f64x4.splat(2.0)]
+    for i in 0usize..4 {
+        h.v[i] *= half(4.0f32)
+        h.n[i + 4] -= u16.wrap(i)
+        xs[i % 2][i] = f64(h.v[i])
+    }
+    raise(mut h.v[0])
+    println("{h.v} {h.n} {xs[0]} {xs[1]}")
+    // out: [1.0, 3.0, 2.0, 5.0] [7, 7, 7, 7, 7, 6, 5, 4] [0.0, 0.0, 2.0, 0.0] [2.0, 3.0, 2.0, 5.0]
+
+    var p = i64x2(1, 2)
+    swap(mut p, 1)
+    println("{p}")    // out: [2, 1]
+    p[1].bump()
+    p[place(0)].bump()
+    both(p[place(1)], p[0])    // out: at 0 at 1 n11 n12
+
+    match isolate(past_the_end) {
+        ok => println("no panic"),
+        err(e) => println(e.message),
+    }
+    // out: at 8 index 8 is out of bounds for length 8
+}
+
+fn past_the_end() {
+    var v = f32x8.zero()
+    v[place(8)] = said(1.0f32)
+    println("{v}")
+}

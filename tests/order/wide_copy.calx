@@ -1,0 +1,32 @@
+struct Wide {
+    n: i64
+    all: [i64; 9]
+}
+
+struct Holder {
+    wide: Wide
+}
+
+@noinline
+fn see(w: Wide, k: i64) -> i64 {
+    return w.n * 1000 + k
+}
+
+@noinline
+fn change(w: mut Wide) -> i64 {
+    w.n += 1
+    return w.n
+}
+
+// A large Copy value keeps its value in its turn, even when passed by address.
+fn main() {
+    var w = Wide { n: 1, all: [2; 9] }
+    var h = Holder { wide: w }
+    var l: List<Wide> = [w]
+    println("{see(w, change(mut w))} {see(h.wide, change(mut h.wide))} {see(l[0], change(mut l[0]))}")
+    // out: 1002 1002 1002
+    let f = see
+    println("{f(w, change(mut w))} {f(h.wide, change(mut h.wide))} {f(l[0], change(mut l[0]))}")
+    // out: 2003 2003 2003
+    println("{see(l[0], { l = [Wide { n: 70, all: [0; 9] }]; 5 })}")    // out: 3005
+}
