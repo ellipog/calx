@@ -8146,6 +8146,29 @@ $dropall    m->len = 0;
             return;
         }
         Type* t = target->type;
+        // In nodes[i].next = add(mut nodes), add can give the list other memory. Keep the
+        // indexes (and the old number for op=), then find the destination after the value.
+        if (through_memory(target) && place_root_local(target) && disturbs(s->value, target)) {
+            std::string decls;
+            std::vector<const Expr*> keys;
+            hold_indexes(target, s->value, decls, keys, s->compound);
+            std::string at = mut_place(target);
+            for (const Expr* k : keys) held_indexes_.erase(k);
+            std::string c = ctype(t), v = tmp();
+            if (s->compound) {
+                std::string old = tmp();
+                Type* rhs = s->value->type;
+                line(InOrder() << "{ " << decls << c << " " << old << " = " << at << "; " << ctype(rhs) << " " << v << " = " <<
+                     value(s->value, rhs) << "; " << at << " = " << operate(s->op, t, rhs, old, v, s->value, s->span) << "; }");
+            } else if (s->drop_old) {
+                std::string p = tmp();
+                line(InOrder() << "{ " << decls << c << " " << v << " = " << value(s->value, t) << "; " << c << "* " << p <<
+                     " = &" << at << "; " << drop_fn(t) << "(" << p << "); *" << p << " = " << v << "; }");
+            } else {
+                line(InOrder() << "{ " << decls << c << " " << v << " = " << value(s->value, t) << "; " << at << " = " << v << "; }");
+            }
+            return;
+        }
         if (s->drop_old) {
             if (is_panic_trace(target)) {
                 if (uses_) uses_->add_type(target->lhs->type);
@@ -8542,13 +8565,14 @@ $dropall    m->len = 0;
     // the indexes go into variables `decls` declares, which stand for them until `keys` are taken out
     // of `held_indexes_`, unless none of them has an effect or depends on `x`. `x` can give a list or
     // a map on the way other memory, so the place is found after it.
-    void hold_indexes(Expr* e, Expr* x, std::string& decls, std::vector<const Expr*>& keys) {
+    // With `twice` the place is found twice, so an index that makes a value, as a text key does, is kept too.
+    void hold_indexes(Expr* e, Expr* x, std::string& decls, std::vector<const Expr*>& keys, bool twice = false) {
         bool needed = false;
         std::vector<Expr*> found;
         for (; e->kind != ExprKind::name && e->kind != ExprKind::self; e = e->lhs) {
             if (e->kind != ExprKind::index || e->box_value || e->rhs->has_bits || is_constant(e->rhs)) continue;
             found.push_back(e);
-            needed = needed || effects(e->rhs);
+            needed = needed || effects(e->rhs) || (twice && !is_place(e->rhs));
             touches(e->rhs, [&](const Local* l, const Expr* y, Touch) {
                 if (!needed && l && y) needed = disturbs(x, y);
             });
