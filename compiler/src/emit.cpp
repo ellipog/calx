@@ -7162,7 +7162,17 @@ $dropall    m->len = 0;
             }
             if (r && r->lhs) {
                 lo = tmp();
-                std::string key = str_key(at) ? text_before(r->lhs, r->rhs) : lookup_value(r->lhs, at);
+                std::string key;
+                if (str_key(at)) {
+                    key = text_before(r->lhs, r->rhs);
+                } else if (Expr* k = r->lhs; r->rhs && !is_copy(k->type) && can_copy(k->type) && is_place(k) && !k->temp && disturbs(r->rhs, k)) {
+                    // The end can free what the start owns.
+                    std::string decls;
+                    key = kept_copy({k, k->type}, decls);
+                    line(decls);
+                } else {
+                    key = lookup_value(k, at);
+                }
                 line(lookup_ctype(at) + " " + lo + " = " + key + ";");
             }
             if (r && r->rhs) {
@@ -9268,6 +9278,12 @@ $dropall    m->len = 0;
     // The address of a place, or of a temporary, which a `Copy` value that isn't in one gets here.
     std::string address(Expr* e) { return has_address(e) ? place_address(e) : "&" + temp_of(e); }
 
+    // The same for a pointer that isn't used after the C block it's declared in. An array lives in that block
+    // then, as one kept until the statement ends takes room on the stack each time this is called.
+    std::string address_inside(Expr* e) {
+        if (e->type->kind != TypeKind::array || has_address(e)) return address(e);
+        return "((" + ctype(e->type) + "[1]){ " + expr(e) + " })";
+    }
     // The address of a place. C has none for a vector's lane, but the lanes are where an array's
     // elements would be.
     std::string place_address(Expr* e) {
@@ -12071,7 +12087,7 @@ $dropall    m->len = 0;
             saved = sequence(ops, decls, true);
             head = "({ " + decls + l + "* " + p + " = " + saved[0] + "; ";
         } else {
-            head = "({ " + l + "* " + p + " = " + address(recv) + "; ";
+            head = "({ " + l + "* " + p + " = " + address_inside(recv) + "; ";
         }
         auto grow = [&](const std::string& extra) {
             if (t->arena_list) {
