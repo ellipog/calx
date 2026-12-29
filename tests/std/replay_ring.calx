@@ -1,0 +1,97 @@
+// A run that goes wrong after 20,000 events leaves a file of its last ones, within the memory it was
+// given: from the state of a checkpoint in it, a replay comes to the same panic at the same event. A run
+// that goes right leaves no file.
+import std.bytes.{put_u64_le, u64_le}
+import std.fs.{exists, list, read, remove_dir_all, temp_dir}
+import std.panic.{isolate}
+import std.replay.{Tape, recorded, save_on_panic, summary}
+
+const EVERY: u64 = 50
+
+struct Meter {
+    turn: u64
+    sum: u64
+}
+
+fn state(m: Meter) -> List<u8> {
+    var out = List<u8>()
+    put_u64_le(mut out, m.turn)
+    put_u64_le(mut out, m.sum)
+    return out
+}
+
+// Reads a meter until the sum is one it can't be. In a replay it goes on from where the log starts.
+fn reads(t: mut Tape) -> u64 {
+    var m = Meter { turn: 0, sum: 1 }
+    let live = not t.is_playing()
+    if let s = t.starts_from() {
+        m = Meter { turn: u64_le(s, 0), sum: u64_le(s, 8) }
+    }
+    loop {
+        if m.turn % EVERY == 0 {
+            t.checkpoint(state(m))
+        }
+        let said = t.number("meter", || if live { m.turn * m.turn % 1009 } else { panic("a replay read the meter") })
+        m.sum = m.sum.wrapping_mul(31).wrapping_add(said)
+        m.turn += 1
+        assert(m.turn < 20000, "after event {t.events()} the sum is {m.sum}")
+        t.check("sum", m.sum)
+        if t.about("until") == some("{m.turn}") {
+            return m.sum
+        }
+    }
+}
+
+fn quietly(t: mut Tape) {
+    _ = reads(mut t)
+}
+
+fn says<F: Fn() -> u64>(f: F) -> String {
+    return match isolate(f) {
+        ok(sum) => "ended with {sum}",
+        err(e) => e.message.copy(),
+    }
+}
+
+fn main() {
+    let dir = temp_dir()!
+    let path = "{dir}/meter.log"
+    let live = says(|| save_on_panic(path, Tape.record([], 4000), reads))
+    println(live)
+    let log = read(path)!
+    let kept = summary(log)!
+    println("{log.len() < 6000}, {log.len() > 3000}, {kept.events}, {kept.events - kept.first < 3000}")
+    println("{kept.about}")
+    // The replay starts at a checkpoint after most of the run, and has the same panic to the letter, with
+    // the number of the event and the sum in it.
+    let from = Tape.play(log)!
+    println("{from.events() == kept.first} {from.events() > 38000} {u64_le(from.starts_from()!, 0) % EVERY}")
+    let again = says(|| {
+        var p = Tape.play(log)!
+        reads(mut p)
+    })
+    println("{again == live}")
+    // The program's own start isn't what the log starts from.
+    let wrong = says(|| {
+        var p = Tape.play(log)!
+        p.checkpoint(state(Meter { turn: 0, sum: 1 }))
+        0
+    })
+    println("{wrong.starts_with("event {kept.first} was `checkpoint` [")}")
+    remove_dir_all(dir)!
+
+    // Nothing is written when nothing goes wrong, whichever writes it.
+    let quiet = temp_dir()!
+    println(says(|| save_on_panic("{quiet}/a.log", Tape.record([("until", "1200")], 4000), reads)))
+    recorded("{quiet}/b.log", [("until", "1200")], quietly)
+    println("{list(quiet)!} {exists("{quiet}/a.log")}")
+    remove_dir_all(quiet)!
+    // out: assertion failed: after event 40399 the sum is 9130237168498867490
+    // out: true, true, 40399, true
+    // out: [(panic, assertion failed: after event 40399 the sum is 9130237168498867490), (panic_at, replay_ring.calx:37:9)]
+    // out: true true 0
+    // out: true
+    // out: true
+    // out: ended with 4007001439709522015
+    // out: [] false
+}

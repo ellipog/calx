@@ -1,0 +1,100 @@
+// A log whose checksums are right and whose contents aren't is damaged as one with a wrong checksum is:
+// `calx replay` ends with 3 and says at which event, whatever was asked of it, and so does the program
+// that's told to play it.
+// mode: once
+// file: main.calx
+import std.bytes.{put_u32_le, put_u64_le, u64_le}
+import std.env.{script, variable}
+import std.fs.{read_text, write}
+import std.path.{join, parent_dir}
+import std.process.{Command, output_all}
+import std.replay.{Tape}
+import std.zlib.{crc32}
+
+// The log with its last byte changed and the checksum of its last part made right again.
+fn with_last(log: List<u8>, to: u8) -> List<u8> {
+    var at: usize = 12
+    while at + 12 + usize.wrap(u64_le(log, at)) < log.len() {
+        at += 12 + usize.wrap(u64_le(log, at))
+    }
+    var part: List<u8> = log[at + 12..].copy()
+    part[part.len() - 1] = to
+    var out: List<u8> = log[..at].copy()
+    put_u64_le(mut out, u64(part.len()))
+    put_u32_le(mut out, crc32(part))
+    out.extend(part)
+    return out
+}
+
+fn main() {
+    let dir = parent_dir(script()!)!
+    var t = Tape.record([("log", "good.log")])
+    for n in 0u64..3 {
+        _ = t.number("n", || n + 5)
+        t.check("sum", n * 2)
+    }
+    write(join(dir.copy(), "good.log"), t.log())!
+    // A number that goes on after the log's end.
+    write(join(dir.copy(), "bad.log"), with_last(t.log(), 255))!
+
+    let calx = variable("CALX") ?? String("calx")
+    var all = List<Command>()
+    let lines = [
+        "replay good.log", "replay bad.log", "replay --json bad.log", "replay good.log bad.log", "replay bad.log good.log",
+        "replay --json good.log bad.log", "replay bad.log game.calx", "replay --json bad.log game.calx",
+        "replay --release bad.log game.calx a_test",
+    ]
+    for line in lines {
+        var words = List<String>()
+        for w in line.split(" ") {
+            words.push(w.copy())
+        }
+        all.push(Command.new(calx.copy()).args(words).dir(dir.copy()))
+    }
+    let result = join(dir.copy(), "result")
+    all.push(Command.new(calx).args(["run", "game.calx"]).dir(dir).env("CALX_REPLAY_LOG", "bad.log").env("CALX_REPLAY_RESULT", result.copy()))
+    for (i, o) in output_all(all, 4)!.enumerate() {
+        println("{o.status.code ?? -1} {if i < lines.len() { lines[i] } else { "run game.calx" }}")
+        for l in "{o.text()}{o.error_text()}".lines() {
+            if not l.trim().starts_with("at ") {
+                println("  {l[(l.find("bad.log") ?? 0)..]}")
+            }
+        }
+    }
+    println("{(read_text(result)! ?? "").lines()}")
+    // out: 0 replay good.log
+    // out:   good.log holds 6 events
+    // out:     n    3
+    // out:     sum  3
+    // out:   log: good.log
+    // out: 3 replay bad.log
+    // out:   bad.log is damaged at event 5
+    // out: 3 replay --json bad.log
+    // out:   bad.log is damaged at event 5"}
+    // out: 3 replay good.log bad.log
+    // out:   bad.log is damaged at event 5
+    // out: 3 replay bad.log good.log
+    // out:   bad.log is damaged at event 5
+    // out: 3 replay --json good.log bad.log
+    // out:   bad.log is damaged at event 5"}
+    // out: 3 replay bad.log game.calx
+    // out:   bad.log is damaged at event 5
+    // out: 3 replay --json bad.log game.calx
+    // out:   bad.log is damaged at event 5"}
+    // out: 3 replay --release bad.log game.calx a_test
+    // out:   bad.log is damaged at event 5
+    // out: 101 run game.calx
+    // out:   bad.log can't be played: damaged at event 5
+    // out: [unreadable, 0, damaged at event 5]
+}
+
+// file: game.calx
+import std.replay.{Tape, recorded}
+
+fn play(t: mut Tape) {
+    println("it plays {t.number("n", || 1)}")
+}
+
+fn main() {
+    recorded("good.log", [], play)
+}

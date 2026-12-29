@@ -109,6 +109,7 @@ const std::vector<HelpGroup>& help_groups() {
           {"build", "FILE", "build a program (`-o` names the output)"},
           {"check", "FILE", "check a program without building it"},
           {"test", "FILE [NAMES]", "run a file's @test functions, as many at once as there are processors; names pick tests"},
+          {"replay", "LOG [LOG | FILE]", "say what a log of std.replay holds, where two differ, or whether a program still does the same"},
           {"eval", "CODE", "run code and print its last value: `calx eval \"1 << 20\"`"}}},
         {"tools",
          {{"fmt", "PATHS", "format .calx files, or a folder's (`--check` changes nothing, `--stdin` reads standard input)"},
@@ -214,6 +215,8 @@ int usage(bool asked = false) {
         "  run       build a program and run it; arguments after -- go to the program\n"
         "  test      build a file's @test functions and run each, as many at once as there are\n"
         "            processors; names after the file pick the tests whose names hold one\n"
+        "  replay    say what a log of std.replay holds, or where it differs from another, or run a\n"
+        "            program with it: calx replay LOG [OTHER | FILE.calx [TEST]]\n"
         "  eval      run code given as one argument, and print its last expression's value:\n"
         "            calx eval \"1 << 20\", or calx eval \"let x = 3; x * x\"\n"
         "  emit-c    print the C a program compiles to (-o names a file)\n"
@@ -1503,6 +1506,15 @@ fn main() {
 }
 )";
 
+// The program `calx replay` builds. What it does is in std, beside the logs' format, so there's one
+// reader of it.
+const char* const kReplayProgram = R"(import std.replay.command.{run}
+
+fn main() {
+    run()
+}
+)";
+
 int serve_usage(FILE* to) {
     std::fputs("usage: calx serve [folder] [--port N] [--bind ADDRESS]\n"
                "\n"
@@ -1672,14 +1684,14 @@ void cant_run(const std::string& exe) {
     std::fprintf(stderr, "calx: can't run %s%s%s\n", exe.c_str(), why.empty() ? "" : ": ", why.c_str());
 }
 
-// Where `run`, `test` and `serve` start the program `exe` they built (CLX-432): on Windows a path
+// Where `run`, `test`, `serve` and `replay` start the program `exe` they built (CLX-432): on Windows a path
 // of its own for each script, by its full path, and each kind and mode of build, so the
 // firewall's answer for it holds when it's built again. It's named for the script, and for its
 // folder too when the script is `main`, so the firewall's question says which program asks.
-RunPath run_path(const Options& opt, bool serve, const std::string& exe) {
+RunPath run_path(const Options& opt, bool ours, const std::string& exe) {
     namespace fs = std::filesystem;
-    std::string where = "serve", name = "calx-serve";
-    if (!serve) {
+    std::string where = opt.command, name = "calx-" + opt.command;
+    if (!ours) {
         std::error_code ec;
         fs::path full = fs::absolute(fs::path(opt.input), ec).lexically_normal();
         where = full.string();
@@ -1705,7 +1717,7 @@ std::string runner_of(const Options& opt) {
 
 // What `run`, `build` and `test` do with the program they built, or found unchanged in the cache,
 // `reused` saying which, the build having started at `t0`.
-int finish(const Options& opt, bool serve, const std::string& exe, const std::vector<std::string>& tests,
+int finish(const Options& opt, bool ours, const std::string& exe, const std::vector<std::string>& tests,
            std::chrono::steady_clock::time_point t0, bool reused) {
     if (opt.command == "build") {
         std::string out = build_output_path(opt);
@@ -1780,7 +1792,7 @@ int finish(const Options& opt, bool serve, const std::string& exe, const std::ve
         }
         return status;
     }
-    RunPath at = run_path(opt, serve, exe);
+    RunPath at = run_path(opt, ours, exe);
     if (opt.verbose) std::fprintf(stderr, "running %s\n", at.path().c_str());
     if (opt.command == "test") {
         set_run_environment(opt.input);
@@ -1797,11 +1809,12 @@ int finish(const Options& opt, bool serve, const std::string& exe, const std::ve
     // `sys.argv[0]`, rather than the cached program's path, so `std.env.program()` names it.
     // Its full path is `std.env.script()`, as Python's `__file__` is, and this compiler's is in
     // CALX, as Python's `sys.executable` is.
-    if (!serve) set_run_environment(opt.input);
+    // `calx replay`'s program starts this compiler, which it finds the same way.
+    if (!ours || opt.command == "replay") set_run_environment(opt.input);
     // The runner is argv[0] itself, so it gets its own path there.
     std::string runner = runner_of(opt);
     if (!runner.empty()) run.insert(run.begin(), runner);
-    int status = run_last(run, !runner.empty() ? "" : serve ? opt.command : opt.input, &at);
+    int status = run_last(run, !runner.empty() ? "" : ours ? opt.command : opt.input, &at);
     if (status < 0) {
         cant_run(at.path());
         return 1;
@@ -1994,16 +2007,21 @@ int main(int argc, char** argv) {
         return run_check_batch(rest[1], rest[2]);
     }
     if (opt.command == "lsp") return run_lsp(rest);
-    bool serve = opt.command == "serve";
-    if (serve) {
+    // Whether the program is one of the compiler's own, so there's no file to read or watch.
+    bool ours = opt.command == "serve" || opt.command == "replay";
+    if (opt.command == "serve") {
         int status = serve_options(rest, opt);
         if (status >= 0) return status;
     }
-    bool direct = !is_command(opt.command) && !serve;
+    if (opt.command == "replay") {
+        opt.input = "replay";
+        opt.program_args = rest;
+    }
+    bool direct = !is_command(opt.command) && !ours;
     if (direct) {
         if (int status = direct_run(argc, argv, opt)) return status;
     }
-    for (int i = 2; i < argc && !direct && !serve; i++) {
+    for (int i = 2; i < argc && !direct && !ours; i++) {
         std::string a = argv[i];
         if (a == "--") {
             for (int j = i + 1; j < argc; j++) opt.program_args.push_back(argv[j]);
@@ -2216,7 +2234,7 @@ int main(int argc, char** argv) {
     std::string record;
     // Nothing's checked out around code given on the command line or by an editor (CLX-847). A sealed
     // build doesn't ask, as a repository's own settings can name programs for git to run (CLX-968).
-    std::string main_file = opt.command == "eval" || serve || opt.stdin_text || opt.sealing.on ? std::string() : opt.input;
+    std::string main_file = opt.command == "eval" || ours || opt.stdin_text || opt.sealing.on ? std::string() : opt.input;
     if ((opt.command == "run" || opt.command == "build" || opt.command == "test" || opt.command == "check") &&
         !opt.stdin_text && !opt.xcframework && (!opt.json || opt.command == "check")) {
         record = record_for(opt);
@@ -2235,7 +2253,7 @@ int main(int argc, char** argv) {
             }
             if (opt.timings) std::fprintf(stderr, "nothing changed: reused the cached program (%.1f ms)\n", ms(t0));
             opt.library_folders = found.library_folders;
-            return finish(opt, serve, found.exe, found.tests, t0, true);
+            return finish(opt, ours, found.exe, found.tests, t0, true);
         }
     }
     bool color = term::err().color;
@@ -2246,7 +2264,7 @@ int main(int argc, char** argv) {
         building.emplace("Building " + opt.input);
     }
     auto front = std::make_unique<Front>();
-    bool incr_eligible = !serve && !opt.xcframework && !opt.plugin && !opt.effective_safe_only() && !is_wasm(opt.target) &&
+    bool incr_eligible = !ours && !opt.xcframework && !opt.plugin && !opt.effective_safe_only() && !is_wasm(opt.target) &&
                          (opt.command == "check" || opt.command == "build" || opt.command == "run" || opt.command == "test");
     std::string incr_path = incr_eligible ? incr_manifest_for(opt) : std::string();
     IncrManifest incr_manifest;
@@ -2342,8 +2360,8 @@ int main(int argc, char** argv) {
                 plain->check(plain->sources.add("eval", eval_program(code, false)), opt, color);
                 if (plain->ok()) front = std::move(plain);
             }
-        } else if (serve) {
-            front->check(front->sources.add("serve", kServeProgram), opt, color);
+        } else if (ours) {
+            front->check(front->sources.add(opt.command, opt.command == "serve" ? kServeProgram : kReplayProgram), opt, color);
         } else {
             std::uint32_t file;
             if (opt.stdin_text) {
@@ -2807,5 +2825,5 @@ int main(int argc, char** argv) {
     // is left for the system to free as the process ends: freeing its many small pieces one at a
     // time took a cached build of a program that uses std.regex half a millisecond (CLX-240).
     (void)front.release();
-    return finish(opt, serve, b.exe, tests, t0, b.reused);
+    return finish(opt, ours, b.exe, tests, t0, b.reused);
 }

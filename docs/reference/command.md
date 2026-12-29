@@ -1,6 +1,6 @@
 ---
 title: The calx command
-description: Starting, checking, building, running, testing and formatting Calx programs, running code from the command line, serving a folder, the build modes, packages and calx.lock, and the object cache.
+description: Starting, checking, building, running, testing, replaying and formatting Calx programs, running code from the command line, serving a folder, the build modes, packages and calx.lock, and the object cache.
 ---
 
 # The `calx` command
@@ -23,6 +23,8 @@ calx build --target wasm32 plugin.calx  # build a freestanding WebAssembly modul
 calx build --target wasm32 --sealed --trust-package sdk plugin.calx  # the same, of source nobody has looked at
 calx build --xcframework core.calx  # for an iPhone and the simulator, in an XCFramework Xcode links
 calx test tool.calx           # run its @test functions, each in a process of its own
+calx replay crash.log         # say what a log holds
+calx replay crash.log tool.calx  # run the program as it went when it wrote the log
 calx eval "1 << 20"           # run code given on the command line, and print its value
 calx fmt                       # format the .calx files here, in Calx's one format
 calx serve                     # serve this folder's files at http://127.0.0.1:8000/
@@ -190,6 +192,39 @@ That's what it prints to a pipe or a file. In a terminal, each test starts with 
 | `--save` | Keeps what fails in `FILE.cases` beside the file, a line for each. It's tried first from then on, with or without `--save` |
 | `--workers N` | Runs each test's `parallel for` loops on N workers |
 
+## Playing a log
+
+A program that asks for the time, its input and the rest of the outside through a [`Tape`](../std/replay.md) can write down what it was told, and be run again as it went. `calx replay` says what such a log holds, and where two of them first differ:
+
+```text
+$ calx replay crash.log
+crash.log holds 9 events
+  password  1
+  luck      4
+  sum       4
+game: dice
+log: crash.log
+panic: assertion failed: turn 3 went wrong
+panic_at: game.calx:21:9
+$ calx replay crash.log yesterday.log
+they differ at event 3:
+  crash.log: `luck` 2
+  yesterday.log: `luck` 6
+```
+
+With a program after the log, it runs the program, which plays the log if it was written by [`recorded`](../std/replay.md#from-the-command-line), and says whether it still does the same:
+
+```text
+$ calx replay crash.log game.calx
+panic at game.calx:21:9: assertion failed: turn 3 went wrong
+...
+the same: 9 events, and the same panic, `assertion failed: turn 3 went wrong`
+```
+
+A log that a test wrote knows its name, so `calx replay failed.log tests.calx` runs that test, and a name after the file runs another, which then plays the log. It takes the whole name. Nothing is written over the log that's played. `--release` builds the program optimized, and arguments after `--` go to it. `--json` prints the answer as a line of JSON.
+
+It exits with 0 if everything was the same, the panic and where it was with it, 1 if something differs, as when two logs were given and their `about` does, 2 if it was asked wrong or can't read a file, and 3 if it can't tell: the log is damaged or of another version, or the program doesn't build or never asked for it. Ctrl+C stops the program too. In a terminal, a signal sent to `calx replay` alone ends `calx test` but can leave the test it runs going.
+
 ## Running code from the command line
 
 `calx eval` runs code given as one argument, as `python -c` does, and prints the value of its last statement, if it has one:
@@ -270,6 +305,7 @@ Serving HTTP on 127.0.0.1 port 8000 (http://127.0.0.1:8000/) ...
 | 1 | The program has errors, or building it failed |
 | 2 | The command line is wrong, such as a name that's neither a command nor a file to run |
 | 1 | `calx test`: a test failed, no test's name held one of the names given, or the file has no tests |
+| 3 | [`calx replay`](#playing-a-log): it can't tell whether it's the same |
 | *the code's* | `calx eval` exits with the status of the program its code became, or 1 if the code has errors |
 | *the program's* | `calx run`, and `calx file.calx`, exit with the program's status: 0, 101 after a [panic](printing.md#panics), or 102 when a debug build finds memory that was never freed |
 
