@@ -14546,6 +14546,13 @@ private:
         e->call = CallKind::convert;
         e->conv = Conv::exact;
         e->named_type = T.string;
+        if (a->kind == ExprKind::string_lit && !a->parts->interpolations.empty()) {
+            if (check(a, nullptr) == T.string) {
+                error(a->span, "remove the surrounding " + q(path_text(e->callee->path) + "(...)") +
+                                   " because interpolation already produces a `String`");
+            }
+            return T.error;
+        }
         Type* from = check(a, T.str);
         return is_bad(from) ? T.error : T.string;
     }

@@ -1,0 +1,18 @@
+// Only the built-in conversion can be dropped. A str parameter still needs a different type.
+type Label = String
+
+fn use_view(value: str) {
+    println(value)
+}
+
+fn main() {
+    let model = "paper"
+    _ = String("ink:{model}")    // error: remove the surrounding `String(...)` because interpolation already produces a `String`
+    _ = String(#"ink:#{model}"#)    // error: remove the surrounding `String(...)`
+    _ = Label("ink:{model}")    // error: remove the surrounding `Label(...)`
+    use_view("ink:{model}")    // error: take a `String` here instead
+    _ = String(1)    // error: expected `str`, found `i32`
+    _ = String("paper")
+    _ = String()
+    _ = "ink:{model}"
+}
