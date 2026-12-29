@@ -242,7 +242,7 @@ A `parallel for` over regions that send each other messages is how Calx runs act
 
 ## The threads
 
-By default, a `parallel for` runs on as many threads as there are logical processors the program may run on, counting the thread that reaches the loop, and on Linux no more than its cgroup's CPU quota comes to, rounded up ([std.process](../std/process.md#this-process)). [`std.pool.set_workers(n)`](../std/pool.md) changes that. On a thread that [`Thread.spawn`](../std/thread.md) started, every `parallel for` runs on that thread alone, unless it names a pool.
+By default, a `parallel for` runs on as many threads as there are logical processors the program may run on, counting the thread that reaches the loop, and on Linux no more than its cgroup's CPU quota comes to, rounded up ([std.process](../std/process.md#this-process)). [`std.pool.set_workers(n)`](../std/pool.md) changes that. On any other than the program's main thread, whether [`Thread.spawn`](../std/thread.md) or C started it, every `parallel for` runs on that thread alone, unless it names a pool.
 
 ### On a pool of its own
 
@@ -266,6 +266,7 @@ fn main() {
 - It gives the result the main pool would, as any `parallel for` gives the same result with any number of threads.
 - A loop inside one runs on the outer loop's pool, whichever it names, so its output and its panics go where the outer loop's do.
 - One thread at a time runs a loop on a pool; another thread that reaches a loop on it waits until that's done.
+- In a C-ABI library, whose host's threads may reach loops on the main pool at once, the others don't wait: each runs its loop alone, on its own thread. `calx_shutdown` ends the pool's threads ([unloading](embedding.md#unloading)).
 
 Each thread's stack is 8 MiB, as the main thread's is, so an iteration can recurse as deep as the code outside the loop can (D135).
 

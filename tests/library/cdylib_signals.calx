@@ -1,0 +1,264 @@
+// A C-ABI library that handles signals with std.signal and has text for the terminal's end with
+// std.term, in a host with handlers of its own. The library hears a request to stop while it runs.
+// `calx_shutdown` gives the host back what it had, wakes a thread of the library's that waits for a
+// signal, and the library can then be unloaded, loaded again, or started again; a signal that comes
+// after is the host's, where it used to call code that was gone. It returns while the host's own
+// handler is still busy, too, and leaves alone a handler the host has set since.
+// mode: once
+// file: main.calx
+import std.env.{os, script, variable}
+import std.path.{join, parent_dir}
+import std.process.{Command}
+
+fn run(exe: String, args: List<String>, dir: String) -> String {
+    match Command.new(exe).args(args).dir(dir).output() {
+        ok(o) => {
+            if o.status.success() {
+                let text = o.text().trim_end()
+                return if text == "" { String("ok") } else { text }
+            }
+            return "{"{o.text()}{o.error_text()}".trim_end()} [{o.status}]"
+        },
+        err(e) => return "can't run {exe}: {e}",
+    }
+}
+
+fn main() {
+    let calx = variable("CALX") ?? String("calx")
+    let clang = variable("CALX_CC") ?? String("clang")
+    let dir = parent_dir(script()!)!
+    let windows = os() == "windows"
+    let host = join(dir.copy(), if windows { "host.exe" } else { "host" })
+    var cc: List<String> = ["host.c", "-Wall", "-Wextra", "-Werror", "-o", host.copy()]
+    if os() == "linux" {
+        cc.push("-ldl")
+    }
+    println("host: {run(clang, cc, dir.copy())}")    // out: host: ok
+    for mode in ["debug", "release"] {
+        let lib = "{mode}{if windows { ".dll" } else if os() == "macos" { ".dylib" } else { ".so" }}"
+        var words: List<String> = ["build", "--cdylib", "core.calx", "-o", lib.copy()]
+        if mode == "release" {
+            words.push("--release")
+        }
+        println("{mode}: {run(calx.copy(), words, dir.copy())}")
+        for part in ["again", "restart", "busy", "since"] {
+            println(run(host.copy(), [join(dir.copy(), lib), String(part)], dir.copy()))
+        }
+    }
+    // out: debug: ok
+    // out: [put back][put back][put back]again: library 3, host 3, waiting threads told 3, gone 3, as it was 3
+    // out: [put back][put back][put back]restart: library 3, host 3, waiting threads told 3, gone 1, as it was 3
+    // out: [put back]busy: stopped in time 1
+    // out: [put back]since: library 0, host 1
+    // out: release: ok
+    // out: [put back][put back][put back]again: library 3, host 3, waiting threads told 3, gone 3, as it was 3
+    // out: [put back][put back][put back]restart: library 3, host 3, waiting threads told 3, gone 1, as it was 3
+    // out: [put back]busy: stopped in time 1
+    // out: [put back]since: library 0, host 1
+}
+
+// file: core.calx
+import std.signal.{Signal, handle, wait}
+import std.term.{at_exit}
+import std.thread.{Task, stopping}
+
+struct Listener {
+    heard: extern "C" fn(i32)
+}
+
+unsafe impl Send for Listener {}
+
+impl Task for Listener {
+    fn run(own self) {
+        while not unsafe { stopping() } {
+            if wait() == some(Signal.Terminate) {
+                unsafe { (self.heard)(1) }
+            }
+        }
+        unsafe { (self.heard)(0) }
+    }
+}
+
+/// Handles the request to stop, and starts a thread that waits for it and calls `heard` with 1 each
+/// time, and with 0 as it ends.
+@export_c
+fn core_listen(heard: extern "C" fn(i32)) {
+    at_exit("[put back]")
+    handle([Signal.Terminate])
+    _ = unsafe { Thread.spawn(Listener { heard: heard }) }
+}
+
+// file: host.c
+#define _CRT_SECURE_NO_WARNINGS
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+static int host_heard, library_heard, told;
+#define READ(x) __atomic_load_n(&(x), __ATOMIC_SEQ_CST)
+#define COUNT(x) __atomic_fetch_add(&(x), 1, __ATOMIC_SEQ_CST)
+
+#ifdef _WIN32
+#include <windows.h>
+typedef HMODULE library;
+static library load(const char* p) { return LoadLibraryA(p); }
+static void* find(library h, const char* n) { return (void*)GetProcAddress(h, n); }
+static void nap(int ms) { Sleep((DWORD)ms); }
+static int slow_host;
+static BOOL WINAPI mine(DWORD event) {
+    (void)event;
+    COUNT(host_heard);
+    while (READ(slow_host)) Sleep(1);
+    return TRUE;
+}
+static void hear(void) { SetConsoleCtrlHandler(mine, TRUE); }
+static void ask(void) { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, 0); }
+static int as_it_was(void) { return 1; }
+#else
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <signal.h>
+#include <unistd.h>
+typedef void* library;
+static library load(const char* p) { return dlopen(p, RTLD_NOW | RTLD_LOCAL); }
+static void* find(library h, const char* n) { return dlsym(h, n); }
+static void nap(int ms) { usleep((useconds_t)ms * 1000); }
+static void mine(int sig) {
+    (void)sig;
+    COUNT(host_heard);
+}
+static void hear(void) { signal(SIGTERM, mine); }
+static void ask(void) { kill(getpid(), SIGTERM); }
+/* The host's handler for the one it handles, and the system's for the others std.term looks after. */
+static int as_it_was(void) {
+    static const int others[] = {SIGINT, SIGHUP, SIGQUIT};
+    struct sigaction now;
+    for (int i = 0; i < 3; i++) {
+        if (sigaction(others[i], NULL, &now) != 0 || now.sa_handler != SIG_DFL) return 0;
+    }
+    return sigaction(SIGTERM, NULL, &now) == 0 && now.sa_handler == mine;
+}
+#endif
+
+static library lib;
+static void (*init)(void);
+static int (*down)(void);
+static void (*listens)(void (*)(int32_t));
+
+static int open_library(const char* path) {
+    lib = load(path);
+    if (!lib) return 0;
+    init = (void (*)(void))find(lib, "calx_init");
+    down = (int (*)(void))find(lib, "calx_shutdown");
+    listens = (void (*)(void (*)(int32_t)))find(lib, "core_listen");
+    return init && down && listens;
+}
+
+static int unloaded(const char* path) {
+#ifdef _WIN32
+    const char* name = strrchr(path, '\\') ? strrchr(path, '\\') + 1 : path;
+    FreeLibrary(lib);
+    for (int i = 0; i < 5000; i++) {
+        if (!GetModuleHandleA(name)) return 1;
+        nap(1);
+    }
+    return 0;
+#else
+    (void)path;
+    /* Nothing holds the library for its thread here, which has said it's ending. */
+    nap(100);
+    dlclose(lib);
+    return 1;
+#endif
+}
+
+/* Up to 5 s for `what` to be `n`, and a moment more, in which it mustn't go past it. */
+static int comes_to(int* what, int n) {
+    for (int i = 0; i < 5000 && __atomic_load_n(what, __ATOMIC_SEQ_CST) < n; i++) nap(1);
+    nap(5);
+    return __atomic_load_n(what, __ATOMIC_SEQ_CST);
+}
+
+static void heard(int32_t n) {
+    if (n) COUNT(library_heard);
+    else COUNT(told);
+}
+
+static int parts(const char* path, const char* part) {
+    int gone = 0, was = 0;
+    if (!open_library(path)) return 3;
+    if (!strcmp(part, "again") || !strcmp(part, "restart")) {
+        int again = !strcmp(part, "again");
+        hear();
+        for (int i = 1; i <= 3; i++) {
+            if (again && i > 1 && !open_library(path)) return 3;
+            init();
+            listens(heard);
+            ask();
+            comes_to(&library_heard, i);
+            if (READ(host_heard) != i - 1) return 4;
+            if (down() != 0) return 5;
+            comes_to(&told, i);
+            was += as_it_was();
+            if (again) gone += unloaded(path);
+            ask();
+            comes_to(&host_heard, i);
+        }
+        if (!again) gone = unloaded(path);
+        ask();
+        comes_to(&host_heard, 4);
+        printf("%s: library %d, host %d, waiting threads told %d, gone %d, as it was %d\n", part, library_heard,
+               READ(host_heard) - 1, told, gone, was);
+    } else if (!strcmp(part, "busy")) {
+        init();
+        listens(heard);
+#ifdef _WIN32
+        /* Windows calls the last handler set first, and lets no handler be taken back meanwhile. */
+        hear();
+        __atomic_store_n(&slow_host, 1, __ATOMIC_SEQ_CST);
+        ask();
+        comes_to(&host_heard, 1);
+        ULONGLONG from = GetTickCount64();
+        down();
+        int in_time = GetTickCount64() - from < 3000;
+        __atomic_store_n(&slow_host, 0, __ATOMIC_SEQ_CST);
+#else
+        down();
+        int in_time = 1;
+#endif
+        printf("busy: stopped in time %d\n", in_time);
+    } else if (!strcmp(part, "since")) {
+        init();
+        listens(heard);
+        hear();
+        down();
+        comes_to(&told, 1);
+        ask();
+        comes_to(&host_heard, 1);
+        printf("since: library %d, host %d\n", library_heard, READ(host_heard));
+    }
+    return 0;
+}
+
+int main(int argc, char** argv) {
+    if (argc < 3) return 2;
+#ifdef _WIN32
+    /* In a console of its own, so nobody else is asked to stop. */
+    if (argc == 3) {
+        char line[2048];
+        STARTUPINFOA start = {0};
+        PROCESS_INFORMATION child;
+        DWORD status = 1;
+        snprintf(line, sizeof line, "\"%s\" \"%s\" %s inner", argv[0], argv[1], argv[2]);
+        start.cb = sizeof start;
+        start.dwFlags = STARTF_USESTDHANDLES;
+        start.hStdOutput = GetStdHandle(STD_OUTPUT_HANDLE);
+        start.hStdError = GetStdHandle(STD_ERROR_HANDLE);
+        if (!CreateProcessA(NULL, line, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &start, &child)) return 6;
+        WaitForSingleObject(child.hProcess, INFINITE);
+        GetExitCodeProcess(child.hProcess, &status);
+        return (int)status;
+    }
+#endif
+    return parts(argv[1], argv[2]);
+}
