@@ -3292,6 +3292,7 @@ private:
         Type* et = t->elem;
         std::string l = ctype(t), el = ctype(et), p = tmp(), v = tmp(), r = tmp(), i = tmp();
         std::string head = "({ " + l + "* " + p + " = " + address(recv) + "; ";
+        late_receiver(e, p, head);
         switch (e->bmethod) {
             case BMethod::push: return head + el + " " + v + " = " + value(e->args[0].value, et) + "; " + l + "_push(" + p + ", " + v + "); })";
             case BMethod::pop: {
@@ -3342,6 +3343,7 @@ private:
         auto arg = [&](std::size_t k) { return value(e->args[k].value, e->args[k].value->type); };
         std::string head = "({ " + m + "* " + p + " = " + address(recv) + "; ";
         std::string view = "({ const " + m + "* " + p + " = " + address(recv) + "; ";
+        if (late_receiver(e, p, head)) view = head;
         std::string o = e->type ? ctype(e->type) : "";
         switch (e->bmethod) {
             case BMethod::len: return "((cx_usize)(" + expr(recv) + ").count)";
@@ -3430,6 +3432,7 @@ private:
         std::string tc = ctype(t), lf = sorted_leaf(t), p = tmp(), key = tmp(), r = tmp();
         std::string head = "({ " + tc + "* " + p + " = " + address(recv) + "; ";
         std::string view = "({ const " + tc + "* " + p + " = " + address(recv) + "; ";
+        if (late_receiver(e, p, head)) view = head;
         auto look = [&](Expr* a) { return lookup_ctype(t) + " " + key + " = " + lookup_value(a, t) + "; "; };
         std::string o = ctype(e->type);
         switch (e->bmethod) {
@@ -3915,6 +3918,7 @@ $dropall    cx_jt_clear(&m->t);
         std::string tc = ctype(t), p = tmp(), key = tmp(), i = tmp();
         std::string head = "({ " + tc + "* " + p + " = " + address(recv) + "; ";
         std::string view = "({ const " + tc + "* " + p + " = " + address(recv) + "; ";
+        if (late_receiver(e, p, head)) view = head;
         auto look = [&](Expr* a) { return lookup_ctype(t) + " " + key + " = " + lookup_value(a, t) + "; "; };
         auto found = [&](Expr* a) -> std::string {
             return InOrder() << look(a) << "cx_i32 " << i << " = " << table_fn("find", t) << "(" << p << ", " << key << ", " << lookup_hash(t, key, a) << "); ";
@@ -4375,6 +4379,7 @@ $dropall    m->len = 0;
         std::string tc = ctype(t), p = tmp(), key = tmp(), i = tmp();
         std::string head = "({ " + tc + "* " + p + " = " + address(recv) + "; ";
         std::string view = "({ const " + tc + "* " + p + " = " + address(recv) + "; ";
+        if (late_receiver(e, p, head)) view = head;
         auto look = [&](Expr* a) { return lookup_ctype(t) + " " + key + " = " + lookup_value(a, t) + "; "; };
         auto found = [&](Expr* a) -> std::string {
             return InOrder() << look(a) << "cx_i64 " << i << " = " << table_fn("find", t) << "(" << p << ", " << key << ", " << lookup_hash(t, key, a) << "); ";
@@ -4436,6 +4441,7 @@ $dropall    m->len = 0;
         std::string tc = ctype(t), p = tmp(), key = tmp(), i = tmp();
         std::string head = "({ " + tc + "* " + p + " = " + address(recv) + "; ";
         std::string view = "({ const " + tc + "* " + p + " = " + address(recv) + "; ";
+        if (late_receiver(e, p, head)) view = head;
         auto found = [&](Expr* a) -> std::string {
             return InOrder() << lookup_ctype(t) << " " << key << " = " << lookup_value(a, t) << "; cx_usize " << i << " = " << table_fn("find", t) << "(" << p <<
                    ", " << key << ", " << lookup_hash(t, key, a) << "); ";
@@ -8703,6 +8709,31 @@ $dropall    m->len = 0;
         }
     }
 
+    // When an argument of the built-in method `e` can give a collection its receiver is in other memory: the
+    // receiver's indexes are worked out first, in `open`, which starts the method's C, and `p` is the
+    // receiver's address, found where it's used, after the arguments.
+    bool late_receiver(Expr* e, std::string& p, std::string& open) {
+        std::vector<Operand> later;
+        for (const Arg& a : e->args) {
+            // A closure runs while the receiver is in use.
+            if (a.value->kind != ExprKind::closure) later.push_back({a.value, a.value->type});
+        }
+        return late_receiver(e->callee->lhs, later, p, open);
+    }
+
+    bool late_receiver(Expr* recv, const std::vector<Operand>& later, std::string& p, std::string& open) {
+        if (!is_place(recv) || !through_memory(recv) || !place_root_local(recv)) return false;
+        if (std::none_of(later.begin(), later.end(), [&](const Operand& o) { return disturbs(o.e, recv); })) return false;
+        std::string decls;
+        std::vector<const Expr*> keys;
+        // `p` is written more than once, so a key that has to be made is made here.
+        hold_indexes(recv, later, decls, keys, true);
+        p = "(" + address(recv) + ")";
+        for (const Expr* k : keys) held_indexes_.erase(k);
+        open = "({ " + decls;
+        return true;
+    }
+
     // The operands from `last` on, the last one with an effect, that must be worked out before the
     // ones after them, which only read, or move a value out. C leaves the order open, and clang
     // takes a call's arguments from the right when it compiles for MSVC.
@@ -9302,14 +9333,19 @@ $dropall    m->len = 0;
         Type* at = e->lhs->type;
         if (at->kind == TypeKind::slot_map) {
             if (uses_) uses_->add_slots(at);
-            std::string b = tmp();
-            return InOrder() << "({ const " << ctype(at) << "* " << b << " = " << address(e->lhs) << "; " << ctype(at) << "_find(" << b << ", " <<
-                   value(e->rhs, e->rhs->type) << "); })";
+            std::string b = tmp(), open, h = tmp();
+            if (!late_receiver(e->lhs, {{e->rhs, e->rhs->type}}, b, open)) {
+                open = "({ const " + ctype(at) + "* " + b + " = " + address(e->lhs) + "; ";
+            }
+            return InOrder() << open << "cx_handle " << h << " = " << value(e->rhs, e->rhs->type) << "; " << ctype(at) << "_find(" << b << ", " << h <<
+                   "); })";
         }
         std::string vp = ctype(at->elem) + "*";
-        std::string b = tmp(), k = tmp(), i = tmp();
-        std::string head = InOrder() << "({ const " << ctype(at) << "* " << b << " = " << address(e->lhs) << "; " << lookup_ctype(at) << " " << k <<
-                           " = " << lookup_value(e->rhs, at) << "; ";
+        std::string b = tmp(), k = tmp(), i = tmp(), open;
+        if (!late_receiver(e->lhs, {{e->rhs, e->rhs->type}}, b, open)) {
+            open = "({ const " + ctype(at) + "* " + b + " = " + address(e->lhs) + "; ";
+        }
+        std::string head = InOrder() << open << lookup_ctype(at) << " " << k << " = " << lookup_value(e->rhs, at) << "; ";
         if (at->table == TableKind::sorted) {
             if (uses_) uses_->add_table(at);
             return head + "(" + vp + ")" + ctype(at) + "_at(" + b + ", " + k + "); })";
@@ -11121,6 +11157,7 @@ $dropall    m->len = 0;
         auto arg = [&](std::size_t k, Type* want) { return value(e->args[k].value, want); };
         std::string head = "({ " + d + "* " + p + " = " + address(recv) + "; ";
         std::string view = "({ const " + d + "* " + p + " = " + address(recv) + "; ";
+        if (late_receiver(e, p, head)) view = head;
         // `i`, the slot `k` places past the first.
         auto at = [&](const std::string& k) {
             return "cx_usize " + i + " = " + p + "->head + " + k + "; if (" + i + " >= " + p + "->cap) " + i + " -= " + p + "->cap; ";
@@ -12089,6 +12126,7 @@ $dropall    m->len = 0;
         } else {
             head = "({ " + l + "* " + p + " = " + address_inside(recv) + "; ";
         }
+        bool late = e->bmethod == BMethod::join && late_receiver(e, p, head);
         auto grow = [&](const std::string& extra) {
             if (t->arena_list) {
                 return p + "->ptr = (" + el + "*)cx_arena_grow(" + p + "->arena, " + p + "->ptr, &" + p + "->cap, " + p + "->len, " +
@@ -12239,7 +12277,7 @@ $dropall    m->len = 0;
                     return join_parts(e);
                 }
                 std::string sep = arg_first("cx_str", text_arg(0));
-                return "({ const " + l + "* " + p + " = " + address(recv) + "; " + first +
+                return (late ? head : "({ const " + l + "* " + p + " = " + address(recv) + "; ") + first +
                        (et->kind == TypeKind::string ? "cx_text_join(" : "cx_text_join_str(") + ptr + ", " + len + ", " + sep +
                        ", " + location(e->span) + "); })";
             }

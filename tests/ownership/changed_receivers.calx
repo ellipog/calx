@@ -1,0 +1,221 @@
+// A built-in method's receiver inside another collection is found after the arguments, which can give that
+// collection other memory. Its index is worked out before them, once.
+
+// Adds enough to `xs` to move it, and gives `n`.
+@noinline
+fn grow<T, V>(xs: mut List<T>, make: fn() -> T, n: own V) -> V {
+    for _ in 0..200 {
+        xs.push(make())
+    }
+    return n
+}
+
+@noinline
+fn at(n: usize) -> usize {
+    print("at {n}, ")
+    return n
+}
+
+fn text(n: i32) -> String {
+    return "text {n}, long enough for memory of its own"
+}
+
+fn maps() {
+    var ms: List<Map<i32, String>> = [Map<i32, String>()]
+    ms[at(0)].insert(1, grow(mut ms, || Map<i32, String>(), text(1)))
+    ms[0].insert(grow(mut ms, || Map<i32, String>(), 2), text(2))
+    println("{ms[0].len()} {ms[0][1]} {ms[0][2]}")
+    println("{ms[0].contains(grow(mut ms, || Map<i32, String>(), 1))}")
+    println("{ms[0].remove(grow(mut ms, || Map<i32, String>(), 1))!} {ms[0].len()}")
+
+    var sorted: List<SortedMap<String, i32>> = [SortedMap<String, i32>()]
+    sorted[at(0)].insert(text(1), grow(mut sorted, || SortedMap<String, i32>(), 10))
+    sorted[0].insert(grow(mut sorted, || SortedMap<String, i32>(), text(2)), 20)
+    println("{sorted[0]}")
+    println("{sorted[0].get(grow(mut sorted, || SortedMap<String, i32>(), text(2)))!}")
+    println("{sorted[0].remove(grow(mut sorted, || SortedMap<String, i32>(), text(1)))!} {sorted[0].len()}")
+}
+
+fn sets() {
+    var ss: List<Set<String>> = [Set<String>()]
+    ss[at(0)].insert(grow(mut ss, || Set<String>(), text(1)))
+    println("{ss[0]}")
+    println("{ss[0].contains(grow(mut ss, || Set<String>(), text(1)))}")
+    ss[0].remove(grow(mut ss, || Set<String>(), text(1)))
+    println("{ss[0].len()}")
+
+    var sorted: List<SortedSet<i32>> = [SortedSet<i32>()]
+    sorted[at(0)].insert(grow(mut sorted, || SortedSet<i32>(), 5))
+    println("{sorted[0]}")
+    println("{sorted[0].contains(grow(mut sorted, || SortedSet<i32>(), 5))}")
+}
+
+fn deques() {
+    var ds: List<Deque<String>> = [Deque<String>()]
+    ds[at(0)].push_last(grow(mut ds, || Deque<String>(), text(2)))
+    ds[at(0)].push_first(grow(mut ds, || Deque<String>(), text(1)))
+    println("{ds[0]}")
+}
+
+fn slots() {
+    var ss: List<SlotMap<String>> = [SlotMap<String>()]
+    let h = ss[at(0)].insert(grow(mut ss, || SlotMap<String>(), text(1)))
+    println("{ss[0].contains(grow(mut ss, || SlotMap<String>(), h))}")
+    println("{ss[0].remove(grow(mut ss, || SlotMap<String>(), h))!} {ss[0].len()}")
+}
+
+fn joins() {
+    var rows: List<List<String>> = [["a", "b", "c"]]
+    println("{rows[at(0)].join(grow(mut rows, || List<String>(), String(" and ")))}")
+}
+
+// A map in a map, which the argument makes move.
+@noinline
+fn fill(m: mut Map<i32, Map<i32, i32>>) -> i32 {
+    for i in 10..300 {
+        m.insert(i, Map<i32, i32>())
+    }
+    return 7
+}
+
+fn nested() {
+    var m = Map<i32, Map<i32, i32>>()
+    m.insert(1, Map<i32, i32>())
+    m[1].insert(2, fill(mut m))
+    println("{m[1]} {m.len()}")
+}
+
+// `find` gives a view of what's in the collection, so it's found after the key.
+fn finds() {
+    var ms: List<Map<i32, String>> = [Map<i32, String>()]
+    ms[0].insert(1, text(1))
+    if let v = ms[at(0)].find(grow(mut ms, || Map<i32, String>(), 1)) {
+        println(v)
+    }
+    var sorted: List<SortedMap<i32, i32>> = [SortedMap<i32, i32>()]
+    sorted[0].insert(1, 11)
+    if let v = sorted[at(0)].find(grow(mut sorted, || SortedMap<i32, i32>(), 1)) {
+        println("{v}")
+    }
+    var ss: List<SlotMap<i32>> = [SlotMap<i32>()]
+    let h = ss[0].insert(12)
+    if let v = ss[at(0)].find(grow(mut ss, || SlotMap<i32>(), h)) {
+        println("{v}")
+    }
+}
+
+// A key that's made for the receiver is made once, and freed.
+fn made_keys(n: i32) {
+    var m = Map<String, Deque<i32>>()
+    m.insert("a key that is long enough {n}", Deque<i32>())
+    m["a key that is long enough {n}"].push_last({
+        for i in 0..200 {
+            m.insert(text(i), Deque<i32>())
+        }
+        2
+    })
+    m["a key that is long enough {n}"].push_first({
+        m["a key that is long enough {n}"].push_last(3)
+        1
+    })
+    println("{m["a key that is long enough {n}"]} {m.len()}")
+}
+
+// An index and a key that the argument changes keep what they were.
+fn changed_keys() {
+    var ms: List<Map<i32, i32>> = [Map<i32, i32>(), Map<i32, i32>()]
+    var i: usize = 0
+    var k = 1
+    ms[i].insert(k, {
+        i = 1
+        k = 5
+        grow(mut ms, || Map<i32, i32>(), 7)
+    })
+    println("{ms[0]} {ms[1]}")
+}
+
+fn queues() {
+    var qs: List<PriorityQueue<i32>> = [PriorityQueue<i32>()]
+    qs[at(0)].push(grow(mut qs, || PriorityQueue<i32>(), 3))
+    qs[at(0)].push(grow(mut qs, || PriorityQueue<i32>(), 1))
+    println("{qs[0]}")
+}
+
+fn linked() {
+    var ms: List<LinkedMap<String, i32>> = [LinkedMap<String, i32>()]
+    ms[at(0)].insert(text(1), grow(mut ms, || LinkedMap<String, i32>(), 1))
+    println("{ms[0]}")
+}
+
+struct Holder {
+    all: List<Deque<i32>>,
+}
+
+impl Holder {
+    fn add(mut self) {
+        self.all[at(0)].push_last(grow(mut self.all, || Deque<i32>(), 4))
+        self.all[0].reserve(grow(mut self.all, || Deque<i32>(), 40))
+        println("{self.all[0]} {self.all[0].capacity() >= 40}")
+    }
+}
+
+// The argument can leave before the method runs.
+fn may_fail(fails: bool) -> i32 ! String {
+    if fails {
+        fail "failed"
+    }
+    return 3
+}
+
+fn leaves(fails: bool) -> usize ! String {
+    var ms: List<Map<String, i32>> = [Map<String, i32>()]
+    ms[at(0)].insert(text(1), grow(mut ms, || Map<String, i32>(), try may_fail(fails)))
+    return ms[0].len()
+}
+
+fn main() {
+    maps()
+    sets()
+    deques()
+    slots()
+    joins()
+    nested()
+    finds()
+    made_keys(1)
+    changed_keys()
+    queues()
+    linked()
+    var holder = Holder { all: [Deque<i32>()] }
+    holder.add()
+    println("{leaves(false)!}")
+    match leaves(true) {
+        ok(n) => println("{n}"),
+        err(e) => println(e),
+    }
+}
+// out: at 0, 2 text 1, long enough for memory of its own text 2, long enough for memory of its own
+// out: true
+// out: text 1, long enough for memory of its own 1
+// out: at 0, {text 1, long enough for memory of its own: 10, text 2, long enough for memory of its own: 20}
+// out: 20
+// out: 10 1
+// out: at 0, {text 1, long enough for memory of its own}
+// out: true
+// out: 0
+// out: at 0, {5}
+// out: true
+// out: at 0, at 0, [text 1, long enough for memory of its own, text 2, long enough for memory of its own]
+// out: at 0, true
+// out: text 1, long enough for memory of its own 0
+// out: at 0, a and b and c
+// out: {2: 7} 291
+// out: at 0, text 1, long enough for memory of its own
+// out: at 0, 11
+// out: at 0, 12
+// out: [1, 2, 3] 201
+// out: {1: 7} {}
+// out: at 0, at 0, [1, 3]
+// out: at 0, {text 1, long enough for memory of its own: 1}
+// out: at 0, [4] true
+// out: at 0, 1
+// out: at 0, failed
