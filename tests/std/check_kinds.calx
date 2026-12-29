@@ -152,7 +152,9 @@ fn main() {
     println("{missed(any<i32>, near, |x, w| i64(x) == i64.wrap(w))} {missed(any<i32>, i32s, |x, w| i64(x) == i64.wrap(w))}")    // out: [] []
     println("{missed(any<i64>, near, |x, w| x == i64.wrap(w))} {missed(any<i64>, i64s, |x, w| x == i64.wrap(w))}")    // out: [] []
     println("{missed(any<u32>, [0, 1, 0xFFFFFFFF, 0xFFFFFFFE], |x, w| u64(x) == w)}")    // out: []
-    println("{missed(any<u64>, [0, 1, u64.MAX, u64.MAX - 1], |x, w| x == w)} {missed(any<usize>, [0, 1, u64.MAX, u64.MAX - 1], |x, w| u64(x) == w)}")    // out: [] []
+    // A `usize` is 32 bits on some targets.
+    let most = u64(usize.wrap(u64.MAX))
+    println("{missed(any<u64>, [0, 1, u64.MAX, u64.MAX - 1], |x, w| x == w)} {missed(any<usize>, [0, 1, most, most - 1], |x, w| u64(x) == w)}")    // out: [] []
     println("{missed(any<u16>, [0, 1, 65534, 65535], |x, w| u64(x) == w)}")    // out: []
     println("{missed(any<i8>, [0, 127, 126, u64.wrap(-128i64), u64.wrap(-127i64)], |x, w| i64(x) == i64.wrap(w))}")    // out: []
     println("{missed(user_range, [0, 1, 987654321, 987654320, u64.wrap(-123456789i64), u64.wrap(-123456788i64)], |x, w| x == i64.wrap(w))}")    // out: []
