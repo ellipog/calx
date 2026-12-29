@@ -1,0 +1,47 @@
+// Only the functions an edit has changed are checked again in a large module. What the others use
+// comes from the build before, also when that one was incremental and checked the whole module.
+// mode: once
+import std.env.{variable}
+import std.fs.{make_dir_all, remove_dir_all, separator, set_modified, temp_dir, write_text}
+import std.process.{Command}
+import std.time.{Timestamp}
+
+fn write(path: String, text: String, minutes: i64) {
+    write_text(path, text)!
+    let now = unsafe { Timestamp.now() }
+    set_modified(path, Timestamp { unix_ms: now.unix_ms - minutes * 60000 })!
+}
+
+fn check(src: String) -> String {
+    let exe = variable("CALX") ?? String("calx")
+    let cmd = Command.new(exe).args(["check", "main.calx", "--timings"]).dir(src.copy())
+    let o = cmd.env("CALX_CACHE", "{src}{separator()}cache").env("CALX_TIMINGS_DETAIL", "1").output()!
+    if not o.status.success() {
+        eprintln(o.error_text())
+        return String("failed")
+    }
+    return if o.error_text().contains("[incr] plan:") { String("incremental") } else { String("full") }
+}
+
+fn main() {
+    // Over 64 KB, with a private function that only the first of the others calls.
+    var large = String("fn hidden(x: i32) -> i32 \{\n    return x + 1\n\}\n\npub fn first() -> i32 \{\n    return hidden(1)\n\}\n")
+    for i in 0..1500 {
+        large = "{large}\npub fn number_{i}() -> i32 \{\n    return {i}\n\}\n"
+    }
+    let src = temp_dir()!
+    let s = separator()
+    make_dir_all("{src}{s}cache")!
+    write("{src}{s}main.calx", String("import large.\{first, number_7\}\n\nfn main() \{\n    println(\"\{first() + number_7()\}\")\n\}\n"), 60)
+    write("{src}{s}large.calx", large.copy(), 60)
+    println(check(src.copy()))    // out: full
+
+    // No function has changed, so all of them are checked.
+    write("{src}{s}large.calx", "// A comment.\n{large}", 59)
+    println(check(src.copy()))    // out: incremental
+
+    // Only `number_7` is checked, and `hidden` is still used.
+    write("{src}{s}large.calx", "// A comment.\n{large.replace("return 7\n", "return 8\n")}", 58)
+    println(check(src.copy()))    // out: incremental
+    remove_dir_all(src)!
+}
