@@ -74,7 +74,7 @@ fn main() {
         }
         println("{mode}: {run(calx.copy(), words, dir.copy())}")
         let path = join(dir.copy(), lib)
-        for part in ["load", "weight", "early", "again", "threads", "busy", "inside", "panic", "service", "left", "exit", "killed", "asleep"] {
+        for part in ["load", "weight", "early", "again", "threads", "ordered", "forked", "busy", "inside", "panic", "service", "left", "exit", "killed", "asleep"] {
             println(run(host.copy(), [path.copy(), String(part), late.copy()], dir.copy()))
         }
     }
@@ -84,6 +84,8 @@ fn main() {
     // out: calx: C called `core_sum` before `calx_init`, so the runtime hasn't started; call `calx_init` first [exited with status 101]
     // out: again: 40 good sums in 20 loads, threads after a stop 0, gone 20
     // out: threads: 800 good sums, status 0, threads 0, gone 1
+    // out: ordered: 800 good sums, status 0, threads 0, gone 1
+    // out: forked: child 0, sum good 1, status 0, threads 0, gone 1
     // out: busy: 64 of 64 iterations done as it stopped, sum good 1, threads 0, gone 1
     // out: inside: came back 1, sum good 1, threads 0, gone 1
     // out: panic: -1, status 101, threads 0, then sum good 1, status 0, gone 1
@@ -98,6 +100,8 @@ fn main() {
     // out: calx: C called `core_sum` before `calx_init`, so the runtime hasn't started; call `calx_init` first [exited with status 101]
     // out: again: 40 good sums in 20 loads, threads after a stop 0, gone 20
     // out: threads: 800 good sums, status 0, threads 0, gone 1
+    // out: ordered: 800 good sums, status 0, threads 0, gone 1
+    // out: forked: child 0, sum good 1, status 0, threads 0, gone 1
     // out: busy: 64 of 64 iterations done as it stopped, sum good 1, threads 0, gone 1
     // out: inside: came back 1, sum good 1, threads 0, gone 1
     // out: panic: -1, status 101, threads 0, then sum good 1, status 0, gone 1
@@ -109,7 +113,21 @@ fn main() {
 }
 
 // file: core.calx
+import std.pool.{set_workers}
+import std.schedule.{with_loop_order}
 import std.thread.{Task, sleep, stopping}
+
+/// Runs the library's loops on `n` threads, however many processors there are.
+@export_c
+fn core_workers(n: u32) {
+    set_workers(usize(n))
+}
+
+/// `core_sum`, with its iterations in an order `order` chooses.
+@export_c(on_panic: -1)
+fn core_ordered(n: u64, order: u64) -> i64 {
+    return with_loop_order(order, || core_sum(n))
+}
 
 /// Adds up with a loop on the library's threads.
 @export_c(on_panic: -1)
@@ -342,6 +360,7 @@ static void nap(int ms) { Sleep((DWORD)ms); }
 #include <fcntl.h>
 #include <pthread.h>
 #include <stdlib.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 #ifdef __APPLE__
@@ -378,6 +397,8 @@ static int32_t (*each)(int32_t, void (*)(int32_t));
 static int32_t (*bad)(int32_t);
 static void (*serve)(void (*)(int32_t));
 static void (*sleeper)(void);
+static void (*workers)(uint32_t);
+static int64_t (*ordered)(uint64_t, uint64_t);
 static void (*on_panic)(void (*)(void*, const void*), void*);
 
 /* The threads that started in the library's code, or on Linux, all but the first. */
@@ -432,8 +453,10 @@ static int open_library(const char* path) {
     bad = (int32_t(*)(int32_t))find(lib, "core_bad");
     serve = (void (*)(void (*)(int32_t)))find(lib, "core_serve");
     sleeper = (void (*)(void))find(lib, "core_sleeper");
+    workers = (void (*)(uint32_t))find(lib, "core_workers");
+    ordered = (int64_t(*)(uint64_t, uint64_t))find(lib, "core_ordered");
     on_panic = (void (*)(void (*)(void*, const void*), void*))find(lib, "calx_on_panic");
-    return init && down && sum && each && bad && serve && sleeper && on_panic;
+    return init && down && sum && each && bad && serve && sleeper && workers && ordered && on_panic;
 }
 
 /* Unloads the library, and says whether it went, within a few seconds if a thread of its was still
@@ -590,6 +613,15 @@ static THREAD caller(void* arg) {
     return 0;
 }
 
+/* Half its loops in a chosen order, which run beside the others. */
+static THREAD orderer(void* arg) {
+    int mine = 0;
+    (void)arg;
+    for (int i = 0; i < 100; i++) mine += (i % 2 ? sum(2000) : ordered(2000, (uint64_t)i + 1)) == want;
+    __atomic_fetch_add(&good, mine, __ATOMIC_SEQ_CST);
+    return 0;
+}
+
 static void slow(int32_t i) {
     if (i < 0) {
         while (!__atomic_load_n(&stopped, __ATOMIC_SEQ_CST)) nap(1);
@@ -714,8 +746,37 @@ int main(int argc, char** argv) {
         for (int i = 0; i < 8; i++) join(t[i]);
         int status = down(), left = threads();
         printf("threads: %d good sums, status %d, threads %d, gone %d\n", good, status, left, unloaded(path));
+    } else if (!strcmp(part, "ordered")) {
+        thread t[8];
+        init();
+        workers(4);
+        want = sum(2000);
+        for (int i = 0; i < 8; i++) t[i] = start(orderer);
+        for (int i = 0; i < 8; i++) join(t[i]);
+        int status = down(), left = threads();
+        printf("ordered: %d good sums, status %d, threads %d, gone %d\n", good, status, left, unloaded(path));
+    } else if (!strcmp(part, "forked")) {
+        int code = 0;
+        init();
+        workers(4);
+        want = sum(2000);
+#ifndef _WIN32
+        /* None of the library's threads is in the child, which stops it, and starts it with new ones. */
+        pid_t child = fork();
+        if (child == 0) {
+            alarm(60);
+            int fine = sum(2000) == want && down() == 0;
+            init();
+            fine = fine && sum(2000) == want && down() == 0;
+            _exit(fine ? 0 : 1);
+        }
+        waitpid(child, &code, 0);
+#endif
+        int ok = sum(2000) == want, status = down(), left = threads();
+        printf("forked: child %d, sum good %d, status %d, threads %d, gone %d\n", code, ok, status, left, unloaded(path));
     } else if (!strcmp(part, "busy")) {
         init();
+        workers(4);
         thread t = start(slow_caller);
         while (!__atomic_load_n(&count, __ATOMIC_SEQ_CST)) nap(0);
         down();
@@ -748,7 +809,12 @@ int main(int argc, char** argv) {
 #ifndef _WIN32
         /* Nothing holds the library for the thread here, so it has to have ended. */
         while (!__atomic_load_n(&told, __ATOMIC_SEQ_CST)) nap(1);
+#ifdef __linux__
+        for (int i = 0; i < 25 && threads(); i++) {
+        }
+#else
         nap(200);
+#endif
 #endif
         int gone = unloaded(path);
         printf("service: told %d, gone %d\n", __atomic_load_n(&told, __ATOMIC_SEQ_CST), gone);

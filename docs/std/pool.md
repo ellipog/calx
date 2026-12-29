@@ -83,7 +83,7 @@ fn main() {
 
 - A `Pool` is a [handle](../reference/ownership.md#handles), so it isn't copied: there's one set of threads, and one thing to close them. A pool that's never closed keeps its threads, asleep, until the program ends.
 - It's `Send`, so it moves to the thread that runs loops on it. One thread at a time runs a loop on a pool; another waits until that's done.
-- `set_workers` sets the main pool's threads only.
+- `set_workers` sets the main pool's threads only, so it panics on a thread `Thread.spawn` or C started, whose loops don't run on them. In a library any thread of the host's can call it.
 - A pool's threads wait for its next loop as the main pool's do: they spin for a fifth of a millisecond, then sleep.
 
 `std.pool` is written in Calx: [std/pool.calx](../../std/pool.calx). The pool itself is in the runtime, [runtime/calx_rt.c](../../runtime/calx_rt.c).

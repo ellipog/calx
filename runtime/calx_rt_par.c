@@ -330,6 +330,11 @@ static _Thread_local cx_u32 par_victim; /* the range it last took chunks from */
 static _Thread_local par_line* par_mine; /* a worker's own line */
 /* The pool of the loop this thread runs alone, outside a chunk. */
 static _Thread_local struct par_pool* par_home;
+#ifdef CX_SCHED
+/* The pool of this thread's own, for loops of a check's or in a chosen order (`par_checked`). */
+static _Thread_local struct par_pool* own;
+void cx_sched_thread_ends(void);
+#endif
 /* The program's pool this thread has taken to run a loop on, or a library's main one, which a panic
  * in a static library gives back (CLX-407). */
 static _Thread_local struct par_pool* par_taken;
@@ -1825,6 +1830,10 @@ CX_COLD void catch_fatal_end(void) {
     end_now(101);
 }
 
+#ifdef CX_SCHED
+static void par_own_done(void);
+#endif
+
 static void lib_save(lib_state* s) {
     s->fmt_to = fmt_to;
     s->to_stderr = to_stderr;
@@ -1908,6 +1917,9 @@ static void lib_restore(const lib_state* s) {
     par_cur = s->par_cur;
     par_chunk = s->par_chunk;
     par_home = s->par_home;
+#ifdef CX_SCHED
+    par_own_done();
+#endif
     par_taken = s->par_taken;
     par_slot = s->par_slot;
 #ifdef CX_STATICLIB
@@ -3004,6 +3016,13 @@ void cx_set_workers(cx_usize n) {
         panic_text("can't change the number of workers on a thread `Thread.spawn` started, whose loops run on it alone");
         cx_panic_end();
     }
+#ifndef CX_STATICLIB
+    if (!cx_rt_main_thread) {
+        cx_panic_begin("std.pool.set_workers");
+        panic_text("can't change the number of workers on a thread C started, whose loops run on it alone");
+        cx_panic_end();
+    }
+#endif
     par_main.target = n;
 }
 
@@ -3025,7 +3044,38 @@ static void par_aligned_free(void* q) {
 #endif
 }
 
+#if defined(CX_STATICLIB) && !defined(_WIN32)
+/* The process the main pool's workers were started in. */
+static pid_t par_main_pid;
+static void par_free_jobs(par_pool* p);
+
+/* In a process a host forked, none of the main pool's workers is there, only what they left: forgets
+ * them, rather than wait for them. Gives whether it was so. */
+static int par_forked(par_pool* p) {
+    if (!p->started || par_main_pid == getpid()) return 0;
+    for (cx_usize k = 0; k < p->started; k++) par_aligned_free(p->lines[k]);
+    free(p->lines);
+    p->lines = NULL;
+    p->lines_cap = p->started = 0;
+    p->alive = p->stop = 0;
+    p->taken = p->open = 0;
+    p->top.word &= ~1u;
+    p->top.panic = PAR_NONE;
+    for (int k = 0; k < PAR_NESTED; k++) {
+        p->nest[k].word &= ~1u;
+        p->nest[k].active = 0;
+    }
+    return 1;
+}
+#endif
+
 static void par_start_workers(par_pool* p, cx_usize threads) {
+#if defined(CX_STATICLIB) && !defined(_WIN32)
+    if (p == &par_main && p->started + 1 < threads) {
+        (void)par_forked(p);
+        par_main_pid = getpid();
+    }
+#endif
     while (p->started + 1 < threads) {
         if (p->started == p->lines_cap) {
             cx_usize cap = p->lines_cap ? p->lines_cap * 2 : 16;
@@ -3373,6 +3423,9 @@ void cx_rt_par_end_main(void) {
     if (par_depth) return;
 #ifdef _WIN32
     if (cx_rt_os_ending()) return;
+#else
+    /* A thread that had the pool as the host forked isn't there to give it back. */
+    if (par_forked(&par_main)) par_main.busy = par_main.busy_sleepers = 0;
 #endif
     par_take(&par_main);
     par_end_workers(&par_main);
@@ -3430,11 +3483,10 @@ static void par_run(par_pool* p, cx_usize threads, cx_u64 n, par_body body, void
 
 #ifdef CX_SCHED
 /* A thread of a check's runs its loops on a pool of its own, with no workers: it can be stopped
- * between two of a loop's steps while another runs one of its own. So does one `Thread.spawn` started
- * whose loops run in a chosen order, as the main pool is the main thread's. Nothing uses the pool as a
- * loop that's inside no other starts, so what a run that was cut short left in it goes. */
+ * between two of a loop's steps while another runs one of its own. So does one whose loops run in a
+ * chosen order, unless it's a program's main thread, whose pool the main one is. Nothing uses the pool as
+ * a loop that's inside no other starts, so what a run that was cut short left in it goes. */
 static par_pool* par_pool_alloc(void);
-static _Thread_local par_pool* own;
 static par_pool* par_checked(void) {
     if (!own) {
         own = par_pool_alloc();
@@ -3448,6 +3500,12 @@ static par_pool* par_checked(void) {
         own->nest[k].active = 0;
     }
     return own;
+}
+
+/* The runtime hears of the end of a thread `Thread.spawn` started, and frees its pool then
+ * (`cx_sched_thread_ends`), but not of one C started, so that one's goes once no loop is on it. */
+static void par_own_done(void) {
+    if (own && !par_service && !par_sink && par_home != own) cx_sched_thread_ends();
 }
 #endif
 
@@ -3479,10 +3537,18 @@ __attribute__((noinline, disable_tail_calls)) void cx_parallel(cx_u64 n, void (*
     int alone = !cx_rt_main_thread && !par_cur;
 #endif
 #ifdef CX_SCHED
-    if (p == &par_main && (par_sink || (par_order && alone))) p = par_checked();
+#ifdef CX_STATICLIB
+    int apart = !par_cur;
+#else
+    int apart = alone;
+#endif
+    if (p == &par_main && (par_sink || (par_order && apart))) p = par_checked();
 #endif
     cx_usize threads = p != &par_main ? p->target : alone ? 1 : par_threads();
     par_run(p, threads, n, body, ctx);
+#ifdef CX_SCHED
+    par_own_done();
+#endif
 }
 
 /* `parallel(pool) for` (CLX-71): the loop on the program's pool `pool`, a `par_pool*` as a number

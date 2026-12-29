@@ -1518,7 +1518,7 @@ CX_EXPORT_C void calx_init(void) {
 /* A static library's end: what it wrote is written out, and the terminal is put back as it was.
  * Threads the library started must have stopped, as its own stop function would see to; any
  * still waiting on a queue are woken, and told the library has stopped. The threads its loops ran
- * on have ended when this returns, after the loops other threads were still running. A debug build then
+ * on have ended when this returns, after the loop that was still running on them. A debug build then
  * checks that everything Calx allocated was freed, as a program's end does, and gives 102 if not,
  * having said so; otherwise it gives 0. After a panic it gives 101, as a program that panicked
  * ends with, and doesn't check (CLX-407). */

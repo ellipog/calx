@@ -39,6 +39,7 @@
 #include <sched.h>
 #include <signal.h>
 #include <stdio.h>
+#include <sys/mman.h>
 #include <time.h>
 #include <unistd.h>
 #ifdef __linux__
@@ -299,6 +300,7 @@ static int pipe_r = -1, pipe_w = -1;
 static struct sigaction was_of[K_COUNT]; /* what there was for each before it was handled */
 #ifdef CX_STATICLIB
 static pthread_t listener;
+static pid_t listener_pid; /* the process it was started in, and not in one the host forked since */
 static int listener_ends;
 static int in_handler; /* threads in `on_signal` */
 #endif
@@ -417,7 +419,10 @@ static int start_thread(void) {
 #ifdef CX_STATICLIB
         /* `calx_shutdown` waits for it to end, since the host may unload its code after. */
         if (!e) e = pthread_create(&t, &attr, listen_thread, NULL);
-        if (!e) listener = t;
+        if (!e) {
+            listener = t;
+            listener_pid = getpid();
+        }
 #else
         if (!e) e = pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
         if (!e) e = pthread_create(&t, &attr, listen_thread, NULL);
@@ -498,6 +503,13 @@ void cx_signal_hold(void) {
 }
 
 #ifdef CX_STATICLIB
+/* Whether nothing is at `at` any more, as a handler of another library's that was unloaded since. */
+static int unmapped(const void* at) {
+    long page = sysconf(_SC_PAGESIZE);
+    if (page <= 0) return 0;
+    return msync((void*)((uintptr_t)at / (uintptr_t)page * (uintptr_t)page), (size_t)page, MS_ASYNC) != 0 && errno == ENOMEM;
+}
+
 static void lib_signals(int over) {
     __atomic_fetch_add(&arrived, STOPS, __ATOMIC_SEQ_CST);
     pthread_mutex_lock(&wait_mutex);
@@ -509,17 +521,33 @@ static void lib_signals(int over) {
     for (int k = 0; k < K_COUNT; k++) {
         struct sigaction now;
         if (!(h & (1u << k)) || sigaction(signal_of[k], NULL, &now) != 0) continue;
-        if (!(now.sa_flags & SA_SIGINFO) && now.sa_handler == on_signal) sigaction(signal_of[k], &was_of[k], NULL);
+        if ((now.sa_flags & SA_SIGINFO) || now.sa_handler != on_signal) continue;
+        struct sigaction was = was_of[k];
+        const void* at = (was.sa_flags & SA_SIGINFO) ? (const void*)(uintptr_t)was.sa_sigaction : (const void*)(uintptr_t)was.sa_handler;
+        int real = (was.sa_flags & SA_SIGINFO) || (was.sa_handler != SIG_DFL && was.sa_handler != SIG_IGN);
+        if (real && unmapped(at)) {
+            memset(&was, 0, sizeof was);
+            was.sa_handler = SIG_DFL;
+            sigemptyset(&was.sa_mask);
+        }
+        sigaction(signal_of[k], &was, NULL);
     }
-    /* A thread stopped by one just before is still to write to the pipe. */
-    while (__atomic_load_n(&in_handler, __ATOMIC_SEQ_CST)) sched_yield();
-    /* With the pipe full there's a byte in it already, which wakes the thread as well. */
-    __atomic_store_n(&listener_ends, 1, __ATOMIC_SEQ_CST);
-    char b = 0;
-    ssize_t r = write(pipe_w, &b, 1);
-    (void)r;
-    pthread_join(listener, NULL);
-    listener_ends = 0;
+    __atomic_store_n(&holding, 0, __ATOMIC_RELEASE);
+    if (listener_pid == getpid()) {
+        /* A thread stopped by one just before is still to write to the pipe. */
+        while (__atomic_load_n(&in_handler, __ATOMIC_SEQ_CST)) sched_yield();
+        /* With the pipe full there's a byte in it already, which wakes the thread as well. */
+        __atomic_store_n(&listener_ends, 1, __ATOMIC_SEQ_CST);
+        char b = 0;
+        ssize_t r = write(pipe_w, &b, 1);
+        (void)r;
+        pthread_join(listener, NULL);
+        listener_ends = 0;
+    } else {
+        /* A process the host forked has neither the thread nor those that were in the handler, and
+         * the pipe is the one of the process it came from. */
+        in_handler = 0;
+    }
     close(__atomic_exchange_n(&pipe_r, -1, __ATOMIC_SEQ_CST));
     close(pipe_w);
     pipe_w = -1;
