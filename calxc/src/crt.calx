@@ -1,6 +1,6 @@
 // What a Linux program that calls C is linked with: the system's libraries, the ones it names, and
 // libcalx_rt.so, the Calx runtime's C code, which is built from `runtime/` the first time a program
-// needs it and then kept in the cache.
+// needs it and then kept in the cache. For a Windows program it's calx_rt.dll.
 
 import std.c.{CLibrary}
 import std.env.{os, started_as, variable}
@@ -8,7 +8,7 @@ import std.fs.{is_dir, is_file, list, make_dir_all, read, remove_dir_all, rename
 import std.path
 import std.process.{Command}
 
-import cache.{cache_dir_raw, fast_stat_size_mtime, hash_str_64, hex64}
+import cache.{atomic_rename_replace, c_str_nul, cache_dir_raw, fast_stat_size_mtime, hash_str_64, hex64}
 
 extern "C" {
     fn cx_thread_sleep(ns: i64)
@@ -166,13 +166,12 @@ pub fn needed_libs(libs: List<String>) -> (List<String>, String) {
 // C compiled into the runtime beside runtime/'s own; the length is the file's size.
 const SHIM: [u8; 3840] = embed("linux_shim.c")
 
-// The folder with the runtime's C source: CALX_HOME's, that of the checkout calxc or the current
-// folder is in, or the one installed with `calx`. Empty if there is none.
-fn runtime_dir() -> String {
+// The folder with the runtime's C source: CALX_HOME's, that of the checkout one of the folders
+// `starts` is in, or the one installed with `calx`. Empty if there is none.
+pub fn runtime_dir(starts: List<String>) -> String {
     if let home = variable("CALX_HOME") {
         if is_file("{home}/runtime/calx_rt.c") { return "{home}/runtime" }
     }
-    let starts = [path.parent_dir(abs_path(started_as())) ?? String(), abs_path(String("."))]
     for si in 0usize..starts.len() {
         var dir = starts[si].copy()
         for _ in 0..8 {
@@ -183,8 +182,10 @@ fn runtime_dir() -> String {
             dir = up
         }
     }
-    if let home = variable("HOME") {
-        if is_file("{home}/.calx/runtime/calx_rt.c") { return "{home}/.calx/runtime" }
+    for name in ["HOME", "USERPROFILE"] {
+        if let home = variable(name) {
+            if is_file("{home}/.calx/runtime/calx_rt.c") { return "{home}/.calx/runtime" }
+        }
     }
     return String()
 }
@@ -192,6 +193,82 @@ fn runtime_dir() -> String {
 fn has_prefix(names: List<String>, prefix: String) -> bool {
     for i in 0usize..names.len() { if names[i].starts_with(prefix) { return true } }
     return false
+}
+
+pub const NO_SOURCE: str = "this program needs the Calx runtime, and its source isn't here; set CALX_HOME to the folder with `runtime/` in it"
+
+// The runtime's files to compile, of `all` those in `dir`, and what to know a build of them by:
+// `with`, then the files' sizes and times, as the cache goes by for a program's own C.
+fn runtime_files(dir: String, all: List<String>, with: String, sqlite: bool, opus: bool) -> (List<String>, String) {
+    var files: List<String> = []
+    var key = with.copy()
+    for i in 0usize..all.len() {
+        if not all[i].ends_with(".c") and not all[i].ends_with(".h") { continue }
+        let (_, size, mtime) = fast_stat_size_mtime("{dir}/{all[i]}")
+        key = "{key}|{all[i]}:{size}:{mtime}"
+        if all[i].ends_with(".c") and all[i] != "calx_wasm.c" and (sqlite or all[i] != "calx_sqlite.c") and (opus or all[i] != "calx_opus.c") { files.push("{dir}/{all[i]}") }
+    }
+    return (files, key)
+}
+
+// A program or library from calx has these for the host's runtime to read; calxc's have none.
+const WINDOWS_SHIM: str = "void* const cx_runtime_fns[1] = \{0\};\nconst unsigned long long cx_runtime_count = 0;\nconst unsigned long long cx_runtime_abi = 0;\n"
+
+// Whether a program that looks up `names` needs the runtime with SQLite and Opus in it.
+pub fn needs_large_runtime(names: List<String>) -> bool {
+    return has_prefix(names, String("cx_sqlite")) or has_prefix(names, String("cx_opus"))
+}
+
+// Where calxc keeps the calx_rt.dll it builds from the runtime's source in `dir`, whose files are
+// `all`, whether it's been built or not. The large one has SQLite and Opus.
+pub fn windows_runtime_path(cc: String, dir: String, all: List<String>, large: bool) -> String {
+    let (_, key) = runtime_files(dir, all, "{cc}|{large}|{WINDOWS_SHIM}", large, large)
+    return "{cache_dir_raw()}/rt/{hex64(hash_str_64(key))}/calx_rt.dll".replace("/", "\\")
+}
+
+// Builds that calx_rt.dll with the clang `cc`, if it isn't there, and gives where it is. Fails with
+// why it can't. calxc built by itself has none of the runtime, so this keeps to what it can do.
+pub fn windows_runtime(cc: String, dir: String, all: List<String>, large: bool) -> String ! String {
+    let dll = windows_runtime_path(cc, dir, all, large)
+    if is_file(dll.copy()) { return dll }
+    let (files, _) = runtime_files(dir, all, String(), large, large)
+    let dest = path.parent_dir(dll.copy()) ?? String()
+    let work = "{dest}\\obj"
+    if let err(_) = make_dir_all(work.copy()) { fail "can't make {work}" }
+
+    // One calxc builds it, and any others that need it meanwhile wait for that one: Windows opens
+    // the lock for one at a time, and closes it if that one ends.
+    let k32 = match unsafe { CLibrary.open("kernel32.dll") } {
+        ok(l) => l,
+        err(e) => fail "{e}",
+    }
+    let create = unsafe { k32.symbol("CreateFileA").to_fn<extern "C" fn(*const u8, u32, u32, i64, u32, u32, i64) -> i64>() }
+    let close = unsafe { k32.symbol("CloseHandle").to_fn<extern "C" fn(i64) -> i32>() }
+    let sleep = unsafe { k32.symbol("Sleep").to_fn<extern "C" fn(u32)>() }
+    let last_error = unsafe { k32.symbol("GetLastError").to_fn<extern "C" fn() -> u32>() }
+    let lock = c_str_nul("{dest}\\lock")
+    var held: i64 = -1
+    var why = String()
+    loop {
+        // To write, shared with no one, made if it isn't there
+        held = unsafe { create(lock.as_ptr(), 0x40000000u32, 0u32, 0, 4u32, 0x80u32, 0) }
+        if held != -1 { break }
+        let code = unsafe { last_error() }
+        // 32: another program has it
+        if code != 32u32 { why = "can't lock {dest}: error {code}"; break }
+        unsafe { sleep(50u32) }
+    }
+    if held != -1 {
+        if not is_file(dll.copy()) {
+            why = build_runtime(cc.copy(), dir.copy(), work.copy(), files, String(WINDOWS_SHIM), large, large, true)
+            if why.is_empty() and not atomic_rename_replace("{work}\\calx_rt.dll", dll.copy()) { why = "can't make {dll}" }
+            match remove_dir_all(work) { ok => {}, err(_) => {} }
+        }
+        _ = unsafe { close(held) }
+    }
+    unsafe { k32.close() }
+    if not why.is_empty() { fail why }
+    return dll
 }
 
 // Where libcalx_rt.so is for a program that looks up `names` in it, once it's there: the one
@@ -205,11 +282,10 @@ pub fn linux_runtime(names: List<String>) -> String ! String {
     if is_file(beside.copy()) { return beside }
     if os() != "linux" { return String() }
 
-    let dir = runtime_dir()
-    if dir.is_empty() { fail "this program needs the Calx runtime, and its source isn't here; set CALX_HOME to the folder with `runtime/` in it" }
+    let dir = runtime_dir([path.parent_dir(abs_path(started_as())) ?? String(), abs_path(String("."))])
+    if dir.is_empty() { fail String(NO_SOURCE) }
     let sqlite = has_prefix(names, String("cx_sqlite"))
     let opus = has_prefix(names, String("cx_opus"))
-    var files: List<String> = []
     let all = match list(dir.copy()) {
         ok(l) => l,
         err(e) => fail "can't list {dir}: {e}",
@@ -218,14 +294,7 @@ pub fn linux_runtime(names: List<String>) -> String ! String {
     for i in 0usize..SHIM.len() { shim_bytes.push(SHIM[i]) }
     let shim = String.from_utf8(shim_bytes) ?? String()
     let cc = variable("CALX_CC") ?? String("clang")
-    // The files' sizes and times, as the cache goes by for a program's own C
-    var key = "{cc}|{sqlite}|{opus}|{shim}"
-    for i in 0usize..all.len() {
-        if not all[i].ends_with(".c") and not all[i].ends_with(".h") { continue }
-        let (_, size, mtime) = fast_stat_size_mtime("{dir}/{all[i]}")
-        key = "{key}|{all[i]}:{size}:{mtime}"
-        if all[i].ends_with(".c") and all[i] != "calx_wasm.c" and (sqlite or all[i] != "calx_sqlite.c") and (opus or all[i] != "calx_opus.c") { files.push("{dir}/{all[i]}") }
-    }
+    let (files, key) = runtime_files(dir, all, "{cc}|{sqlite}|{opus}|{shim}", sqlite, opus)
     let home = path.join(abs_path(cache_dir_raw()), String("rt"))
     let dest = path.join(home.copy(), hex64(hash_str_64(key)))
     let so = path.join(dest.copy(), String("libcalx_rt.so"))
@@ -242,7 +311,7 @@ pub fn linux_runtime(names: List<String>) -> String ! String {
         if held >= 0 {
             var why = String()
             if not is_file(so.copy()) {
-                why = build_runtime(cc.copy(), dir.copy(), work.copy(), files.copy(), shim.copy(), sqlite, opus)
+                why = build_runtime(cc.copy(), dir.copy(), work.copy(), files.copy(), shim.copy(), sqlite, opus, false)
                 if why.is_empty() {
                     if let err(e) = rename("{work}/libcalx_rt.so", so.copy()) { why = "can't make {so}: {e}" }
                 }
@@ -256,9 +325,11 @@ pub fn linux_runtime(names: List<String>) -> String ! String {
     }
 }
 
+const WINDOWS_TARGET: str = "--target=x86_64-w64-windows-gnu"
+
 // Compiles the runtime's files, several at a time, and links them. Gives what clang said if it
 // didn't work, and nothing if it did.
-fn build_runtime(cc: String, dir: String, work: String, files_in: List<String>, shim: String, sqlite: bool, opus: bool) -> String {
+fn build_runtime(cc: String, dir: String, work: String, files_in: List<String>, shim: String, sqlite: bool, opus: bool, windows: bool) -> String {
     var files = files_in.copy()
     if let err(e) = write_text("{work}/shim.c", shim) { return "can't write {work}/shim.c: {e}" }
     files.push("{work}/shim.c")
@@ -268,7 +339,7 @@ fn build_runtime(cc: String, dir: String, work: String, files_in: List<String>, 
     var jobs: List<List<String>> = []
     var objs: List<String> = []
     for fi in 0usize..files.len() {
-        var args: List<String> = [String("-c"), String("-fPIC"), String("-O2"), String("-w"), String("-std=gnu17"), String("-fwrapv"),
+        var args: List<String> = [String("-c"), String(if windows { WINDOWS_TARGET } else { "-fPIC" }), String("-O2"), String("-w"), String("-std=gnu17"), String("-fwrapv"),
             String("-ffp-contract=off"), String("-fno-math-errno"), String("-fno-trapping-math"), String("-fno-omit-frame-pointer")]
         if files[fi].ends_with("sqlite3.c") {
             let defs = ["DQS=0", "THREADSAFE=2", "DEFAULT_MEMSTATUS=0", "DEFAULT_WAL_SYNCHRONOUS=1", "LIKE_DOESNT_MATCH_BLOBS",
@@ -298,14 +369,26 @@ fn build_runtime(cc: String, dir: String, work: String, files_in: List<String>, 
             ok(out) => {
                 if not out.status.success() { failed = "{cc} can't build the Calx runtime:\n{out.error_text()}" }
             },
-            err(e) => { failed = "this program needs the Calx runtime, which clang builds, and {cc} won't run: {e}" },
+            // calxc built by itself has only a number for the error
+            err(e) => { failed = if windows { "this program needs the Calx runtime, which clang builds, and {cc} won't run" } else { "this program needs the Calx runtime, which clang builds, and {cc} won't run: {e}" } },
         }
     }
     if not failed.is_empty() { return failed }
-    var link = Command.new(cc.copy()).arg("-shared").arg("-Wl,-Bsymbolic").arg("-Wl,-z,defs").arg("-o").arg("{work}/libcalx_rt.so")
-    for i in 0usize..objs.len() { link = link.arg(objs[i].copy()) }
-    link = link.arg("-lm").arg("-ldl").arg("-lpthread")
-    return match link.output() {
+    var link_args: List<String> = []
+    if windows {
+        for a in ["-shared", WINDOWS_TARGET, "-static", "-Wl,--export-all-symbols", "-Wl,--strip-all", "-o"] { link_args.push(String(a)) }
+        link_args.push("{work}/calx_rt.dll")
+    } else {
+        for a in ["-shared", "-Wl,-Bsymbolic", "-Wl,-z,defs", "-o"] { link_args.push(String(a)) }
+        link_args.push("{work}/libcalx_rt.so")
+    }
+    for i in 0usize..objs.len() { link_args.push(objs[i].copy()) }
+    if windows {
+        for a in ["-lws2_32", "-liphlpapi", "-lwinhttp", "-lbcrypt", "-lsynchronization", "-ladvapi32", "-luserenv"] { link_args.push(String(a)) }
+    } else {
+        for a in ["-lm", "-ldl", "-lpthread"] { link_args.push(String(a)) }
+    }
+    return match Command.new(cc.copy()).args(link_args).output() {
         ok(out) => if out.status.success() { String() } else { "{cc} can't link the Calx runtime:\n{out.error_text()}" },
         err(e) => "{cc} won't run: {e}",
     }
