@@ -11,6 +11,7 @@
 module std.sim
 
 import std.fs.{FsError}
+import std.env
 import std.fs
 import std.random.{Random}
 import std.time.{Instant, Timestamp}
@@ -128,7 +129,9 @@ pub interface Files {
 
     fn append(mut self, path: String, bytes: List<u8>) ! FsError
 
-    /// Makes sure that what the file holds, and its name, are still there after the power goes.
+    /// Makes sure that what the file holds, and its name, are still there after the power goes. The
+    /// system's opens the file's folder for that except on Windows, and fails in one it can't read,
+    /// though what the file holds is safe by then.
     fn sync(mut self, path: String) ! FsError
 
     /// In one step, in place of the file that was at `to`.
@@ -164,6 +167,11 @@ impl Files for SystemFiles {
             fail FsError.NotFound
         }
         try fs.write_parts(path, [], true)
+        // Off Windows that doesn't promise the name, which is its folder's. This moves nothing, and
+        // makes sure of the folder.
+        if env.os() != "windows" {
+            try fs.rename_synced(path, path)
+        }
     }
 
     fn rename(mut self, from: String, to: String) ! FsError {
@@ -609,7 +617,8 @@ impl Files for MemoryFiles {
 }
 
 /// Other files, of which one call in `one_in` fails with `Os(5)`, Linux's error for a disk that
-/// can't be read. A write that fails has written part of it, or nothing.
+/// can't be read. A `write` or `append` that fails has written part of it, or nothing, and a `write`
+/// may have left the file as it was.
 pub struct FailingFiles<F: Files, C: Chances> {
     pub files: F,
     pub luck: C,
@@ -625,15 +634,6 @@ impl<F: Files, C: Chances> FailingFiles<F, C> {
             fail FsError.Os(5)
         }
     }
-
-    // How much of `bytes` a write that fails now gets to, or `none` if it doesn't.
-    fn short(mut self, bytes: List<u8>) -> usize? {
-        if not happens(mut self.luck, self.one_in) {
-            return none
-        }
-        self.failed += 1
-        return some(usize.wrap(self.luck.of(u64(bytes.len()) + 1)))
-    }
 }
 
 impl<F: Files, C: Chances> Files for FailingFiles<F, C> {
@@ -643,15 +643,22 @@ impl<F: Files, C: Chances> Files for FailingFiles<F, C> {
     }
 
     fn write(mut self, path: String, bytes: List<u8>) ! FsError {
-        if let n = self.short(bytes) {
-            try self.files.write(path, bytes[..n].copy())
+        if happens(mut self.luck, self.one_in) {
+            self.failed += 1
+            // The last is that it couldn't even be opened, so it holds what it did.
+            let n = usize.wrap(self.luck.of(u64(bytes.len()) + 2))
+            if n <= bytes.len() {
+                try self.files.write(path, bytes[..n].copy())
+            }
             fail FsError.Os(5)
         }
         try self.files.write(path, bytes)
     }
 
     fn append(mut self, path: String, bytes: List<u8>) ! FsError {
-        if let n = self.short(bytes) {
+        if happens(mut self.luck, self.one_in) {
+            self.failed += 1
+            let n = usize.wrap(self.luck.of(u64(bytes.len()) + 1))
             try self.files.append(path, bytes[..n].copy())
             fail FsError.Os(5)
         }

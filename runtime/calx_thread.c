@@ -813,6 +813,7 @@ static void begin(thread_start* s) {
     (void)run_of;
     run(task);
 #endif
+    SCHED(cx_sched_thread_ends();)
     cx_service_leave();
 }
 

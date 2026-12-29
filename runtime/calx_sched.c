@@ -50,6 +50,8 @@ static cx_global* sched_global(cx_global* g);
 static void sched_sent(cx_queue* q);
 static void sched_took(cx_queue* q);
 static void sched_wait_ended(cx_u64 ns);
+void cx_sched_thread_ends(void);
+int cx_sched_claimed(void);
 static cx_u64 sched_spawn(void (*run)(void*), void* task);
 static int sched_spawns(void);
 /* A run's thread, as `Thread` holds it, which no thread of the system's is. */
@@ -66,8 +68,10 @@ static int sched_spawns(void);
 /* What std/schedule.calx calls, by the names it has there (CLX-279). They aren't in calx_rt.h, since a
  * library can't have any of them. */
 CX_FN(cx_bool, cx_sched_inside, (void));
-CX_FN(cx_u32, cx_sched_begin, (const cx_u32* choices, cx_usize n, cx_u32 sleep_from, cx_u64 sleep, cx_u32 mode, cx_u64 seed,
-                               cx_u32 changes, cx_u64 about, cx_u64 most, cx_u64 order, cx_bool keep));
+CX_FN(cx_u32, cx_sched_claim, (void));
+CX_FN(void, cx_sched_release, (void));
+CX_FN(void, cx_sched_begin, (const cx_u32* choices, cx_usize n, cx_u32 sleep_from, cx_u64 sleep, cx_u32 mode, cx_u64 seed,
+                             cx_u32 changes, cx_u64 about, cx_u64 most, cx_u64 order, cx_bool keep));
 CX_FN(cx_u32, cx_sched_end, (cx_u64 ms));
 CX_FN(cx_usize, cx_sched_steps, (void));
 CX_FN(cx_u64, cx_sched_step, (cx_usize i, cx_u32 part));
@@ -88,8 +92,8 @@ CX_FN(void, cx_sched_crypto_random, (cx_u8* p, cx_usize n));
 /* In calx_rt.c. */
 int cx_sched_run(void (*run)(void*), void* arg, void (*sink)(int stream, const void* p, size_t n), cx_u64 order);
 CX_COLD void cx_sched_leave(void);
+CX_COLD void cx_sched_fail(const char* what);
 void cx_foreign_threads(void);
-void cx_test_dirty(void);
 void cx_thread_set_name(const cx_u8* p, cx_usize n);
 const char* cx_sched_name(void);
 const cx_u8* cx_panic_caught(cx_u32 part);
@@ -101,7 +105,7 @@ enum { MOST_THREADS = 64, NAME = 32, ADDRESSES = 4096 };
 enum { TURNS = 100 };
 
 /* How a run ended. std/schedule.calx has the same numbers. */
-enum { RUN_FINE = 1, RUN_PANIC, RUN_WAITING, RUN_LONG, RUN_KNOWN, RUN_STUCK, RUN_THREADS, RUN_NO_ROOM };
+enum { RUN_FINE = 1, RUN_PANIC, RUN_WAITING, RUN_LONG, RUN_KNOWN, RUN_THREADS, RUN_NO_ROOM };
 
 typedef struct {
     cx_u32 kind, object;
@@ -147,7 +151,7 @@ static struct {
     pthread_mutex_t lock;
     pthread_cond_t over_cv;
 #endif
-    int ready, busy, dead;
+    const void* owner; /* the thread whose check it is, by its `g_me`, or null */
     cx_u32 run; /* counts the runs, so a queue knows whose it is */
     cx_u32 objects;
     int over; /* how the run ended, once it has */
@@ -187,7 +191,15 @@ static struct {
         cx_global* cell;
         struct shadow* next;
     }* shadows;
-} S;
+} S = {
+#ifdef _WIN32
+    .lock = SRWLOCK_INIT,
+    .over_cv = CONDITION_VARIABLE_INIT,
+#else
+    .lock = PTHREAD_MUTEX_INITIALIZER,
+    .over_cv = PTHREAD_COND_INITIALIZER,
+#endif
+};
 
 static _Thread_local thread_t* me;
 static _Thread_local int starting; /* this thread's next `Thread.spawn` starts a run */
@@ -212,16 +224,6 @@ static void s_wait_ms(pthread_cond_t* c, cx_u32 ms) {
 }
 static void s_wake(pthread_cond_t* c) { pthread_cond_broadcast(c); }
 #endif
-
-static CX_COLD void forever(void) {
-    for (;;) {
-#ifdef _WIN32
-        Sleep(INFINITE);
-#else
-        pause();
-#endif
-    }
-}
 
 static int sched_mine(void) { return me != 0; }
 static cx_u32 sched_run_now(void) { return me ? S.run : 0; }
@@ -427,11 +429,6 @@ static void pick(void) {
 static cx_u32 sched_step(cx_u32 kind, cx_u32 object, const void* on, cx_u64 n, const char* at) {
     thread_t* t = me;
     s_lock();
-    if (S.dead) {
-        /* The check gave up on this run while this thread was held by something else. */
-        s_unlock();
-        forever();
-    }
     t->op = (op_t){kind, object, on, n, at};
     /* Its iterations go one at a time here, so what two do at once isn't among the orders. A choice
      * is the iteration's own. */
@@ -634,27 +631,31 @@ static cx_u64 sched_spawn(void (*run)(void*), void* task) {
 /* Whether this thread is one a check runs. */
 cx_bool cx_sched_inside(void) { return me != 0; }
 
+/* Takes `S` for a check on this thread, for all its runs and for reading what each did, until
+ * `cx_sched_release`: 0, or why it can't, which is that this thread is one of a check's or has it
+ * already, as a value's `drop` may find (1), that another thread has it (2), or that this is a
+ * plugin's call, which can't start a thread (3). A panic that's caught outside the check releases it. */
+cx_u32 cx_sched_claim(void) {
+    if (me || cx_sched_claimed()) return 1;
+    if (cx_in_plugin()) return 3;
+    const void* none = NULL;
+    if (!__atomic_compare_exchange_n(&S.owner, &none, &g_me, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return 2;
+    cx_foreign_threads();
+    return 0;
+}
+
+int cx_sched_claimed(void) { return __atomic_load_n(&S.owner, __ATOMIC_RELAXED) == &g_me; }
+
+void cx_sched_release(void) {
+    if (cx_sched_claimed()) __atomic_store_n(&S.owner, NULL, __ATOMIC_RELEASE);
+}
+
 /* Sets up a run: the choices to start with, and then `mode`: the rule's (0), any thread at random
  * (1), or the one with the highest priority, changed at `changes` steps of about `about` (2). From
  * step `sleep_from` on, the threads in `sleep` don't go first. The thread started next is the
- * run's first. Gives 0 if this program has a check already, or gave up on one. */
-cx_u32 cx_sched_begin(const cx_u32* choices, cx_usize n, cx_u32 sleep_from, cx_u64 sleep, cx_u32 mode, cx_u64 seed,
-                      cx_u32 changes, cx_u64 about, cx_u64 most, cx_u64 order, cx_bool keep) {
-    if (me) return 2;
-    if (!S.ready) {
-#ifdef _WIN32
-        InitializeSRWLock(&S.lock);
-        InitializeConditionVariable(&S.over_cv);
-#else
-        pthread_mutex_init(&S.lock, NULL);
-        pthread_cond_init(&S.over_cv, NULL);
-#endif
-        S.ready = 1;
-        cx_foreign_threads();
-    }
-    if (S.dead) return 1;
-    if (S.busy) return 3;
-    S.busy = 1;
+ * run's first. This thread has claimed `S`. */
+void cx_sched_begin(const cx_u32* choices, cx_usize n, cx_u32 sleep_from, cx_u64 sleep, cx_u32 mode, cx_u64 seed,
+                    cx_u32 changes, cx_u64 about, cx_u64 most, cx_u64 order, cx_bool keep) {
     S.run++;
     S.objects = S.threads = S.live = S.turn = S.in_a_row = 0;
     S.over = S.stop = S.bad = 0;
@@ -678,11 +679,11 @@ cx_u32 cx_sched_begin(const cx_u32* choices, cx_usize n, cx_u32 sleep_from, cx_u
     if (S.addresses) memset(S.address, 0, sizeof S.address);
     S.addresses = 0;
     starting = 1;
-    return 0;
 }
 
-/* Waits for the run to end, for as long as it goes on by at least a step every `ms`, and gives how
- * it did. */
+/* Waits for the run to end, and gives how it did. If it goes on for `ms` without a step, a thread of
+ * it waits for something the check doesn't run, or works that long. It can't be stopped, and it uses
+ * what the check's caller lent the body, so the check can't return either: the process ends here. */
 cx_u32 cx_sched_end(cx_u64 ms) {
     s_lock();
     cx_usize steps = S.steps_n;
@@ -694,12 +695,14 @@ cx_u32 cx_sched_end(cx_u64 ms) {
             steps = S.steps_n;
             since = now_ns();
         } else if (now_ns() - since > ms * 1000000u) {
-            S.dead = 1;
-            S.by = S.turn;
-            S.over = RUN_STUCK;
-            cx_test_dirty();
-            s_unlock();
-            return RUN_STUCK;
+            char who[48] = "the body", what[512];
+            if (S.turn) snprintf(who, sizeof who, "thread %u of the body", (unsigned)S.turn);
+            snprintf(what, sizeof what,
+                     "std.schedule: %s has taken no step for %u s: it waits for something the check doesn't run, or "
+                     "works that long on end. The program ends here, as that can't be stopped and still uses what the "
+                     "body does\n",
+                     who, (unsigned)(ms / 1000));
+            cx_sched_fail(what);
         }
     }
     /* Those still waiting jump out, holding what they held, as a panic that's caught does. */
@@ -709,7 +712,6 @@ cx_u32 cx_sched_end(cx_u64 ms) {
     cx_u32 how = (cx_u32)S.over;
     struct shadow* s = S.shadows;
     S.shadows = 0;
-    S.busy = 0;
     s_unlock();
     while (s) {
         struct shadow* next = s->next;
@@ -727,7 +729,8 @@ cx_usize cx_sched_steps(void) { return S.steps_n; }
  * (3), which of them was chosen (4), the first of them (5), how many values there were (6), which
  * was chosen (7), what came of it (8), where in the output it started (9) and the threads that could
  * go (10) those an earlier run took first (11), as bits, and which of the queue's
- * messages it sent or took, from 1 (12). */
+ * messages it sent or took, from 1 (12). Like all that tells of a run, it's for the thread that has
+ * claimed `S`, between two of its runs. */
 cx_u64 cx_sched_step(cx_usize i, cx_u32 part) {
     const step_t* s = &S.steps[i];
     switch (part) {
@@ -748,7 +751,7 @@ cx_u64 cx_sched_step(cx_usize i, cx_u32 part) {
 }
 
 /* Of the run: how many threads it had (0), how many messages nothing took (1), the thread that
- * panicked or that's stuck (2), whether a choice it was given wasn't there (3), how many choices it
+ * panicked (2), whether a choice it was given wasn't there (3), how many choices it
  * used (4), how many steps the iterations of its `parallel for` loops took (5), and how long its
  * output is (6). */
 cx_u64 cx_sched_ran(cx_u32 part) {
@@ -813,7 +816,7 @@ void cx_sched_point(void) {
     if (me) (void)sched_step(ST_POINT, 0, 0, 0, "");
 }
 
-/* --- what the program's own C calls in such a program (see calx_sched.h) --------------------- */
+/* --- what the program's own C calls in such a program ---------------------------------------- */
 
 /* Before an atomic access of `size` bytes at `p`. Its number is that of the 8 bytes it's in, then a bit
  * for each of those it covers, so a half and the whole count as the same. */

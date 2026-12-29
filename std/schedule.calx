@@ -21,7 +21,9 @@ import std.time.{Instant}
 
 extern "C" {
     fn cx_sched_inside() -> bool
-    fn cx_sched_begin(choices: *const u32, n: usize, sleep_from: u32, sleep: u64, mode: u32, seed: u64, changes: u32, about: u64, most: u64, order: u64, keep: bool) -> u32
+    fn cx_sched_claim() -> u32
+    fn cx_sched_release()
+    fn cx_sched_begin(choices: *const u32, n: usize, sleep_from: u32, sleep: u64, mode: u32, seed: u64, changes: u32, about: u64, most: u64, order: u64, keep: bool)
     fn cx_sched_end(ms: u64) -> u32
     fn cx_sched_steps() -> usize
     fn cx_sched_step(i: usize, part: u32) -> u64
@@ -72,7 +74,7 @@ pub fn checking() -> bool {
 /// picks, one at a time. With 0 they run as they would without this. Safe code gives the same with
 /// any, so this is for loops that share memory with `unsafe`.
 pub fn with_loop_order<O, F: Fn() -> O>(order: u64, f: F) -> O {
-    // Put back as this ends, and also when `f` panics.
+    // Put back as this ends. A panic that's caught puts it back too, in the runtime.
     let was = LoopOrder { was: unsafe { cx_parallel_order(loop_order(order)) } }
     _ = was
     return f()
@@ -81,6 +83,8 @@ pub fn with_loop_order<O, F: Fn() -> O>(order: u64, f: F) -> O {
 @handle
 struct LoopOrder {
     was: u64,
+    // One that's all zero wouldn't be dropped.
+    set: bool = true,
 }
 
 impl LoopOrder {
@@ -162,15 +166,6 @@ const LOAD: u32 = 14
 const UPDATE: u32 = 16
 const POINT: u32 = 18
 const TOOK: u32 = 19
-const ASLEEP: u32 = 20
-const AWAKE: u32 = 21
-const AWAKE_FOR: u32 = 22
-const WAKE_ALL: u32 = 24
-const LOCK: u32 = 25
-const TRY: u32 = 26
-const GIVE: u32 = 27
-const EVENT: u32 = 28
-const EVENT_FOR: u32 = 29
 
 // How a run ended, as it numbers them.
 const FINE: u32 = 1
@@ -178,15 +173,14 @@ const PANICKED: u32 = 2
 const WAITING: u32 = 3
 const LONG: u32 = 4
 const KNOWN: u32 = 5
-const STUCK: u32 = 6
-const THREADS: u32 = 7
-const NO_ROOM: u32 = 8
+const THREADS: u32 = 6
+const NO_ROOM: u32 = 7
 
 const NEVER: u32 = 0xFFFFFFFF
 // How many steps on end a thread takes before the rule lets another go, as the runtime has it.
 const TURNS: usize = 100
 const IN_LOOPS: str = "the iterations of a `parallel for` take steps that others can see, as an atomic's are, and they go one at a time here, so what two do at once isn't tried; `random_schedules` tries them in other orders"
-// How long a thread may go on without a step.
+// How long a thread may go on without a step before the program ends.
 const STUCK_MS: u64 = 20000
 
 // The body, which stays the check's own and outlives each run, and what calls it.
@@ -272,15 +266,27 @@ fn steps_taken() -> usize {
     return unsafe { cx_sched_steps() }
 }
 
+// A check has the runtime's part to itself from here until `release`, for all its runs and for what it
+// reads of each. A panic that's caught outside the check releases it too, in the runtime.
+fn claim() {
+    match unsafe { cx_sched_claim() } {
+        0 => {},
+        1 => panic("a check of std.schedule can't be run inside another's body"),
+        2 => panic("another thread runs a check of std.schedule, and there can be one at a time"),
+        _ => panic("a check of std.schedule can't be run in a plugin's call, which can't start a thread"),
+    }
+}
+
+fn release() {
+    unsafe {
+        cx_sched_release()
+    }
+}
+
+// Once `claim` has been called.
 fn run_once<F: Fn()>(body: F, plan: Plan, limits: Limits) -> u32 {
     unsafe {
-        let no = cx_sched_begin(plan.choices.as_ptr(), plan.choices.len(), plan.sleep_from, plan.sleep, plan.mode, plan.seed, plan.changes, u64(plan.about), u64(limits.steps), loop_order(plan.loops), plan.keep)
-        match no {
-            0 => {},
-            1 => panic("a check of std.schedule gave up on a thread that was stuck, so there can't be another in this program"),
-            2 => panic("a check of std.schedule can't be run inside another's body"),
-            _ => panic("another thread runs a check of std.schedule, and there can be one at a time"),
-        }
+        cx_sched_begin(plan.choices.as_ptr(), plan.choices.len(), plan.sleep_from, plan.sleep, plan.mode, plan.seed, plan.changes, u64(plan.about), u64(limits.steps), loop_order(plan.loops), plan.keep)
         _ = Thread.spawn(Root { body: cx_sched_place(addr_of(body).cast<u8>()), calls: run_body<F> })
         return cx_sched_end(STUCK_MS)
     }
@@ -382,15 +388,8 @@ fn groups(kind: u32, object: u32) -> (usize?, usize?) {
     if kind == SLEEP or kind == NOW {
         return (some(1), none)
     }
-    if (kind >= LOAD and kind <= UPDATE) or (kind >= ASLEEP and kind <= WAKE_ALL) {
-        return (some(2), if kind == AWAKE_FOR { some(1) } else { none })
-    }
-    if kind >= LOCK and kind <= GIVE {
-        return (some(usize(object) + 3), none)
-    }
-    // A thread can wait for several events at once.
-    if kind >= EVENT {
-        return (some(3), if kind == EVENT_FOR { some(1) } else { none })
+    if kind >= LOAD and kind <= UPDATE {
+        return (some(2), none)
     }
     return if kind == POINT { (some(0), none) } else { (none, none) }
 }
@@ -519,14 +518,14 @@ impl Before {
     fn without(self, path: List<Node>, g: usize, k: usize, thread: u32, act: Act) -> Could {
         let i = usize(self.grouped[g][k] - 1)
         let was = path[i].act.kind
-        if act.kind == TAKE or act.kind == LOCK {
-            return if was == GIVE or self.held_at(path, g, k, thread) { Could.No } else { Could.Yes }
+        if act.kind == TAKE {
+            return if self.held_at(path, g, k, thread) { Could.No } else { Could.Yes }
         }
         // It took just that message, or waited for all the senders to go, of which that's one.
         if act.kind == WAIT and (was == SEND or was == CLOSE_S) {
             return Could.No
         }
-        if act.kind == WAIT or act.kind == AWAKE or act.kind == EVENT {
+        if act.kind == WAIT {
             // Whether it could go there as it was, if the thread had come to it by then.
             let there = self.last(thread) != 0 and self.last(thread) <= u32.wrap(i) and (path[i].enabled & bit(thread)) != 0
             return if there or (path[i].act.did == TOOK and act.did == TOOK) { Could.Yes } else { Could.Maybe }
@@ -534,19 +533,19 @@ impl Before {
         return Could.Yes
     }
 
-    // Whether another thread than `thread` had the value of a `Global` out, or a lock, where the `k`th
-    // step of its group is. It can be taken only once that one has put it back, and each step on it
-    // depends on each other, so what's left out leaves it as that step found it.
+    // Whether another thread than `thread` had the value of a `Global` out where the `k`th step of its
+    // group is. It can be taken only once that one has put it back, and each step on it depends on each
+    // other, so what's left out leaves it as that step found it.
     fn held_at(self, path: List<Node>, g: usize, k: usize, thread: u32) -> bool {
         var j = k
         while j > 0 {
             j -= 1
             let i = usize(self.grouped[g][j] - 1)
             let kind = path[i].act.kind
-            if kind == PUT or kind == GIVE {
+            if kind == PUT {
                 return false
             }
-            if (kind == TAKE or kind == LOCK or kind == TRY) and step_of(i, 8) != 0 {
+            if kind == TAKE and step_of(i, 8) != 0 {
                 return path[i].thread != thread
             }
         }
@@ -784,7 +783,6 @@ fn wrong(how: u32, limits: Limits) -> (String, String)? {
 fn no_answer(how: u32, limits: Limits) -> Outcome? {
     return match how {
         LONG => some(Outcome.Inconclusive("steps: {limits.steps}, in one run, which may never end")),
-        STUCK => some(Outcome.Unsupported("thread {ran(2)} has taken no step for {STUCK_MS / 1000} s: it waits for something the check doesn't run, or works that long on end")),
         THREADS => some(Outcome.Unsupported("it starts more than 64 threads")),
         NO_ROOM => some(Outcome.Unsupported("the system had no more threads or memory to give")),
         _ => none,
@@ -810,7 +808,17 @@ fn nothing(outcome: own Outcome) -> Report {
 /// `parallel for` go one at a time, in the order they're written, since safe ones give the same in
 /// any. If they take steps that others can see, that isn't every order, and it says so. `sample`
 /// changes the order of the iterations.
+///
+/// The program ends, saying why, if a thread of the body goes on for 20 s without a step, as one that
+/// waits for something outside the check does. It can't be stopped, and it still uses what `body` does.
 pub fn explore<F: Fn()>(body: F, limits: Limits = Limits {}) -> Report {
+    claim()
+    let r = in_every_order(body, limits)
+    release()
+    return r
+}
+
+fn in_every_order<F: Fn()>(body: F, limits: Limits) -> Report {
     var r = nothing(Outcome.Verified)
     let since = unsafe { Instant.now() }
     // First without the orders in which a thread goes on for long though another could go. One that
@@ -966,8 +974,16 @@ fn advance(path: mut List<Node>, limits: Limits, brief: bool, cut: mut bool, off
     return false
 }
 
-/// Runs `body` in `limits.runs` orders chosen at random by `seed`.
+/// Runs `body` in `limits.runs` orders chosen at random by `seed`. The program ends at a thread that
+/// goes on without a step, as in `explore`.
 pub fn sample<F: Fn()>(body: F, seed: u64, limits: Limits = Limits { runs: 1000 }) -> Report {
+    claim()
+    let r = at_random(body, seed, limits)
+    release()
+    return r
+}
+
+fn at_random<F: Fn()>(body: F, seed: u64, limits: Limits) -> Report {
     var r = nothing(Outcome.Sampled(0))
     if limits.runs == 0 {
         r.outcome = Outcome.Inconclusive("runs: 0")
@@ -1168,38 +1184,7 @@ fn said(kind: u32, object: u32, got: bool, values: u32, value: u32) -> String {
         16 => "updates atomic {object >> 8}",
         17 => "gets {value} of the {values} to choose from",
         18 => String("is at a point"),
-        20 => if got { "goes to sleep on word {object >> 8}" } else { "sees that word {object >> 8} has changed" },
-        21 => "wakes up from word {object >> 8}",
-        22 => if got { "wakes up from word {object >> 8}" } else { "stops sleeping on word {object >> 8}, as its time is up" },
-        23 => if not got {
-            "wakes nobody on word {object >> 8}"
-        } else if values > 1 {
-            "wakes the {ordinal(value)} of the {values} that sleep on word {object >> 8}"
-        } else {
-            "wakes the one that sleeps on word {object >> 8}"
-        },
-        24 => if got { "wakes all that sleep on word {object >> 8}" } else { "wakes nobody on word {object >> 8}" },
-        25 => "takes lock {object}",
-        26 => if got { "takes lock {object}" } else { "tries lock {object}, which another has" },
-        27 => "gives lock {object} back",
-        28 => "sees that {event(object)} is set",
-        29 => if got { "sees that {event(object)} is set" } else { "stops waiting for {event(object)}, as its time is up" },
-        30 => "sets event {object}",
-        31 => if got { "resets event {object}" } else { "resets event {object}, which wasn't set" },
         _ => "takes a step of kind {kind}",
-    }
-}
-
-fn event(object: u32) -> String {
-    return if object == 0 { String("one of the events it waits for") } else { "event {object}" }
-}
-
-fn ordinal(i: u32) -> String {
-    return match i {
-        0 => String("first"),
-        1 => String("second"),
-        2 => String("third"),
-        _ => "{i + 1}th",
     }
 }
 
@@ -1209,9 +1194,6 @@ fn waits(kind: u32, object: u32) -> String {
         4 => "a message in queue {object}",
         9 => "{name_of(object)} to end",
         12 => "the value of `Global` {object}",
-        21 => "another to wake it on word {object >> 8}",
-        25 => "lock {object}",
-        28 => event(object),
         _ => String("its turn"),
     }
 }
@@ -1271,7 +1253,11 @@ fn place(why: String, at: String) -> String {
 fn again<F: Fn()>(body: F, name: String, t: Token, from: String, given: bool, limits: Limits) -> bool {
     var way = List<u32>()
     for i in 1..t.choices.len().max(1) {
-        way.push(u32.wrap(t.choices[i]))
+        let c = t.choices[i]
+        if c > 0xFFFFFFFF {
+            panic("the order {from} isn't one that std.schedule wrote: {c} is no choice")
+        }
+        way.push(u32.wrap(c))
     }
     let loops = if t.choices.is_empty() { 0u64 } else { t.choices[0] }
     let how = run_once(body, Plan { choices: way, loops: loops, keep: true }, limits)
@@ -1300,13 +1286,16 @@ fn check<F: Fn()>(body: F, seed: u64?, limits: Limits, name: String, ask: Asked)
     if let text = ask.replay {
         let t = Token.read(text) else panic("`{text}` isn't an order that std.schedule wrote")
         if t.part == part {
+            claim()
             if again(body, name, t, String("it was given"), true, limits) {
                 panic("it fails in that order")
             }
+            release()
             replayed("{name} holds in the order it was given")
         }
         return
     }
+    claim()
     if let file = ask.file {
         for t in kept(file, name, part) {
             if again(body, name, t, "saved in {ask.file_name}", false, limits) {
@@ -1314,7 +1303,7 @@ fn check<F: Fn()>(body: F, seed: u64?, limits: Limits, name: String, ask: Asked)
             }
         }
     }
-    let r = if seed == none { explore(body, limits) } else { sample(body, seed ?? 0, limits) }
+    let r = if seed == none { in_every_order(body, limits) } else { at_random(body, seed ?? 0, limits) }
     let runs = count_of(r.runs, "order")
     match r.outcome {
         Verified => {
@@ -1355,6 +1344,7 @@ fn check<F: Fn()>(body: F, seed: u64?, limits: Limits, name: String, ask: Asked)
             panic("it fails in some order")
         },
     }
+    release()
 }
 
 fn count_of(n: usize, what: str) -> String {

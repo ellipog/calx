@@ -10,7 +10,7 @@ import std.process.{Command}
 fn main() {
     let dir = parent_dir(script()!)!.copy()
     for (how, file) in [("--cdylib", "for_c.calx"), ("--staticlib", "for_c.calx"), ("--lib", "part.calx")] {
-        let o = Command.new(variable("CALX") ?? String("calx")).args(["build", String(how), String(file), "-o", "part"]).dir(dir.copy()).output()!
+        let o = Command.new(variable("CALX") ?? String("calx")).args(["build", String(how), String(file), "-o", "part.out"]).dir(dir.copy()).output()!
         println("{how}: {o.error_text().trim_end()} {o.status.code ?? -1}")
     }
     // out: --cdylib:  0

@@ -607,7 +607,7 @@ fn main() {
     // out:   1 runs, 0 of them alike, 1 threads, 1 steps
     show(explore(|| show(explore(first_is_one))))
     // out: Failed: a check of std.schedule can't be run inside another's body
-    // out:   1 runs, 0 of them alike, 1 threads, 2 steps
+    // out:   1 runs, 0 of them alike, 1 threads, 1 steps
     // It all starts afresh after one that failed.
     show(explore(|| counts(true)))
     // out: Verified

@@ -58,7 +58,9 @@ $ calx test work.calx loses_one --replay 1-...
 | `choose(n) -> usize` | One of `n` numbers, such as which message is lost. A check tries each |
 | `point()` | Lets other threads go here. Threads that share memory with `unsafe` and without atomics need one before each use of it |
 | `checking() -> bool` | Whether a check runs this thread |
-| `with_loop_order(order, f)` | Runs `f` with the iterations of its `parallel for` loops in an order that `order` picks |
+| `with_loop_order(order, f)` | Runs `f` with the iterations of its `parallel for` loops in an order that `order` picks, one at a time on the thread that calls it |
+
+A program can make one check at a time: `explore` and the others panic on a second thread that starts one. If a thread of the body goes on for 20 seconds without a step, since it waits for something outside the check or works that long, the program ends and says so, with status 101. That thread can't be stopped, and it still uses what the body does.
 
 ## What the answer means
 
@@ -73,7 +75,7 @@ $ calx test work.calx loses_one --replay 1-...
 
 `Verified` is about the body as it's written: with its number of threads, its messages, and nothing from outside that changes.
 
-What a check sees is what threads do through the runtime: starting and joining, queues, `Global`s, atomics, sleeping, reading a clock, and `point`. In a check, time is the check's own: a `sleep` takes no time, and `Instant.now()` gives what the sleeps and waits add up to. Each run starts with every `Global` empty, whatever the program put in it, so the body puts in what it needs.
+What a check sees is what threads do through the runtime: starting and joining, queues, `Global`s, atomics, sleeping, reading a clock, and `point`. In a check, time is the check's own: a `sleep` takes no time, and `Instant.now()` gives what the sleeps and waits add up to. How long a sleep is doesn't say which thread goes on first, so one of an hour can end before another's of a millisecond, and a body can't count on sleeps to put its threads in order. Each run starts with every `Global` empty, whatever the program put in it, so the body puts in what it needs.
 
 What it doesn't see:
 
@@ -104,4 +106,4 @@ A run tells 2,048 places for atomics apart, of 8 bytes each. From there on, one 
 
 A thread that looks again and again until something changes has no end of orders. After 100 steps on end it's another thread's turn, if there's one that can go. Orders in which it would go on all the same are put off until all the others have been tried, so a mistake that's in those is found. Then they're tried too, and the answer is `Inconclusive` once a run takes more than `steps`, or the check more than its other limits. To have an answer, wait on a queue instead, or use `turns`.
 
-A program that doesn't import `std.schedule` pays nothing for this: its runtime is built without it. A library built with `--lib` can't use it, so tests of one go in a file of their own, and neither can a WebAssembly module, which has no threads.
+A program that doesn't import `std.schedule` pays nothing for this: its runtime is built without it. A library for C, built with `--staticlib` or `--cdylib`, can use it. One built with `--lib` can't, so tests of it go in a file of their own, and neither can a WebAssembly module, which has no threads.

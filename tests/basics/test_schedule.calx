@@ -231,6 +231,12 @@ fn main() {
     // out:     panic: the order it was given is one sum can't go in now, so it tests nothing
     // out: 0 passed, 1 failed
     // out: [exited with status 1]
+    // A choice that's too large isn't taken for a smaller one.
+    println(calx(dir, ["test", "s.calx", "sum", "--replay", "1-0-0.1z141z5"]))
+    // out: FAIL  sum: exit status 101
+    // out:     panic: the order it was given isn't one that std.schedule wrote: 4294967297 is no choice
+    // out: 0 passed, 1 failed
+    // out: [exited with status 1]
     println(calx(dir, ["test", "s.calx", "sum", "--replay", "1-0-0-2"]))
     // out: FAIL  sum: exit status 1
     // out:     nothing in it took the input of --replay, so it tested nothing

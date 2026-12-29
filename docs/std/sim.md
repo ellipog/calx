@@ -53,7 +53,7 @@ A `Chances` decides it. With a `Random` it follows from a seed, so a run that fa
 
 - **`MemoryFiles.crash(luck)`** takes the power away: of what wasn't given to `sync`, `luck` decides how much is still there. It loses as much as a journaling file system can. Names and folders change in the order they were changed in, with some of the last changes missing, and syncing any file makes sure of the ones before. A file whose name is there can hold less than was written. A `write` puts new bytes in place of the old: until that file is given to `sync`, it can come back with the old ones, with some of the new ones, or empty. Of one that's written more than 8 times without a `sync`, that's what was synced or one of the last contents, not every one between.
 - **`MemoryFiles.room`** is how many bytes the files may hold together, and `used()` how many they do. A write that needs more writes what fits, then fails as a full disk does.
-- **`FailingFiles { files, luck, one_in }`** fails one call in `one_in`. A write that fails has written part of it, or nothing.
+- **`FailingFiles { files, luck, one_in }`** fails one call in `one_in`. A `write` or `append` that fails has written part of it, or nothing, and a `write` may have left the file as it was.
 - **`SimNet { luck, weather }`** has a `Weather`, in which nothing goes wrong unless it says so. It delays packets by between `weather.least` and `weather.most` nanoseconds, so they can come out of order, loses one in `lost_one_in`, and brings one in `twice_one_in` twice. `cut(a, b)` and `mend(a, b)` split two places and join them again. Its time moves with `advance_to(now)`, and `next_due()` says when the next packet comes. `sent` counts the packets, so right after a `send` it's that packet's number, and `cancel(number)` takes back what hasn't come yet, as a sender that stops waiting does; it says how many it took back.
 
 This finds the save that a power cut breaks, by trying each amount that can be lost:
@@ -91,4 +91,4 @@ fn main() {
 }
 ```
 
-`Verified` here is about these files, not about any one disk or file system. The requests `MemoryFiles` turns down are the ones a system does, but which error it gives can be another, as it is between Windows and Linux.
+`Verified` here is about these files, not about any one disk or file system. The requests `MemoryFiles` turns down are the ones a system does, but which error it gives can be another, as it is between Windows and Linux. It turns down moving a folder onto an empty one, as Windows does, where Linux and macOS do it.

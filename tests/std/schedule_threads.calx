@@ -1,0 +1,290 @@
+// std.schedule on threads that no check runs: loops in a chosen order on several of them at once, while the
+// main thread runs loops of its own, the order put back after that, and checks that two threads start at the
+// same time, of which one is turned away.
+import std.memory.{Global}
+import std.panic.{isolate, isolate_unsafe}
+import std.pool.{Pool}
+import std.schedule.{Limits, every_schedule, explore, sample, with_loop_order}
+import std.thread.{Task, sleep}
+import std.time.{Instant}
+
+extern "C" {
+    fn cx_parallel_order(order: u64) -> u64
+}
+
+// Adds up 0 to 63 from what a loop wrote.
+fn sum_of() -> i64 {
+    unsafe {
+        let n = Box([0i64; 64]).into_ptr()
+        let first = n.cast<i64>()
+        parallel for i in 0usize..64 {
+            first.add(i).write(i64.wrap(i))
+        }
+        var sum: i64 = 0
+        for x in n.to_box().value {
+            sum += x
+        }
+        return sum
+    }
+}
+
+fn caught<F: Fn()>(f: F) {
+    match isolate(f) {
+        ok => panic("it didn't panic"),
+        err(_) => {},
+    }
+}
+
+struct Sums {
+    seed: u64,
+    out: Sender<i32>,
+}
+
+impl Task for Sums {
+    fn run(own self) {
+        var bad = 0
+        for round in 0u64..2000 {
+            if with_loop_order(self.seed + round, || sum_of()) != 2016 {
+                bad += 1
+            }
+            // One that panics in the middle leaves the next right.
+            if round % 100 == 0 {
+                caught(|| with_loop_order(self.seed + round, || {
+                    parallel for i in 0..8 {
+                        assert(i != 5)
+                    }
+                }))
+            }
+        }
+        self.out.send(bad)
+    }
+}
+
+struct Tell {
+    n: i32,
+    to: Sender<i32>,
+}
+
+impl Task for Tell {
+    fn run(own self) {
+        self.to.send(self.n)
+    }
+}
+
+fn two_tell() {
+    var from = Receiver<i32>()
+    unsafe {
+        _ = Thread.spawn(Tell { n: 1, to: from.sender() })
+        _ = Thread.spawn(Tell { n: 2, to: from.sender() })
+    }
+    var sum = 0
+    while let n = from.wait() {
+        sum += n
+    }
+    assert(sum == 3)
+}
+
+// Checks until 50 have run, and counts those that ended in any way but these two.
+struct Checks {
+    out: Sender<i32>,
+}
+
+impl Task for Checks {
+    fn run(own self) {
+        var other = 0
+        var ran = 0
+        let since = unsafe { Instant.now() }
+        while ran < 50 and other == 0 {
+            if unsafe { Instant.now() }.nanos_since(since) > 60000000000 {
+                // The others never let it have a turn.
+                other = 1000
+            }
+            match isolate(|| {
+                let r = explore(two_tell)
+                assert("{r.outcome}" == "Verified", "got {r.outcome}")
+            }) {
+                ok => ran += 1,
+                err(e) => if not e.message.contains("one at a time") {
+                    other += 1
+                },
+            }
+        }
+        self.out.send(other)
+    }
+}
+
+// The order this thread's loops are in, by the runtime's number.
+fn order_now() -> u64 {
+    unsafe {
+        let n = cx_parallel_order(0)
+        _ = cx_parallel_order(n)
+        return n
+    }
+}
+
+fn main() {
+    var from = Receiver<i32>()
+    var threads = List<Thread>()
+    for i in 0u64..3 {
+        threads.push(unsafe { Thread.spawn(Sums { seed: 1 + i * 100000, out: from.sender() }) })
+    }
+    var bad = 0
+    for _ in 0..2000 {
+        if sum_of() != 2016 {
+            bad += 1
+        }
+    }
+    println("{bad} wrong sums on the main thread")    // out: 0 wrong sums on the main thread
+    for _ in 0..3 {
+        println("{from.wait() ?? -1} on another")
+    }
+    // out: 0 on another
+    // out: 0 on another
+    // out: 0 on another
+
+    with_loop_order(5, || assert(order_now() != 0))
+    println("order {order_now()} after")    // out: order 0 after
+    caught(|| with_loop_order(5, || panic("in the middle")))
+    println("order {order_now()} after a panic")    // out: order 0 after a panic
+
+    for _ in 0..2 {
+        threads.push(unsafe { Thread.spawn(Checks { out: from.sender() }) })
+    }
+    println("{from.wait() ?? -1} and {from.wait() ?? -1} checks went wrong")    // out: 0 and 0 checks went wrong
+
+    // One that fails leaves room for another thread's.
+    caught(|| every_schedule(|| {}, Limits { runs: 0 }))
+    // out: the body has no answer: it ran out of runs: 0, after 0 orders, none of which failed
+    threads.push(unsafe { Thread.spawn(Checks { out: from.sender() }) })
+    println("{from.wait() ?? -1} went wrong after it")    // out: 0 went wrong after it
+    while let t = threads.pop() {
+        t.join()
+    }
+
+    // A panic in such a loop comes out at once, with what the iterations before it printed, though some of
+    // those before it by number never had their turn.
+    match isolate(|| with_loop_order(3, || {
+        parallel for i in 0..8 {
+            println("ran {i}")
+            assert(i != 5, "at {i}")
+        }
+    })) {
+        ok => {},
+        err(e) => println("{e.message}"),
+    }
+    // out: ran 2
+    // out: ran 3
+    // out: ran 4
+    // out: ran 5
+    // out: assertion failed: at 5
+    match sample(last_is_last, 1).outcome {
+        Failed { why, .. } => println("{why}"),    // out: assertion failed: the last came early
+        _ => println("not found"),
+    }
+
+    // Inside an ordinary loop, on whichever thread runs the iteration, each still goes once.
+    println("{rounds_wrong()} rounds wrong")    // out: 0 rounds wrong
+    // And so do an ordinary loop's inside one in a chosen order, on a pool that has no threads yet, and those
+    // of more of them at once than there are slots for a pool's inner loops.
+    let fresh = Pool.new(4)
+    println("{plain_inside(fresh)} of 256")    // out: 256 of 256
+    let wide = Pool.new(100)
+    println("{many_at_once(wide)} of 400")    // out: 400 of 400
+
+    // What the body leaves in a `Global` is dropped by the check. If that panics, the next check goes on, and
+    // if it starts a check, that's refused.
+    match unsafe { isolate_unsafe(|| {
+        _ = explore(|| Global<Left>.put(Left { n: 1 }))
+    }) } {
+        ok => println("nothing panicked"),
+        err(e) => println("{e.message}"),    // out: a bad drop
+    }
+    match unsafe { isolate_unsafe(|| {
+        _ = explore(|| Global<Left>.put(Left { n: 2 }))
+    }) } {
+        ok => println("nothing panicked"),
+        err(e) => println("{e.message}"),    // out: a check of std.schedule can't be run inside another's body
+    }
+    println("{explore(two_tell).outcome}")    // out: Verified
+}
+
+@handle
+struct Left {
+    n: i32,
+}
+
+impl Left {
+    fn drop(mut self) {
+        if self.n == 2 {
+            _ = explore(two_tell)
+        }
+        panic("a bad drop")
+    }
+}
+
+fn plain_inside(pool: Pool) -> i64 {
+    unsafe {
+        let n = Box(0i64).into_ptr()
+        with_loop_order(5, || {
+            parallel(pool) for _ in 0..8 {
+                with_loop_order(0, || {
+                    parallel for _ in 0..32 {
+                        _ = n.atomic_fetch_add_relaxed(1)
+                    }
+                })
+            }
+        })
+        return n.to_box().value
+    }
+}
+
+fn many_at_once(pool: Pool) -> i64 {
+    unsafe {
+        let n = Box(0i64).into_ptr()
+        parallel(pool) for i in 0u64..100 {
+            with_loop_order(i + 1, || {
+                parallel for _ in 0..4 {
+                    sleep(2000000)
+                    _ = n.atomic_fetch_add_relaxed(1)
+                }
+            })
+        }
+        return n.to_box().value
+    }
+}
+
+// Fails unless the last iteration goes last, which it does in the plain order.
+fn last_is_last() {
+    unsafe {
+        let next = Box(0i64).into_ptr()
+        parallel for i in 0i64..8 {
+            let place = next.atomic_fetch_add_relaxed(1)
+            assert(i != 7 or place == 7, "the last came early")
+        }
+        _ = next.to_box()
+    }
+}
+
+fn rounds_wrong() -> i32 {
+    var wrong = 0
+    for _ in 0..200 {
+        unsafe {
+            let n = Box([0i64; 1024]).into_ptr()
+            let first = n.cast<i64>()
+            parallel for i in 0usize..32 {
+                with_loop_order(u64(i) + 1, || {
+                    parallel for k in 0usize..32 {
+                        _ = first.add(i * 32 + k).atomic_fetch_add_relaxed(1)
+                    }
+                })
+            }
+            for x in n.to_box().value {
+                if x != 1 {
+                    wrong += 1
+                    break
+                }
+            }
+        }
+    }
+    return wrong
+}

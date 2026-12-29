@@ -125,6 +125,17 @@ fn fails_during_save() {
     assert(left == if saved { [2, 2] } else { [1] }, "it holds {left}")
 }
 
+// Whether a write that fails can leave `want` where [9, 9] was.
+fn failed_write_leaves(want: List<u8>) {
+    var f = MemoryFiles.new()
+    f.write("s", [9, 9])!
+    var bad = FailingFiles<MemoryFiles, Every> { files: f, luck: Every {}, one_in: 2 }
+    match bad.write("s", [1, 2]) {
+        ok => {},
+        err(_) => assert(bad.files.read("s")! != want, "it can hold {want}"),
+    }
+}
+
 // A power cut after one save, and another while the next one's file is written, which is under the same
 // name as the first one's was. What the first save left isn't touched by that.
 fn cut_twice() {
@@ -360,7 +371,17 @@ fn main() {
 
     show(explore(|| cut_during_save(true)))    // out: Verified, 2 runs
     show(explore(|| cut_during_save(false)))    // out: assertion failed: it holds [2, 2], in run 2
-    show(explore(fails_during_save))    // out: Verified, 6 runs
+    show(explore(fails_during_save))    // out: Verified, 7 runs
+
+    let failed: List<List<u8>> = [[], [1], [1, 2], [9, 9], [9]]
+    for want in failed {
+        show(explore(|| failed_write_leaves(want.copy())))
+    }
+    // out: assertion failed: it can hold [], in run 2
+    // out: assertion failed: it can hold [1], in run 3
+    // out: assertion failed: it can hold [1, 2], in run 4
+    // out: assertion failed: it can hold [9, 9], in run 5
+    // out: Verified, 5 runs
 
     // A power cut in the middle of adding to a file leaves what was synced.
     var f = MemoryFiles.new()
