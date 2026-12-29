@@ -1,0 +1,68 @@
+// A log made in one person's folder goes the same in another's: the paths in what the panic said aren't
+// in it, so neither do they make a difference, and what else the panic said does.
+// mode: once
+// file: main.calx
+import std.bytes.{find}
+import std.env.{script, variable}
+import std.fs.{make_dir, read}
+import std.path.{join, parent_dir}
+import std.process.{Command}
+
+fn calx(dir: String, home: str, words: List<str>, what: str) {
+    var all = List<String>()
+    for w in words {
+        all.push(String(w))
+    }
+    let o = Command.new(variable("CALX") ?? String("calx")).args(all).dir(dir.copy()).env("USERPROFILE", String(home)).env("HOME", String(home)).env("WHAT", String(what)).output()!
+    println("{o.status.code ?? -1} {words} in {home}{if what.is_empty() { "" } else { ", " }}{what}")
+    for l in "{o.text()}{o.error_text()}".lines() {
+        // Where the panic is counts from the top of this file.
+        if not l.trim().starts_with("at ") {
+            println("  {if l.starts_with("panic at ") { l[(l.find(": ") ?? 0) + 2..].copy() } else { l.copy() }}")
+        }
+    }
+}
+
+fn main() {
+    let dir = parent_dir(script()!)!
+    make_dir(join(dir.copy(), "Ann Smith"))!
+    calx(dir, "/home/Ann Smith", ["run", "game.calx"], "")
+    let log = read(join(dir.copy(), "Ann Smith/crash.log"))!
+    println("{find(log, "Ann".to_bytes()) != none} {find(log, "Smith".to_bytes()) != none} {find(log, "letter".to_bytes()) != none}")
+    calx(dir, "/home/Ann Smith", ["replay", "Ann Smith/crash.log", "game.calx"], "")
+    calx(dir, "/users/bob", ["replay", "Ann Smith/crash.log", "game.calx"], "")
+    calx(dir, "/users/bob", ["replay", "--json", "Ann Smith/crash.log", "game.calx"], "")
+    calx(dir, "/users/bob", ["replay", "Ann Smith/crash.log", "game.calx"], "denied")
+    // out: 101 [run, game.calx] in /home/Ann Smith
+    // out:   line 3 of /home/Ann Smith can't be read, nor /home/Ann Smith/letters/letter.txt: not found
+    // out:   line 3 of /home/Ann Smith can't be read, nor /home/Ann Smith/letters/letter.txt: not found
+    // out: false false false
+    // out: 0 [replay, Ann Smith/crash.log, game.calx] in /home/Ann Smith
+    // out:   the same: 1 event, and the same panic, `line 3 of <path> can't be read, nor <path>: not found`
+    // out:   line 3 of /home/Ann Smith can't be read, nor /home/Ann Smith/letters/letter.txt: not found
+    // out:   line 3 of /home/Ann Smith can't be read, nor /home/Ann Smith/letters/letter.txt: not found
+    // out: 0 [replay, Ann Smith/crash.log, game.calx] in /users/bob
+    // out:   the same: 1 event, and the same panic, `line 3 of <path> can't be read, nor <path>: not found`
+    // out:   line 3 of /users/bob can't be read, nor /users/bob/letters/letter.txt: not found
+    // out:   line 3 of /users/bob can't be read, nor /users/bob/letters/letter.txt: not found
+    // out: 0 [replay, --json, Ann Smith/crash.log, game.calx] in /users/bob
+    // out:   {"schema":1,"result":"same","events":1,"panic":"line 3 of <path> can't be read, nor <path>: not found"}
+    // out: 1 [replay, Ann Smith/crash.log, game.calx] in /users/bob, denied
+    // out:   it differs: it panicked with `line 3 of <path> can't be read, nor <path>: not found` then, and panics with `line 3 of <path> can't be read, nor <path>: denied` now
+    // out:   line 3 of /users/bob can't be read, nor /users/bob/letters/letter.txt: denied
+    // out:   it panicked with `line 3 of <path> can't be read, nor <path>: not found` then, and panics with `line 3 of <path> can't be read, nor <path>: denied` now
+}
+
+// file: game.calx
+import std.env.{variable}
+import std.replay.{Tape, recorded}
+
+fn play(t: mut Tape) {
+    let n = t.number("n", || 3)
+    let home = variable("HOME")!
+    panic("line {n} of {home} can't be read, nor {home}/letters/letter.txt: {if variable("WHAT") == some("denied") { "denied" } else { "not found" }}")
+}
+
+fn main() {
+    recorded("Ann Smith/crash.log", [], play)
+}

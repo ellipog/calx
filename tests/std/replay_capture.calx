@@ -1,0 +1,228 @@
+// Everything a run depends on goes through a tape: its seed, the time, which task goes next, what a file
+// gave or why it couldn't, messages, a clock that jumps and what a device did. A replay asks for none of
+// it and ends the same, and when one of them was something else, the first difference is that one.
+import std.fs.{FsError}
+import std.random.{Random}
+import std.replay.{Tape, first_difference}
+import std.sim.{FailingFiles, MemoryFiles, Never, SimNet, VirtualClock, Weather}
+
+enum Device {
+    Done(u32)
+    Late(u32)
+    Lost
+}
+
+// Where it all comes from, with what's to come out otherwise: the kind, and by how much.
+struct World {
+    seed: u64
+    clock: VirtualClock
+    luck: Random
+    files: FailingFiles<MemoryFiles, Random>
+    net: SimNet<Never>
+    device: List<Device>
+    other: str
+}
+
+fn world(other: str) -> World {
+    var files = MemoryFiles.new()
+    files.write("settings", [3, 1, 4])!
+    return World {
+        seed: if other == "seed" { 8 } else { 7 },
+        clock: VirtualClock {},
+        luck: Random.new(12),
+        files: FailingFiles<MemoryFiles, Random> { files: files, luck: Random.new(2), one_in: 2 },
+        net: SimNet<Never> { luck: Never {}, weather: Weather { least: 5 } },
+        device: [Device.Done(9), Device.Late(4), Device.Lost],
+        other: other,
+    }
+}
+
+impl World {
+    fn by(self, kind: str) -> u64 {
+        return if self.other == kind { 1 } else { 0 }
+    }
+}
+
+// The world there is, or none in a replay.
+struct Source {
+    w: World?
+}
+
+impl Source {
+    fn live(mut self) -> World {
+        return self.w.take() ?? panic("a replay asked for something")
+    }
+
+    fn put(mut self, w: own World) {
+        self.w = some(w)
+    }
+}
+
+// What a call to the outside gave, as bytes: 0 and what it was, or 1 and why there's nothing.
+fn written(r: List<u8>?, why: FsError) -> List<u8> {
+    if let b = r {
+        var out: List<u8> = [0]
+        out.extend(b)
+        return out
+    }
+    return match why {
+        Os(code) => [1, 0, u8.wrap(code)],
+        NotFound => [1, 1],
+        _ => [1, 2],
+    }
+}
+
+fn settings(from: mut Source, path: str) -> List<u8> {
+    var w = from.live()
+    var got: List<u8>? = none
+    var why = FsError.NotFound
+    match w.files.read(String(path)) {
+        ok(b) => got = some(b),
+        err(e) => why = e,
+    }
+    if w.other == "outcome" {
+        got = none
+        why = FsError.NotFound
+    }
+    from.put(w)
+    return written(got, why)
+}
+
+fn device(from: mut Source) -> u64 {
+    var w = from.live()
+    let e = w.device.remove(0)
+    w.device.push(e)
+    let n = match e {
+        Done(at) => u64(at) << 2,
+        Late(by) => (u64(by) << 2) | 1,
+        Lost => 2,
+    }
+    let more = w.by("device")
+    from.put(w)
+    return n + (more << 2)
+}
+
+fn message(from: mut Source) -> List<u8> {
+    var w = from.live()
+    var b = List<u8>()
+    if let p = w.net.receive(1) {
+        b = p.bytes
+    }
+    if w.other == "message" {
+        b.push(1)
+    }
+    from.put(w)
+    return b
+}
+
+fn mix(h: u64, x: u64) -> u64 {
+    return h.wrapping_mul(1099511628211) ^ x
+}
+
+fn mix_all(h: u64, b: List<u8>) -> u64 {
+    var out = mix(h, u64(b.len()))
+    for x in b {
+        out = mix(out, u64(x))
+    }
+    return out
+}
+
+// The program: three tasks take turns as chance has it, on a clock that jumps once.
+fn run(t: mut Tape, from: mut Source, seen: mut List<String>) -> u64 {
+    // The seed is kept with the log, and everything random follows from it.
+    var random = Random.new(u64.parse(t.about("seed")!)!)
+    var h: u64 = 0
+    var last: u64 = 0
+    for turn in 0..18 {
+        let now = t.number("clock", || {
+            var w = from.live()
+            w.clock.wait(1000)
+            w.net.advance_to(w.clock.now)
+            w.net.send(0, 1, [u8.wrap(w.clock.now / 1000)])
+            if turn == 5 {
+                w.clock.advance(3600000000000)
+            }
+            let at = w.clock.nanos() + w.by("clock")
+            from.put(w)
+            at
+        })
+        if now - last > 1000000 {
+            // The jump itself, so that what follows from it can be told from a slow turn.
+            h = mix(h, t.number("jump", || {
+                let w = from.live()
+                let by = now - last + w.by("jump")
+                from.put(w)
+                by
+            }))
+        }
+        last = now
+        let task = t.number("next", || {
+            var w = from.live()
+            let n = (w.luck.of(3) + w.by("choice")) % 3
+            from.put(w)
+            n
+        })
+        h = mix(h, now ^ task ^ random.below(1000))
+        match task {
+            0 => {
+                let got = t.bytes("settings", || settings(mut from, if turn % 2 == 0 { "settings" } else { "gone" }))
+                h = mix_all(h, got)
+                seen.push("read {got}")
+            },
+            1 => {
+                let got = t.bytes("message", || message(mut from))
+                h = mix_all(h, got)
+                seen.push("message {got}")
+            },
+            _ => {
+                let got = t.number("device", || device(mut from))
+                h = mix(h, got)
+                seen.push("{if (got & 3) == 0 { "done" } else if (got & 3) == 1 { "late" } else { "lost" }} {got >> 2}")
+            },
+        }
+        t.check("state", h)
+    }
+    return h
+}
+
+fn record(other: str, seen: mut List<String>) -> (List<u8>, u64) {
+    let w = world(other)
+    var t = Tape.record([("seed", "{w.seed}")])
+    var from = Source { w: some(w) }
+    let end = run(mut t, mut from, mut seen)
+    return (t.log(), end)
+}
+
+fn replay(log: List<u8>, seen: mut List<String>) -> u64 {
+    var t = Tape.play(log)!
+    var from = Source { w: none }
+    let end = run(mut t, mut from, mut seen)
+    t.ended()
+    return end
+}
+
+fn main() {
+    var seen = List<String>()
+    let (log, end) = record("nothing", mut seen)
+    println("{seen}")
+    var then = List<String>()
+    println("{replay(log, mut then) == end} {then == seen} {record("nothing", mut then).0 == log}")
+    for kind in ["clock", "jump", "choice", "outcome", "message", "device"] {
+        let (other, changed) = record(kind, mut then)
+        let d = first_difference(log, other)!!
+        println("{kind}: event {d.event} was {d.was}, and is {d.is}; {changed != end} {replay(other, mut then) == changed}")
+    }
+    // The seed isn't an event, so what follows from it is the first that differs.
+    let (seeded, changed) = record("seed", mut then)
+    let d = first_difference(log, seeded)!!
+    println("seed {Tape.play(log)!.about("seed")!} and {Tape.play(seeded)!.about("seed")!}: event {d.event}, {changed != end} {replay(seeded, mut then) == changed}")
+    // out: [read [0, 3, 1, 4], done 9, late 4, lost 0, read [1, 0, 5], read [1, 1], done 9, late 4, message [1], lost 0, done 9, read [1, 0, 5], late 4, read [1, 0, 5], message [2], read [1, 1], lost 0, read [1, 0, 5]]
+    // out: true true true
+    // out: clock: event 0 was `clock` 1000, and is `clock` 1001; true true
+    // out: jump: event 21 was `jump` 3600000001000, and is `jump` 3600000001001; true true
+    // out: choice: event 1 was `next` 0, and is `next` 1; true true
+    // out: outcome: event 2 was `settings` [0, 3, 1, 4], and is `settings` [1, 1]; true true
+    // out: message: event 35 was `message` [1], and is `message` [1, 1]; true true
+    // out: device: event 6 was `device` 36, and is `device` 40; true true
+    // out: seed 7 and 8: event 3, true true
+}

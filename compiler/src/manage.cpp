@@ -377,6 +377,7 @@ const Command kCommands[] = {
     {"build", "build a program"},
     {"run", "build a program and run it"},
     {"test", "run the @test functions of a file"},
+    {"replay", "say what a log holds, or play it"},
     {"eval", "run code given as one argument"},
     {"emit-c", "print the C a program compiles to"},
     {"expand", "print the code attributes generate"},
@@ -396,6 +397,7 @@ const char* const kBuildOptions = "--release --cpu --target --jobs --lib --stati
 const char* const kTestOptions = "--seed --inputs --replay --save --workers";
 const char* const kUpdateOptions = "--check --nightly --stable --to --rollback --force";
 const char* const kServeOptions = "--port --bind";
+const char* const kReplayOptions = "--release --json";
 const char* const kShells = "bash zsh fish powershell";
 
 std::string command_names() {
@@ -432,6 +434,12 @@ std::string bash() {
            "                COMPREPLY=($(compgen -W \"" + std::string(kServeOptions) + "\" -- \"$cur\"))\n"
            "            else\n"
            "                COMPREPLY=($(compgen -d -- \"$cur\"))\n"
+           "            fi ;;\n"
+           "        replay)\n"
+           "            if [[ \"$cur\" == -* ]]; then\n"
+           "                COMPREPLY=($(compgen -W \"" + std::string(kReplayOptions) + "\" -- \"$cur\"))\n"
+           "            else\n"
+           "                COMPREPLY=($(compgen -f -- \"$cur\"))\n"
            "            fi ;;\n"
            "        doctor|version|help) COMPREPLY=() ;;\n"
            "        test)\n"
@@ -482,6 +490,7 @@ std::string zsh() {
            "        uninstall) _values 'option' --yes ;;\n"
            "        clean) _arguments '--keep-mb[how many megabytes of each to keep]:megabytes:' ;;\n"
            "        serve) _arguments '--port[the port]:port:' '--bind[the address to listen on]:address:' '*:folder:_files -/' ;;\n"
+           "        replay) _arguments '--release[build the program optimized]' '--json[print JSON, for tools]' '*:file:_files' ;;\n"
            "        doctor|version|help) ;;\n"
            "        test) _arguments" + options + tests + " '*:file:_files -g \"*.calx\"' ;;\n"
            "        *) _arguments" + options + " '*:file:_files -g \"*.calx\"' ;;\n"
@@ -527,6 +536,9 @@ std::string fish() {
     out += "complete -c calx -n '__fish_seen_subcommand_from serve' -a '(__fish_complete_directories)'\n";
     out += "complete -c calx -n '__fish_seen_subcommand_from serve' -s p -l port -r\n";
     out += "complete -c calx -n '__fish_seen_subcommand_from serve' -s b -l bind -r\n";
+    out += "complete -c calx -n '__fish_seen_subcommand_from replay' -F\n";
+    out += "complete -c calx -n '__fish_seen_subcommand_from replay' -l release\n";
+    out += "complete -c calx -n '__fish_seen_subcommand_from replay' -l json\n";
     out += std::string("complete -c calx -n '__fish_seen_subcommand_from completions' -a '") + kShells + "'\n";
     return out;
 }
@@ -543,7 +555,7 @@ std::string powershell() {
            "    $result = { param($text, $tip) [System.Management.Automation.CompletionResult]::new($text, $text, 'ParameterValue', $tip) }\n"
            "    $files = {\n"
            "        Get-ChildItem -Path \"$wordToComplete*\" -ErrorAction SilentlyContinue |\n"
-           "            Where-Object { $_.PSIsContainer -or $_.Extension -eq '.calx' } |\n"
+           "            Where-Object { $_.PSIsContainer -or $_.Extension -eq '.calx' -or $words[1] -eq 'replay' } |\n"
            "            ForEach-Object { $p = Resolve-Path -Relative $_.FullName; & $result $p $p }\n"
            "    }\n"
            "    if ($first) {\n"
@@ -557,6 +569,7 @@ std::string powershell() {
            "        'uninstall' { '--yes' }\n"
            "        'clean' { '--keep-mb' }\n"
            "        'serve' { if ($wordToComplete -like '-*') { '" + std::string(kServeOptions) + "' } else { $null } }\n"
+           "        'replay' { if ($wordToComplete -like '-*') { '" + std::string(kReplayOptions) + "' } else { $null } }\n"
            "        { $_ -in 'doctor', 'version', 'help' } { '' }\n"
            "        'test' { if ($wordToComplete -like '-*') { '" + std::string(kBuildOptions) + " " + kTestOptions + "' } else { $null } }\n"
            "        default { if ($wordToComplete -like '-*') { '" + std::string(kBuildOptions) + "' } else { $null } }\n"

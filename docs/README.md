@@ -27,7 +27,7 @@ Installing Calx, then learning it by building one small program, `stash`, which 
 
 What's built, one page per feature:
 
-1. [The calx command](reference/command.md): new, check, build, run, test, eval, fmt, emit-c, what a Windows program carries and signing one, how builds stay fast, packages and calx.lock, cleaning, uninstalling, completions, and errors for editors
+1. [The calx command](reference/command.md): new, check, build, run, test, replay, eval, fmt, emit-c, what a Windows program carries and signing one, how builds stay fast, packages and calx.lock, cleaning, uninstalling, completions, and errors for editors
 2. [Editor support](reference/editors.md): VS Code, Zed, Neovim, Vim, Helix, Sublime Text, bat and JetBrains IDEs, and the grammars, error format and formatter other editors can use
 3. [Syntax](reference/syntax.md): files, comments, names, keywords, literals, raw strings and operators
 4. [Types](reference/types.md): the primitive types, arrays, type aliases, `Copy`, and where the other types are
@@ -158,6 +158,7 @@ The `std` modules, one page each ([modules](reference/modules.md#the-standard-li
 83. [std.model](std/model.md): every state a small system can get into, the fewest steps to one that shouldn't be, and the real code taken through the same steps
 84. [std.schedule](std/schedule.md): a program's threads run in every order that can matter, or in many at random, and the order that fails taken again
 85. [std.sim](std/sim.md): a clock, chance, files and a network as interfaces, with ones in memory that a test decides, down to a power cut and a lost packet
+86. [std.replay](std/replay.md): a log of what a program was told by the world outside, which runs it again the same way and says where a run first differs
 
 ### Java compatibility
 

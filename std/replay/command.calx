@@ -1,0 +1,403 @@
+/// What `calx replay` does: says what a log holds, where two of them differ, or whether a program
+/// still does what it did when it wrote one. A program has no need of it.
+module std.replay.command
+
+import std.env.{args, variable}
+import std.fs.{absolute, exists, read, read_text, remove_dir_all, temp_dir}
+import std.json.{Json}
+import std.path.{file_name, join}
+import std.process.{Command, Stdio, exit}
+import std.replay.{first_difference, summary}
+import std.signal.{Signal, handle, pending, take, wait}
+
+const USAGE: str = #"
+usage: calx replay LOG                    say what a log holds
+       calx replay LOG OTHER              say where two logs first differ
+       calx replay LOG FILE.calx [TEST]   run the program, or its test, with the log
+
+A log is what std.replay writes. The program plays the one whose name it gives `recorded`, and
+arguments after `--` go to it.
+
+  --release   build the program optimized
+  --json      say it as JSON
+
+The status is 0 if everything was the same, 1 if something differs, 2 if it wasn't asked right,
+and 3 if it can't tell: the log is damaged, or the program doesn't play it.
+"#
+
+const SAME: u8 = 0
+const DIFFERS: u8 = 1
+const WRONG_USE: u8 = 2
+const CANT_TELL: u8 = 3
+
+// What std.replay tells a log itself, rather than the program.
+const OWN: [str; 5] = ["log", "test", "panic", "panic_at", "panic_asking"]
+
+/// Does what the program's arguments ask of `calx replay`, and ends the program.
+pub fn run() -> never {
+    var files = List<String>()
+    var rest = List<String>()
+    var json = false
+    var release = false
+    var ended = false
+    for a in args() {
+        if ended {
+            rest.push(a.copy())
+        } else if a == "--" {
+            ended = true
+        } else if a == "--json" {
+            json = true
+        } else if a == "--release" {
+            release = true
+        } else if a == "--help" or a == "-h" {
+            print(USAGE)
+            exit(SAME)
+        } else if a.starts_with("-") {
+            wrong("unknown option {a}")
+        } else {
+            files.push(a.copy())
+        }
+    }
+    if files.is_empty() {
+        eprint(USAGE)
+        exit(WRONG_USE)
+    }
+    let plays = files.len() > 1 and files[1].ends_with(".calx")
+    if files.len() > if plays { 3 } else { 2 } {
+        wrong("`{files[files.len() - 1]}` is one too many")
+    }
+    if not plays and (release or not rest.is_empty()) {
+        wrong("--release and arguments after `--` are for a program that plays the log")
+    }
+    let log = bytes_of(files[0])
+    if plays {
+        play(files, log, rest, release, json)
+    }
+    if files.len() == 2 {
+        compare(files, log, bytes_of(files[1]), json)
+    }
+    tell(files[0], log, json)
+}
+
+fn wrong(why: String) -> never {
+    eprintln("calx replay: {why}")
+    exit(WRONG_USE)
+}
+
+fn bytes_of(path: String) -> List<u8> {
+    return match read(path) {
+        ok(b) => b,
+        err(e) => wrong("can't read {path}: {e}"),
+    }
+}
+
+// Ends with what kept it from an answer.
+fn no_answer(json: bool, why: String) -> never {
+    if json {
+        show([text("result", "unknown"), text("why", why)])
+    } else {
+        eprintln("calx replay: {why}")
+    }
+    exit(CANT_TELL)
+}
+
+fn show(fields: List<(String, Json)>) {
+    var all: List<(String, Json)> = [number("schema", 1)]
+    all.extend(fields)
+    println("{object(all)}")
+}
+
+fn object(fields: List<(String, Json)>) -> Json {
+    var m = LinkedMap<String, Json>()
+    for (k, v) in fields {
+        m.insert(k.copy(), v.copy())
+    }
+    return Json.Object(m)
+}
+
+fn text(key: str, value: String) -> (String, Json) {
+    return (String(key), Json.Str(value.copy()))
+}
+
+fn number(key: str, value: u64) -> (String, Json) {
+    return (String(key), Json.UInt(value))
+}
+
+fn events(n: u64) -> String {
+    return if n == 1 { String("1 event") } else { "{n} events" }
+}
+
+fn named(path: String) -> String {
+    return file_name(path) ?? path.copy()
+}
+
+fn tell(path: String, log: List<u8>, json: bool) -> never {
+    let s = match summary(log) {
+        ok(s) => s,
+        err(e) => no_answer(json, "{path} is {e}"),
+    }
+    if json {
+        var names: List<(String, Json)> = []
+        for (n, count) in s.names {
+            names.push((n.copy(), Json.UInt(count)))
+        }
+        var about_it: List<(String, Json)> = []
+        for (k, v) in s.about {
+            about_it.push((k.copy(), Json.Str(v.copy())))
+        }
+        show([text("log", named(path)), number("first", s.first), number("events", s.events),
+            (String("names"), object(names)), (String("about"), object(about_it))])
+        exit(SAME)
+    }
+    println("{named(path)} holds {events(s.events - s.first)}{if s.first > 0 { ", from event {s.first} on: those before it were dropped" } else { "" }}")
+    var wide = 0usize
+    for (n, _) in s.names {
+        wide = wide.max(n.len())
+    }
+    for (n, count) in s.names {
+        println("  {n.pad_end(wide, ' ')}  {count}")
+    }
+    for (k, v) in s.about {
+        println("{k}: {v}")
+    }
+    exit(SAME)
+}
+
+fn about(log: List<u8>, key: str) -> String? {
+    match summary(log) {
+        ok(s) => {
+            for (k, v) in s.about {
+                if k == key {
+                    return some(v.copy())
+                }
+            }
+        },
+        err(_) => {},
+    }
+    return none
+}
+
+// How the run ended whose log this is. A log that doesn't say where a panic was is held only to what
+// it said, so then neither is told.
+fn how_it_ended(log: List<u8>, places: bool) -> String {
+    let said = about(log, "panic") else return String("ended without a panic")
+    let at = if let place = about(log, "panic_at") {
+        if places { " at {place}" } else { String() }
+    } else {
+        String()
+    }
+    let asking = if let name = about(log, "panic_asking") { " as it asked for `{name}`" } else { String() }
+    return "panicked with `{said}`{at}{asking}"
+}
+
+// What the two runs were told about themselves that isn't the same: the key, and what each had.
+fn told_otherwise(a: List<u8>, b: List<u8>) -> List<(String, String?, String?)> {
+    var out = List<(String, String?, String?)>()
+    let (was, is) = (told_by_program(a), told_by_program(b))
+    for (k, v) in was {
+        if not is.contains(k) {
+            out.push((k.copy(), some(v.copy()), none))
+        } else if is[k] != v {
+            out.push((k.copy(), some(v.copy()), some(is[k].copy())))
+        }
+    }
+    for (k, v) in is {
+        if not was.contains(k) {
+            out.push((k.copy(), none, some(v.copy())))
+        }
+    }
+    return out
+}
+
+fn told_by_program(log: List<u8>) -> LinkedMap<String, String> {
+    var all = LinkedMap<String, String>()
+    for (k, v) in summary(log)!.about {
+        if not is_own(k) {
+            all.insert(k.copy(), v.copy())
+        }
+    }
+    return all
+}
+
+fn is_own(key: String) -> bool {
+    for k in OWN {
+        if key == k {
+            return true
+        }
+    }
+    return false
+}
+
+fn compare(files: List<String>, a: List<u8>, b: List<u8>, json: bool) -> never {
+    for (i, log) in [a.copy(), b.copy()].enumerate() {
+        match summary(log) {
+            ok(_) => {},
+            err(e) => no_answer(json, "{files[i]} is {e}"),
+        }
+    }
+    let found = first_difference(a, b)!
+    let count = summary(a)!.events
+    var at = count
+    let places = about(a, "panic_at") != none and about(b, "panic_at") != none
+    var was = how_it_ended(a, places)
+    var is = how_it_ended(b, places)
+    if let d = found {
+        at = d.event
+        was = d.was.copy()
+        is = d.is.copy()
+    }
+    let went_the_same = found == none and was == is
+    let others = told_otherwise(a, b)
+    let same = went_the_same and others.is_empty()
+    if json {
+        var fields: List<(String, Json)> = [text("result", if same { "same" } else { "differs" })]
+        if went_the_same {
+            fields.push(number("events", count))
+        } else {
+            fields.extend([number("event", at), text("was", was), text("is", is)])
+        }
+        if not others.is_empty() {
+            var all: List<(String, Json)> = []
+            for (k, x, y) in others {
+                all.push((k.copy(), object([(String("was"), or_null(x)), (String("is"), or_null(y))])))
+            }
+            fields.push((String("about"), object(all)))
+        }
+        show(fields)
+        exit(if same { SAME } else { DIFFERS })
+    }
+    if went_the_same {
+        println("the same{if same { ":" } else { "" }} {events(count)}{if same { "" } else { ", but not what the runs were told about themselves:" }}")
+    } else {
+        println(if found == none { "the same {events(count)}, and then:" } else { "they differ at event {at}:" })
+        println("  {files[0]}: {was}")
+        println("  {files[1]}: {is}")
+        if not others.is_empty() {
+            println("and in what they were told about themselves:")
+        }
+    }
+    for (k, x, y) in others {
+        println("  {k}: {or_nothing(x)} in {files[0]}, {or_nothing(y)} in {files[1]}")
+    }
+    exit(if same { SAME } else { DIFFERS })
+}
+
+fn or_null(value: String?) -> Json {
+    return if let v = value { Json.Str(v.copy()) } else { Json.Null }
+}
+
+fn or_nothing(value: String?) -> String {
+    return if let v = value { "`{v}`" } else { String("nothing") }
+}
+
+// Runs the program with the log's path in its environment, and reads what `recorded` says of it.
+fn play(files: List<String>, log: List<u8>, rest: List<String>, release: bool, json: bool) -> never {
+    match summary(log) {
+        ok(_) => {},
+        err(e) => no_answer(json, "{files[0]} is {e}"),
+    }
+    let known = about(log, "log") ?? no_answer(json, "{files[0]} wasn't written by `recorded`, so a program can't tell it's to play it")
+    let said = match told(files, about(log, "test"), rest, release, json) {
+        ok(t) => t,
+        err(e) => no_answer(json, "{e}"),
+    }
+    let (how, more) = said.split_once("\n") ?? no_answer(json,
+        "{files[1]} didn't play the log: it never called std.replay's `recorded` with a path that ends in {known}")
+    let (event, why) = more.split_once("\n") ?? (more.copy(), String())
+    if how == "unreadable" {
+        no_answer(json, "{files[0]} couldn't be played: {why}")
+    }
+    let at = u64.parse(event) ?? 0
+    if how == "same" {
+        if json {
+            show([text("result", "same"), number("events", at), text("panic", why)])
+        } else {
+            println("the same: {events(at)}{if why.is_empty() { String() } else { ", and the same panic, `{why}`" }}")
+        }
+        exit(SAME)
+    }
+    if json {
+        show([text("result", "differs"), number("event", at), text("why", why)])
+    } else {
+        println("it differs: {why}")
+    }
+    exit(DIFFERS)
+}
+
+// What the program said of the replay, which is nothing if it didn't play the log.
+fn told(files: List<String>, test: String?, rest: List<String>, release: bool, json: bool) -> String ! Error {
+    let name = if files.len() > 2 { some(files[2].copy()) } else { test.copy() }
+    var words = List<String>()
+    words.push(String(if name == none { "run" } else { "test" }))
+    if release {
+        words.push(String("--release"))
+    }
+    words.push(files[1].copy())
+    if let n = name {
+        words.push(n)
+    }
+    if not rest.is_empty() {
+        words.push(String("--"))
+        words.extend(rest)
+    }
+    var program = Command.new(variable("CALX") ?? String("calx")).args(words).env("CALX_REPLAY_LOG", try absolute(files[0]))
+    // Any test plays the log that its name is given with.
+    if files.len() > 2 {
+        program = program.env("CALX_REPLAY_TEST", files[2].copy())
+    }
+    // What it prints goes where it would, but not among the JSON.
+    if json {
+        program = program.stdout(Stdio.Null).stderr(Stdio.Null)
+    }
+    // Stopping this would leave the folder behind, so it goes on until that's gone.
+    handle()
+    let dir = try temp_dir()
+    var said = String()
+    var failed: Error? = none
+    match told_in(dir, program) {
+        ok(t) => said = t,
+        err(e) => failed = some(e),
+    }
+    match removed(dir) {
+        ok => {},
+        err(e) => failed = some(e),
+    }
+    // The program can have ended for the same signal, which may come here a little later.
+    if let s = take() ?? (if said.is_empty() { wait(200) } else { none }) {
+        exit(stopped_by(s))
+    }
+    if let e = failed {
+        fail e
+    }
+    return said
+}
+
+fn removed(dir: String) ! Error {
+    try remove_dir_all(dir)
+}
+
+// The status a shell gives a program that such a signal ended.
+fn stopped_by(s: Signal) -> u8 {
+    return match s {
+        Interrupt => 130,
+        Terminate => 143,
+        _ => 129,
+    }
+}
+
+// Runs the program until it ends, or a signal says to stop, and reads what it left in `dir`.
+fn told_in(dir: String, program: own Command) -> String ! Error {
+    let result = join(dir.copy(), "result")
+    var child = try program.env("CALX_REPLAY_RESULT", result.copy()).spawn()
+    while child.wait_timeout(50) == none {
+        if pending() {
+            // A terminal tells them both. One that wasn't told, or doesn't listen, is ended.
+            if child.wait_timeout(2000) == none {
+                child.kill()
+            }
+            break
+        }
+    }
+    _ = child.wait()
+    return if exists(result) { (try read_text(result)) ?? "" } else { String() }
+}
