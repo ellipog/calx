@@ -14,7 +14,7 @@ import std.path
 import std.process.{Command}
 import std.time.{Instant}
 import ast.{AstPool, AttrUse, Diag, EnumDecl, Expr, FnDecl, ImportDecl, Stmt, StructDecl, StructField}
-import cache.{cache_dir, cache_enabled, default_compiler_sig}
+import cache.{c_str_nul, cache_dir, cache_enabled, default_compiler_sig}
 import parser.{parse_source_standalone}
 
 fn __calxc_borrow_str_val(s: String) -> String { return s.copy() }
@@ -3010,11 +3010,8 @@ pub fn expand_attributes(pool: AstPool, file_path: String, base_dir: String) -> 
         if not cached_exe.is_empty() {
             // Atomically publish the compiled runner to the shared cache path so concurrent
             // compilations of the same file (e.g. `check` + `check --json`) never collide.
-            // Construct fresh owned NUL-terminated Strings for C `rename()`.
-            var old_ren = String()
-            old_ren.push_str(build_target)
-            var new_ren = String()
-            new_ren.push_str(cached_exe)
+            let old_ren = c_str_nul(build_target)
+            let new_ren = c_str_nul(cached_exe)
             let ren_rc = unsafe { rename(old_ren.as_ptr(), new_ren.as_ptr()) }
             if ren_rc == 0 {
                 if is_win and build_target.ends_with(".exe") {

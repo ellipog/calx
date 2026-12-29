@@ -627,7 +627,8 @@ fn dep_store_worker(job: mut DepStoreJob) {
                 let lp = win_long_path(fp.copy())
                 var dsz: i64 = -1
                 var dmt: i64 = 0
-                if unsafe { gfa(lp.as_ptr(), 0, sbuf.as_mut_ptr()) } != 0 and (sbuf[1] & 0x04u8) == 0u8 {
+                let lp_z = c_str_nul(lp)
+                if unsafe { gfa(lp_z.as_ptr(), 0, sbuf.as_mut_ptr()) } != 0 and (sbuf[1] & 0x04u8) == 0u8 {
                     let mt_lo = u64(sbuf[20]) | (u64(sbuf[21]) << 8) | (u64(sbuf[22]) << 16) | (u64(sbuf[23]) << 24)
                     let mt_hi = u64(sbuf[24]) | (u64(sbuf[25]) << 8) | (u64(sbuf[26]) << 16) | (u64(sbuf[27]) << 24)
                     let sz_hi = u64(sbuf[28]) | (u64(sbuf[29]) << 8) | (u64(sbuf[30]) << 16) | (u64(sbuf[31]) << 24)
@@ -791,7 +792,8 @@ pub fn fast_stat_size_mtime(p_in: String) -> (bool, i64, i64) {
         if let ok(k32) = unsafe { CLibrary.open(String("kernel32.dll")) } {
             let gfa = unsafe { k32.symbol(String("GetFileAttributesExA")).to_fn<extern "C" fn(*const u8, i32, *u8) -> i32>() }
             var buf: List<u8> = [0u8; 40]
-            let r = unsafe { gfa(p.as_ptr(), 0, buf.as_mut_ptr()) }
+            let p_z = c_str_nul(p)
+            let r = unsafe { gfa(p_z.as_ptr(), 0, buf.as_mut_ptr()) }
             unsafe { k32.close() }
             if r != 0 {
                 if (buf[1] & 0x04u8) != 0u8 {
@@ -820,7 +822,8 @@ fn dep_check_worker(job: mut DepCheckJob) {
             for i in 0usize..job.paths.len() {
                 let p = win_long_path(__calxc_borrow_str(job.paths, i))
                 if i < job.sizes.len() and i < job.mtimes.len() and job.sizes[i] >= 0 and job.mtimes[i] != 0 {
-                    let r = unsafe { gfa(p.as_ptr(), 0, buf.as_mut_ptr()) }
+                    let p_z = c_str_nul(p)
+                    let r = unsafe { gfa(p_z.as_ptr(), 0, buf.as_mut_ptr()) }
                     if r != 0 and (buf[1] & 0x04u8) == 0u8 {
                         let (sz, mt) = decode_win32_fad_size_mtime(buf)
                         if sz == job.sizes[i] and mt == job.mtimes[i] {
@@ -901,7 +904,8 @@ fn ensure_dir_all(dir_in: String) {
     if os() == "windows" {
         if let ok(k32) = unsafe { CLibrary.open(String("kernel32.dll")) } {
             let gfa = unsafe { k32.symbol(String("GetFileAttributesA")).to_fn<extern "C" fn(*const u8) -> u32>() }
-            let attrs = unsafe { gfa(dir.as_ptr()) }
+            let dir_z = c_str_nul(dir)
+            let attrs = unsafe { gfa(dir_z.as_ptr()) }
             unsafe { k32.close() }
             if attrs != 0xFFFFFFFFu32 and (attrs & 0x10u32) != 0u32 {
                 return
@@ -984,7 +988,8 @@ pub fn fast_write_bytes_mut(dst_in: String, data: mut List<u8>) -> bool {
             let wf = unsafe { k32.symbol(String("WriteFile")).to_fn<extern "C" fn(i64, *const u8, u32, *u32, i64) -> i32>() }
             let ch = unsafe { k32.symbol(String("CloseHandle")).to_fn<extern "C" fn(i64) -> i32>() }
             // GENERIC_WRITE (0x40000000), FILE_SHARE_READ (1), CREATE_ALWAYS (2), FILE_ATTRIBUTE_NORMAL (0x80)
-            let h = unsafe { cf(dst.as_ptr(), 0x40000000u32, 1u32, 0i64, 2u32, 0x80u32, 0i64) }
+            let dst_z = c_str_nul(dst)
+            let h = unsafe { cf(dst_z.as_ptr(), 0x40000000u32, 1u32, 0i64, 2u32, 0x80u32, 0i64) }
             if h != -1i64 and h != 0i64 {
                 let total = data.len()
                 var written_all = true
@@ -1177,7 +1182,8 @@ fn normalize_path_key(p: String) -> String {
     return p.replace("\\", "/")
 }
 
-fn c_str_nul(s: String) -> List<u8> {
+// `s` with a NUL at the end, for C. A `String` from calxc has one, one from calx does not (CLX-959).
+pub fn c_str_nul(s: String) -> List<u8> {
     var out: List<u8> = []
     out.reserve(s.len() + 1)
     for i in 0usize..s.len() { out.push(s.byte_at(i)) }
@@ -2034,13 +2040,15 @@ pub fn complete_artifact_cache_hit(probe: ManifestProbe, out_path: String) -> (b
             if has_cdll {
                 let c_src = win_long_path(probe.cdll_cache.copy())
                 let c_dst = win_long_path(cdll_dst.copy())
-                let cr1 = unsafe { gfa(c_src.as_ptr(), 0, sb1.as_mut_ptr()) }
+                let c_src_z = c_str_nul(c_src)
+                let c_dst_z = c_str_nul(c_dst)
+                let cr1 = unsafe { gfa(c_src_z.as_ptr(), 0, sb1.as_mut_ptr()) }
                 if cr1 == 0 {
                     unsafe { k32.close() }
                     return (false, 0)
                 }
                 let (cs_sz, cs_mt) = decode_win32_fad_size_mtime(sb1)
-                let cr2 = unsafe { gfa(c_dst.as_ptr(), 0, sb2.as_mut_ptr()) }
+                let cr2 = unsafe { gfa(c_dst_z.as_ptr(), 0, sb2.as_mut_ptr()) }
                 var cdll_up_to_date = false
                 if cr2 != 0 and (sb1[1] & 0x04u8) == 0u8 and (sb2[1] & 0x04u8) == 0u8 {
                     let (cd_sz, cd_mt) = decode_win32_fad_size_mtime(sb2)
@@ -2057,20 +2065,22 @@ pub fn complete_artifact_cache_hit(probe: ManifestProbe, out_path: String) -> (b
                 if not cdll_up_to_date {
                     let cf = unsafe { k32.symbol(String("CopyFileA")).to_fn<extern "C" fn(*const u8, *const u8, i32) -> i32>() }
                     if cr2 == 0 { ensure_parent_dir_for(c_dst.copy()) }
-                    if unsafe { cf(c_src.as_ptr(), c_dst.as_ptr(), 0) } == 0 {
+                    if unsafe { cf(c_src_z.as_ptr(), c_dst_z.as_ptr(), 0) } == 0 {
                         unsafe { k32.close() }
                         return (false, 0)
                     }
                 }
             }
 
-            let r1 = unsafe { gfa(src_path.as_ptr(), 0, sb1.as_mut_ptr()) }
+            let src_z = c_str_nul(src_path)
+            let dst_z = c_str_nul(dst_path)
+            let r1 = unsafe { gfa(src_z.as_ptr(), 0, sb1.as_mut_ptr()) }
             if r1 == 0 {
                 unsafe { k32.close() }
                 return (false, 0)
             }
             let (src_sz, src_mt) = decode_win32_fad_size_mtime(sb1)
-            let r2 = unsafe { gfa(dst_path.as_ptr(), 0, sb2.as_mut_ptr()) }
+            let r2 = unsafe { gfa(dst_z.as_ptr(), 0, sb2.as_mut_ptr()) }
             if r2 != 0 and (sb1[1] & 0x04u8) == 0u8 and (sb2[1] & 0x04u8) == 0u8 {
                 let (dst_sz, dst_mt) = decode_win32_fad_size_mtime(sb2)
                 if dst_sz == src_sz {
@@ -2092,7 +2102,7 @@ pub fn complete_artifact_cache_hit(probe: ManifestProbe, out_path: String) -> (b
             if r2 == 0 or src_sz > 262144 {
                 let cf = unsafe { k32.symbol(String("CopyFileA")).to_fn<extern "C" fn(*const u8, *const u8, i32) -> i32>() }
                 if r2 == 0 { ensure_parent_dir_for(dst_path.copy()) }
-                let rc = unsafe { cf(src_path.as_ptr(), dst_path.as_ptr(), 0) }
+                let rc = unsafe { cf(src_z.as_ptr(), dst_z.as_ptr(), 0) }
                 unsafe { k32.close() }
                 if rc != 0 {
                     return (true, usize.wrap(src_sz))
@@ -2584,7 +2594,8 @@ pub fn store_artifact_cache_ex(
                 let lp = win_long_path(fp.copy())
                 var dsz: i64 = -1
                 var dmt: i64 = 0
-                if unsafe { gfa(lp.as_ptr(), 0, sbuf.as_mut_ptr()) } != 0 and (sbuf[1] & 0x04u8) == 0u8 {
+                let lp_z = c_str_nul(lp)
+                if unsafe { gfa(lp_z.as_ptr(), 0, sbuf.as_mut_ptr()) } != 0 and (sbuf[1] & 0x04u8) == 0u8 {
                     let (sv, mv) = decode_win32_fad_size_mtime(sbuf)
                     dsz = sv
                     dmt = mv

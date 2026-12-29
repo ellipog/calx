@@ -11261,6 +11261,12 @@ fn emit_rt_scratch_ctrl(a: mut Asm, is_win: bool) {
 
 // --- User Function Lowering: Register-Allocated, Instruction-Fused, TCO x86-64 Codegen ---
 
+// An `Alloca` gets one 8-byte slot, wherever slot colouring puts it, so a larger one would overwrite
+// what is beside it (CLX-960). Larger blocks come from `HeapAlloc`.
+fn one_slot(bytes: i64) {
+    if bytes > 8 { panic("calxc x64: a stack slot is 8 bytes, not {bytes}") }
+}
+
 const FUSE_CONDBR_CMP: u8 = 1u8
 const FUSE_STORE_OP: u8 = 2u8
 const FUSE_STORE_FOP: u8 = 3u8
@@ -12700,6 +12706,7 @@ fn plan_fast_cold_inner(
                     Copy => { tag_u = 2u8 },
                     Alloca => {
                         tag_u = 3u8
+                        one_slot(ins_p1.imm)
                         if alloca_spills.len() < 2048 { alloca_spills.push(u) }
                         if agen_arr[u] != ag {
                             agen_arr[u] = ag
@@ -16529,6 +16536,7 @@ fn plan_fn_alloc(f: IrFn, cur_fn_idx: i64, jts: List<List<i32>>, compact_align: 
         if skip_flags[i] != 0u8 or (has_no_spill and no_spill_load[i] >= 0) or ssa_gpr[i] >= 0 or temp_gpr[i] >= 0 or (has_temp_xmm and temp_xmm[i] >= 0) { continue }
         if match f.insts[i].op { Alloca => true, _ => false } {
             if (has_alloca_gpr and alloca_gpr[i] >= 0) or (has_alloca_xmm and alloca_xmm[i] >= 0) { continue }
+            one_slot(f.insts[i].imm)
             alloca_spills.push(i)
             continue
         }

@@ -39538,8 +39538,8 @@ fn lower_parallel_for_each_mut(lo: mut Lowerer, sid: i32, list_v: i32, len_v: i3
     lo.trace_line_blk = saved_tlb_pf
     lo.trace_line_val = saved_tlv_pf
 
-    let env_sz: i64 = i64.wrap(1 + caps.len()) * 8
-    let env_a = lo_emit(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.Alloca, IrType.Ptr, -1, -1, -1, env_sz, 0, 0.0, __calxc_empty_i32_list())
+    let env_sz = emit_cint(mut lo, IrType.I64, i64.wrap(1 + caps.len()) * 8)
+    let env_a = lo_emit(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.HeapAlloc, IrType.Ptr, env_sz, -1, -1, 0, 0, 0.0, __calxc_empty_i32_list())
     lo_emit_v(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.Store, env_a, list_v, -1, 0, 0, __calxc_empty_i32_list())
     for ci in 0usize..cap_vals.len() {
         lo_emit_v(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.Store, env_a, cap_vals[ci], -1, i64.wrap(1 + ci) * 8, 0, __calxc_empty_i32_list())
@@ -39559,6 +39559,7 @@ fn lower_parallel_for_each_mut(lo: mut Lowerer, sid: i32, list_v: i32, len_v: i3
     lo_emit_v(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.Call, -1, -1, -1, i64(chunk_fidx), 0, [env_a, z0_cp, len_v])
     lo_emit_v(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.Br, -1, -1, -1, i64(b_done), 0, __calxc_empty_i32_list())
     lo.cur_blk = b_done
+    lo_emit_v(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.Free, env_a, env_sz, -1, 0, 0, __calxc_empty_i32_list())
     return true
 }
 

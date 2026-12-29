@@ -3789,7 +3789,8 @@ fn list_dir_names(dir: String) -> List<String> {
             let dwin = win_long_path(dir.copy()).replace("/", "\\")
             let pat = if dwin.ends_with("\\") { "{dwin}*" } else { "{dwin}\\*" }
             var fdata: List<u8> = [0u8; 320]
-            let h = unsafe { fff(pat.as_ptr(), fdata.as_mut_ptr()) }
+            let pat_z = c_str_bytes(pat)
+            let h = unsafe { fff(pat_z.as_ptr(), fdata.as_mut_ptr()) }
             if h != -1i64 and h != 0i64 {
                 loop {
                     var nlen: usize = 0
@@ -5151,7 +5152,7 @@ fn resolve_calx_rt_dll_abs() -> String {
     if let ok(k32) = unsafe { CLibrary.open(String("kernel32.dll")) } {
         let gmh = unsafe { k32.symbol(String("GetModuleHandleA")).to_fn<extern "C" fn(*const u8) -> usize>() }
         let gmf = unsafe { k32.symbol(String("GetModuleFileNameA")).to_fn<extern "C" fn(usize, *u8, u32) -> u32>() }
-        let dll_nm = String("calx_rt.dll")
+        let dll_nm = c_str_bytes(String("calx_rt.dll"))
         let hmod = unsafe { gmh(dll_nm.as_ptr()) }
         var loaded_p = String()
         if hmod != 0usize {
@@ -9540,7 +9541,7 @@ fn ensure_vendored_opus_built(input_in: String, verbose: bool) -> bool {
             let cf = unsafe { k32.symbol("CreateFileA").to_fn<extern "C" fn(*const u8, u32, u32, i64, u32, u32, i64) -> i64>() }
             let ch = unsafe { k32.symbol("CloseHandle").to_fn<extern "C" fn(i64) -> i32>() }
             let ksleep = unsafe { k32.symbol("Sleep").to_fn<extern "C" fn(u32)>() }
-            let lp_cstr = lock_path.replace("/", "\\")
+            let lp_cstr = c_str_bytes(lock_path.replace("/", "\\"))
             var tries: i32 = 0
             while tries < 2000 {
                 // GENERIC_WRITE (0x40000000), dwShareMode = 0 (exclusive!), OPEN_ALWAYS (4), FILE_ATTRIBUTE_NORMAL (0x80)
