@@ -64,3 +64,9 @@ A Linux x64 program that calls no C is a static executable. One that calls a C f
 - calxc uses the file `CALX_RT_SO` names, or a `libcalx_rt.so` beside itself. Without either it builds one from `runtime/` with clang (`CALX_CC`) the first time, and keeps it in its cache.
 - A library is looked for in the `-L` folders, then the system's. The program finds it beside itself, then in the folder it was linked from.
 - C functions and `CLibrary` don't work yet in Linux libraries, or in macOS and Linux arm64 output. Building one that uses them is an error.
+
+## The runtime on Windows
+
+A Windows program that needs the Calx runtime (files, processes, threads and most of `std`) finds it in `calx_rt.dll`, beside the program or on the `PATH`, then where calxc had it. To give a program to someone else, put the file beside it. Without it, the program says so and ends with 127.
+
+calxc uses the file `CALX_RT_DLL` names, or a `calx_rt.dll` beside itself or in `~/.calx/runtime` or `~/.calx/bin`. Without any it builds one from `runtime/` with the clang calx installs, or `CALX_CC`, the first time a program needs it, and keeps it in its cache. That clang has to be one with mingw-w64, as calx's is. Only calxc on Windows builds it.

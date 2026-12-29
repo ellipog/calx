@@ -22679,6 +22679,18 @@ fn emit_function(a: mut Asm, f: IrFn, cur_fn_idx: i64, jts: List<List<i32>>, com
                                 add_ri32(mut a, RCX, shdr)
                                 call_rt(mut a, RT_DL_OPEN_CSTR)
                             }
+                            let s_miss_w = a.str_rt_missing
+                            if s_miss_w >= 0 {
+                                test_rr(mut a, RAX, RAX)
+                                jcc_label(mut a, 0x85, l_save)
+                                and_rsp_16(mut a)
+                                sub_ri32(mut a, RSP, 48)
+                                mov_ri64(mut a, RCX, 1)
+                                lea_str(mut a, RDX, s_miss_w)
+                                call_rt(mut a, RT_WRITE_LIT)
+                                mov_ri64(mut a, RCX, 127)
+                                call_iat(mut a, IAT_EXIT_PROCESS)
+                            }
                             bind_label(mut a, l_save)
                             store_data64(mut a, DATA_RT_DLL, RAX)
                             bind_label(mut a, l_have)
@@ -24049,6 +24061,7 @@ struct X64ParCtx {
     str_io_err: i32
     str_rt_dll: i32
     str_rt_dll_fb: i32
+    str_rt_missing: i32
     str_cx_alloc: i32
     str_cx_free: i32
     str_cx_th_spawn: i32
@@ -24140,7 +24153,7 @@ fn x64_par_worker(ctx: mut X64ParCtx) {
         str_io_err: ctx.str_io_err,
         str_rt_dll: ctx.str_rt_dll,
         str_rt_dll_fb: ctx.str_rt_dll_fb,
-        str_rt_missing: -1,
+        str_rt_missing: ctx.str_rt_missing,
         str_no_symbol: -1,
         str_cx_alloc: ctx.str_cx_alloc,
         str_cx_free: ctx.str_cx_free,
@@ -26422,6 +26435,7 @@ fn emit_all_fns(a: mut Asm, m: IrModule, compact_align: bool, force_fp: bool, pd
         str_io_err: a.str_io_err,
         str_rt_dll: a.str_rt_dll,
         str_rt_dll_fb: a.str_rt_dll_fb,
+        str_rt_missing: a.str_rt_missing,
         str_cx_alloc: a.str_cx_alloc,
         str_cx_free: a.str_cx_free,
         str_cx_th_spawn: a.str_cx_th_spawn,
@@ -26800,6 +26814,47 @@ fn push_fn_addr(f: mut IrFn, target: i64) -> i32 {
     return nv
 }
 
+// The runtime's functions a Windows program or library looks up in calx_rt.dll, after the optimizer.
+// What every program looks up isn't counted, since a program that needs no more runs without it.
+// calxc has its own ways to do without.
+pub fn windows_runtime_names(m: IrModule) -> List<String> {
+    var names: List<String> = []
+    var lookup_fn: i64 = -1
+    for fi in 0usize..m.fns.len() {
+        if m.fns[fi].name.ends_with("compile_x64_with_cdll") or m.fns[fi].name.ends_with("optimize_module") { return names }
+        if m.fns[fi].name == "__calx_rt_dlsym_cx" { lookup_fn = i64.wrap(fi) }
+    }
+    var seen = Set<String>()
+    for fi in 0usize..m.fns.len() {
+        if m.fns[fi].name == "__calx_iso_tls_get" or m.fns[fi].name == "__calx_iso_tls_idx" { continue }
+        for bi in 0usize..m.fns[fi].blocks.len() {
+            for k in 0usize..m.fns[fi].blocks[bi].insts.len() {
+                let u = usize.wrap(m.fns[fi].blocks[bi].insts[k])
+                if (m.fns[fi].insts[u].c_ty & 1) != 0 { continue }
+                let op = m.fns[fi].insts[u].op
+                let imm = m.fns[fi].insts[u].imm
+                var sid: i64 = -1
+                if op == IrOp.DlSym and imm > 0 {
+                    sid = imm - 1
+                } else {
+                    var at: i32 = -1
+                    if op == IrOp.DlSym { at = m.fns[fi].insts[u].b }
+                    if op == IrOp.Call and lookup_fn >= 0 and imm == lookup_fn and m.fns[fi].insts[u].args.len() == 1 { at = m.fns[fi].insts[u].args[0] }
+                    if at < 0 { continue }
+                    let name_at = resolve_id(m.fns[fi], at)
+                    if not is_op(m.fns[fi], name_at, IrOp.ConstStr) { continue }
+                    sid = m.fns[fi].insts[usize.wrap(name_at)].imm
+                }
+                let name = m.strings[usize.wrap(sid)].copy()
+                if not name.starts_with("cx_") or name == "cx_start" or name == "cx_finish" or seen.contains(name) { continue }
+                seen.insert(name.copy())
+                names.push(name)
+            }
+        }
+    }
+    return names
+}
+
 // Gets a program's calls to C ready for Linux, after the optimizer and before `compile_x64_linux`:
 // names what the runtime has in place of Windows' functions, drops what a program without the
 // runtime doesn't need, and gives C thunks for the functions it's passed.
@@ -26977,7 +27032,8 @@ pub fn compile_x64_linux(m: mut IrModule, c: CUse, runtime_path: String) -> Code
 }
 
 pub fn compile_x64_with_cdll(m: mut IrModule, os: TargetOs, c_dll_name: String, c_dll_path: String) -> CodeImage {
-    let no_c = CUse { dynamic: false, names: [], calls_back: false, own_tls: false, is_linux: false }
+    let names = if match os { Windows => true, Linux => false } { windows_runtime_names(m) } else { [] }
+    let no_c = CUse { dynamic: false, names: names, calls_back: false, own_tls: false, is_linux: false }
     if match os { Windows => true, Linux => false } { prepare_win_callbacks(mut m) }
     return compile_x64_for(mut m, os, c_dll_name, c_dll_path, no_c, String())
 }
@@ -27212,7 +27268,12 @@ fn compile_x64_for(m: mut IrModule, os: TargetOs, c_dll_name: String, c_dll_path
     if want_compact_strs and str_empty < 0 { str_empty = i32.wrap(m.strings.len()); m.strings.push(String("")) }
     if is_win and s_stk_panic < 0 { s_stk_panic = i32.wrap(m.strings.len()); m.strings.push(String("panic at <stack>: the calls went deeper than the thread's 8 MiB stack holds\n")) }
     if c_dyn { str_rt_dll = intern_str(mut m, String("libcalx_rt.so")) }
-    let str_rt_missing: i32 = if c_dyn { intern_str(mut m, String("this program needs libcalx_rt.so, the Calx runtime, which isn't beside it or on the library path\n")) } else { -1 }
+    var str_rt_missing: i32 = -1
+    if c_dyn {
+        str_rt_missing = intern_str(mut m, String("this program needs libcalx_rt.so, the Calx runtime, which isn't beside it or on the library path\n"))
+    } else if is_win and c.names.len() > 0 {
+        str_rt_missing = intern_str(mut m, String("this program needs calx_rt.dll, the Calx runtime, which isn't beside it or on the PATH\n"))
+    }
     let str_no_symbol: i32 = if c_dyn { intern_str(mut m, String("no library this program is linked with has the C function ")) } else { -1 }
     let str_rt_dll_fb: i32 = if c_dyn and not runtime_path.is_empty() {
         intern_str(mut m, runtime_path.copy())

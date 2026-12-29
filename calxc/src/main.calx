@@ -14,12 +14,12 @@ import check.{CheckOpts, default_check_opts}
 import ir.{IrFn, IrInst, IrModule, IrOp, IrType, dump_ir, emit_inst, emit_void, intern_str, ir_pack_ctd, new_block, new_fn}
 import lower.{lower_program_opts}
 import opt.{optimize_module}
-import x64.{CodeImage, ExportEntry, TargetOs, compile_x64, compile_x64_lib, compile_x64_linux, compile_x64_with_cdll, is_win_shim, prepare_c_calls}
+import x64.{CodeImage, ExportEntry, TargetOs, compile_x64, compile_x64_lib, compile_x64_linux, compile_x64_with_cdll, is_win_shim, prepare_c_calls, windows_runtime_names}
 import arm64.{compile_arm64}
 import macho.{emit_elf64_arm64, emit_macho64}
 import pe.{PeExport, emit_coff_import_lib, emit_coff_staticlib, emit_pe64, emit_pe64_dll}
 import elf.{ElfExport, emit_elf64, emit_elf64_dyn, emit_elf64_so, emit_elf64_staticlib}
-import crt.{find_system_lib, libc_has, linux_runtime, needed_libs}
+import crt.{NO_SOURCE, find_system_lib, libc_has, linux_runtime, needed_libs, needs_large_runtime, runtime_dir, windows_runtime, windows_runtime_path}
 import cheader.{CExportSig, emit_c_header_full}
 import wasm.{emit_wasm32}
 import cache.{CacheKeyInput, cache_dir, cache_dir_raw, cache_enabled, complete_artifact_cache_hit, current_fs_timestamp, default_compiler_sig, ensure_cache_obj_dir, fast_stat_size_mtime, fast_write_bytes_mut, hash_bytes_64_mut, hash_deps_parallel_for_store, hash_file_64, hash_str_64, hex64, incr_check_plan, incr_save_state, probe_artifact_manifest, store_artifact_cache_ex, store_artifact_cache_v2, store_cached_pdb, store_cdll_cache_ex, try_artifact_cache_run_path, try_cached_pdb_restore_probe, try_cdll_cache_ex, verify_manifest_deps_fast, win_long_path}
@@ -2860,6 +2860,21 @@ fn compile_file_ex(
     if opt_level > 0 and (do_write or show_ir) {
         optimize_module(mut mod)
     }
+    if do_write and match ct { WinX64 => true, _ => false } {
+        let built = match new_windows_runtime(mod) {
+            ok(p) => p,
+            err(e) => {
+                if cdll_handle != 0 { __calxc_join(cdll_handle) }
+                eprintln("calx: {e}")
+                return empty_stats(false)
+            },
+        }
+        if not built.is_empty() {
+            if cdll_handle != 0 { __calxc_join(cdll_handle) }
+            set_proc_env_var(String("CALX_RT_DLL"), built)
+            return compile_file_ex(input_in, output_in, target, ct, opt_level, show_ir, do_write, test_mode, opts, extra_mode, test_names, test_fallible, test_is_error, test_idx_path, verbose, write_pdb, cpu_level, link_dirs, link_libs)
+        }
+    }
     let t2 = unsafe { Instant.now() }
     if show_ir {
         print(dump_ir(mod))
@@ -5208,17 +5223,65 @@ fn ensure_calx_rt_dll_env_fast() {
     }
 }
 
+// The folder with the runtime's C source, if there is one here, and the names of its files.
+fn runtime_source() -> (String, List<String>) {
+    let dir = runtime_dir([path.parent_dir(make_abs_norm_path(started_as())) ?? String(), get_cwd_str()])
+    var files: List<String> = []
+    if not dir.is_empty() { files = list_dir_names(dir.copy()) }
+    return (dir, files)
+}
+
+// Whether the calx_rt.dll at `dll` is one calxc built, rather than one it was given.
+fn is_own_rt_dll(dll: String) -> bool {
+    let ours = make_abs_norm_path("{cache_dir_raw()}/rt/").replace("/", "\\")
+    return ascii_lower(dll.replace("/", "\\")).starts_with(ascii_lower(ours))
+}
+
+// The path of the calx_rt.dll the program `mod` needs, when calxc has only now built it and the
+// program has to be compiled again to know of it. Empty if it needs none or it has one. Fails with
+// why it can't be built.
+fn new_windows_runtime(mod: IrModule) -> String ! String {
+    let names = windows_runtime_names(mod)
+    if names.is_empty() { return String() }
+    if os() != "windows" {
+        eprintln("calx: this program needs calx_rt.dll beside it, which only calxc on Windows can build")
+        return String()
+    }
+    let large = needs_large_runtime(names)
+    let have = resolve_calx_rt_dll_abs()
+    if not have.is_empty() and not (large and is_own_rt_dll(have)) { return String() }
+    let (dir, files) = runtime_source()
+    if dir.is_empty() { fail String(NO_SOURCE) }
+    let cc = find_clang_for_c(TargetOs.Windows)
+    let want = windows_runtime_path(cc, dir, files, large)
+    if not have.is_empty() and is_file(want) { return String() }
+    return try windows_runtime(cc, dir, files, large)
+}
+
 fn ensure_calx_rt_dll_env() {
     if os() != "windows" { return }
-    if let cur = variable("CALX_RT_DLL") {
-        if not cur.is_empty() and is_abs_path_str(cur.copy()) and is_file(win_long_path(cur.copy())) {
+    let given = variable("CALX_RT_DLL") ?? String()
+    // One calxc built may be from source that has changed since, so it's looked for again
+    let ours = not given.is_empty() and is_own_rt_dll(given)
+    if not ours {
+        if not given.is_empty() and is_abs_path_str(given.copy()) and is_file(win_long_path(given.copy())) { return }
+        let found = resolve_calx_rt_dll_abs()
+        if not found.is_empty() {
+            set_proc_env_var(String("CALX_RT_DLL"), found)
             return
         }
     }
-    let found = resolve_calx_rt_dll_abs()
-    if not found.is_empty() {
-        set_proc_env_var(String("CALX_RT_DLL"), found)
+    let (dir, files) = runtime_source()
+    if dir.is_empty() { return }
+    let cc = find_clang_for_c(TargetOs.Windows)
+    for large in [true, false] {
+        let built = windows_runtime_path(cc, dir, files, large)
+        if is_file(built.copy()) {
+            set_proc_env_var(String("CALX_RT_DLL"), built)
+            return
+        }
     }
+    if ours { set_proc_env_var(String("CALX_RT_DLL"), String()) }
 }
 
 fn find_rt_dll_path_for_ir() -> String {
@@ -8017,6 +8080,7 @@ fn eval_fix_win_quotes(raw: String) -> String {
 }
 
 fn cmd_eval(eval_args: List<String>, run_args: List<String>, target: TargetOs, ct: CodegenTarget, opt_level: i32, opts: CheckOpts) -> i32 {
+    ensure_calx_rt_dll_env()
     var raw_code = String()
     if eval_args.len() == 1 {
         raw_code = eval_args[0].copy()
@@ -8124,6 +8188,16 @@ fn cmd_eval(eval_args: List<String>, run_args: List<String>, target: TargetOs, c
 
     if opt_level > 0 {
         optimize_module(mut mod)
+    }
+    if match ct { WinX64 => true, _ => false } {
+        let built = match new_windows_runtime(mod) {
+            ok(p) => p,
+            err(e) => { eprintln("calx: {e}"); return 1 },
+        }
+        if not built.is_empty() {
+            set_proc_env_var(String("CALX_RT_DLL"), built)
+            return cmd_eval(eval_args, run_args, target, ct, opt_level, opts)
+        }
     }
     if not calls_c(ct, false) {
         let wants = first_c_use(mod)

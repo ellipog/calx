@@ -1217,7 +1217,7 @@ fn cache_unique_nonce() -> String {
     return "{pid}_{hex64(ns)}"
 }
 
-fn atomic_rename_replace(src_in: String, dst_in: String) -> bool {
+pub fn atomic_rename_replace(src_in: String, dst_in: String) -> bool {
     let src = win_long_path(src_in)
     let dst = win_long_path(dst_in)
     if os() == "windows" {
