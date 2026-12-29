@@ -3470,9 +3470,6 @@ __attribute__((noinline, disable_tail_calls)) void cx_parallel(cx_u64 n, void (*
         return;
     }
     par_pool* p = par_cur ? par_cur->pool : par_home ? par_home : &par_main;
-#ifdef CX_SCHED
-    if (p == &par_main && (par_sink || (par_order && par_service))) p = par_checked();
-#endif
     /* The main pool is the main thread's, so any other runs its loops alone, whether `Thread.spawn` or
      * C started it, unless it runs one on a pool of the program's. A library has no main thread: one of
      * its host's at a time has the pool (`par_take_main`). */
@@ -3480,6 +3477,9 @@ __attribute__((noinline, disable_tail_calls)) void cx_parallel(cx_u64 n, void (*
     int alone = par_service;
 #else
     int alone = !cx_rt_main_thread && !par_cur;
+#endif
+#ifdef CX_SCHED
+    if (p == &par_main && (par_sink || (par_order && alone))) p = par_checked();
 #endif
     cx_usize threads = p != &par_main ? p->target : alone ? 1 : par_threads();
     par_run(p, threads, n, body, ctx);
