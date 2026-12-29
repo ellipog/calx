@@ -1,0 +1,98 @@
+// A list that grows may take a freed block up to 16 times bigger. One that stays gives back what's past its size after the
+// cache's delay, 100 ms, and grows on, moves and is freed like any other. Here a file is read and dropped, and a list made right
+// after it lives on: it holds what's put in it, and on Linux the process no longer holds the file's 32 MiB.
+import std.build_info.{build_info}
+import std.fs.{read_text}
+import std.memory.{trim}
+import std.thread.{sleep}
+
+fn filled(n: usize, seed: i64) -> List<i64> {
+    var v = List<i64>()
+    v.reserve(n)
+    for i in 0usize..n {
+        v.push(seed * 1000003 + i64.wrap(i))
+    }
+    return v
+}
+
+fn total(v: List<i64>) -> i64 {
+    var s = 0i64
+    for x in v {
+        s = s.wrapping_add(x)
+    }
+    return s
+}
+
+// The process's own memory in KiB, or 0 where there's no /proc, and in a debug build, whose blocks are malloc's.
+fn held() -> i64 {
+    if not build_info().release { return 0 }
+    let text = match read_text("/proc/self/status") {
+        ok(some(t)) => t,
+        _ => return 0,
+    }
+    for line in text.split("\n") {
+        if line.starts_with("RssAnon:") {
+            var n = 0i64
+            for b in line.to_bytes() {
+                if b >= b'0' and b <= b'9' {
+                    n = n * 10 + i64(b - b'0')
+                }
+            }
+            return n
+        }
+    }
+    return 0
+}
+
+fn grown(to: i64, seed: i64) -> List<i64> {
+    var v = List<i64>()
+    for i in 0i64..to {
+        v.push(i ^ seed)
+    }
+    return v
+}
+
+fn main() {
+    var sum = 0i64
+    var most = 0i64
+    for round in 0i64..4 {
+        let before = held()
+        sum = sum.wrapping_add(total(filled(4000000, round)))
+        // 3.2 MB, in the block of 32 MiB that was just dropped.
+        var kept = grown(400000, round)
+        unsafe { sleep(250000000) }
+        // The first big block after the wait finds what's due.
+        sum = sum.wrapping_add(total(filled(9000, round)))
+        let more = held() - before
+        if more > most {
+            most = more
+        }
+        sum = sum.wrapping_add(total(kept))
+        // It has to find room again now, and then drops a second time.
+        for i in 400000i64..900000 {
+            kept.push(i ^ round)
+        }
+        unsafe { sleep(120000000) }
+        sum = sum.wrapping_add(total(filled(9000, round + 1)))
+        for i in 900000i64..1000000 {
+            kept.push(i ^ round)
+        }
+        sum = sum.wrapping_add(total(kept))
+        kept = []
+        if round == 1 {
+            trim()
+        }
+    }
+    println("{sum}")    // out: 58464385596000
+    println("{most < 12000}")    // out: true
+
+    // Giving back the freed blocks in between doesn't stop it.
+    trim()
+    let before = held()
+    sum = total(filled(4000000, 1))
+    let kept = grown(400000, 1)
+    trim()
+    unsafe { sleep(150000000) }
+    sum = sum.wrapping_add(total(filled(200000, 1)))
+    println("{held() - before < 12000} {kept.len()} {sum != 0}")    // out: true 400000 true
+}
