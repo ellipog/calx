@@ -2551,7 +2551,12 @@ static cx_usize trim_large(void) {
     }
     cx_usize bytes = cached;
     cached = 0;
-    __atomic_store_n(&purge_due, (cx_u64)-1, __ATOMIC_RELAXED);
+    /* What blocks in use have past their size is still due. */
+    cx_u64 next = (cx_u64)-1;
+    for (unsigned i = 0; i < roomy_n; i++) {
+        if (roomy[i].at + alloc_purge_ms < next) next = roomy[i].at + alloc_purge_ms;
+    }
+    __atomic_store_n(&purge_due, next, __ATOMIC_RELAXED);
     unlock(&large_lock);
     for (unsigned c = 0; c < LARGE_CLASSES; c++) {
         for (cache_link* b = lists[c]; b;) {

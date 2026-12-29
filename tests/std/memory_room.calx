@@ -1,6 +1,7 @@
 // A list that grows may take a freed block up to 16 times bigger. One that stays gives back what's past its size after the
 // cache's delay, 100 ms, and grows on, moves and is freed like any other. Here a file is read and dropped, and a list made right
 // after it lives on: it holds what's put in it, and on Linux the process no longer holds the file's 32 MiB.
+import std.build_info.{build_info}
 import std.fs.{read_text}
 import std.memory.{trim}
 import std.thread.{sleep}
@@ -22,8 +23,9 @@ fn total(v: List<i64>) -> i64 {
     return s
 }
 
-// The process's own memory in KiB, or 0 where there's no /proc.
+// The process's own memory in KiB, or 0 where there's no /proc, and in a debug build, whose blocks are malloc's.
 fn held() -> i64 {
+    if not build_info().release { return 0 }
     let text = match read_text("/proc/self/status") {
         ok(some(t)) => t,
         _ => return 0,
@@ -52,7 +54,7 @@ fn grown(to: i64, seed: i64) -> List<i64> {
 
 fn main() {
     var sum = 0i64
-    var least = 0i64
+    var most = 0i64
     for round in 0i64..4 {
         let before = held()
         sum = sum.wrapping_add(total(filled(4000000, round)))
@@ -62,8 +64,8 @@ fn main() {
         // The first big block after the wait finds what's due.
         sum = sum.wrapping_add(total(filled(9000, round)))
         let more = held() - before
-        if round == 0 or more < least {
-            least = more
+        if more > most {
+            most = more
         }
         sum = sum.wrapping_add(total(kept))
         // It has to find room again now, and then drops a second time.
@@ -82,5 +84,15 @@ fn main() {
         }
     }
     println("{sum}")    // out: 58464385596000
-    println("{least < 12000}")    // out: true
+    println("{most < 12000}")    // out: true
+
+    // Giving back the freed blocks in between doesn't stop it.
+    trim()
+    let before = held()
+    sum = total(filled(4000000, 1))
+    let kept = grown(400000, 1)
+    trim()
+    unsafe { sleep(150000000) }
+    sum = sum.wrapping_add(total(filled(200000, 1)))
+    println("{held() - before < 12000} {kept.len()} {sum != 0}")    // out: true 400000 true
 }
