@@ -8,7 +8,7 @@ import std.thread.{sleep}
 
 const PLAYED: str = #"
 import std.env.{args}
-import std.fs.{append_text}
+import std.fs.{append_text, exists}
 import std.replay.{Tape, recorded}
 import std.thread.{sleep}
 
@@ -20,6 +20,16 @@ fn main() {
     recorded("played.log", [], play, always: true)
     // It says that it runs, until it's stopped.
     for _ in 0..if args().is_empty() { 0 } else { 3000 } {
+        append_text("beats", "x")!
+        unsafe { sleep(20000000) }
+    }
+}
+
+// `calx test` runs this in a process of its own.
+@test
+fn waits() {
+    recorded("tested.log", [], play, always: true)
+    for _ in 0..if exists("wait") { 3000 } else { 0 } {
         append_text("beats", "x")!
         unsafe { sleep(20000000) }
     }
@@ -57,8 +67,26 @@ fn main() {
 
     println("{calx(dir.copy(), "replay played.log played.calx").output()!.text().trim_end()}")
     println("{walk("{dir}/temp")!.len()} left")
+    let tested = calx(dir.copy(), "test played.calx").output()!
+    assert(tested.status.success(), tested.text())
 
-    var c = calx(dir.copy(), "replay played.log played.calx -- wait").stdout(Stdio.Pipe).stderr(Stdio.Pipe).own_group().spawn()!
+    stops(dir, beats, "replay played.log played.calx -- wait")
+    write_text("{dir}/wait", "")!
+    write_text(beats.copy(), "")!
+    stops(dir, beats, "replay tested.log played.calx")
+    remove_dir_all(dir)!
+    // out: the same: 1 event
+    // out: 0 left
+    // out: began true, with true
+    // out: ended true, success false, claims false
+    // out: the program is gone true, 0 left
+    // out: began true, with true
+    // out: ended true, success false, claims false
+    // out: the program is gone true, 0 left
+}
+
+fn stops(dir: String, beats: String, line: str) {
+    var c = calx(dir.copy(), line).stdout(Stdio.Pipe).stderr(Stdio.Pipe).own_group().spawn()!
     for _ in 0..3000 {
         if size(beats.copy()) > 0 {
             break
@@ -75,11 +103,5 @@ fn main() {
     println("ended {ended}, success {o.status.success()}, claims {"{o.text()}{o.error_text()}".contains("the same")}")
     let was = size(beats.copy())
     pause(500)
-    println("the program is gone {size(beats) == was}, {walk("{dir}/temp")!.len()} left")
-    remove_dir_all(dir)!
-    // out: the same: 1 event
-    // out: 0 left
-    // out: began true, with true
-    // out: ended true, success false, claims false
-    // out: the program is gone true, 0 left
+    println("the program is gone {size(beats.copy()) == was}, {walk("{dir}/temp")!.len()} left")
 }

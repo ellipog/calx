@@ -2,10 +2,10 @@
 // another, and a log that's cut short or changed anywhere isn't played at all.
 import std.bytes.{find, put_u32_le, put_u64_le, u64_le}
 import std.check.{Source, arbitrary, check}
-import std.fs.{exists, read, remove_dir_all, temp_dir}
+import std.fs.{exists, list, make_dir, read, remove_dir_all, temp_dir}
 import std.panic.{isolate}
 import std.random.{Random}
-import std.replay.{Tape, first_difference, recorded, save_on_panic}
+import std.replay.{Tape, first_difference, recorded, save_on_panic, summary}
 import std.sim.{SystemClock}
 import std.zlib.{crc32}
 
@@ -193,6 +193,27 @@ fn crashes(t: mut Tape) -> i32 {
     }
 }
 
+fn falls(t: mut Tape) -> i32 {
+    t.check("x", 1)
+    panic("it fell")
+}
+
+// A log of one event of 4,000,000 bytes, with `n` more that say it's the same.
+fn with_repeats(log: List<u8>, n: usize) -> List<u8> {
+    var out: List<u8> = log[..12].copy()
+    let all = parts(log)
+    out.extend(all[0].copy())
+    var part: List<u8> = all[1][12..].copy()
+    for _ in 0..n {
+        // The first name's bytes: 4,000,000 the same at the start, none at the end and none between.
+        part.extend([1, 128, 146, 244, 1, 0, 0])
+    }
+    put_u64_le(mut out, u64(part.len()))
+    put_u32_le(mut out, crc32(part))
+    out.extend(part)
+    return out
+}
+
 fn four(t: mut Tape) -> i32 {
     t.check("x", 1)
     return 4
@@ -371,7 +392,7 @@ fn main() {
 
     let dir = temp_dir()!
     // What a log is told by the module that writes it isn't the program's to say.
-    for own_key in ["log", "test", "panic", "panic_at", "panic_asking"] {
+    for own_key in ["log", "test", "panic", "panic_at", "panic_asking", "replay.any"] {
         says(|| recorded("{dir}/none.log", [(String(own_key), "mine")], quiet, always: true))
     }
     // out: std.replay tells a log its `log` itself, so what it's about can't have one
@@ -379,6 +400,7 @@ fn main() {
     // out: std.replay tells a log its `panic` itself, so what it's about can't have one
     // out: std.replay tells a log its `panic_at` itself, so what it's about can't have one
     // out: std.replay tells a log its `panic_asking` itself, so what it's about can't have one
+    // out: a key that starts with `replay.` is std.replay's own, so what a log is about can't have `replay.any`
     says(|| {
         _ = save_on_panic("{dir}/none.log", Tape.record([("panic_at", "mine")]), crashes)
     })    // out: std.replay tells a log its `panic_at` itself, so what it's about can't have one
@@ -400,7 +422,29 @@ fn main() {
         _ = save_on_panic(path, Tape.play(saved)!, crashes)
     })    // out: tick 4 went wrong
     println("{read(path)! == saved}")    // out: true
+    // Nor does one that's off write an empty log there.
+    says(|| {
+        _ = save_on_panic(path, Tape.off(), falls)
+    })    // out: it fell
+    println("{read(path)! == saved}")    // out: true
+    // One that can't be put in its place leaves nothing beside it.
+    let taken = "{dir}/taken"
+    make_dir(taken)!
+    make_dir("{taken}/crash.log")!
+    let saves = match Tape.record().save("{taken}/crash.log") {
+        ok => true,
+        err(_) => false,
+    }
+    println("{saves} {list(taken)!.len()}")    // out: false 1
     remove_dir_all(dir)!
+
+    // A few bytes that say `the same again` of very many are gone past without making those again: here
+    // it would be 800 GB.
+    var big = Tape.record()
+    _ = big.bytes("frame", || [7; 4000000])
+    let again_and_again = with_repeats(big.log(), 200000)
+    println("{again_and_again.len() < 6000000} {why(again_and_again)} {summary(again_and_again)!.names}")
+    // out: true it plays [(frame, 200001)]
     var off = Tape.off()
     println("{off.number("x", || 3)} {off.events()} {save_on_panic(path, Tape.off(), four)}")    // out: 3 0 4
 }

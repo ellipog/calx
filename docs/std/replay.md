@@ -54,8 +54,8 @@ What comes from outside goes through `number` or `bytes`, which call the closure
 | `log() -> List<u8>`, `save(path)` | The log, and writes it to a file |
 | `events()` | How many events there were so far, those that no longer fit in memory too |
 | `first_difference(a, b) -> Difference?` | Where two logs first differ: which `event`, from 0, and what it `was` in the first and `is` in the second. `none` if they don't |
-| `save_on_panic(path, tape, body)` | Runs `body` with the tape, and saves the log only if it panics |
-| `recorded(path, about, body, always: false)`, `recorded_value(...)` | The same with a tape of its own, for [`calx replay`](#from-the-command-line) to run it again. With `always` the log is saved however it ends. `recorded_value` gives back what `body` gives |
+| `save_on_panic(path, tape, body)` | Runs `body` with the tape, and saves the log only if it panics and the tape records |
+| `recorded(path, about, body, always: false, most: 16777216, scopes: [])`, `recorded_value(...)` | The same with a tape of its own, for [`calx replay`](#from-the-command-line) to run it again. With `always` the log is saved however it ends. `most` and `scopes` are as for `Tape.record`. `recorded_value` gives back what `body` gives |
 | `summary(log) -> Summary ! LogError` | What a log holds: what it's `about`, its first event and how many there are, and how many of each name |
 
 ## What a log keeps
@@ -85,6 +85,8 @@ A log doesn't record the order threads went in. A [`parallel for`](../reference/
 ## What a log doesn't give away
 
 A log is often sent to somebody else, so it holds what was given to the tape, the names, what's in `about` and the panic, and nothing it found by itself. Of a file's place it holds the name and not the folders. A panic's message can have a place in it too, such as `can't open /home/ann/notes/list.txt`; the log has `<path>` there, and a replay compares the messages that way, so that it's the same panic in another folder or on another computer. Where the panic was is the file's name, its line and its column, without folders. The panic itself still says all of it where it's printed.
+
+Where a path ends is a guess when there are spaces after it. Of `can't open /home/ann/Ann's tax 2025.txt` the log keeps `can't open <path> tax 2025.txt`, and of `/srv/x gave text/html` only `<path>`, so a replay that gave `text/css` there counts as the same. Put quotes around a path in a message, and just that is left out. A path from the folder the program is in, such as `notes/list.txt`, is kept.
 
 What the program gives the tape is written as it is. Use `secret` for a password and `media` for what somebody would see or hear.
 
@@ -147,11 +149,11 @@ The same panic says the same at the same place. Many mistakes say the same, such
 
 If a key appears more than once in `about`, the first value is the one `Tape.about` returns and `calx replay` shows and compares.
 
-A run can end while it asks for something, as with `tape.bytes("settings", || read(path)!)` when the file isn't there. The log says what was being asked for, and a replay ends with the same panic when it comes to that, without asking: the file may be there by now. Only what ends the run is kept that way. A program that goes on after such a failure should give it as a value, as [the table above](#what-a-log-keeps) does for a read that can fail.
+A run can end while it asks for something, as with `tape.bytes("settings", || read(path)!)` when the file isn't there. The log says what was being asked for, and a replay ends with the same panic when it comes to that, without asking: the file may be there by now. Only what ends the run is kept that way. A program that catches such a panic and goes on should give the failure as a value instead, as [the table above](#what-a-log-keeps) does for a read that can fail: the log doesn't have it, and if the run then ends with another panic before it comes to the tape again, takes that one for it.
 
-The call that plays the log is the one whose `path` ends in the name the log was written with, in the same test if it was in one. With the whole name of a test after the program's, `calx replay crash.log tests.calx other` plays it in that test instead. The rest of the program runs as it always does, but never writes a log over the one that's played.
+The call that plays the log is the one whose `path` ends in the name the log was written with, in the same test if it was in one. If the program calls `recorded` with that name several times, it's the one that wrote the log, such as the third, which the log has as `replay.call`. On several threads, or in a `parallel for`, where calls aren't counted, use another name for each call: which is third can differ. A program that this one starts doesn't play the log once this one does. With the whole name of a test after the program's, `calx replay crash.log tests.calx other` plays it in that test instead. The rest of the program runs as it always does, but never writes a log over the one that's played.
 
-A log holds the file's name and not the folders it was in, what's in `about`, the name of the test, and what was given to the tape. Its own keys in `about` are `log`, `test`, `panic`, `panic_at` and `panic_asking`, and `recorded` panics if the program gives one of them. `calx replay` with two logs compares the rest of `about` as well: two runs with the same events and another seed aren't the same.
+A log holds the file's name and not the folders it was in, what's in `about`, the name of the test, and what was given to the tape. Its own keys in `about` are `log`, `test`, `panic`, `panic_at`, `panic_asking` and all that start with `replay.`, and `recorded` panics if the program gives one of them. `calx replay` with two logs compares the rest of `about` as well: two runs with the same events and another seed aren't the same.
 
 When playing a log with `recorded` or `recorded_value`, put `abi` or `version` in the program's `about` to require an exact match before the body runs. For example, `[("abi", "2")]` refuses both an older log without that key and a log made for ABI 1. A missing or different value ends `calx replay` with 3. The first value for each key counts. Leave out a key to accept any value for it. Ordinary settings such as the seed can still come from the log. These are the program's own compatibility tags. The tape format has its own version, and direct users of `Tape.play` check application tags themselves with `about`.
 

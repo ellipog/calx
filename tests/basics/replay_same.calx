@@ -102,9 +102,13 @@ fn calx(dir: String, line: String, game: str = "") {
     }
     let o = Command.new(variable("CALX") ?? String("calx")).args(words).dir(dir.copy()).env("GAME", String(game)).output()!
     println("{o.status.code ?? -1} {line}{if game.is_empty() { "" } else { ", when " }}{game}")
+    // `recorded` panics with what its body did, where the program called it. Only the first is shown.
+    var panicked = false
     for l in "{o.text()}{o.error_text()}".lines() {
         let t = l.trim()
-        if not t.starts_with("at ") and not t.contains("std/replay.calx") and not t.contains(" passed, ") {
+        let passed_on = panicked and t.starts_with("panic at ")
+        panicked = panicked or t.starts_with("panic at ")
+        if not t.starts_with("at ") and not passed_on and not t.contains(" passed, ") {
             println("  {t}")
         }
     }
@@ -204,6 +208,7 @@ fn main() {
     // out:   it differs: it panicked with `assertion failed` at game.calx:27:5 then, and at game.calx:29:5 now
     // out:   panic at game.calx:29:5: assertion failed
     // out: 101 run game.calx -- saved 5
+    // out:   panic at game.calx:39:13: assertion failed
     // out: 0 replay saved.log
     // out:   saved.log holds 1 event
     // out:   n  1
@@ -217,7 +222,7 @@ fn main() {
     // out:   the same: 2 events
     // out: 3 replay first.log tests.calx elsewhere
     // out:   ok    elsewhere
-    // out:   calx replay: tests.calx didn't play the log: it never called std.replay's `recorded` with a path that ends in first.log
+    // out:   calx replay: tests.calx didn't play the log: it doesn't build, or it never called std.replay's `recorded` with a path that ends in first.log
     // out: 0 replay first.log tests.calx ir
     // out:   ok    first
     // out:   ok    third

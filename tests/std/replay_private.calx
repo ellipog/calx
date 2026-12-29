@@ -100,10 +100,27 @@ fn main() {
         "/",
         "/a /b /c /d /e /f /g /h /i /j /k /l /m /n /o /p /q /r /s /t /u /v /w /x /y /z /a /b /c /d /e /f /g /h /i /j",
         "é /é/ann/é: ñ",
+        "clang -I/home/ann/include -L/home/ann/lib failed",
+        "no \u{201C}/home/ann/x.txt\u{201D} here, nor \u{201C}/home/ann/y z\u{201D}",
+        "a\u{2192}/home/ann/x, src>/home/ann/x, @/home/ann/args.txt",
+        "can't open ~ann/notes/x, C:Users\\ann\\x or ../../home/ann/x",
+        "open file:///C:/Users/Ann%20Smith/x.txt or vscode://file/home/ann/x, not wss://example.com/a/b",
+        "at /home/ann/a:b/c/d.txt",
+        "PATH=/usr/bin:/home/ann/bin",
+        "/home/ann/x.calx:3:5: no",
+        "at C:/Users/Bjørn Ås/å.txt: no",
+        "read /srv/data/x and got 5/7 parts",
+        "read /srv/ann/x.txt or 6/7 of a/b",
+        "/srv/Ann Marie Smith/x: no",
+        "got /srv/in:5/7 parts, wanted /srv/ann n=6/7",
+        "can't open '/home/ann/tax 2025/Ann's y.txt', '/srv/a b' or \u{2018}/home/ann/My tax.txt\u{2019} or \u{AB}/home/ann/My tax.txt\u{BB}",
+        "loading.../home/ann/x.txt -L../../home/ann/lib -L~ann/x/y \u{1B}[1;31m/home/ann/x.txt",
+        "blå/grå/x, 日本/x/y",
     ]
     for said in all_said {
-        println("{as_kept(dir, said)}")
+        println("{as_kept(dir, said).replace("\u{1B}", "ESC")}")
     }
+    println("[{as_kept(dir, "ends with /srv/ann/x ")}]")
     remove_dir_all(dir)!
     // out: true false true
     // out: event 0 was `camera` 8021 bytes with the CRC-32 e2c742e5, and it's `camera` 8021 bytes with the CRC-32 e5314292 now
@@ -113,8 +130,8 @@ fn main() {
     // out: false false false
     // out: some(can't read <path>: not found)
     // out: can't copy <path> to <path>: denied
-    // out: `<path>` isn't there, nor "<path> z.txt"
-    // out: open(<path>').
+    // out: `<path>` isn't there, nor "<path>"
+    // out: open(<path>), then open('<path>').
     // out: file:<path>, but https://example.com/a/b
     // out: <path> and <path>
     // out: in <path>
@@ -128,4 +145,21 @@ fn main() {
     // out: /
     // out: /a /b /c /d /e /f /g /h /i /j /k /l /m /n /o /p /q /r /s /t /u /v /w /x /y /z /a /b /c /d /e /f /g /h /i /j
     // out: é <path>: ñ
+    // out: clang -I<path> -L<path> failed
+    // out: no “<path>” here, nor “<path>”
+    // out: a→<path>, src><path>, @<path>
+    // out: can't open <path>, <path> or <path>
+    // out: open file:<path> or vscode:<path>, not wss://example.com/a/b
+    // out: at <path>
+    // out: PATH=<path>
+    // out: <path>:3:5: no
+    // out: at <path>: no
+    // out: read <path> and got 5/7 parts
+    // out: read <path> or 6/7 of a/b
+    // out: <path>: no
+    // out: got <path>:5/7 parts, wanted <path> n=6/7
+    // out: can't open '<path>', '<path>' or ‘<path>’ or «<path>»
+    // out: loading...<path> -L<path> -L<path> ESC[1;31m<path>
+    // out: blå/grå/x, 日本/x/y
+    // out: [ends with <path> ]
 }

@@ -1,0 +1,209 @@
+// Which run a replay is of, when more than one call of `recorded` could take the log: the call that wrote it,
+// and not one in a program that this one starts. What a body catches doesn't hide what it differed in.
+// mode: once
+import std.env.{variable}
+import std.fs.{make_dir, read, remove_dir_all, temp_dir, write_text}
+import std.process.{Command}
+import std.replay.{summary}
+
+// Three jobs under one name. The second goes wrong, and the program goes on.
+const JOBS: str = #"
+import std.env.{variable}
+import std.panic.{isolate}
+import std.replay.{Tape, recorded}
+
+fn first(t: mut Tape) {
+    t.check("id", 0)
+}
+
+fn second(t: mut Tape) {
+    t.check("id", if variable("BUG") != none { 3 } else { 1 })
+    panic("job 1 went wrong")
+}
+
+fn third(t: mut Tape) {
+    t.check("id", 2)
+}
+
+fn main() {
+    for f in [first, second, third] {
+        match isolate(|| recorded("jobs.log", [], f)) {
+            ok => println("went right"),
+            err(_) => println("went wrong"),
+        }
+    }
+}
+"#
+
+// It starts itself, and both keep a log with one name, in folders of their own.
+const PARENT: str = #"
+import std.env.{args, script, variable}
+import std.process.{Command}
+import std.replay.{Tape, recorded}
+
+fn parent(t: mut Tape) {
+    let n = t.number("n", || 5)
+    t.check("twice", n * 2)
+}
+
+fn worker(t: mut Tape) {
+    t.check("other", 7)
+}
+
+fn main() {
+    if args().is_empty() {
+        recorded("run.log", [], parent, always: true)
+        let o = Command.new(variable("CALX")!).args(["run", script()!, "--", "worker"]).output()!
+        println("the worker ended with {o.status.code ?? -1}")
+    } else {
+        recorded("workers/run.log", [], worker)
+    }
+}
+"#
+
+// The first call's log is gone by the time of the second, which has another name.
+const TIDY: str = #"
+import std.fs.{exists, remove_file}
+import std.replay.{Tape, recorded}
+
+fn job(t: mut Tape) {
+    t.check("id", 1)
+}
+
+fn main() {
+    recorded("tidy0.log", [], job, always: true)
+    if exists("sweep") {
+        remove_file("tidy0.log")!
+    }
+    recorded("tidy1.log", [], job)
+    println("both done")
+}
+"#
+
+// Each iteration has a log of its own.
+const LOOP: str = #"
+import std.replay.{Tape, recorded_value}
+
+fn body(t: mut Tape) -> u64 {
+    return t.number("x", || 3)
+}
+
+fn main() {
+    var out: List<u64> = [0; 64]
+    parallel for i in 0..out.len() {
+        out[i] = recorded_value("loop{i}.log", [], body, always: i == 5)
+    }
+    println("{out.sum()}")
+}
+"#
+
+// It catches what goes wrong with each request, as a server does.
+const SERVER: str = #"
+import std.env.{variable}
+import std.panic.{isolate_unsafe}
+import std.replay.{Tape, recorded}
+
+fn request(t: mut Tape, n: u64) {
+    let got = t.number("in", || n)
+    t.check("out", if variable("BUG") != none { got + 1 } else { got })
+}
+
+fn body(t: mut Tape) {
+    for n in 0u64..3 {
+        unsafe {
+            let p = addr_of(mut t)
+            match isolate_unsafe(|| {
+                var b = p.to_box()
+                request(mut b.value, n)
+                _ = b.into_ptr()
+            }) {
+                ok => {},
+                err(_) => println("request {n} went wrong"),
+            }
+        }
+    }
+}
+
+fn main() {
+    recorded("server.log", [], body, always: true, scopes: ["in", "out"])
+}
+"#
+
+fn calx(dir: String, line: String, bug: bool = false) {
+    var words = List<String>()
+    for w in line.split(" ") {
+        words.push(w.copy())
+    }
+    var c = Command.new(variable("CALX") ?? String("calx")).args(words).dir(dir.copy())
+    if bug {
+        c = c.env("BUG", "1")
+    }
+    let o = c.output()!
+    println("{o.status.code ?? -1} {line}{if bug { ", with a bug" } else { "" }}")
+    for l in o.text().lines() {
+        println("  {l}")
+    }
+}
+
+fn main() {
+    let dir = temp_dir()!
+    make_dir("{dir}/workers")!
+    write_text("{dir}/jobs.calx", JOBS)!
+    write_text("{dir}/parent.calx", PARENT)!
+    write_text("{dir}/server.calx", SERVER)!
+    calx(dir, "run jobs.calx")
+    println("{summary(read("{dir}/jobs.log")!)!.about}")
+    calx(dir, "replay jobs.log jobs.calx")
+    calx(dir, "replay jobs.log jobs.calx", true)
+    calx(dir, "run parent.calx")
+    calx(dir, "replay run.log parent.calx")
+    calx(dir, "run server.calx")
+    calx(dir, "replay server.log server.calx")
+    calx(dir, "replay server.log server.calx", true)
+    write_text("{dir}/tidy.calx", TIDY)!
+    write_text("{dir}/loop.calx", LOOP)!
+    calx(dir, "run tidy.calx")
+    write_text("{dir}/sweep", "")!
+    calx(dir, "replay tidy0.log tidy.calx")
+    calx(dir, "run loop.calx")
+    calx(dir, "replay loop5.log loop.calx")
+    remove_dir_all(dir)!
+    // out: 0 run jobs.calx
+    // out:   went right
+    // out:   went wrong
+    // out:   went right
+    // out: [(log, jobs.log), (replay.call, 1), (panic, job 1 went wrong), (panic_at, jobs.calx:11:5)]
+    // out: 0 replay jobs.log jobs.calx
+    // out:   went right
+    // out:   went wrong
+    // out:   went right
+    // out:   the same: 1 event, and the same panic, `job 1 went wrong`
+    // out: 1 replay jobs.log jobs.calx, with a bug
+    // out:   went right
+    // out:   went wrong
+    // out:   went right
+    // out:   it differs: event 0 was `id` 1, and it's `id` 3 now
+    // out: 0 run parent.calx
+    // out:   the worker ended with 0
+    // out: 0 replay run.log parent.calx
+    // out:   the worker ended with 0
+    // out:   the same: 2 events
+    // out: 0 run server.calx
+    // out: 0 replay server.log server.calx
+    // out:   the same: 6 events
+    // out: 1 replay server.log server.calx, with a bug
+    // out:   request 0 went wrong
+    // out:   request 1 went wrong
+    // out:   request 2 went wrong
+    // out:   it differs: event 1 was `out` 0, and it's `out` 1 now
+    // out: 0 run tidy.calx
+    // out:   both done
+    // out: 0 replay tidy0.log tidy.calx
+    // out:   both done
+    // out:   the same: 1 event
+    // out: 0 run loop.calx
+    // out:   192
+    // out: 0 replay loop5.log loop.calx
+    // out:   192
+    // out:   the same: 1 event
+}

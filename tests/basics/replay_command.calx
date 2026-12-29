@@ -23,12 +23,16 @@ fn calx(dir: String, lines: List<(str, str)>) {
     for (i, o) in output_all(all, 4)!.enumerate() {
         let (line, game) = lines[i]
         println("{o.status.code ?? -1} {line}{if game.is_empty() { String() } else { ", when {game}" }}")
+        // `recorded` panics with what its body did, where the program called it. Only the first is shown.
+        var panicked = false
         for l in "{o.text()}{o.error_text()}".lines() {
             if l.starts_with("\{") {
                 _ = parse(l)!
             }
             let t = l.trim()
-            if not t.starts_with("at ") and not t.contains("std/replay.calx") and not t.contains(" passed, ") and not t.contains("a_game") {
+            let passed_on = panicked and t.starts_with("panic at ")
+            panicked = panicked or t.starts_with("panic at ")
+            if not t.starts_with("at ") and not passed_on and not t.contains(" passed, ") and not t.contains("a_game") {
                 println("  {unplaced(t)}")
             }
         }
@@ -90,6 +94,7 @@ fn main() {
         ("replay plain.log game.calx", ""),
         // What isn't asked right.
         ("replay nowhere.log", ""),
+        ("replay quiet.log nowhere.calx", ""),
         ("replay quiet.log --fast", ""),
         ("replay quiet.log --release", ""),
         ("replay quiet.log crash.log lucky.log", ""),
@@ -142,6 +147,7 @@ fn main() {
     // out:   panic at game.calx: the log ends after 9 events, and the program goes on to `luck`
     // out: 1 replay quiet.log game.calx, when asking less
     // out:   it differs: the program was done before event 7, `luck` 4
+    // out:   panic at game.calx: the program was done before event 7, `luck` 4
     // out: 1 replay quiet.log game.calx, when asking otherwise
     // out:   it differs: event 5 was `luck` 3, and the program goes on to `chance`
     // out:   panic at game.calx: event 5 was `luck` 3, and the program goes on to `chance`
@@ -154,12 +160,13 @@ fn main() {
     // out:   {"schema":1,"result":"same","events":9,"panic":"assertion failed: turn 3 went wrong"}
     // out: 1 replay crash.log game.calx -- crash, when mended
     // out:   it differs: it panicked with `assertion failed: turn 3 went wrong` then, and ends without a panic now
+    // out:   panic at game.calx: it panicked with `assertion failed: turn 3 went wrong` then, and ends without a panic now
     // out: 0 replay failed.log tests.calx
     // out:   panic at tests.calx: assertion failed: it's 2
     // out:   the same: 1 event, and the same panic, `assertion failed: it's 2`
     // out: 3 replay failed.log tests.calx another
     // out:   ok    another
-    // out:   calx replay: tests.calx didn't play the log: it never called std.replay's `recorded` with a path that ends in failed.log
+    // out:   calx replay: tests.calx didn't play the log: it doesn't build, or it never called std.replay's `recorded` with a path that ends in failed.log
     // out: 3 replay damaged.log
     // out:   calx replay: damaged.log is damaged in the part at byte 52
     // out: 3 replay quiet.log damaged.log
@@ -170,11 +177,13 @@ fn main() {
     // out:   calx replay: game.calx is not a log of std.replay
     // out: 3 replay quiet.log deaf.calx
     // out:   it plays nothing
-    // out:   calx replay: deaf.calx didn't play the log: it never called std.replay's `recorded` with a path that ends in quiet.log
+    // out:   calx replay: deaf.calx didn't play the log: it doesn't build, or it never called std.replay's `recorded` with a path that ends in quiet.log
     // out: 3 replay plain.log game.calx
     // out:   calx replay: plain.log wasn't written by `recorded`, so a program can't tell it's to play it
     // out: 2 replay nowhere.log
     // out:   calx replay: can't read nowhere.log: not found
+    // out: 2 replay quiet.log nowhere.calx
+    // out:   calx replay: can't read nowhere.calx: not found
     // out: 2 replay quiet.log --fast
     // out:   calx replay: unknown option --fast
     // out: 2 replay quiet.log --release

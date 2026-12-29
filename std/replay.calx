@@ -15,7 +15,8 @@ module std.replay
 import std.bytes.{hex, put_u32_be, put_u32_le, put_u64_le, u32_le, u64_le}
 import std.check.cases.{test_name}
 import std.env
-import std.fs.{FsError, read, real_path, remove_file, rename_synced, write_parts, write_text}
+import std.fs.{FsError, create_new, exists, read, real_path, remove_file, rename_synced, write_parts, write_text}
+import std.memory.{Global}
 import std.panic.{Panic, isolate_unsafe}
 import std.path.{file_name}
 import std.zlib.{crc32_range}
@@ -35,6 +36,10 @@ const PANIC: str = "panic"
 const PANIC_AT: str = "panic_at"
 const ASKING: str = "panic_asking"
 const OWN: [str; 5] = [PANIC, PANIC_AT, ASKING, LOG, TEST]
+// Any key that starts so is this module's too, so that a later version can tell a log more.
+const OURS: str = "replay."
+// Which call of `recorded` with the log's name wrote it, from 0, if it wasn't the first.
+const CALL: str = "replay.call"
 
 /// Why bytes aren't a log that can be played.
 pub enum LogError {
@@ -80,6 +85,8 @@ struct Last {
     name: String,
     number: u64,
     bytes: List<u8>,
+    // How many bytes there are, for a reader that only goes past them.
+    len: usize = 0,
 }
 
 struct Event {
@@ -109,8 +116,8 @@ pub struct Tape {
     names: List<Last>,
     event: u64,
     start: List<u8>?,
-    // The first event a replay didn't come to as it was.
-    strayed: u64?,
+    // The first event a replay didn't come to as it was, and how.
+    strayed: (u64, String)?,
     // Whether what's asked for hasn't come yet, and what it is.
     asking: bool,
     asks: String,
@@ -391,7 +398,7 @@ impl Tape {
                 return some(next)
             }
             while self.at < self.now.len() {
-                if self.read_event() == none {
+                if self.read_event(false) == none {
                     return some(self.event)
                 }
             }
@@ -413,7 +420,7 @@ impl Tape {
         self.event = first
         if self.now[0] == 1 {
             let state = take_all(self.now, mut self.at) else return false
-            self.names.push(Last { name: String(CHECKPOINT), number: 0, bytes: state.copy() })
+            self.names.push(Last { name: String(CHECKPOINT), number: 0, bytes: state.copy(), len: state.len() })
             if self.start == none {
                 self.start = some(state)
             }
@@ -501,6 +508,7 @@ impl Tape {
     // panic: there's nothing in the log to give, and what was asked may have an answer by now.
     @track_caller
     fn fails_again(mut self, name: String) {
+        self.failed_again = false
         if self.mode != Mode.Playing or self.at < self.now.len() or self.reads < self.parts.len() {
             return
         }
@@ -612,6 +620,7 @@ impl Tape {
         if not self.keeps(e.name) {
             return
         }
+        self.goes_on()
         if self.mode == Mode.Recording {
             self.add(e.name, e.kind, e.number, e.bytes)
             return
@@ -624,15 +633,32 @@ impl Tape {
         let at = self.event
         let was = self.next_as(e.name, e.kind)
         if was != e {
-            self.strayed = some(at)
-            panic("event {at} was {shown(was)}, and it's {shown(e)} now")
+            self.strays(at, "event {at} was {shown(was)}, and it's {shown(e)} now")
         }
+    }
+
+    // Ends a replay that went another way. A body can catch the panic and go on, and what comes then only
+    // follows from the first, so that's the one that's kept.
+    @track_caller
+    fn strays(mut self, at: u64, why: String) -> never {
+        if self.strayed == none {
+            self.strayed = some((at, why.copy()))
+        }
+        panic(why)
+    }
+
+    // The run came to something else after it asked for something, so that isn't what it ended with, even
+    // if it failed.
+    fn goes_on(mut self) {
+        self.asking = false
+        self.failed_again = false
     }
 
     /// The program's state as bytes, from which a replay can start once what came before has been
     /// dropped. A replay checks that it's the same. It's kept whatever the scopes are.
     @track_caller
     pub fn checkpoint(mut self, state: List<u8>) {
+        self.goes_on()
         if self.mode == Mode.Recording {
             self.new_part(some(state.copy()))
             self.add(CHECKPOINT, BYTES | CHECKED, 0, state)
@@ -707,16 +733,28 @@ impl Tape {
             }
         }
         // `play` went through them all.
-        return some(self.read_event()!)
+        return some(self.read_event(true)!)
     }
 
-    fn read_event(mut self) -> Event? {
+    // The next event's name and kind, without what it holds.
+    fn pass(mut self) -> Event? {
+        while self.at >= self.now.len() {
+            if not self.open_part() {
+                return none
+            }
+        }
+        return some(self.read_event(false)!)
+    }
+
+    // With `whole`, the event has its bytes. Without, it's only checked and passed: a few bytes of a log can
+    // say `the same again` of very many. A part is read in one of the two ways, from its start.
+    fn read_event(mut self, whole: bool) -> Event? {
         let first = take(self.now, mut self.at) else return none
         let kind = first & 7
-        let i = usize.wrap(first >> 3)
-        if i > self.names.len() or kind > (BYTES | CHECKED) {
+        if first >> 3 > u64(self.names.len()) or kind > (BYTES | CHECKED) {
             return none
         }
+        let i = usize.wrap(first >> 3)
         if i == self.names.len() {
             let name = take_text(self.now, mut self.at) else return none
             self.names.push(Last { name: name, number: 0, bytes: [] })
@@ -729,19 +767,20 @@ impl Tape {
         } else if (kind & 3) == BYTES {
             let same = take(self.now, mut self.at) else return none
             let ends = take(self.now, mut self.at) else return none
-            let was = self.names[i].bytes.len()
+            let was = self.names[i].len
             if same > u64(was) or ends > u64(was) - same {
                 return none
             }
-            let middle = take_all(self.now, mut self.at) else return none
-            e.bytes = self.names[i].bytes[..usize.wrap(same)].copy()
-            for b in middle {
-                e.bytes.push(b)
+            let middle = take_len(self.now, mut self.at) else return none
+            let from = self.at
+            self.at += middle
+            self.names[i].len = usize.wrap(same) + middle + usize.wrap(ends)
+            if whole {
+                e.bytes = self.names[i].bytes[..usize.wrap(same)].copy()
+                e.bytes.extend(self.now[from..from + middle].copy())
+                e.bytes.extend(self.names[i].bytes[was - usize.wrap(ends)..].copy())
+                self.names[i].bytes = e.bytes.copy()
             }
-            for k in was - usize.wrap(ends)..was {
-                e.bytes.push(self.names[i].bytes[k])
-            }
-            self.names[i].bytes = e.bytes.copy()
         }
         self.event += 1
         return some(e)
@@ -750,13 +789,9 @@ impl Tape {
     @track_caller
     fn next_as(mut self, name: String, kind: u64) -> Event {
         let at = self.event
-        let e = self.next() else {
-            self.strayed = some(at)
-            panic("the log ends after {at} events, and the program goes on to `{name}`")
-        }
+        let e = self.next() else self.strays(at, "the log ends after {at} events, and the program goes on to `{name}`")
         if e.name != name or e.kind != kind {
-            self.strayed = some(at)
-            panic("event {at} was {shown(e)}, and the program goes on to `{name}`{if e.name == name { " in another way" } else { "" }}")
+            self.strays(at, "event {at} was {shown(e)}, and the program goes on to `{name}`{if e.name == name { " in another way" } else { "" }}")
         }
         return e
     }
@@ -796,6 +831,16 @@ impl Tape {
     pub fn save(self, path: String) ! FsError {
         let next = "{path}.new"
         _ = gone(next)
+        match self.put_at(next, path) {
+            ok => {},
+            err(e) => {
+                _ = gone(next)
+                fail e
+            },
+        }
+    }
+
+    fn put_at(self, next: String, path: String) ! FsError {
         try write_parts(next, [(0, self.log())], true)
         try rename_synced(next, path)
     }
@@ -832,7 +877,8 @@ fn part_at(log: List<u8>, at: mut usize) -> List<u8>? {
 }
 
 /// Where two logs first differ, or `none` if the same happened in both, such as those of one program
-/// with one thread and with eight. Events that one of them has dropped are left out of both.
+/// with one thread and with eight. Events that one of them has dropped are left out of both. It takes about
+/// as long as recording them did, which for a log made by hand can be much longer than it looks.
 pub fn first_difference(a: List<u8>, b: List<u8>) -> Difference? ! LogError {
     var x = try Tape.play(a)
     var y = try Tape.play(b)
@@ -899,9 +945,9 @@ fn go<O>(tape: own Tape, body: fn(mut Tape) -> O, tells: bool) -> (Box<Tape>, O?
 }
 
 // What a panic said, with each full path in it as `<path>`: the folders it goes through are nobody's
-// business, and the same panic in another folder is still the same. A path starts at the start of a
-// word with a drive, a `/`, a `\` or a `~/`, and has a folder in it. One with a space goes on as long
-// as another part of it follows.
+// business, and the same panic in another folder is still the same. A path starts where a word or a part of
+// one does, with a drive, a `/`, a `\`, a `~` or a `./`, and has a folder in it. Between quotes it's all
+// that's in them. Otherwise one with a space in it goes on if what's after the space looks like more of it.
 fn without_paths(said: String) -> String {
     let home = (env.variable("USERPROFILE") ?? env.variable("HOME") ?? String()).replace("\\", "/")
     var out = String()
@@ -909,7 +955,7 @@ fn without_paths(said: String) -> String {
     var done: usize = 0
     var i: usize = 0
     while i < said.len() {
-        let end = if starts_word(said, i) { path_end(said, i, home) } else { none }
+        let end = if can_start(said, i) { path_end(said, i, home) } else { none }
         if let to = end {
             out.push_str(said[done..i])
             out.push_str("<path>")
@@ -927,21 +973,101 @@ fn is_slash(b: u8) -> bool {
     return b == b'/' or b == b'\\'
 }
 
-fn starts_word(said: String, i: usize) -> bool {
-    if i == 0 {
-        return true
+fn is_letter(b: u8) -> bool {
+    return (b | 32) >= b'a' and (b | 32) <= b'z'
+}
+
+fn is_digit(b: u8) -> bool {
+    return b >= b'0' and b <= b'9'
+}
+
+// Whether a path can start here: not in the middle of a name, as in `text/html` or `5/7`, nor in an address
+// on the web, as `https://example.com/x`.
+fn can_start(said: String, i: usize) -> bool {
+    if i == 0 or i >= said.len() {
+        return i == 0
     }
     let b = said.byte_at(i - 1)
-    // `file:///home/ann/x` is a path, and `https://example.com/x` isn't.
-    let after_colon = b == b':' and (not said[i..].starts_with("//") or said[..i].ends_with("file:"))
-    return after_colon or b <= b' ' or "\"'`([\{<=,;|".to_bytes().contains(b)
+    if b == b':' and said[i..].starts_with("//") {
+        for web in ["http:", "https:", "ws:", "wss:", "ftp:"] {
+            if said[..i].ends_with(web) {
+                return false
+            }
+        }
+        return true
+    }
+    let first = said.byte_at(i)
+    if is_letter(b) and (is_slash(first) or first == b'.' or first == b'~') {
+        if b == b'm' and ends_color(said, i - 1) {
+            return true
+        }
+        // `-I/usr/include`, an option with its folder.
+        var start = i - 1
+        while start > 0 and is_letter(said.byte_at(start - 1)) {
+            start -= 1
+        }
+        return start > 0 and said.byte_at(start - 1) == b'-' and (start == 1 or said.byte_at(start - 2) <= b' ' or said.byte_at(start - 2) == b'-')
+    }
+    if b == b'.' {
+        return is_slash(first) and said[..i].ends_with("...")
+    }
+    if b >= 128 {
+        return ends_mark(said, i)
+    }
+    return not (is_letter(b) or is_digit(b) or b == b'_' or is_slash(b))
+}
+
+// Whether the `m` at `i` ends a terminal's color code, as in `ESC[1;31m`.
+fn ends_color(said: String, i: usize) -> bool {
+    var k = i
+    while k > 0 and (is_digit(said.byte_at(k - 1)) or said.byte_at(k - 1) == b';') {
+        k -= 1
+    }
+    return k >= 2 and said.byte_at(k - 1) == b'[' and said.byte_at(k - 2) == 27
+}
+
+// Whether what's just before `i`, past ASCII, is a mark such as `→`, `“` or `«` and not a letter: one from
+// U+0080 to U+00BF, U+2000 to U+2FFF, U+3000 to U+303F or U+F000 on.
+fn ends_mark(said: String, i: usize) -> bool {
+    if i >= 2 and said.byte_at(i - 2) == 0xC2 {
+        return true
+    }
+    if i < 3 {
+        return false
+    }
+    let lead = said.byte_at(i - 3)
+    return lead == 0xE2 or lead == 0xEF or (lead == 0xE3 and said.byte_at(i - 2) == 0x80)
 }
 
 // Where the first folder's name starts in a path that starts at `from`, or `none` if none does.
 fn path_start(said: String, from: usize) -> usize? {
-    let drive = from + 2 < said.len() and said.byte_at(from + 1) == b':' and is_slash(said.byte_at(from + 2)) and
-        (said.byte_at(from) | 32) >= b'a' and (said.byte_at(from) | 32) <= b'z'
-    let slash = if drive { from + 2 } else if from < said.len() and said.byte_at(from) == b'~' { from + 1 } else { from }
+    if from >= said.len() {
+        return none
+    }
+    let first = said.byte_at(from)
+    var slash = from
+    if is_letter(first) and from + 2 < said.len() and said.byte_at(from + 1) == b':' {
+        slash = from + 2
+        // `C:notes\x` goes from the folder that drive is in.
+        if not is_slash(said.byte_at(slash)) {
+            var i = slash
+            while i < said.len() and said.byte_at(i) > b' ' and said.byte_at(i) != b':' {
+                if said.byte_at(i) == b'\\' {
+                    return some(slash)
+                }
+                i += 1
+            }
+            return none
+        }
+    } else if first == b'~' {
+        // `~/` or `~ann/`.
+        slash += 1
+        while slash < said.len() and (is_letter(said.byte_at(slash)) or is_digit(said.byte_at(slash)) or ".-_".to_bytes().contains(said.byte_at(slash))) {
+            slash += 1
+        }
+    } else if first == b'.' {
+        slash += if said[from..].starts_with("..") { 2 } else { 1 }
+    }
     var i = slash
     while i < said.len() and is_slash(said.byte_at(i)) {
         i += 1
@@ -949,31 +1075,162 @@ fn path_start(said: String, from: usize) -> usize? {
     return if i > slash and i < said.len() and said.byte_at(i) > b' ' { some(i) } else { none }
 }
 
+// The end of what's between the quotes that open just before `from`, or `none` if there are none. No path
+// is longer than what's looked at, so many quotes that never close take no long time.
+fn quoted_end(said: String, from: usize) -> usize? {
+    for (opens, closes) in [("\"", "\""), ("`", "`"), ("'", "'"), ("\u{201C}", "\u{201D}"), ("\u{2018}", "\u{2019}"), ("\u{AB}", "\u{BB}")] {
+        if not said[..from].ends_with(opens) {
+            continue
+        }
+        // `'` and `’` are in names too, as in `Ann's`.
+        let in_names = closes == "'" or closes == "\u{2019}"
+        let close = closes.to_bytes()
+        for i in from..said.len().min(from + 4096) {
+            if said.byte_at(i) == b'\n' {
+                return none
+            }
+            var closed = i + close.len() <= said.len()
+            for k in 0..close.len() {
+                closed = closed and said.byte_at(i + k) == close[k]
+            }
+            let after = i + close.len()
+            if closed and (not in_names or after == said.len() or not (is_letter(said.byte_at(after)) or is_digit(said.byte_at(after)))) {
+                return some(i)
+            }
+        }
+        return none
+    }
+    return none
+}
+
+// Whether `home`, which has only `/` in it, is at `from`, with slashes of either kind.
+fn is_home(said: String, from: usize, home: String) -> bool {
+    if home.is_empty() or said.len() - from < home.len() {
+        return false
+    }
+    for i in 0..home.len() {
+        let b = said.byte_at(from + i)
+        if b != home.byte_at(i) and not (b == b'\\' and home.byte_at(i) == b'/') {
+            return false
+        }
+    }
+    return true
+}
+
+// Whether there's a `”` at `i`, which can be in the middle of a letter.
+fn closes_quote(said: String, i: usize) -> bool {
+    return i + 2 < said.len() and said.byte_at(i) == 0xE2 and said.byte_at(i + 1) == 0x80 and said.byte_at(i + 2) == 0x9D
+}
+
+// Where the word that `i` is in ends, and its last slash, or 0 if there's none from `i` on.
+fn word_from(said: String, i: usize) -> (usize, usize) {
+    var k = i
+    var slash: usize = 0
+    while k < said.len() and said.byte_at(k) > b' ' {
+        let b = said.byte_at(k)
+        if b == b'"' or b == b'`' or b == b'<' or b == b'>' or b == b'|' {
+            break
+        }
+        if is_slash(b) {
+            slash = k
+        }
+        k += 1
+    }
+    return (k, slash)
+}
+
+// Whether `name` ends as a file does, in `.txt` or `.7z`, so that a space after it ends its path.
+fn ends_as_file(name: String) -> bool {
+    var letters: usize = 0
+    var n: usize = 0
+    for i in 0..name.len() {
+        let b = name.byte_at(name.len() - 1 - i)
+        if b == b'.' {
+            return n >= 1 and n <= 5 and letters > 0 and n < name.len() - 1
+        }
+        if not is_letter(b) and not is_digit(b) {
+            return false
+        }
+        n += 1
+        letters += if is_letter(b) { 1 } else { 0 }
+    }
+    return false
+}
+
 // Where the path that starts at `from` ends, or `none` if there's none, or no folder in it.
 fn path_end(said: String, from: usize, home: String) -> usize? {
     let first = path_start(said, from) else return none
+    if let end = quoted_end(said, from) {
+        for k in first..end {
+            if is_slash(said.byte_at(k)) {
+                return some(end)
+            }
+        }
+    }
     var i = first
     // A home's name can have a space in it with nothing after it.
-    if not home.is_empty() and said[from..].replace("\\", "/").starts_with(home) {
+    if is_home(said, from, home) {
         i = i.max(from + home.len())
     }
     // How far it goes for sure, which is to the end of the word after its last slash.
     var end = i
     var folders = i > first
     var in_word = true
+    // Where the last name and the last word start, and how many spaces there were since `end`.
+    var name = first
+    var word = first
+    var spaces: usize = 0
+    // The end of the word it's in and its last slash, once there's a colon in it.
+    var word_end: usize = 0
+    var last_slash: usize = 0
     while i < said.len() {
         let b = said.byte_at(i)
-        if b == b':' or b == b'"' or b == b'`' or b == b'<' or b == b'>' or b == b'|' or b == b'\n' {
+        if b == b'"' or b == b'`' or b == b'<' or b == b'>' or b == b'|' or b == b'\n' or closes_quote(said, i) {
             break
         }
+        // A place or a number after a file ends it, as in `/home/ann/x.calx:3:5`, and one more folder
+        // doesn't, as in `/usr/bin:/home/ann/bin`.
+        if b == b':' {
+            if i >= word_end {
+                let (e, s) = word_from(said, i)
+                word_end = e
+                last_slash = s
+            }
+            if not in_word or last_slash < i or (i + 1 < said.len() and is_digit(said.byte_at(i + 1))) {
+                break
+            }
+        }
         if b == b' ' or b == b'\t' {
-            if path_start(said, i + 1) != none {
+            if in_word and (",;".to_bytes().contains(said.byte_at(i - 1)) or ends_as_file(said[name..i])) {
+                break
+            }
+            // Another path, another option or a color.
+            if (can_start(said, i + 1) and path_start(said, i + 1) != none) or (i + 1 < said.len() and (said.byte_at(i + 1) == b'-' or said.byte_at(i + 1) == 27)) {
                 break
             }
             in_word = false
+            spaces += 1
+            if spaces > 2 {
+                break
+            }
+            word = i + 1
+        } else if b == b'=' {
+            word = i + 1
         } else if is_slash(b) {
+            if not in_word {
+                // `Ann Marie Smith/x` goes on, and `x and got 6/7` and `x or 6/7` don't.
+                var number = true
+                for k in word..i {
+                    number = number and is_digit(said.byte_at(k))
+                }
+                if number {
+                    break
+                }
+            }
             folders = true
             in_word = true
+            spaces = 0
+            name = i + 1
         }
         i += 1
         if in_word {
@@ -1001,27 +1258,28 @@ fn is_played(path: String) -> bool {
 
 fn keep(t: Tape, path: String) {
     if is_played(path) {
-        println("the log isn't written to {path}, which is the one that's played")
+        eprintln("the log isn't written to {path}, which is the one that's played")
         return
     }
     match t.save(path) {
         ok => {},
-        err(why) => println("the log couldn't be written to {path}: {why}"),
+        err(why) => eprintln("the log couldn't be written to {path}: {why}"),
     }
 }
 
 /// Runs `body` with a tape, and if it panics, writes the log to `path` and panics the same. The log's
 /// `about("panic")` is what the panic said, with `<path>` for each full path in it, and
-/// `about("panic_at")` the name of the file it was in, its line and its column. A tape that plays a
-/// log writes none, as there's nothing in it that isn't in the one it plays.
+/// `about("panic_at")` the name of the file it was in, its line and its column. Only a tape that records
+/// writes one: there's nothing in one that plays a log that isn't in that, and one that's off has nothing.
+@track_caller
 pub fn save_on_panic<O>(path: String, tape: own Tape, body: fn(mut Tape) -> O) -> O {
-    if not tape.is_playing() {
+    if tape.is_recording() {
         refuse(tape.told, OWN[..3])
     }
     let (back, gave, why) = go(tape, body, false)
     var t = back
     if let e = why {
-        if not t.value.is_playing() {
+        if t.value.is_recording() {
             t.value.fell(fell(e))
             keep(t.value, path)
         }
@@ -1036,12 +1294,15 @@ pub fn save_on_panic<O>(path: String, tape: own Tape, body: fn(mut Tape) -> O) -
 ///
 /// `calx replay LOG FILE.calx` runs the program with the log, or with the name of a test after it, that
 /// test. The call whose `path` ends in the log's own name plays it, and says whether everything went the
-/// same or which event is the first that didn't. The same is also the same panic at the same place after
-/// the same events, or as the same thing was asked for. `about` can't have a key that the log is told
-/// here: `log`, `test`, `panic`, `panic_at` or `panic_asking`.
+/// same or which event is the first that didn't. Of several with that name, it's the one that wrote the log:
+/// the second if the second did. The same is also the same panic at the same place after the same events,
+/// or as the same thing was asked for. `about` can't have a key that the log is told here: `log`, `test`,
+/// `panic`, `panic_at`, `panic_asking`, or any that starts with `replay.`.
 /// Pass `abi` or `version` in `about` to require a matching value before the replay body runs.
-pub fn recorded(path: String, about: List<(String, String)>, body: fn(mut Tape), always: bool = false) {
-    let (tape, plays) = begun(path, about)
+/// `most` and `scopes` are as for `Tape.record`.
+@track_caller
+pub fn recorded(path: String, about: List<(String, String)>, body: fn(mut Tape), always: bool = false, most: usize = 16777216, scopes: List<String> = []) {
+    let (tape, plays) = begun(path, about, most, scopes)
     var why: Panic? = none
     unsafe {
         let p = Box(tape).into_ptr()
@@ -1059,8 +1320,9 @@ pub fn recorded(path: String, about: List<(String, String)>, body: fn(mut Tape),
 }
 
 /// As `recorded`, for a `body` that gives something, which this gives back.
-pub fn recorded_value<O>(path: String, about: List<(String, String)>, body: fn(mut Tape) -> O, always: bool = false) -> O {
-    let (tape, plays) = begun(path, about)
+@track_caller
+pub fn recorded_value<O>(path: String, about: List<(String, String)>, body: fn(mut Tape) -> O, always: bool = false, most: usize = 16777216, scopes: List<String> = []) -> O {
+    let (tape, plays) = begun(path, about, most, scopes)
     let (back, gave, why) = go(tape, body, true)
     var t = back
     ended(mut t.value, plays, path, always, why)
@@ -1071,6 +1333,9 @@ pub fn recorded_value<O>(path: String, about: List<(String, String)>, body: fn(m
 @track_caller
 fn refuse(about: List<(String, String)>, keys: List<str>) {
     for (key, _) in about {
+        if key.starts_with(OURS) {
+            panic("a key that starts with `{OURS}` is std.replay's own, so what a log is about can't have `{key}`")
+        }
         for k in keys {
             if key == k {
                 panic("std.replay tells a log its `{key}` itself, so what it's about can't have one")
@@ -1096,12 +1361,54 @@ fn compatible(t: Tape, about: List<(String, String)>) {
     }
 }
 
+// How many times each log's name was given to `recorded` in this process.
+struct Calls {
+    of: Map<String, u64>,
+}
+
+// Which call with this name this is, from 0.
+fn count(name: String) -> u64 {
+    unsafe {
+        // A `parallel for` can't use a `Global`, which panics there before it takes anything. Its calls aren't
+        // counted, since their order isn't always the same.
+        let had = match isolate_unsafe(|| Global<Calls>.take()) {
+            ok(c) => c,
+            err(_) => return 0,
+        }
+        // The first call of all finds none. If two threads make that at once, one of them isn't counted.
+        var calls = had ?? Calls { of: Map<String, u64>() }
+        let n = calls.of.get(name) ?? 0
+        calls.of.insert(name.copy(), n + 1)
+        Global.put(calls)
+        return n
+    }
+}
+
+// Whether a call has played the log for `calx replay` already.
+fn is_claimed() -> bool {
+    let to = env.variable("CALX_REPLAY_RESULT") else return false
+    return exists("{to}.claimed")
+}
+
+// Whether this call is the first to play the log for `calx replay`. A program that this one starts gets the
+// same environment, and can have a call with the same name.
+fn claims() -> bool {
+    let to = env.variable("CALX_REPLAY_RESULT") else return true
+    match create_new("{to}.claimed", 0o600) {
+        ok(_) => return true,
+        err(e) => return e != FsError.Exists,
+    }
+}
+
 // The tape for a run that keeps its log at `path`, and whether it plays the log `calx replay` gave.
-fn begun(path: String, about: List<(String, String)>) -> (Tape, bool) {
+@track_caller
+fn begun(path: String, about: List<(String, String)>, most: usize, scopes: List<String>) -> (Tape, bool) {
     refuse(about, OWN[..])
     let own_name = file_name(path) ?? panic("a log needs a file name, not `{path}`")
+    let call = count(own_name)
     let test = test_name()
-    if let from = env.variable("CALX_REPLAY_LOG") {
+    let given: String? = if is_claimed() { none } else { env.variable("CALX_REPLAY_LOG") }
+    if let from = given {
         let log = match read(from) {
             ok(bytes) => bytes,
             err(e) => {
@@ -1112,10 +1419,11 @@ fn begun(path: String, about: List<(String, String)>) -> (Tape, bool) {
         match Tape.play(log) {
             // A test that `calx replay` was given the name of plays the log of any, such as of the same
             // under the name it had.
-            ok(t) => if t.about(LOG) == some(own_name.copy()) and (t.about(TEST) == test or (test != none and test == env.variable("CALX_REPLAY_TEST"))) {
-                compatible(t, about)
-                return (t, true)
-            },
+            ok(t) => if t.about(LOG) == some(own_name.copy()) and (t.about(CALL) ?? "0") == "{call}" and
+                (t.about(TEST) == test or (test != none and test == env.variable("CALX_REPLAY_TEST"))) and claims() {
+                    compatible(t, about)
+                    return (t, true)
+                },
             err(e) => {
                 told("unreadable", 0, "{e}")
                 panic("{from} can't be played: {e}")
@@ -1127,11 +1435,15 @@ fn begun(path: String, about: List<(String, String)>) -> (Tape, bool) {
     if let name = test {
         known.push((String(TEST), name))
     }
-    return (Tape.record(known), false)
+    if call > 0 {
+        known.push((String(CALL), "{call}"))
+    }
+    return (Tape.record(known, most, scopes), false)
 }
 
 // What's left once the run is over: to write the log down, or to say how the replay went. It panics if the
 // run did, with `panicked`, or if the replay didn't go as the log says.
+@track_caller
 fn ended(t: mut Tape, plays: bool, path: String, always: bool, panicked: Panic?) {
     // As the log has it.
     let now = panicked.map(|e| fell(e))
@@ -1146,8 +1458,8 @@ fn ended(t: mut Tape, plays: bool, path: String, always: bool, panicked: Panic?)
         let events = t.event
         let said = now.map(|e| e.said.copy())
         var differs: String? = none
-        if let e = t.strayed {
-            told("differs", e, said ?? "")
+        if let (at, how) = t.strayed.copy() {
+            told("differs", at, without_paths(how))
         } else if let left = t.next() {
             let how = if let p = said { "panicked, `{p}`," } else { String("was done") }
             differs = some("the program {how} before event {events}, {shown(left)}")
@@ -1189,7 +1501,7 @@ fn told(result: str, event: u64, why: String) {
     if let to = env.variable("CALX_REPLAY_RESULT") {
         match write_text(to, "{result}\n{event}\n{why}") {
             ok => {},
-            err(e) => println("how the replay went couldn't be written to {to}: {e}"),
+            err(e) => eprintln("how the replay went couldn't be written to {to}: {e}"),
         }
     }
 }
@@ -1217,10 +1529,14 @@ pub fn summary(log: List<u8>) -> Summary ! LogError {
             s.about.push((k.copy(), v.copy()))
         }
     }
-    while let e = t.next() {
-        match s.names.position(|n| n.0 == e.name) {
+    var known = Map<String, usize>()
+    while let e = t.pass() {
+        match known.get(e.name) {
             some(i) => s.names[i].1 += 1,
-            none => s.names.push((e.name.copy(), 1)),
+            none => {
+                known.insert(e.name.copy(), s.names.len())
+                s.names.push((e.name.copy(), 1))
+            },
         }
     }
     s.events = t.event

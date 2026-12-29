@@ -2,8 +2,8 @@
 /// still does what it did when it wrote one. A program has no need of it.
 module std.replay.command
 
-import std.env.{args, variable}
-import std.fs.{absolute, exists, read, read_text, remove_dir_all, temp_dir}
+import std.env.{args, os, variable}
+import std.fs.{absolute, exists, open_read, read, read_text, remove_dir_all, temp_dir}
 import std.json.{Json}
 import std.path.{file_name, join}
 import std.process.{Command, Stdio, exit}
@@ -50,7 +50,7 @@ pub fn run() -> never {
         } else if a == "--release" {
             release = true
         } else if a == "--help" or a == "-h" {
-            print(USAGE)
+            println(USAGE)
             exit(SAME)
         } else if a.starts_with("-") {
             wrong("unknown option {a}")
@@ -59,7 +59,7 @@ pub fn run() -> never {
         }
     }
     if files.is_empty() {
-        eprint(USAGE)
+        eprintln(USAGE)
         exit(WRONG_USE)
     }
     let plays = files.len() > 1 and files[1].ends_with(".calx")
@@ -71,6 +71,7 @@ pub fn run() -> never {
     }
     let log = bytes_of(files[0])
     if plays {
+        _ = bytes_of(files[1])
         play(files, log, rest, release, json)
     }
     if files.len() == 2 {
@@ -220,6 +221,9 @@ fn told_by_program(log: List<u8>) -> LinkedMap<String, String> {
 }
 
 fn is_own(key: String) -> bool {
+    if key.starts_with("replay.") {
+        return true
+    }
     for k in OWN {
         if key == k {
             return true
@@ -302,7 +306,7 @@ fn play(files: List<String>, log: List<u8>, rest: List<String>, release: bool, j
         err(e) => no_answer(json, "{e}"),
     }
     let (how, more) = said.split_once("\n") ?? no_answer(json,
-        "{files[1]} didn't play the log: it never called std.replay's `recorded` with a path that ends in {known}")
+        "{files[1]} didn't play the log: it doesn't build, or it never called std.replay's `recorded` with a path that ends in {known}{again(log)}")
     let (event, why) = more.split_once("\n") ?? (more.copy(), String())
     if how == "unreadable" {
         no_answer(json, "{files[0]} couldn't be played: {why}")
@@ -322,6 +326,12 @@ fn play(files: List<String>, log: List<u8>, rest: List<String>, release: bool, j
         println("it differs: {why}")
     }
     exit(DIFFERS)
+}
+
+// How often it has to call it for that, for a log that a later call wrote.
+fn again(log: List<u8>) -> String {
+    let n = about(log, "replay.call") else return String()
+    return ", {(u64.parse(n) ?? 0) + 1} times"
 }
 
 // What the program said of the replay, which is nothing if it didn't play the log.
@@ -385,14 +395,32 @@ fn stopped_by(s: Signal) -> u8 {
     }
 }
 
+// Whether the program would lose its terminal in a group of its own: it may ask for a password there.
+fn has_terminal() -> bool {
+    if os() == "windows" {
+        return false
+    }
+    match open_read("/dev/tty") {
+        ok(_) => return true,
+        err(_) => return false,
+    }
+}
+
 // Runs the program until it ends, or a signal says to stop, and reads what it left in `dir`.
 fn told_in(dir: String, program: own Command) -> String ! Error {
     let result = join(dir.copy(), "result")
-    var child = try program.env("CALX_REPLAY_RESULT", result.copy()).spawn()
+    let ready = program.env("CALX_REPLAY_RESULT", result.copy())
+    // `calx test` starts the test in a process of its own, which a group ends too.
+    let grouped = not has_terminal()
+    var child = try (if grouped { ready.own_group() } else { ready }).spawn()
     while child.wait_timeout(50) == none {
         if pending() {
             // A terminal tells them both. One that wasn't told, or doesn't listen, is ended.
-            if child.wait_timeout(2000) == none {
+            if grouped {
+                child.stop()
+                _ = child.wait_timeout(2000)
+                child.kill_tree()
+            } else if child.wait_timeout(2000) == none {
                 child.kill()
             }
             break
