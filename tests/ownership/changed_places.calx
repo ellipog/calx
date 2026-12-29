@@ -30,6 +30,13 @@ fn numbers(xs: mut List<i32>) -> i32 {
     return 2
 }
 
+fn entries(m: mut Map<String, i32>) -> i32 {
+    for i in 0..200 {
+        m.insert("another key {i}", i)
+    }
+    return 2
+}
+
 fn next(at: mut usize) -> usize {
     let i = at
     at += 1
@@ -67,4 +74,11 @@ fn main() {
         numbers(mut xs)
     }
     println("{index} {xs[1]}")    // out: 2 6
+
+    // A key that's made for the lookup is made once, and dropped once.
+    var m = Map<String, i32>()
+    let n = 1
+    m.insert("a key long enough for the heap {n}", 1)
+    m["a key long enough for the heap {n}"] += entries(mut m)
+    println("{m["a key long enough for the heap 1"]} {m.len()}")    // out: 3 201
 }
