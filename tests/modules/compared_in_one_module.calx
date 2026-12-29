@@ -1,0 +1,52 @@
+// A set and a map compared in one module and filled in others: the C file that compares them calls the
+// key's hash function too, and has to declare it (CLX-995).
+// file: main.calx
+import compares.{same, same_map}
+import fills.{Key, filled, filled_map}
+
+fn main() {
+    println("{same(filled(3), filled(3))} {same(filled(3), filled(4))}")
+    // out: true false
+    println("{same_map(filled_map(3), filled_map(3))} {same_map(filled_map(3), filled_map(4))}")
+    // out: true false
+    let key = Key { on: [true, false], n: 1 }
+    println("{filled(2).contains(key)} {filled_map(2)[key]}")
+    // out: true 1
+}
+
+// file: compares.calx
+module compares
+
+import fills.{Key}
+
+pub fn same(a: Set<Key>, b: Set<Key>) -> bool {
+    return a == b
+}
+
+pub fn same_map(a: Map<Key, i32>, b: Map<Key, i32>) -> bool {
+    return a == b
+}
+
+// file: fills.calx
+module fills
+
+pub struct Key {
+    pub on: [bool; 2],
+    pub n: i32,
+}
+
+pub fn filled(n: i32) -> Set<Key> {
+    var s = Set<Key>()
+    for i in 0..n {
+        s.insert(Key { on: [i % 2 == 1, false], n: i })
+    }
+    return s
+}
+
+pub fn filled_map(n: i32) -> Map<Key, i32> {
+    var m = Map<Key, i32>()
+    for i in 0..n {
+        m.insert(Key { on: [i % 2 == 1, false], n: i }, i)
+    }
+    return m
+}

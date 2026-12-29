@@ -1637,6 +1637,8 @@ private:
                 if (!is_local_glue(t, gk_eq)) continue;
                 local_eqs.push_back(t);
                 if (is_table(t)) all.add_table(t);
+                // The set's or map's own functions, which ask for this too, can be in another file.
+                if (own_table(t) && hash_glue(table_key(t))) all.add_hash(table_key(t));
                 if (t->kind == TypeKind::slot_map) all.add_slots(t);
                 if (!hand(t, prop_equal)) {
                     for (const Type* x : held(t)) {
