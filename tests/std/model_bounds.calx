@@ -1,0 +1,451 @@
+// What a check says when it doesn't get to the end: at the depth it was given, out of states, steps,
+// time or memory, and with few states kept.
+import std.model.{Beside, Limits, Machine, Outcome, Report, explore, reaches, verify, verify_against}
+import std.panic.{isolate}
+import std.thread.{sleep}
+
+extern "C" {
+    fn cx_process_memory() -> u64
+}
+
+// Two threads that each take both locks, the second in the other order, and let go of both.
+struct Locks {
+    held: [bool; 2],
+    has: [u8; 2],
+}
+
+impl Machine for Locks {
+    type Step = usize
+
+    fn steps(self) -> List<usize> {
+        var out = List<usize>()
+        for i in 0usize..2 {
+            if self.has[i] == 2 or (self.has[i] < 2 and not self.held[self.wants(i)]) {
+                out.push(i)
+            }
+        }
+        return out
+    }
+
+    fn take(mut self, step: usize) {
+        if self.has[step] == 2 {
+            self.held = [false, false]
+        } else {
+            self.held[self.wants(step)] = true
+        }
+        self.has[step] += 1
+    }
+
+    fn finished(self) -> bool {
+        return self.has == [3, 3]
+    }
+}
+
+impl Locks {
+    fn wants(self, thread: usize) -> usize {
+        return if self.has[thread] == 0 { thread } else { 1 - thread }
+    }
+}
+
+// Goes up by one, which is tried first, or by ten, and mustn't come to fifty.
+struct Climbs {
+    n: u64,
+}
+
+impl Machine for Climbs {
+    type Step = u64
+
+    fn steps(self) -> List<u64> {
+        return [1, 10]
+    }
+
+    fn take(mut self, step: u64) {
+        self.n += step
+        assert(self.n < 50, "fifty")
+    }
+}
+
+// Counts for ever, or to `end`, where it stops. From one on, something is owed.
+struct Up {
+    n: u64,
+    end: u64?,
+}
+
+impl Machine for Up {
+    type Step = u64
+
+    fn steps(self) -> List<u64> {
+        return if some(self.n) == self.end { [] } else { [1] }
+    }
+
+    fn take(mut self, step: u64) {
+        self.n += step
+    }
+
+    fn finished(self) -> bool {
+        return true
+    }
+
+    fn owes(self) -> bool {
+        return self.n > 0
+    }
+}
+
+struct Round {
+    n: u64,
+}
+
+impl Machine for Round {
+    type Step = u64
+
+    fn steps(self) -> List<u64> {
+        return [1]
+    }
+
+    fn take(mut self, step: u64) {
+        self.n = (self.n + step) % 4
+    }
+}
+
+// It goes from 0 to `at`. 3 steps on without a mistake, or 1 and then one that is.
+struct Fork {
+    at: u32,
+}
+
+impl Machine for Fork {
+    type Step = u32
+
+    fn steps(self) -> List<u32> {
+        return match self.at {
+            0 => [1, 2],
+            1 => [3],
+            _ => [],
+        }
+    }
+
+    fn take(mut self, step: u32) {
+        self.at = step
+        assert(step != 3, "three")
+    }
+}
+
+// The goal is past a state that stops with something owed.
+struct Stops {
+    n: u32,
+}
+
+impl Machine for Stops {
+    type Step = u32
+
+    fn steps(self) -> List<u32> {
+        return match self.n {
+            0 => [1, 2],
+            2 => [3],
+            _ => [],
+        }
+    }
+
+    fn take(mut self, step: u32) {
+        self.n = step
+    }
+
+    fn finished(self) -> bool {
+        return true
+    }
+
+    fn owes(self) -> bool {
+        return self.n == 1
+    }
+}
+
+// Two counters without end, each with as much beside them as makes a state large.
+struct Grid {
+    x: u32,
+    y: u32,
+    wrong: bool,
+    load: List<u64>,
+}
+
+fn grid(wrong: bool, load: usize) -> Grid {
+    return Grid { x: 0, y: 0, wrong: wrong, load: [7; load] }
+}
+
+impl Machine for Grid {
+    type Step = str
+
+    fn steps(self) -> List<str> {
+        return ["x", "y"]
+    }
+
+    fn take(mut self, step: str) {
+        if step == "x" {
+            self.x += 1
+        } else {
+            self.y += 1
+        }
+        assert(not self.wrong or self.x != 5 or self.y != 3, "five and three")
+    }
+}
+
+// 0 to 3 a step at a time or at once, and a mistake after 3.
+struct Shorter {
+    at: u32,
+}
+
+impl Machine for Shorter {
+    type Step = u32
+
+    fn steps(self) -> List<u32> {
+        return match self.at {
+            0 => [1, 3],
+            1 => [2],
+            2 => [3],
+            _ => [4],
+        }
+    }
+
+    fn take(mut self, step: u32) {
+        self.at = step
+        assert(step != 4, "four")
+    }
+}
+
+struct Slow {
+    n: u64,
+}
+
+impl Machine for Slow {
+    type Step = u64
+
+    fn steps(self) -> List<u64> {
+        return [1]
+    }
+
+    fn take(mut self, step: u64) {
+        unsafe { sleep(2000000) }
+        self.n += step
+    }
+}
+
+struct Climb {
+    n: u64,
+    // How long the real one takes for a step.
+    pause: u64,
+}
+
+impl Machine for Climb {
+    type Step = u64
+
+    fn steps(self) -> List<u64> {
+        return if self.n < 60 { [1, 2] } else { [] }
+    }
+
+    fn take(mut self, step: u64) {
+        self.n += step
+    }
+
+    fn finished(self) -> bool {
+        return true
+    }
+}
+
+// Its rule breaks at 3, with the text that a found state has inside std.model.
+struct Loud {
+    n: i32,
+}
+
+impl Machine for Loud {
+    type Step = i32
+
+    fn steps(self) -> List<i32> {
+        return if self.n < 9 { [1] } else { [] }
+    }
+
+    fn take(mut self, step: i32) {
+        self.n += step
+    }
+
+    fn holds(self) {
+        if self.n == 3 {
+            panic("reached")
+        }
+    }
+
+    fn finished(self) -> bool {
+        return true
+    }
+}
+
+struct RealClimb {
+    n: u64,
+    pause: u64,
+}
+
+impl Beside<Climb> for RealClimb {
+    fn start(s: Climb) -> RealClimb {
+        return RealClimb { n: s.n, pause: s.pause }
+    }
+
+    fn take(mut self, step: u64) {
+        unsafe { sleep(self.pause) }
+        self.n += step
+    }
+
+    fn agrees(self, s: Climb) {
+        assert(self.n == s.n)
+    }
+}
+
+// What came of it, without the place in the file.
+fn what(r: Report) -> String {
+    return match r.outcome {
+        Failed { why, .. } => "Failed: {why}",
+        _ => "{r.outcome}",
+    }
+}
+
+fn say(name: String, r: Report) {
+    println("{name}: {what(r)}, {r.states} states, {r.steps} steps, {r.path}{if r.unsettled { ", unsettled" } else { "" }}{if r.beyond { ", more beyond" } else { "" }}")
+}
+
+fn fails<F: Fn()>(f: F) {
+    match isolate(f) {
+        ok => println("it passed"),
+        err(e) => println("{e.message}"),
+    }
+}
+
+fn main() {
+    // What's wrong with a state right at the bound is found, and what's a step further isn't.
+    let locks = Locks { held: [false, false], has: [0, 0] }
+    for depth in 1usize..4 {
+        say("within {depth}", explore(locks, Limits { depth: some(depth) }))
+    }
+    // The nearest thing wrong is what's shown, though the other one is come to first.
+    say(String("nearest"), explore(Fork { at: 0 }))
+    // With nothing beyond the bound, that's all there is.
+    for depth in 2usize..5 {
+        say("round {depth}", explore(Round { n: 0 }, Limits { depth: some(depth) }))
+    }
+    // What's owed at the bound may come after it. If it stops there, or was owed for too long, it's
+    // known that it doesn't.
+    say(String("on the way"), explore(Up { n: 0, end: none }, Limits { depth: some(3) }))
+    say(String("stopped"), explore(Up { n: 0, end: some(3) }, Limits { depth: some(3) }))
+    say(String("in 3"), explore(Up { n: 0, end: none }, Limits { depth: some(3), within: some(3) }))
+    say(String("in 2"), explore(Up { n: 0, end: none }, Limits { depth: some(3), within: some(2) }))
+    verify(Up { n: 0, end: none }, Limits { depth: some(4) })
+    fails(|| verify(Up { n: 0, end: none }, Limits { depth: some(4), within: some(2) }))
+    // Whether something can be reached has nothing to do with what's owed.
+    println("{reaches(Stops { n: 0 }, |s| s.n == 3)} {reaches(Stops { n: 0 }, |s| s.n == 4)}")
+    // But nothing is known to be reached past a broken rule, whatever that says.
+    let keeps: List<usize?> = [none, some(10)]
+    for keep in keeps {
+        for n in [2, 3, 100] {
+            println(match isolate(|| reaches(Loud { n: 0 }, |s| s.n == n, Limits { keep: keep })) {
+                ok(found) => "{n}: {found}",
+                err(e) => "{n}: a rule breaks: {e.message.starts_with("no such state was found before one that breaks a rule: reached, at ")}",
+            })
+        }
+    }
+
+    // Out of states, with none let go. With few kept there's an answer, and it's the same mistake.
+    say(String("grid"), explore(grid(false, 0), Limits { depth: some(40), states: 200 }))
+    say(String("frugal grid"), explore(grid(false, 0), Limits { depth: some(40), states: 200, keep: some(200) }))
+    say(String("wrong grid"), explore(grid(true, 0), Limits { depth: some(12) }))
+    for keep in [0usize, 20, 200] {
+        let r = explore(grid(true, 0), Limits { depth: some(12), keep: some(keep) })
+        println("keeping {keep}: {what(r)}, {r.path.len()} steps")
+    }
+    // A state come to at the bound first, and then by a shorter way, is looked at again.
+    say(String("shorter"), explore(Shorter { at: 0 }, Limits { depth: some(3), keep: some(100) }))
+    // The first way to a failure is a long one. Out of steps before it has looked for a shorter one,
+    // it's still a failure, which doesn't say it has the fewest.
+    for steps in [55usize, 100000] {
+        let r = explore(Climbs { n: 0 }, Limits { keep: some(100), steps: steps })
+        println("climbs: {what(r)}, {r.path.len()} steps, the fewest: {r.fewest}")
+    }
+    // With nothing kept, it still doesn't go round for ever.
+    say(String("frugal round"), explore(Round { n: 0 }, Limits { keep: some(0) }))
+    verify(Round { n: 0 }, Limits { keep: some(0) })
+    verify(Round { n: 0 }, Limits { keep: some(10), depth: some(2) })
+    verify(Up { n: 0, end: none }, Limits { keep: some(10), depth: some(2) })
+    fails(|| verify(Up { n: 0, end: none }, Limits { keep: some(10), depth: some(5), within: some(2) }))
+    fails(|| verify(Up { n: 0, end: none }, Limits { keep: some(10), comes: true }))
+
+    // The same with a limit on memory that all the states, of 200 KB, don't fit in.
+    let room = unsafe { cx_process_memory() } + 40000000
+    let few = explore(grid(false, 25000), Limits { depth: some(24), memory: room, keep: some(50) })
+    let all = explore(grid(false, 25000), Limits { depth: some(24), memory: room })
+    println("all of them: {all.outcome == Outcome.Inconclusive("memory: {room}")}, with few kept: {few.outcome} after {few.states} looks at a state")
+    // It stops when there's no room, having looked at some, and not much later.
+    let now = unsafe { cx_process_memory() }
+    let big = explore(grid(false, 5000), Limits { memory: now + 10000000 })
+    let over = unsafe { cx_process_memory() }.saturating_sub(now)
+    assert(big.outcome == Outcome.Inconclusive("memory: {now + 10000000}") and big.states > 1, "{big}")
+    assert(over < 20000000, "it took {over} bytes more")
+
+    // Each step takes two milliseconds at least, so there can't be more than fifty in time.
+    let slow = explore(Slow { n: 0 }, Limits { milliseconds: 100 })
+    assert(slow.outcome == Outcome.Inconclusive("milliseconds: 100") and slow.steps <= 51, "{slow}")
+    let frugal = explore(Slow { n: 0 }, Limits { milliseconds: 100, keep: some(10) })
+    assert(frugal.outcome == Outcome.Inconclusive("milliseconds: 100") and frugal.steps <= 51, "{frugal}")
+    fails(|| verify_against<Climb, RealClimb>(Climb { n: 0, pause: 0 }, Limits { steps: 200 }))
+    // One step in the real code takes longer than there is, so it's the only one.
+    fails(|| verify_against<Climb, RealClimb>(Climb { n: 0, pause: 2200000000 }, Limits { milliseconds: 2000 }))
+    // out: within 1: Bounded(1), 3 states, 2 steps, [], more beyond
+    // out: within 2: Failed: nothing more can happen, and `finished` doesn't say it may stop, 6 states, 6 steps, [0, 1]
+    // out: within 3: Failed: nothing more can happen, and `finished` doesn't say it may stop, 7 states, 7 steps, [0, 1]
+    // out: nearest: Failed: nothing more can happen, and `finished` doesn't say it may stop, 3 states, 3 steps, [1]
+    // out: round 2: Bounded(2), 3 states, 2 steps, [], more beyond
+    // out: round 3: Verified, 4 states, 4 steps, []
+    // out: round 4: Verified, 4 states, 4 steps, []
+    // out: on the way: Bounded(3), 4 states, 3 steps, [], unsettled, more beyond
+    // out: stopped: Owed(it stops with something still owed), 4 states, 3 steps, [0, 0, 0]
+    // out: in 3: Bounded(3), 4 states, 3 steps, [], unsettled, more beyond
+    // out: in 2: Owed(what's owed can take 3 steps or more to come, more than 2), 4 states, 3 steps, [0, 0, 0], unsettled, more beyond
+    // out: note: holds up to 4 steps (5 states), though not whether what's owed there comes; there are more beyond, which weren't looked at
+    // out: the machine breaks no rule in any state up to 4 steps from the start, but these steps leave something owed:
+    // out:     start: Up { n: 0, end: none }
+    // out:     1. 1: Up { n: 1, end: none }
+    // out:     2. 1: Up { n: 2, end: none }
+    // out:     3. 1: Up { n: 3, end: none }
+    // out:     4. 1: Up { n: 4, end: none }
+    // out:   what's owed can take 4 steps or more to come, more than 2
+    // out: something owed may never come
+    // out: true false
+    // out: 2: true
+    // out: 3: a rule breaks: true
+    // out: 100: a rule breaks: true
+    // out: 2: true
+    // out: 3: a rule breaks: true
+    // out: 100: a rule breaks: true
+    // out: grid: Inconclusive(states: 200), 200 states, 362 steps, []
+    // out: frugal grid: Bounded(40), 861 states, 1640 steps, [], more beyond
+    // out: wrong grid: Failed: assertion failed: five and three, 39 states, 62 steps, [0, 0, 0, 0, 0, 1, 1, 1]
+    // out: keeping 0: Failed: assertion failed: five and three, 8 steps
+    // out: keeping 20: Failed: assertion failed: five and three, 8 steps
+    // out: keeping 200: Failed: assertion failed: five and three, 8 steps
+    // out: shorter: Failed: assertion failed: four, 5 states, 5 steps, [1, 0], more beyond
+    // out: climbs: Failed: assertion failed: fifty, 45 steps, the fewest: false
+    // out: climbs: Failed: assertion failed: fifty, 5 steps, the fewest: true
+    // out: frugal round: Verified, 4 states, 4 steps, []
+    // out: note: verified: all states, in 4 looks at a state, 4 steps between them, 3 deep
+    // out: note: holds up to 2 steps (3 looks at a state); there may be more beyond, which weren't looked at
+    // out: note: holds up to 2 steps (3 looks at a state), though not whether what's owed there comes; there may be more beyond, which weren't looked at
+    // out: the machine leaves something owed after these steps, none of which breaks a rule:
+    // out:     start: Up { n: 0, end: none }
+    // out:     1. 1: Up { n: 1, end: none }
+    // out:     2. 1: Up { n: 2, end: none }
+    // out:     3. 1: Up { n: 3, end: none }
+    // out:   what's owed can take 3 steps or more to come, more than 2
+    // out: something owed may never come
+    // out: the machine can't be checked: whether what's owed comes in the end can't be told from the few states that `keep` leaves, so leave out `keep` or `comes`
+    // out: the machine can't be checked
+    // out: all of them: true, with few kept: Bounded(24) after 325 looks at a state
+    // out: note: verified: all 62 states, 120 steps between them, 31 deep
+    // out: the machine has no answer: it ran out of steps: 200, after 36 ways through the real code
+    // out: the check ran out of what it was allowed
+    // out: note: verified: all 62 states, 120 steps between them, 31 deep
+    // out: the machine has no answer: it ran out of milliseconds: 2000, after 1 way through the real code
+    // out: the check ran out of what it was allowed
+}

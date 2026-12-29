@@ -1,0 +1,117 @@
+// What a machine says of itself: several states to start from, one that's wrong before any step,
+// and what a step needs and what it has to have done.
+import std.model.{Limits, Machine, Report, explore, explore_from, verify, verify_from}
+import std.panic.{isolate}
+
+// Which mistake the tank has.
+enum Wrong {
+    Nothing,
+    // It can be drained while it's empty.
+    Offers,
+    // Filling it adds two now and then.
+    Spills,
+}
+
+// A tank of up to three.
+struct Tank {
+    level: i32,
+    wrong: Wrong,
+}
+
+enum Move {
+    Fill,
+    Drain,
+}
+
+impl Machine for Tank {
+    type Step = Move
+
+    fn steps(self) -> List<Move> {
+        var out = List<Move>()
+        if self.level < 3 {
+            out.push(Move.Fill)
+        }
+        if self.level > 0 or self.wrong == Wrong.Offers {
+            out.push(Move.Drain)
+        }
+        return out
+    }
+
+    fn take(mut self, step: Move) {
+        self.level += if step == Move.Drain { -1 } else if self.wrong == Wrong.Spills and self.level == 1 { 2 } else { 1 }
+    }
+
+    fn holds(self) {
+        assert(self.level <= 3, "it holds {self.level}")
+    }
+
+    fn requires(self, step: Move) {
+        assert(step != Move.Drain or self.level > 0, "there's nothing to drain")
+    }
+
+    fn ensures(self, was: Tank, step: Move) {
+        let more = if step == Move.Fill { 1 } else { -1 }
+        assert(self.level == was.level + more, "{step} went from {was.level} to {self.level}")
+    }
+}
+
+fn tank(level: i32, wrong: Wrong = Wrong.Nothing) -> Tank {
+    return Tank { level: level, wrong: wrong }
+}
+
+fn tanks(levels: List<i32>) -> List<Tank> {
+    return levels.map(|n| tank(n))
+}
+
+// What came of it, without the place in the file.
+fn what(r: Report) -> String {
+    return match r.outcome {
+        Failed { why, .. } => "Failed: {why}",
+        _ => "{r.outcome}",
+    }
+}
+
+fn main() {
+    verify(tank(0))
+    // What a step needs is asked before it's taken, and what it did after.
+    for wrong in [Wrong.Offers, Wrong.Spills] {
+        let r = explore(tank(0, wrong))
+        println("{what(r)} by {r.path}")
+    }
+    // The state to start from can be wrong itself.
+    let r4 = explore(tank(4))
+    println("{what(r4)} by {r4.path}")
+
+    // From several states, those that can be reached from any. They're counted once.
+    let r = explore_from(tanks([0, 2]))
+    println("{what(r)}, {r.states} states, {r.steps} steps, {r.depth} deep")
+    let one = explore(tank(2))
+    println("{what(one)}, {one.states} states, {one.steps} steps, {one.depth} deep")
+    // Only the second is wrong, as it is or a step on, and that's the one that's given.
+    let bad = explore_from(tanks([0, 5]))
+    println("{what(bad)} from {bad.start} by {bad.path}")
+    var third = tanks([0, 3])
+    third.push(tank(1, Wrong.Spills))
+    let keeps: [usize?; 2] = [none, some(2)]
+    for keep in keeps {
+        let few = explore_from(third, Limits { keep: keep })
+        println("{what(few)} from {few.start} by {few.path}")
+    }
+    verify_from(tanks([0, 2]), Limits { depth: some(0) })
+    match isolate(|| verify_from(List<Tank>())) {
+        ok => println("it passed"),
+        err(e) => println("{e.message}"),
+    }
+    // out: note: verified: all 4 states, 6 steps between them, 3 deep
+    // out: Failed: assertion failed: there's nothing to drain by [1]
+    // out: Failed: assertion failed: Fill went from 1 to 3 by [0, 0]
+    // out: Failed: assertion failed: it holds 4 by []
+    // out: Verified, 4 states, 6 steps, 1 deep
+    // out: Verified, 4 states, 6 steps, 2 deep
+    // out: Failed: assertion failed: it holds 5 from 1 by []
+    // out: Failed: assertion failed: Fill went from 1 to 3 from 2 by [0]
+    // out: Failed: assertion failed: Fill went from 1 to 3 from 2 by [0]
+    // out: note: holds up to 0 steps (2 states); there are more beyond, which weren't looked at
+    // out: the machine can't be checked: there's no state to start from
+    // out: the machine can't be checked
+}

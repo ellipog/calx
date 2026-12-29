@@ -1,0 +1,96 @@
+// `--replay` with the steps to a state that std.model found something wrong with, though each step to it
+// went well: it fails again, as `verify` did (CLX-996).
+// mode: once
+import std.env.{variable}
+import std.fs.{remove_dir_all, temp_dir, write_text}
+import std.process.{Command}
+
+fn calx(dir: String, args: List<String>) -> String {
+    let exe = variable("CALX") ?? String("calx")
+    return Command.new(exe).args(args).dir(dir).output()!.text()
+}
+
+fn main() {
+    let dir = temp_dir()!
+    write_text("{dir}/m.calx", #"
+        import std.model.{Machine, verify}
+
+        enum Kind {
+            Alike,
+            Finished,
+            Owes,
+            Steps,
+            Stuck,
+        }
+
+        struct M {
+            n: i32,
+            kind: Kind,
+        }
+
+        impl Machine for M {
+            type Step = i32
+
+            fn steps(self) -> List<i32> {
+                assert(self.n != 2 or self.kind != Kind.Steps, "steps")
+                return if self.n < 5 { [1] } else { [] }
+            }
+
+            fn take(mut self, step: i32) {
+                self.n += step
+            }
+
+            fn finished(self) -> bool {
+                assert(self.n != 2 or self.kind != Kind.Finished, "finished")
+                return self.kind != Kind.Stuck
+            }
+
+            fn owes(self) -> bool {
+                assert(self.n != 2 or self.kind != Kind.Owes, "owes")
+                return false
+            }
+
+            fn canonical(self) -> M {
+                return if self.kind == Kind.Alike and self.n == 2 { M { n: 4, kind: self.kind } } else { self }
+            }
+        }
+
+        @test
+        fn alike() {
+            verify(M { n: 0, kind: Kind.Alike })
+        }
+
+        @test
+        fn finished() {
+            verify(M { n: 0, kind: Kind.Finished })
+        }
+
+        @test
+        fn owes() {
+            verify(M { n: 0, kind: Kind.Owes })
+        }
+
+        @test
+        fn steps() {
+            verify(M { n: 0, kind: Kind.Steps })
+        }
+
+        @test
+        fn stuck() {
+            verify(M { n: 0, kind: Kind.Stuck })
+        }
+        "#)!
+    for name in ["alike", "finished", "owes", "steps", "stuck"] {
+        let first = calx(dir, ["test", "m.calx", String(name)])
+        let from = first.find("--replay ") ?? panic("{name}: {first}")
+        let token = first[from + 9..].lines()[0].copy()
+        let again = calx(dir, ["test", "m.calx", String(name), "--replay", token])
+        println("{name}: {again.contains("{name} fails again with the steps it was given:")} {again.contains("0 passed, 1 failed")}")
+    }
+    remove_dir_all(dir)!
+    // out: alike: true true
+    // out: finished: true true
+    // out: owes: true true
+    // out: steps: true true
+    // out: stuck: true true
+}
