@@ -1,0 +1,108 @@
+// How std.check takes steps: a step that can't be taken is never chosen, `holds` runs at the start and
+// after each, runs are as long as was asked, and no two are alike. What it says when a step goes wrong
+// is in tests/basics/test_properties_steps.calx.
+import std.check.{Source, Steps, check_steps, same}
+import std.memory.{Global}
+
+enum Op {
+    Push(i32),
+    Pop,
+}
+
+impl Display for Op {
+    fn show(self) {
+        match self {
+            Push(n) => print("Push({n})"),
+            Pop => print("Pop"),
+        }
+    }
+}
+
+// What happened in all runs, whether a step was taken since `holds` last ran, and the first steps of
+// each run.
+struct Tally {
+    runs: i32 = 0,
+    pushes: i32 = 0,
+    pops: i32 = 0,
+    pops_of_nothing: i32 = 0,
+    unseen: i32 = 0,
+    seen: bool = false,
+    longest: i32 = 0,
+    starts: Set<String> = Set<String>(),
+}
+
+fn tally() -> Tally {
+    return unsafe { Global<Tally>.take() } ?? Tally()
+}
+
+fn keep(t: own Tally) {
+    unsafe { Global<Tally>.put(t) }
+}
+
+struct Machine {
+    real: List<i32>,
+    plain: List<i32>,
+    steps: String = "",
+    taken: i32 = 0,
+}
+
+impl Steps for Machine {
+    type Step = Op
+
+    fn start(s: mut Source) -> Machine {
+        var t = tally()
+        t.runs += 1
+        t.seen = false
+        keep(t)
+        let first = i32.wrap(s.int(0, 9))
+        return Machine { real: [first], plain: [first] }
+    }
+
+    fn choose(self, s: mut Source) -> Op {
+        return if self.plain.is_empty() or s.bool() { Op.Push(i32.wrap(s.int(0, 99))) } else { Op.Pop }
+    }
+
+    fn take(mut self, step: Op) {
+        var t = tally()
+        if not t.seen {
+            t.unseen += 1
+        }
+        t.seen = false
+        self.taken += 1
+        t.longest = t.longest.max(self.taken)
+        self.steps = "{self.steps} {step}"
+        if self.taken == 4 {
+            t.starts.insert(self.steps.copy())
+        }
+        match step {
+            Push(x) => {
+                t.pushes += 1
+                self.real.push(x)
+                self.plain.push(x)
+            },
+            Pop => {
+                t.pops += 1
+                if self.plain.is_empty() {
+                    t.pops_of_nothing += 1
+                }
+                same(self.real.remove(0), self.plain.remove(0))
+            },
+        }
+        keep(t)
+    }
+
+    fn holds(self) {
+        var t = tally()
+        t.seen = true
+        keep(t)
+        same(self.real.len(), self.plain.len())
+    }
+}
+
+fn main() {
+    check_steps<Machine>(steps: 30, runs: 400)
+    let t = tally()
+    println("{t.runs} runs, the longest {t.longest}")    // out: 400 runs, the longest 30
+    println("{t.pops_of_nothing} pops of nothing, {t.unseen} steps without a look before")    // out: 0 pops of nothing, 0 steps without a look before
+    println("{t.pushes > 1000} {t.pops > 1000} {t.starts.len() > 200} {t.seen}")    // out: true true true true
+}

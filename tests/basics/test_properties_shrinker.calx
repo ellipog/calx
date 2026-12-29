@@ -1,0 +1,169 @@
+// A shrinker of one's own: `check_smaller` goes on from where simpler choices end, with the simpler
+// values it's given, each of them as right as the first. What it comes to is kept and run again like any
+// other input.
+// mode: once
+import std.env.{variable}
+import std.fs.{read_text, remove_dir_all, temp_dir, write_text}
+import std.process.{Command}
+
+// What `calx` printed in `dir`, without the time and the stack traces, and how it ended.
+fn calx(dir: String, args: List<String>) -> String {
+    let exe = variable("CALX") ?? String("calx")
+    match Command.new(exe).args(args).dir(dir).output() {
+        ok(o) => {
+            var lines = List<String>()
+            for line in o.text().lines() {
+                let cut = if line.ends_with(" s)") { line.find(" (") ?? line.len() } else { line.len() }
+                if not line.starts_with("    \tat ") {
+                    lines.push(line[..cut].copy())
+                }
+            }
+            lines.extend(o.error_text().lines())
+            lines.push("[{o.status}]")
+            return lines.join("\n")
+        },
+        err(e) => return "{e}",
+    }
+}
+
+// The same with long lines cut short.
+fn cut_short(text: String) -> String {
+    return text.lines().map(|l| if l.len() > 150 { "{l[..100]}..." } else { l.copy() }).join("\n")
+}
+
+fn main() {
+    let dir = temp_dir()!
+    let file = "{dir}/p.calx"
+    let text = #"
+        import std.check.{Source, check, check_smaller}
+
+        // A whole request, which starts with its name and ends with a blank line. The generator has a few
+        // it was given, so no choice of its own makes one with fewer lines.
+        const SAMPLES: [str; 3] = [
+            "GET\nHost: a\nAccept: b\n\n",
+            "PUT\nHost: a\nLength: 3\nExpect: c\nVia: d\n\n",
+            "PUT\nVia: e\nLength: 5\nHost: a\nVia: d\nAccept: b\n\n"
+        ]
+
+        struct Request {
+            lines: List<String>,
+        }
+
+        impl Display for Request {
+            fn show(self) {
+                print("{self.lines.join("|")}")
+            }
+        }
+
+        fn request(s: mut Source) -> Request {
+            return Request { lines: SAMPLES[s.index(0, SAMPLES.len() - 1)].lines() }
+        }
+
+        // The same without one of its lines, but for the first and the last.
+        fn fewer(r: Request) -> List<Request> {
+            var out = List<Request>()
+            for i in 1..r.lines.len().max(2) - 1 {
+                var lines = r.lines.copy()
+                _ = lines.remove(i)
+                out.push(Request { lines: lines })
+            }
+            return out
+        }
+
+        fn parse(r: Request) {
+            let last = r.lines.len() - 1
+            assert(r.lines[last].is_empty() and not r.lines[0].contains(":"), "that's no request")
+            let vias = r.lines.filter(|l| l.starts_with("Via"))
+            assert(not r.lines.contains("Length: 5") or vias.is_empty(), "too many")
+        }
+
+        @test
+        fn requests() {
+            check_smaller(request, fewer, parse)
+        }
+
+        // The same with no shrinker.
+        @test
+        fn plain_requests() {
+            check(request, parse)
+        }
+
+        fn number(s: mut Source) -> i64 {
+            return s.int(0, 9)
+        }
+
+        // Goes round without end, which is stopped.
+        fn round(n: i64) -> List<i64> {
+            return [(n + 1) % 10]
+        }
+
+        @test
+        fn round_and_round() {
+            check_smaller(number, round, |n| assert(n < 0, "not under 0"))
+        }
+        "#
+    write_text(file, text)!
+    println(calx(dir, ["test", "p.calx", "requests", "--save"]))
+    // out: FAIL  requests: exit status 101
+    // out:     requests fails after 1 input that held:
+    // out:         PUT|Length: 5|Via: d|
+    // out:       assertion failed: too many, at p.calx:40:5
+    // out:       it was first PUT|Via: e|Length: 5|Host: a|Via: d|Accept: b|
+    // out:       made smaller 3 times in 43 tries, seed 11939735157376449624
+    // out:       to run it again: calx test p.calx requests --replay 1-1ay6359o8a0w2-2.1.2.3.0
+    // out:       saved in p.cases
+    // out:     panic at p.calx:45:5: the property doesn't hold
+    // out: FAIL  plain_requests: exit status 101
+    // out:     plain_requests fails after 1 input that held:
+    // out:         PUT|Via: e|Length: 5|Host: a|Via: d|Accept: b|
+    // out:       assertion failed: too many, at p.calx:40:5
+    // out:       made smaller 0 times in 31 tries, seed 1520929408426942289
+    // out:       to run it again: calx test p.calx plain_requests --replay 1-t3tryvq4os27-2
+    // out:       saved in p.cases
+    // out:     panic at p.calx:51:5: the property doesn't hold
+    // out: 0 passed, 2 failed
+    // out: [exited with status 1]
+    print(read_text("{dir}/p.cases")!!)
+    // out: # Inputs that failed once, which `calx test` tries first. `calx test --save` adds them.
+    // out: requests 1-1ay6359o8a0w2-2.1.2.3.0 3udnxaavbzo85:2,1,2,3,0  # PUT|Length: 5|Via: d|
+    // out: plain_requests 1-t3tryvq4os27-2 1nr27ovapty1r:2  # PUT|Via: e|Length: 5|Host: a|Via: d|Accept: b|
+    println(calx(dir, ["test", "p.calx", "requests"]))
+    // out: FAIL  requests: exit status 101
+    // out:     requests fails again with an input saved in p.cases:
+    // out:         PUT|Length: 5|Via: d|
+    // out:       assertion failed: too many, at p.calx:40:5
+    // out:     panic at p.calx:45:5: the property doesn't hold
+    // out: FAIL  plain_requests: exit status 101
+    // out:     plain_requests fails again with an input saved in p.cases:
+    // out:         PUT|Via: e|Length: 5|Host: a|Via: d|Accept: b|
+    // out:       assertion failed: too many, at p.calx:40:5
+    // out:     panic at p.calx:51:5: the property doesn't hold
+    // out: 0 passed, 2 failed
+    // out: [exited with status 1]
+    println(calx(dir, ["test", "p.calx", "requests", "--replay", "1-1ay6359o8a0w2-2.1.2.3.0"]))
+    // out: FAIL  requests: exit status 101
+    // out:     requests fails with the input it was given:
+    // out:         PUT|Length: 5|Via: d|
+    // out:       assertion failed: too many, at p.calx:40:5
+    // out:     panic at p.calx:45:5: the property doesn't hold
+    // out: 0 passed, 1 failed
+    // out: [exited with status 1]
+    println(cut_short(calx(dir, ["test", "p.calx", "round_and_round"])))
+    // out: FAIL  round_and_round: exit status 101
+    // out:     round_and_round fails after 0 inputs that held:
+    // out:         0
+    // out:       assertion failed: not under 0, at p.calx:65:38
+    // out:       made smaller 1000 times in 1003 tries, seed 15643034748047410059
+    // out:       to run it again: calx test p.calx round_and_round --replay 1-2egst7uoybpyx-0.1.1.1.1.1.1.1.1.1...
+    // out:     panic at p.calx:65:5: the property doesn't hold
+    // out: 0 passed, 1 failed
+    // out: [exited with status 1]
+    // Put right, it holds for the one that was kept, which is no other than it was.
+    write_text(file, text.replace("vias.is_empty()", "vias.len() < 9"))!
+    println(calx(dir, ["test", "p.calx", "requests"]))
+    // out: ok    requests
+    // out: ok    plain_requests
+    // out: 2 passed, 0 failed
+    // out: [exited with status 0]
+    remove_dir_all(dir)!
+}

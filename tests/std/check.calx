@@ -1,6 +1,7 @@
 // std.check: the values a `Source` gives stay in the ranges asked for, follow from the seed, and
 // come back the same from the choices written down, whatever they are.
-import std.check.{Source, any, check, check_any, same}
+import std.check.{Source, any, check, check_any, find, same}
+import std.check.cases.{text_hash}
 
 fn values(s: mut Source) -> List<i64> {
     var out: List<i64> = [s.int(-5, 9), s.int(100, 200), s.int(-200, -100), s.int(i64.MIN, i64.MAX), s.int(7, 7)]
@@ -42,6 +43,21 @@ fn in_range(s: mut Source) {
     assert(b == "one" or b == "two")
 }
 
+// How many inputs four seeds have that none of the others does.
+fn others_of(inputs: usize) -> String {
+    unsafe {
+        let seen = Box(Set<u64>()).into_ptr()
+        for seed in 1u64..=4 {
+            _ = find(values, |v| {
+                var all = seen.to_box()
+                all.value.insert(text_hash("{v}"))
+                _ = all.into_ptr()
+            }, inputs: inputs, seed: seed)
+        }
+        return "{seen.to_box().value.len()} of {4 * inputs} are new"
+    }
+}
+
 fn main() {
     // The plainest values, which is what no choices at all make.
     var plain = Source.from_choices([])
@@ -77,6 +93,9 @@ fn main() {
         same(again.choices(), a.choices())
         in_range(mut a)
     }
+
+    // Seeds next to each other have inputs of their own, but for the plainest, which each starts with.
+    println("{others_of(300)}")    // out: 1197 of 1200 are new
 
     // Any choices at all make values in range, which is what making an input smaller relies on.
     check(choices, |c| {

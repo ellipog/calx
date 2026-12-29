@@ -2,7 +2,7 @@
 // references: whole numbers and Java's operations on them, sorting, floats as text, JSON, bytes as
 // text, compression, and a parallel loop beside an ordinary one.
 import std.bytes.{base32, base64, base64_url, from_base32, from_base64, from_base64_url, from_hex, hex}
-import std.check.{Arbitrary, Source, any, check, check_any, same}
+import std.check.{Arbitrary, Source, any, check, check_any, find, same}
 import std.json.{Json, parse, pretty}
 import std.lz4
 import std.zlib
@@ -52,6 +52,47 @@ fn tree(s: mut Source) -> Json {
 
 fn member(s: mut Source) -> (String, Json) {
     return (s.text(0, 8), tree(mut s))
+}
+
+fn in_a_set(xs: List<i32>) -> SortedSet<i32> {
+    var out = SortedSet<i32>()
+    for x in xs {
+        out.insert(x)
+    }
+    return out
+}
+
+fn quoted_as_is(s: String) -> Json? {
+    return match parse("\"{s}\"") {
+        ok(j) => some(j),
+        err(_) => none,
+    }
+}
+
+// How long each run is, as one byte, and the byte.
+fn packed(b: List<u8>) -> List<u8> {
+    var out = List<u8>()
+    var i: usize = 0
+    while i < b.len() {
+        var n: usize = 1
+        while i + n < b.len() and b[i + n] == b[i] {
+            n += 1
+        }
+        out.push(u8.wrap(n))
+        out.push(b[i])
+        i += n
+    }
+    return out
+}
+
+fn unpacked(b: List<u8>) -> List<u8> {
+    var out = List<u8>()
+    for i in 0..b.len() / 2 {
+        for _ in 0..b[i * 2] {
+            out.push(b[i * 2 + 1])
+        }
+    }
+    return out
 }
 
 fn main() {
@@ -152,4 +193,13 @@ fn main() {
         same(out, xs.map(|x| x * 31 + 7))
     })
     println("done")    // out: done
+
+    // The same inputs find a sum that's too small, a sort that loses what's there twice, a number written
+    // with too few digits, a text written as JSON as it is, and runs that are longer than a byte says.
+    println("{find(two<i32>, |p| same(i64(p.0 + p.1), i64(p.0) + i64(p.1)))!}")    // out: (1, 2147483647)
+    println("{find(any<List<i32>>, |xs| same(in_a_set(xs).len(), xs.len()))!}")    // out: [0, 0]
+    println("{find(any<f64>, |x| assert(x.is_nan() or f64.parse("{x:.6}") == some(x)))!}")    // out: 0.3333333333333333
+    println("{find(any<String>, |s| assert(quoted_as_is(s) == some(Json.Str(s.copy()))))!.written()}")    // out: "\u{0}"
+    let runs = find(packable, |b| same(unpacked(packed(b)), b))!
+    println("{runs.len()} {runs[0]}")    // out: 256 0
 }

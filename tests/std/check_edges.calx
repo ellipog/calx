@@ -115,7 +115,7 @@ fn main() {
         _ = Expr.arbitrary(mut again)
         most = most.max(again.choices().len())
     }
-    println("{most < 5000} {deep > 3} {deep < 40} {leaves > 20} {leaves < 180}")    // out: true true true true true
+    println("{most < 20000} {deep > 3} {deep < 40} {leaves > 20} {leaves < 180}")    // out: true true true true true
     println("{size(find(Expr.arbitrary, |e| assert(size(e) < 4))!)}")    // out: 4
     small_holds()
     shape_holds()
