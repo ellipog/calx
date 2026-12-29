@@ -10,6 +10,8 @@ import std.time.{Instant}
 import ast.{AstPool, AttrUse, Diag, EnumDecl, Expr, FnDecl, MatchPat, Stmt, StructDecl, expr_arg_mut, expr_bin_op, expr_bool, expr_pat_kind, expr_un_op, expr_unsafe, stmt_assign_op, stmt_incl, stmt_is_mut, stmt_is_par, stmt_pat_kind}
 import cheader.{c_constant}
 
+const SEALED_EMBED: str = "`embed` puts a file of this computer's in the program, so it isn't allowed in `--sealed` builds, but in a package whose folder is named with `--trust-package`"
+
 pub struct CheckOpts {
     pub is_lib: bool
     pub is_staticlib: bool
@@ -18,6 +20,8 @@ pub struct CheckOpts {
     pub safe_only: bool
     pub target_wasm: bool
     pub allow_unsafe: bool
+    pub sealed: bool // `--sealed` (CLX-968)
+    pub trusted_mods: List<String> // the modules that may use `unsafe`, `extern` and `embed` then
     pub test_filters: List<String>
 }
 
@@ -30,6 +34,8 @@ pub fn default_check_opts() -> CheckOpts {
         safe_only: false,
         target_wasm: false,
         allow_unsafe: false,
+        sealed: false,
+        trusted_mods: [],
         test_filters: [],
     }
 }
@@ -470,7 +476,15 @@ fn intern_common_type(t: CheckTables, ty: String) -> String {
 }
 
 fn is_safe_only_mode(opts: CheckOpts) -> bool {
-    return opts.safe_only or (opts.is_plugin and not opts.allow_unsafe)
+    return opts.safe_only or opts.sealed or (opts.is_plugin and not opts.allow_unsafe)
+}
+
+fn is_sealed_off(c: Checker, mod_name: String) -> bool {
+    if not c.opts.sealed { return false }
+    for i in 0usize..c.opts.trusted_mods.len() {
+        if __calxc_borrow_str(c.opts.trusted_mods, i) == mod_name { return false }
+    }
+    return true
 }
 
 fn collect_allow_unsafe_modules(file_path: String) -> List<String> {
@@ -538,6 +552,7 @@ fn collect_allow_unsafe_modules(file_path: String) -> List<String> {
 }
 
 fn module_allows_unsafe(c: Checker, mod_name: String) -> bool {
+    if c.opts.sealed { return not is_sealed_off(c, mod_name) }
     if mod_name == "std" or mod_name.starts_with("std.") { return true }
     for i in 0usize..c.allow_unsafe_modules.len() {
         let allowed = __calxc_borrow_str(c.allow_unsafe_modules, i)
@@ -551,6 +566,10 @@ fn module_allows_unsafe(c: Checker, mod_name: String) -> bool {
 
 fn emit_safe_only_err(c: mut Checker, line: i64, col: i64, mod_name: String, what: String) {
     if module_allows_unsafe(c, mod_name.copy()) { return }
+    if c.opts.sealed {
+        emit(mut c, line, col, "{what} isn't allowed in `--sealed` builds, but in a package whose folder is named with `--trust-package`")
+        return
+    }
     let hint = if mod_name.is_empty() {
         String("; pass `--allow-unsafe` for a trusted plugin")
     } else {
@@ -3609,7 +3628,9 @@ fn check_consts(pool: AstPool, t: mut CheckTables, c: mut Checker) {
                     emit(mut c, cd.line, 1, "a constant can't be made from `{cve.text}`")
                 }
             }
-            if is_embed_call {
+            if is_embed_call and is_sealed_off(c, c.cur_mod.copy()) {
+                emit(mut c, cd.line, 1, String(SEALED_EMBED))
+            } else if is_embed_call {
                 embed_consts.insert("{c.cur_mod}::{cd.name}")
                 let (ok_arr, elem_ty, elem_w, decl_len) = parse_embed_array_type(pool, t, c, cd.type_name.copy())
                 if not ok_arr {
@@ -12536,7 +12557,12 @@ fn check_expr_call(pool: AstPool, t: CheckTables, c: mut Checker, e: Expr, handl
         }
     }
     if cb0 == b'e' and e.text == "embed" and not is_local_callee and not is_extern_call and fidx < 0 and not c.in_const_embed {
-        emit(mut c, e.line, e.col, "`embed` is a constant's whole value")
+        let says = if is_sealed_off(c, c.cur_mod.copy()) { String(SEALED_EMBED) } else { String("`embed` is a constant's whole value") }
+        emit(mut c, e.line, e.col, says)
+    }
+    // calxc's own functions, which reach memory as `unsafe` code does.
+    if cb0 == b'_' and e.text.starts_with("__calx") and is_sealed_off(c, c.cur_mod.copy()) {
+        emit(mut c, e.line, e.col, "`{e.text}` is calxc's own, so it isn't allowed in `--sealed` builds")
     }
     var has_named = false
     let n_args = e.args.len()
@@ -17549,7 +17575,7 @@ pub fn check_ast(pool: AstPool, opts: CheckOpts) -> List<Diag> {
     }
     let n_st_main = pool.structs.len()
     let n_en_main = pool.enums.len()
-    let allow_uns = if is_safe_only_mode(opts) { collect_allow_unsafe_modules(pool.file_path.copy()) } else { [] }
+    let allow_uns = if is_safe_only_mode(opts) and not opts.sealed { collect_allow_unsafe_modules(pool.file_path.copy()) } else { [] }
     var c = Checker {
         file: pool.file_path.copy(),
         root_mod: String(),

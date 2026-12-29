@@ -2,7 +2,8 @@
 // Supports ALL stdlib attributes (@json, @json_enum, @toml, @toml_enum, @cli, @choices, @yaml)
 // AND arbitrary user-defined `@attribute` functions via `std.meta` + native self-invocation.
 
-import std.env.{args, os, started_as, variable}
+import std.env.{args, os, variable}
+import sealed.{Seal, is_literal_arg, real_exe, seal_closure, this_exe}
 import std.fs.{is_file, make_dir_all, read_text, remove_dir_all, remove_file, temp_dir, write, write_text}
 
 extern "C" {
@@ -14,7 +15,7 @@ import std.path
 import std.process.{Command}
 import std.time.{Instant}
 import ast.{AstPool, AttrUse, Diag, EnumDecl, Expr, FnDecl, ImportDecl, Stmt, StructDecl, StructField}
-import cache.{c_str_nul, cache_dir, cache_enabled, default_compiler_sig}
+import cache.{c_str_nul, cache_allowed, cache_dir, cache_enabled, default_compiler_sig}
 import parser.{parse_source_standalone}
 
 fn __calxc_borrow_str_val(s: String) -> String { return s.copy() }
@@ -2222,7 +2223,30 @@ fn validate_attr_use_args(pool: AstPool, lut: AttrLookup, afd: FnDecl, u: Pendin
     return String()
 }
 
-pub fn expand_attributes(pool: AstPool, file_path: String, base_dir: String) -> (List<String>, List<String>, List<Diag>) {
+// The name a sealed build keeps a runner under: its text, the trusted modules in it, and std's.
+fn sealed_runner_key(seal: Seal, mods: List<String>, self_exe: String, src: String) -> (bool, String) {
+    var h: u64 = 14695981039346656037u64
+    h = attr_fnv64_bytes(h, String("sealed_v1"))
+    h = attr_fnv64_bytes(h, self_exe)
+    h = attr_fnv64_bytes(h, default_compiler_sig())
+    h = attr_fnv64_bytes(h, seal.std_dir.copy())
+    h = attr_fnv64_bytes(h, src)
+    for mi in 0usize..mods.len() {
+        if let file = seal.files.find(mods[mi].copy()) {
+            match read_text(file.copy()) {
+                ok(some(txt)) => {
+                    h = attr_fnv64_bytes(h, mods[mi].copy())
+                    h = attr_fnv64_bytes(h, file.copy())
+                    h = attr_fnv64_bytes(h, txt)
+                },
+                _ => return (false, String()),
+            }
+        }
+    }
+    return (true, attr_hex64(h))
+}
+
+pub fn expand_attributes(pool: AstPool, file_path: String, base_dir: String, seal: Seal) -> (List<String>, List<String>, List<Diag>) {
     let prof = (variable("CALXC_PROFILE") ?? String()) == "1"
     let t0 = if prof { unsafe { Instant.now() } } else { unsafe { Instant.now() } }
     var gen_mods: List<String> = []
@@ -2373,7 +2397,12 @@ pub fn expand_attributes(pool: AstPool, file_path: String, base_dir: String) -> 
                 native_codes.push([])
                 continue
             }
-            let aerr = validate_attr_use_args(pool, lut, afd, u)
+            var aerr = validate_attr_use_args(pool, lut, afd, u)
+            for ai in 0usize..u.attr.args.len() {
+                if seal.on and aerr.is_empty() and not trim_s(u.attr.args[ai].copy()).is_empty() and not is_literal_arg(u.attr.args[ai].copy()) {
+                    aerr = "`@{u.attr.name}` takes literals, so a `--sealed` build doesn't take `{u.attr.args[ai]}`"
+                }
+            }
             if not aerr.is_empty() {
                 let dline = find_attr_line_a(file_path.copy(), base_dir.copy(), u.mod_name.copy(), u.line, u.attr.name.copy())
                 diags.push(Diag { file: file_path.copy(), line: dline, col: 1, msg: aerr })
@@ -2428,7 +2457,7 @@ pub fn expand_attributes(pool: AstPool, file_path: String, base_dir: String) -> 
     var has_local_import = false
     var wasm_mod_remap = Map<String, String>()
     var tmp_mod_files: List<String> = []
-    if target_wasm {
+    if target_wasm and not seal.on {
         let fh = hash_path_hex(file_path.copy())
         for ri in 0usize..runner_use_idxs.len() {
             let ui = runner_use_idxs[ri]
@@ -2494,6 +2523,16 @@ pub fn expand_attributes(pool: AstPool, file_path: String, base_dir: String) -> 
                 }
             }
         }
+    }
+    var run_mods: List<String> = []
+    if seal.on {
+        var bad = String()
+        run_mods = seal_closure(pool, seal, used_attr_mods, mut bad)
+        if not bad.is_empty() {
+            let u0 = uses[runner_use_idxs[0]].copy()
+            diags.push(Diag { file: file_path.copy(), line: u0.line, col: 1, msg: "`@{u0.attr.name}` can't run in a `--sealed` build: the attributes need the module `{bad}`, whose package's folder isn't named with `--trust-package`" })
+        }
+        if diags.len() > 0 { return ([], [], diags) }
     }
     let (need_doc, uses_print) = attr_mods_scan_flags(pool, used_attr_mods)
     // Pre-collect all identifiers referenced in attribute arg expressions (outside strings) into an O(1) Set!
@@ -2846,7 +2885,7 @@ pub fn expand_attributes(pool: AstPool, file_path: String, base_dir: String) -> 
     }
 
     // Filename MUST end with `__calxc_attr_run.calx` so lower.calx skips recursive attribute expansion.
-    let self_exe = started_as()
+    let self_exe = if seal.on { real_exe() } else { this_exe() }
     let is_win = os() == "windows"
     let exe_ext = if is_win { ".exe" } else { "" }
     let t_uid = unsafe { Instant.now() }
@@ -2864,10 +2903,10 @@ pub fn expand_attributes(pool: AstPool, file_path: String, base_dir: String) -> 
     let runner_exe_fname = "calxc_{phash}___calxc_attr_run{exe_ext}"
     var cached_exe = String()
     var cache_hit = false
-    if attr_cache_enabled() and tmp_mod_files.len() == 0 {
+    if (attr_cache_enabled() or (seal.on and cache_allowed())) and tmp_mod_files.len() == 0 {
         let cdir = attr_cache_dir()
         if not cdir.is_empty() {
-            let (cok, ckey) = attr_compute_runner_cache_key(pool, self_exe.copy(), base_dir.copy(), target_wasm, used_attr_mods, src)
+            let (cok, ckey) = if seal.on { sealed_runner_key(seal, run_mods, self_exe.copy(), src) } else { attr_compute_runner_cache_key(pool, self_exe.copy(), base_dir.copy(), target_wasm, used_attr_mods, src) }
             if cok {
                 let cand_exe = path.join(cdir.copy(), "ar_{ckey}{exe_ext}")
                 if is_file(cand_exe.copy()) {
@@ -2890,7 +2929,9 @@ pub fn expand_attributes(pool: AstPool, file_path: String, base_dir: String) -> 
     if not cache_hit {
         var wrote_ok = false
         var write_err_msg = String()
-        if has_local_import {
+        // A sealed build's is never in the program's folder, whose files the system or calxc could take
+        // for its own.
+        if has_local_import and not seal.on {
             let cand = path.join(base_dir.copy(), runner_fname.copy())
             match write_text(cand.copy(), src) {
                 ok => {
@@ -2906,6 +2947,13 @@ pub fn expand_attributes(pool: AstPool, file_path: String, base_dir: String) -> 
             match temp_dir() {
                 ok(td) => {
                     let cand = path.join(td.copy(), runner_fname.copy())
+                    if seal.on {
+                        var list = String()
+                        for ti in 0usize..seal.trusted_mods.len() {
+                            if let mf = seal.files.find(seal.trusted_mods[ti].copy()) { list.push_str("{seal.trusted_mods[ti]}\t{mf}\n") }
+                        }
+                        match write_text("{cand}.mods", list) { ok => {}, err(_) => {} }
+                    }
                     match write_text(cand.copy(), src) {
                         ok => {
                             runner_path = cand
@@ -2920,7 +2968,7 @@ pub fn expand_attributes(pool: AstPool, file_path: String, base_dir: String) -> 
                     }
                 },
                 err(e) => {
-                    if not has_local_import {
+                    if not has_local_import and not seal.on {
                         let cand = path.join(base_dir.copy(), runner_fname.copy())
                         match write_text(cand.copy(), src) {
                             ok => {
@@ -2949,6 +2997,8 @@ pub fn expand_attributes(pool: AstPool, file_path: String, base_dir: String) -> 
     if use_compact {
         let dat_cand = if not runner_path.is_empty() {
             "{runner_path}.dat"
+        } else if seal.on {
+            "{cached_exe}_{phash}.dat"
         } else {
             path.join(base_dir.copy(), "calxc_{phash}___calxc_attr_run.dat")
         }
@@ -2978,7 +3028,12 @@ pub fn expand_attributes(pool: AstPool, file_path: String, base_dir: String) -> 
     var exec_exe = cached_exe.copy()
     if not cache_hit {
         let build_target = if not cached_exe.is_empty() { "{cached_exe}.{phash}.tmp{exe_ext}" } else { runner_exe.copy() }
-        let build_ok = match Command.new(self_exe.copy()).arg("build").arg("-O0").arg("--no-line").arg(runner_path.copy()).arg("-o").arg(build_target.copy()).env("CALXC_PROFILE", "0").env("CALXC_NO_CACHE", "1").output() {
+        var build_cmd = Command.new(self_exe.copy()).arg("build").arg("-O0").arg("--no-line").arg(runner_path.copy()).arg("-o").arg(build_target.copy()).env("CALXC_PROFILE", "0").env("CALXC_NO_CACHE", "1")
+        if seal.on {
+            build_cmd = build_cmd.arg("--sealed").env("CALXC_SEALED_RUNNER", "1")
+            for ti in 0usize..seal.trusted.len() { build_cmd = build_cmd.arg("--trust-package").arg(seal.trusted[ti].copy()) }
+        }
+        let build_ok = match build_cmd.output() {
             ok(bo) => {
                 if not bo.status.success() {
                     attr_cleanup_tmp(runner_dat, cleanup_dir, runner_path, build_target, true, is_win, tmp_mod_files)

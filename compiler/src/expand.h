@@ -34,6 +34,7 @@ struct ExpandOptions {
     // source text added to each attribute-using module (after import deduplication).
     std::unordered_set<const Module*>* closure_modules = nullptr;
     std::unordered_map<const Module*, std::string>* generated_by_module = nullptr;
+    Sealing sealing;  // `--sealed`: only trusted modules' attributes run (CLX-968)
 };
 
 // Runs the attributes the modules use, which libraries define as Calx functions marked

@@ -1575,6 +1575,7 @@ private:
 
     bool module_allows_unsafe(const Module* m) const {
         if (!m) return false;
+        if (S_.check_opt.sealed) return !m->untrusted;  // where it's from, not what it's called
         if (is_std_module(m)) return true;
         if (S_.check_opt.allow_unsafe_modules.empty()) return false;
         std::string name = module_name(m);
@@ -1595,6 +1596,10 @@ private:
         S_.uses_unsafe.store(true, std::memory_order_relaxed);
         if (S_.check_opt.safe_only) {
             if (safe_only_suppress_ > 0) return false;
+            if (S_.check_opt.sealed) {
+                error(sp, what + " isn't allowed in `--sealed` builds, but in a package whose folder is named with `--trust-package`");
+                return false;
+            }
             std::string mod = m ? module_name(m) : std::string();
             std::string hint = mod.empty()
                 ? "; pass `--allow-unsafe` for a trusted plugin"
@@ -13212,6 +13217,14 @@ private:
         const char* form = "`embed` is a constant's whole value, an array of integers the file fills: "
                            "`const DATA: [u8; 1024] = embed(\"data.bin\")`";
         Item* c = current_item_;
+        // CLX-968: before the file is looked for, so an error doesn't say whether it's there. The checker
+        // comes here after the attributes have run, so it's the same in the code they generated.
+        const Module* in = c ? c->module : scope_ ? scope_->module : nullptr;
+        if (S_.check_opt.sealed && (!in || in->untrusted)) {
+            error(e->span, "`embed` puts a file of this computer's in the program, so it isn't allowed in `--sealed` builds, but in a "
+                           "package whose folder is named with `--trust-package`");
+            return T.error;
+        }
         if (!c || c->kind != ItemKind::const_ || c->value != e || !expected || expected->kind != TypeKind::array ||
             !is_int(expected->elem)) {
             error(e->span, form);

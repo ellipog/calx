@@ -23,6 +23,8 @@ struct PackageOptions {
     // Any package the program has, not only those its calx.toml lists, for the program that runs
     // a program's attributes, which imports each one's module by its whole name.
     bool any = false;
+    // `--sealed` (CLX-968): which packages' files are read, and which modules are `untrusted`.
+    Sealing sealing;
 };
 
 // Loads a program's modules, and more of them later, for the imports in code that attributes

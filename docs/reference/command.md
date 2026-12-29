@@ -20,6 +20,7 @@ calx build --cdylib core.calx     # build a C-ABI shared library (.so, .dll + .l
 calx build --plugin mod.calx      # build a standalone C-ABI plugin (--safe-only by default, always with --fuel) with metadata
 calx build --staticlib --target aarch64-ios core.calx  # the same for an iPhone, from a Mac
 calx build --target wasm32 plugin.calx  # build a freestanding WebAssembly module (plugin.wasm)
+calx build --target wasm32 --sealed --trust-package sdk plugin.calx  # the same, of source nobody has looked at
 calx build --xcframework core.calx  # for an iPhone and the simulator, in an XCFramework Xcode links
 calx test tool.calx           # run its @test functions, each in a process of its own
 calx eval "1 << 20"           # run code given on the command line, and print its value
@@ -57,6 +58,8 @@ Before it checks a program, each command runs the [attributes](attributes.md) th
 | `--cdylib` | Build or check a [C-ABI shared library](embedding.md#shared-libraries-cdylib): a `.so` on Linux, `.dll` and `.lib` import library on Windows, or `.dylib` on macOS, with its own runtime, `@export_c` exports and a C header beside it. Only `build`, `check` and `emit-c` take it |
 | `--plugin` | Build or check a [standalone C-ABI plugin](embedding.md#standalone-plugins-plugin) on top of `--cdylib`: enforces `--safe-only` by default, builds with `--fuel`, and exports `calx_plugin_info` metadata (`abi_version`, `trusted_required`, `fuel`, `calx_version`, symbol table, and the `bind` a host [gives its runtime through](../std/plugin.md#plugin-libraries)). Only `build`, `check` and `emit-c` take it |
 | `--safe-only` | Forbid `unsafe` blocks, `unsafe fn`, `unsafe impl`, `extern`, raw pointer types and `extern "C" fn` / `unsafe fn` types outside `std` and blessed SDK glue modules |
+| `--sealed` | Build source nobody has looked at, such as a plugin a player uploaded, without running any of it or reading files outside it. It has `--safe-only`'s rules, and refuses the source's own `@attribute` functions, `embed`, `[c]` table and git dependencies ([sealed builds](unsafe.md#sealed-builds-sealed)). Only `build`, `check`, `emit-c` and `expand` take it |
+| `--trust-package DIR` | With `--sealed`, trust the package in the folder DIR, the one its calx.toml is in, with what `--sealed` refuses. Repeatable; `--trust-package=DIR` is the same |
 | `--allow-unsafe` | Permit `unsafe` and `extern` in a `--plugin` build, stamping `trusted_required = true` into `calx_plugin_info` when non-`std`, non-blessed code uses them |
 | `--allow-unsafe-module MOD` | Bless module `MOD` (or any submodule `MOD.*`) as SDK ABI glue allowed to use `unsafe` and `extern` under `--safe-only`. Repeatable; `--allow-unsafe-module=MOD` is the same. A package's `calx.toml` can list the same under `[package]` as `allow_unsafe_modules = [...]` |
 | `--fuel` | Count a tick at the end of each pass of a loop and the start of each function, so a [plugin's call](../std/plugin.md#fuel) stops when its budget runs out, and check the stack inside one. A build without it counts nothing. `--plugin` builds with it whether it's given or not, and its ticks count against the host's budget once the host [binds it](../std/plugin.md#plugin-libraries). `--lib`, `--staticlib`, `--cdylib` and `--target wasm32` don't take it |

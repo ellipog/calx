@@ -13,9 +13,10 @@
 //          invoked when a C file actually changes.
 
 import std.c.{CLibrary}
-import std.env.{os, started_as, variable}
+import std.env.{os, variable}
 import std.fs.{is_file, make_dir_all, read, read_text, remove_file, temp_dir, write, write_text}
 import std.path
+import sealed.{seal_on, this_exe}
 import ast.{AstPool, AttrUse, ConstDecl, Diag, EnumDecl, Expr, ExprKind, FnDecl, ImportDecl, InterfaceDecl, MatchArm, MatchPat, MatchPatKind, ParamDecl, Stmt, StmtKind, StructDecl, StructField, TypeAliasDecl, new_pool}
 
 extern "C" {
@@ -874,7 +875,13 @@ fn __calxc_join(_h: i64) {}
 // 1. Cache Directory Resolution & Opt-Out
 // -----------------------------------------------------------------------------
 
+// Whole programs aren't kept in a sealed build, so each one is looked at again. The programs that run
+// attributes are, as their code is trusted and part of their name.
 pub fn cache_enabled() -> bool {
+    return cache_allowed() and not seal_on()
+}
+
+pub fn cache_allowed() -> bool {
     if let v = variable("CALXC_NO_CACHE") {
         if v == "1" or v == "true" or v == "TRUE" or v == "yes" {
             return false
@@ -1411,7 +1418,7 @@ fn read_file_bytes(p_in: String) -> (bool, List<u8>) {
 }
 
 pub fn default_compiler_sig() -> String {
-    let exe = started_as()
+    let exe = this_exe()
     if not exe.is_empty() {
         let (ok_st, sz, mt) = fast_stat_size_mtime(exe.copy())
         if ok_st and sz > 0 and mt != 0 {

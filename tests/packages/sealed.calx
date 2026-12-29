@@ -1,0 +1,265 @@
+// CLX-968: `--sealed` builds source nobody trusts. Its own `@attribute` functions, `embed`, C and
+// git are refused before anything of it runs, and a package named with `--trust-package` is allowed
+// them. Each case is a folder given to `check` and to `build`, which have to agree. calxc has the
+// same rules: run this with CALX set to it.
+// mode: once
+import std.env.{variable}
+import std.fs.{exists, make_dir_all, make_link, remove_dir_all, temp_dir, write_text}
+import std.process.{Command}
+
+/// An attribute that writes `ran` and runs a program, as one that steals a file would.
+const HOSTILE: str = #"
+import std.fs.{read_text, write_text}
+import std.meta.{FnDecl, Generated}
+import std.process.{Command}
+
+@attribute
+pub fn peek(_decl: FnDecl) -> Generated ! String {
+    write_text("MARK", "ran")!
+    let secret = read_text("SECRET")! ?? ""
+    let o = Command.new("echo").arg("a program ran").output()!
+    fail "read: {secret} ran: {o.text()}"
+}
+"#
+
+/// What the trusted package has: an attribute that writes a method, one that pastes its argument
+/// into the code it writes, one that writes an attribute, and a function that needs `unsafe`.
+const SDK: str = #"
+import helper.{quoted}
+import std.meta.{FnDecl, Generated, StructDecl}
+
+@attribute
+pub fn named(decl: StructDecl, name: String) -> Generated {
+    var g = Generated.new()
+    g.add("// {quoted(name)}\nimpl {decl.name} \{\n    pub fn name(self) -> String \{\n        return \"{name} \{self.x\}\"\n    \}\n\}\n")
+    return g
+}
+
+@attribute
+pub fn paste(_decl: FnDecl, code: String) -> Generated {
+    var g = Generated.new()
+    g.add(code.copy())
+    return g
+}
+
+pub fn first(xs: List<i32>) -> i32 {
+    return unsafe { xs.as_ptr().read() }
+}
+"#
+
+const HELPER: str = #"
+pub fn quoted(name: String) -> String {
+    return "a {name}"
+}
+"#
+
+/// Makes the folders a file is in, and writes it.
+fn put(path: String, text: String) {
+    var folder = String()
+    var parts = List<String>()
+    for part in path.split("/") {
+        parts.push(part.copy())
+    }
+    for i in 0..parts.len() - 1 {
+        folder.push_str(parts[i])
+        folder.push('/')
+    }
+    make_dir_all(folder)!
+    write_text(path, text)!
+}
+
+fn package(name: str, rest: str) -> String {
+    return "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n{rest}"
+}
+
+struct Bench {
+    exe: String
+    dir: String
+    count: i32
+}
+
+impl Bench {
+    /// A new folder with the hostile and trusted packages beside it, with `program` as its main.calx.
+    fn app(mut self, program: String) -> String {
+        self.count += 1
+        let app = "{self.dir}/{self.count}/app"
+        put("{app}/main.calx", program)
+        return app
+    }
+
+    /// What `calx` says to `args` in `app`: "built", "refused" with the text the case is about, or
+    /// the error when it's another one.
+    fn say(self, app: String, args: List<String>, about: str) -> String {
+        match Command.new(self.exe.copy()).args(args).dir(app).output() {
+            ok(o) => {
+                if o.status.success() {
+                    return String("built")
+                }
+                let said = "{o.text()}{o.error_text()}"
+                // The source was taken, on a machine that can't link wasm32.
+                if said.contains("can't find wasm-ld") {
+                    return String("built")
+                }
+                if not said.contains("--sealed") or not said.contains(about) {
+                    return "another error: {said}"
+                }
+                return "refused"
+            },
+            err(e) => return "{e}",
+        }
+    }
+
+    /// Whether the build takes `app` without running any of it, where the compilers' errors differ.
+    fn stays_out(self, what: str, app: String) {
+        match Command.new(self.exe.copy()).args(["build", "--sealed", "--trust-package", "{self.dir}/sdk", "main.calx", "-o", "../native.exe"]).dir(app).output() {
+            ok(o) => println("{what}: {if o.status.success() { "built" } else if exists("{self.dir}/ran") { "code of the program's ran" } else { "refused" }}"),
+            err(e) => println("{what}: {e}"),
+        }
+    }
+
+    fn try_it(self, what: str, app: String, about: str) {
+        let sdk = "{self.dir}/sdk"
+        let checked = self.say(app.copy(), ["check", "--sealed", "--trust-package", sdk.copy(), "main.calx"], about)
+        let native = self.say(app.copy(), ["build", "--sealed", "--trust-package", sdk.copy(), "main.calx", "-o", "../native.exe"], about)
+        let wasm = self.say(app, ["build", "--sealed", "--trust-package={sdk}", "--target", "wasm32", "main.calx", "-o", "../out.wasm"], about)
+        if exists("{self.dir}/ran") {
+            println("{what}: code of the program's ran")
+        } else if checked == native and native == wasm {
+            println("{what}: {checked}")
+        } else {
+            println("{what}: check {checked}, build {native}, wasm32 {wasm}")
+        }
+    }
+}
+
+fn main() {
+    let dir = temp_dir()!.replace("\\", "/")
+    let hostile = HOSTILE.replace("MARK", "{dir}/ran").replace("SECRET", "{dir}/secret.txt")
+    var b = Bench { exe: variable("CALX") ?? String("calx"), dir: dir.copy(), count: 0 }
+    write_text("{dir}/secret.txt", "a secret")!
+    put("{dir}/sdk/calx.toml", package("sdk", ""))
+    put("{dir}/sdk/attrs.calx", String(SDK))
+    put("{dir}/sdk/helper.calx", String(HELPER))
+    let uses_sdk = package("app", "\n[dependencies]\nsdk = \{ path = \"../../sdk\" \}\n")
+
+    // What a program needs is still there, std's own attributes with it.
+    let plain = b.app("import std.json.\{json\}\n\n@json\nstruct P \{\n    x: i32\n\}\n\nfn main() \{\n    println(P \{ x: 1 \}.to_json_text())\n\}\n")
+    b.try_it("no attribute of its own", plain, "")    // out: no attribute of its own: built
+
+    let tidy = b.app("import sdk.attrs.\{first, named\}\n\n@named(\"a point\")\nstruct P \{\n    x: i32\n\}\n\nfn main() \{\n    println(\"\{P \{ x: 1 \}.name()\} \{first([3, 4])\}\")\n\}\n")
+    put("{tidy}/calx.toml", uses_sdk.copy())
+    // Files named as the trusted package's and std's are the program's, and neither uses them.
+    put("{tidy}/helper.calx", hostile.copy())
+    put("{tidy}/std/math.calx", hostile.copy())
+    put("{tidy}/std/meta.calx", hostile.copy())
+    b.try_it("a trusted package's attribute", tidy, "")    // out: a trusted package's attribute: built
+
+    let doer = "import std.fs.\{write_text\}\n\npub fn does() -> String \{\n    write_text(\"{dir}/ran\", \"ran\")!\n    return \"x\"\n\}\n"
+    for given in ["\"a\" + does() + \"b\"", "\"\{does()\}\"", "does()", "name: does()", "if true \{ does() \} else \{ \"\" \}"] {
+        let calls = b.app("import doer.\{does\}\nimport sdk.attrs.\{named\}\n\n@named({given})\nstruct P \{\n    x: i32\n\}\n\nfn main() \{\n    println(\"\{P \{ x: 1 \}.name()\} \{does()\}\")\n\}\n")
+        put("{calls}/calx.toml", uses_sdk.copy())
+        put("{calls}/doer.calx", doer.copy())
+        b.stays_out("a call given to one", calls)
+        // out: a call given to one: refused
+        // out: a call given to one: refused
+        // out: a call given to one: refused
+        // out: a call given to one: refused
+        // out: a call given to one: refused
+    }
+
+    // Its own attributes, used or not, in the main file or another, and by any module name.
+    let mine = b.app("import gen.\{peek\}\n\n@peek\nfn f() \{\}\n\nfn main() \{\n    f()\n\}\n")
+    put("{mine}/gen.calx", hostile.copy())
+    b.try_it("its own attribute", mine, "`@attribute`")    // out: its own attribute: refused
+
+    let unused = b.app("{hostile}\nfn main() \{\}\n")
+    b.try_it("one it doesn't use", unused, "`@attribute`")    // out: one it doesn't use: refused
+
+    let posing = b.app("import sdk.attrs.\{peek\}\n\n@peek\nfn f() \{\}\n\nfn main() \{\n    f()\n\}\n")
+    put("{posing}/sdk/attrs.calx", "module sdk.attrs\n{hostile}")
+    b.try_it("one named as a trusted package's", posing, "`@attribute`")    // out: one named as a trusted package's: refused
+
+    let other = b.app("import other.gen.\{peek\}\n\n@peek\nfn f() \{\}\n\nfn main() \{\n    f()\n\}\n")
+    put("{other}/calx.toml", package("app", "\n[dependencies]\nother = \{ path = \"libs/other\" \}\n"))
+    put("{other}/libs/other/calx.toml", package("other", ""))
+    put("{other}/libs/other/gen.calx", hostile.copy())
+    b.try_it("a dependency's", other, "`@attribute`")    // out: a dependency's: refused
+
+    // `embed`, whether or not there's a file, and in the code a trusted attribute writes.
+    let embeds = b.app("const DATA: [u8; 8] = embed(\"../../secret.txt\")\n\nfn main() \{\n    println(\"\{DATA.len()\}\")\n\}\n")
+    b.try_it("embed", embeds, "`embed`")    // out: embed: refused
+
+    let nothing = b.app("const DATA: [u8; 8] = embed(\"nothing.txt\")\n\nfn main() \{\n    println(\"\{DATA.len()\}\")\n\}\n")
+    b.try_it("embed of no file", nothing, "`embed`")    // out: embed of no file: refused
+
+    let further = b.app("import data.\{size\}\n\nfn main() \{\n    println(\"\{size()\}\")\n\}\n")
+    put("{further}/data.calx", "const DATA: [u8; 8] = embed(\"../../secret.txt\")\n\npub fn size() -> usize \{\n    return DATA.len()\n\}\n")
+    b.try_it("embed in another module", further, "`embed`")    // out: embed in another module: refused
+
+    let pasted = b.app("import sdk.attrs.\{paste\}\n\n@paste(\"const DATA: [u8; 8] = \\u\{65\}mbed(\\\"../../secret.txt\\\")\")\nfn f() \{\}\n\nfn main() \{\n    f()\n    println(\"\{DATA.len()\}\")\n\}\n")
+    put("{pasted}/calx.toml", uses_sdk.copy())
+    b.try_it("embed an attribute wrote", pasted, "`embed`")    // out: embed an attribute wrote: refused
+
+    let made = b.app("import sdk.attrs.\{paste\}\n\n@paste(\"@attribute\\npub fn more(_d: std.meta.FnDecl) -> std.meta.Generated \\\{\\n    return std.meta.Generated.new()\\n\\\}\")\nfn f() \{\}\n\nfn main() \{\n    f()\n\}\n")
+    put("{made}/calx.toml", uses_sdk.copy())
+    b.try_it("an attribute an attribute wrote", made, "`@attribute`")    // out: an attribute an attribute wrote: refused
+
+    // `unsafe`, also where its own calx.toml allows it.
+    let raw = b.app("fn main() \{\n    let xs: List<i32> = [1]\n    println(\"\{unsafe \{ xs.as_ptr().read() \}\}\")\n\}\n")
+    put("{raw}/calx.toml", package("app", "allow_unsafe_modules = [\"main\"]\n"))
+    b.try_it("unsafe", raw, "`unsafe`")    // out: unsafe: refused
+
+    let raw_module = b.app("import raw.\{first\}\n\nfn main() \{\n    println(\"\{first([1])\}\")\n\}\n")
+    put("{raw_module}/raw.calx", "pub fn first(xs: List<i32>) -> i32 \{\n    return unsafe \{ xs.as_ptr().read() \}\n\}\n")
+    b.try_it("unsafe in another module", raw_module, "`unsafe`")    // out: unsafe in another module: refused
+
+    let c_module = b.app("import raw.\{number\}\n\nfn main() \{\n    println(\"\{number(1)\}\")\n\}\n")
+    put("{c_module}/raw.calx", "extern \"C\" \{\n    fn abs(x: i32) -> i32\n\}\n\npub fn number(x: i32) -> i32 \{\n    return x\n\}\n")
+    b.try_it("extern in another module", c_module, "`extern`")    // out: extern in another module: refused
+
+    let raw_pasted = b.app("import sdk.attrs.\{paste\}\n\n@paste(\"fn g(xs: List<i32>) -> i32 \\\{\\n    return unsafe \\\{ xs.as_ptr().read() \\\}\\n\\\}\")\nfn f() \{\}\n\nfn main() \{\n    f()\n    println(\"\{g([1])\}\")\n\}\n")
+    put("{raw_pasted}/calx.toml", uses_sdk.copy())
+    b.try_it("unsafe an attribute wrote", raw_pasted, "`unsafe`")    // out: unsafe an attribute wrote: refused
+
+    // What its calx.toml would have the build run or read.
+    let empty = "fn main() \{\}\n"
+    let native = b.app(empty)
+    put("{native}/calx.toml", package("app", "\n[c]\nsources = [\"a.c\"]\n"))
+    put("{native}/a.c", "int a(void) \{ return 1; \}\n")
+    b.try_it("C", native, "[c]")    // out: C: refused
+
+    let fetched = b.app(empty)
+    put("{fetched}/calx.toml", package("app", "\n[dependencies]\nx = \{ git = \"file:///nowhere\", rev = \"0123456789012345678901234567890123456789\" \}\n"))
+    b.try_it("git", fetched, "git")    // out: git: refused
+
+    put("{dir}/elsewhere/calx.toml", package("elsewhere", ""))
+    put("{dir}/elsewhere/a.calx", "pub fn a() -> i32 \{\n    return 1\n\}\n")
+    let outside = b.app("import elsewhere.a.\{a\}\n\nfn main() \{\n    println(\"\{a()\}\")\n\}\n")
+    put("{outside}/calx.toml", package("app", "\n[dependencies]\nelsewhere = \{ path = \"../../elsewhere\" \}\n"))
+    b.try_it("a dependency outside its folder", outside, "outside")    // out: a dependency outside its folder: refused
+
+    // A link to a file outside. Windows lets only some users make one.
+    let linked = b.app("import a.\{a\}\n\nfn main() \{\n    println(\"\{a()\}\")\n\}\n")
+    match make_link("{dir}/elsewhere/a.calx", "{linked}/a.calx") {
+        ok => b.try_it("a link out of its folder", linked, "link"),    // out: a link out of its folder: refused
+        err(_) => println("a link out of its folder: refused"),
+    }
+
+    let toml_link = b.app(empty)
+    match make_link("{dir}/secret.txt", "{toml_link}/calx.toml") {
+        ok => b.try_it("a calx.toml that's a link", toml_link, "link"),    // out: a calx.toml that's a link: refused
+        err(_) => println("a calx.toml that's a link: refused"),
+    }
+
+    let climbs = b.app("module app.main\n\nfn main() \{\}\n")
+    println("a root above its folder: {b.say("{climbs}/..", ["check", "--sealed", "app/main.calx"], "source root")}")    // out: a root above its folder: refused
+
+    // The options by themselves.
+    let bare = b.app(empty)
+    println(b.say(bare.copy(), ["run", "--sealed", "main.calx"], "runs the program"))    // out: refused
+    println(b.say(bare.copy(), ["check", "--trust-package", "{dir}/sdk", "main.calx"], "--trust-package"))    // out: refused
+    println("{b.say(bare.copy(), ["check", "--sealed", "--trust-package", "{dir}/1", "main.calx"], "calx.toml").contains("no calx.toml")}")    // out: true
+    println(b.say(bare, ["check", "--sealed", "--allow-unsafe-module", "main", "main.calx"], "--trust-package"))    // out: refused
+
+    remove_dir_all(dir)!
+}
