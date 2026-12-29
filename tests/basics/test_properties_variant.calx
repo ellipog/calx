@@ -1,0 +1,32 @@
+// A generator that has picked so many variants which hold others that it's given only those that end
+// makes the same again from its choices, so a failure is made smaller and can be run again. And what
+// `@property` writes doesn't take the names of the file's own functions.
+import std.check.{Source, find, property}
+
+fn twos(s: mut Source) -> i64 {
+    var n: i64 = 0
+    for _ in 0..3000 {
+        if s.variant(3, 2) == 1 {
+            n += 1
+        }
+    }
+    return n
+}
+
+fn check_place(x: i32) -> i32 {
+    return x
+}
+
+fn check_property(x: i32) -> i32 {
+    return x
+}
+
+@property
+fn placed(x: i32) -> bool {
+    return check_place(x) == check_property(x)
+}
+
+fn main() {
+    println("{find(twos, |n| assert(n < 1100, "many"))!}")    // out: 1100
+    placed_holds()
+}

@@ -104,6 +104,7 @@ cx_i32 cx_log_config(cx_i32 level, const cx_u8* format, cx_usize format_len, con
     __atomic_store_n(&log_level, level, __ATOMIC_RELEASE);
     __atomic_store_n(&log_ready, 1, __ATOMIC_RELEASE);
     log_unlock();
+    cx_test_dirty();
     return 0;
 }
 
@@ -111,7 +112,11 @@ cx_bool cx_log_ready(void) { return __atomic_load_n(&log_ready, __ATOMIC_ACQUIRE
 
 cx_i32 cx_log_level(void) { return __atomic_load_n(&log_level, __ATOMIC_ACQUIRE); }
 
-void cx_log_set_level(cx_i32 level) { __atomic_store_n(&log_level, level, __ATOMIC_RELEASE); }
+void cx_log_set_level(cx_i32 level) {
+    __atomic_store_n(&log_level, level, __ATOMIC_RELEASE);
+    /* The next test would find it as this one left it. */
+    cx_test_dirty();
+}
 
 /* Copies the format, or the date format when `which` is 1, into `out` if it fits in `cap`, and
  * gives its length either way. */

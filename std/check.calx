@@ -1,0 +1,2820 @@
+/// Tests that hold for many made-up inputs, rather than a few written by hand, as Hypothesis is for
+/// Python and proptest for Rust.
+///
+/// A property is a function that panics for an input it doesn't hold for. `@property` on one makes
+/// a test that calls it with a hundred inputs, from the plainest to the strangest, and `check` does
+/// the same with a function that makes the input. When one fails, the input is made as small as it
+/// can be with the panic still at the same place, then printed with what runs it again.
+///
+/// An input is made from a `Source`, whose answers are numbers it writes down, each of them simpler
+/// the smaller it is. A smaller input is one made from fewer or smaller numbers, so whatever a
+/// function makes from a `Source` can be made smaller without the function doing anything for it,
+/// and what it makes always follows its own rules.
+///
+/// The inputs follow from a seed, which is the same on every run, so a test that passes keeps
+/// passing until the code changes. `calx test --seed N` tries others.
+module std.check
+
+import std.check.cases.{Asked, Input, Token, asked, kept_inputs, mix, next_part, note, nth_seed, one_line, replayed, save_input, short, test_name, text_hash}
+import std.meta.{Decl, EnumDecl, Field, FnDecl, Generated, StructDecl, TypeKind, TypeRef}
+import std.panic.{Panic, isolate, isolate_unsafe}
+import std.random.{Random}
+
+extern "C" {
+    fn cx_clock_ns() -> u64
+    fn cx_panic_begin(at: *const u8)
+    fn cx_panic_end()
+    fn cx_stacks_names(calls: *const u64, counts: *const u32, n: usize) -> *u8
+    fn cx_stacks_names_text(names: *const u8, i: usize) -> *const u8
+    fn cx_stacks_names_len(names: *const u8, i: usize) -> usize
+    fn cx_stacks_names_free(names: *u8)
+    fn memcpy(to: *u8, from: *const u8, n: usize) -> *u8
+}
+
+// --- where values come from --------------------------------------------------------------------
+
+// A run of choices that belong together, such as those of one element of a list, which are left out
+// or made plain as one when an input is made smaller.
+struct Span {
+    from: usize,
+    to: usize,
+}
+
+// What a choice was between.
+enum Of {
+    // Whole numbers from the first to the second, as `int` and `uint` give them.
+    Int(i64, i64),
+    Uint(u64, u64),
+    YesNo,
+    Rune,
+}
+
+// What a choice gave, whatever it was between: a number and whether it's below zero, a yes or a no, or
+// a rune.
+enum Answer {
+    Number(bool, u64),
+    YesNo(bool),
+    Rune(u32),
+}
+
+// A choice that was asked for, the most it could be, and how many answers had been given again before it.
+struct Ask {
+    of: Of,
+    most: u64,
+    before: usize,
+}
+
+/// What a generated value is made from. Each method gives a value, written down as a choice, so the
+/// same choices make the same value again.
+pub struct Source {
+    random: Random,
+    // The choices to give again, when it isn't making new ones.
+    given: List<u64>,
+    replay: bool,
+    // Whether it makes new ones once those run out.
+    then_new: bool,
+    at: usize,
+    made: List<u64>,
+    spans: List<Span>,
+    open: List<usize>,
+    // What each choice could have been at most, as one number, so a saved case knows when the
+    // function that made it has changed.
+    shape: u64,
+    size: u64,
+    refused: bool,
+    // How many values are being made by `nested`, one inside another.
+    depth: usize = 0,
+    // How many times `variant` has picked one that holds another value.
+    goes: usize = 0,
+    // How many choices were made past those written down.
+    more_made: usize = 0,
+    // The answers to give again once `given` runs out, each where the next choice can have it.
+    led: List<Answer> = [],
+    next: usize = 0,
+    // What each choice was between, if that's wanted.
+    tells: bool = false,
+    asks: List<Ask> = [],
+    // How many ways a shrinker of one's own had to go on from the value it stopped at.
+    ways: usize = 0,
+    // For a run of steps that ended because no more were to be taken, `shape` before that was asked.
+    end_shape: u64? = none,
+}
+
+// The most choices one input makes that are written down. After them every choice is the plainest one,
+// and after this many of those it's a mistake.
+const MOST_CHOICES: usize = 65536
+const MOST_ASKED: usize = 1048576
+// How deep values nest before new ones end where they can, and the same for an input that has made
+// this many choices for each of its size already. That's halved for twice as many, down to 2.
+const DEEP: usize = 24
+const DEEP_IN_A_BIG_ONE: usize = 8
+const BIG: usize = 64
+// How often `variant` goes on to another value in one input.
+const MOST_GOES: usize = 500
+// How deep before every choice is the plainest, and before it's a mistake, as nothing ends it.
+const ALL_PLAIN: usize = 64
+const TOO_DEEP: usize = 1000
+const ENDLESS: str = "a generated value holds itself without end; give it a variant that doesn't, or a generator of its own"
+const RUNES: u64 = 0x10FFFF - 0x800
+
+const FIRST_SHAPE: u64 = 0xcbf29ce484222325
+
+// A letter first, then digits, capitals, the other marks on a keyboard, control characters, and
+// every other rune.
+fn rune_of(n: u64) -> rune {
+    let code = if n < 26 {
+        97 + n
+    } else if n < 36 {
+        48 + n - 26
+    } else if n < 62 {
+        65 + n - 36
+    } else if n < 78 {
+        32 + n - 62
+    } else if n < 85 {
+        58 + n - 78
+    } else if n < 91 {
+        91 + n - 85
+    } else if n < 95 {
+        123 + n - 91
+    } else if n < 127 {
+        n - 95
+    } else if n < 0xD800 {
+        n
+    } else {
+        n + 0x800
+    }
+    return rune.try_from(code) ?? 'a'
+}
+
+fn number_of(r: rune) -> u64 {
+    let c = u64(u32(r))
+    if c >= 97 and c < 123 {
+        return c - 97
+    }
+    if c >= 48 and c < 58 {
+        return c - 48 + 26
+    }
+    if c >= 65 and c < 91 {
+        return c - 65 + 36
+    }
+    if c >= 32 and c < 48 {
+        return c - 32 + 62
+    }
+    if c >= 58 and c < 65 {
+        return c - 58 + 78
+    }
+    if c >= 91 and c < 97 {
+        return c - 91 + 85
+    }
+    if c >= 123 and c < 127 {
+        return c - 123 + 91
+    }
+    if c < 32 {
+        return c + 95
+    }
+    return if c < 0xD800 { c } else { c - 0x800 }
+}
+
+// Runes that code gets wrong: a quote, a backslash, line ends, a null, a combining mark, a
+// right-to-left letter and mark, the ends of the ranges UTF-8 and UTF-16 split at, a sign of two
+// UTF-16 units, letters that change length when their case does, and a byte order mark.
+const ODD_RUNES: [u32; 20] = [0x22, 0x5C, 0x0A, 0x0D, 0x09, 0x00, 0x7F, 0x80, 0x301, 0x5D0, 0x202E, 0x7FF, 0x800,
+    0xD7FF, 0xE000, 0xFFFF, 0x10000, 0x1F600, 0xDF, 0xFEFF]
+
+const ODD_FLOATS: [u64; 18] = [0x0000000000000000, 0x8000000000000000, 0x3FF0000000000000, 0xBFF0000000000000,
+    0x7FF0000000000000, 0xFFF0000000000000, 0x7FF8000000000000, 0x0010000000000000, 0x0000000000000001,
+    0x8000000000000001, 0x7FEFFFFFFFFFFFFF, 0xFFEFFFFFFFFFFFFF, 0x3FEFFFFFFFFFFFFF, 0x3FF0000000000001,
+    0x3CB0000000000000, 0x4340000000000000, 0x43E0000000000000, 0xC3E0000000000000]
+
+// The same for an `f32`, with a NaN that signals, one with its sign set, and the greatest subnormal.
+const ODD_FLOATS32: [u32; 21] = [0x00000000, 0x80000000, 0x3F800000, 0xBF800000, 0x7F800000, 0xFF800000, 0x7FC00000,
+    0x00800000, 0x00000001, 0x80000001, 0x7F7FFFFF, 0xFF7FFFFF, 0x3F7FFFFF, 0x3F800001, 0x34000000, 0x4B800000,
+    0x4F000000, 0xCF000000, 0x7F800001, 0xFFC00000, 0x007FFFFF]
+
+// The number `n`th from the plainest between `lo` and `hi`: 0, 1, -1, 2, -2 and so on, until one side
+// runs out.
+fn int_at(n: u64, lo: i64, hi: i64) -> i64 {
+    let zero = 0i64.max(lo).min(hi)
+    let below = u64.wrap(zero).wrapping_sub(u64.wrap(lo))
+    let above = u64.wrap(hi).wrapping_sub(u64.wrap(zero))
+    let both = below.min(above)
+    let far = if n > both * 2 { n - both } else { n / 2 + n % 2 }
+    let up = if n > both * 2 { above > below } else { n % 2 == 1 }
+    return i64.wrap(if up { u64.wrap(zero).wrapping_add(far) } else { u64.wrap(zero).wrapping_sub(far) })
+}
+
+// Where `v` is in that order.
+fn place_of_int(v: i64, lo: i64, hi: i64) -> u64 {
+    let zero = 0i64.max(lo).min(hi)
+    let both = u64.wrap(zero).wrapping_sub(u64.wrap(lo)).min(u64.wrap(hi).wrapping_sub(u64.wrap(zero)))
+    let up = v >= zero
+    let far = if up { u64.wrap(v).wrapping_sub(u64.wrap(zero)) } else { u64.wrap(zero).wrapping_sub(u64.wrap(v)) }
+    if far == 0 {
+        return 0
+    }
+    return if far > both { far + both } else if up { far * 2 - 1 } else { far * 2 }
+}
+
+impl Of {
+    // What the choice `n` gives.
+    fn answer(self, n: u64) -> Answer {
+        return match self {
+            Int(lo, hi) => {
+                let v = int_at(n, lo, hi)
+                Answer.Number(v < 0, if v < 0 { 0u64.wrapping_sub(u64.wrap(v)) } else { u64.wrap(v) })
+            },
+            Uint(lo, _) => Answer.Number(false, lo + n),
+            YesNo => Answer.YesNo(n == 1),
+            Rune => Answer.Rune(u32(rune_of(n))),
+        }
+    }
+
+    // The choice that gives `a`, or `none` if none does.
+    fn choice(self, a: Answer) -> u64? {
+        return match self {
+            Int(lo, hi) => match a {
+                Number(below, far) => {
+                    let least = if below { 0x8000000000000000u64 } else { 0x7FFFFFFFFFFFFFFF }
+                    let v = i64.wrap(if below { 0u64.wrapping_sub(far) } else { far })
+                    if far <= least and v >= lo and v <= hi { some(place_of_int(v, lo, hi)) } else { none }
+                },
+                _ => none,
+            },
+            Uint(lo, hi) => match a {
+                Number(below, n) => if not below and n >= lo and n <= hi { some(n - lo) } else { none },
+                _ => none,
+            },
+            YesNo => match a {
+                YesNo(yes) => some(if yes { 1u64 } else { 0 }),
+                _ => none,
+            },
+            Rune => match a {
+                Rune(code) => rune.try_from(code).map(|r| number_of(r)),
+                _ => none,
+            },
+        }
+    }
+}
+
+impl Answer {
+    // As a file of kept inputs has it: `-5`, `y`, `n` or `r97`.
+    fn text(self) -> String {
+        return match self {
+            Number(below, n) => if below { "-{n}" } else { "{n}" },
+            YesNo(yes) => String(if yes { "y" } else { "n" }),
+            Rune(code) => "r{code}",
+        }
+    }
+
+    fn read(s: String) -> Answer? {
+        if s == "y" or s == "n" {
+            return some(Answer.YesNo(s == "y"))
+        }
+        if s.starts_with("r") {
+            return u32.parse(s[1..]).map(|c| Answer.Rune(c))
+        }
+        if s.starts_with("-") {
+            return u64.parse(s[1..]).map(|n| Answer.Number(n > 0, n))
+        }
+        return u64.parse(s).map(|n| Answer.Number(false, n))
+    }
+}
+
+impl Source {
+    /// A source of new values that follow from `seed`.
+    pub fn new(seed: u64) -> Source {
+        return Source { random: Random.new(seed), given: [], replay: false, then_new: false, at: 0, made: [], spans: [], open: [],
+            shape: FIRST_SHAPE, size: 100, refused: false }
+    }
+
+    /// A source that gives back the values made from `choices`, and the plainest once they run out.
+    pub fn from_choices(choices: own List<u64>) -> Source {
+        return Source { random: Random.new(0), given: choices, replay: true, then_new: false, at: 0, made: [], spans: [], open: [],
+            shape: FIRST_SHAPE, size: 100, refused: false }
+    }
+
+    /// The choices made so far, which `from_choices` takes.
+    pub fn choices(self) -> List<u64> {
+        return self.made.copy()
+    }
+
+    fn level(self) -> usize {
+        return self.open.len().max(self.depth)
+    }
+
+    // Whether what's made next, where it can end, should.
+    fn deep(self) -> bool {
+        let level = self.level()
+        let big = self.made.len() / (BIG * usize.wrap(self.size))
+        return level > DEEP or (big > 0 and level > (DEEP_IN_A_BIG_ONE / big).max(2))
+    }
+
+    // Whether the next choice is a new one.
+    fn fresh(self) -> bool {
+        let new = not self.replay or (self.then_new and self.at >= self.given.len())
+        return new and self.made.len() < MOST_CHOICES and self.level() <= ALL_PLAIN
+    }
+
+    fn write(mut self, n: u64, most: u64, of: Of) {
+        self.shape = mix(self.shape, most)
+        if self.made.len() < MOST_CHOICES {
+            self.made.push(n)
+            if self.tells {
+                self.asks.push(Ask { of: of, most: most, before: self.next })
+            }
+            return
+        }
+        self.more_made += 1
+        if self.more_made > MOST_ASKED - MOST_CHOICES {
+            panic("a generator made more than {MOST_ASKED} choices for one input, so it may never end")
+        }
+    }
+
+    // The next choice given again, or the plainest where there's none, or it isn't one of these.
+    fn again(mut self, most: u64, of: Of) -> u64 {
+        return self.again_within(most, most, of)
+    }
+
+    // The same where only those up to `limit` can be made just now.
+    fn again_within(mut self, limit: u64, most: u64, of: Of) -> u64 {
+        var n: u64 = 0
+        var led: usize = 0
+        if self.at < self.given.len() {
+            if self.given[self.at] <= limit and self.level() <= ALL_PLAIN {
+                n = self.given[self.at]
+            }
+        } else if self.next < self.led.len() {
+            if let c = of.choice(self.led[self.next]) {
+                if c <= limit {
+                    n = c
+                    led = 1
+                }
+            }
+        }
+        self.at += 1
+        self.write(n, most, of)
+        self.next += led
+        return n
+    }
+
+    // Now and then, a choice made a little earlier, so values come up twice.
+    fn seen(mut self, n: u64, most: u64) -> u64 {
+        if self.made.len() > 0 and self.random.below(12) == 0 {
+            let back = self.random.index(self.made.len().min(12))
+            let old = self.made[self.made.len() - 1 - back]
+            if old <= most {
+                return old
+            }
+        }
+        return n
+    }
+
+    fn begin(mut self) {
+        self.open.push(self.made.len())
+        if self.open.len() > TOO_DEEP {
+            panic(ENDLESS)
+        }
+    }
+
+    fn end(mut self) {
+        let from = self.open.pop() ?? 0
+        if self.made.len() > from {
+            self.spans.push(Span { from: from, to: self.made.len() })
+        }
+    }
+
+    /// Says that this value isn't one to test, so it's passed over and another is made. When most
+    /// are, the test fails, since it would be testing very little: make values that fit instead.
+    pub fn refuse(mut self) {
+        self.refused = true
+    }
+
+    /// A whole number from `lo` to `hi`, both included. The plainest is 0, or whichever end is
+    /// nearest to it.
+    pub fn int(mut self, lo: i64, hi: i64) -> i64 {
+        if lo > hi {
+            panic("`int` needs its first number at or below its second, and {lo} is above {hi}")
+        }
+        let most = u64.wrap(hi).wrapping_sub(u64.wrap(lo))
+        if not self.fresh() {
+            return int_at(self.again(most, Of.Int(lo, hi)), lo, hi)
+        }
+        let v = self.some_int(lo, hi, 0i64.max(lo).min(hi))
+        let n = self.seen(place_of_int(v, lo, hi), most)
+        self.write(n, most, Of.Int(lo, hi))
+        return int_at(n, lo, hi)
+    }
+
+    // A new number between the two: one of those at which code goes wrong, one of any size, or one
+    // near `zero`.
+    fn some_int(mut self, lo: i64, hi: i64, zero: i64) -> i64 {
+        let room = u64.wrap(hi).wrapping_sub(u64.wrap(lo))
+        let kind = self.random.below(8)
+        if kind < 2 {
+            let one = 1i64 << i64.wrap(self.random.below(63))
+            let odd = [lo, hi, lo.saturating_add(1), hi.saturating_sub(1), 0, 1, -1, one, one - 1, one.saturating_add(1),
+                -one, -one - 1, i64(i32.MAX) + 1]
+            let v = odd[self.random.index(odd.len())]
+            if v >= lo and v <= hi {
+                return v
+            }
+        } else if kind > 3 {
+            let bits = self.random.below((self.size / 2 + 2).min(63)) + 1
+            let far = i64.wrap(self.random.below(1u64 << bits))
+            let v = if self.random.coin() { zero.saturating_add(far) } else { zero.saturating_sub(far) }
+            if v >= lo and v <= hi {
+                return v
+            }
+        }
+        let n = if room == u64.MAX { self.random.next_u64() } else { self.random.below(room + 1) }
+        return i64.wrap(u64.wrap(lo).wrapping_add(n))
+    }
+
+    /// A whole number from `lo` to `hi`, both included, for those an `i64` can't hold. The plainest
+    /// is `lo`.
+    pub fn uint(mut self, lo: u64, hi: u64) -> u64 {
+        if lo > hi {
+            panic("`uint` needs its first number at or below its second, and {lo} is above {hi}")
+        }
+        let most = hi - lo
+        if not self.fresh() {
+            return lo + self.again(most, Of.Uint(lo, hi))
+        }
+        let kind = self.random.below(8)
+        var n = if most == u64.MAX { self.random.next_u64() } else { self.random.below(most + 1) }
+        if kind < 2 {
+            let one = 1u64 << self.random.below(64)
+            let odd: List<u64> = [0, most, 1, most.saturating_sub(1), one, one - 1, one | 1]
+            let v = odd[self.random.index(odd.len())]
+            if v <= most {
+                n = v
+            }
+        } else if kind > 3 {
+            let bits = self.random.below((self.size / 2 + 2).min(63)) + 1
+            let v = self.random.below(1u64 << bits)
+            if v <= most {
+                n = v
+            }
+        }
+        n = self.seen(n, most)
+        self.write(n, most, Of.Uint(lo, hi))
+        return lo + n
+    }
+
+    /// A length, or an index into something that long, from `lo` to `hi`, both included.
+    pub fn index(mut self, lo: usize, hi: usize) -> usize {
+        return usize.wrap(self.uint(u64(lo), u64(hi)))
+    }
+
+    /// `false`, the plainer, or `true`.
+    pub fn bool(mut self) -> bool {
+        return self.flag(1, 2)
+    }
+
+    // `true` `n` times in `of`, when it's new.
+    fn flag(mut self, n: u64, of: u64) -> bool {
+        if not self.fresh() {
+            return self.again(1, Of.YesNo) == 1
+        }
+        let yes = self.random.below(of) < n
+        self.write(if yes { 1 } else { 0 }, 1, Of.YesNo)
+        return yes
+    }
+
+    /// A number from 0 up to, not including, `n`, each as likely as the others: which of `n` things
+    /// to do or make. The plainest is 0, so put the plainest thing first.
+    pub fn pick(mut self, n: usize) -> usize {
+        if n == 0 {
+            panic("`pick` needs something to pick from")
+        }
+        let most = u64(n) - 1
+        if not self.fresh() {
+            return usize.wrap(self.again(most, Of.Uint(0, most)))
+        }
+        let i = self.random.below(u64(n))
+        self.write(i, most, Of.Uint(0, most))
+        return usize.wrap(i)
+    }
+
+    /// Which of `n` variants to make, for a generator that calls itself, where the first `ends` don't
+    /// hold another of what it makes: once values nest deep, or the input is big, only those are picked.
+    pub fn variant(mut self, n: usize, ends: usize) -> usize {
+        let of = Of.Uint(0, u64(n) - 1)
+        let ended = self.goes >= MOST_GOES
+        if ends > 0 and self.fresh() and (ended or self.deep()) {
+            let i = self.random.index(ends)
+            self.write(u64(i), u64(n) - 1, of)
+            return i
+        }
+        if ends > 0 and ended {
+            return usize.wrap(self.again_within(u64(ends) - 1, u64(n) - 1, of))
+        }
+        let i = self.pick(n)
+        if i >= ends {
+            self.goes += 1
+        }
+        return i
+    }
+
+    /// The same for the code `@arbitrary` writes for an enum that holds values of other types:
+    /// `ends(i, within)` says whether the variant `i` can end with no more than `within` of those, one
+    /// inside another. The plainest is the first of those that end soonest.
+    pub fn variant_of(mut self, n: usize, ends: fn(usize, usize) -> bool) -> usize {
+        let first = ends_soonest(n, ends)
+        if self.fresh() and self.deep() {
+            self.write(0, u64(n) - 1, Of.Uint(0, u64(n) - 1))
+            return first
+        }
+        let i = self.pick(n)
+        return if i == 0 { first } else if i <= first { i - 1 } else { i }
+    }
+
+    /// A value made by `item`, which is counted as nested in the one being made. A generator that
+    /// calls itself calls itself through this, `list` or `maybe`, so that what it makes stops nesting.
+    pub fn nested<T>(mut self, item: fn(mut Source) -> T) -> T {
+        self.depth += 1
+        if self.depth > TOO_DEEP {
+            panic(ENDLESS)
+        }
+        let from = self.made.len()
+        let v = item(mut self)
+        self.depth -= 1
+        // What takes more than one choice is left out, or made plain, as one.
+        let to = self.made.len()
+        if to > from + 1 {
+            let last = if self.spans.is_empty() { Span { from: 0, to: 0 } } else { self.spans[self.spans.len() - 1] }
+            if last.from != from or last.to != to {
+                self.spans.push(Span { from: from, to: to })
+            }
+        }
+        return v
+    }
+
+    /// Any float: whole numbers, simple fractions, both zeros, the infinities, NaN, the least and
+    /// the greatest, or any bits at all. The plainest is 0.
+    pub fn float(mut self) -> f64 {
+        self.begin()
+        let kind = if self.fresh() { self.random.below(8) } else { 0 }
+        let v = match self.pick_as(4, if kind < 3 { 0 } else if kind < 5 { 1 } else if kind < 7 { 2 } else { 3 }) {
+            0 => f64.nearest(self.int(-9007199254740992, 9007199254740992)),
+            1 => {
+                let n = f64.nearest(self.int(-1000000, 1000000))
+                n / f64.nearest(self.int(1, 1000))
+            },
+            2 => f64.from_bits(ODD_FLOATS[self.pick(ODD_FLOATS.len())]),
+            _ => f64.from_bits(self.uint(0, u64.MAX)),
+        }
+        self.end()
+        return v
+    }
+
+    /// The same for an `f32`, with bits of its own: its own least and greatest, not a `f64`'s rounded.
+    pub fn float32(mut self) -> f32 {
+        self.begin()
+        let kind = if self.fresh() { self.random.below(8) } else { 0 }
+        let v = match self.pick_as(4, if kind < 2 { 0 } else if kind < 4 { 1 } else if kind < 6 { 2 } else { 3 }) {
+            0 => f32.nearest(self.int(-16777216, 16777216)),
+            1 => {
+                let n = f32.nearest(self.int(-1000000, 1000000))
+                n / f32.nearest(self.int(1, 1000))
+            },
+            2 => f32.from_bits(ODD_FLOATS32[self.pick(ODD_FLOATS32.len())]),
+            _ => f32.from_bits(u32.wrap(self.uint(0, u64(u32.MAX)))),
+        }
+        self.end()
+        return v
+    }
+
+    // One of `n`, which is `i` when it's new.
+    fn pick_as(mut self, n: u64, i: u64) -> u64 {
+        if not self.fresh() {
+            return self.again(n - 1, Of.Uint(0, n - 1))
+        }
+        self.write(i, n - 1, Of.Uint(0, n - 1))
+        return i
+    }
+
+    /// A finite float from `lo` to `hi`, both included.
+    pub fn float_in(mut self, lo: f64, hi: f64) -> f64 {
+        if not (lo <= hi and lo.is_finite() and hi.is_finite()) {
+            panic("`float_in` needs two finite numbers, the first at or below the second")
+        }
+        self.begin()
+        let zero = 0.0.max(lo).min(hi)
+        let v = match self.pick(4) {
+            0 => zero,
+            1 => lo,
+            2 => hi,
+            _ => {
+                let part = f64.nearest(self.int(0, 9007199254740992)) / 9007199254740992.0
+                (lo * (1.0 - part) + hi * part).max(lo).min(hi)
+            },
+        }
+        self.end()
+        return v
+    }
+
+    /// Any rune. The plainest is `a`.
+    pub fn rune(mut self) -> rune {
+        if not self.fresh() {
+            return rune_of(self.again(RUNES, Of.Rune))
+        }
+        let kind = self.random.below(20)
+        var n = if kind < 13 {
+            self.random.below(95)
+        } else if kind < 17 {
+            number_of(rune.try_from(ODD_RUNES[self.random.index(ODD_RUNES.len())]) ?? 'a')
+        } else if kind < 19 {
+            self.random.below(0x3000)
+        } else {
+            self.random.below(RUNES + 1)
+        }
+        n = self.seen(n, RUNES)
+        self.write(n, RUNES, Of.Rune)
+        return rune_of(n)
+    }
+
+    /// Text of `lo` to `hi` runes, any of them.
+    pub fn text(mut self, lo: usize, hi: usize) -> String {
+        var out = String()
+        let want = self.length(lo, hi)
+        self.begin()
+        for i in 0..hi {
+            self.begin()
+            let goes = i < lo or self.more(i < want)
+            if goes {
+                out.push(self.rune())
+            }
+            self.end()
+            if not goes {
+                break
+            }
+        }
+        self.end()
+        return out
+    }
+
+    /// `lo` to `hi` bytes, any of them, so usually not UTF-8.
+    pub fn bytes(mut self, lo: usize, hi: usize) -> List<u8> {
+        return self.list(lo, hi, any<u8>)
+    }
+
+    /// The bytes of a text of `lo` to `hi` runes with up to four things done to them that break UTF-8, for
+    /// code that reads text it doesn't trust: the end cut off, a byte left out, put in or changed by a
+    /// bit, a rune in more bytes than it takes, half of a UTF-16 pair, or a number past the last rune.
+    /// The plainest has nothing done to it.
+    pub fn broken_text(mut self, lo: usize, hi: usize) -> List<u8> {
+        var b = self.text(lo, hi).to_bytes()
+        for _ in 0..4 {
+            self.begin()
+            let goes = self.flag(3, 4)
+            if goes {
+                self.break_text(mut b)
+            }
+            self.end()
+            if not goes {
+                break
+            }
+        }
+        return b
+    }
+
+    fn break_text(mut self, b: mut List<u8>) {
+        let how = self.pick(7)
+        let at = self.index(0, b.len())
+        match how {
+            0 => b.truncate(at),
+            1 => if at < b.len() {
+                _ = b.remove(at)
+            },
+            2 => b.insert(at, u8.wrap(self.uint(0x80, 0xFF))),
+            3 => {
+                let bit = self.pick(8)
+                if at < b.len() {
+                    b[at] = b[at] ^ u8.wrap(1u32 << i32.wrap(bit))
+                }
+            },
+            4 => {
+                let len = 2 + self.pick(3)
+                let most: u64 = if len == 2 { 0x7F } else if len == 3 { 0x7FF } else { 0xFFFF }
+                put_code(mut b, at, u32.wrap(self.uint(0, most)), len)
+            },
+            5 => put_code(mut b, at, u32.wrap(self.uint(0xD800, 0xDFFF)), 3),
+            _ => put_code(mut b, at, u32.wrap(self.uint(0x110000, 0x1FFFFF)), 4),
+        }
+    }
+
+    /// `lo` to `hi` values, each made by `item`.
+    pub fn list<T>(mut self, lo: usize, hi: usize, item: fn(mut Source) -> T) -> List<T> {
+        var out = List<T>()
+        let want = self.length(lo, hi)
+        self.begin()
+        for i in 0..hi {
+            self.begin()
+            let goes = i < lo or self.more(i < want)
+            if goes {
+                out.push(item(mut self))
+            }
+            self.end()
+            if not goes {
+                break
+            }
+        }
+        self.end()
+        return out
+    }
+
+    /// `none`, the plainer, or a value made by `item`.
+    pub fn maybe<T>(mut self, item: fn(mut Source) -> T) -> T? {
+        self.begin()
+        let likely: u64 = if self.deep() { 0 } else { 3 }
+        let v = if self.flag(likely, 4) { some(item(mut self)) } else { none }
+        self.end()
+        return v
+    }
+
+    /// A copy of one of `items`, each as likely as the others. The plainest is the first.
+    pub fn one_of<T>(mut self, items: List<T>) -> T {
+        let i = self.pick(items.len())
+        var one: List<T> = items[i..i + 1]
+        return one.pop()!
+    }
+
+    // How long a new list or text should be. It isn't written down: each element says whether it's
+    // there, so one can be left out without the rest changing.
+    fn length(mut self, lo: usize, hi: usize) -> usize {
+        if lo > hi {
+            panic("the least length, {lo}, is above the most, {hi}")
+        }
+        if not self.fresh() or self.deep() {
+            return lo
+        }
+        let room = u64(hi - lo)
+        let most = if self.random.below(10) == 0 { room } else { room.min(self.size / 6 + 1) }
+        return lo + usize.wrap(self.random.below(most + 1))
+    }
+
+    fn more(mut self, yes: bool) -> bool {
+        if not self.fresh() {
+            return self.again(1, Of.YesNo) == 1
+        }
+        self.write(if yes { 1 } else { 0 }, 1, Of.YesNo)
+        return yes
+    }
+
+    // Which of `n` simpler values to go on to, from 1, or 0 to stop, which is all a new input does.
+    fn step(mut self, n: usize) -> usize {
+        let most = u64(n)
+        self.ways = 0
+        var i: u64 = 0
+        if self.fresh() {
+            self.write(0, most, Of.Uint(0, most))
+        } else {
+            i = self.again(most, Of.Uint(0, most))
+        }
+        if i == 0 {
+            self.ways = n
+        }
+        return usize.wrap(i)
+    }
+}
+
+// Which of `n` variants can end with the fewest values inside one another, the first of them.
+fn ends_soonest(n: usize, ends: fn(usize, usize) -> bool) -> usize {
+    for within in 0..8usize {
+        for i in 0..n {
+            if ends(i, within) {
+                return i
+            }
+        }
+    }
+    return 0
+}
+
+// Puts `code` into `b` at `at`, as UTF-8 writes a number in `n` bytes, whether or not it may.
+fn put_code(b: mut List<u8>, at: usize, code: u32, n: usize) {
+    var left = code
+    for _ in 1..n {
+        b.insert(at, u8.wrap(0x80 | (left & 0x3F)))
+        left = left >> 6
+    }
+    let lead: u32 = if n == 2 { 0xC0 } else if n == 3 { 0xE0 } else { 0xF0 }
+    b.insert(at, u8.wrap(lead | left))
+}
+
+// --- types that can be made --------------------------------------------------------------------
+
+/// A type that says how to make any value of it, and how one is written in Calx. `@arbitrary`
+/// writes it for a struct or an enum. Every number, `bool`, `char`, `rune`, `String` and list
+/// has it.
+pub interface Arbitrary {
+    /// Any value of the type.
+    fn arbitrary(s: mut Source) -> Self
+
+    /// The value as Calx code that makes it, so a failing input can be pasted into a test. Sets and
+    /// maps, which have no such code of their own, are written as their type and what they hold.
+    fn written(self) -> String
+
+    /// Whether one can be made with no more than `within` values of other types that say how they're
+    /// made, one inside another. `@arbitrary` writes it for a type that holds some, so that those which
+    /// hold each other end. One written by hand says yes, and ends by itself.
+    fn arbitrary_ends(within: usize) -> bool {
+        _ = within
+        return true
+    }
+}
+
+/// Any value of a type that has `Arbitrary`, for where a function that makes one is wanted:
+/// `s.list(0, 10, any<i32>)`.
+pub fn any<T: Arbitrary>(s: mut Source) -> T {
+    return s.nested(arbitrary_of<T>)
+}
+
+fn arbitrary_of<T: Arbitrary>(s: mut Source) -> T {
+    return T.arbitrary(mut s)
+}
+
+/// `T.arbitrary_ends`, for the code `@arbitrary` writes.
+pub fn ends_within<T: Arbitrary>(within: usize) -> bool {
+    return T.arbitrary_ends(within)
+}
+
+impl Arbitrary for i8 {
+    fn arbitrary(s: mut Source) -> i8 {
+        return i8.wrap(s.int(-128, 127))
+    }
+    fn written(self) -> String {
+        return "{self}"
+    }
+}
+
+impl Arbitrary for i16 {
+    fn arbitrary(s: mut Source) -> i16 {
+        return i16.wrap(s.int(-32768, 32767))
+    }
+    fn written(self) -> String {
+        return "{self}"
+    }
+}
+
+impl Arbitrary for i32 {
+    fn arbitrary(s: mut Source) -> i32 {
+        return i32.wrap(s.int(i64(i32.MIN), i64(i32.MAX)))
+    }
+    fn written(self) -> String {
+        return "{self}"
+    }
+}
+
+impl Arbitrary for i64 {
+    fn arbitrary(s: mut Source) -> i64 {
+        return s.int(i64.MIN, i64.MAX)
+    }
+    fn written(self) -> String {
+        return "{self}"
+    }
+}
+
+impl Arbitrary for u8 {
+    fn arbitrary(s: mut Source) -> u8 {
+        return u8.wrap(s.uint(0, 255))
+    }
+    fn written(self) -> String {
+        return "{self}"
+    }
+}
+
+impl Arbitrary for u16 {
+    fn arbitrary(s: mut Source) -> u16 {
+        return u16.wrap(s.uint(0, 65535))
+    }
+    fn written(self) -> String {
+        return "{self}"
+    }
+}
+
+impl Arbitrary for u32 {
+    fn arbitrary(s: mut Source) -> u32 {
+        return u32.wrap(s.uint(0, u64(u32.MAX)))
+    }
+    fn written(self) -> String {
+        return "{self}"
+    }
+}
+
+impl Arbitrary for u64 {
+    fn arbitrary(s: mut Source) -> u64 {
+        return s.uint(0, u64.MAX)
+    }
+    fn written(self) -> String {
+        return "{self}"
+    }
+}
+
+impl Arbitrary for usize {
+    fn arbitrary(s: mut Source) -> usize {
+        return usize.wrap(s.uint(0, u64(usize.wrap(u64.MAX))))
+    }
+    fn written(self) -> String {
+        return "{self}"
+    }
+}
+
+impl Arbitrary for bool {
+    fn arbitrary(s: mut Source) -> bool {
+        return s.bool()
+    }
+    fn written(self) -> String {
+        return "{self}"
+    }
+}
+
+impl Arbitrary for f64 {
+    fn arbitrary(s: mut Source) -> f64 {
+        return s.float()
+    }
+    fn written(self) -> String {
+        return if self.is_finite() { "{self}" } else { "f64.from_bits({self.to_bits()})" }
+    }
+}
+
+impl Arbitrary for f32 {
+    fn arbitrary(s: mut Source) -> f32 {
+        return s.float32()
+    }
+    fn written(self) -> String {
+        return if self.is_finite() { "{self}f32" } else { "f32.from_bits({self.to_bits()})" }
+    }
+}
+
+impl Arbitrary for rune {
+    fn arbitrary(s: mut Source) -> rune {
+        return s.rune()
+    }
+    fn written(self) -> String {
+        return "'{escaped(self, '\'')}'"
+    }
+}
+
+impl Arbitrary for char {
+    fn arbitrary(s: mut Source) -> char {
+        return char.wrap(s.uint(0, 65535))
+    }
+    fn written(self) -> String {
+        return "char.wrap({u16(self)})"
+    }
+}
+
+impl Arbitrary for String {
+    fn arbitrary(s: mut Source) -> String {
+        return s.text(0, 64)
+    }
+    fn written(self) -> String {
+        var out = String("\"")
+        for r in self.runes() {
+            out.push_str(escaped(r, '"'))
+        }
+        out.push('"')
+        return out
+    }
+}
+
+impl<T: Arbitrary> Arbitrary for List<T> {
+    fn arbitrary(s: mut Source) -> List<T> {
+        return s.list(0, 64, any<T>)
+    }
+    fn written(self) -> String {
+        return write_list(self, |x| x.written())
+    }
+}
+
+/// `xs` as a list is written in Calx, each element as `item` writes it. `@arbitrary` calls it.
+pub fn write_list<T, F: Fn(T) -> String>(xs: List<T>, item: F) -> String {
+    var out = String("[")
+    for i in 0..xs.len() {
+        if i > 0 {
+            out.push_str(", ")
+        }
+        out.push_str(item(xs[i]))
+    }
+    out.push(']')
+    return out
+}
+
+// A rune as it's written between `quote`s.
+fn escaped(r: rune, quote: rune) -> String {
+    if r == '\\' or r == quote or (quote == '"' and (r == '{' or r == '}')) {
+        return "\\{r}"
+    }
+    if r == '\n' {
+        return "\\n"
+    }
+    if r == '\r' {
+        return "\\r"
+    }
+    if r == '\t' {
+        return "\\t"
+    }
+    let c = u32(r)
+    if c < 32 or (c >= 127 and c < 160) or c == 0x301 or (c >= 0x200B and c < 0x2070) or c == 0xFEFF or c >= 0xE000 {
+        var hex = String()
+        var left = c
+        loop {
+            hex.push(rune("0123456789abcdef".byte_at(usize(left % 16))))
+            left = left / 16
+            if left == 0 {
+                break
+            }
+        }
+        var out = String("\\u\{")
+        for i in 0..hex.len() {
+            out.push(rune(hex.byte_at(hex.len() - 1 - i)))
+        }
+        out.push('}')
+        return out
+    }
+    return "{r}"
+}
+
+// --- making a failing input smaller ------------------------------------------------------------
+
+// What happened with one input.
+struct Trial {
+    failed: bool,
+    refused: bool,
+    message: String,
+    location: String,
+    choices: List<u64>,
+    spans: List<Span>,
+    shape: u64,
+    ways: usize,
+    end_shape: u64?,
+    // Whether it was the function that makes the input that panicked, so there's no input.
+    unmade: bool = false,
+}
+
+// Whether `a` makes a simpler input than `b`: fewer choices, or as many and the first that differs
+// is lower.
+fn simpler(a: List<u64>, b: List<u64>) -> bool {
+    if a.len() != b.len() {
+        return a.len() < b.len()
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return a[i] < b[i]
+        }
+    }
+    return false
+}
+
+// The most inputs tried to make one smaller, and how long it goes on.
+const MOST_TRIES: usize = 4000
+const MOST_NS: u64 = 20000000000
+
+struct Shrinker {
+    best: Trial,
+    tries: usize,
+    smaller: usize,
+    until: u64,
+    late: bool,
+}
+
+impl Shrinker {
+    fn done(self) -> bool {
+        return self.late or self.tries >= MOST_TRIES
+    }
+
+    // Runs the input `choices` make, and keeps it if it fails in the same way and is simpler. A
+    // failure of any other kind is another bug, so it isn't what this input shows.
+    fn attempt<R: Fn(Source) -> Trial>(mut self, choices: List<u64>, run: R) -> bool {
+        if not simpler(choices, self.best.choices) {
+            return false
+        }
+        return self.attempt_from(Source.from_choices(choices.copy()), run)
+    }
+
+    fn attempt_from<R: Fn(Source) -> Trial>(mut self, source: Source, run: R) -> bool {
+        if self.done() {
+            return false
+        }
+        self.tries += 1
+        if unsafe { cx_clock_ns() } > self.until {
+            self.late = true
+        }
+        let t = run(source)
+        if not t.failed or not same_failure(t, self.best) or not simpler(t.choices, self.best.choices) {
+            return false
+        }
+        self.best = t
+        self.smaller += 1
+        return true
+    }
+
+    fn with(self, i: usize, n: u64) -> List<u64> {
+        var c = self.best.choices.copy()
+        c[i] = n
+        return c
+    }
+
+    fn without(self, from: usize, to: usize) -> List<u64> {
+        var c: List<u64> = self.best.choices[..from]
+        c.extend(self.best.choices[to..])
+        return c
+    }
+
+    // Leaves out what belongs together, the biggest first.
+    fn leave_out<R: Fn(Source) -> Trial>(mut self, run: R) {
+        var i = self.best.spans.len()
+        while i > 0 and not self.done() {
+            i = (i - 1).min(self.best.spans.len())
+            if i < self.best.spans.len() {
+                let s = self.best.spans[i]
+                let c = self.without(s.from, s.to)
+                _ = self.attempt(c, run)
+            }
+        }
+        for n in [8usize, 4, 2, 1] {
+            var end = self.best.choices.len()
+            while end >= n and not self.done() {
+                let c = self.without(end - n, end)
+                if not self.attempt(c, run) {
+                    end -= 1
+                }
+                end = end.min(self.best.choices.len())
+            }
+        }
+    }
+
+    // Makes everything in a span plain at once.
+    fn make_plain<R: Fn(Source) -> Trial>(mut self, run: R) {
+        var i = self.best.spans.len()
+        while i > 0 and not self.done() {
+            i = (i - 1).min(self.best.spans.len())
+            if i < self.best.spans.len() {
+                let s = self.best.spans[i]
+                var c = self.best.choices.copy()
+                for k in s.from..s.to {
+                    c[k] = 0
+                }
+                _ = self.attempt(c, run)
+            }
+        }
+    }
+
+    // Puts a value that holds others in place of one it's in, as a branch of a tree for the tree.
+    fn go_inside<R: Fn(Source) -> Trial>(mut self, run: R) {
+        var i = self.best.spans.len()
+        while i > 0 and not self.done() {
+            i = (i - 1).min(self.best.spans.len())
+            var tried = 0
+            var k = i
+            while i < self.best.spans.len() and k > 0 and tried < 8 {
+                k -= 1
+                let (out, inner) = (self.best.spans[i], self.best.spans[k])
+                // Those within a span come before it, the last of them the nearest.
+                if inner.from < out.from {
+                    break
+                }
+                if inner.to > out.to or inner.to - inner.from < 2 or inner.to - inner.from == out.to - out.from {
+                    continue
+                }
+                tried += 1
+                var c: List<u64> = self.best.choices[..out.from]
+                c.extend(self.best.choices[inner.from..inner.to])
+                c.extend(self.best.choices[out.to..])
+                if self.attempt(c, run) {
+                    i = (i + 1).min(self.best.spans.len())
+                    break
+                }
+            }
+        }
+    }
+
+    // Goes on through the simpler values a shrinker of one's own gives, as long as one of them fails too.
+    fn go_on<R: Fn(Source) -> Trial>(mut self, run: R) {
+        var better = true
+        while better and self.best.ways > 0 {
+            better = false
+            let stop = self.best.choices.len() - 1
+            for way in 1..=self.best.ways {
+                if self.done() {
+                    return
+                }
+                let c = self.with(stop, u64(way))
+                self.tries += 1
+                let t = run(Source.from_choices(c))
+                if t.failed and t.location == self.best.location {
+                    self.best = t
+                    self.smaller += 1
+                    better = true
+                    break
+                }
+            }
+        }
+    }
+
+    // Lowers one choice as far as it goes, by `by` at a time: 2 keeps a number's sign.
+    fn lower<R: Fn(Source) -> Trial>(mut self, i: usize, by: u64, run: R) {
+        if i >= self.best.choices.len() {
+            return
+        }
+        // The least number of steps down that no longer fails is above `good`.
+        var good: u64 = 0
+        var bad = self.best.choices[i] / by + 1
+        while bad - good > 1 and not self.done() {
+            let mid = good + (bad - good) / 2
+            let top = self.best.choices.len()
+            if i >= top {
+                return
+            }
+            let now = self.best.choices[i]
+            let first = now + good * by
+            let c = self.with(i, first - mid * by)
+            if self.attempt(c, run) {
+                good = mid
+                if i >= self.best.choices.len() or self.best.choices[i] != first - mid * by {
+                    return
+                }
+            } else {
+                bad = mid
+            }
+        }
+    }
+
+    // Lowers each choice by round amounts, for inputs that fail only for some numbers, such as even
+    // ones or those that end in 777, which halving steps over.
+    fn lower_by_parts<R: Fn(Source) -> Trial>(mut self, run: R) {
+        for base in [10u64, 2] {
+            var i: usize = 0
+            while i < self.best.choices.len() and not self.done() {
+                // Twice the amount, as every other choice of a whole number is a negative one.
+                var part: u64 = 2
+                while self.best.choices[i] / base >= part {
+                    part = part * base
+                }
+                while part >= 2 and i < self.best.choices.len() and not self.done() {
+                    let n = self.best.choices[i]
+                    let c = self.with(i, n.saturating_sub(part))
+                    if n < part or not self.attempt(c, run) {
+                        part = part / base
+                    }
+                }
+                i += 1
+            }
+        }
+    }
+
+    // Lowers each choice between a few things, and makes everything after it anew, for when what
+    // the lower one leads to is of another kind.
+    fn choose_again<R: Fn(Source) -> Trial>(mut self, run: R) {
+        var i: usize = 0
+        while i < self.best.choices.len() and not self.done() {
+            for k in 0..self.best.choices[i].min(8) {
+                if i >= self.best.choices.len() or self.best.choices[i] <= k or self.best.choices[i] > 8 {
+                    break
+                }
+                for turn in 0..12u64 {
+                    var s = Source.new(mix(self.best.shape, k * 64 + turn))
+                    s.replay = true
+                    s.then_new = true
+                    s.given = self.best.choices[..i]
+                    s.given.push(k)
+                    if self.attempt_from(s, run) {
+                        break
+                    }
+                }
+            }
+            i += 1
+        }
+    }
+
+    fn lower_each<R: Fn(Source) -> Trial>(mut self, run: R) {
+        var i: usize = 0
+        while i < self.best.choices.len() and not self.done() {
+            let plain = self.with(i, 0)
+            if self.best.choices[i] > 0 and not self.attempt(plain, run) {
+                let one = self.with(i, 1)
+                _ = self.attempt(one, run)
+                self.lower(i, 2, run)
+                self.lower(i, 1, run)
+            }
+            i += 1
+        }
+    }
+
+    // Lowers a count and leaves out one of what it counted, for a length chosen on its own.
+    fn lower_and_leave<R: Fn(Source) -> Trial>(mut self, run: R) {
+        var i: usize = 0
+        while i < self.best.choices.len() and not self.done() {
+            let n = self.best.choices[i]
+            if n > 0 and n <= 256 {
+                var again = false
+                var tried = 0
+                for s in self.best.spans.copy() {
+                    if s.from > i and tried < 12 {
+                        tried += 1
+                        var c = self.without(s.from, s.to)
+                        c[i] = n - 1
+                        if self.attempt(c, run) {
+                            again = true
+                            break
+                        }
+                    }
+                }
+                if not again {
+                    for width in 1..=4usize {
+                        if i + 1 + width <= self.best.choices.len() {
+                            var c = self.without(i + 1, i + 1 + width)
+                            c[i] = n - 1
+                            if self.attempt(c, run) {
+                                again = true
+                                break
+                            }
+                        }
+                    }
+                }
+                if again {
+                    continue
+                }
+            }
+            i += 1
+        }
+    }
+
+    // Puts neighbours that belong together in order, the simpler first.
+    fn put_in_order<R: Fn(Source) -> Trial>(mut self, run: R) {
+        var i: usize = 0
+        while i < self.best.spans.len() and not self.done() {
+            let a = self.best.spans[i]
+            var next: Span? = none
+            for b in self.best.spans {
+                if b.from == a.to and b.to > b.from {
+                    next = some(b)
+                }
+            }
+            if let b = next {
+                var c: List<u64> = self.best.choices[..a.from]
+                c.extend(self.best.choices[b.from..b.to])
+                c.extend(self.best.choices[a.from..a.to])
+                c.extend(self.best.choices[b.to..])
+                _ = self.attempt(c, run)
+            }
+            i += 1
+        }
+    }
+
+    // Tries the least values of each choice one by one, for an input that fails for some numbers and not
+    // for those between, as when only what's left once it's divided by something counts.
+    // `choose_again` does that for those up to 8.
+    fn try_least<R: Fn(Source) -> Trial>(mut self, run: R) {
+        var i: usize = 0
+        while i < self.best.choices.len() and not self.done() {
+            if self.best.choices[i] > 8 {
+                for n in 1..self.best.choices[i].min(64) {
+                    let c = self.with(i, n)
+                    if self.attempt(c, run) {
+                        break
+                    }
+                }
+            }
+            i += 1
+        }
+    }
+
+    // Lowers two choices together by the same amount, for inputs that fail when two numbers are
+    // equal or a fixed way apart, or lowers the first and raises the second, for those that fail
+    // when their sum is big enough.
+    fn lower_pairs<R: Fn(Source) -> Trial>(mut self, run: R) {
+        var i: usize = 0
+        while i < self.best.choices.len() and not self.done() {
+            for j in i + 1..(i + 9).min(self.best.choices.len()) {
+                for raise in [false, true] {
+                    var step = self.best.choices[i] / 2 * 2
+                    while step > 0 and not self.done() {
+                        if j >= self.best.choices.len() or self.best.choices[i] < step {
+                            break
+                        }
+                        var c = self.best.choices.copy()
+                        c[i] -= step
+                        if raise {
+                            c[j] = c[j].saturating_add(step)
+                        } else if c[j] >= step {
+                            c[j] -= step
+                        } else {
+                            step = step / 4 * 2
+                            continue
+                        }
+                        if not self.attempt(c, run) {
+                            step = step / 4 * 2
+                        } else if i < self.best.choices.len() {
+                            // Further at once, or an input that fails for each multiple of something would
+                            // go down by one of them at a time.
+                            step = step.saturating_mul(2).min(self.best.choices[i] / 2 * 2)
+                        }
+                    }
+                }
+            }
+            i += 1
+        }
+    }
+}
+
+fn shrink<R: Fn(Source) -> Trial>(first: own Trial, most_ns: u64, run: R) -> Shrinker {
+    var s = Shrinker { best: first, tries: 0, smaller: 0, until: unsafe { cx_clock_ns() } + most_ns, late: false }
+    loop {
+        let before = s.smaller
+        s.leave_out(run)
+        s.go_inside(run)
+        s.make_plain(run)
+        s.lower_each(run)
+        s.lower_and_leave(run)
+        s.put_in_order(run)
+        s.lower_pairs(run)
+        // These take more tries, so they wait until the others find nothing.
+        if s.smaller == before {
+            s.try_least(run)
+            s.lower_by_parts(run)
+            s.choose_again(run)
+        }
+        if s.smaller == before or s.done() {
+            s.go_on(run)
+            return s
+        }
+    }
+}
+
+// --- running a property ------------------------------------------------------------------------
+
+const PASSED_OVER: str = "std.check: this input is passed over"
+
+/// Inside a property, passes over an input unless `fits`: it counts as neither held nor failed.
+/// Making inputs that fit in the first place tests more, so a test most of whose inputs are passed
+/// over fails, and says so.
+pub fn assume(fits: bool) {
+    if not fits {
+        panic(PASSED_OVER)
+    }
+}
+
+/// Panics unless `got` is equal to `expected`, and says what both are.
+@track_caller
+pub fn same<T: Equal + Display>(got: T, expected: T) {
+    if got != expected {
+        panic("got {got}, expected {expected}")
+    }
+}
+
+// The address of the function `f`, for the code `@property` writes. 0 for what can't be one.
+pub fn check_place<F>(f: F) -> u64 {
+    unsafe {
+        let at = addr_of(f)
+        return if at.add(1).addr() - at.addr() == 8 { at.cast<u64>().read() } else { 0 }
+    }
+}
+
+// Where the function that starts at `address` is, as a panic's trace says it: `shapes.calx:16`. Empty
+// when it can't be told, as when the linker made one function of two that are alike.
+fn place_of(address: u64, name: String) -> String {
+    if address == 0 {
+        return String()
+    }
+    var bytes = List<u8>()
+    unsafe {
+        // A call returns to the byte after it, so that's what a trace is made of.
+        let (at, one): (List<u64>, List<u32>) = ([address + 1], [1])
+        let names = cx_stacks_names(at.as_ptr(), one.as_ptr(), 1)
+        let n = cx_stacks_names_len(names, 0)
+        if n > 0 {
+            bytes.reserve(n)
+            _ = memcpy(bytes.as_mut_ptr(), cx_stacks_names_text(names, 0), n)
+            bytes.set_len(n)
+        }
+        cx_stacks_names_free(names)
+    }
+    // `\tat shapes.few_sides(shapes.calx:16)`, and a line for each function that's inlined there.
+    for line in (String.from_utf8(bytes) ?? "").lines() {
+        if let from = line.find(".{name}(") {
+            let at = line[from + name.len() + 2..].trim_end()
+            if at.ends_with(")") and at.contains(".calx:") {
+                return at[..at.len() - 1]
+            }
+        }
+    }
+    return String()
+}
+
+// An optimized build can lose the property's symbol or point it at the generated
+// wrapper. Use the assertion in that case. The caller still identifies the wrapper
+// even without an address. Plain check calls keep their own call site.
+@track_caller
+fn failure_place(address: u64, name: String, t: Trial) -> String {
+    let home = place_of(address, name)
+    if (home.is_empty() or home.contains(".property.calx:")) and not t.location.contains(".property.calx:") {
+        if address != 0 or caller().file.ends_with(".property.calx") {
+            return t.location.copy()
+        }
+    }
+    return home
+}
+
+// What a failure says and where. In what `@property` wrote that's no place in the program, so then it's
+// where the property is.
+fn place(t: Trial, home: String) -> String {
+    if not t.location.contains(".property.calx:") {
+        return "{t.message}, at {t.location}"
+    }
+    return if home.is_empty() { t.message.copy() } else { "{t.message}, at {home}" }
+}
+
+// Ends the test, at the property if it's known where that is, or where `check` was called.
+@track_caller
+fn end_test(what: String, home: String) {
+    if home.is_empty() {
+        panic(what)
+    }
+    var at = home.to_bytes()
+    at.extend([0, 0])
+    unsafe {
+        cx_panic_begin(at.as_ptr())
+        print(what)
+        cx_panic_end()
+    }
+}
+
+fn outcome(s: own Source, p: Panic?) -> Trial {
+    var refused = s.refused
+    var message = String()
+    var location = String()
+    if let e = p {
+        if e.message == PASSED_OVER {
+            refused = true
+        }
+        message = e.message.copy()
+        location = e.location.copy()
+    }
+    return Trial { failed: not refused and not location.is_empty(), refused: refused, message: message, location: location,
+        choices: s.made, spans: s.spans, shape: s.shape, ways: s.ways, end_shape: s.end_shape }
+}
+
+// Where the program was when it panicked. One in here is about what it was called with, as when `int`
+// gets a range that's empty, so that's where the call is.
+fn called_at(p: Panic) -> String {
+    if not p.location.contains("/std/check.calx:") {
+        return p.location.copy()
+    }
+    for line in p.trace.lines() {
+        if line.starts_with("\tat std.check.") or line.contains(".arbitrary.calx:") or line.contains(".property.calx:") {
+            continue
+        }
+        let from = line.find_last("(") else continue
+        if line.ends_with(")") {
+            return line[from + 1..line.len() - 1].copy()
+        }
+    }
+    return p.location.copy()
+}
+
+// What a message says but for the numbers and the quoted text in it, which change with the input.
+fn kind_of(message: String) -> String {
+    var out = String()
+    var quote: rune? = none
+    for r in message.runes() {
+        if let q = quote {
+            if r == q {
+                quote = none
+            }
+        } else if r == '"' or r == '`' {
+            quote = some(r)
+        } else if (r < '0' or r > '9') and r != '-' and r != '.' {
+            out.push(r)
+        }
+    }
+    return out
+}
+
+// Whether two failures are of one mistake: they're at the same place, or, for errors that a property
+// gave, which all end up in what `@property` wrote, they say the same but for numbers and quotes.
+fn same_failure(a: Trial, b: Trial) -> bool {
+    if a.location != b.location or a.unmade != b.unmade {
+        return false
+    }
+    return not a.location.contains(".property.calx:") or kind_of(a.message) == kind_of(b.message)
+}
+
+// What `make` gives, or one gone to from it if there's a `smaller`, or the panic it ended in, and the
+// source with the choices made until then. It's reached through a pointer, so that a panic part way
+// through leaves them.
+fn made_from<T>(source: own Source, make: fn(mut Source) -> T, smaller: (fn(T) -> List<T>)?) -> (Source, T?, Panic?) {
+    unsafe {
+        let at = Box(source).into_ptr()
+        var v: T? = none
+        var p: Panic? = none
+        match isolate_unsafe(|| {
+            var b = at.to_box()
+            let one = if let f = smaller { gone_on(mut b.value, make, f) } else { make(mut b.value) }
+            _ = b.into_ptr()
+            one
+        }) {
+            ok(one) => v = some(one),
+            err(e) => p = some(e),
+        }
+        return (at.to_box().value.copy(), v, p)
+    }
+}
+
+fn trial<T, F: Fn(T)>(source: own Source, make: fn(mut Source) -> T, holds: F, smaller: (fn(T) -> List<T>)?) -> Trial {
+    let (s, made, p) = made_from(source, make, smaller)
+    if let v = made {
+        return trial_of(s, v, holds)
+    }
+    var t = outcome(s, p)
+    if let e = p {
+        t.location = called_at(e)
+    }
+    t.unmade = t.failed
+    return t
+}
+
+fn trial_of<T, F: Fn(T)>(s: own Source, v: T, holds: F) -> Trial {
+    if s.refused {
+        return outcome(s, none)
+    }
+    if let err(e) = isolate(|| holds(v)) {
+        return outcome(s, some(e))
+    }
+    return outcome(s, none)
+}
+
+// An input as it's written, and what it was made from.
+struct Told {
+    text: String,
+    choices: List<u64>,
+    shape: u64,
+    asks: List<Ask>,
+    end_shape: u64?,
+    // Whether it's a run of steps that a panic cut short.
+    cut: bool,
+}
+
+fn told(s: own Source, text: own String, cut: bool = false) -> Told {
+    return Told { text: text, choices: s.made, shape: s.shape, asks: s.asks, end_shape: s.end_shape, cut: cut }
+}
+
+fn telling(s: Source) -> Source {
+    var t = s.copy()
+    t.tells = true
+    return t
+}
+
+// What each choice gave, for a file of kept inputs.
+fn answers(t: Told) -> String {
+    var out = String()
+    for i in 0..t.asks.len() {
+        if i > 0 {
+            out.push(',')
+        }
+        out.push_str(t.asks[i].of.answer(t.choices[i]).text())
+    }
+    return out
+}
+
+fn show_of<S: Fn(Source) -> Told>(tell: S, choices: List<u64>) -> String {
+    return tell(Source.from_choices(choices.copy())).text
+}
+
+// --- an input whose function has changed -------------------------------------------------------
+
+// How much of the start and the end of `a` is as in `want`, which may be only the start of it.
+fn alike(a: String, want: String, whole: bool) -> usize {
+    let n = a.len().min(want.len())
+    var from: usize = 0
+    while from < n and a.byte_at(from) == want.byte_at(from) {
+        from += 1
+    }
+    var to: usize = 0
+    while whole and to < n - from and a.byte_at(a.len() - 1 - to) == want.byte_at(want.len() - 1 - to) {
+        to += 1
+    }
+    return from + to
+}
+
+// The whole numbers and the runes in an input as it was written, which may be what a choice gives now.
+fn answers_in(text: String) -> List<Answer> {
+    var out = List<Answer>()
+    var n: u64? = none
+    var below = false
+    var was = ' '
+    for r in text.runes() {
+        if r >= '0' and r <= '9' {
+            let digit = u64(u32(r) - 48)
+            if n == none {
+                below = was == '-'
+            }
+            n = some((n ?? 0).saturating_mul(10).saturating_add(digit))
+        } else if let whole = n {
+            out.push(Answer.Number(below and whole > 0, whole))
+            n = none
+        }
+        was = r
+    }
+    if let whole = n {
+        out.push(Answer.Number(below and whole > 0, whole))
+    }
+    for r in text.runes() {
+        out.push(Answer.Rune(u32(r)))
+    }
+    return out
+}
+
+// Whether these choices are those of `t`, each between the same things. A run of steps that failed when
+// it was kept, and doesn't now, goes on to ask whether there's another step, which is no change.
+fn is_kept(choices: List<u64>, shape: u64, end_shape: u64?, t: Token) -> bool {
+    return if end_shape == some(t.shape) {
+        choices[..choices.len() - 1] == t.choices
+    } else {
+        shape == t.shape and choices == t.choices
+    }
+}
+
+// Whether these are the first of the choices of `t`, but not all.
+fn starts(choices: List<u64>, t: Token) -> bool {
+    return choices.len() < t.choices.len() and choices == t.choices[..choices.len()]
+}
+
+// The most inputs made to find a kept one again, how many different answers are tried for one choice,
+// and how long it takes at most for all those of a test.
+const MOST_MADE: usize = 50000
+const MOST_WAYS: u64 = 4096
+const MOST_MADE_NS: u64 = 10000000000
+
+// The choices that make a kept input, or `none` if none were found: those kept with it, or if the
+// function that makes it has changed, others. What each choice gave is given again, each in its turn.
+// Where that makes another input, one choice after another is given something else, and what's left
+// from there on, as long as the input it makes is more like the kept one. An input is the kept one only
+// if it's written the same, or if it's a run of steps that starts the same and fails sooner.
+fn made_again<S: Fn(Source) -> Told>(kept: Input, until: u64, tell: S) -> List<u64>? {
+    let now = tell(Source.from_choices(kept.token.choices.copy()))
+    let sooner = now.cut and starts(now.choices, kept.token)
+    let hash = kept.hash else {
+        // Only its choices are known, so it's the same input if they were between the same things.
+        let as_before = sooner or is_kept(now.choices, now.shape, now.end_shape, kept.token)
+        return if as_before { some(kept.token.choices.copy()) } else { none }
+    }
+    let first = one_line(now.text)
+    if text_hash(first) == hash or (sooner and (now.choices.is_empty() or kept.text.starts_with(first))) {
+        return some(kept.token.choices.copy())
+    }
+    var led = List<Answer>()
+    if not kept.made.is_empty() {
+        for word in kept.made.split(",") {
+            let a = Answer.read(word) else return none
+            led.push(a)
+        }
+    }
+    let whole = text_hash(kept.text) == hash
+    var ways = led.copy()
+    ways.extend(answers_in(kept.text))
+    for n in 0..9u64 {
+        ways.push(Answer.Number(false, n))
+    }
+    ways.push(Answer.YesNo(false))
+    ways.push(Answer.YesNo(true))
+
+    var tries: usize = 0
+    var best = told_if_made(tell, led_from([], led, 0)) ?? now
+    var like = alike(one_line(best.text), kept.text, whole)
+    if text_hash(one_line(best.text)) == hash {
+        return some(best.choices.copy())
+    }
+    loop {
+        let before = like
+        var i: usize = 0
+        while i < best.asks.len() {
+            var seen = Set<u64>()
+            var better = false
+            // The likely answers first, then every one if there are few.
+            let most = best.asks[i].most
+            let more = if most < MOST_WAYS { most + 1 } else { 0 }
+            for k in 0..ways.len() + usize.wrap(more) {
+                let c = if k < ways.len() { best.asks[i].of.choice(ways[k]) } else { some(u64(k - ways.len())) } else continue
+                if seen.contains(c) {
+                    continue
+                }
+                seen.insert(c)
+                // The answers to go on with: all of them if there are few, or those near the ones it was at.
+                let at = best.asks[i].before
+                let (from, to) = if k < ways.len() and led.len() <= 12 {
+                    (0usize, led.len())
+                } else {
+                    (at.saturating_sub(1), (at + 3).min(led.len()))
+                }
+                for next in from..=to {
+                    tries += 1
+                    if tries > MOST_MADE or unsafe { cx_clock_ns() } > until {
+                        return none
+                    }
+                    var given: List<u64> = best.choices[..i]
+                    given.push(c)
+                    var t = told_if_made(tell, led_from(given, led, next)) else continue
+                    let text = one_line(t.text)
+                    if text_hash(text) == hash {
+                        return some(t.choices.copy())
+                    }
+                    let now_like = alike(text, kept.text, whole)
+                    if now_like > like {
+                        for n in 0..i.min(t.asks.len()) {
+                            t.asks[n].before = best.asks[n].before
+                        }
+                        best = t
+                        like = now_like
+                        better = true
+                        break
+                    }
+                }
+                if better {
+                    break
+                }
+            }
+            if not better {
+                i += 1
+            }
+        }
+        if like == before {
+            return none
+        }
+    }
+}
+
+// What some choices make, or `none` if the function that makes it panics for them.
+fn told_if_made<S: Fn(Source) -> Told>(tell: S, s: Source) -> Told? {
+    return match isolate(|| tell(s)) {
+        ok(t) => some(t),
+        err(_) => none,
+    }
+}
+
+fn led_from(given: own List<u64>, led: List<Answer>, next: usize) -> Source {
+    var s = Source.from_choices(given)
+    s.led = led.copy()
+    s.next = next
+    s.tells = true
+    return s
+}
+
+// --- running one -------------------------------------------------------------------------------
+
+// Runs a property on what `run` makes from a source, and gives how many inputs held. `tell` says what
+// some choices make. `name` is the test's own name, and `address` where the property starts, if
+// `@property` is on it.
+@track_caller
+fn go<R: Fn(Source) -> Trial, S: Fn(Source) -> Told>(name: String, ask: Asked, limit: Limit, run: R, tell: S,
+    address: u64 = 0) -> usize {
+    let part = next_part()
+    if ask.cases == 0 {
+        panic("{name} needs at least one input, or it tests nothing")
+    }
+    let of = if name.ends_with("_holds") { name[..name.len() - 6].copy() } else { name.copy() }
+    if let text = ask.replay {
+        let t = Token.read(text) else {
+            end_test("`{text}` isn't an input that std.check wrote", place_of(address, of))
+            return 0
+        }
+        if t.part != part {
+            return 0
+        }
+        // A file that has it says which input it was, which its choices alone don't.
+        var given = Input { token: t, hash: none, made: String(), text: String() }
+        if let file = ask.file {
+            for k in kept_inputs(file, name, part) {
+                if k.token.text() == text {
+                    given = k.copy()
+                }
+            }
+        }
+        let choices = made_again(given, unsafe { cx_clock_ns() } + MOST_MADE_NS, tell) else {
+            println("{name} was given an input from before its inputs changed, so it isn't tried:")
+            println("    it would be {one_line(show_of(tell, given.token.choices))} now")
+            if not given.text.is_empty() {
+                println("    it was {given.text}")
+            }
+            end_test(String("no way was found to make the input again"), place_of(address, of))
+            return 0
+        }
+        let r = run(Source.from_choices(choices.copy()))
+        if r.unmade {
+            no_input(name, String("can't go on with the input it was given"), r, place_of(address, of), none)
+        }
+        if not is_kept(r.choices, r.shape, r.end_shape, given.token) and not (r.failed and starts(r.choices, given.token)) {
+            note("{name}'s inputs have changed since, and this one is made in another way now: --replay {token_of(part, tell(Source.from_choices(choices))).text()}")
+        }
+        if r.failed {
+            let home = failure_place(address, of, r)
+            println("{name} fails with the input it was given:")
+            println("    {show_of(tell, r.choices)}")
+            println("  {place(r, home)}")
+            say_sooner(r, given.token)
+            end_test(String("the property doesn't hold"), home)
+        }
+        replayed("{name} holds with the input it was given{if r.refused { ", which is passed over" } else { "" }}")
+        return 1
+    }
+    var lost: usize = 0
+    if let file = ask.file {
+        var left = MOST_MADE_NS
+        for k in kept_inputs(file, name, part) {
+            let was = if k.text.is_empty() { k.token.text() } else { short(k.text, 200) }
+            let since = unsafe { cx_clock_ns() }
+            let again = made_again(k, since + left, tell)
+            left = left.saturating_sub(unsafe { cx_clock_ns() } - since)
+            let choices = again else {
+                note("{name}'s inputs have changed, and no way was found to make one saved in {ask.file_name} again, so it isn't tried: {was}")
+                lost += 1
+                continue
+            }
+            let r = run(Source.from_choices(choices.copy()))
+            if r.unmade {
+                no_input(name, "can't go on with an input saved in {ask.file_name}", r, place_of(address, of), none)
+            }
+            let moved = not is_kept(r.choices, r.shape, r.end_shape, k.token) and not (r.failed and starts(r.choices, k.token))
+            if r.failed {
+                let home = failure_place(address, of, r)
+                println("{name} fails again with an input saved in {ask.file_name}:")
+                println("    {show_of(tell, r.choices)}")
+                println("  {place(r, home)}")
+                say_sooner(r, k.token)
+                if moved {
+                    println("  its inputs have changed since that one was saved, and it's made in another way now")
+                    println("  to run it again: {ask.command} {name} --replay {token_of(part, tell(Source.from_choices(choices))).text()}")
+                }
+                end_test(String("the property doesn't hold"), home)
+            }
+            if moved {
+                note("{name}'s inputs have changed since one was saved in {ask.file_name}, which is made in another way now, and {if r.refused { "is passed over" } else { "holds" }}: {was}")
+            } else if r.refused {
+                note("{name} passes over an input saved in {ask.file_name}: {was}")
+            }
+        }
+    }
+    let seed = ask.seed ?? mix(text_hash(name), part)
+    match search(seed, ask.cases, limit, run) {
+        Held(n) => {
+            if lost > 0 {
+                let which = if lost == 1 { String("a saved input") } else { "{lost} saved inputs" }
+                end_test("no way was found to make {which} again, so what failed once isn't tested; if that's meant, take the line out of the file", place_of(address, of))
+            }
+            return n
+        },
+        TooFew(passed_over, held) => {
+            end_test("{name} passed over {passed_over} inputs and tried only {held}, so it tests little; make inputs that fit (seed {seed})", place_of(address, of))
+        },
+        Late(held) => {
+            end_test("{name} ran out of time: {held} of {ask.cases} inputs held in {limit.milliseconds} ms, and the rest weren't tried; give it more `milliseconds`, or fewer inputs",
+                place_of(address, of))
+        },
+        Sometimes(first) => {
+            let home = failure_place(address, of, first)
+            println("{name} failed once with this input, and then didn't, so it depends on something else too:")
+            println("    {short(show_of(tell, first.choices), 2000)}")
+            println("  {place(first, home)}, seed {seed}")
+            end_test(String("the property fails only sometimes"), home)
+        },
+        Unmade(t, held) => {
+            no_input(name, "can't go on after {held} input{if held == 1 { "" } else { "s" }}", t, place_of(address, of), some(seed))
+        },
+        Fails(first, s, held) => {
+            let home = failure_place(address, of, s.best)
+            let shown = show_of(tell, first.choices)
+            let small = tell(Source.from_choices(s.best.choices.copy()))
+            let token = token_of(part, small)
+            println("{name} fails after {held} input{if held == 1 { "" } else { "s" }} that held:")
+            println("    {small.text}")
+            println("  {place(s.best, home)}")
+            if small.text != shown {
+                println("  it was first {short(shown, 400)}")
+            }
+            println("  made smaller {s.smaller} time{if s.smaller == 1 { "" } else { "s" }} in {s.tries} tries{if s.done() { ", and there may be a smaller one" } else { "" }}, seed {seed}")
+            if test_name() != none {
+                println("  to run it again: {ask.command} {name} --replay {token.text()}")
+            }
+            save_input(ask, name, token, answers(small), small.text)
+            end_test(String("the property doesn't hold"), home)
+        },
+    }
+    return 0
+}
+
+// Ends the test, as the function that makes the inputs panicked, and the property wasn't tried.
+@track_caller
+fn no_input(name: String, when: String, t: Trial, home: String, seed: u64?) {
+    println("{name} {when}: the function that makes its inputs panicked:")
+    println("  {place(t, String())}{if let n = seed { ", seed {n}" } else { "" }}")
+    end_test(String("an input can't be made"), home)
+}
+
+fn say_sooner(t: Trial, kept: Token) {
+    if starts(t.choices, kept) {
+        println("  it was longer, and fails sooner now")
+    }
+}
+
+fn token_of(part: u64, t: Told) -> Token {
+    return Token { part: part, shape: t.shape, choices: t.choices.copy() }
+}
+
+// How long a check may take.
+struct Limit {
+    milliseconds: u64,
+}
+
+// `milliseconds`, or as many times that as there are times more inputs than the test asks for.
+fn time_for(milliseconds: u64, inputs: usize, ask: Asked) -> Limit {
+    let times = 1 + u64(ask.cases.max(1) - 1) / u64(inputs.max(1))
+    return Limit { milliseconds: milliseconds.saturating_mul(times) }
+}
+
+enum Found {
+    // It held for this many.
+    Held(usize),
+    // How many were passed over, and how many it held for.
+    TooFew(u64, usize),
+    // The time ran out when it had held for this many.
+    Late(usize),
+    // It failed, and then not with the same input.
+    Sometimes(Trial),
+    // What makes the inputs panicked, when it had held for this many.
+    Unmade(Trial, usize),
+    // The first input that failed, the smallest found from it, and how many held before it.
+    Fails(Trial, Shrinker, usize),
+}
+
+fn search<R: Fn(Source) -> Trial>(seed: u64, cases: usize, limit: Limit, run: R) -> Found {
+    let most_ns = limit.milliseconds.saturating_mul(1000000)
+    let since = unsafe { cx_clock_ns() }
+    var held: usize = 0
+    var passed_over: u64 = 0
+    var i: u64 = 0
+    while held < cases {
+        if unsafe { cx_clock_ns() } - since >= most_ns and i > 0 {
+            return Found.Late(held)
+        }
+        var s = Source.new(nth_seed(seed, i))
+        if i == 0 and cases > 1 {
+            // The plainest input of all, which is what each choice at its lowest makes. It says too
+            // little to be the only one.
+            s = Source.from_choices([])
+        }
+        s.size = (i * 100 / u64(cases.max(1))).min(100) + 3
+        i += 1
+        let first = run(s)
+        if first.refused {
+            passed_over += 1
+            if passed_over > 100 + u64(cases) * 5 {
+                return Found.TooFew(passed_over, held)
+            }
+            continue
+        }
+        if not first.failed {
+            held += 1
+            continue
+        }
+        if first.unmade {
+            return Found.Unmade(first, held)
+        }
+        // The same input again: one that fails only sometimes can't be made smaller.
+        let again = run(Source.from_choices(first.choices.copy()))
+        if not again.failed or not same_failure(again, first) {
+            return Found.Sometimes(first)
+        }
+        return Found.Fails(first, shrink(again, most_ns.min(MOST_NS), run), held)
+    }
+    return Found.Held(held)
+}
+
+/// The smallest input found that `holds` panics for, or `none` if it held for `inputs` of them. It
+/// prints nothing, and doesn't fail the test: it's for looking for an input that does something.
+pub fn find<T, F: Fn(T)>(make: fn(mut Source) -> T, holds: F, inputs: usize = 1000, seed: u64 = 1,
+    milliseconds: u64 = 300000) -> T? {
+    let choices = match search(seed, inputs, Limit { milliseconds: milliseconds }, |s| trial(s.copy(), make, holds, none)) {
+        Fails(_, s, _) => s.best.choices.copy(),
+        Sometimes(first) => first.choices.copy(),
+        Held(_) => return none,
+        Unmade(t, _) => {
+            end_test(t.message, t.location)
+            return none
+        },
+        TooFew(passed_over, held) => panic("{passed_over} inputs were passed over and only {held} tried; make inputs that fit"),
+        Late(held) => panic("only {held} of {inputs} inputs were tried in {milliseconds} ms"),
+    }
+    var s = Source.from_choices(choices)
+    return some(make(mut s))
+}
+
+fn named(at: String) -> String {
+    return test_name() ?? if at.contains("closure") { String("the property") } else { at.copy() }
+}
+
+/// Tests that `holds` doesn't panic for `inputs` values that `make` makes. A failing one is made
+/// smaller, printed, and stops the test. So does running out of time, since what wasn't tried wasn't
+/// tested: `milliseconds` is how long it may take, which is looked at between inputs, so
+/// one that never ends isn't stopped.
+@track_caller
+pub fn check<T: Display, F: Fn(T)>(make: fn(mut Source) -> T, holds: F, inputs: usize = 100,
+    milliseconds: u64 = 300000) {
+    let at = caller()
+    let ask = asked(inputs)
+    _ = go(named(at.function), ask, time_for(milliseconds, inputs, ask), |s| trial(s.copy(), make, holds, none), |s| {
+        var t = telling(s)
+        let v = make(mut t)
+        told(t, "{v}")
+    })
+}
+
+/// As `check`, with `written` to write an input, for one that has no `Display`.
+@track_caller
+pub fn check_written<T, F: Fn(T), W: Fn(T) -> String>(make: fn(mut Source) -> T, holds: F, written: W,
+    inputs: usize = 100, milliseconds: u64 = 300000) {
+    let at = caller()
+    check_property(named(at.function), make, holds, written, inputs, milliseconds, 0)
+}
+
+/// What `@property` calls, with where the property starts.
+@track_caller
+pub fn check_property<T, F: Fn(T), W: Fn(T) -> String>(name: String, make: fn(mut Source) -> T, holds: F, written: W,
+    inputs: usize, milliseconds: u64, address: u64) {
+    let ask = asked(inputs)
+    _ = go(test_name() ?? name.copy(), ask, time_for(milliseconds, inputs, ask), |s| trial(s.copy(), make, holds, none), |s| {
+        var t = telling(s)
+        let v = make(mut t)
+        told(t, written(v))
+    }, address)
+}
+
+/// As `check`, with a shrinker of one's own: `smaller` gives values that are simpler than the one it's
+/// given, the simplest first, each of them as right as those `make` makes, and none when there are none.
+/// It's called once an input can't be made smaller by making other choices, for as long as one of the
+/// values it gives fails too. Few need it, since a value made from simpler choices is right already.
+@track_caller
+pub fn check_smaller<T: Display, F: Fn(T)>(make: fn(mut Source) -> T, smaller: fn(T) -> List<T>, holds: F,
+    inputs: usize = 100, milliseconds: u64 = 300000) {
+    let at = caller()
+    let ask = asked(inputs)
+    _ = go(named(at.function), ask, time_for(milliseconds, inputs, ask), |s| trial(s.copy(), make, holds, some(smaller)), |s| {
+        var t = telling(s)
+        let v = gone_on(mut t, make, smaller)
+        told(t, "{v}")
+    })
+}
+
+// The most simpler values gone through, one from another, which stops a shrinker that goes round.
+const MOST_STEPS: usize = 1000
+
+// A value, and those gone to from it, which are choices too, so the last is made again from them.
+fn gone_on<T>(s: mut Source, make: fn(mut Source) -> T, smaller: fn(T) -> List<T>) -> T {
+    var v = make(mut s)
+    if s.refused {
+        return v
+    }
+    for _ in 0..MOST_STEPS {
+        var ways = smaller(v)
+        if ways.is_empty() {
+            break
+        }
+        let i = s.step(ways.len())
+        if i == 0 {
+            break
+        }
+        v = ways.remove(i - 1)
+    }
+    return v
+}
+
+/// A copy of a value of any type, for the code `@property` writes.
+pub fn check_copy<T>(v: T) -> T {
+    return v.copy()
+}
+
+/// As `check`, for a type that has `Arbitrary`, which `T`'s own values are made with: the type of
+/// the closure's parameter says which, as in `check_any(|xs: List<i32>| ...)`.
+@track_caller
+pub fn check_any<T: Arbitrary, F: Fn(T)>(holds: F, inputs: usize = 100, milliseconds: u64 = 300000) {
+    let at = caller()
+    let ask = asked(inputs)
+    _ = go(named(at.function), ask, time_for(milliseconds, inputs, ask), |s| trial(s.copy(), any<T>, holds, none), |s| {
+        var t = telling(s)
+        let v: T = any(mut t)
+        told(t, v.written())
+    })
+}
+
+// --- a run of steps ----------------------------------------------------------------------------
+
+/// Something tested by a run of steps, each chosen from how the ones before left it, as a queue is
+/// by pushes and pops. It usually holds two things, the one being tested and a plain one that's
+/// easy to see is right, and each step does the same to both and compares them.
+pub interface Steps {
+    type Step: Display
+
+    /// How it is before the first step.
+    fn start(s: mut Source) -> Self
+
+    /// A step that can be taken now. What can't be done now isn't chosen, so no step has to be
+    /// passed over.
+    fn choose(self, s: mut Source) -> Self.Step
+
+    /// Takes a step, and panics if what it does is wrong.
+    fn take(mut self, step: Self.Step)
+
+    /// Panics if something that should always hold doesn't. It's called at the start and after
+    /// each step.
+    fn holds(self) {}
+}
+
+struct StepRun {
+    source: Source,
+    most: usize,
+    tells: bool,
+    told: List<String>,
+}
+
+fn take_steps<M: Steps>(run: mut StepRun) {
+    var m: M = M.start(mut run.source)
+    m.holds()
+    for _ in 0..run.most {
+        run.source.begin()
+        let before = run.source.shape
+        let goes = run.source.flag(29, 30)
+        if goes {
+            let step = m.choose(mut run.source)
+            run.source.end()
+            if run.tells {
+                run.told.push("{step}")
+            }
+            m.take(step)
+            m.holds()
+        } else {
+            run.source.end()
+            run.source.end_shape = some(before)
+            break
+        }
+    }
+}
+
+// The run is reached through a pointer, since a panic part way through one must leave the choices
+// made so far. Nothing but `source` and `told` is changed through it, each by a call that either
+// ends or panics before it changes them.
+fn run_steps<M: Steps>(source: own Source, most: usize, tells: bool) -> (Trial, Told) {
+    var failed: Panic? = none
+    unsafe {
+        let p = Box(StepRun { source: source, most: most, tells: tells, told: [] }).into_ptr()
+        if let err(e) = isolate_unsafe(|| {
+            var b = p.to_box()
+            take_steps<M>(mut b.value)
+            _ = b.into_ptr()
+        }) {
+            failed = some(e)
+        }
+        let back = p.to_box()
+        let text = if back.value.told.is_empty() { String("no steps") } else { back.value.told.join("\n    ") }
+        let cut = failed != none
+        return (outcome(back.value.source.copy(), failed), told(back.value.source.copy(), text, cut))
+    }
+}
+
+/// Tests `M` with `runs` runs of up to `steps` steps. A failing run is made shorter, and its steps
+/// plainer, then printed.
+@track_caller
+pub fn check_steps<M: Steps>(steps: usize = 50, runs: usize = 100, milliseconds: u64 = 300000) {
+    let at = caller()
+    if steps == 0 {
+        panic("`check_steps` needs at least one step, or it tests nothing")
+    }
+    let ask = asked(runs)
+    _ = go(named(at.function), ask, time_for(milliseconds, runs, ask), |s| run_steps<M>(s.copy(), steps, false).0,
+        |s| run_steps<M>(telling(s), steps, true).1)
+}
+
+// --- the attributes ----------------------------------------------------------------------------
+
+// Writes the code that makes and writes values of the types a declaration names.
+struct Writer {
+    owner: String,
+    helpers: List<String>,
+    next: i32,
+    uses: List<String>,
+}
+
+fn is_named(t: TypeRef, name: str) -> bool {
+    return t.kind == TypeKind.Named and t.name == name
+}
+
+fn is_set(t: TypeRef) -> bool {
+    return is_named(t, "Set") or is_named(t, "SortedSet") or is_named(t, "LinkedSet")
+}
+
+fn is_map(t: TypeRef) -> bool {
+    return is_named(t, "Map") or is_named(t, "SortedMap") or is_named(t, "LinkedMap")
+}
+
+// Whether a `t` holds an `owner` that must be made first. A list, a map or an optional can be empty,
+// so one of those can always end.
+fn needs(t: TypeRef, owner: String) -> bool {
+    if t.name == owner {
+        return true
+    }
+    if t.kind == TypeKind.Optional or is_named(t, "List") or is_set(t) or is_map(t) {
+        return false
+    }
+    for a in t.args {
+        if needs(a, owner) {
+            return true
+        }
+    }
+    return false
+}
+
+const PLAIN: [str; 15] = ["i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "usize", "bool", "f32", "f64", "rune", "char", "String"]
+
+// Adds the types a `t` holds one of whatever it is, but for those of the language, to `out`.
+fn holds_types(t: TypeRef, out: mut List<String>) {
+    if t.kind == TypeKind.Named and t.args.is_empty() {
+        if not PLAIN.any(|p| p == t.name) and not out.contains(t.text) {
+            out.push(t.text.copy())
+        }
+        return
+    }
+    if t.kind == TypeKind.Optional or is_named(t, "List") or is_set(t) or is_map(t) {
+        return
+    }
+    for a in t.args {
+        holds_types(a, mut out)
+    }
+}
+
+impl Writer {
+    // For the type `name`. The places of its capitals keep `Ab` and `AB` apart, and the word before
+    // it a type and a function of one name.
+    fn of_type(name: String) -> Writer {
+        var owner = "type_{name.to_lower_root()}"
+        for i in 0..name.len() {
+            if name.byte_at(i) >= b'A' and name.byte_at(i) <= b'Z' {
+                owner.push_str("_{i}")
+            }
+        }
+        return Writer { owner: owner, helpers: [], next: 0, uses: [] }
+    }
+
+    fn of_function(name: String) -> Writer {
+        return Writer { owner: "fn_{name}", helpers: [], next: 0, uses: [] }
+    }
+
+    fn use_name(mut self, name: str) {
+        for u in self.uses {
+            if u == name {
+                return
+            }
+        }
+        self.uses.push(String(name))
+    }
+
+    fn imports(self) -> String {
+        return "import std.check.\{{self.uses.join(", ")}\}"
+    }
+
+    // A name for a new helper function.
+    fn fresh(mut self, does: str) -> String {
+        self.next += 1
+        return "check_{does}_{self.owner}_{self.next}"
+    }
+
+    // The name of a function that makes a `t`.
+    fn maker(mut self, t: TypeRef) -> String ! String {
+        if t.kind == TypeKind.Named and t.args.is_empty() {
+            if t.name == "str" {
+                fail "a `str` is a view, which nothing would own here; take a `String`"
+            }
+            self.use_name("any as check_any_of")
+            return "check_any_of<{t.text}>"
+        }
+        let name = self.fresh("make")
+        self.use_name("Source as CheckSource")
+        var body = String()
+        if is_named(t, "List") {
+            body = "    return s.list(0, 32, {try self.maker(t.args[0])})"
+        } else if is_named(t, "Box") {
+            body = "    return Box({try self.maker(t.args[0])}(mut s))"
+        } else if t.kind == TypeKind.Optional {
+            body = "    return s.maybe({try self.maker(t.args[0])})"
+        } else if t.kind == TypeKind.Tuple {
+            var parts = List<String>()
+            for a in t.args {
+                parts.push("{try self.maker(a)}(mut s)")
+            }
+            body = "    return ({parts.join(", ")})"
+        } else if t.kind == TypeKind.Array {
+            let n = usize.parse(t.len) else fail "`{t.text}` needs a number for its length here"
+            if n == 0 or n > 256 {
+                fail "`{t.text}` can't be made here, only an array of 1 to 256; take a list instead"
+            }
+            let one = try self.maker(t.args[0])
+            var parts = List<String>()
+            for _ in 0..n {
+                parts.push("{one}(mut s)")
+            }
+            body = "    return [{parts.join(", ")}]"
+        } else if is_set(t) {
+            let one = try self.maker(t.args[0])
+            body = #"
+                    var out = #{t.text}()
+                    var xs = s.list(0, 32, #{one})
+                    while let x = xs.pop() {
+                        out.insert(x)
+                    }
+                    return out
+                "#
+        } else if is_map(t) {
+            let pair = self.fresh("pair")
+            let k = try self.maker(t.args[0])
+            let v = try self.maker(t.args[1])
+            self.helpers.push(#"
+                fn #{pair}(s: mut CheckSource) -> (#{t.args[0].text}, #{t.args[1].text}) {
+                    return (#{k}(mut s), #{v}(mut s))
+                }
+                "#)
+            body = #"
+                    var out = #{t.text}()
+                    var xs = s.list(0, 32, #{pair})
+                    while let (k, x) = xs.pop() {
+                        out.insert(k, x)
+                    }
+                    return out
+                "#
+        } else {
+            fail "`{t.text}` can't be made here; give a type of your own `Arbitrary`, or call `check` with a function that makes one"
+        }
+        self.helpers.push(#"
+            fn #{name}(s: mut CheckSource) -> #{t.text} {
+            #{body}
+            }
+            "#)
+        return name
+    }
+
+    // An expression that's `v`, a `t`, written as Calx code.
+    fn written(mut self, t: TypeRef, v: String) -> String ! String {
+        if t.kind == TypeKind.Named and t.args.is_empty() {
+            self.use_name("Arbitrary as CheckArbitrary")
+            return "{v}.written()"
+        }
+        let name = self.fresh("write")
+        var body = String()
+        if is_named(t, "List") {
+            self.use_name("write_list as check_write_list")
+            body = "    return check_write_list(v, |x| {try self.written(t.args[0], "x")})"
+        } else if is_named(t, "Box") {
+            body = "    return \"Box(\{{try self.written(t.args[0], "v.value")}\})\""
+        } else if t.kind == TypeKind.Optional {
+            body = #"
+                    return match v {
+                        some(x) => "some({#{try self.written(t.args[0], "x")}})",
+                        none => String("none"),
+                    }
+                "#
+        } else if t.kind == TypeKind.Tuple {
+            var parts = List<String>()
+            for i in 0..t.args.len() {
+                parts.push("\{{try self.written(t.args[i], "v.{i}")}\}")
+            }
+            body = "    return \"({parts.join(", ")})\""
+        } else if t.kind == TypeKind.Array or is_set(t) {
+            let what = if t.kind == TypeKind.Array { String() } else { "{t.text} " }
+            body = #"
+                    var out = String("#{what}[")
+                    var first = true
+                    for x in v {
+                        if not first {
+                            out.push_str(", ")
+                        }
+                        first = false
+                        out.push_str(#{try self.written(t.args[0], "x")})
+                    }
+                    out.push(']')
+                    return out
+                "#
+        } else if is_map(t) {
+            body = #"
+                    var out = String("#{t.text} [")
+                    var first = true
+                    for (k, x) in v {
+                        if not first {
+                            out.push_str(", ")
+                        }
+                        first = false
+                        out.push_str(#{try self.written(t.args[0], "k")})
+                        out.push_str(": ")
+                        out.push_str(#{try self.written(t.args[1], "x")})
+                    }
+                    out.push(']')
+                    return out
+                "#
+        } else {
+            fail "`{t.text}` can't be written here"
+        }
+        self.helpers.push(#"
+            fn #{name}(v: #{t.text}) -> String {
+            #{body}
+            }
+            "#)
+        return "{name}({v})"
+    }
+
+    // An expression for whether each of `types` can end with one fewer than `within`.
+    fn ends(mut self, types: List<String>) -> String {
+        self.use_name("ends_within as check_ends_within")
+        var parts = List<String>()
+        for t in types {
+            parts.push("check_ends_within<{t}>(within - 1)")
+        }
+        return "within > 0 and {parts.join(" and ")}"
+    }
+
+    fn give(own self) -> Generated {
+        var g = Generated.new()
+        g.add(self.imports())
+        for h in self.helpers {
+            g.add(h.copy())
+        }
+        return g
+    }
+}
+
+fn fields_made(w: mut Writer, fields: List<Field>) -> String ! String {
+    var parts = List<String>()
+    for f in fields {
+        parts.push("{f.name}: {try w.maker(f.ty)}(mut s)")
+    }
+    return parts.join(", ")
+}
+
+fn fields_written(w: mut Writer, fields: List<Field>, of: str) -> String ! String {
+    var parts = List<String>()
+    for f in fields {
+        parts.push("{f.name}: \{{try w.written(f.ty, "{of}{f.name}")}\}")
+    }
+    return parts.join(", ")
+}
+
+/// Gives a struct or an enum `Arbitrary`: any value of it, made of any value of each part, and how
+/// it's written. A type that not every value of is right for needs an `Arbitrary` of its own.
+@attribute
+pub fn arbitrary(decl: Decl) -> Generated ! String {
+    return match decl {
+        Struct(s) => try arbitrary_struct(s),
+        Enum(e) => try arbitrary_enum(e),
+        Fn(_) => fail "`@arbitrary` is for a struct or an enum; `@property` is for a function",
+    }
+}
+
+fn arbitrary_struct(decl: StructDecl) -> Generated ! String {
+    if not decl.generics.is_empty() {
+        fail "`@arbitrary` can't make a generic struct yet; write its `Arbitrary`"
+    }
+    for f in decl.fields {
+        if needs(f.ty, decl.name) {
+            fail "a `{decl.name}` holds another in `{f.name}`, so making one would never end"
+        }
+    }
+    var w = Writer.of_type(decl.name)
+    w.use_name("Arbitrary as CheckArbitrary")
+    w.use_name("Source as CheckSource")
+    let made = try fields_made(mut w, decl.fields)
+    let written = try fields_written(mut w, decl.fields, "self.")
+    var types = List<String>()
+    for f in decl.fields {
+        holds_types(f.ty, mut types)
+    }
+    let ends = if types.is_empty() { String() } else { ends_code("return {w.ends(types)}") }
+    var g = w.give()
+    g.add(#"
+        impl CheckArbitrary for #{decl.name} {
+            fn arbitrary(s: mut CheckSource) -> #{decl.name} {
+                return #{decl.name} { #{made} }
+            }
+
+            fn written(self) -> String {
+                return "#{decl.name} \{ #{written} \}"
+            }
+        #{ends}}
+        "#)
+    return g
+}
+
+fn ends_code(body: String) -> String {
+    return "\n    fn arbitrary_ends(within: usize) -> bool \{\n        {body}\n    \}\n"
+}
+
+fn arbitrary_enum(decl: EnumDecl) -> Generated ! String {
+    if not decl.generics.is_empty() {
+        fail "`@arbitrary` can't make a generic enum yet; write its `Arbitrary`"
+    }
+    if decl.variants.is_empty() {
+        fail "`{decl.name}` has no variants, so there's none to make"
+    }
+    var w = Writer.of_type(decl.name)
+    w.use_name("Arbitrary as CheckArbitrary")
+    w.use_name("Source as CheckSource")
+    // Those that hold no other `decl.name` come first, so a value can always end, and is plainer.
+    var ends = List<String>()
+    var goes = List<String>()
+    var ends_hold = List<List<String>>()
+    var goes_hold = List<List<String>>()
+    var arms = String()
+    for v in decl.variants {
+        var again = false
+        var types = List<String>()
+        for t in v.payload {
+            again = again or needs(t, decl.name)
+            holds_types(t, mut types)
+        }
+        for f in v.fields {
+            again = again or needs(f.ty, decl.name)
+            holds_types(f.ty, mut types)
+        }
+        var made = "{decl.name}.{v.name}"
+        var pattern = v.name.copy()
+        var text = "\"{decl.name}.{v.name}\""
+        if not v.fields.is_empty() {
+            made = "{made} \{ {try fields_made(mut w, v.fields)} \}"
+            var names = List<String>()
+            for f in v.fields {
+                names.push(f.name.copy())
+            }
+            pattern = "{v.name} \{ {names.join(", ")} \}"
+            text = "\"{decl.name}.{v.name} \\\{ {try fields_written(mut w, v.fields, "")} \\\}\""
+        } else if not v.payload.is_empty() {
+            var parts = List<String>()
+            var names = List<String>()
+            var shown = List<String>()
+            for i in 0..v.payload.len() {
+                parts.push("{try w.maker(v.payload[i])}(mut s)")
+                names.push("x{i}")
+                shown.push("\{{try w.written(v.payload[i], "x{i}")}\}")
+            }
+            made = "{made}({parts.join(", ")})"
+            pattern = "{v.name}({names.join(", ")})"
+            text = "\"{decl.name}.{v.name}({shown.join(", ")})\""
+        } else {
+            text = "String({text})"
+        }
+        if again {
+            goes.push(made)
+            goes_hold.push(types)
+        } else {
+            ends.push(made)
+            ends_hold.push(types)
+        }
+        arms.push_str("            {pattern} => {text},\n")
+    }
+    let leaves = ends.len()
+    if leaves == 0 {
+        fail "every variant of `{decl.name}` holds another, so making one would never end"
+    }
+    ends.extend(goes)
+    ends_hold.extend(goes_hold)
+    // Which variant to make is up to what the types it holds need to end, if any does.
+    var pick = "s.variant({ends.len()}, {leaves})"
+    var ends_too = String()
+    if ends_hold.any(|types| not types.is_empty()) {
+        let name = "check_ends_{w.owner}"
+        pick = "s.variant_of({ends.len()}, {name})"
+        var rules = String()
+        for i in 0..ends_hold.len() {
+            if not ends_hold[i].is_empty() {
+                rules.push_str("        {i} => {w.ends(ends_hold[i])},\n")
+            }
+        }
+        w.helpers.push(#"
+            fn #{name}(i: usize, within: usize) -> bool {
+                return match i {
+            #{rules}        _ => true,
+                }
+            }
+            "#)
+        ends_too = ends_code("for i in 0..{ends.len()}usize \{\n            if {name}(i, within) \{\n                return true\n            \}\n        \}\n        return false")
+    }
+    var picks = String()
+    for i in 0..ends.len() {
+        let at = if i + 1 == ends.len() { String("_") } else { "{i}" }
+        picks.push_str("            {at} => {ends[i]},\n")
+    }
+    var g = w.give()
+    g.add(#"
+        impl CheckArbitrary for #{decl.name} {
+            fn arbitrary(s: mut CheckSource) -> #{decl.name} {
+                return match #{pick} {
+        #{picks}        }
+            }
+
+            fn written(self) -> String {
+                return match self {
+        #{arms}        }
+            }
+        #{ends_too}}
+        "#)
+    return g
+}
+
+/// Tests that a function holds for any values of its parameters: `NAME_holds` is a `@test` that
+/// calls it with `inputs` of them, 100 when it isn't given, and fails after `milliseconds`, as `check`
+/// does. It doesn't hold for those it panics, fails or returns `false` for. A `mut` or an `own`
+/// parameter gets a copy.
+@attribute
+pub fn property(decl: FnDecl, inputs: usize = 100, milliseconds: usize = 300000) -> Generated ! String {
+    if not decl.generics.is_empty() {
+        fail "a property needs types it can make values of, so `{decl.name}` can't be generic; call it with some from another"
+    }
+    if decl.is_unsafe {
+        fail "`@property` calls `{decl.name}`, so it can't be `unsafe`; use `unsafe \{ \}` inside it"
+    }
+    if decl.params.is_empty() {
+        fail "`{decl.name}` takes nothing, so there's nothing to vary; `@test` is for that"
+    }
+    if inputs == 0 {
+        fail "`@property` needs at least one input"
+    }
+    let gives = decl.result.kind != TypeKind.Tuple or not decl.result.args.is_empty()
+    if gives and not is_named(decl.result, "bool") {
+        fail "a property gives nothing or a `bool`, which is whether it holds, not `{decl.result.text}`"
+    }
+    var w = Writer.of_function(decl.name)
+    w.use_name("Source as CheckSource")
+    w.use_name("check_property as check_run_property")
+    w.use_name("check_place as check_place_of")
+    var types = List<String>()
+    var made = List<String>()
+    var shown = List<String>()
+    var args = List<String>()
+    var copies = String()
+    let one = decl.params.len() == 1
+    for i in 0..decl.params.len() {
+        let p = decl.params[i].copy()
+        let from = if one { String("v") } else { "v.{i}" }
+        types.push(p.ty.text.copy())
+        made.push("{try w.maker(p.ty)}(mut s)")
+        shown.push("{p.name} = \{{try w.written(p.ty, from)}\}")
+        args.push(match p.mode {
+            Read => from,
+            Own => {
+                w.use_name("check_copy")
+                "check_copy({from})"
+            },
+            Mut => {
+                w.use_name("check_copy")
+                copies.push_str("    var m{i} = check_copy({from})\n")
+                "mut m{i}"
+            },
+        })
+    }
+    let input = if one { types[0].copy() } else { "({types.join(", ")})" }
+    let value = if one { made[0].copy() } else { "({made.join(", ")})" }
+    let make = "check_input_{decl.name}"
+    let call = "{decl.name}({args.join(", ")})"
+    let wrong = #"panic("`#{decl.name}` is false")"#
+    var body = String()
+    if decl.can_fail {
+        let good = if gives { "ok(yes) => if not yes \{ {wrong} \}," } else { "ok => \{\}," }
+        body = #"
+                match #{call} {
+                    #{good}
+                    err(e) => panic("`#{decl.name}` failed: {e}"),
+                }
+            "#
+    } else if gives {
+        body = "    if not {call} \{\n        {wrong}\n    \}"
+    } else {
+        body = "    {call}"
+    }
+    var g = w.give()
+    g.add(#"
+        fn #{make}(s: mut CheckSource) -> #{input} {
+            return #{value}
+        }
+        "#)
+    g.add(#"
+        fn check_written_#{decl.name}(v: #{input}) -> String {
+            return "#{shown.join(", ")}"
+        }
+        "#)
+    g.add(#"
+        fn check_call_#{decl.name}(v: #{input}) {
+        #{copies}#{body}
+        }
+        "#)
+    g.add(#"
+        @test
+        fn #{decl.name}_holds() {
+            check_run_property("#{decl.name}_holds", #{make}, |v| check_call_#{decl.name}(v), |v| check_written_#{decl.name}(v),
+                #{inputs}, #{milliseconds}, check_place_of(#{decl.name}))
+        }
+        "#)
+    return g
+}

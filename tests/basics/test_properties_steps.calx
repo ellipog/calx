@@ -1,0 +1,311 @@
+// A run of steps that goes wrong is made as short and as plain as it goes, printed one step to a line,
+// kept, and run again: a queue that gives the newest first, one that's wrong only once five wait, and
+// one that nothing but `holds` sees.
+// mode: once
+import std.env.{variable}
+import std.fs.{read_text, remove_dir_all, temp_dir, write_text}
+import std.process.{Command}
+
+// What `calx` printed in `dir`, without the time and the stack traces, and how it ended.
+fn calx(dir: String, args: List<String>) -> String {
+    let exe = variable("CALX") ?? String("calx")
+    match Command.new(exe).args(args).dir(dir).output() {
+        ok(o) => {
+            var lines = List<String>()
+            for line in o.text().lines() {
+                let cut = if line.ends_with(" s)") { line.find(" (") ?? line.len() } else { line.len() }
+                if not line.starts_with("    \tat ") {
+                    lines.push(line[..cut].copy())
+                }
+            }
+            lines.extend(o.error_text().lines())
+            lines.push("[{o.status}]")
+            return lines.join("\n")
+        },
+        err(e) => return "{e}",
+    }
+}
+
+fn main() {
+    let dir = temp_dir()!
+    write_text("{dir}/p.calx", #"
+        import std.check.{Source, Steps, check_steps, same}
+
+        enum Op {
+            Push(i32),
+            Pop,
+        }
+
+        impl Display for Op {
+            fn show(self) {
+                match self {
+                    Push(n) => print("Push({n})"),
+                    Pop => print("Pop"),
+                }
+            }
+        }
+
+        // How a queue takes what's put in, and gives it back.
+        interface Way {
+            fn push(items: mut List<i32>, n: i32)
+            fn pop(items: mut List<i32>) -> i32
+        }
+
+        struct Machine<W: Way> {
+            real: List<i32>,
+            plain: List<i32>,
+            ways: List<W> = [],
+        }
+
+        impl<W: Way> Steps for Machine<W> {
+            type Step = Op
+
+            fn start(s: mut Source) -> Machine<W> {
+                _ = s
+                return Machine<W> { real: [], plain: [] }
+            }
+
+            fn choose(self, s: mut Source) -> Op {
+                return if self.plain.is_empty() or s.bool() { Op.Push(i32.wrap(s.int(0, 99))) } else { Op.Pop }
+            }
+
+            fn take(mut self, step: Op) {
+                match step {
+                    Push(x) => {
+                        W.push(mut self.real, x)
+                        self.plain.push(x)
+                    },
+                    Pop => same(W.pop(mut self.real), self.plain.remove(0)),
+                }
+            }
+
+            fn holds(self) {
+                same(self.real.len(), self.plain.len())
+            }
+        }
+
+        struct NewestFirst {}
+
+        impl Way for NewestFirst {
+            fn push(items: mut List<i32>, n: i32) {
+                items.push(n)
+            }
+            fn pop(items: mut List<i32>) -> i32 {
+                return items.pop()!
+            }
+        }
+
+        // The fifth of those that wait goes to the front.
+        struct WrongPastFour {}
+
+        impl Way for WrongPastFour {
+            fn push(items: mut List<i32>, n: i32) {
+                items.insert(if items.len() == 4 { 0 } else { items.len() }, n)
+            }
+            fn pop(items: mut List<i32>) -> i32 {
+                return items.remove(0)
+            }
+        }
+
+        // What a pop gives is right, so only `holds` can tell.
+        struct LosesOne {}
+
+        impl Way for LosesOne {
+            fn push(items: mut List<i32>, n: i32) {
+                items.push(n)
+            }
+            fn pop(items: mut List<i32>) -> i32 {
+                let first = items.remove(0)
+                if first == 42 {
+                    _ = items.pop()
+                }
+                return first
+            }
+        }
+
+        @test
+        fn newest_first() {
+            check_steps<Machine<NewestFirst>>()
+        }
+
+        @test
+        fn wrong_past_four() {
+            check_steps<Machine<WrongPastFour>>(steps: 30, runs: 400)
+        }
+
+        @test
+        fn loses_one() {
+            check_steps<Machine<LosesOne>>(steps: 30, runs: 400)
+        }
+        "#)!
+    println(calx(dir, ["test", "p.calx", "--save"]))
+    // out: FAIL  newest_first: exit status 101
+    // out:     newest_first fails after 3 inputs that held:
+    // out:         Push(0)
+    // out:         Push(1)
+    // out:         Pop
+    // out:       got 1, expected 0, at p.calx:47:20
+    // out:       it was first Push(27)
+    // out:         Push(27)
+    // out:         Pop
+    // out:         Push(11)
+    // out:         Push(0)
+    // out:         Pop
+    // out:       made smaller 5 times in 171 tries, seed 9105639325428755041
+    // out:       to run it again: calx test p.calx newest_first --replay 1-2czn7psq9j1m4-1.0.1.1.1.1.0
+    // out:       saved in p.cases
+    // out:     panic at p.calx:97:5: the property doesn't hold
+    // out: FAIL  wrong_past_four: exit status 101
+    // out:     wrong_past_four fails after 4 inputs that held:
+    // out:         Push(0)
+    // out:         Push(0)
+    // out:         Push(0)
+    // out:         Push(0)
+    // out:         Push(1)
+    // out:         Pop
+    // out:       got 1, expected 0, at p.calx:47:20
+    // out:       it was first Push(1)
+    // out:         Push(77)
+    // out:         Pop
+    // out:         Pop
+    // out:         Push(68)
+    // out:         Pop
+    // out:         Push(2)
+    // out:         Push(11)
+    // out:         Push(47)
+    // out:         Push(1)
+    // out:         Push(29)
+    // out:         Pop
+    // out:       made smaller 8 times in 667 tries, seed 623579647325406873
+    // out:       to run it again: calx test p.calx wrong_past_four --replay 1-2ufq0rajyy2qw-1.0.1.1.0.1.1.0.1.1.0.1.1.1.1.0
+    // out:       saved in p.cases
+    // out:     panic at p.calx:102:5: the property doesn't hold
+    // out: FAIL  loses_one: exit status 101
+    // out:     loses_one fails after 97 inputs that held:
+    // out:         Push(42)
+    // out:         Push(0)
+    // out:         Pop
+    // out:       got 0, expected 1, at p.calx:52:9
+    // out:       it was first Push(56)
+    // out:         Pop
+    // out:         Push(42)
+    // out:         Push(75)
+    // out:         Push(61)
+    // out:         Pop
+    // out:       made smaller 3 times in 291 tries, seed 4964047021803645832
+    // out:       to run it again: calx test p.calx loses_one --replay 1-2czn7psq9j1m4-1.16.1.1.0.1.0
+    // out:       saved in p.cases
+    // out:     panic at p.calx:107:5: the property doesn't hold
+    // out: 0 passed, 3 failed
+    // out: [exited with status 1]
+    print(read_text("{dir}/p.cases")!!)
+    // out: # Inputs that failed once, which `calx test` tries first. `calx test --save` adds them.
+    // out: newest_first 1-2czn7psq9j1m4-1.0.1.1.1.1.0 2isqy2e548sn7:y,0,y,y,1,y,n  # Push(0) Push(1) Pop
+    // out: wrong_past_four 1-2ufq0rajyy2qw-1.0.1.1.0.1.1.0.1.1.0.1.1.1.1.0 3ew3q9hejvyoy:y,0,y,y,0,y,y,0,y,y,0,y,y,1,y,n  # Push(0) Push(0) Push(0) Push(0) Push(1) Pop
+    // out: loses_one 1-2czn7psq9j1m4-1.16.1.1.0.1.0 nwdnoat559tp:y,42,y,y,0,y,n  # Push(42) Push(0) Pop
+    println(calx(dir, ["test", "p.calx", "loses_one"]))
+    // out: FAIL  loses_one: exit status 101
+    // out:     loses_one fails again with an input saved in p.cases:
+    // out:         Push(42)
+    // out:         Push(0)
+    // out:         Pop
+    // out:       got 0, expected 1, at p.calx:52:9
+    // out:     panic at p.calx:107:5: the property doesn't hold
+    // out: 0 passed, 1 failed
+    // out: [exited with status 1]
+    println(calx(dir, ["test", "p.calx", "newest_first", "--replay", "1-2czn7psq9j1m4-1.0.1.1.1.1.0"]))
+    // out: FAIL  newest_first: exit status 101
+    // out:     newest_first fails with the input it was given:
+    // out:         Push(0)
+    // out:         Push(1)
+    // out:         Pop
+    // out:       got 1, expected 0, at p.calx:47:20
+    // out:     panic at p.calx:97:5: the property doesn't hold
+    // out: 0 passed, 1 failed
+    // out: [exited with status 1]
+    println(calx(dir, ["test", "p.calx", "newest_first", "--replay", "1-2czn7psq9j1m4-1.0.1.1"]))
+    // out: FAIL  newest_first: exit status 101
+    // out:     newest_first was given an input from before its inputs changed, so it isn't tried:
+    // out:         it would be Push(0) Push(0) now
+    // out:     panic at p.calx:97:5: no way was found to make the input again
+    // out: 0 passed, 1 failed
+    // out: [exited with status 1]
+
+    // With the queue put right, the runs that were kept are taken again, and hold.
+    let text = read_text("{dir}/p.calx")!!
+    write_text("{dir}/p.calx", text.replace("items.pop()!", "items.remove(0)"))!
+    println(calx(dir, ["test", "p.calx", "newest_first"]))
+    // out: ok    newest_first
+    // out: 1 passed, 0 failed
+    // out: [exited with status 0]
+    println(calx(dir, ["test", "p.calx", "newest_first", "--replay", "1-2czn7psq9j1m4-1.0.1.1.1.1.0"]))
+    // out: ok    newest_first
+    // out:       newest_first holds with the input it was given
+    // out: 1 passed, 0 failed
+    // out: [exited with status 0]
+    // One that goes wrong at an earlier step than it did.
+    write_text("{dir}/p.calx", text.replace("W.push(mut self.real, x)", "assert(x != 1, \"a 1\")\n                W.push(mut self.real, x)"))!
+    println(calx(dir, ["test", "p.calx", "newest_first"]))
+    // out: FAIL  newest_first: exit status 101
+    // out:     newest_first fails again with an input saved in p.cases:
+    // out:         Push(0)
+    // out:         Push(1)
+    // out:       assertion failed: a 1, at p.calx:44:17
+    // out:       it was longer, and fails sooner now
+    // out:     panic at p.calx:98:5: the property doesn't hold
+    // out: 0 passed, 1 failed
+    // out: [exited with status 1]
+    println(calx(dir, ["test", "p.calx", "newest_first", "--replay", "1-2czn7psq9j1m4-1.0.1.1.1.1.0"]))
+    // out: FAIL  newest_first: exit status 101
+    // out:     newest_first fails with the input it was given:
+    // out:         Push(0)
+    // out:         Push(1)
+    // out:       assertion failed: a 1, at p.calx:44:17
+    // out:       it was longer, and fails sooner now
+    // out:     panic at p.calx:98:5: the property doesn't hold
+    // out: 0 passed, 1 failed
+    // out: [exited with status 1]
+    // And with other steps to choose from: the same run by other choices, or none like it.
+    write_text("{dir}/p.calx", text.replace("s.int(0, 99)", "s.int(-9, 200)"))!
+    println(calx(dir, ["test", "p.calx", "newest_first"]))
+    // out: FAIL  newest_first: exit status 101
+    // out:     newest_first fails again with an input saved in p.cases:
+    // out:         Push(0)
+    // out:         Push(1)
+    // out:         Pop
+    // out:       got 1, expected 0, at p.calx:47:20
+    // out:       its inputs have changed since that one was saved, and it's made in another way now
+    // out:       to run it again: calx test p.calx newest_first --replay 1-1w4bji72cx2wh-1.0.1.1.1.1.0
+    // out:     panic at p.calx:97:5: the property doesn't hold
+    // out: 0 passed, 1 failed
+    // out: [exited with status 1]
+    write_text("{dir}/p.calx", text.replace("s.int(0, 99)", "s.int(5, 99)"))!
+    println(calx(dir, ["test", "p.calx", "loses_one"]))
+    // out: FAIL  loses_one: exit status 101
+    // out:     note: loses_one's inputs have changed, and no way was found to make one saved in p.cases again, so it isn't tried: Push(42) Push(0) Pop
+    // out:     loses_one fails after 75 inputs that held:
+    // out:         Push(42)
+    // out:         Push(5)
+    // out:         Pop
+    // out:       got 0, expected 1, at p.calx:52:9
+    // out:       it was first Push(62)
+    // out:         Pop
+    // out:         Push(65)
+    // out:         Push(45)
+    // out:         Pop
+    // out:         Push(23)
+    // out:         Pop
+    // out:         Push(35)
+    // out:         Pop
+    // out:         Pop
+    // out:         Push(42)
+    // out:         Push(6)
+    // out:         Push(6)
+    // out:         Pop
+    // out:       made smaller 9 times in 595 tries, seed 4964047021803645832
+    // out:       to run it again: calx test p.calx loses_one --replay 1-3rq3kppvf4e9v-1.11.1.1.0.1.0
+    // out:     panic at p.calx:107:5: the property doesn't hold
+    // out: 0 passed, 1 failed
+    // out: [exited with status 1]
+    remove_dir_all(dir)!
+}

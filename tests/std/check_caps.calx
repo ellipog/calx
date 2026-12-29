@@ -1,0 +1,226 @@
+// How far std.check goes: values that hold values of their own type end, however they do it, and what an
+// input takes, how many are passed over and how long a test runs all have a limit, which fails the test.
+import std.check.{Source, any, arbitrary, check, find}
+import std.panic.{isolate}
+import std.thread.{sleep}
+import std.time.{Instant}
+
+// Three in one half the time: without a limit, half of these never end.
+@arbitrary
+enum Bush {
+    Leaf,
+    Fork(Box<Bush>, Box<Bush>, Box<Bush>),
+}
+
+// Two types that hold each other, neither of which says so itself. The first variant doesn't end.
+@arbitrary
+enum Long {
+    Go(Box<Middle>),
+    Stop,
+}
+
+@arbitrary
+struct Middle {
+    a: Long,
+    b: (Long, i8),
+    c: [Long; 2],
+}
+
+@arbitrary
+struct Twig {
+    a: Box<Twig>?,
+    b: Box<Twig>?,
+    c: Box<Twig>?,
+    many: List<Twig>,
+}
+
+// The plainest of the first is the third's, by way of the second variant: the first never ends sooner.
+@arbitrary
+enum First {
+    Back(Box<Second>),
+    On(Box<Third>),
+}
+
+@arbitrary
+struct Second {
+    x: First,
+    y: First,
+}
+
+@arbitrary
+enum Third {
+    Back(Box<First>),
+    End(bool),
+}
+
+// These have no value at all, so making one is a mistake.
+@arbitrary
+struct Never {
+    next: Box<Nor>,
+}
+
+@arbitrary
+struct Nor {
+    next: Box<Never>,
+}
+
+fn bush_depth(b: Bush) -> i32 {
+    return match b {
+        Leaf => 0,
+        Fork(x, y, z) => 1 + bush_depth(x.value).max(bush_depth(y.value)).max(bush_depth(z.value)),
+    }
+}
+
+fn long_depth(l: Long) -> i32 {
+    return match l {
+        Stop => 0,
+        Go(m) => 1 + long_depth(m.value.a).max(long_depth(m.value.b.0)).max(long_depth(m.value.c[0])).max(long_depth(m.value.c[1])),
+    }
+}
+
+fn under(t: Box<Twig>?) -> i32 {
+    return if let b = t { 1 + twig_depth(b.value) } else { 0 }
+}
+
+fn twig_depth(t: Twig) -> i32 {
+    var most = under(t.a).max(under(t.b)).max(under(t.c))
+    for one in t.many {
+        most = most.max(1 + twig_depth(one))
+    }
+    return most
+}
+
+struct Hand {
+    sides: Box<(Hand, Hand)>?,
+}
+
+fn hand_depth(h: Hand) -> i32 {
+    return if let b = h.sides { 1 + hand_depth(b.value.0).max(hand_depth(b.value.1)) } else { 0 }
+}
+
+// Generators that call themselves, through `nested` and by `variant` alone.
+fn nested_hand(s: mut Source) -> Hand {
+    return if s.pick(3) == 0 {
+        Hand { sides: none }
+    } else {
+        Hand { sides: some(Box((s.nested(nested_hand), s.nested(nested_hand)))) }
+    }
+}
+
+fn picked_hand(s: mut Source) -> Hand {
+    return if s.variant(3, 1) == 0 {
+        Hand { sides: none }
+    } else {
+        Hand { sides: some(Box((picked_hand(mut s), picked_hand(mut s)))) }
+    }
+}
+
+// Whether the deepest of many values is under `most` and over `least`, and how many choices the biggest
+// took, in thousands.
+fn deepest<T, F: Fn(T) -> i32>(make: fn(mut Source) -> T, depth: F, least: i32, most: i32) -> String {
+    var deep = 0
+    var big: usize = 0
+    for seed in 0..60u64 {
+        var s = Source.new(seed)
+        deep = deep.max(depth(make(mut s)))
+        big = big.max(s.choices().len())
+    }
+    return if deep >= least and deep <= most { "ends, {if big < 40000 { String("small") } else { "{big}" }}" } else { "{deep} deep" }
+}
+
+fn endless(s: mut Source) -> List<Bush> {
+    _ = s.list(1, 2, endless)
+    return []
+}
+
+fn asks_without_end(s: mut Source) -> i64 {
+    loop {
+        if s.uint(1, 9) == 0 {
+            return 1
+        }
+    }
+}
+
+fn asks_much(s: mut Source) -> usize {
+    for _ in 0..200000 {
+        _ = s.uint(1, 9)
+    }
+    return s.choices().len()
+}
+
+fn number(s: mut Source) -> i64 {
+    return s.int(0, 1000)
+}
+
+fn slowly() {
+    unsafe {
+        sleep(20000000)
+    }
+}
+
+fn told<F: Fn()>(f: F) {
+    match isolate(|| f()) {
+        ok => println("nothing"),
+        err(e) => println(e.message),
+    }
+}
+
+fn main() {
+    println(deepest(any<Bush>, bush_depth, 10, 40))    // out: ends, small
+    println(deepest(any<Long>, long_depth, 10, 40))    // out: ends, small
+    println(deepest(any<Twig>, twig_depth, 10, 40))    // out: ends, small
+    println(deepest(nested_hand, hand_depth, 10, 80))    // out: ends, 65536
+    println(deepest(picked_hand, hand_depth, 10, 500))    // out: ends, small
+    println("{find(any<Bush>, |b| assert(bush_depth(b) < 1000), 300) == none}")    // out: true
+
+    // Choices that ask for another and another, as those of an input being made smaller can.
+    var all_ones: List<u64> = [1; 60000]
+    var s = Source.from_choices(all_ones.copy())
+    println("{bush_depth(any<Bush>(mut s)) < 80}")    // out: true
+    s = Source.from_choices(all_ones.copy())
+    println("{long_depth(any<Long>(mut s)) < 80}")    // out: true
+    all_ones.extend([1; 60000])
+    s = Source.from_choices(all_ones)
+    println("{twig_depth(any<Twig>(mut s)) < 80}")    // out: true
+
+    s = Source.from_choices([1; 60000])
+    println("{hand_depth(picked_hand(mut s)) <= 500}")    // out: true
+
+    // The plainest value of each is one that ends.
+    s = Source.from_choices([])
+    println("{any<Bush>(mut s).written()} {any<Long>(mut s).written()} {any<First>(mut s).written()}")    // out: Bush.Leaf Long.Stop First.On(Box(Third.End(false)))
+    println(any<Twig>(mut s).written())    // out: Twig { a: none, b: none, c: none, many: [] }
+
+    // A deep one is still made small.
+    println(find(any<Bush>, |b| assert(bush_depth(b) < 3))!.written())    // out: Bush.Fork(Box(Bush.Leaf), Box(Bush.Leaf), Box(Bush.Fork(Box(Bush.Leaf), Box(Bush.Leaf), Box(Bush.Fork(Box(Bush.Leaf), Box(Bush.Leaf), Box(Bush.Leaf))))))
+
+    // What has no end says so, and doesn't run out of stack.
+    told(|| assert(find(endless, |_| {}) == none))    // out: a generated value holds itself without end; give it a variant that doesn't, or a generator of its own
+    told(|| assert(find(any<Never>, |_| {}) == none))    // out: a generated value holds itself without end; give it a variant that doesn't, or a generator of its own
+    told(|| check(asks_without_end, |_| {}))
+    // out: the property can't go on after 0 inputs: the function that makes its inputs panicked:
+    // out:   a generator made more than 1048576 choices for one input, so it may never end, at tests/std/check_caps.calx:138, seed 2117771263647119598
+    // out: an input can't be made
+
+    // No more than so many choices are kept, and the rest are the plainest.
+    s = Source.new(1)
+    println("{asks_much(mut s)}")    // out: 65536
+    println("{s.uint(1, 9)}")    // out: 1
+
+    // The time is up: that fails, and says how far it came.
+    let since = unsafe { Instant.now() }
+    if let err(e) = isolate(|| check(number, |_| slowly(), inputs: 100000, milliseconds: 300)) {
+        let words = e.message.split(" ")
+        let held = i32.parse(words[6])!
+        println("{held > 0 and held <= 15}")    // out: true
+        println(e.message.replace("{held} of", "N of"))    // out: the property ran out of time: N of 100000 inputs held in 300 ms, and the rest weren't tried; give it more `milliseconds`, or fewer inputs
+    }
+    told(|| {
+        if let err(e) = isolate(|| assert(find(number, |_| slowly(), 5000, 1, 100) == none)) {
+            let whole = e.message.starts_with("only ") and e.message.ends_with(" of 5000 inputs were tried in 100 ms")
+            println("{whole}")    // out: true
+        }
+    })    // out: nothing
+    let took = unsafe { Instant.now() }.nanos_since(since)
+    println("{took < 20000000000}")    // out: true
+}

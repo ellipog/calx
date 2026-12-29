@@ -1,0 +1,355 @@
+// An input kept by `calx test --save` is tried again whatever has happened to the function that makes it:
+// one that makes its choices in another way still makes that input, not another one, and where it can't
+// any more, the test says so and fails. What's kept has a limit, and isn't kept twice.
+// mode: once
+import std.env.{variable}
+import std.fs.{exists, read_text, remove_dir_all, remove_file, temp_dir, write_text}
+import std.process.{Command}
+
+// What `calx` printed in `dir`, without the time and the stack traces, and how it ended.
+fn calx(dir: String, args: List<String>) -> String {
+    let exe = variable("CALX") ?? String("calx")
+    match Command.new(exe).args(args).dir(dir).output() {
+        ok(o) => {
+            var lines = List<String>()
+            for line in o.text().lines() {
+                let cut = if line.ends_with(" s)") { line.find(" (") ?? line.len() } else { line.len() }
+                if not line.starts_with("    \tat ") {
+                    lines.push(line[..cut].copy())
+                }
+            }
+            lines.extend(o.error_text().lines())
+            lines.push("[{o.status}]")
+            return lines.join("\n")
+        },
+        err(e) => return "{e}",
+    }
+}
+
+// The same with long lines cut short.
+fn cut_short(text: String) -> String {
+    return text.lines().map(|l| if l.len() > 150 { "{l[..100]}..." } else { l.copy() }).join("\n")
+}
+
+fn main() {
+    let dir = temp_dir()!
+    let file = "{dir}/p.calx"
+    let cases = "{dir}/p.cases"
+    let text = #"
+        import std.check.{Source, arbitrary, check, property}
+
+        struct Range {
+            from: i64,
+            to: i64,
+        }
+
+        impl Display for Range {
+            fn show(self) {
+                print("{self.from} to {self.to}")
+            }
+        }
+
+        fn range(s: mut Source) -> Range {
+            let from = s.int(0, 1000)
+            return Range { from: from, to: s.int(from, 1000) }
+        }
+
+        @test
+        fn short() {
+            check(range, |r| assert(r.to - r.from < 300, "too long"))
+        }
+
+        @arbitrary
+        enum Shape {
+            Dot,
+            Named { name: String, sides: List<i8> },
+        }
+
+        @property
+        fn few_sides(s: Shape, n: u16) -> bool {
+            return match s {
+                Named { sides, .. } => sides.len() < 2 or n < 7,
+                Dot => true,
+            }
+        }
+        "#
+    write_text(file, text)!
+    println(calx(dir, ["test", "p.calx", "--save"]))
+    // out: FAIL  short: exit status 101
+    // out:     short fails after 11 inputs that held:
+    // out:         0 to 300
+    // out:       assertion failed: too long, at p.calx:21:22
+    // out:       it was first 30 to 976
+    // out:       made smaller 7 times in 117 tries, seed 7562556801776914593
+    // out:       to run it again: calx test p.calx short --replay 1-2mvadaxhl976i-0.8c
+    // out:       saved in p.cases
+    // out:     panic at p.calx:21:5: the property doesn't hold
+    // out: FAIL  few_sides_holds: exit status 101
+    // out:     few_sides_holds fails after 16 inputs that held:
+    // out:         s = Shape.Named { name: "", sides: [0, 0] }, n = 7
+    // out:       `few_sides` is false, at p.calx:31
+    // out:       it was first s = Shape.Named { name: "▓ra", sides: [-6, 0] }, n = 136
+    // out:       made smaller 9 times in 273 tries, seed 15861544478834884768
+    // out:       to run it again: calx test p.calx few_sides_holds --replay 1-29p9dvpna25ka-1.0.1.0.1.0.0.7
+    // out:       saved in p.cases
+    // out:     panic at p.calx:31: the property doesn't hold
+    // out: 0 passed, 2 failed
+    // out: [exited with status 1]
+    let kept = read_text(cases)!!
+    print(kept)
+    // out: # Inputs that failed once, which `calx test` tries first. `calx test --save` adds them.
+    // out: short 1-2mvadaxhl976i-0.8c 3d4uwfw2lw8rd:0,300  # 0 to 300
+    // out: few_sides_holds 1-29p9dvpna25ka-1.0.1.0.1.0.0.7 3smqo9t4uqo5d:1,n,y,0,y,0,n,7  # s = Shape.Named { name: "", sides: [0, 0] }, n = 7
+    // Once more: the same inputs fail, and are in there already.
+    println(calx(dir, ["test", "p.calx", "--save"]))
+    // out: FAIL  short: exit status 101
+    // out:     short fails again with an input saved in p.cases:
+    // out:         0 to 300
+    // out:       assertion failed: too long, at p.calx:21:22
+    // out:     panic at p.calx:21:5: the property doesn't hold
+    // out: FAIL  few_sides_holds: exit status 101
+    // out:     few_sides_holds fails again with an input saved in p.cases:
+    // out:         s = Shape.Named { name: "", sides: [0, 0] }, n = 7
+    // out:       `few_sides` is false, at p.calx:31
+    // out:     panic at p.calx:31: the property doesn't hold
+    // out: 0 passed, 2 failed
+    // out: [exited with status 1]
+    println("{read_text(cases)!! == kept}")
+    // out: true
+
+    // With a choice in front, the numbers kept would make 300 to 300, which is short, so nothing would fail.
+    let before = text.replace("let from = s.int(0, 1000)", "_ = s.bool()\n    let from = s.int(0, 1000)")
+    write_text(file, before)!
+    println(calx(dir, ["test", "p.calx", "short"]))
+    // out: FAIL  short: exit status 101
+    // out:     short fails again with an input saved in p.cases:
+    // out:         0 to 300
+    // out:       assertion failed: too long, at p.calx:22:22
+    // out:       its inputs have changed since that one was saved, and it's made in another way now
+    // out:       to run it again: calx test p.calx short --replay 1-x5k1d1xifl6i-0.0.8c
+    // out:     panic at p.calx:22:5: the property doesn't hold
+    // out: 0 passed, 1 failed
+    // out: [exited with status 1]
+    // The command that kept it names the input kept.
+    println(calx(dir, ["test", "p.calx", "short", "--replay", "1-2mvadaxhl976i-0.8c"]))
+    // out: FAIL  short: exit status 101
+    // out:     note: short's inputs have changed since, and this one is made in another way now: --replay 1-x5k1d1xifl6i-0.0.8c
+    // out:     short fails with the input it was given:
+    // out:         0 to 300
+    // out:       assertion failed: too long, at p.calx:22:22
+    // out:     panic at p.calx:22:5: the property doesn't hold
+    // out: 0 passed, 1 failed
+    // out: [exited with status 1]
+    // Once that's put right, it's tried, holds, and says what has changed.
+    write_text(file, before.replace("< 300", "<= 1000"))!
+    println(calx(dir, ["test", "p.calx", "short"]))
+    // out: ok    short
+    // out:       short's inputs have changed since one was saved in p.cases, which is made in another way now, and holds: 0 to 300
+    // out: 1 passed, 0 failed
+    // out: [exited with status 0]
+    println(calx(dir, ["test", "p.calx", "short", "--replay", "1-2mvadaxhl976i-0.8c"]))
+    // out: ok    short
+    // out:       short's inputs have changed since, and this one is made in another way now: --replay 1-x5k1d1xifl6i-0.0.8c
+    // out:       short holds with the input it was given
+    // out: 1 passed, 0 failed
+    // out: [exited with status 0]
+
+    // Another range, a number that means something else though it's between the same ends, and the two
+    // the other way round.
+    write_text(file, text.replace("s.int(0, 1000)", "s.int(-200, 4000)"))!
+    println(calx(dir, ["test", "p.calx", "short"]))
+    // out: FAIL  short: exit status 101
+    // out:     short fails again with an input saved in p.cases:
+    // out:         0 to 300
+    // out:       assertion failed: too long, at p.calx:21:22
+    // out:       its inputs have changed since that one was saved, and it's made in another way now
+    // out:       to run it again: calx test p.calx short --replay 1-31hx4kkoxd6q-0.8c
+    // out:     panic at p.calx:21:5: the property doesn't hold
+    // out: 0 passed, 1 failed
+    // out: [exited with status 1]
+    write_text(file, text.replace("s.int(from, 1000)", "1000 - s.int(0, 1000 - from)"))!
+    println(calx(dir, ["test", "p.calx", "short"]))
+    // out: FAIL  short: exit status 101
+    // out:     short fails again with an input saved in p.cases:
+    // out:         0 to 300
+    // out:       assertion failed: too long, at p.calx:21:22
+    // out:       its inputs have changed since that one was saved, and it's made in another way now
+    // out:       to run it again: calx test p.calx short --replay 1-2mvadaxhl976i-0.jg
+    // out:     panic at p.calx:21:5: the property doesn't hold
+    // out: 0 passed, 1 failed
+    // out: [exited with status 1]
+    write_text(file, text.replace("let from = s.int(0, 1000)", "let to = s.int(0, 1000)").replace("from: from, to: s.int(from, 1000)", "from: s.int(0, to), to: to"))!
+    println(calx(dir, ["test", "p.calx", "short"]))
+    // out: FAIL  short: exit status 101
+    // out:     short fails again with an input saved in p.cases:
+    // out:         0 to 300
+    // out:       assertion failed: too long, at p.calx:21:22
+    // out:       its inputs have changed since that one was saved, and it's made in another way now
+    // out:       to run it again: calx test p.calx short --replay 1-1ot7217v2h8hx-8c.0
+    // out:     panic at p.calx:21:5: the property doesn't hold
+    // out: 0 passed, 1 failed
+    // out: [exited with status 1]
+
+    // Another variant in front, and the parameters the other way round, which is written another way.
+    write_text(file, text.replace("    Dot,\n", "    Dot,\n    Line(u8, u8),\n").replace("Dot => true", "_ => true"))!
+    println(calx(dir, ["test", "p.calx", "few_sides"]))
+    // out: FAIL  few_sides_holds: exit status 101
+    // out:     few_sides_holds fails again with an input saved in p.cases:
+    // out:         s = Shape.Named { name: "", sides: [0, 0] }, n = 7
+    // out:       `few_sides` is false, at p.calx:32
+    // out:       its inputs have changed since that one was saved, and it's made in another way now
+    // out:       to run it again: calx test p.calx few_sides_holds --replay 1-3t3lvyt6gyt9d-2.0.1.0.1.0.0.7
+    // out:     panic at p.calx:32: the property doesn't hold
+    // out: 0 passed, 1 failed
+    // out: [exited with status 1]
+    write_text(file, text.replace("s: Shape, n: u16", "n: u16, s: Shape"))!
+    println(calx(dir, ["test", "p.calx", "few_sides"]))
+    // out: FAIL  few_sides_holds: exit status 101
+    // out:     note: few_sides_holds's inputs have changed, and no way was found to make one saved in p.cases again, so it isn't tried: s = Shape.Named { name: "", sides: [0, 0] }, n = 7
+    // out:     few_sides_holds fails after 16 inputs that held:
+    // out:         n = 7, s = Shape.Named { name: "", sides: [0, 0] }
+    // out:       `few_sides` is false, at p.calx:31
+    // out:       it was first n = 234, s = Shape.Named { name: "Xp", sides: [-127, 0, 121] }
+    // out:       made smaller 11 times in 322 tries, seed 15861544478834884768
+    // out:       to run it again: calx test p.calx few_sides_holds --replay 1-2tvfym3kwpclj-7.1.0.1.0.1.0.0
+    // out:     panic at p.calx:31: the property doesn't hold
+    // out: 0 passed, 1 failed
+    // out: [exited with status 1]
+
+    // The property holds now, but not for the input that was kept, which can't be made any more.
+    write_text(file, text.replace("s.int(0, 1000)", "s.int(1, 1000)").replace("< 300", "<= 1000"))!
+    println(calx(dir, ["test", "p.calx", "short"]))
+    // out: FAIL  short: exit status 101
+    // out:     note: short's inputs have changed, and no way was found to make one saved in p.cases again, so it isn't tried: 0 to 300
+    // out:     panic at p.calx:21:5: no way was found to make a saved input again, so what failed once isn't tested; if that's meant, take the line out of the file
+    // out: 0 passed, 1 failed
+    // out: [exited with status 1]
+    println(calx(dir, ["test", "p.calx", "short", "--replay", "1-2mvadaxhl976i-0.8c"]))
+    // out: FAIL  short: exit status 101
+    // out:     short was given an input from before its inputs changed, so it isn't tried:
+    // out:         it would be 1 to 301 now
+    // out:         it was 0 to 300
+    // out:     panic at p.calx:21:5: no way was found to make the input again
+    // out: 0 passed, 1 failed
+    // out: [exited with status 1]
+
+    // A line with its choices alone: the same input as long as what they were between hasn't changed.
+    let line = "short 1-2mvadaxhl976i-0.8c  # 0 to 300\n"
+    write_text(cases, line)!
+    write_text(file, text)!
+    println(calx(dir, ["test", "p.calx", "short"]))
+    // out: FAIL  short: exit status 101
+    // out:     short fails again with an input saved in p.cases:
+    // out:         0 to 300
+    // out:       assertion failed: too long, at p.calx:21:22
+    // out:     panic at p.calx:21:5: the property doesn't hold
+    // out: 0 passed, 1 failed
+    // out: [exited with status 1]
+    write_text(file, before)!
+    println(calx(dir, ["test", "p.calx", "short"]))
+    // out: FAIL  short: exit status 101
+    // out:     note: short's inputs have changed, and no way was found to make one saved in p.cases again, so it isn't tried: 0 to 300
+    // out:     short fails after 2 inputs that held:
+    // out:         0 to 300
+    // out:       assertion failed: too long, at p.calx:22:22
+    // out:       it was first 1 to 803
+    // out:       made smaller 3 times in 120 tries, seed 7562556801776914593
+    // out:       to run it again: calx test p.calx short --replay 1-x5k1d1xifl6i-0.0.8c
+    // out:     panic at p.calx:22:5: the property doesn't hold
+    // out: 0 passed, 1 failed
+    // out: [exited with status 1]
+    // And one from no file at all.
+    remove_file(cases)!
+    println(calx(dir, ["test", "p.calx", "short", "--replay", "1-2mvadaxhl976i-0.8c"]))
+    // out: FAIL  short: exit status 101
+    // out:     short was given an input from before its inputs changed, so it isn't tried:
+    // out:         it would be 300 to 300 now
+    // out:     panic at p.calx:22:5: no way was found to make the input again
+    // out: 0 passed, 1 failed
+    // out: [exited with status 1]
+
+    // One that takes too much room isn't kept, and neither is one more than 100 for a test.
+    write_text(file, #"
+        import std.check.{Source, check}
+
+        struct Block {
+            bytes: List<u8>,
+        }
+
+        impl Display for Block {
+            fn show(self) {
+                print("a block of {self.bytes.len()}")
+            }
+        }
+
+        fn block(s: mut Source) -> Block {
+            return Block { bytes: s.bytes(5000, 5000) }
+        }
+
+        @test
+        fn blocks() {
+            check(block, |b| assert(b.bytes.len() < 5000, "too long"))
+        }
+
+        fn small(s: mut Source) -> i64 {
+            return s.int(0, 1000)
+        }
+
+        @test
+        fn numbers() {
+            check(small, |n| assert(n < 500, "too big"))
+        }
+        "#)!
+    println(cut_short(calx(dir, ["test", "p.calx", "blocks", "--save"])))
+    // out: FAIL  blocks: exit status 101
+    // out:     blocks fails after 0 inputs that held:
+    // out:         a block of 5000
+    // out:       assertion failed: too long, at p.calx:19:22
+    // out:       made smaller 0 times in 4000 tries, and there may be a smaller one, seed 6310183978019161105
+    // out:       to run it again: calx test p.calx blocks --replay 1-1vxa0cc438hot-0.0.0.0.0.0.0.0.0.0.0.0.0.0....
+    // out:       not saved in p.cases: the input takes 20055 bytes, and one kept there takes 16384 at most
+    // out:     panic at p.calx:19:5: the property doesn't hold
+    // out: 0 passed, 1 failed
+    // out: [exited with status 1]
+    println("{exists(cases)}")
+    // out: false
+    var lines = List<String>()
+    for i in 0..100usize {
+        let digits = "0123456789abcdefghijklmnopqrstuvwxyz"
+        let last = digits[i % 36..i % 36 + 1]
+        lines.push("numbers 1-l6yhvr2wtaza-{if i < 36 { String(last) } else { "{i / 36}{last}" }}  # {i}\n")
+    }
+    let full = lines.join("")
+    write_text(cases, full)!
+    println(calx(dir, ["test", "p.calx", "numbers", "--save"]))
+    // out: FAIL  numbers: exit status 101
+    // out:     numbers fails after 1 input that held:
+    // out:         500
+    // out:       assertion failed: too big, at p.calx:28:22
+    // out:       it was first 773
+    // out:       made smaller 6 times in 113 tries, seed 2524554743547545257
+    // out:       to run it again: calx test p.calx numbers --replay 1-l6yhvr2wtaza-dw
+    // out:       not saved in p.cases: it keeps 100 for a test at most, and has that many for numbers
+    // out:     panic at p.calx:28:5: the property doesn't hold
+    // out: 0 passed, 1 failed
+    // out: [exited with status 1]
+    println("{read_text(cases)!! == full}")
+    // out: true
+    // With one fewer there's room for it.
+    write_text(cases, lines[1..].join(""))!
+    println(calx(dir, ["test", "p.calx", "numbers", "--save"]))
+    // out: FAIL  numbers: exit status 101
+    // out:     numbers fails after 1 input that held:
+    // out:         500
+    // out:       assertion failed: too big, at p.calx:28:22
+    // out:       it was first 773
+    // out:       made smaller 6 times in 113 tries, seed 2524554743547545257
+    // out:       to run it again: calx test p.calx numbers --replay 1-l6yhvr2wtaza-dw
+    // out:       saved in p.cases
+    // out:     panic at p.calx:28:5: the property doesn't hold
+    // out: 0 passed, 1 failed
+    // out: [exited with status 1]
+    println(read_text(cases)!!.lines()[99])
+    // out: numbers 1-l6yhvr2wtaza-dw 2r5csoju45oaw:500  # 500
+    remove_dir_all(dir)!
+}
