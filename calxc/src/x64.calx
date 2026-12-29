@@ -19089,13 +19089,18 @@ fn c_kind(type_name: String, ty: IrType) -> i64 {
     return match ty { F64 => C_KIND_F64, _ => C_KIND_WORD }
 }
 
-// What C calls for a Calx function it's given: takes the arguments as the System V ABI passes
+// What C calls for a Calx function it's given: takes the arguments as the system's C ABI passes
 // them, makes a whole word of each narrow one, and calls the function as Calx code would.
 fn emit_c_thunk(a: mut Asm, f: IrFn) {
     let call = f.insts[usize.wrap(f.blocks[0].insts[0])].copy()
     let n = usize.wrap(f.param_count)
-    let int_regs = [RDI, RSI, RDX, RCX, R8, R9]
     let calx_regs = [RCX, RDX, R8, R9]
+    // Win64 gives each of the first four arguments the register of its place, a general or an XMM
+    // one, and keeps room for them below the rest. System V counts the two kinds apart.
+    let is_win = match a.os { Windows => true, Linux => false }
+    let int_regs = if is_win { calx_regs.to_list() } else { [RDI, RSI, RDX, RCX, R8, R9] }
+    let max_fp: i32 = if is_win { 4 } else { 8 }
+    let stk_at: i64 = if is_win { 16 + 32 } else { 16 }
     push_r(mut a, RBP)
     mov_rr(mut a, RBP, RSP)
     let extra: i64 = if n > 4 { i64.wrap(n - 4) * 8 } else { 0 }
@@ -19105,12 +19110,16 @@ fn emit_c_thunk(a: mut Asm, f: IrFn) {
     var n_stk: i64 = 0
     for pi in 0usize..n {
         let kind = if pi < 15 { (call.imm2 >> i64.wrap(pi * 4)) & 15 } else { c_kind(String(), f.param_types[pi]) }
+        if is_win {
+            n_int = pi
+            n_fp = i32.wrap(pi)
+        }
         if kind == C_KIND_F64 or kind == C_KIND_F32 {
-            if n_fp < 8 {
+            if n_fp < max_fp {
                 movq_r_x(mut a, RAX, n_fp)
                 n_fp += 1
             } else {
-                load64(mut a, RAX, RBP, 16 + n_stk * 8)
+                load64(mut a, RAX, RBP, stk_at + n_stk * 8)
                 n_stk += 1
             }
             if kind == C_KIND_F32 {
@@ -19119,11 +19128,11 @@ fn emit_c_thunk(a: mut Asm, f: IrFn) {
                 movq_r_x(mut a, RAX, 0)
             }
         } else {
-            if n_int < 6 {
+            if n_int < int_regs.len() {
                 mov_rr(mut a, RAX, int_regs[n_int])
                 n_int += 1
             } else {
-                load64(mut a, RAX, RBP, 16 + n_stk * 8)
+                load64(mut a, RAX, RBP, stk_at + n_stk * 8)
                 n_stk += 1
             }
             let bits: i64 = if kind == C_KIND_I32 or kind == C_KIND_U32 { 32 }
@@ -19177,7 +19186,7 @@ fn emit_function(a: mut Asm, f: IrFn, cur_fn_idx: i64, jts: List<List<i32>>, com
         ret_op(mut a)
         return fn_start
     }
-    if a.c_dyn and f.name.starts_with(C_THUNK) {
+    if f.name.starts_with(C_THUNK) {
         emit_c_thunk(mut a, f)
         return fn_start
     }
@@ -26673,6 +26682,82 @@ fn trace_val(f: IrFn, v: i32) -> i32 {
     return cur
 }
 
+// The functions `@export_c` gives C, by index
+fn c_exports(m: IrModule) -> Set<i64> {
+    var out = Set<i64>()
+    for ei in 0usize..m.export_fns.len() {
+        if m.export_is_c[ei] { out.insert(i64(m.export_fns[ei])) }
+    }
+    return out
+}
+
+// Whether `f` takes or gives a float, which Calx code has in general registers and C in XMM ones.
+fn has_floats(f: IrFn) -> bool {
+    for i in 0usize..f.param_types.len() {
+        if match f.param_types[i] { F64 => true, _ => false } { return true }
+    }
+    return match f.ret_ty { F64 => true, _ => false }
+}
+
+// Puts its thunk's address in place of that of each function in `exported`, wherever it goes:
+// stored, compared or called. A Calx function value of it, a pair, keeps the function's own.
+fn give_c_thunks(m: mut IrModule, exported: Set<i64>, thunks: mut Map<i64, i64>) {
+    let n_fns = m.fns.len()
+    for fi in 0usize..n_fns {
+        var thunk_of = Map<i32, i32>()
+        for bi in 0usize..m.fns[fi].blocks.len() {
+            var out: List<i32> = []
+            for k in 0usize..m.fns[fi].blocks[bi].insts.len() {
+                let id = m.fns[fi].blocks[bi].insts[k]
+                out.push(id)
+                let u = usize.wrap(id)
+                if (m.fns[fi].insts[u].c_ty & 1) != 0 or m.fns[fi].insts[u].op != IrOp.FnAddr { continue }
+                let target = m.fns[fi].insts[u].imm
+                if not exported.contains(target) { continue }
+                let th = c_thunk_for(mut m, mut thunks, target)
+                let nv = push_fn_addr(mut m.fns[fi], th)
+                thunk_of.insert(id, nv)
+                out.push(nv)
+            }
+            if thunk_of.len() > 0 { m.fns[fi].blocks[bi].insts = out }
+        }
+        if thunk_of.len() == 0 { continue }
+        for u in 0usize..m.fns[fi].insts.len() {
+            let ins = m.fns[fi].insts[u].copy()
+            if (ins.c_ty & 1) != 0 { continue }
+            if match ins.op { Copy | PairNew | ThreadSpawn => true, _ => false } { continue }
+            let calls_calx = ins.op == IrOp.CallIndirect and ins.imm == 0
+            if not calls_calx and ins.a >= 0 {
+                if let nv = thunk_of.get(resolve_id(m.fns[fi], ins.a)) { m.fns[fi].insts[u].a = nv }
+            }
+            if ins.b >= 0 {
+                if let nv = thunk_of.get(resolve_id(m.fns[fi], ins.b)) { m.fns[fi].insts[u].b = nv }
+            }
+            let c = i32.wrap(ins.c_ty >> 32)
+            if c >= 0 {
+                if let nv = thunk_of.get(resolve_id(m.fns[fi], c)) { m.fns[fi].insts[u].c_ty = (i64(nv) << 32) | (ins.c_ty & 15) }
+            }
+            for ai in 0usize..ins.args.len() {
+                if ins.args[ai] < 0 { continue }
+                if let nv = thunk_of.get(resolve_id(m.fns[fi], ins.args[ai])) { m.fns[fi].insts[u].args[ai] = nv }
+            }
+        }
+    }
+}
+
+// Gives C thunks for the `@export_c` functions a Windows program hands out that take or give
+// floats. The rest have the same convention in C and in Calx code.
+fn prepare_win_callbacks(m: mut IrModule) {
+    var floats = Set<i64>()
+    let exported = c_exports(m)
+    for target in exported {
+        if has_floats(m.fns[usize.wrap(target)]) { floats.insert(target) }
+    }
+    if floats.is_empty() { return }
+    var thunks = Map<i64, i64>()
+    give_c_thunks(mut m, floats, mut thunks)
+}
+
 // The thunk C calls for the function `target`, made the first time it's asked for.
 fn c_thunk_for(m: mut IrModule, thunks: mut Map<i64, i64>, target: i64) -> i64 {
     if let have = thunks.get(target) { return have }
@@ -26713,10 +26798,7 @@ fn push_fn_addr(f: mut IrFn, target: i64) -> i32 {
 pub fn prepare_c_calls(m: mut IrModule) -> CUse {
     var lookup_fn: i64 = -1
     var has_tls = false
-    var is_exported: Set<i64> = Set<i64>()
-    for ei in 0usize..m.export_fns.len() {
-        if m.export_is_c[ei] { is_exported.insert(i64(m.export_fns[ei])) }
-    }
+    let is_exported = c_exports(m)
     for fi in 0usize..m.fns.len() {
         if m.fns[fi].name == "__calx_rt_dlsym_cx" { lookup_fn = i64.wrap(fi) }
         if m.fns[fi].name == "__calx_iso_tls_get" and m.fns[fi].blocks.len() > 0 { has_tls = true }
@@ -26839,53 +26921,13 @@ pub fn prepare_c_calls(m: mut IrModule) -> CUse {
     // 3. Functions given to C
     var thunks = Map<i64, i64>()
     let n_fns = m.fns.len()
+    give_c_thunks(mut m, is_exported, mut thunks)
     for fi in 0usize..n_fns {
         var has_addr = false
         for ii in 0usize..m.fns[fi].insts.len() {
             if m.fns[fi].insts[ii].op == IrOp.FnAddr { has_addr = true; break }
         }
         if not has_addr { continue }
-        // The address of an `@export_c` function is its thunk's, wherever it goes: stored, compared
-        // or called. A Calx function value of it, a pair, keeps the function's own.
-        var thunk_of = Map<i32, i32>()
-        for bi in 0usize..m.fns[fi].blocks.len() {
-            var out: List<i32> = []
-            for k in 0usize..m.fns[fi].blocks[bi].insts.len() {
-                let id = m.fns[fi].blocks[bi].insts[k]
-                out.push(id)
-                let u = usize.wrap(id)
-                if (m.fns[fi].insts[u].c_ty & 1) != 0 or m.fns[fi].insts[u].op != IrOp.FnAddr { continue }
-                let target = m.fns[fi].insts[u].imm
-                if not is_exported.contains(target) { continue }
-                let th = c_thunk_for(mut m, mut thunks, target)
-                let nv = push_fn_addr(mut m.fns[fi], th)
-                thunk_of.insert(id, nv)
-                out.push(nv)
-            }
-            m.fns[fi].blocks[bi].insts = out
-        }
-        if thunk_of.len() > 0 {
-            for u in 0usize..m.fns[fi].insts.len() {
-                let ins = m.fns[fi].insts[u].copy()
-                if (ins.c_ty & 1) != 0 { continue }
-                if match ins.op { Copy | PairNew | ThreadSpawn => true, _ => false } { continue }
-                let calls_calx = ins.op == IrOp.CallIndirect and ins.imm == 0
-                if not calls_calx and ins.a >= 0 {
-                    if let nv = thunk_of.get(resolve_id(m.fns[fi], ins.a)) { m.fns[fi].insts[u].a = nv }
-                }
-                if ins.b >= 0 {
-                    if let nv = thunk_of.get(resolve_id(m.fns[fi], ins.b)) { m.fns[fi].insts[u].b = nv }
-                }
-                let c = i32.wrap(ins.c_ty >> 32)
-                if c >= 0 {
-                    if let nv = thunk_of.get(resolve_id(m.fns[fi], c)) { m.fns[fi].insts[u].c_ty = (i64(nv) << 32) | (ins.c_ty & 15) }
-                }
-                for ai in 0usize..ins.args.len() {
-                    if ins.args[ai] < 0 { continue }
-                    if let nv = thunk_of.get(resolve_id(m.fns[fi], ins.args[ai])) { m.fns[fi].insts[u].args[ai] = nv }
-                }
-            }
-        }
         // Other functions only when they're passed to C
         for bi in 0usize..m.fns[fi].blocks.len() {
             var out: List<i32> = []
@@ -26928,6 +26970,7 @@ pub fn compile_x64_linux(m: mut IrModule, c: CUse, runtime_path: String) -> Code
 
 pub fn compile_x64_with_cdll(m: mut IrModule, os: TargetOs, c_dll_name: String, c_dll_path: String) -> CodeImage {
     let no_c = CUse { dynamic: false, names: [], calls_back: false, own_tls: false, is_linux: false }
+    if match os { Windows => true, Linux => false } { prepare_win_callbacks(mut m) }
     return compile_x64_for(mut m, os, c_dll_name, c_dll_path, no_c, String())
 }
 
