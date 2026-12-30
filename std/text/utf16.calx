@@ -1,0 +1,116 @@
+/// Text as UTF-16 units, as Windows' `W` functions, Java, C# and JavaScript hold it. A rune up to
+/// U+FFFF is one unit, and one past it is two, a high surrogate, D800 to DBFF, and then a low one,
+/// DC00 to DFFF. Those languages can also hold a surrogate without its other half, which no text
+/// has and a Calx `String` can't hold: `decode` refuses one, and `decode_lossy` puts U+FFFD there.
+module std.text.utf16
+
+extern "C" {
+    fn memcpy(to: *u8, from: *const u8, n: usize) -> *u8
+}
+
+/// Why units aren't UTF-16.
+pub enum DecodeError {
+    /// The unit at this offset is one half of a surrogate pair, without the other.
+    Unpaired(usize)
+}
+
+/// How many units `s` takes: `s.utf16_len()`.
+pub fn encoded_len(s: String) -> usize {
+    return s.utf16_len()
+}
+
+/// Adds `s` to `out` as UTF-16. There's no 0 at the end; for a function that wants one,
+/// `out.push(0)` adds it.
+pub fn encode(s: String, out: mut List<u16>) {
+    out.reserve(s.utf16_len())
+    for c in s.chars() {
+        let u = u32(c)
+        if u < 0x10000 {
+            out.push(u16.wrap(u))
+        } else {
+            out.push(u16.wrap(0xD800 + ((u - 0x10000) >> 10)))
+            out.push(u16.wrap(0xDC00 + ((u - 0x10000) & 0x3FF)))
+        }
+    }
+}
+
+/// The text in `units` from offset `from` up to `to`. A surrogate without its other half is an
+/// error, and so is a pair that `to` cuts in two. Panics if `from..to` isn't inside `units`.
+@track_caller
+pub fn decode(units: List<u16>, from: usize, to: usize) -> String ! DecodeError {
+    var out = String()
+    let bad = read(units, from, to, mut out, false)
+    if bad < to {
+        fail DecodeError.Unpaired(bad)
+    }
+    return out
+}
+
+/// The text in `units` from offset `from` up to `to`, with U+FFFD for each surrogate without its
+/// other half. Panics if `from..to` isn't inside `units`.
+@track_caller
+pub fn decode_lossy(units: List<u16>, from: usize, to: usize) -> String {
+    var out = String()
+    _ = read(units, from, to, mut out, true)
+    return out
+}
+
+// Adds the text in `units[from..to]` to `out`, and gives the offset of the first surrogate without
+// its other half, where it stops unless `lossy`, or `to`.
+@track_caller
+fn read(units: List<u16>, from: usize, to: usize, out: mut String, lossy: bool) -> usize {
+    if from > to or to > units.len() {
+        panic("decode: {from}..{to} isn't inside {units.len()} units")
+    }
+    out.reserve(to - from)
+    var first = to
+    var i = from
+    while i < to {
+        let u = u32(units[i])
+        i += 1
+        if u < 0xD800 or u > 0xDFFF {
+            out.push(rune.try_from(u)!)
+            continue
+        }
+        if u < 0xDC00 and i < to {
+            let low = u32(units[i])
+            if low >= 0xDC00 and low <= 0xDFFF {
+                out.push(rune.try_from(0x10000 + ((u - 0xD800) << 10) + (low - 0xDC00))!)
+                i += 1
+                continue
+            }
+        }
+        if first == to {
+            first = i - 1
+        }
+        if not lossy {
+            return first
+        }
+        out.push('\u{FFFD}')
+    }
+    return first
+}
+
+/// A copy of the `n` units at `p`, for text C gives as a pointer and a length. The caller promises
+/// that `p` points at `n` units, which nothing changes during the call. `p` can be null if `n` is 0.
+pub unsafe fn units_at(p: *const u16, n: usize) -> List<u16> {
+    var units = List<u16>()
+    if n > 0 {
+        units.reserve(n)
+        unsafe {
+            _ = memcpy(units.as_mut_ptr().cast<u8>(), p.cast<u8>(), n * 2)
+            units.set_len(n)
+        }
+    }
+    return units
+}
+
+/// How many units there are at `p` before the first 0, for text C ends with one. The caller promises
+/// that `p` isn't null and that there is a 0.
+pub unsafe fn len_at(p: *const u16) -> usize {
+    var n = 0usize
+    while unsafe { p.add(n).read() } != 0 {
+        n += 1
+    }
+    return n
+}

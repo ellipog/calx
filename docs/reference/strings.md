@@ -268,7 +268,7 @@ fn main() {
 - `utf16_len` is what the protocol's string limits count, such as 16 for a player name and 32767 for a chat message.
 - They matched Java 25 on 20,000 random strings, with U+0000, every length of UTF-8, and surrogate pairs.
 - `java_hash` takes eight ASCII bytes a step, `h * 31^8` plus each byte times its power, so the chain of multiplies is an eighth as long as Java's loop.
-- [Modified UTF-8](../std/text-mutf8.md), which NBT uses, is in `std.text.mutf8`, and bytes that may not be UTF-8 are read as Java reads them by [`std.text.utf8`](../std/text-utf8.md).
+- [Modified UTF-8](../std/text-mutf8.md), which NBT uses, is in `std.text.mutf8`, bytes that may not be UTF-8 are read as Java reads them by [`std.text.utf8`](../std/text-utf8.md), and [`std.text.utf16`](../std/text-utf16.md) turns text into UTF-16 units and back.
 
 ## Comparing and matching
 
