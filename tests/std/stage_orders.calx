@@ -4,7 +4,7 @@
 // no lock between them isn't seen here; a thread sanitizer sees that.
 
 import std.schedule.{Report, explore}
-import std.stage.{Input, Output, Policy, Sent, stage}
+import std.stage.{Input, Output, Policy, Sent, Took, stage}
 import std.sync.{Event, FOREVER, Stop}
 import std.thread.{Task}
 
@@ -121,8 +121,8 @@ impl Task for SendsCounted {
     }
 }
 
-// The taker goes as an item comes. Once both are done every item that was kept has been dropped, and not
-// only when the sender's end goes: none comes in after the taker has emptied the stage.
+// The taker goes as an item comes. Once both are done, every item that was kept has been dropped, though
+// `to` is still there, whose end would drop what's left: none comes in after the taker has emptied it.
 fn taker_goes_as_one_comes() {
     var dropped = 0u32
     var kept = 0u32
@@ -207,6 +207,41 @@ fn senders_go() {
     t.join()
 }
 
+// Takes until the end, which comes after both items.
+struct TakesAll {
+    from: Output<i32>
+}
+
+impl Task for TakesAll {
+    fn run(own self) {
+        var got = 0
+        loop {
+            match unsafe { self.from.take() } {
+                Took.Item(_, _) => got += 1,
+                _ => break,
+            }
+        }
+        assert(got == 2, "{got} of 2 came")
+    }
+}
+
+// What's sent before the last sender goes, or before the taker is told to finish, is taken.
+fn last_words(by_stop: bool) {
+    let (to, from) = stage<i32>(2, Policy.Refuse, urgent: 1)
+    let stop = Stop.new()
+    var end = from
+    end.stop_with(stop.share())
+    let t = unsafe { Thread.spawn(TakesAll { from: end }) }
+    _ = to.send(1)
+    _ = to.send_urgent(2)
+    if by_stop {
+        stop.finish()
+    } else {
+        to.close()
+    }
+    t.join()
+}
+
 fn say(name: str, r: Report) {
     let how = match r.outcome {
         Failed { why, .. } => "Failed: {why}",
@@ -227,4 +262,6 @@ fn main() {
     say("an item comes", explore(|| item_comes(false)))          // out: an item comes: no order fails
     say("an urgent item comes", explore(|| item_comes(true)))    // out: an urgent item comes: no order fails
     say("the senders go", explore(|| senders_go()))              // out: the senders go: no order fails
+    say("sent, then closed", explore(|| last_words(false)))      // out: sent, then closed: no order fails
+    say("sent, then told", explore(|| last_words(true)))         // out: sent, then told: no order fails
 }

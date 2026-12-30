@@ -209,6 +209,14 @@ fn dropped(said: Receiver<String>) {
     start_two(mut g, said)
 }
 
+// A group with nothing left to wait for can go where nothing waits.
+fn goes_in_loop(g: own Group) {
+    var groups: List<Group?> = [some(g)]
+    parallel for x in mut groups {
+        x = none
+    }
+}
+
 fn cycle() {
     var g = Group.new()
     let r = Receiver<String>()
@@ -320,6 +328,18 @@ fn main() {
     _ = unsafe { leaving.start(String("leaves"), Leaves { heard: heard_it.sender() }) }!
     show(unsafe { leaving.finish(Ending.Drain) })    // out: leaves: 0 panicked, 0 refused, timed out false
     println("{heard_it.wait()}")                     // out: some(true)
+
+    // Dropped inside a loop, with no workers and with one that has ended.
+    goes_in_loop(Group.new())
+    var done = Group.new()
+    _ = unsafe { done.start(String("leaves"), Leaves { heard: heard_it.sender() }) }!
+    while done.running() > 0 {
+        unsafe {
+            sleep(1000000)
+        }
+    }
+    goes_in_loop(done)
+    println("{heard_it.wait()}")    // out: some(true)
 
     // What can't be: an order that goes round, and another group's worker.
     match unsafe { isolate_unsafe(|| cycle()) } {

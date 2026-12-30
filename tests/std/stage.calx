@@ -172,10 +172,26 @@ fn main() {
     drain(f_out)    // out: (5 missed) K6, d7, the end
     println(show(f_out.counts()))    // out: kept 7 refused 0 dropped 5 taken 2 most 7
 
+    // Items that were missing already before one that `catch_up` drops are counted with it, and those
+    // missing after the one it stops at aren't.
+    let (h, h_out) = stage<String>(3, Policy.KeepGroups)
+    for name in ["K1", "d2", "d3", "d4", "d5"] {
+        _ = h.send(String(name), starts: name.starts_with("K"))
+    }
+    println("{next(h_out)}, {next(h_out)}")    // out: K1, d2
+    for name in ["K6", "K7", "d8"] {
+        _ = h.send(String(name), starts: name.starts_with("K"))
+    }
+    gone.clear()
+    println("{h_out.catch_up(mut gone)} {gone}")    // out: 2 [d3, K6]
+    h.close()
+    drain(h_out)    // out: (4 missed) K7, (1 missed) the end
+
     // Either end can go first, with items left.
     let (g, g_out) = stage<String>(2, Policy.Refuse, urgent: 1)
     fill(g, "1 2")    // out: kept, kept
     _ = g.send_urgent(String("a third that nobody takes, long enough to be on the heap"))
+    println(show(g.counts()))    // out: kept 3 refused 0 dropped 0 taken 0 most 3
     g_out.close()
     println("{sent(g.send(String("3")))}, {sent(g.send_urgent(String("4")))}")    // out: closed 3, closed 4
 
@@ -188,6 +204,8 @@ fn main() {
     // out: K1, kept, refused d4
     println("{sent(k.send(String("d4")))}, {next(k_out)}, {sent(k.send(String("d5")))}")    // out: dropped d4, d2, dropped d5
     drain(k_out)    // out: d3, nothing yet
+    // Two waits ran out, and each gave an item back.
+    println("{show(k.counts())} waits over {k.counts().waits_over}")    // out: kept 3 refused 2 dropped 2 taken 3 most 2 waits over 2
 
     taker_goes()
 }

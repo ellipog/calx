@@ -50,7 +50,7 @@ What `send` does with an item when there's no room:
 
 A dropped item goes back to the sender, so what it stands for, such as a [buffer](buffers.md), can be let go of, on the thread that sent. The other end is told how many are missing, and where: each `Took.Item` comes with how many were dropped just before it, and `Took.Ended` with how many after the last.
 
-`KeepGroups` is for items that build on the ones before them, as the pictures of a video do. An item sent with `starts: true` needs none before it. A group that loses one loses the rest too, though there's room again, so every item that comes out can be used.
+`KeepGroups` is for items that build on the ones before them, as the pictures of a video do. An item sent with `starts: true` needs none before it. A group that loses one loses the rest too, though there's room again, so every item that comes out can be used. A group is whatever is sent between two starts, by any end, so give each sender a stage of its own when several send groups.
 
 An item that comes back as `Refused` isn't missing as far as the stage knows, since its sender may send it again. So with `KeepGroups` a sender that waits for room with `send_within`, and gets the item back, sends the same one before the next. One that won't wait any longer gives it to `send`, which keeps it, or drops it with the rest of its group:
 
@@ -92,7 +92,7 @@ fn main() {
 | `i.stop_with(stop: own Stop)` | Has `send_within` give up when this [`Stop`](sync.md#stopping) says to end now |
 | `i.share()` | Another end, for one more thread that sends |
 
-Each gives `Closed(item)` once the taking end is gone. What was sent before and not taken is dropped as that end goes, on its thread, so a buffer goes back to its pool, and one who waits for an answer from an item's `Sender` hears that none comes. If the taking end goes inside a `parallel for`, it can't take the lock there. The last end to go drops the remaining items instead.
+Each gives `Closed(item)` once the taking end is gone. What was sent before and not taken is dropped as that end goes, on its thread, so a buffer goes back to its pool, and one who waits for an answer from an item's `Sender` hears that none comes. If the taking end goes inside a `parallel for`, it can't take the lock there. The last end to go drops the remaining items instead, so an item that has an `Input` of the same stage is never dropped then: let the taking end go outside the loop.
 
 ## Taking
 

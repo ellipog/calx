@@ -2229,7 +2229,7 @@ CX_FN(cx_usize, cx_sync_lock_new, (const cx_u8* name, cx_usize len));
 CX_FN(void, cx_sync_lock_share, (cx_usize at));
 CX_FN(void, cx_sync_lock_drop, (cx_usize at));
 CX_FN(cx_u64, cx_sync_lock_node, (cx_usize at));
-CX_FN(cx_u32, cx_sync_lock_take, (cx_usize at, cx_bool wait));
+CX_FN(cx_u32, cx_sync_lock_take, (cx_usize at, cx_u32 wait));
 CX_FN(void, cx_sync_lock_give, (cx_usize at));
 CX_FN(cx_bool, cx_sync_order_checked, (void));
 CX_FN(cx_u64, cx_sync_order_node, (const cx_u8* name, cx_usize len, cx_bool task));

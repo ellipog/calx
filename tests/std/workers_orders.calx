@@ -58,6 +58,35 @@ fn chain(fails: bool) {
     assert(r.workers[0].name == "first" and r.workers[1].name == "last")
 }
 
+// Ends once it's told to.
+struct Waits {}
+
+impl Work for Waits {
+    fn run(own self, stop: Stop) {
+        _ = unsafe { stop.wait() }
+    }
+}
+
+struct Fails {}
+
+impl Work for Fails {
+    fn run(own self, stop: Stop) {
+        _ = stop.share()
+        panic("the disk is full")
+    }
+}
+
+// Whoever hears of the trouble finds whose it is, and those before it are told to end.
+fn trouble() {
+    var g = Group.new()
+    let first = unsafe { g.start(String("first"), Waits {}) }!
+    _ = unsafe { g.start(String("last"), Fails {}, after: [first]) }!
+    _ = unsafe { g.trouble().wait() }
+    assert(g.panicked().len() == 1)
+    let r = unsafe { g.finish(Ending.Drain) }
+    assert(r.panics() == 1 and r.workers[0].name == "first")
+}
+
 fn say(name: str, r: Report) {
     let how = match r.outcome {
         Failed { why, .. } => "Failed: {why}",
@@ -69,4 +98,5 @@ fn say(name: str, r: Report) {
 fn main() {
     say("a chain", sample(|| chain(false), 1, Limits { runs: 2000 }))    // out: a chain: no order fails
     say("its last fails", explore(|| chain(true)))                       // out: its last fails: no order fails
+    say("trouble", explore(|| trouble()))                                // out: trouble: no order fails
 }

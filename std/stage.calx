@@ -36,7 +36,7 @@ pub enum Policy {
     /// Drops it, and everything after it up to the next item that starts a group, as a picture that
     /// others don't build on does. So every item that's kept has all it needs before it, as long as one
     /// that comes back as `Refused`, which the stage doesn't count as missing, is sent again before
-    /// the next.
+    /// the next, and one end at a time sends: a group is what comes between two starts, whoever sent it.
     KeepGroups,
 }
 
@@ -164,12 +164,13 @@ impl Core {
     unsafe fn leave(self) {
         unsafe {
             if cx_sync_in_loop() {
-                // Nothing can wait for a lock there, so the items go with the last end.
+                // Nothing can wait for a lock there, so the items go with the last end. One that has a
+                // sender of this very stage keeps it from being the last, and so is never dropped.
                 self.word(GONE).atomic_store_release(1)
                 self.room.set()
                 return
             }
-            let hold = self.lock.take()
+            let hold = self.lock.take_brief()
             self.word(GONE).atomic_store_release(1)
             hold.give()
             self.room.set()
@@ -270,7 +271,7 @@ impl<T: Send> Input<T> {
         }
         // If it was this thread that the room's event let through, `put` has used that or passed it on.
         unsafe {
-            let hold = self.core.lock.take()
+            let hold = self.core.lock.take_brief()
             var b = self.core.inside.to_ptr<Inside<T>>().to_box()
             b.value.counts.refused += 1
             b.value.counts.waits_over += 1
@@ -284,7 +285,7 @@ impl<T: Send> Input<T> {
     /// back as `Refused` when that's full.
     pub fn send_urgent(self, value: own T) -> Sent<T> {
         unsafe {
-            let hold = self.core.lock.take()
+            let hold = self.core.lock.take_brief()
             if self.core.is_gone() {
                 hold.give()
                 return Sent<T>.Closed(value)
@@ -335,7 +336,7 @@ impl<T: Send> Input<T> {
 
     fn put(self, value: own T, starts: bool, policy: Policy, waits: bool) -> Sent<T> {
         unsafe {
-            let hold = self.core.lock.take()
+            let hold = self.core.lock.take_brief()
             if self.core.is_gone() {
                 hold.give()
                 // The next thread that waits for room hears it too.
@@ -409,7 +410,7 @@ impl<T> Inside<T> {
 
 fn counts_of<T>(core: Core) -> StageCounts {
     unsafe {
-        let hold = core.lock.take()
+        let hold = core.lock.take_brief()
         let b = core.inside.to_ptr<Inside<T>>().to_box()
         let n = b.value.counts
         _ = b.into_ptr()
@@ -437,10 +438,10 @@ impl<T: Send> Output<T> {
     pub unsafe fn take(self, ns: u64 = FOREVER) -> Took<T> {
         unsafe {
             let from = cx_clock_ns()
-            var stopped = false
             loop {
-                // In this order: whoever has ended or said so by now has sent all it will.
-                var over = self.core.is_over() or stopped
+                // In this order: whoever has ended or said so by now has sent all it will. Once the
+                // library this is in has stopped, no wait sleeps any more.
+                var over = self.core.is_over() or stopping()
                 if let s = self.stop {
                     if s.is_cancelled() {
                         return Took<T>.Ended(self.missed())
@@ -457,8 +458,7 @@ impl<T: Send> Output<T> {
                 if ns != FOREVER and gone >= ns {
                     return Took<T>.TimedOut
                 }
-                // Once the library this is in has stopped, no wait sleeps any more.
-                stopped = self.comes.wait(if ns == FOREVER { FOREVER } else { ns - gone }) == none and stopping()
+                _ = self.comes.wait(if ns == FOREVER { FOREVER } else { ns - gone })
             }
         }
     }
@@ -469,7 +469,7 @@ impl<T: Send> Output<T> {
     pub fn catch_up(self, gone: mut List<T>) -> usize {
         var n = 0usize
         unsafe {
-            let hold = self.core.lock.take()
+            let hold = self.core.lock.take_brief()
             var b = self.core.inside.to_ptr<Inside<T>>().to_box()
             var newest = 0usize
             for i in 0..b.value.items.len() {
@@ -507,7 +507,7 @@ impl<T: Send> Output<T> {
     /// How many items there are to take.
     pub fn len(self) -> usize {
         unsafe {
-            let hold = self.core.lock.take()
+            let hold = self.core.lock.take_brief()
             let b = self.core.inside.to_ptr<Inside<T>>().to_box()
             let n = b.value.items.len() + b.value.urgent.len()
             _ = b.into_ptr()
@@ -528,7 +528,7 @@ impl<T: Send> Output<T> {
 
     fn missed(self) -> u64 {
         unsafe {
-            let hold = self.core.lock.take()
+            let hold = self.core.lock.take_brief()
             let b = self.core.inside.to_ptr<Inside<T>>().to_box()
             let n = b.value.missed
             _ = b.into_ptr()
@@ -539,7 +539,7 @@ impl<T: Send> Output<T> {
 
     fn pop(self) -> Took<T>? {
         unsafe {
-            let hold = self.core.lock.take()
+            let hold = self.core.lock.take_brief()
             var b = self.core.inside.to_ptr<Inside<T>>().to_box()
             var got: Took<T>? = none
             var room = false

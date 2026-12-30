@@ -251,9 +251,19 @@ impl Group {
     }
 
     fn drop(mut self) {
-        if not self.over {
-            self.check(String("the end of a group"))
+        if self.over {
+            return
+        }
+        self.check(String("the end of a group"))
+        if not self.workers.all(|w| w.ended) {
             _ = self.settle(Ending.Cancel)
+            return
+        }
+        // There's nothing to wait for, so this can be inside a `parallel for`, where nothing waits.
+        for w in self.workers {
+            unsafe {
+                cx_sync_order_forget(w.node)
+            }
         }
     }
 

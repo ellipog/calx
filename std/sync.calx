@@ -42,7 +42,7 @@ extern "C" {
     fn cx_sync_lock_share(at: usize)
     fn cx_sync_lock_drop(at: usize)
     fn cx_sync_lock_node(at: usize) -> u64
-    fn cx_sync_lock_take(at: usize, wait: bool) -> u32
+    fn cx_sync_lock_take(at: usize, wait: u32) -> u32
     fn cx_sync_lock_give(at: usize)
     fn cx_sync_order_checked() -> bool
     fn cx_sync_order_before(node: u64, at: *const u8, len: usize) -> usize
@@ -344,13 +344,26 @@ impl Lock {
     /// panicked, it panics rather than wait, since that thread may be the one that has the lock.
     @track_caller
     pub unsafe fn take(self) -> Held {
+        return unsafe { self.wait_for(1) }
+    }
+
+    /// The same as `take`, for a lock that no thread can panic with, since it's never held for more
+    /// than a few steps that can't. So it's always given back, and in a static library a thread of
+    /// which has panicked this waits for it all the same.
+    @track_caller
+    pub unsafe fn take_brief(self) -> Held {
+        return unsafe { self.wait_for(2) }
+    }
+
+    @track_caller
+    unsafe fn wait_for(self, how: u32) -> Held {
         unsafe {
             let checked = cx_sync_order_checked()
             let node = cx_sync_lock_node(self.at)
             if checked {
                 before(node, "{caller()}")
             }
-            match cx_sync_lock_take(self.at, true) {
+            match cx_sync_lock_take(self.at, how) {
                 2 => panic("this thread has the lock already, so it would wait for itself for ever"),
                 3 => panic("a thread of the library has panicked, so the lock may never be given back"),
                 _ => {},
@@ -367,7 +380,7 @@ impl Lock {
     @track_caller
     pub unsafe fn try_take(self) -> Held? {
         unsafe {
-            if cx_sync_lock_take(self.at, false) != 1 {
+            if cx_sync_lock_take(self.at, 0) != 1 {
                 return none
             }
             if cx_sync_order_checked() {
