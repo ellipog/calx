@@ -84,7 +84,7 @@ bool closed(std::string_view module, std::string_view name) {
 }
 
 // They're beside each other in `BMethod`, the first and the last of them here.
-bool is_atomic(BMethod m) { return m >= BMethod::ptr_atomic_load_relaxed && m <= BMethod::ptr_atomic_fetch_add_acq_rel; }
+bool is_atomic(BMethod m) { return m >= BMethod::ptr_atomic_load_relaxed && m <= BMethod::ptr_atomic_fetch_and_acq_rel; }
 
 std::uint16_t of_method(BMethod m) {
     if (is_atomic(m)) return fx_threads;
