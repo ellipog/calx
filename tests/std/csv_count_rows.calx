@@ -41,6 +41,16 @@ fn main() {
     var text = String()
     cases(mut text, 5)
 
+    // Slide the same cases across vector boundaries, including carries into a short tail.
+    for size in 0usize..130 {
+        let pad = "a".repeat(size)
+        check("{pad},\"a\"\"b\nc\"\r\n\r\n\"\"\"d\"\"e\"\n", ',')
+        check("\"{pad}\"\"x\r\ny\",tail\rnext\n", ',')
+        check("{pad}\"\"\n{pad},\"unclosed\n\n", ',')
+        check("{pad};\"\u{e9}\n\"z\"\"x\r\n;\"w\"\"\"\n", ';')
+        check("{pad}\u{0}\"x\ry\"\r\n{pad}\u{0}\"\n", '\u{0}')
+    }
+
     let long = "0123456789abcdef".repeat(16)
     let table = "{long},\"{long}\r\n\"\"x\",z\r\n\n".repeat(100)
     let before = unsafe { Counts.now() }

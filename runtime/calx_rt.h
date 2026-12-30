@@ -2782,6 +2782,30 @@ CX_FN(cx_u32, cx_oh_trim_size, (const cx_ohead* h));
 
 CX_FN(cx_u64*, cx_plugin_set_interrupt_position, (cx_u64* position));
 CX_FN(cx_u64*, cx_plugin_set_interrupt_timing, (cx_u64* timing));
+CX_FN(cx_usize, cx_csv_count_rows, (const cx_u8* data, cx_usize len, cx_u8 d));
+
+/* For std.csv.count_rows. Track whether a quote here would begin a field. After a closing
+ * quote another quote reopens it, so a doubled quote keeps us in the same field. */
+typedef struct {
+    cx_usize rows;
+    int quoted, can_quote, cr;
+} cx_csv_scan;
+
+CX_INLINE void cx_csv_scalar(cx_csv_scan* s, const cx_u8* data, cx_usize at, cx_usize end, cx_u8 d) {
+    for (; at < end; at++) {
+        cx_u8 c = data[at];
+        int toggle = c == '"' && (s->quoted || s->can_quote);
+        s->quoted ^= toggle;
+        if (!s->quoted && (c == '\r' || (c == '\n' && !s->cr))) s->rows++;
+        s->can_quote = toggle || c == d || c == '\n' || c == '\r';
+        s->cr = c == '\r';
+    }
+}
+
+CX_INLINE cx_usize cx_csv_finish(cx_csv_scan s, const cx_u8* data, cx_usize len) {
+    /* An unterminated row counts, even if its last byte is a line break inside quotes. */
+    return s.rows + (len && (s.quoted || (!s.cr && data[len - 1] != '\n')));
+}
 
 /* Bounds checks. */
 CX_INLINE cx_usize cx_index(cx_usize i, cx_usize length, const char* at) {

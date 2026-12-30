@@ -9,6 +9,7 @@ module std.csv
 import std.io
 
 extern "C" {
+    fn cx_csv_count_rows(data: *const u8, len: usize, delimiter: u8) -> usize
     fn cx_bytes_find3(hay: *const u8, len: usize, from: usize, a: u8, b: u8, c: u8) -> usize
 }
 
@@ -60,41 +61,8 @@ pub fn parse(text: String, delimiter: rune = ',') -> List<List<String>> {
 @track_caller
 pub fn count_rows(text: String, delimiter: rune = ',') -> usize {
     let d = delimiter_byte(delimiter)
-    let n = text.len()
-    var rows: usize = 0
-    var at: usize = 0
-    while at < n {
-        let start = at
-        rows += 1
-        while at < n {
-            // Skip whole stretches of fields. Only a quote at the start of a field opens one.
-            let p = unsafe { cx_bytes_find3(text.as_ptr(), n, at, b'"', b'\r', b'\n') }
-            if p == n {
-                return rows
-            }
-            if text.byte_at(p) != b'"' {
-                at = after_break(text, p)
-                break
-            }
-            at = p + 1
-            if p != start and text.byte_at(p - 1) != d {
-                continue
-            }
-            // A doubled quote stays inside. A field that never closes takes the rest of the text.
-            loop {
-                let q = unsafe { cx_bytes_find3(text.as_ptr(), n, at, b'"', b'"', b'"') }
-                if q == n {
-                    return rows
-                }
-                at = q + 1
-                if at == n or text.byte_at(at) != b'"' {
-                    break
-                }
-                at += 1
-            }
-        }
-    }
-    return rows
+    // The scanner only reads text's bytes during the call.
+    return unsafe { cx_csv_count_rows(text.as_ptr(), text.len(), d) }
 }
 
 /// The rows of CSV text whose first row names the fields, each a map from those names to its
