@@ -1379,6 +1379,90 @@ std::vector<std::string> eval_statements(const std::string& code) {
     return out;
 }
 
+// The code `calx eval` was given, with the text of comments, ordinary strings and raw strings
+// replaced by spaces, keeping code inside interpolations. Names mentioned in text don't count as
+// uses of a module or a variable.
+std::string eval_code_text(const std::string& code) {
+    struct Ctx {
+        char kind;      // 'c' code, 's' a string, 'r' a raw string
+        int depth;      // in code, the brackets open
+        int hashes;     // in a raw string, the `#`s that close it
+    };
+    std::vector<Ctx> stack = {{'c', 0, 0}};
+    std::string out = code;
+    auto blank = [&](std::size_t i) {
+        if (out[i] != '\n') out[i] = ' ';
+    };
+    for (std::size_t i = 0; i < code.size(); i++) {
+        char c = code[i];
+        Ctx& top = stack.back();
+        if (top.kind == 's') {
+            if (c == '\\' && i + 1 < code.size()) {
+                blank(i);
+                blank(i + 1);
+                i++;
+            } else if (c == '"') {
+                blank(i);
+                stack.pop_back();
+            } else if (c == '{') {
+                // Keep this brace; the expression after it is code.
+                stack.push_back({'c', 0, 0});
+            } else {
+                blank(i);
+            }
+            continue;
+        }
+        if (top.kind == 'r') {
+            if (c == '"' && code.compare(i + 1, top.hashes, std::string(top.hashes, '#')) == 0) {
+                for (int k = 0; k <= top.hashes && i + static_cast<std::size_t>(k) < code.size(); k++)
+                    blank(i + static_cast<std::size_t>(k));
+                i += static_cast<std::size_t>(top.hashes);
+                stack.pop_back();
+            } else if (c == '#' && i + 1 < code.size() && code[i + 1] == '{') {
+                // `#{...}` in a raw string is code: skip `{` as the interpolation opens.
+                i++;
+                stack.push_back({'c', 0, 0});
+            } else {
+                blank(i);
+            }
+            continue;
+        }
+        if (c == '/' && i + 1 < code.size() && code[i + 1] == '/') {
+            while (i < code.size() && code[i] != '\n') {
+                blank(i);
+                i++;
+            }
+            i--;
+            continue;
+        }
+        if (c == '#') {
+            std::size_t j = i;
+            while (j < code.size() && code[j] == '#') j++;
+            if (j < code.size() && code[j] == '"') {
+                for (std::size_t k = i; k <= j; k++) blank(k);
+                stack.push_back({'r', 0, static_cast<int>(j - i)});
+                i = j;
+                continue;
+            }
+        }
+        if (c == '"') {
+            blank(i);
+            stack.push_back({'s', 0, 0});
+            continue;
+        }
+        if (c == '(' || c == '[' || c == '{') top.depth++;
+        if (c == ')' || c == ']' || c == '}') {
+            if (top.depth == 0 && stack.size() > 1) {
+                blank(i);
+                stack.pop_back();
+                continue;
+            }
+            top.depth--;
+        }
+    }
+    return out;
+}
+
 // Takes `code` apart for `calx eval`. A standard module it names, as `math.` in `math.sqrt(2.0)`,
 // is imported for it, unless the code imports it or names a variable so.
 EvalCode eval_code(const std::string& code, const std::string& home) {
@@ -1412,7 +1496,8 @@ EvalCode eval_code(const std::string& code, const std::string& home) {
         }
         return false;
     };
-    if (!has_dotted_ident(code)) return e;
+    const std::string clean = eval_code_text(code);
+    if (!has_dotted_ident(clean)) return e;
     // Each module's last name, as code names it, and the module: the one nearest `std` where two
     // share a name, as `std.math` and `std.java.math` do.
     std::map<std::string, std::pair<std::size_t, std::string>> modules;
@@ -1436,8 +1521,8 @@ EvalCode eval_code(const std::string& code, const std::string& home) {
     for (const auto& [name, found] : modules) {
         // Named as a module: `name.` with no letter, digit, `_` or `.` before it.
         bool named = false;
-        for (std::size_t at = code.find(name + "."); at != std::string::npos; at = code.find(name + ".", at + 1)) {
-            if (at == 0 || (!ident_char(code[at - 1]) && code[at - 1] != '.')) named = true;
+        for (std::size_t at = clean.find(name + "."); at != std::string::npos; at = clean.find(name + ".", at + 1)) {
+            if (at == 0 || (!ident_char(clean[at - 1]) && clean[at - 1] != '.')) named = true;
         }
         if (!named) continue;
         bool taken = false;
@@ -1445,7 +1530,7 @@ EvalCode eval_code(const std::string& code, const std::string& home) {
             taken = taken || (s.size() > name.size() && s.compare(s.size() - name.size() - 1, std::string::npos, "." + name) == 0);
         }
         for (const char* k : {"let ", "var "}) {
-            for (const char* after : {" ", "=", ":"}) taken = taken || code.find(k + name + after) != std::string::npos;
+            for (const char* after : {" ", "=", ":"}) taken = taken || clean.find(k + name + after) != std::string::npos;
         }
         if (!taken) e.imports.push_back("import " + found.second);
     }
