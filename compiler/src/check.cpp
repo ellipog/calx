@@ -17115,10 +17115,6 @@ private:
         if (mod == "std.term") return "WebAssembly modules have no terminal";
         if (mod == "std.log") return "the logging runtime isn't available when targeting `wasm32`";
         if (mod == "std.crypto" || mod.rfind("std.crypto.", 0) == 0) return "the native cryptography runtime isn't available when targeting `wasm32`";
-        if (mod == "std.zstd") return "zstd compression isn't available when targeting `wasm32`";
-        if (mod == "std.xz") return "xz compression isn't available when targeting `wasm32`";
-        if (mod == "std.bz2") return "bzip2 compression isn't available when targeting `wasm32`";
-        if (mod == "std.image.jpeg") return "JPEG encoding and decoding aren't available when targeting `wasm32`";
         if (mod == "std.opus") return "libopus isn't available when targeting `wasm32`";
         if (mod == "std.panic") return "panic hooks and isolation aren't available when targeting `wasm32`";
         if (mod == "std.model") return "it catches panics, which isn't available when targeting `wasm32`";

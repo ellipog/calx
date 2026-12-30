@@ -24,7 +24,9 @@
  * divisors and 2^14 dividends were tried. */
 #include "calx_rt.h"
 
+#ifndef __wasm__
 #include <string.h>
+#endif
 
 #if defined(__AVX2__)
 #include <immintrin.h>
