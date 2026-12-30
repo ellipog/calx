@@ -396,6 +396,7 @@ const Command kCommands[] = {
 
 const char* const kBuildOptions = "--release --cpu --target --jobs --lib --staticlib --cdylib --plugin --safe-only --sealed --trust-package --allow-unsafe --allow-unsafe-module --xcframework -o -l -L --timings --verbose --no-line --json --stdin";
 const char* const kTestOptions = "--seed --inputs --replay --save --workers";
+const char* const kEffectsOptions = "--contracts --runtime";
 const char* const kUpdateOptions = "--check --nightly --stable --to --rollback --force";
 const char* const kServeOptions = "--port --bind";
 const char* const kReplayOptions = "--release --json";
@@ -449,6 +450,12 @@ std::string bash() {
            "            else\n"
            "                COMPREPLY=($(compgen -f -X '!*.calx' -- \"$cur\") $(compgen -d -- \"$cur\"))\n"
            "            fi ;;\n"
+           "        effects)\n"
+           "            if [[ \"$cur\" == -* ]]; then\n"
+           "                COMPREPLY=($(compgen -W \"" + std::string(kBuildOptions) + " " + kEffectsOptions + "\" -- \"$cur\"))\n"
+           "            else\n"
+           "                COMPREPLY=($(compgen -f -X '!*.calx' -- \"$cur\") $(compgen -d -- \"$cur\"))\n"
+           "            fi ;;\n"
            "        *)\n"
            "            if [[ \"$cur\" == -* ]]; then\n"
            "                COMPREPLY=($(compgen -W \"" + std::string(kBuildOptions) + "\" -- \"$cur\"))\n"
@@ -494,6 +501,8 @@ std::string zsh() {
            "        replay) _arguments '--release[build the program optimized]' '--json[print JSON, for tools]' '*:file:_files' ;;\n"
            "        doctor|version|help) ;;\n"
            "        test) _arguments" + options + tests + " '*:file:_files -g \"*.calx\"' ;;\n"
+           "        effects) _arguments" + options + " '--contracts[say whether each function allocates, waits, copies or panics]' "
+           "'--runtime[say what each function of the runtime can do]' '*:file:_files -g \"*.calx\"' ;;\n"
            "        *) _arguments" + options + " '*:file:_files -g \"*.calx\"' ;;\n"
            "    esac\n"
            "}\n"
@@ -528,6 +537,9 @@ std::string fish() {
     }
     for (const char* o : {"seed", "inputs", "replay", "workers"}) {
         out += std::string("complete -c calx -n '__fish_seen_subcommand_from test' -l ") + o + " -r\n";
+    }
+    for (const char* o : {"contracts", "runtime"}) {
+        out += std::string("complete -c calx -n '__fish_seen_subcommand_from effects' -l ") + o + "\n";
     }
     for (const char* o : {"check", "nightly", "stable", "to", "rollback", "force"}) {
         out += std::string("complete -c calx -n '__fish_seen_subcommand_from update' -l ") + o + "\n";
@@ -573,6 +585,7 @@ std::string powershell() {
            "        'replay' { if ($wordToComplete -like '-*') { '" + std::string(kReplayOptions) + "' } else { $null } }\n"
            "        { $_ -in 'doctor', 'version', 'help' } { '' }\n"
            "        'test' { if ($wordToComplete -like '-*') { '" + std::string(kBuildOptions) + " " + kTestOptions + "' } else { $null } }\n"
+           "        'effects' { if ($wordToComplete -like '-*') { '" + std::string(kBuildOptions) + " " + kEffectsOptions + "' } else { $null } }\n"
            "        default { if ($wordToComplete -like '-*') { '" + std::string(kBuildOptions) + "' } else { $null } }\n"
            "    }\n"
            "    if ($null -eq $options) { & $files; return }\n"

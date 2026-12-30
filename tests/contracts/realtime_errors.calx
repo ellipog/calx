@@ -1,0 +1,107 @@
+// What `@realtime` refuses: what the contracts it stands for do, and state the whole program shares.
+import std.env
+import std.memory.{Global}
+import std.random.{Random}
+import std.time.{ThreadClock}
+
+@realtime
+pub fn grows(xs: mut List<i32>) {
+    xs.push(1)    // error: this can allocate memory, and `grows` is `@realtime`
+}
+
+// A drop that only gives memory back, which takes the allocator's lock.
+@realtime
+pub fn drops(xs: own List<i32>) -> usize {    // error: dropping `xs`, a `List<i32>`, can give memory back, and `drops` is `@realtime`
+    return xs.len()
+}
+
+// The last owner frees the value, and nothing says which one that is.
+@realtime
+pub fn shares(x: Shared<i32>) -> i32 {
+    let mine = x.copy()    // error: dropping `mine`, a `Shared<i32>`, can give memory back, and `shares` is `@realtime`
+    return mine.value
+}
+
+@realtime
+pub fn state() -> i32? {
+    return unsafe { Global<i32>.take() }    // error: `std.memory.Global<i32>.take` can use what the whole program shares, and `state` is `@realtime`
+}
+
+@realtime
+pub fn asks() -> String? {
+    return env.variable("HOME")    // error: `std.env.variable` can read the environment, and `asks` is `@realtime`
+}
+
+@realtime
+pub fn seeds() -> u64 {
+    var r = Random.system()    // error: `std.random.Random.system` can use the system's random numbers, and `seeds` is `@realtime`
+    return r.next_u64()
+}
+
+// The first reading of this one measures the clock's rate, which spins for some milliseconds.
+@realtime
+pub fn first_use() -> ThreadClock {
+    return unsafe { ThreadClock.now() }    // error: `std.time.ThreadClock.now` can wait in a busy loop, and `first_use` is `@realtime`
+}
+
+@realtime
+pub fn sends(to: mut Sender<i32>) {
+    to.send(1)    // error: this can use threads or queues, and `sends` is `@realtime`
+}
+
+@realtime
+pub fn forever() -> i32 {
+    var n = 0
+    loop {    // error: this loop has no bound that shows, and `forever` is `@realtime`
+        n += 1
+        if n > 5 {
+            return n
+        }
+    }
+}
+
+@realtime
+pub fn down(n: i32) -> i32 {
+    if n <= 0 {
+        return 0
+    }
+    return down(n - 1)    // error: `down` calls itself here, and `down` is `@realtime`
+}
+
+// A name that C has for a type is a function value as any other.
+@realtime
+pub fn typed(size_t: fn(i32) -> i32) -> i32 {
+    return size_t(1)    // error: this calls a function value, so what it does isn't known, and `typed` is `@realtime`
+}
+
+// However long what's called with is to write.
+pub struct Voice {
+    current_voice_effect: usize
+}
+
+fn noisy(x: f32) -> f32 {
+    println("{x}")
+    return x
+}
+
+@realtime
+pub fn picked(v: Voice, x: f32) -> f32 {
+    let effects_by_voice_kind = [[noisy; 4]; 8]
+    return (effects_by_voice_kind[v.current_voice_effect][v.current_voice_effect])(x)    // error: this calls a function value, so what it does isn't known, and `picked` is `@realtime`
+}
+
+// The three it covers leave out what else it refuses.
+@no_alloc
+@no_blocking
+@bounded
+fn elevated() -> bool {
+    return env.is_elevated()    // error: `std.env.is_elevated` can read the environment, and `through` is `@realtime`
+}
+
+@realtime
+pub fn through() -> bool {
+    return elevated()
+}
+
+fn main() {
+}

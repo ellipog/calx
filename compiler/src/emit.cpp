@@ -20,6 +20,7 @@
 #include <unordered_map>
 #include <unordered_set>
 
+#include "contracts.h"
 #include "incr.h"
 #include "jobs.h"
 
@@ -1548,6 +1549,7 @@ private:
             while (i_drop < all.drops.size()) {
                 progress = true;
                 const Type* t = all.drops[i_drop++];
+                if (drops_messages(t)) all.add_drop(t->elem);
                 if (!is_local_glue(t, gk_drop)) continue;
                 all.add_type(t);
                 local_drops.push_back(t);
@@ -1825,6 +1827,119 @@ public:
         if (const Item* h = hand(t, prop_display)) r.fns.push_back(h);
         else r.shown = held(t);
         return r;
+    }
+
+    // --- the C a contract is checked on, for contracts.cpp ---------------------------------------
+
+    Lowered lower(const std::vector<Item*>& roots) {
+        sched_ = false;  // what the function does itself, without what std.schedule adds to watch it
+        lowering_ = true;
+        Lowered out;
+        for (Item* c : prog_.consts) consts_.emplace(c, emit_const(c));
+        Plan p;
+        std::unordered_set<const Item*> seen;
+        std::unordered_set<const Item*> emitted(prog_.fns.begin(), prog_.fns.end());
+        auto take = [&](Item* f) {
+            if (!seen.insert(f).second) return;
+            if (f->is_closure && !emitted.count(f)) {
+                out.dead.push_back(f);
+                return;
+            }
+            if (f->is_extern) {
+                p.c_fns.push_back(f);
+                return;
+            }
+            Lowered::Fn fn;
+            fn.item = f;
+            spots_ = &fn.spots;
+            noted_.clear();
+            log_.clear();
+            notes_ = 0;
+            FnOut o = emit_fn(f);
+            spots_ = nullptr;
+            fn.text = o.helpers + o.sig + o.body;
+            out.fns.push_back(std::move(fn));
+            fns_.insert_or_assign(f, std::move(o));
+            p.defs.push_back(f);
+        };
+        for (Item* f : roots) take(f);
+        // The tables of every `dyn` in the program that these use, whoever makes them, held by a
+        // function of no name.
+        Item tables;
+        std::unordered_set<const DynTable*> have;
+        bool all_tables = false;
+        for (std::size_t done = 0;;) {
+            for (; done < p.defs.size(); done++) {
+                std::vector<Item*> uses = fns_.at(p.defs[done]).uses.fns;
+                for (Item* g : uses) take(g);
+            }
+            gather(p);
+            std::size_t defs = p.defs.size();
+            for (std::size_t i = 0; i < p.all.consts.size(); i++) {
+                std::vector<Item*> uses = consts_.at(p.all.consts[i]).uses.fns;
+                for (Item* g : uses) take(g);
+            }
+            for (int prop = 0; prop < kProps; prop++) {
+                for (const Type* t : p.glue[prop]) {
+                    if (Item* h = hand(t, prop)) take(h);
+                }
+            }
+            for (const Type* t : p.local_drops) {
+                if (t->kind == TypeKind::struct_ && t->item->drop_fn) take(t->item->drop_fn);
+            }
+            bool more = false;
+            for (const Type* t : p.all.types) {
+                if (t->kind != TypeKind::dyn) continue;
+                if (!all_tables) {
+                    all_tables = true;
+                    for (Item* f : prog_.fns) {
+                        if (!seen.count(f)) (void)emit_fn(f);
+                    }
+                }
+                for (const auto& [key, d] : dyn_tables_) {
+                    if (d->dyn != t || !have.insert(d.get()).second) continue;
+                    if (fns_.emplace(&tables, FnOut{}).second) p.defs.push_back(&tables);
+                    fns_.at(&tables).uses.add_dyn(d.get());
+                    std::vector<Item*> fns = d->fns;
+                    for (Item* g : fns) take(g);
+                    more = true;
+                }
+            }
+            if (!more && p.defs.size() == defs) break;
+        }
+        for (const Type* t : p.all.types) out.types.emplace(part(t), t);
+        out.c_fns.assign(p.c_fns.begin(), p.c_fns.end());
+        p.defs.clear();
+        out.glue = assemble_plan_impl(p, {}).text;
+        for (const Type* t : p.all.drops) {
+            if (!drops_messages(t)) continue;
+            out.glue += "static void " + drop_fn(t) + "(cx_Receiver* p) {\n    cx_drop_Receiver(p);\n    " + drop_fn(t->elem) + "(p);\n}\n";
+            out.types.emplace("Receiver_" + part(t->elem), t);
+        }
+        fns_.erase(&tables);
+        return out;
+    }
+
+    // Notes where the calls in a piece of C come from, but for those a part of it has noted since
+    // there were `since` notes. What's only on the way to a panic isn't one, which only the whole of
+    // an `assert` shows, so its parts' notes go then.
+    void note(std::string_view c, std::size_t since, Lowered::Spot at) {
+        std::vector<std::string> calls = c_calls(c);
+        if (c.find("cx_panic_begin(") != std::string_view::npos) {
+            std::unordered_set<std::string_view> kept(calls.begin(), calls.end());
+            for (std::size_t i = since; i < log_.size(); i++) {
+                if (log_[i].empty() || log_[i][0] == '(' || kept.count(log_[i])) continue;
+                (*spots_)[log_[i]].pop_back();
+                log_[i].clear();
+            }
+        }
+        for (std::string& name : calls) {
+            auto [it, fresh] = noted_.try_emplace(name, 0);
+            if (!fresh && it->second > since) continue;
+            it->second = ++notes_;
+            log_.push_back(name);
+            (*spots_)[std::move(name)].push_back(at);
+        }
     }
 
     // Every table there is, which takes the C of every function not looked at yet.
@@ -4891,8 +5006,12 @@ $dropall    m->len = 0;
     std::string drop_fn(const Type* t) const {
         (void)ctype(t);
         if (uses_) uses_->add_drop(t);
+        if (drops_messages(t)) return "cx_drop_Receiver_" + part(t->elem);
         return "cx_drop_" + part(t);
     }
+    // In the C a contract is checked on, a receiver's drop has a function of its own that shows what
+    // the runtime calls: the last receiver drops the messages nobody took.
+    bool drops_messages(const Type* t) const { return lowering_ && t->kind == TypeKind::receiver && !is_copy(t->elem); }
     std::string copy_fn(const Type* t) const {
         (void)ctype(t);
         if (t->kind == TypeKind::string) return "cx_copy_String_fast";
@@ -6389,6 +6508,7 @@ $dropall    m->len = 0;
         for (Local* l : ls) {
             std::string k = local_name(l);
             line("cx_free(" + k + ".ptr, " + k + ".cap" + (l->type->kind == TypeKind::string ? "" : " * sizeof(*" + k + ".ptr)") + ");");
+            if (spots_) note("cx_free(", notes_, {nullptr, l});
         }
     }
 
@@ -6425,23 +6545,28 @@ $dropall    m->len = 0;
     // the next one.
     void drops(const Slice<Local*>& ls, bool pass = true) {
         for (Local* l : ls) {
-            if (l->stack_parts && l->stack_parts->kind == ExprKind::array_lit && on_stack(l->stack_parts)) {
-                if (std::string d = drop_elements(l->type, local_name(l)); !d.empty()) line(d);
-                continue;
-            }
-            bool split = l->stack_parts && l->stack_parts->kind != ExprKind::array_lit;
-            if (pass && l->kept_in) {
-                keep(l);
-                continue;
-            }
-            if (split) {
-                std::string n = local_name(l);
-                if (!views_parts(l->stack_parts))
-                    line("for (cx_usize cx_i = 0; cx_i < " + n + ".len; cx_i++) cx_drop_String(&" + n + ".ptr[cx_i]);");
-                continue;
-            }
-            line(drop_fn(l->type) + "(&" + local_name(l) + ");");
+            std::size_t since = notes_, at = out_.size();
+            drop_local(l, pass);
+            if (spots_ && out_.size() > at) note(std::string_view(out_).substr(at), since, {nullptr, l});
         }
+    }
+
+    void drop_local(Local* l, bool pass) {
+        if (l->stack_parts && l->stack_parts->kind == ExprKind::array_lit && on_stack(l->stack_parts)) {
+            if (std::string d = drop_elements(l->type, local_name(l)); !d.empty()) line(d);
+            return;
+        }
+        if (pass && l->kept_in) {
+            keep(l);
+            return;
+        }
+        if (l->stack_parts && l->stack_parts->kind != ExprKind::array_lit) {
+            std::string n = local_name(l);
+            if (!views_parts(l->stack_parts))
+                line("for (cx_usize cx_i = 0; cx_i < " + n + ".len; cx_i++) cx_drop_String(&" + n + ".ptr[cx_i]);");
+            return;
+        }
+        line(drop_fn(l->type) + "(&" + local_name(l) + ");");
     }
 
     // Before leaving early: the temporaries of the statements being left, from frame `from` in.
@@ -6599,6 +6724,16 @@ $dropall    m->len = 0;
     }
 
     void stmt(Stmt* s) {
+        if (spots_) {
+            std::size_t since = notes_, at = out_.size();
+            stmt_plain(s);
+            if (out_.size() > at) note(std::string_view(out_).substr(at), since, {nullptr, nullptr, s});
+            return;
+        }
+        stmt_plain(s);
+    }
+
+    void stmt_plain(Stmt* s) {
         directive(s->span);
         switch (s->kind) {
             case StmtKind::let: {
@@ -8340,6 +8475,9 @@ $dropall    m->len = 0;
                 l->mode = ParamMode::read;
                 line("const " + ctype(l->type) + "* " + local_name(l) + " = &" + v + ";");
             } else {
+                Lowered::Spot at_name;
+                at_name.local = l;
+                if (!in_temporary(v)) copies_whole(l->type, at_name);
                 line(ctype(l->type) + " " + local_name(l) + " = " + v + ";");
             }
         }
@@ -9399,11 +9537,60 @@ $dropall    m->len = 0;
         return s;
     }
 
+    // Analyze includes 64 bytes. The no_hidden_copies contract only covers larger values.
+    void copies_whole(const Type* t, Lowered::Spot at) {
+        if (!spots_) return;
+        auto bytes = approx_bytes(t);
+        if (bytes < 64) return;
+        const char* key = bytes == 64 ? "(copy64)" : "(copy)";
+        at.copied = t;
+        (*spots_)[key].push_back(at);
+        log_.push_back(key);
+        notes_++;
+    }
+
+    // Whether `v` is a temporary such as `cx_t3` or a part of one. It has what was just worked out, and
+    // what copied a place there has been noted.
+    static bool in_temporary(const std::string& v) {
+        if (v.compare(0, 4, "cx_t") != 0) return false;
+        std::size_t i = 4;
+        while (i < v.size() && v[i] >= '0' && v[i] <= '9') i++;
+        return i > 4 && (i == v.size() || v[i] == '.');
+    }
+
+    // The type of the elements that a call of a built-in method copies out of what keeps them.
+    static const Type* copied_out(const Expr* e) {
+        if (e->kind != ExprKind::call || e->call != CallKind::builtin_method) return nullptr;
+        switch (e->bmethod) {
+            case BMethod::get: case BMethod::first: case BMethod::last: case BMethod::floor: case BMethod::ceiling:
+            case BMethod::lower: case BMethod::higher: case BMethod::peek: case BMethod::list_min: case BMethod::list_max:
+            case BMethod::list_find: case BMethod::list_filter: case BMethod::ptr_read: case BMethod::ptr_read_at: {
+                const Type* t = e->type;
+                if (t->kind == TypeKind::optional || t->kind == TypeKind::list) t = t->elem;
+                return is_copy(t) ? t : nullptr;
+            }
+            case BMethod::extend: {
+                const Type* t = e->callee && e->callee->lhs ? e->callee->lhs->type->elem : nullptr;
+                return t && is_copy(t) ? t : nullptr;
+            }
+            default: return nullptr;
+        }
+    }
+
     // An expression, with what the ownership pass decided about it: a new value kept for the
     // statement, a move that zeroes what it leaves, or a field moved out of a new value.
     std::string expr(Expr* e) {
         if (!held_indexes_.empty()) {
             if (auto it = held_indexes_.find(e); it != held_indexes_.end()) return it->second;
+        }
+        if (spots_) {
+            std::size_t since = notes_;
+            // A place used as a value: all of it is copied, moved or not.
+            if (is_place(e) && !e->has_bits) copies_whole(e->type, {e});
+            if (const Type* t = copied_out(e)) copies_whole(t, {e});
+            std::string c = e->parts->to_dyn ? dyn_box(e) : expr_plain(e);
+            note(c, since, {e});
+            return c;
         }
         if (e->parts->to_dyn) return dyn_box(e);
         return expr_plain(e);
@@ -12004,7 +12191,9 @@ $dropall    m->len = 0;
             case BMethod::queue_send: {
                 std::string decls, m = tmp();
                 std::vector<std::string> v = sequence({{recv, t, Pass::mut_address}, {e->args[0].value, t->elem}}, decls);
-                return wrap(decls, "({ " + ctype(t->elem) + " " + m + " = " + v[1] + "; cx_queue_send(" + v[0] + ", &" + m + ", " + location(e->span) + "); })");
+                return wrap(decls, "({ " + ctype(t->elem) + " " + m + " = " + v[1] + "; cx_queue_send(" + v[0] + ", &" + m + ", " + location(e->span) +
+                            // With no receiver left, it drops the message, as the C that contracts are checked on shows.
+                            (lowering_ && !is_copy(t->elem) ? ", " + drop_fn(t->elem) : std::string()) + "); })");
             }
             case BMethod::queue_next: case BMethod::queue_wait: {
                 std::string o = tmp(), ot = ctype(e->type);
@@ -12956,6 +13145,7 @@ $dropall    m->len = 0;
     const Names& names_;
     EmitOptions opt_;
     bool sched_ = false;  // the program uses std.schedule
+    bool lowering_ = false;  // for `lower`, whose C nothing compiles
     std::unique_ptr<SharedEmit> owned_shared_;
     SharedEmit* shared_;
     std::string out_;
@@ -13664,6 +13854,11 @@ $dropall    m->len = 0;
     std::unordered_map<const Expr*, std::string> held_indexes_;  // indexes already in a variable (`hold_indexes`)
     static constexpr std::uint32_t kNoFile = 0xFFFFFFFFu;
     std::string helpers_;  // the function's `parallel for` bodies so far
+    // For `lower`: where the calls in the function being written come from, and the last note of each.
+    std::unordered_map<std::string, std::vector<Lowered::Spot>>* spots_ = nullptr;
+    std::unordered_map<std::string, std::size_t> noted_;
+    std::vector<std::string> log_;
+    std::size_t notes_ = 0;
     std::unordered_set<const Local*> par_pointers_;  // locals a `parallel for` body reaches through a pointer
     std::unordered_map<const Type*, const Type*> big_structs_;  // what `big_struct` found
     std::unordered_set<const Local*> handle_part_views_;
@@ -13848,6 +14043,15 @@ const std::vector<Reach::Table>& Reach::tables() {
             impl_->reach_tables([&](const Item* f) { return known_.count(f) != 0; }));
     }
     return *tables_;
+}
+
+Lowered lower(const Program& program, const Sources& sources, const Names& names, const EmitOptions& options,
+              const std::vector<Item*>& roots) {
+    EmitOptions o = options;
+    o.line_directives = false;
+    o.release = false;  // where a function's last call of itself is written as a call
+    Emitter e(program, sources, names, o);
+    return e.lower(roots);
 }
 
 std::vector<CFile> emit_c(const Program& program, const Sources& sources, const Names& names, const EmitOptions& options,

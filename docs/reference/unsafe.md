@@ -337,6 +337,7 @@ fn main() {
 - Its parameters are plain values, so they can't be `mut` or `own`. Pass a pointer instead.
 - Calling it needs `unsafe`.
 - Like any function, it's private to its module unless `pub`, and one that's never used is an error.
+- [`@assume`](contracts.md#c-functions) says what it does, such as that it never allocates, for a function held to a [contract](contracts.md) that calls it. Nothing checks that.
 - A C function has one signature. Two modules can both declare it, but the same way, or it's an error, unless one is marked [`@link_name`](#another-name-or-other-types).
 
 The only foreign ABI is `"C"`.

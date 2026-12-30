@@ -653,6 +653,12 @@ struct Item {
     std::uint16_t effects = 0;
     bool effects_said = false;
     Span effects_at;
+    // `@no_alloc`, `@realtime` and the others of contracts.h, as its bits, and where the first is. On a C
+    // function, what `@assume(...)` says of it, and why.
+    std::uint16_t contracts = 0;
+    Span contracts_at;
+    std::uint16_t assumes = 0;
+    std::string_view assume_reason;
     bool is_test = false;        // `@test`: a test, which `calx test` runs in a process of its own (CLX-87)
     bool on_load = false;        // `@on_load`: a C-ABI library runs it as the system loads the library (CLX-736)
     // std.panic's `isolate` (1), `isolate_owned` (2) or `isolate_unsafe` (3), std.plugin's `enter`

@@ -1,0 +1,21 @@
+// An attribute can't write what's assumed of C.
+// file: main.calx
+import gen.{vouches}
+
+@vouches    // error: an attribute can't write `@assume`: what a C function does is for whoever declares it to say
+pub struct Clip {
+    n: i32
+}
+
+fn main() {
+}
+
+// file: gen.calx
+import std.meta.{Generated, StructDecl}
+
+@attribute
+pub fn vouches(decl: StructDecl) -> Generated {
+    var g = Generated.new()
+    g.add("@assume(no_alloc, reason: \"{decl.name} said so\")\nextern \"C\" fn labs(x: i32) -> i32\n")
+    return g
+}

@@ -1,0 +1,77 @@
+// What a function does counts wherever it's written: through a module it's called in, through one that
+// module uses, for each type a generic function is used with, and through a closure passed on.
+// file: main.calx
+import sounds.mixer.{apply, gain, keep_all, store}
+
+@no_alloc
+pub fn plays(xs: mut [f32; 64]) {
+    gain(mut xs, 0.5)
+}
+
+@no_alloc
+pub fn records(into: mut List<f32>, xs: [f32; 64]) {
+    store(mut into, xs)
+}
+
+// The same function is fine for numbers, which are copied, and not for text.
+@no_alloc
+pub fn numbers(from: [i32; 4], to: mut [i32; 4]) {
+    keep_all(from, mut to)
+}
+
+@no_alloc
+pub fn names(from: [String; 4], to: mut [String; 4]) {
+    keep_all(from, mut to)
+}
+
+@no_alloc
+pub fn doubles(xs: mut [f32; 64]) {
+    apply(mut xs, |x| x * 2.0)
+}
+
+@no_alloc
+pub fn counts(xs: mut [f32; 64], seen: mut List<f32>) {
+    apply(mut xs, |x| {
+        seen.push(x)    // error: this can allocate memory, and `counts` is `@no_alloc`
+        x
+    })
+}
+
+fn main() {
+}
+
+// file: sounds/mixer.calx
+module sounds.mixer
+
+import sounds.disk.{append}
+
+pub fn gain(xs: mut [f32; 64], by: f32) {
+    for x in mut xs {
+        x *= by
+    }
+}
+
+pub fn store(into: mut List<f32>, xs: [f32; 64]) {
+    for x in xs {
+        append(mut into, x)
+    }
+}
+
+pub fn keep_all<T>(from: [T; 4], to: mut [T; 4]) {
+    for i in 0..from.len() {
+        to[i] = from[i].copy()    // error: copying a `String` can allocate memory, and `names` is `@no_alloc`
+    }
+}
+
+pub fn apply<F: FnMut(f32) -> f32>(xs: mut [f32; 64], f: F) {
+    for x in mut xs {
+        x = f(x)
+    }
+}
+
+// file: sounds/disk.calx
+module sounds.disk
+
+pub fn append(into: mut List<f32>, x: f32) {
+    into.push(x)    // error: this can allocate memory, and `records` is `@no_alloc`
+}

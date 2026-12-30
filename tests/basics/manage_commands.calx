@@ -94,6 +94,14 @@ fn main() {
             assert(all.contains("--{o}") or all.contains("from test' -l {o}"), "{shell} has no --{o}")
         }
     }
+    // And those `calx effects` takes.
+    for o in ["contracts", "runtime"] {
+        assert(help.contains("--{o}") or o == "runtime", "help has no --{o}")
+        for shell in shells {
+            let all = calx(exe, ["completions", shell.copy()], List(), dir)
+            assert(all.contains("--{o}") or all.contains("from effects' -l {o}"), "{shell} has no --{o}")
+        }
+    }
     println(calx(exe, ["completions", "tcsh"], List(), dir))    // out: calx completions: name the shell: bash, zsh, fish or powershell [exited with status 2]
 
     // A copy on its own, not in a bin/ beside runtime/ and std/, has nothing to uninstall. The
