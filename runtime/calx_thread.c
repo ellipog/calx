@@ -26,6 +26,7 @@
 #else
 #include <pthread.h>
 #include <time.h>
+#include <unistd.h>
 #endif
 #include "calx_probe.h"
 
@@ -370,7 +371,16 @@ static void waiters_take(void) { AcquireSRWLockExclusive(&waiters_lock); }
 static void waiters_give(void) { ReleaseSRWLockExclusive(&waiters_lock); }
 #else
 static pthread_mutex_t waiters_lock = PTHREAD_MUTEX_INITIALIZER;
-static void waiters_take(void) { pthread_mutex_lock(&waiters_lock); }
+/* The process the waiters are in, or 0 before the first. In one a host forked, the threads that waited
+ * aren't there, and new threads get their stacks, which the list is on. */
+static pid_t waiters_pid;
+static void waiters_take(void) {
+    pthread_mutex_lock(&waiters_lock);
+    pid_t me = getpid();
+    if (waiters_pid == me) return;
+    waiters = 0;
+    waiters_pid = me;
+}
 static void waiters_give(void) { pthread_mutex_unlock(&waiters_lock); }
 #endif
 
