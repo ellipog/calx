@@ -1,0 +1,336 @@
+/// Raw Snappy blocks and framed streams with a caller-supplied decompression limit.
+module std.snappy
+
+import std.bytes.{put_u32_le, u16_le, u32_le}
+
+/// Why a block or stream couldn't be written or read.
+pub enum Error {
+    /// Invalid block contents, stream identifier, chunk type or checksum.
+    Corrupt
+    /// The input ends before a length, tag, offset, literal or chunk is complete.
+    Truncated
+    /// The data exceeds the caller's limit, the block format or a byte list's capacity.
+    TooLong
+}
+
+impl Display for Error {
+    fn show(self) {
+        match self {
+            Corrupt => print("invalid Snappy block"),
+            Truncated => print("the Snappy block ends early"),
+            TooLong => print("Snappy data exceeds the size limit"),
+        }
+    }
+}
+
+// A little-endian varint with at most 32 data bits.
+fn header(bytes: List<u8>, at: mut usize, limit: usize) -> usize ! Error {
+    var size: usize = 0
+    loop {
+        if at == bytes.len() {
+            fail Error.Truncated
+        }
+        let b = bytes[at]
+        if at == 4 and b > 15 {
+            fail Error.Corrupt
+        }
+        size |= usize(b & 127) << (at * 7)
+        at += 1
+        if b < 128 {
+            break
+        }
+    }
+    if size > limit or size > ~0usize / 2 {
+        fail Error.TooLong
+    }
+    return size
+}
+
+// The checking pass needs only the count already produced. Run the same parser
+// again to write the bytes once the whole block has checked out.
+fn read_tags(bytes: List<u8>, start: usize, size: usize, write: bool, out: mut List<u8>) ! Error {
+    var at = start
+    var made: usize = 0
+    while made < size {
+        if at == bytes.len() {
+            fail Error.Truncated
+        }
+        let tag = usize(bytes[at])
+        at += 1
+        let kind = tag & 3
+        if kind == 0 {
+            var last = tag >> 2
+            if last >= 60 {
+                let width = last - 59
+                if bytes.len() - at < width {
+                    fail Error.Truncated
+                }
+                last = 0
+                for i in 0usize..width {
+                    last |= usize(bytes[at + i]) << (8 * i)
+                }
+                at += width
+            }
+            // Check before adding one, including on 32-bit targets.
+            if last >= size - made {
+                fail Error.Corrupt
+            }
+            let n = last + 1
+            if bytes.len() - at < n {
+                fail Error.Truncated
+            }
+            if write {
+                out.extend(bytes[at..at + n])
+            }
+            at += n
+            made += n
+            continue
+        }
+
+        var n = 1 + (tag >> 2)
+        var offset: usize = 0
+        if kind == 1 {
+            if at == bytes.len() {
+                fail Error.Truncated
+            }
+            n = 4 + ((tag >> 2) & 7)
+            offset = ((tag & 0xe0) << 3) | usize(bytes[at])
+            at += 1
+        } else if kind == 2 {
+            if bytes.len() - at < 2 {
+                fail Error.Truncated
+            }
+            offset = usize(u16_le(bytes, at))
+            at += 2
+        } else {
+            if bytes.len() - at < 4 {
+                fail Error.Truncated
+            }
+            offset = usize(u32_le(bytes, at))
+            at += 4
+        }
+        if offset == 0 or offset > made or n > size - made {
+            fail Error.Corrupt
+        }
+        if write {
+            // Later bytes can read earlier bytes from this same copy.
+            for i in 0usize..n {
+                let b = out[made - offset + i]
+                out.push(b)
+            }
+        }
+        made += n
+    }
+    if at != bytes.len() {
+        fail Error.Corrupt
+    }
+}
+
+/// Checks one entire raw block and returns its decoded byte count without allocating output.
+pub fn validate(bytes: List<u8>, limit: usize) -> usize ! Error {
+    var at: usize = 0
+    let size = try header(bytes, mut at, limit)
+    var unused = List<u8>()
+    try read_tags(bytes, at, size, false, mut unused)
+    return size
+}
+
+/// Decodes exactly one raw block, accepting at most the given number of output bytes.
+pub fn decompress(bytes: List<u8>, limit: usize) -> List<u8> ! Error {
+    var at: usize = 0
+    let size = try header(bytes, mut at, limit)
+    var out = List<u8>()
+    try read_tags(bytes, at, size, false, mut out)
+    out.reserve(size)
+    try read_tags(bytes, at, size, true, mut out)
+    return out
+}
+
+fn literal(bytes: List<u8>, start: usize, end: usize, out: mut List<u8>) ! Error {
+    let n = end - start
+    if n == 0 {
+        return
+    }
+    let last = n - 1
+    let width: usize = if n <= 60 { 0 } else if last <= 255 { 1 } else if last <= 65535 { 2 } else if last <= 0xffffff { 3 } else { 4 }
+    if n + 1 + width > ~0usize / 2 - out.len() {
+        fail Error.TooLong
+    }
+    if width == 0 {
+        out.push(u8.wrap(last << 2))
+    } else {
+        out.push(u8.wrap((59 + width) << 2))
+        for i in 0usize..width {
+            out.push(u8.wrap(last >> (8 * i)))
+        }
+    }
+    out.extend(bytes[start..end])
+}
+
+// Matches never look back more than 65535 bytes. Long runs use several tags.
+fn copies(offset: usize, count: usize, out: mut List<u8>) ! Error {
+    var left = count
+    while left > 0 {
+        let n = left.min(64)
+        let short = offset < 2048 and n >= 4 and n <= 11
+        let width: usize = if short { 2 } else { 3 }
+        if width > ~0usize / 2 - out.len() {
+            fail Error.TooLong
+        }
+        if short {
+            out.push(u8.wrap(((offset >> 8) << 5) | ((n - 4) << 2) | 1))
+        } else {
+            out.push(u8.wrap(((n - 1) << 2) | 2))
+        }
+        out.push(u8.wrap(offset))
+        if not short {
+            out.push(u8.wrap(offset >> 8))
+        }
+        left -= n
+    }
+}
+
+/// Compresses a byte list into one raw Snappy block, including its decoded length.
+pub fn compress(bytes: List<u8>) -> List<u8> ! Error {
+    if u64(bytes.len()) > 0xffff_ffff {
+        fail Error.TooLong
+    }
+    var out = List<u8>()
+    var size = bytes.len()
+    while size >= 128 {
+        out.push(u8.wrap(size) | 128)
+        size >>= 7
+    }
+    out.push(u8.wrap(size))
+    if bytes.len() < 5 {
+        try literal(bytes, 0, bytes.len(), mut out)
+        return out
+    }
+
+    // Keep just the latest position plus one per bucket, with zero for unseen.
+    var slots: usize = 256
+    var shift: u32 = 24
+    while slots < bytes.len() and slots < 16384 {
+        slots *= 2
+        shift -= 1
+    }
+    var seen: List<u32> = [0; slots]
+    var at: usize = 0
+    var start: usize = 0
+    while bytes.len() - at >= 4 {
+        let word = u32_le(bytes, at)
+        let bucket = usize((word * 0x9e3779b9) >> shift)
+        let saved = usize(seen[bucket])
+        seen[bucket] = u32.wrap(at + 1)
+        if saved != 0 {
+            let prev = saved - 1
+            let offset = at - prev
+            if offset <= 65535 and u32_le(bytes, prev) == word {
+                try literal(bytes, start, at, mut out)
+                let first = at
+                at += 4
+                while at < bytes.len() and bytes[at] == bytes[at - offset] {
+                    at += 1
+                }
+                try copies(offset, at - first, mut out)
+                start = at
+                continue
+            }
+        }
+        at += 1
+    }
+    try literal(bytes, start, bytes.len(), mut out)
+    return out
+}
+
+// Framing limits the decoded bytes in each chunk. The encoded block can be larger.
+const CHUNK: usize = 65536
+
+// CRC-32C uses the reflected Castagnoli polynomial. The mask belongs to Snappy framing.
+fn masked_crc32c(bytes: List<u8>) -> u32 {
+    var crc = ~0u32
+    for b in bytes {
+        crc ^= u32(b)
+        for _ in 0..8 {
+            crc = if (crc & 1) == 0 { crc >> 1 } else { (crc >> 1) ^ 0x82f63b78 }
+        }
+    }
+    let sum = ~crc
+    return ((sum >> 15) | (sum << 17)).wrapping_add(0xa282ead8)
+}
+
+/// Writes a framed stream. Each chunk stores the shorter of the raw and compressed bytes.
+pub fn compress_framed(bytes: List<u8>) -> List<u8> ! Error {
+    var out: List<u8> = [0xff, 6, 0, 0]
+    out.extend("sNaPpY".to_bytes())
+    var at: usize = 0
+    while at < bytes.len() {
+        let end = at + CHUNK.min(bytes.len() - at)
+        let part = bytes[at..end]
+        let block = try compress(part)
+        let size = block.len().min(part.len())
+        if 8 + size > ~0usize / 2 - out.len() {
+            fail Error.TooLong
+        }
+        let kind: u32 = if block.len() < part.len() { 0 } else { 1 }
+        // The three length bytes count the checksum and payload.
+        put_u32_le(mut out, (u32.wrap(size + 4) << 8) | kind)
+        put_u32_le(mut out, masked_crc32c(part))
+        if kind == 0 {
+            out.extend(block)
+        } else {
+            out.extend(part)
+        }
+        at = end
+    }
+    return out
+}
+
+/// Reads a complete framed stream, including concatenated streams, checking every
+/// data checksum and limiting the total number of decoded bytes.
+pub fn decompress_framed(bytes: List<u8>, limit: usize) -> List<u8> ! Error {
+    if bytes.is_empty() {
+        fail Error.Truncated
+    }
+    let maximum = limit.min(~0usize / 2)
+    var out = List<u8>()
+    var at: usize = 0
+    while at < bytes.len() {
+        if bytes.len() - at < 4 {
+            fail Error.Truncated
+        }
+        let kind = bytes[at]
+        if (at == 0 and kind != 0xff) or (kind >= 2 and kind < 0x80) {
+            fail Error.Corrupt
+        }
+        let n = usize(u32_le(bytes, at) >> 8)
+        let start = at + 4
+        if n > bytes.len() - start {
+            fail Error.Truncated
+        }
+        at = start + n
+        if kind == 0xff {
+            if n != 6 or bytes[start..at] != "sNaPpY".to_bytes() {
+                fail Error.Corrupt
+            }
+            continue
+        }
+        if kind >= 0x80 {
+            // Reserved skippable chunks and padding can contain any bytes.
+            continue
+        }
+        if n < 4 {
+            fail Error.Corrupt
+        }
+        let left = CHUNK.min(maximum - out.len())
+        if kind == 1 and n - 4 > left {
+            fail Error.TooLong
+        }
+        let part = if kind == 0 { try decompress(bytes[start + 4..at], left) } else { bytes[start + 4..at] }
+        if masked_crc32c(part) != u32_le(bytes, start) {
+            fail Error.Corrupt
+        }
+        out.extend(part)
+    }
+    return out
+}
