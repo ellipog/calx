@@ -834,6 +834,7 @@ private:
     struct At {
         std::vector<Holding> held;
         bool dead = false;  // after a `return`, or what never comes back
+        std::vector<Holding> missed = {};  // what a check against `none` says wasn't taken on this way
     };
 
     void find_cycles() {
@@ -946,8 +947,11 @@ private:
         if (!ended_) {
             made_.leaves = std::move(kept);
             made_.gives = value;
+            missed_ = now_.missed;
         } else {
-            made_.leaves = both(made_.leaves, kept);
+            At all = meet({made_.leaves, false, missed_}, {std::move(kept), false, now_.missed});
+            made_.leaves = std::move(all.held);
+            missed_ = std::move(all.missed);
             if (!value || !made_.gives || !(value->lock == made_.gives->lock)) made_.gives.reset();
         }
         ended_ = true;
@@ -960,8 +964,15 @@ private:
         }
         return out;
     }
-    // After two ways that meet again: what's held whichever was gone.
-    static At meet(const At& a, const At& b) { return a.dead ? b : b.dead ? a : At{both(a.held, b.held), false}; }
+    // After two ways that meet again: what's held whichever was gone, and what's held after the one if
+    // it was taken at all, as the other is only gone when it wasn't.
+    static At meet(const At& a, const At& b) {
+        if (a.dead || b.dead) return a.dead ? b : a;
+        At all{both(a.held, b.held), false, both(a.missed, b.missed)};
+        for (const Holding& h : both(a.held, b.missed)) all.held.push_back(h);
+        for (const Holding& h : both(b.held, a.missed)) all.held.push_back(h);
+        return all;
+    }
 
     void let_go(const Lock& l) {
         now_.held.erase(std::remove_if(now_.held.begin(), now_.held.end(), [&](const Holding& h) { return h.lock == l; }), now_.held.end());
@@ -972,7 +983,9 @@ private:
         for (const Stmt* s : b->stmts) lock_stmt(s);
         std::optional<Holding> value = b->tail ? lock_expr(b->tail, success) : std::nullopt;
         lock_drops(b->drops);
-        now_.held.erase(std::remove_if(now_.held.begin(), now_.held.end(), [&](const Holding& h) { return h.by && h.depth >= depth_; }), now_.held.end());
+        for (std::vector<Holding>* all : {&now_.held, &now_.missed}) {
+            all->erase(std::remove_if(all->begin(), all->end(), [&](const Holding& h) { return h.by && h.depth >= depth_; }), all->end());
+        }
         depth_--;
         return value;
     }
@@ -1020,7 +1033,7 @@ private:
             }
             const Local* l = s->local ? s->local : bound(s->pattern);
             if (s->local && !s->is_var) first_[s->local] = s->value;
-            if (value && value->lock.global && l) from_[l] = value->lock;
+            if (value && value->lock.global && l) from_[l] = *value;
             keep(value, l);
             return;
         }
@@ -1037,12 +1050,15 @@ private:
         if (s->kind == StmtKind::assign && s->target->kind == ExprKind::name && !s->compound) {
             lock_drop(s->target->local);
             keep(value, s->target->local);
+            from_.erase(s->target->local);
+            if (value && value->lock.global) from_[s->target->local] = *value;
         }
         if (s->body) {
             At before = now_;
             if (s->is_parallel) now_.held.clear();  // it's other threads that run it
             lock_maybe([&] {
                 if (s->iter_next) lock_call(s->iter_next, false, s->value);
+                if (s->kind == StmtKind::while_ && s->cond) lock_none(s->cond, true);
                 lock_block(s->body);
                 lock_drops(s->pass_drops);
             });
@@ -1065,15 +1081,26 @@ private:
             return;
         }
         if (cond->op != (is ? Op::eq : Op::ne)) return;
-        const Expr* e = cond->rhs->kind == ExprKind::none_lit ? cond->lhs : cond->lhs->kind == ExprKind::none_lit ? cond->rhs : nullptr;
+        if (cond->rhs->kind == ExprKind::none_lit) lock_missed(cond->lhs);
+        else if (cond->lhs->kind == ExprKind::none_lit) lock_missed(cond->rhs);
+    }
+
+    // Lets go of what would be held if `e`, which is `none` here, weren't.
+    void lock_missed(const Expr* e) {
         while (e && e->kind == ExprKind::unsafe_block && e->block->stmts.empty()) e = e->block->tail;
         if (!e) return;
-        if (e->kind == ExprKind::name && e->local) {
-            lock_drop(e->local);
-            if (auto it = from_.find(e->local); it != from_.end()) let_go(it->second);
-        } else if (e->kind == ExprKind::call && e->item && what_of(e->item) == Does::take_global) {
-            let_go(global(e->item));
+        const Local* by = e->kind == ExprKind::name ? e->local : nullptr;
+        auto from = from_.find(by);
+        auto is = [&](const Holding& h) {
+            if (h.by) return h.by == by;
+            // A `Global` that this thread has from elsewhere stays.
+            return by ? from != from_.end() && h.lock == from->second.lock && h.at.begin == from->second.at.begin && h.at.file == from->second.at.file
+                      : e->kind == ExprKind::call && h.at.begin == e->span.begin && h.at.end == e->span.end && h.at.file == e->span.file;
+        };
+        for (const Holding& h : now_.held) {
+            if (is(h)) now_.missed.push_back(h);
         }
+        now_.held.erase(std::remove_if(now_.held.begin(), now_.held.end(), is), now_.held.end());
     }
 
     // Goes through an expression in the order it runs, and gives the lock whose `Held` its value is.
@@ -1123,6 +1150,7 @@ private:
                 ways_.resize(ways);
                 ways_.push_back({e, 1});
                 if (!e->parts->let_pattern) lock_none(e->cond, false);
+                else if (!given) lock_missed(e->cond);
                 if (given) let_go(given->lock);
                 if (e->parts->else_) lock_expr(e->parts->else_);
                 ways_.resize(ways);
@@ -1138,6 +1166,7 @@ private:
                 all.dead = true;
                 std::size_t ways = ways_.size();
                 std::uint32_t arm = 0, surviving = 0, live = 0;
+                bool some = false;  // whether an arm before has every value that isn't `none`
                 for (const MatchArm& a : e->parts->arms) {
                     now_ = before;
                     ways_.resize(ways);
@@ -1145,6 +1174,9 @@ private:
                     const Local* l = bound(a.pattern);
                     // Only `some(...)` has it.
                     if (given && (!a.pattern || a.pattern->kind != PatternKind::variant || a.pattern->elems.empty())) let_go(given->lock);
+                    if (!given && a.pattern && (a.pattern->kind == PatternKind::none || (some && a.pattern->kind == PatternKind::wildcard)))
+                        lock_missed(e->parts->scrutinee);
+                    some = some || (l && !a.guard && a.pattern->kind == PatternKind::variant);
                     depth_++;
                     keep(given, l);
                     if (a.guard) lock_expr(a.guard);
@@ -2013,7 +2045,8 @@ private:
     std::unordered_map<const Item*, Locking> locking_;              // what each function does with locks
     Orders globals_, fields_;                           // of the `Global`s, and of the fields of each type
     std::unordered_map<const Local*, const Expr*> first_;           // what a `let` gives its variable
-    std::unordered_map<const Local*, Lock> from_;                   // the `Global` a variable's value was taken from
+    std::unordered_map<const Local*, Holding> from_;                // the `Global` a variable's value was taken from
+    std::vector<Holding> missed_;                                   // what isn't held after a function's exits so far, as wasn't taken
     std::set<std::set<std::string>> cycles_;                        // told of, by their places
     std::set<std::set<std::pair<const Type*, std::uint32_t>>> cycles_by_field_;  // and by the fields its locks are
     // For the function whose locks are being looked at.

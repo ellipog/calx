@@ -43,12 +43,64 @@ fn deeper(l: Lock) {
     h.give()
 }
 
+pub fn quiet() -> bool {
+    return true
+}
+
 pub fn under(outer: Lock, inner: Lock) {
     let h = unsafe { outer.take() }
     deeper(inner)
     h.give()
 }
 "#
+
+// What's done with `h`, a `Held?` of `a`, and how many cycles that makes.
+const CHECKS: [(str, usize); 8] = [
+    ("    if h == none \{\n        println(\"busy\")\n    \}\n    deeper(b)\n    h = none", 1),
+    ("    if h != none \{\n        println(\"got it\")\n    \}\n    deeper(b)\n    h = none", 1),
+    ("    if h == none and quiet() \{\n        println(\"busy\")\n    \}\n    deeper(b)\n    h = none", 1),
+    ("    if h == none \{\n        h = some(unsafe \{ a.take() \})\n    \}\n    deeper(b)", 1),
+    ("    while h == none \{\n        deeper(b)\n        h = unsafe \{ a.try_take() \}\n    \}", 0),
+    ("    while h == none \{\n        h = unsafe \{ a.try_take() \}\n    \}\n    deeper(b)", 1),
+    ("    match h \{\n        some(x) => x.give(),\n        none => deeper(b),\n    \}\n    h = none", 0),
+    ("    if let x = h \{\n        x.give()\n    \} else \{\n        deeper(b)\n    \}\n    h = none", 0),
+]
+
+const GLOBALS: str = #"
+import std.memory.{Global}
+
+struct A {
+    n: i32
+}
+
+struct B {
+    n: i32
+}
+
+fn take_b() {
+    unsafe {
+        let b = Global<B>.take()!
+        Global<B>.put(b)
+    }
+}
+
+fn main() {
+    check()
+    unsafe {
+        let b = Global<B>.take()!
+        let a = Global<A>.take()!
+        Global<A>.put(a)
+        Global<B>.put(b)
+    }
+}
+"#
+
+const GLOBAL_CHECKS: [(str, usize); 4] = [
+    ("        let a = Global<A>.take()\n        if a == none \{\n            println(\"none\")\n        \}\n        take_b()\n        if a != none \{\n            Global<A>.put(a!)\n        \}", 1),
+    ("        var a = Global<A>.take()\n        if a == none \{\n            a = some(A \{ n: 1 \})\n        \}\n        take_b()\n        Global<A>.put(a!)", 1),
+    ("        let a = Global<A>.take()!\n        if Global<A>.take() == none \{\n            take_b()\n        \}\n        Global<A>.put(a)", 1),
+    ("        let a = Global<A>.take()\n        match a \{\n            some(x) => Global<A>.put(x),\n            none => take_b(),\n        \}", 0),
+]
 
 fn with_locks(dir: String, body: String, count: usize) {
     cycles(dir, "{LOCKS}\n{body}", count)
@@ -545,6 +597,14 @@ fn main() {
 "#
     cycles(dir, globals.replace("WHICH", "=="), 0)
     cycles(dir, globals.replace("WHICH", "!="), 1)
+
+    // After the check it's held if it was taken. Each of these is with `b` before `a` elsewhere.
+    for (body, count) in CHECKS {
+        with_locks(dir, "fn check(a: Lock, b: Lock) \{\n    var h = unsafe \{ a.try_take() \}\n{body}\n\}\n\nfn main() \{\n    let a = Lock.new(\"a\")\n    let b = Lock.new(\"b\")\n    check(a, b)\n    under(b, a)\n\}\n", count)
+    }
+    for (body, count) in GLOBAL_CHECKS {
+        cycles(dir, "{GLOBALS}\nfn check() \{\n    unsafe \{\n{body}\n    \}\n\}\n", count)
+    }
 
     // `context` keeps the lock of the call it's on.
     with_locks(dir, #"
