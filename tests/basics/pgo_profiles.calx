@@ -1,12 +1,13 @@
 // A release build with a profile says when the profile is out of date, with how many functions changed
 // since it was made, and when it's another program's, whether the build compiles them or finds them
-// made. A profile that fits says nothing. A path that isn't there, a file that isn't a profile and a
+// made. A profile that fits says nothing, and is no reason to refuse a package's C. A path that isn't
+// there, a folder, a file that isn't a profile, a profile that's damaged or too new for clang, and a
 // clang without its profile runtime are errors of their own, not a bug in the compiler. Debug builds
 // take no notice of any of it.
 // mode: once
 import std.bytes
 import std.env.{os, variable}
-import std.fs.{remove_dir_all, set_modified, temp_dir, write, write_text}
+import std.fs.{make_dir, read, remove_dir_all, set_modified, temp_dir, write, write_text}
 import std.path.{join}
 import std.process.{Command, Output}
 import std.time.{Timestamp}
@@ -101,7 +102,22 @@ fn main() {
     write_text(join(dir.copy(), "other.calx"), PROGRAM)!
     let other = calx(dir, ["build", "--release", "other.calx", "-o", "other.exe"], profile)
     println("{other.status.success()} {said(other, dir)}")
-    // out: true calx: the profile DIR/app.profdata is another program's: it has nothing of this one's `main`
+    // out: true calx: the profile DIR/app.profdata doesn't fit the program: it has nothing of its `main`
+
+    // C a package lists says nothing of the profile, whatever warnings it asks for.
+    let package = join(dir.copy(), "package")
+    make_dir(package.copy())!
+    write_text(join(package.copy(), "calx.toml"), "[package]\nname = \"trained\"\nversion = \"0.1.0\"\n\n[c]\nsources = [\"one.c\"]\nflags = [\"-Wall\", \"-Werror\"]\n")!
+    write_text(join(package.copy(), "one.c"), "int one(int n) \{\n    int unused;\n    return n > 3 ? n : 1;\n\}\n")!
+    write_text(join(package.copy(), "trained.calx"), PROGRAM)!
+    let with_c = build(package.copy(), ["--release"], profile)
+    println("{with_c.status.success()} [{said(with_c, dir)}]")
+    // out: true []
+
+    // A function that calls itself last is one of the program's too.
+    write_text(program, "{edited.replace("thrice(4)", "last(9) ?? 0")}@noinline\nfn last(n: i32) -> i32? \{\n    if n < 5 \{\n        return some(n)\n    \}\n    return last(n - 1)\n\}\n")!
+    println("{said(build(dir, ["--release"], profile), dir)}")
+    // out: calx: the profile DIR/app.profdata is out of date: 1 of the program's 4 functions changed since it was made; clang optimizes that one without it
     write_text(program, "{edited}@noinline\nfn thrice(n: i32) -> i32 \{\n    return n * 3\n\}\n")!
 
     // Found made, it says so again.
@@ -131,6 +147,17 @@ fn main() {
     let bad = build(dir, ["--release"], wrong)
     println("{bad.status.code ?? -1} {said(bad, dir)}")
     // out: 1 calx: DIR/wrong.profdata, which CALX_PGO names, isn't a profile clang can use; `llvm-profdata merge -o app.profdata FILES` makes one of the .profraw files a program built with CALX_PGO=generate leaves
+
+    let folder = build(dir, ["--release"], package)
+    println("{folder.status.code ?? -1} {said(folder, dir)}")
+    // out: 1 calx: DIR/package, which CALX_PGO names, is a folder: name the profile in it
+    // One of a later LLVM's format, whose number is after the first eight bytes.
+    var data = read(profile)!
+    data[8] = 200
+    write(wrong, data)!
+    let newer = build(dir, ["--release"], wrong)
+    println("{newer.status.code ?? -1} {said(newer, dir).starts_with("calx: clang can't use the profile DIR/wrong.profdata, which CALX_PGO names: ")} {said(newer, dir).lines().len()}")
+    // out: 1 true 1
 
     // A program that makes a profile takes a part of clang that not every toolchain has.
     let make = build(dir, ["--release"], "generate")

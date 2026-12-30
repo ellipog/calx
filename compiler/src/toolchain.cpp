@@ -2707,7 +2707,8 @@ bool is_profile(const std::string& path) {
 struct ProfileFit {
     std::size_t functions = 0;  // in its C
     std::size_t changed = 0;    // that have other branches than when the profile was made
-    bool foreign = false;       // the profile has nothing of its `main`, so it's another program's
+    bool foreign = false;       // the profile has nothing of its `main`
+    std::string unreadable;     // why clang can't use the profile, if it can't
 };
 
 // The runtime's functions, which each C file has its own copies of, aren't the program's.
@@ -2742,7 +2743,11 @@ std::string read_fit(const std::string& said, std::string_view c, ProfileFit& fi
             b += what.size();
             return l.substr(b, std::min(l.find(' ', b), l.size()) - b);
         };
-        if (l.find("[-Wbackend-plugin]") != std::string_view::npos) {
+        if (std::size_t b = l.find("Error in reading profile "); b != std::string_view::npos) {
+            // The reason is after the profile's path, which can have a colon too.
+            b = l.rfind(": ");
+            fit.unreadable = std::string(l.substr(b + 2));
+        } else if (l.find("[-Wbackend-plugin]") != std::string_view::npos) {
             if (is_program_fn(name_after("(hash mismatch) "))) fit.changed++;
             else if (!entry.empty() && name_after("no profile data available for function ") == entry) fit.foreign = true;
         } else if (l.find(" generated.") == std::string_view::npos || l.find("warning") == std::string_view::npos) {
@@ -2752,13 +2757,16 @@ std::string read_fit(const std::string& said, std::string_view c, ProfileFit& fi
     return rest;
 }
 
-// How many functions of the program's a C file defines: each starts at the edge, with its `{` last.
+// How many functions of the program's a C file defines: each starts at the edge, with its `{` last, or
+// the label one that calls itself goes back to.
 std::size_t count_functions(std::string_view c) {
     std::size_t n = 0, at = 0;
     while (at < c.size()) {
         std::size_t e = std::min(c.find('\n', at), c.size());
         std::string_view l = c.substr(at, e - at);
         at = e + 1;
+        constexpr std::string_view label = " cx_top:;";
+        if (l.size() > label.size() && l.substr(l.size() - label.size()) == label) l.remove_suffix(label.size());
         if (l.size() < 4 || l.substr(l.size() - 3) != ") {" || !(std::isalpha(static_cast<unsigned char>(l[0])) || l[0] == '_')) continue;
         while (l.substr(0, 14) == "__attribute__(") l = l.substr(std::min(l.find(")) ") + 3, l.size()));
         std::size_t open = l.find('('), b = open;
@@ -3393,6 +3401,7 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
             }
         }
         v.flags.push_back("-O2");
+        if (pgo_use) v.flags.push_back("-w");  // as for packages' C below
         v.flags.insert(v.flags.end(), own.begin(), own.end());
         std::string text;
         for (const std::string& f : v.flags) text += f + " ";
@@ -3472,6 +3481,8 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
         }
         foreign_flags.push_back(f);
     }
+    // Nothing is read of what clang says of these files and the profile, so it says nothing.
+    if (pgo_use) foreign_flags.push_back("-w");
     std::vector<std::pair<const ForeignSource*, std::string>> foreign;  // each file and its object
     bool cxx = false;
     if (!linking.sources.empty()) {
@@ -3869,7 +3880,7 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
         if (!all.changed && !all.foreign) return;
         r.stale_profile = true;
         if (all.foreign) {
-            std::fprintf(stderr, "calx: the profile %s is another program's: it has nothing of this one's `main`\n", pgo_env.c_str());
+            std::fprintf(stderr, "calx: the profile %s doesn't fit the program: it has nothing of its `main`\n", pgo_env.c_str());
             return;
         }
         std::fprintf(stderr, "calx: the profile %s is out of date: %zu of the program's %zu function%s changed since it was made; "
@@ -3892,6 +3903,10 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
     }
     double prep_ms = ms_since(tb0);
     if (detail) std::fprintf(stderr, "  [build] prep+hash: %.1f ms (%zu c files)\n", prep_ms, c_sources.size());
+    if (std::error_code ec; pgo_use && fs::is_directory(pgo_env, ec)) {
+        std::fprintf(stderr, "calx: %s, which CALX_PGO names, is a folder: name the profile in it\n", pgo_env.c_str());
+        return r;
+    }
     if (pgo_use && !file_exists(pgo_env)) {
         std::fprintf(stderr, "calx: can't read the profile %s, which CALX_PGO names\n", pgo_env.c_str());
         return r;
@@ -4207,27 +4222,34 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
             }
             std::error_code ec;
             remove_c();
+            std::string unreadable, others;
             for (std::size_t j = 0; j < logs.size(); j++) {
                 std::string said;
                 ProfileFit fit;
                 read_file(logs[j], said);
-                fs::remove(logs[j], ec);
+                fs::remove(long_path(logs[j]), ec);
                 if (jobs[j].is_pch && status == 0) continue;
-                // As many clangs say the same of a file that isn't a profile, once is enough.
                 auto unit = std::find(objs.begin(), objs.end(), jobs[j].obj);
                 std::string_view c;
                 if (unit != objs.end()) c = c_sources[static_cast<std::size_t>(unit - objs.begin())];
-                std::string rest = read_fit(said, c, fit);
-                if (!rest.empty() && (status == 0 || is_profile(pgo_env))) std::fputs(rest.c_str(), stderr);
+                others += read_fit(said, c, fit);
+                if (unreadable.empty()) unreadable = fit.unreadable;
                 if (status != 0 || unit == objs.end()) continue;
                 fit.functions = count_functions(c);
                 write_file_atomic(jobs[j].obj + ".fit", std::to_string(fit.functions) + " " + std::to_string(fit.changed) + " " +
                                                             (fit.foreign ? "1\n" : "0\n"));
             }
+            // Each clang says the same of a profile it can't use, so that's said once, below.
+            bool bad_profile = status != 0 && pgo_use && (!unreadable.empty() || !is_profile(pgo_env));
+            if (!bad_profile && !others.empty()) std::fputs(others.c_str(), stderr);
             if (status != 0) {
                 for (auto& [temp, obj] : renames) fs::remove(long_path(temp), ec);
             }
-            if (status != 0 && pgo_use && !is_profile(pgo_env)) {
+            if (bad_profile && is_profile(pgo_env)) {
+                std::fprintf(stderr, "calx: clang can't use the profile %s, which CALX_PGO names: %s\n", pgo_env.c_str(), unreadable.c_str());
+                return false;
+            }
+            if (bad_profile) {
                 std::fprintf(stderr, "calx: %s, which CALX_PGO names, isn't a profile clang can use; `llvm-profdata merge -o "
                                      "app.profdata FILES` makes one of the .profraw files a program built with "
                                      "CALX_PGO=generate leaves\n",
