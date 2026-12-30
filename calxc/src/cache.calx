@@ -791,9 +791,9 @@ pub fn fast_stat_size_mtime(p_in: String) -> (bool, i64, i64) {
     let p = win_long_path(p_in)
     if os() == "windows" {
         if let ok(k32) = unsafe { CLibrary.open(String("kernel32.dll")) } {
-            let gfa = unsafe { k32.symbol(String("GetFileAttributesExA")).to_fn<extern "C" fn(*const u8, i32, *u8) -> i32>() }
+            let gfa = unsafe { k32.symbol(String("GetFileAttributesExW")).to_fn<extern "C" fn(*const u8, i32, *u8) -> i32>() }
             var buf: List<u8> = [0u8; 40]
-            let p_z = c_str_nul(p)
+            let p_z = win_path_z(k32, p)
             let r = unsafe { gfa(p_z.as_ptr(), 0, buf.as_mut_ptr()) }
             unsafe { k32.close() }
             if r != 0 {
@@ -890,6 +890,28 @@ pub fn cache_allowed() -> bool {
     return true
 }
 
+pub fn win_utf8_to_utf16z(mbtwc: extern "C" fn(u32, u32, *const u8, i32, *u8, i32) -> i32, s: String) -> List<u8> {
+    if s.is_empty() {
+        return [0u8, 0u8]
+    }
+    let slen = i32.wrap(s.len())
+    var dummy: List<u8> = [0u8, 0u8]
+    let wn = unsafe { mbtwc(65001u32, 0u32, s.as_ptr(), slen, dummy.as_mut_ptr(), 0) }
+    if wn <= 0 {
+        return [0u8, 0u8]
+    }
+    var wbuf: List<u8> = [0u8; usize.wrap(wn + 1) * 2]
+    if unsafe { mbtwc(65001u32, 0u32, s.as_ptr(), slen, wbuf.as_mut_ptr(), wn) } != wn {
+        return [0u8, 0u8]
+    }
+    return wbuf
+}
+
+fn win_path_z(k32: CLibrary, p: String) -> List<u8> {
+    let mbtwc = unsafe { k32.symbol(String("MultiByteToWideChar")).to_fn<extern "C" fn(u32, u32, *const u8, i32, *u8, i32) -> i32>() }
+    return win_utf8_to_utf16z(mbtwc, p)
+}
+
 pub fn win_long_path(p: String) -> String {
     if p.starts_with("\\\\?\\") or p.starts_with("\\\\.\\") {
         return p.replace("/", "\\")
@@ -910,13 +932,24 @@ fn ensure_dir_all(dir_in: String) {
     if dir.is_empty() or dir == "." { return }
     if os() == "windows" {
         if let ok(k32) = unsafe { CLibrary.open(String("kernel32.dll")) } {
-            let gfa = unsafe { k32.symbol(String("GetFileAttributesA")).to_fn<extern "C" fn(*const u8) -> u32>() }
-            let dir_z = c_str_nul(dir)
+            let gfa = unsafe { k32.symbol(String("GetFileAttributesW")).to_fn<extern "C" fn(*const u8) -> u32>() }
+            let dir_z = win_path_z(k32, dir)
             let attrs = unsafe { gfa(dir_z.as_ptr()) }
-            unsafe { k32.close() }
-            if attrs != 0xFFFFFFFFu32 and (attrs & 0x10u32) != 0u32 {
-                return
+            if attrs == 0xFFFFFFFFu32 {
+                // The self-built compiler's make_dir_all uses the Windows code page.
+                let mkdir = unsafe { k32.symbol(String("CreateDirectoryW")).to_fn<extern "C" fn(*const u8, i64) -> i32>() }
+                let start: usize = if dir.starts_with("\\\\?\\") { 7 } else { 1 }
+                for i in start..dir.len() {
+                    let b = dir.byte_at(i)
+                    if (b == b'/' or b == b'\\') and dir.byte_at(i - 1) != b':' {
+                        let part = win_path_z(k32, dir[0..i].copy())
+                        _ = unsafe { mkdir(part.as_ptr(), 0i64) }
+                    }
+                }
+                _ = unsafe { mkdir(dir_z.as_ptr(), 0i64) }
             }
+            unsafe { k32.close() }
+            return
         }
     }
     let start_i: usize = if dir.starts_with("\\\\?\\") { 7 } else { 1 }
@@ -940,7 +973,7 @@ fn ensure_dir_all(dir_in: String) {
     }
 }
 
-fn ensure_parent_dir_for(file_path: String) {
+pub fn ensure_parent_dir(file_path: String) {
     if let dir = path.parent_dir(file_path) {
         ensure_dir_all(dir)
     }
@@ -991,11 +1024,11 @@ pub fn fast_write_bytes_mut(dst_in: String, data: mut List<u8>) -> bool {
     let dst = win_long_path(dst_in)
     if os() == "windows" {
         if let ok(k32) = unsafe { CLibrary.open(String("kernel32.dll")) } {
-            let cf = unsafe { k32.symbol(String("CreateFileA")).to_fn<extern "C" fn(*const u8, u32, u32, i64, u32, u32, i64) -> i64>() }
+            let cf = unsafe { k32.symbol(String("CreateFileW")).to_fn<extern "C" fn(*const u8, u32, u32, i64, u32, u32, i64) -> i64>() }
             let wf = unsafe { k32.symbol(String("WriteFile")).to_fn<extern "C" fn(i64, *const u8, u32, *u32, i64) -> i32>() }
             let ch = unsafe { k32.symbol(String("CloseHandle")).to_fn<extern "C" fn(i64) -> i32>() }
             // GENERIC_WRITE (0x40000000), FILE_SHARE_READ (1), CREATE_ALWAYS (2), FILE_ATTRIBUTE_NORMAL (0x80)
-            let dst_z = c_str_nul(dst)
+            let dst_z = win_path_z(k32, dst)
             let h = unsafe { cf(dst_z.as_ptr(), 0x40000000u32, 1u32, 0i64, 2u32, 0x80u32, 0i64) }
             if h != -1i64 and h != 0i64 {
                 let total = data.len()
@@ -1019,6 +1052,7 @@ pub fn fast_write_bytes_mut(dst_in: String, data: mut List<u8>) -> bool {
                 return false
             }
             unsafe { k32.close() }
+            return false
         }
     }
     return match write(dst, data.copy()) {
@@ -1229,35 +1263,14 @@ pub fn atomic_rename_replace(src_in: String, dst_in: String) -> bool {
     let dst = win_long_path(dst_in)
     if os() == "windows" {
         if let ok(k32) = unsafe { CLibrary.open(String("kernel32.dll")) } {
-            let mfe = unsafe { k32.symbol(String("MoveFileExA")).to_fn<extern "C" fn(*const u8, *const u8, u32) -> i32>() }
-            let sb = c_str_nul(src.copy())
-            let db = c_str_nul(dst.copy())
+            let mfe = unsafe { k32.symbol(String("MoveFileExW")).to_fn<extern "C" fn(*const u8, *const u8, u32) -> i32>() }
+            let sb = win_path_z(k32, src)
+            let db = win_path_z(k32, dst)
             let ok_m = unsafe { mfe(sb.as_ptr(), db.as_ptr(), 1u32) }
-            if ok_m != 0 {
-                unsafe { k32.close() }
-                return true
-            }
-            if src.starts_with("\\\\?\\") or dst.starts_with("\\\\?\\") {
-                let mbtwc = unsafe { k32.symbol(String("MultiByteToWideChar")).to_fn<extern "C" fn(u32, u32, *const u8, i32, *u8, i32) -> i32>() }
-                let mfew = unsafe { k32.symbol(String("MoveFileExW")).to_fn<extern "C" fn(*const u8, *const u8, u32) -> i32>() }
-                var d1: List<u8> = [0u8, 0u8]
-                let n1 = unsafe { mbtwc(65001u32, 0u32, src.as_ptr(), i32.wrap(src.len()), d1.as_mut_ptr(), 0) }
-                let n2 = unsafe { mbtwc(65001u32, 0u32, dst.as_ptr(), i32.wrap(dst.len()), d1.as_mut_ptr(), 0) }
-                if n1 > 0 and n2 > 0 {
-                    var w1: List<u8> = [0u8; usize.wrap(n1 + 1) * 2]
-                    var w2: List<u8> = [0u8; usize.wrap(n2 + 1) * 2]
-                    _ = unsafe { mbtwc(65001u32, 0u32, src.as_ptr(), i32.wrap(src.len()), w1.as_mut_ptr(), n1) }
-                    _ = unsafe { mbtwc(65001u32, 0u32, dst.as_ptr(), i32.wrap(dst.len()), w2.as_mut_ptr(), n2) }
-                    let ok_w = unsafe { mfew(w1.as_ptr(), w2.as_ptr(), 1u32) }
-                    unsafe { k32.close() }
-                    if ok_w != 0 { return true }
-                } else {
-                    unsafe { k32.close() }
-                }
-            } else {
-                unsafe { k32.close() }
-            }
+            unsafe { k32.close() }
+            return ok_m != 0
         }
+        return false
     }
     let sb = c_str_nul(src)
     let db = c_str_nul(dst)
@@ -1505,10 +1518,17 @@ fn verify_deps_parallel(dep_paths: List<String>, dep_hashes: List<u64>, dep_size
     return true
 }
 
+fn needs_wide_path(p: String) -> bool {
+    for i in 0usize..p.len() {
+        if p.byte_at(i) >= 128u8 { return true }
+    }
+    return false
+}
+
 fn fast_copy_cached_file(src_path_in: String, dst_path_in: String) -> (bool, usize) {
     let src_path = win_long_path(src_path_in)
     let dst_path = win_long_path(dst_path_in)
-    // Zero-read fast path when dst already has exact matching size and timestamp (e.g. CopyFileA)
+    // Zero-read fast path when dst already has exact matching size and timestamp (e.g. CopyFileW)
     if not dst_path.is_empty() {
         let (ok_src, src_sz, src_mt) = fast_stat_size_mtime(src_path.copy())
         if ok_src and src_sz > 0 and src_mt != 0 {
@@ -1517,6 +1537,22 @@ fn fast_copy_cached_file(src_path_in: String, dst_path_in: String) -> (bool, usi
                 return (true, usize.wrap(src_sz))
             }
         }
+    }
+    // The bootstrap text helpers use the Windows code page. Use the same path
+    // encoding for small artifacts and PDBs as for a direct executable cache hit.
+    if os() == "windows" and not dst_path.is_empty() and (needs_wide_path(src_path) or needs_wide_path(dst_path)) {
+        if let ok(k32) = unsafe { CLibrary.open(String("kernel32.dll")) } {
+            let cf = unsafe { k32.symbol(String("CopyFileW")).to_fn<extern "C" fn(*const u8, *const u8, i32) -> i32>() }
+            let src_z = win_path_z(k32, src_path)
+            let dst_z = win_path_z(k32, dst_path)
+            ensure_parent_dir(dst_path.copy())
+            let rc = unsafe { cf(src_z.as_ptr(), dst_z.as_ptr(), 0) }
+            unsafe { k32.close() }
+            if rc == 0 { return (false, 0) }
+            let (ok_st, size, _) = fast_stat_size_mtime(dst_path)
+            return (ok_st, usize.wrap(size))
+        }
+        return (false, 0)
     }
     // Fast zero-copy path on native calxc: read_text returns raw bytes in StrBuf and write_text writes in 1 syscall!
     if let ok(some(raw)) = read_text(src_path.copy()) {
@@ -1530,7 +1566,7 @@ fn fast_copy_cached_file(src_path_in: String, dst_path_in: String) -> (bool, usi
                     }
                 }
             }
-            ensure_parent_dir_for(dst_path.copy())
+            ensure_parent_dir(dst_path.copy())
             if let err(_) = write_text(dst_path, raw) {
                 return (false, 0)
             }
@@ -1548,7 +1584,7 @@ fn fast_copy_cached_file(src_path_in: String, dst_path_in: String) -> (bool, usi
                 return (true, n)
             }
         }
-        ensure_parent_dir_for(dst_path.copy())
+        ensure_parent_dir(dst_path.copy())
         if let err(_) = write(dst_path, bytes) {
             return (false, 0)
         }
@@ -2039,7 +2075,7 @@ pub fn complete_artifact_cache_hit(probe: ManifestProbe, out_path: String) -> (b
     let dst_path = win_long_path(out_path.copy())
     if not dst_path.is_empty() and os() == "windows" {
         if let ok(k32) = unsafe { CLibrary.open(String("kernel32.dll")) } {
-            let gfa = unsafe { k32.symbol(String("GetFileAttributesExA")).to_fn<extern "C" fn(*const u8, i32, *u8) -> i32>() }
+            let gfa = unsafe { k32.symbol(String("GetFileAttributesExW")).to_fn<extern "C" fn(*const u8, i32, *u8) -> i32>() }
             var sb1: List<u8> = [0u8; 40]
             var sb2: List<u8> = [0u8; 40]
 
@@ -2047,8 +2083,8 @@ pub fn complete_artifact_cache_hit(probe: ManifestProbe, out_path: String) -> (b
             if has_cdll {
                 let c_src = win_long_path(probe.cdll_cache.copy())
                 let c_dst = win_long_path(cdll_dst.copy())
-                let c_src_z = c_str_nul(c_src)
-                let c_dst_z = c_str_nul(c_dst)
+                let c_src_z = win_path_z(k32, c_src)
+                let c_dst_z = win_path_z(k32, c_dst)
                 let cr1 = unsafe { gfa(c_src_z.as_ptr(), 0, sb1.as_mut_ptr()) }
                 if cr1 == 0 {
                     unsafe { k32.close() }
@@ -2070,8 +2106,8 @@ pub fn complete_artifact_cache_hit(probe: ManifestProbe, out_path: String) -> (b
                     }
                 }
                 if not cdll_up_to_date {
-                    let cf = unsafe { k32.symbol(String("CopyFileA")).to_fn<extern "C" fn(*const u8, *const u8, i32) -> i32>() }
-                    if cr2 == 0 { ensure_parent_dir_for(c_dst.copy()) }
+                    let cf = unsafe { k32.symbol(String("CopyFileW")).to_fn<extern "C" fn(*const u8, *const u8, i32) -> i32>() }
+                    if cr2 == 0 { ensure_parent_dir(c_dst.copy()) }
                     if unsafe { cf(c_src_z.as_ptr(), c_dst_z.as_ptr(), 0) } == 0 {
                         unsafe { k32.close() }
                         return (false, 0)
@@ -2079,8 +2115,8 @@ pub fn complete_artifact_cache_hit(probe: ManifestProbe, out_path: String) -> (b
                 }
             }
 
-            let src_z = c_str_nul(src_path)
-            let dst_z = c_str_nul(dst_path)
+            let src_z = win_path_z(k32, src_path)
+            let dst_z = win_path_z(k32, dst_path)
             let r1 = unsafe { gfa(src_z.as_ptr(), 0, sb1.as_mut_ptr()) }
             if r1 == 0 {
                 unsafe { k32.close() }
@@ -2091,7 +2127,7 @@ pub fn complete_artifact_cache_hit(probe: ManifestProbe, out_path: String) -> (b
             if r2 != 0 and (sb1[1] & 0x04u8) == 0u8 and (sb2[1] & 0x04u8) == 0u8 {
                 let (dst_sz, dst_mt) = decode_win32_fad_size_mtime(sb2)
                 if dst_sz == src_sz {
-                    // Sound exact-match skip: either dst was CopyFileA'd from src (exact mtime match)
+                    // Sound exact-match skip: either dst was CopyFileW'd from src (exact mtime match)
                     // OR dst is the exact unmodified output written by the build that populated this manifest!
                     if dst_mt == src_mt {
                         unsafe { k32.close() }
@@ -2105,10 +2141,10 @@ pub fn complete_artifact_cache_hit(probe: ManifestProbe, out_path: String) -> (b
                     }
                 }
             }
-            // Fast CopyFileA when dst doesn't exist or differs in size (preserves src_mt so next warm hit skips copy!)
+            // Fast CopyFileW when dst doesn't exist or differs in size (preserves src_mt so next warm hit skips copy!)
             if r2 == 0 or src_sz > 262144 {
-                let cf = unsafe { k32.symbol(String("CopyFileA")).to_fn<extern "C" fn(*const u8, *const u8, i32) -> i32>() }
-                if r2 == 0 { ensure_parent_dir_for(dst_path.copy()) }
+                let cf = unsafe { k32.symbol(String("CopyFileW")).to_fn<extern "C" fn(*const u8, *const u8, i32) -> i32>() }
+                if r2 == 0 { ensure_parent_dir(dst_path.copy()) }
                 let rc = unsafe { cf(src_z.as_ptr(), dst_z.as_ptr(), 0) }
                 unsafe { k32.close() }
                 if rc != 0 {
@@ -4175,7 +4211,7 @@ pub fn try_cdll_cache_ex(c_sources: List<String>, c_flags: List<String>, extra_f
     let (ok_rb, bytes) = read_file_bytes(cache_p)
     if not ok_rb { return false }
     let dst_dll_path = win_long_path(dst_dll_path_in)
-    ensure_parent_dir_for(dst_dll_path.copy())
+    ensure_parent_dir(dst_dll_path.copy())
     return match write(dst_dll_path, bytes) {
         ok => true,
         err(_) => false,
@@ -4233,7 +4269,7 @@ pub fn try_cdll_cache(c_sources: List<String>, target_tag: String, dst_dll_path_
     let (ok_rb, bytes) = read_file_bytes(cache_p)
     if not ok_rb { return false }
     let dst_dll_path = win_long_path(dst_dll_path_in)
-    ensure_parent_dir_for(dst_dll_path.copy())
+    ensure_parent_dir(dst_dll_path.copy())
     return match write(dst_dll_path, bytes) {
         ok => true,
         err(_) => false,
