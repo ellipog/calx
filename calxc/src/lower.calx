@@ -33916,11 +33916,6 @@ fn lower_expr_call(lo: mut Lowerer, e: Expr) -> i32 {
         let sid = intern_str(mut lo.mod, String("/"))
         return lo_emit(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.ConstStr, IrType.Str, -1, -1, -1, i64(sid), 0, 0.0, __calxc_empty_i32_list())
     }
-    if cname == "sleep" and e.args.len() == 1 and not lo.fn_map.contains("std.thread::sleep") and not lo.fn_map.contains("thread::sleep") {
-        let ns = lower_expr(mut lo, e.args[0])
-        lo_emit_v(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.OsSleep, ns, -1, -1, 0, 0, __calxc_empty_i32_list())
-        return emit_cint(mut lo, IrType.Void, 0)
-    }
     if (cname == "program" or cname == "started_as") and e.args.len() == 0 and not lo.fn_map.contains("std.env::program") and not lo.fn_map.contains("env::program") and not lo.fn_map.contains("std.env::started_as") and not lo.fn_map.contains("{lo.cur_mod}::{cname}") {
         return lo_emit(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.OsCurrentExe, IrType.Str, -1, -1, -1, 0, 0, 0.0, __calxc_empty_i32_list())
     }
@@ -35419,6 +35414,7 @@ fn lower_expr_call(lo: mut Lowerer, e: Expr) -> i32 {
         if cname == "cx_fs_separator" {
             return lo_emit(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.ConstInt, IrType.I64, -1, -1, -1, 92, 0, 0.0, __calxc_empty_i32_list())
         }
+        // Lower the runtime call, leaving functions and local callbacks named sleep alone.
         if cname == "cx_thread_sleep" and eargs.len() >= 1 {
             lo_emit_v(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.OsSleep, eargs[0], -1, -1, 0, 0, __calxc_empty_i32_list())
             return emit_cint(mut lo, IrType.Void, 0)

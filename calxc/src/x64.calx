@@ -24478,7 +24478,7 @@ fn hash_bytes_sample(buf: List<u8>, pos: usize, n: usize) -> i64 {
     return h
 }
 
-fn sleep(_ms: i64) {}
+extern "C" fn cx_thread_sleep(ns: u64)
 
 fn pool_wait_ne(arr: mut List<i64>, idx: usize, old_v: i64) -> i64 {
     var spins: i32 = 0
@@ -24490,7 +24490,7 @@ fn pool_wait_ne(arr: mut List<i64>, idx: usize, old_v: i64) -> i64 {
             spins += 1
             if spins >= 64 {
                 spins = 0
-                sleep(0)
+                cx_thread_sleep(0)
             }
         }
     }
@@ -24506,7 +24506,7 @@ fn pool_wait_ge(arr: mut List<i64>, idx: usize, target: i64) {
             spins += 1
             if spins >= 64 {
                 spins = 0
-                sleep(0)
+                cx_thread_sleep(0)
             }
         }
     }
