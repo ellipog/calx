@@ -127,6 +127,8 @@ The `std` modules, one page each ([modules](reference/modules.md#the-standard-li
 51. [std.http.server](std/http-server.md): a small HTTP/1.1 server for scripts, as Python's `http.server` is, with each request handed to the program in turn, a folder served as `python -m http.server` serves it, and pushes to a browser over WebSockets or a stream of events
 52. [std.yaml](std/yaml.md): YAML read into a tree as PyYAML's `safe_load` reads it, YAML 1.1 and PyYAML's quirks included, with the line and column of any mistake, and written back byte for byte as `safe_dump` writes it, and `@yaml`, which reads a config straight into a struct
 53. [std.log](std/log.md): logging as Python's `logging` module does it, messages at a level written in Python's formats with the time, the level and the logger's name, to standard error or a file, set up once with `config`
+53. [std.metrics](std/metrics.md): writes counters, gauges and histograms in the Prometheus text format
+53. [std.otel](std/otel.md): reads and writes trace IDs and prepares spans for an OTLP/HTTP request
 54. [std.xz](std/xz.md): .xz, .lzma and .lz files decompressed as Python's `lzma.decompress` reads them, every filter and check, and .xz and .lzma files compressed at `xz`'s presets, both on all the processors, whole or a piece at a time
 55. [std.zstd](std/zstd.md): Zstandard files decompressed as Python's `compression.zstd` reads them, with checksums, skippable frames and dictionaries, compressed at `zstd`'s levels, with or without a dictionary, big ones on all the processors, dictionaries trained from samples, and both a piece at a time
 56. [std.font](std/font.md): TrueType and OpenType fonts and collections read as FreeType reads them, glyphs drawn antialiased by the exact area they cover, and text measured and drawn on images, as Pillow's `ImageFont` and `ImageDraw.text` do
@@ -171,8 +173,6 @@ The `std` modules, one page each ([modules](reference/modules.md#the-standard-li
 95. [std.layout](std/layout.md): tables of structs laid out as rows, columns or blocks, with the fields a loop seldom reads kept apart, and cells that keep each thread's writes off the others' cache lines
 96. [std.blocks](std/blocks.md): parallel sums, fills and collected lists whose result never depends on the number of threads, and a grain that keeps small jobs where they're called
 97. [std.observe](std/observe.md): counters for what only a running program can say, its slowest turns, how full its queues got, how evenly threads shared work and how much was copied, as text or JSON
-98. [std.metrics](std/metrics.md) writes counters, gauges and histograms in the Prometheus text format
-99. [std.otel](std/otel.md) reads and writes trace IDs and prepares spans for an OTLP/HTTP request
 
 ### Java compatibility
 
