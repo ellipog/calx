@@ -1,0 +1,267 @@
+// Each wake std.stage hands from one thread to another, in every order their steps can go in. No wait
+// here has a limit, so where a wake is lost the check says that threads wait for something that never
+// comes. A step is a lock taken or given or an event, so what two threads do to the stage's memory with
+// no lock between them isn't seen here; a thread sanitizer sees that.
+
+import std.schedule.{Report, explore}
+import std.stage.{Input, Output, Policy, Sent, Took, stage}
+import std.sync.{Event, FOREVER, Stop}
+import std.thread.{Task}
+
+// Waits for room for one item, for as long as that takes.
+struct Sends {
+    to: Input<i32>
+}
+
+impl Task for Sends {
+    fn run(own self) {
+        _ = unsafe { self.to.send_within(7, FOREVER) }
+    }
+}
+
+// Takes one item, or the end, and says so.
+struct Takes {
+    from: Output<i32>
+    done: Event
+}
+
+impl Task for Takes {
+    fn run(own self) {
+        _ = unsafe { self.from.take() }
+        self.done.set()
+    }
+}
+
+fn sender(to: Input<i32>) -> Thread {
+    return unsafe { Thread.spawn(Sends { to: to.share() }) }
+}
+
+// A stage that's full, with a sender that waits for its one place.
+fn one_place() {
+    let (to, from) = stage<i32>(1, Policy.Refuse)
+    _ = to.send(1)
+    let a = sender(to)
+    _ = unsafe { from.take() }
+    a.join()
+    assert(from.len() == 1)
+}
+
+// Two wait for room, and two places come free at once, for which the event may be set only once.
+fn two_places() {
+    let (to, from) = stage<i32>(2, Policy.Refuse)
+    _ = to.send(1)
+    _ = to.send(2)
+    let a = sender(to)
+    let b = sender(to)
+    _ = unsafe { from.take() }
+    _ = unsafe { from.take() }
+    a.join()
+    b.join()
+    assert(from.len() == 2)
+}
+
+// Two wait for room when the taker goes.
+fn taker_goes() {
+    let (to, from) = stage<i32>(1, Policy.Refuse)
+    _ = to.send(1)
+    let a = sender(to)
+    let b = sender(to)
+    from.close()
+    a.join()
+    b.join()
+    match to.send(3) {
+        Sent.Closed(_) => {},
+        _ => panic("it's gone"),
+    }
+}
+
+// Counts itself as it's dropped, once `after` is set if it has one.
+@handle
+struct Counted {
+    n: *u32
+    after: Event? = none
+}
+
+impl Counted {
+    fn drop(mut self) {
+        unsafe {
+            if let e = self.after {
+                _ = e.wait()
+            }
+            _ = self.n.atomic_fetch_add_acq_rel(1)
+        }
+    }
+}
+
+unsafe impl Send for Counted {}
+
+// Sends `item`, waiting for room, and says when it's over. What wasn't kept counts for nothing.
+struct SendsCounted {
+    to: Input<Counted>
+    item: Counted
+    kept: *u32
+    over: Event
+}
+
+unsafe impl Send for SendsCounted {}
+
+impl Task for SendsCounted {
+    fn run(own self) {
+        unsafe {
+            match self.to.send_within(self.item, FOREVER) {
+                Kept => _ = self.kept.atomic_fetch_add_acq_rel(1),
+                Closed(c) => {
+                    let back = c
+                    _ = back.n.atomic_fetch_sub_acq_rel(1)
+                },
+                _ => panic("it waits for room"),
+            }
+        }
+        self.over.set()
+    }
+}
+
+// The taker goes as an item comes. Once both are done, every item that was kept has been dropped, though
+// `to` is still there, whose end would drop what's left: none comes in after the taker has emptied it.
+fn taker_goes_as_one_comes() {
+    var dropped = 0u32
+    var kept = 0u32
+    let (to, from) = stage<Counted>(1, Policy.Refuse)
+    unsafe {
+        let n = addr_of(mut dropped)
+        let a = Thread.spawn(SendsCounted { to: to.share(), item: Counted { n: n }, kept: addr_of(mut kept), over: Event.manual() })
+        from.close()
+        a.join()
+        assert(n.atomic_load_acquire() == addr_of(mut kept).atomic_load_acquire())
+    }
+    to.close()
+}
+
+// What's inside as the taker goes waits, as it's dropped, for a sender that waits for room.
+fn a_drop_waits_for_a_sender() {
+    var dropped = 0u32
+    var kept = 0u32
+    let (to, from) = stage<Counted>(1, Policy.Refuse)
+    let over = Event.manual()
+    unsafe {
+        let n = addr_of(mut dropped)
+        _ = to.send(Counted { n: n, after: some(over.share()) })
+        let a = Thread.spawn(SendsCounted { to: to.share(), item: Counted { n: n }, kept: addr_of(mut kept), over: over })
+        from.close()
+        a.join()
+        assert(n.atomic_load_acquire() == 1)
+    }
+}
+
+// One of two is told to end as the one place comes free, which is then the other's.
+fn one_gives_up() {
+    let (to, from) = stage<i32>(1, Policy.Refuse)
+    let stop = Stop.new()
+    _ = to.send(1)
+    var ends = to.share()
+    ends.stop_with(stop.share())
+    let a = unsafe { Thread.spawn(Sends { to: ends }) }
+    let b = sender(to)
+    stop.cancel()
+    _ = unsafe { from.take() }
+    a.join()
+    // One item or none, by whether the first had the place before it was told.
+    _ = unsafe { from.take() }
+    b.join()
+}
+
+// The taker makes room by dropping what's old, and takes nothing.
+fn catches_up() {
+    let (to, from) = stage<i32>(2, Policy.KeepGroups)
+    _ = to.send(1, starts: true)
+    _ = to.send(2, starts: true)
+    let a = sender(to)
+    var gone: List<i32> = []
+    assert(from.catch_up(mut gone) == 1)
+    a.join()
+    assert(from.len() == 2)
+}
+
+// The taker sleeps when an item comes. The sender stays until it has it, since the end of the last one
+// wakes it too.
+fn item_comes(urgent: bool) {
+    let (to, from) = stage<i32>(1, Policy.Refuse, urgent: 1)
+    let done = Event.manual()
+    let t = unsafe { Thread.spawn(Takes { from: from, done: done.share() }) }
+    match if urgent { to.send_urgent(1) } else { to.send(1) } {
+        Sent.Kept => {},
+        _ => panic("there's room"),
+    }
+    _ = unsafe { done.wait() }
+    t.join()
+    assert(to.counts().taken == 1)
+}
+
+// The taker sleeps when the last of two senders goes.
+fn senders_go() {
+    let (to, from) = stage<i32>(1, Policy.Refuse)
+    let other = to.share()
+    let t = unsafe { Thread.spawn(Takes { from: from, done: Event.manual() }) }
+    to.close()
+    other.close()
+    t.join()
+}
+
+// Takes until the end, which comes after both items.
+struct TakesAll {
+    from: Output<i32>
+}
+
+impl Task for TakesAll {
+    fn run(own self) {
+        var got = 0
+        loop {
+            match unsafe { self.from.take() } {
+                Took.Item(_, _) => got += 1,
+                _ => break,
+            }
+        }
+        assert(got == 2, "{got} of 2 came")
+    }
+}
+
+// What's sent before the last sender goes, or before the taker is told to finish, is taken.
+fn last_words(by_stop: bool) {
+    let (to, from) = stage<i32>(2, Policy.Refuse, urgent: 1)
+    let stop = Stop.new()
+    var end = from
+    end.stop_with(stop.share())
+    let t = unsafe { Thread.spawn(TakesAll { from: end }) }
+    _ = to.send(1)
+    _ = to.send_urgent(2)
+    if by_stop {
+        stop.finish()
+    } else {
+        to.close()
+    }
+    t.join()
+}
+
+fn say(name: str, r: Report) {
+    let how = match r.outcome {
+        Failed { why, .. } => "Failed: {why}",
+        Verified => "no order fails",
+        _ => "{r.outcome}",
+    }
+    println("{name}: {how}")
+}
+
+fn main() {
+    say("one place", explore(|| one_place()))                     // out: one place: no order fails
+    say("two places", explore(|| two_places()))    // out: two places: no order fails
+    say("the taker goes", explore(|| taker_goes()))    // out: the taker goes: no order fails
+    say("the taker goes as one comes", explore(|| taker_goes_as_one_comes()))    // out: the taker goes as one comes: no order fails
+    say("a drop waits for a sender", explore(|| a_drop_waits_for_a_sender()))    // out: a drop waits for a sender: no order fails
+    say("one gives up", explore(|| one_gives_up()))    // out: one gives up: no order fails
+    say("catching up", explore(|| catches_up()))                 // out: catching up: no order fails
+    say("an item comes", explore(|| item_comes(false)))          // out: an item comes: no order fails
+    say("an urgent item comes", explore(|| item_comes(true)))    // out: an urgent item comes: no order fails
+    say("the senders go", explore(|| senders_go()))              // out: the senders go: no order fails
+    say("sent, then closed", explore(|| last_words(false)))      // out: sent, then closed: no order fails
+    say("sent, then told", explore(|| last_words(true)))         // out: sent, then told: no order fails
+}

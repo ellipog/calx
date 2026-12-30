@@ -1,0 +1,41 @@
+// A row past the end of a table panics where it's asked for, in blocks too, whose last one has lanes
+// past the end. Room for more rows than there can be is refused before that, and what a table is made
+// of doesn't get in the way of the program's own names.
+import std.layout.{Layout, table}
+import std.panic.{isolate_unsafe}
+
+@table(Layout.Blocks)
+struct Dot {
+    x: f32
+}
+
+fn no_row() -> str {
+    return "the program's own"
+}
+
+fn too_many() {
+    var t = DotTable.new()
+    t.push(Dot { x: 1.5 })
+    t.reserve(~0usize)
+}
+
+fn main() {
+    println(no_row())    // out: the program's own
+    match unsafe { isolate_unsafe(|| too_many()) } {
+        ok => println("there was room"),
+        err(_) => println("no room"),    // out: no room
+    }
+    var t = DotTable.new()
+    t.push(Dot { x: 1.5 })
+    // Seven more fit in the block there is, and an eighth needs another.
+    t.reserve(7)
+    let had = t.blocks.capacity()
+    for _ in 0..7 {
+        t.push(Dot { x: 1.5 })
+    }
+    println("{t.blocks.len()} {t.blocks.capacity() == had}")    // out: 1 true
+    t.clear()
+    t.push(Dot { x: 1.5 })
+    println("{t.blocks[0].x[7]} {t.x_at(0)}")    // out: 1.5 1.5
+    println("{t.x_at(1)}")    // panic: row 1 isn't in the table, which has 1
+}

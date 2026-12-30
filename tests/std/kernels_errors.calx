@@ -1,0 +1,10 @@
+// A list can't be written and read by one call: `mix_within_i16` is the one for a stretch of a list
+// added to another of its own.
+import std.kernels
+
+fn main() {
+    var xs: List<i16> = [1, 2, 3]
+    kernels.mix_i16(mut xs, xs)    // error: `xs` is passed as `mut`
+    kernels.interleave2(mut xs, xs, [1i16])    // error: `xs` is passed as `mut`
+    kernels.mix_within_i16(mut xs, 1, 0, 2)
+}

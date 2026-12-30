@@ -157,10 +157,16 @@ On pointers to integer types (`i8`..`i64`, `u8`..`u64`, `isize`, `usize`), raw a
 
 | Method | Does |
 | --- | --- |
-| `p.atomic_load_relaxed()` / `atomic_load_acquire()` | Atomic load of `*p` with relaxed or acquire ordering |
-| `p.atomic_store_relaxed(v)` / `atomic_store_release(v)` | Atomic store of `v` to `*p` (`*T`) with relaxed or release ordering |
+| `p.atomic_load_relaxed()` / `atomic_load_acquire()` / `atomic_load_seq_cst()` | Atomic load of `*p` with relaxed, acquire or sequentially consistent ordering |
+| `p.atomic_store_relaxed(v)` / `atomic_store_release(v)` / `atomic_store_seq_cst(v)` | Atomic store of `v` to `*p` (`*T`) with relaxed, release or sequentially consistent ordering |
+| `p.atomic_exchange_acq_rel(v)` | Atomic store of `v` to `*p` (`*T`), returning the previous value |
 | `p.atomic_cas_acq_rel(expected, desired) -> bool` | Strong compare-and-swap on `*p` (`*T`), returning whether the exchange succeeded |
+| `p.atomic_cas_seen_acq_rel(expected, desired)` | The same, returning the value found, which is `expected` when it succeeded. A loop that tries again needs no load of its own. One that fails is an acquire load |
 | `p.atomic_fetch_add_relaxed(v)` / `atomic_fetch_add_acq_rel(v)` | Atomic fetch-add on `*p` (`*T`), returning the previous value |
+| `p.atomic_fetch_sub_relaxed(v)` / `atomic_fetch_sub_acq_rel(v)` | Atomic fetch-subtract, returning the previous value. Like `fetch_add`, it wraps |
+| `p.atomic_fetch_or_acq_rel(v)` / `atomic_fetch_and_acq_rel(v)` | Atomic OR and AND of `*p` with `v`, returning the previous value |
+
+A place can be read as another type than it was written as, through two pointers that `cast` gives: what's read is the bytes written last, in a release build too, where C on its own leaves it undefined. The address has to be aligned for the type.
 
 `read` and `write` copy whole values, so they need `Copy` types: copying a value that owns memory would leave two owners of it.
 
@@ -189,7 +195,7 @@ Pointers come from the values they point into:
 | `xs.as_mut_ptr()` | A `*T` to a list's first element. Needs a variable declared with `var`, or a `mut` parameter |
 | `s.as_ptr()` | A `*const u8` to a `String`'s or `str`'s first byte |
 
-A list or string that owns no memory, such as an empty one, gives a null pointer. A pointer into a list is good until the list grows, shrinks or is freed; nothing checks that inside `unsafe`.
+A list or string that owns no memory, such as a new one, gives a null pointer. An empty one can still have memory, as after `clear`, and an empty part of a text can point into the text, so ask for the length to know whether there's anything to read. It's aligned for the type of the elements, and may not be for a larger one. Don't write through what `as_ptr` gives: the elements of a list literal that nothing changes can be in memory that's only for reading. A pointer into a list is good until the list grows, shrinks or is freed; nothing checks that inside `unsafe`.
 
 ```calx
 fn main() {
@@ -225,6 +231,7 @@ fn main() {
 - The place is a variable, `self`, or a field of one, a tuple's field, an element of a list, an array or a deque, or a box's or a `Shared`'s value, at any depth. Anything else is a value of its own, which has no place to point at until it's in a variable.
 - The address is good only while the place isn't moved or dropped: until its variable ends, gets another value or is moved away, or until the list, deque or box holding it grows, shrinks or is freed. Nothing checks that inside `unsafe`.
 - The compiler takes a `mut` view to be the only way to its value while the function holding it runs (D48), and tells C so. A pointer taken through that view, in that function or one it passed the view to, is a way through it. One taken anywhere else, such as one kept in a struct's field from before, isn't: while a function holding a view of the place, or of what holds it, is still running, don't read or change the place through it. A pointer kept for later should point into a box's value or a list's elements, which a view of what holds the box or the list doesn't cover, though a view of that value or element does.
+- A function that only looks at a list or text, as `f` does in `f(xs)`, `f(xs[a..b])` and `f(s.to_bytes())`, may be given the elements where they are. While it runs, don't change them through a pointer. The part in `f(xs[a..b])` is a copy when the function with that call makes a pointer with `as_mut_ptr`, `addr_of(mut ...)` or `to_ptr`, but the compiler doesn't see one made elsewhere.
 - `addr_of` isn't reserved: a function of the program's own named `addr_of` comes first.
 
 ```calx
@@ -665,6 +672,8 @@ fn main() {
 }
 ```
 
+A generic struct says it for every type it takes, and only when those are `Send` too: `unsafe impl<T: Send> Send for Ring<T> {}`. So a `Ring<i32>` can go to another thread, and a `Ring` of something that can't, can't either. The `impl` gives each type parameter the bound `Send` and the bounds the struct itself has, and no others, and can't be for one set of types, such as `Ring<i32>`.
+
 A callback that C calls without a pointer of the caller's, as a C library's callback without user data, finds what it keeps between calls in std.memory's [`Global`](../std/memory.md#global): one value of a type for the whole process, which a call takes and puts back, and which a call on another thread waits for meanwhile (CLX-738).
 
 ## Owning what C gave
@@ -705,6 +714,29 @@ fn main() {
 - Only a `@handle` struct has one, since a value that could be copied would be dropped once for each copy. It's never called by hand: to end a value early, pass it to a function that takes it with `own`.
 - A value moved away isn't dropped where it was, and one whose fields are all zero, such as one that never got a handle, isn't dropped at all.
 - A pattern can't take a struct with a `drop` apart, since `drop` runs on the whole value. Read its fields instead.
+- A generic struct's is in an `impl` for every type it takes, with the bounds the struct has and no others, since every value is dropped the same way. Each set of types gets its own copy of the function, made when a value of those types is, though nothing calls it by name. A `drop` can make handles of other types, but not of a bigger type of its own struct each time, which would never end.
+
+```calx
+@handle
+struct Lease<T: Display> {
+    id: i32
+    of: T
+}
+
+impl<T: Display> Lease<T> {
+    fn drop(mut self) {
+        println("lease {self.id} of {self.of} is over")
+    }
+}
+
+fn main() {
+    let a = Lease { id: 1, of: "a room" }
+    let b = Lease { id: 2, of: 12.5 }
+    println("{a.id + b.id}")    // out: 3
+}
+// out: lease 2 of 12.5 is over
+// out: lease 1 of a room is over
+```
 
 ## In C
 

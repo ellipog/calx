@@ -1202,8 +1202,9 @@ IncrPlan plan_incremental(const IncrManifest& manifest, bool check_only,
             }
         } else if (new_local != mod.local_decl_hash) {
             any_decl_changed = true;
-        } else if (!mod.fn_entries.empty() && skipped.size() == mod.fn_entries.size()) {
-            // Tier 2: pure body edit inside a large module (> 256 KB).
+        } else if (text.size() > kLargeModuleBytes && !mod.fn_entries.empty() && skipped.size() == mod.fn_entries.size()) {
+            // Tier 2: pure body edit inside a module that was large and still is. One that no longer
+            // is gets made whole, as the ownership pass looks further in it (`Rooms`).
             const SourceFile& sf = tmp_src.file(fid);
             bool names_match = true;
             std::vector<IncrFnEntry> updated = mod.fn_entries;
@@ -1700,9 +1701,9 @@ bool update_incr_manifest(
             }
             const SourceFile& sf = sources.file(mod->file);
             bool is_std = !mod->name.parts.empty() && names.text(mod->name.parts[0]) == "std";
-        if (!is_std && sf.text.size() > kLargeModuleBytes) {
+            im.fn_entries.clear();  // also of a module that's no longer large, whose functions these were
+            if (!is_std && sf.text.size() > kLargeModuleBytes) {
                 std::vector<SkippedBody> skipped = collect_non_generic_bodies(mod);
-                im.fn_entries.clear();
                 im.fn_entries.reserve(skipped.size());
                 for (const SkippedBody& b : skipped) {
                     IncrFnEntry fe;

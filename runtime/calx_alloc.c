@@ -107,6 +107,14 @@ static inline cx_usize large_size(unsigned c) {
 #else
 #include <sys/mman.h>
 #endif
+#define CX_PROBE_ALLOCATOR
+#include "calx_probe.h"
+#ifdef CX_PROBE
+/* An allocation of the program's, which this file's own functions don't count. */
+#define CX_PROBE_ALLOC(n) ((void)(cx_probe_counts[CX_PROBE_ALLOCATIONS]++, cx_probe_counts[CX_PROBE_BYTES] += (n)))
+#else
+#define CX_PROBE_ALLOC(n) ((void)0)
+#endif
 
 /* Panics a plugin's heap gives, in calx_rt.c: full at its limit of `limit` bytes. */
 CX_COLD void cx_panic_plugin_full(cx_usize limit);
@@ -530,6 +538,7 @@ static void* ph_cur_alloc(cx_usize n);
  * can't give, for the library to panic over. The heap is asked straight: clang takes cx_alloc's
  * promise never to give null, so a null must not come through it. */
 void* cx_ph_lend(cx_usize n) {
+    CX_PROBE_ALLOC(n);
     ph_trying = 1;
     void* p = cx_ph_cur ? ph_cur_alloc(n) : cx_alloc(n);
     ph_trying = 0;
@@ -538,6 +547,7 @@ void* cx_ph_lend(cx_usize n) {
 
 void* cx_ph_relend(void* p, cx_usize old, cx_usize n, cx_usize keep) {
     if (!p) return cx_ph_lend(n);
+    CX_PROBE_ALLOC(n);
     ph_trying = 1;
     void* q = cx_realloc_keep(p, old, n, keep);
     ph_trying = 0;
@@ -1805,12 +1815,12 @@ static cx_u32 sweep_goes_on(unsigned c) {
  * thread is taking one, or trims the class: that one looks at `trim_again` once it's done. Returns
  * how much it did, out of SWEEP_BLOCKS, which it is too where another thread is taking one. */
 static cx_u32 sweep_step(unsigned c, int pressed) {
-    if (!arena || __atomic_exchange_n(&sweep_busy, 1, __ATOMIC_SEQ_CST)) return SWEEP_BLOCKS;
+    if (!arena || CX_PROBED(LOCKS, __atomic_exchange_n(&sweep_busy, 1, __ATOMIC_SEQ_CST))) return SWEEP_BLOCKS;
     cx_u32 did = 0;
     unsigned under_way = __atomic_load_n(&sweep.cls, __ATOMIC_SEQ_CST);
     if (under_way) c = under_way - 1;
     __atomic_store_n(&trim_again[c], 1, __ATOMIC_SEQ_CST);
-    if (__atomic_exchange_n(&trimming_class[c], 1, __ATOMIC_SEQ_CST)) {
+    if (CX_PROBED(LOCKS, __atomic_exchange_n(&trimming_class[c], 1, __ATOMIC_SEQ_CST))) {
         __atomic_store_n(&sweep_due[c], 0, __ATOMIC_SEQ_CST);
     } else {
         CX_CRIT_ENTER();
@@ -1832,7 +1842,7 @@ static cx_u32 sweep_step(unsigned c, int pressed) {
 /* A thread has run out of blocks of class `c`, and the lists have none: where a sweep has some, it
  * ends, and gives them back. Returns whether it did. */
 static __attribute__((noinline, cold)) int sweep_lets_go(unsigned c) {
-    if (__atomic_exchange_n(&trimming_class[c], 1, __ATOMIC_SEQ_CST)) return 0;
+    if (CX_PROBED(LOCKS, __atomic_exchange_n(&trimming_class[c], 1, __ATOMIC_SEQ_CST))) return 0;
     CX_CRIT_ENTER();
     int has = __atomic_load_n(&sweep.cls, __ATOMIC_SEQ_CST) == c + 1 && sweep.held;
     if (has) sweep_end(c);
@@ -1849,7 +1859,7 @@ static __attribute__((noinline, cold)) int sweep_lets_go(unsigned c) {
  * can't be caught, as the class would stay held (CLX-535). */
 static cx_usize trim_class(unsigned c) {
     if (!arena) return 0;
-    while (__atomic_exchange_n(&trimming_class[c], 1, __ATOMIC_SEQ_CST)) {
+    while (CX_PROBED(LOCKS, __atomic_exchange_n(&trimming_class[c], 1, __ATOMIC_SEQ_CST))) {
 #ifdef _WIN32
         SwitchToThread();
 #else
@@ -1865,7 +1875,7 @@ static cx_usize trim_class(unsigned c) {
         __atomic_store_n(&trimming_class[c], 0, __ATOMIC_SEQ_CST);
         CX_CRIT_LEAVE();
         if (pass == TRIM_PASSES || !__atomic_load_n(&trim_again[c], __ATOMIC_SEQ_CST)) return bytes;
-        if (__atomic_exchange_n(&trimming_class[c], 1, __ATOMIC_SEQ_CST)) return bytes;
+        if (CX_PROBED(LOCKS, __atomic_exchange_n(&trimming_class[c], 1, __ATOMIC_SEQ_CST))) return bytes;
         CX_CRIT_ENTER();
     }
 }
@@ -1902,7 +1912,7 @@ static void new_page(heap* h, unsigned c) {
     cx_u32 taken = __atomic_add_fetch(&taken_since_trim, 1, __ATOMIC_RELAXED);
     if (taken >= TRIM_EVERY) {
         __atomic_store_n(&taken_since_trim, 0, __ATOMIC_RELAXED);
-        if (!__atomic_exchange_n(&trimming_now, 1, __ATOMIC_ACQ_REL)) {
+        if (!CX_PROBED(LOCKS, __atomic_exchange_n(&trimming_now, 1, __ATOMIC_ACQ_REL))) {
             trim_some();
             purge_now();
             __atomic_store_n(&trimming_now, 0, __ATOMIC_RELEASE);
@@ -2662,7 +2672,7 @@ int cx_alloc_report(void) { return 0; }
  * for. Returns whether there's more for it to do: another idle thread that has them does the rest. */
 int cx_alloc_idle_step(void) {
     static int idle_sweeps;
-    if (__atomic_exchange_n(&idle_sweeps, 1, __ATOMIC_SEQ_CST)) return 0;
+    if (CX_PROBED(LOCKS, __atomic_exchange_n(&idle_sweeps, 1, __ATOMIC_SEQ_CST))) return 0;
     unsigned c = 0;
     for (cx_u32 did = 0; did < SWEEP_BLOCKS; did += sweep_step(c, 0)) {
         if (__atomic_load_n(&sweep.cls, __ATOMIC_SEQ_CST)) continue;
@@ -2740,4 +2750,28 @@ cx_usize cx_alloc_trim_test(int what, cx_usize n) {
     }
 }
 
+#endif
+
+#ifdef CX_PROBE
+#undef cx_alloc
+#undef cx_realloc
+#undef cx_realloc_keep
+#undef cx_free
+
+void* cx_alloc(cx_usize n) {
+    CX_PROBE_ALLOC(n);
+    return probed_alloc(n);
+}
+void* cx_realloc(void* p, cx_usize old, cx_usize n) {
+    CX_PROBE_ALLOC(n);
+    return probed_realloc(p, old, n);
+}
+void* cx_realloc_keep(void* p, cx_usize old, cx_usize n, cx_usize keep) {
+    CX_PROBE_ALLOC(n);
+    return probed_realloc_keep(p, old, n, keep);
+}
+void cx_free(void* p, cx_usize n) {
+    if (p) cx_probe_counts[CX_PROBE_FREES]++;
+    probed_free(p, n);
+}
 #endif

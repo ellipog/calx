@@ -1,4 +1,4 @@
-// What a generic struct's `drop` can't be.
+// What a generic struct's `drop` and its `unsafe impl Send` can't be.
 
 @handle
 struct Only<T> {
@@ -75,7 +75,51 @@ impl<T> Plain<T> {
     }
 }
 
+struct Ring<T> {
+    at: *T
+}
+
+unsafe impl<T> Send for Ring<T> {}            // error: so `T` has to be `Send` too: `unsafe impl<T: Send> Send for Ring<T> {}`
+
+struct Row<T> {
+    at: *T
+}
+
+unsafe impl Send for Row<i32> {}              // error: `unsafe impl Send` for a generic struct is for every type it takes: `unsafe impl<T: Send> Send for Row<T> {}`
+
+struct Wide<T> {
+    at: *T
+}
+
+unsafe impl<T: Send + Display> Send for Wide<T> {}    // error: asks only that `T` is `Send`
+
+struct Full {
+    at: *u8
+}
+
+unsafe impl Send for Full {                   // error: `unsafe impl Send for S {}` is empty: `Send` has no functions
+    fn no() {}
+}
+
+unsafe impl<T: Send> Send for List<T> {}      // error: `unsafe impl Send` is for a struct, in its own module
+
+unsafe impl<T: Send> Send for Full {}         // error: generic parameter `T` must appear in the impl's type
+
+struct Good<T> {
+    at: *T
+}
+
+unsafe impl<T: Send> Send for Good<T> {}
+
+unsafe impl<T: Send> Send for Good<T> {}      // error: `Good` is already vouched for as `Send`
+
+fn wants<T: Send>(_t: T) {}
+
 fn main() {
+    var ints: List<i32> = []
+    wants(unsafe { Good<i32> { at: ints.as_mut_ptr() } })
+    var rows: List<Row<i32>> = []
+    wants(unsafe { Good<Row<i32>> { at: rows.as_mut_ptr() } })    // error: `Good<Row<i32>>` isn't `Send`
     var t = Twice { value: 1 }
     t.drop()                                  // error: `drop` runs by itself
     let Twice { value } = Twice { value: 2 }  // error: has a `drop`, which runs on the whole value

@@ -26,7 +26,9 @@
 #else
 #include <pthread.h>
 #include <time.h>
+#include <unistd.h>
 #endif
+#include "calx_probe.h"
 
 int cx_in_parallel(void);
 CX_COLD void cx_panic_text(const char* at, const char* message);
@@ -45,6 +47,17 @@ cx_u32 cx_staticlib_run_now(void);
 void cx_staticlib_thread(void (*run)(void*), void* task, cx_u32 run_of);
 int cx_staticlib_told(void);
 extern void (*cx_staticlib_wake)(void);
+#endif
+#ifdef CX_DEBUG
+/* In calx_rt.c: a check of the order `Global`s are taken in, which a program may ask for. */
+extern void (*cx_global_order)(const void* cell, const char* name, const char* at, int step);
+static void g_order(const cx_global* g, const char* at, int step);
+#define G_ORDER(g, at, step) \
+    do { \
+        if (!SCHED_MINE()) g_order(g, at, step); \
+    } while (0)
+#else
+#define G_ORDER(g, at, step) ((void)0)
 #endif
 
 /* How many messages a queue has room for at first. */
@@ -358,7 +371,16 @@ static void waiters_take(void) { AcquireSRWLockExclusive(&waiters_lock); }
 static void waiters_give(void) { ReleaseSRWLockExclusive(&waiters_lock); }
 #else
 static pthread_mutex_t waiters_lock = PTHREAD_MUTEX_INITIALIZER;
-static void waiters_take(void) { pthread_mutex_lock(&waiters_lock); }
+/* The process the waiters are in, or 0 before the first. In one a host forked, the threads that waited
+ * aren't there, and new threads get their stacks, which the list is on. */
+static pid_t waiters_pid;
+static void waiters_take(void) {
+    pthread_mutex_lock(&waiters_lock);
+    pid_t me = getpid();
+    if (waiters_pid == me) return;
+    waiters = 0;
+    waiters_pid = me;
+}
 static void waiters_give(void) { pthread_mutex_unlock(&waiters_lock); }
 #endif
 
@@ -560,6 +582,13 @@ static void g_wait(cx_global* g) { pthread_cond_wait(&g->back, &g->lock); }
 static void g_wake(cx_global* g) { pthread_cond_broadcast(&g->back); }
 #endif
 
+#ifdef CX_DEBUG
+static void g_order(const cx_global* g, const char* at, int step) {
+    void (*order)(const void*, const char*, const char*, int) = __atomic_load_n(&cx_global_order, __ATOMIC_ACQUIRE);
+    if (order) order(g, g->key, at, step);
+}
+#endif
+
 /* In calx_rt.c, which calls it as the program, a test or a static library's run ends. */
 extern void (*cx_globals_end)(void);
 
@@ -590,6 +619,7 @@ static int globals_drop(const void* binary) {
         }
         g->state = G_EMPTY;
         g->lent_to = 0;
+        G_ORDER(g, "", 2);
         if (g->waiting) g_wake(g);
         g_unlock(g);
         if (dead) {
@@ -746,6 +776,7 @@ cx_global* cx_global_cell(const void* binary, const char* key, cx_usize size, vo
 cx_bool cx_global_take(cx_global* g, void* out, const char* at) {
     g_check(at);
     SCHED(g = sched_global(g); if (sched_mine()) (void)sched_step(ST_TAKE, g->id, g, 0, at);)
+    G_ORDER(g, at, 0);
     g_lock(g);
     for (;;) {
         /* A static library that has stopped gives none, and puts back nothing. */
@@ -754,6 +785,7 @@ cx_bool cx_global_take(cx_global* g, void* out, const char* at) {
             memcpy(out, g->value, g->size);
             g->state = G_LENT;
             g->lent_to = &g_me;
+            G_ORDER(g, at, 1);
             g_unlock(g);
             SCHED(sched_got(1);)
             return 1;
@@ -771,6 +803,7 @@ cx_bool cx_global_put(cx_global* g, void* value, void* old, const char* at) {
     g_check(at);
     SCHED(g = sched_global(g); if (sched_mine()) (void)sched_step(ST_PUT, g->id, g, 0, at);)
     g_lock(g);
+    G_ORDER(g, at, 2);
     /* Under the cell's lock, so the value either goes in before the library's end empties the
      * cell, or is the caller's to drop. */
     if (G_TOLD()) {

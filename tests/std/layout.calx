@@ -1,0 +1,206 @@
+// std.layout's `@table` writes the same table whichever layout it's asked for: whole rows, a list
+// for each field, or blocks, with the fields marked `@rare` kept apart. Each is taken through
+// random pushes, changes and removals beside a plain list of rows, and must hold the same rows
+// after each, for every length round a block's end. `@checked` writes that comparison once for all of them.
+// file: main.calx
+import gen.{checked}
+import std.layout.{Layout, Padded, table}
+
+@table(Layout.Rows)
+@checked
+struct InRows {
+    x: f32
+    v: f32
+    hits: u16
+    cell: [i32; 2]
+}
+
+@table
+@checked
+struct InColumns {
+    x: f32
+    v: f32
+    hits: u16
+    cell: [i32; 2]
+}
+
+@table(Layout.Blocks)
+@checked
+struct InBlocks {
+    x: f32
+    v: f32
+    hits: u16
+    cell: [i32; 2]
+}
+
+@table(Layout.Rows)
+@checked
+struct RowsApart {
+    x: f32
+    v: f32
+    @rare
+    hits: u16
+    @rare
+    cell: [i32; 2]
+}
+
+@table(Layout.Columns)
+@checked
+struct ColumnsApart {
+    x: f32
+    @rare
+    v: f32
+    hits: u16
+    @rare
+    cell: [i32; 2]
+}
+
+@table(Layout.Blocks, lanes: 3)
+@checked
+struct BlocksApart {
+    @rare
+    x: f32
+    v: f32
+    hits: u16
+    @rare
+    cell: [i32; 2]
+}
+
+// The cache lines of `size` bytes that `n` bytes from `at` are on: the first and the last.
+fn lines(at: usize, n: usize, size: usize) -> (usize, usize) {
+    return (at / size, (at + n - 1) / size)
+}
+
+// Whether two values next to each other in a list are ever on one line of `size` bytes.
+fn padded_share(size: usize) -> bool {
+    var cells = List<Padded<i64>>()
+    for i in 0i64..40 {
+        cells.push(Padded.new(i))
+    }
+    var shares = false
+    for i in 1usize..cells.len() {
+        unsafe {
+            let (_, last) = lines(addr_of(cells[i - 1].value).addr(), 8, size)
+            let (first, _) = lines(addr_of(cells[i].value).addr(), 8, size)
+            shares = shares or first <= last
+        }
+    }
+    return shares
+}
+
+fn plain_share(size: usize) -> bool {
+    let cells: List<i64> = [0; 40]
+    unsafe {
+        let (_, last) = lines(addr_of(cells[0]).addr(), 8, size)
+        let (first, _) = lines(addr_of(cells[39]).addr(), 8, size)
+        return first < last + 39
+    }
+}
+
+fn main() {
+    // Room for 161 rows is 21 blocks of 8, the last with one row in it.
+    var roomy = InBlocksTable.new()
+    roomy.reserve(161)
+    let room = roomy.blocks.capacity()
+    for i in 0..161 {
+        roomy.push(InBlocks { x: 0.5, v: 1.0, hits: u16.wrap(i), cell: [i, 0] })
+    }
+    println("{room >= 21} {roomy.blocks.capacity() == room} {roomy.blocks.len()}")    // out: true true 21
+    println("{check_inrows(1)} {check_incolumns(2)} {check_inblocks(3)}")    // out: 400 400 400
+    println("{check_rowsapart(4)} {check_columnsapart(5)} {check_blocksapart(6)}")    // out: 400 400 400
+
+    // The columns are lists, which a loop or a kernel takes, each beside the others.
+    var t = InColumnsTable.from_rows([InColumns { x: 1.0, v: 0.5, hits: 0, cell: [0, 0] }, InColumns { x: 2.0, v: -0.5, hits: 0, cell: [0, 0] }])
+    for (x, v) in t.x.zip(t.v) {
+        assert(x > v)
+    }
+    for i in 0usize..t.x.len() {
+        t.x[i] += t.v[i]
+    }
+    println("{t.x} {t.get(1)}")    // out: [1.5, 1.5] InColumns { x: 1.5, v: -0.5, hits: 0, cell: [0, 0] }
+    // Blocks are too, and the lanes past the last row hold values, so a loop needn't stop at it.
+    var b = InBlocksTable.new()
+    b.push(InBlocks { x: 3.0, v: 1.0, hits: 1, cell: [0, 0] })
+    for block in mut b.blocks {
+        for k in 0usize..8 {
+            block.x[k] += block.v[k]
+        }
+    }
+    println("{b.x_at(0)} {b.blocks.len()} {b.blocks[0].x}")    // out: 4.0 1 [4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0]
+    // With the rare fields apart, the rows a loop goes over are nearer each other.
+    var whole = InRowsTable.new()
+    var apart = RowsApartTable.new()
+    for i in 0..2 {
+        whole.push(InRows { x: 1.0, v: 1.0, hits: 1, cell: [i, i] })
+        apart.push(RowsApart { x: 1.0, v: 1.0, hits: 1, cell: [i, i] })
+    }
+    unsafe {
+        let step = addr_of(whole.rows[1].x).addr() - addr_of(whole.rows[0].x).addr()
+        println("{step} {addr_of(apart.rows[1].x).addr() - addr_of(apart.rows[0].x).addr()}")    // out: 20 8
+    }
+    println("{padded_share(64)} {padded_share(128)} {plain_share(64)}")    // out: false false true
+}
+
+// file: gen.calx
+import std.meta.{Generated, StructDecl}
+
+/// `check_NAME(seed)`: 400 random steps of the struct's table beside a list of rows. It gives how
+/// many were right.
+@attribute
+pub fn checked(decl: StructDecl) -> Generated {
+    var g = Generated.new()
+    g.add("import std.random.\{Random\}")
+    g.add(#"
+        fn check_#{decl.name.to_lower_root()}(seed: u64) -> i32 {
+            var r = Random.new(seed)
+            var t = #{decl.name}Table.new()
+            var rows = List<#{decl.name}>()
+            var right = 0
+            for step in 0..400 {
+                let row = #{decl.name} {
+                    x: f32.nearest(r.range(-100, 100)),
+                    v: f32.nearest(step),
+                    hits: u16.wrap(r.next_u32()),
+                    cell: [i32.wrap(r.next_u32()), step],
+                }
+                let what = r.below(10)
+                if rows.is_empty() or what < 5 {
+                    t.push(row)
+                    rows.push(row)
+                } else if what < 7 {
+                    let i = r.index(rows.len())
+                    let was = rows.swap_remove(i)
+                    if t.swap_remove(i) != was {
+                        continue
+                    }
+                } else if what == 7 {
+                    let i = r.index(rows.len())
+                    t.set(i, row)
+                    rows[i] = row
+                } else if what == 8 {
+                    let i = r.index(rows.len())
+                    t.set_x_at(i, row.x)
+                    t.set_cell_at(i, row.cell)
+                    rows[i].x = row.x
+                    rows[i].cell = row.cell
+                } else if r.chance(0.2) {
+                    t.clear()
+                    rows.clear()
+                    t.reserve(5)
+                } else {
+                    t = #{decl.name}Table.from_rows(rows)
+                }
+                var same = t.len() == rows.len() and t.is_empty() == rows.is_empty() and t.to_rows() == rows
+                for i in 0usize..rows.len() {
+                    same = same and t.get(i) == rows[i] and t.x_at(i) == rows[i].x and t.v_at(i) == rows[i].v
+                    same = same and t.hits_at(i) == rows[i].hits and t.cell_at(i) == rows[i].cell
+                }
+                if same {
+                    right += 1
+                }
+            }
+            return right
+        }
+        "#)
+    return g
+}

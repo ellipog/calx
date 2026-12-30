@@ -1,0 +1,94 @@
+// A layout is only ever asked for: a struct with `@table` is laid out, copied and dropped as it is
+// without it, and so is every other struct of the program. The C of both programs is compared, and
+// where the fields are.
+// mode: once
+import std.env.{variable}
+import std.fs.{is_file, make_dir_all, read_text, remove_dir_all, temp_dir, write_text}
+import std.process.{Command}
+
+const BODY: str = #"
+    struct Dot {
+        kind: u8
+        x: f64
+        v: f32
+    }
+
+    struct Named {
+        flag: bool
+        name: String
+        size: i64
+        last: String
+    }
+
+    fn main() {
+        var n = Named { flag: true, name: "n{args_len()}", size: 2, last: "z" }
+        var d = Dot { kind: 1, x: 2.0, v: 3.0 }
+        d.x += 1.0
+        n.size += 1
+        unsafe {
+            let base = addr_of(d).addr()
+            println("{addr_of(d.kind).addr() - base} {addr_of(d.x).addr() - base} {addr_of(d.v).addr() - base}")
+        }
+        println("{n} {d}")
+    }
+
+    fn args_len() -> usize {
+        return 1
+    }
+    "#
+
+// Whether every line of `a` is in `b`, in the same order, but for blank ones and the places in the
+// source that panics name, which move as lines are added.
+fn all_in(a: String, b: String) -> bool {
+    let lines = b.lines()
+    var at: usize = 0
+    for l in a.lines() {
+        if l.trim().is_empty() or l.contains(".calx:") {
+            continue
+        }
+        while at < lines.len() and lines[at] != l {
+            at += 1
+        }
+        if at == lines.len() {
+            println("not there: {l}")
+            return false
+        }
+        at += 1
+    }
+    return true
+}
+
+fn main() {
+    let calx = variable("CALX") ?? String("calx")
+    let dir = temp_dir()!
+    let with_table = BODY.replace("struct Dot \{", "@table\nstruct Dot \{")
+    make_dir_all("{dir}/plain")!
+    make_dir_all("{dir}/table")!
+    write_text("{dir}/plain/p.calx", BODY)!
+    write_text("{dir}/table/p.calx", "import std.layout.\{table\}\n{with_table}")!
+    var texts = List<String>()
+    var runs = List<String>()
+    for name in ["plain", "table"] {
+        let emit = Command.new(calx.copy()).args(["emit-c", "--release", "--no-line", "{dir}/{name}/p.calx", "-o", "{dir}/{name}/c"]).output()!
+        if emit.error_text() != "" {
+            println(emit.error_text())
+        }
+        // One module's C is a file, and several are a folder of them.
+        var c = if is_file("{dir}/{name}/c") { read_text("{dir}/{name}/c")! ?? String() } else { String() }
+        if c.is_empty() {
+            c = read_text("{dir}/{name}/c/p.c")! ?? String()
+        }
+        texts.push(c)
+        let ran = Command.new(calx.copy()).args(["run", "{dir}/{name}/p.calx"]).output()!
+        runs.push("{ran.text()}{ran.error_text()}")
+    }
+    println("{runs[0].trim_end()}")
+    // out: 12 0 8
+    // out: Named { flag: true, name: n1, size: 3, last: z } Dot { kind: 1, x: 3.0, v: 3.0 }
+    println("{runs[0] == runs[1]}")    // out: true
+    // The table's C is added to the program's, and nothing that was there changes: not the structs, nor
+    // how they're copied, printed and dropped.
+    println("{all_in(texts[0], texts[1])} {texts[0].contains("struct p__Dot \{ cx_f64 x; cx_f32 v; cx_u8 kind; \}")}")    // out: true true
+    println("{texts[0].contains("DotTable")} {texts[1].contains("DotTable")}")    // out: false true
+    remove_dir_all(dir)!
+}

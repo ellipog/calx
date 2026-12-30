@@ -102,6 +102,10 @@ typedef struct {
 #define CX_VIEW(p) ((void)__builtin_assume_aligned((p), _Alignof(__typeof__(*(p)))))
 #endif
 
+/* The pointer `p`, to a `T` that may also be read or written as another type, which `cast` in
+ * `unsafe` code gives a way to do. */
+#define CX_ANY(T, p) (__extension__({ typedef T __attribute__((__may_alias__)) cx_any; (cx_any*)(p); }))
+
 /* `String`: UTF-8 bytes. With `cap` 0 it doesn't own them: an empty string, or a string literal,
  * which costs nothing to make. Changing such a string copies it to the heap first. All zero bits
  * is the empty string, so a value that was moved away can be zeroed and dropped again safely. */
@@ -476,6 +480,9 @@ CX_FN(cx_usize, cx_alloc_live, (void));
  * the program started, writes each one's size and where it was allocated to standard error, and
  * returns 1; otherwise returns 0. Called in the runtime only. */
 int cx_alloc_report(void);
+/* What this thread's done so far, for std.probe: six counts, in the order of its `Counts`. Only in a
+ * runtime built with CX_PROBE, which a program that calls this gets (calx_probe.h). */
+void cx_probe_read(cx_u64* out) __asm__(CX_SYMBOL("cx_probe_read"));
 /* Gives the system back the memory of freed blocks that it can, and returns how many bytes. */
 CX_FN(cx_usize, cx_alloc_trim, (void));
 /* Makes room for `extra` more elements of `size` bytes in a list's buffer of `*cap`, holding
@@ -702,6 +709,18 @@ CX_INLINE cx_str cx_sv(cx_String s) {
     cx_str v = {s.ptr, s.len};
     return v;
 }
+/* The end of a pass of a loop whose body makes a list or a `String` that starts empty: its memory,
+ * room for `*cap` elements of `size` bytes, waits for the next pass to start with. Past
+ * CX_KEEP_BYTES it's freed as before, so a loop never holds on to much. */
+#define CX_KEEP_BYTES 16384
+CX_INLINE void* cx_keep(void* ptr, cx_usize* cap, cx_usize size) {
+    if (__builtin_expect(*cap * size > CX_KEEP_BYTES, 0)) {
+        cx_free(ptr, *cap * size);
+        *cap = 0;
+        return 0;
+    }
+    return ptr;
+}
 /* -1, 0 or 1, as `a` comes before, is the same as, or comes after `b`, byte by byte. For UTF-8
  * that's the order of the code points. */
 CX_INLINE int cx_str_cmp(cx_str a, cx_str b) {
@@ -750,6 +769,16 @@ CX_INLINE cx_String cx_str_view(cx_str s) {
 }
 CX_INLINE void cx_drop_String(cx_String* s) {
     if ((cx_isize)s->cap > 0) cx_free(s->ptr, s->cap);
+}
+/* The end of a pass of a loop for a `String` it starts empty, as `cx_keep` is for a list. One that's
+ * a literal's or a view by then leaves nothing. */
+CX_INLINE void cx_keep_String(cx_String* kept, cx_String* s) {
+    if (s->cap - 1 < CX_KEEP_BYTES) {
+        kept->ptr = s->ptr;
+        kept->cap = s->cap;
+    } else {
+        cx_drop_String(s);
+    }
 }
 CX_FN(cx_String, cx_copy_String, (const cx_String* s));
 /* Inline fast path for `String.copy()`: literals and interned strings (`cap == 0`) copy in 1 cycle
@@ -2198,6 +2227,40 @@ CX_FN(cx_usize, cx_stacks_names_len, (const cx_u8* names, cx_usize i));
 CX_FN(void, cx_stacks_names_free, (cx_u8* names));
 CX_FN(cx_usize, cx_stacks_place, (cx_u64 at, cx_u8* out, cx_usize cap));
 CX_FN(void, cx_stacks_exit_in, (cx_u32 ms, cx_i32 status));
+/* What threads sleep on and are woken by, and a debug build's check of the order locks are taken in,
+ * in calx_sync.c, behind std.sync and the modules that use it. An event and a lock are given as
+ * their addresses. A wait gives an event's index or 0, -1 once its time is up, and -2 once the
+ * static library its thread works for has stopped. */
+CX_FN(cx_i32, cx_sync_wait, (cx_u32* word, cx_u32 seen, cx_u64 ns));
+CX_FN(void, cx_sync_wake_one, (cx_u32* word));
+CX_FN(void, cx_sync_wake_all, (cx_u32* word));
+CX_FN(cx_bool, cx_sync_in_loop, (void));
+CX_FN(cx_usize, cx_sync_here, (void));
+/* A number no other call in this process gave, from 1. */
+CX_FN(cx_u64, cx_sync_serial, (void));
+CX_FN(cx_usize, cx_sync_event_new, (cx_bool manual));
+CX_FN(cx_usize, cx_sync_event_given, (cx_u64 object));
+CX_FN(cx_u64, cx_sync_event_object, (cx_usize at));
+CX_FN(void, cx_sync_event_share, (cx_usize at));
+CX_FN(void, cx_sync_event_drop, (cx_usize at));
+CX_FN(void, cx_sync_event_set, (cx_usize at));
+CX_FN(cx_bool, cx_sync_event_reset, (cx_usize at));
+CX_FN(cx_usize, cx_sync_events_most, (void));
+CX_FN(cx_i32, cx_sync_wait_any, (const cx_usize* events, cx_usize n, cx_u64 ns));
+CX_FN(cx_usize, cx_sync_lock_new, (const cx_u8* name, cx_usize len));
+CX_FN(void, cx_sync_lock_share, (cx_usize at));
+CX_FN(void, cx_sync_lock_drop, (cx_usize at));
+CX_FN(cx_u64, cx_sync_lock_node, (cx_usize at));
+CX_FN(cx_u32, cx_sync_lock_take, (cx_usize at, cx_u32 wait));
+CX_FN(void, cx_sync_lock_give, (cx_usize at));
+CX_FN(cx_bool, cx_sync_order_checked, (void));
+CX_FN(cx_u64, cx_sync_order_node, (const cx_u8* name, cx_usize len, cx_bool task));
+CX_FN(void, cx_sync_order_forget, (cx_u64 node));
+CX_FN(cx_usize, cx_sync_order_before, (cx_u64 node, const cx_u8* at, cx_usize len));
+CX_FN(const cx_u8*, cx_sync_order_why, (void));
+CX_FN(void, cx_sync_order_held, (cx_u64 node, const cx_u8* at, cx_usize len));
+CX_FN(void, cx_sync_order_given, (cx_u64 node));
+CX_FN(void, cx_sync_order_globals, (void));
 /* A thread's name, which a panic's hook is told, behind std.thread's `set_name` and `name`. */
 CX_FN(void, cx_thread_set_name, (const cx_u8* name, cx_usize len));
 CX_FN(const cx_u8*, cx_thread_name, (void));

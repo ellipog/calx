@@ -1,0 +1,292 @@
+// `let x = if ..`, and `let x = match ..`: a release build gives a large `x` its value in each branch,
+// and makes the branch's own local, when that's its value, where `x` is. So nothing is copied, which
+// clang's own code for the functions shows, and each value is freed once whichever way it goes.
+import std.env.{script, variable}
+import std.fs.{read_text, remove_dir_all, temp_dir, write_text}
+import std.path.{join, parent_dir}
+import std.process.{Command}
+
+const PROGRAM: str = #"
+struct Big {
+    a: [u64; 64]
+    name: String
+}
+
+@noinline
+fn make(n: i32) -> Big {
+    var b = Big { a: [0; 64], name: String("made") }
+    b.a[usize.wrap(n) % 64] = 7
+    return b
+}
+
+@noinline
+fn either(n: i32) -> Big {
+    let x = if n > 2 {
+        var a = make(n)
+        a.a[2] = 5
+        a
+    } else {
+        make(1)
+    }
+    return x
+}
+
+@noinline
+fn wishes(w: i32) -> Big {
+    let x = match w {
+        1 => {
+            var a = make(3)
+            a.a[0] = 9
+            a
+        },
+        _ => make(0),
+    }
+    return x
+}
+
+@noinline
+fn kept(xs: mut List<Big>) {
+    xs.push(make(1))
+}
+
+fn main() {
+    var xs: List<Big> = [either(4), wishes(2)]
+    kept(mut xs)
+    println("{xs[0].a[2]} {xs[1].a[0]} {xs.len()} {xs[2].name}")
+}
+"#
+
+struct Big {
+    a: [u64; 32]
+    names: List<String>
+}
+
+enum Wish {
+    Small(i32),
+    Whole(Big),
+    Nothing,
+}
+
+@noinline
+fn make(n: i32) -> Big {
+    var b = Big { a: [0; 32], names: ["made {n}"] }
+    b.a[usize.wrap(n) % 32] = 7
+    return b
+}
+
+@noinline
+fn perhaps(n: i32) -> Big ! String {
+    if n < 0 {
+        fail "no {n}"
+    }
+    return make(n)
+}
+
+@noinline
+fn either(n: i32) -> Big {
+    let x = if n > 2 {
+        var a = make(n)
+        a.a[2] = 5
+        a.names.push(String("then"))
+        a
+    } else if n == 2 {
+        let a = make(20)
+        a
+    } else {
+        make(1)
+    }
+    return x
+}
+
+// A way out before the branch's local is there, and one after.
+@noinline
+fn leaves(n: i32) -> Big ! String {
+    let x = if n < 10 {
+        if n == 3 {
+            return make(33)
+        }
+        var a = try perhaps(n)
+        if n == 4 {
+            return make(44)
+        }
+        a.names.push("kept {n}")
+        a
+    } else {
+        fail String("too many")
+    }
+    return x
+}
+
+@noinline
+fn wishes(w: own Wish) -> Big {
+    var x = match w {
+        Small(n) => {
+            var a = make(n)
+            a.a[0] = 9
+            a
+        },
+        Whole(b) => b,
+        Nothing => make(0),
+    }
+    x.names.push(String("last"))
+    return x
+}
+
+// The branch's local is also used after another is made from it, and the outer one changes later.
+@noinline
+fn passes(n: i32) -> List<String> {
+    var all: List<String> = []
+    for i in 0..n {
+        var x = if i % 2 == 0 {
+            let a = make(i)
+            let b = a
+            b
+        } else {
+            let other = make(i + 100)
+            var a = make(i)
+            a.names.push(other.names[0].copy())
+            a
+        }
+        if i == 3 {
+            continue
+        }
+        x = make(i32.wrap(x.names.len()))
+        all.push(x.names[0].copy())
+    }
+    return all
+}
+
+// A `let` in a branch of another's.
+@noinline
+fn nested(n: i32) -> Big {
+    let x = if n > 0 {
+        let y = if n > 1 {
+            var z = make(n)
+            z.names.push(String("inner"))
+            z
+        } else {
+            make(n)
+        }
+        y
+    } else {
+        make(5)
+    }
+    return x
+}
+
+fn call<F: Fn() -> usize>(f: F) -> usize {
+    return f()
+}
+
+// What a branch names has the name of the `let` it's for, which a closure borrows after.
+@noinline
+fn same_names(w: own Wish, n: i32) -> usize {
+    let b = match w {
+        Whole(b) => b,
+        Small(k) => {
+            let b = make(k)
+            println("made {b.names[0].len()}")
+            b
+        },
+        Nothing => {
+            let a = if n > 0 {
+                let b = make(n)
+                b
+            } else {
+                var a = make(0)
+                a.names.push(String("more"))
+                a
+            }
+            println("{call(|| a.names.len())}")
+            a
+        },
+    }
+    return call(|| b.names.len() + usize.wrap(b.a[usize.wrap(n) % 32]))
+}
+
+fn show(b: Big) -> String {
+    var sum = 0u64
+    for n in b.a {
+        sum += n
+    }
+    return "{sum} {b.names}"
+}
+
+fn told(n: i32) -> String {
+    match leaves(n) {
+        ok(b) => return show(b),
+        err(e) => return e,
+    }
+}
+
+fn main() {
+    println("{show(either(4))}, {show(either(2))}, {show(either(0))}")    // out: 12 [made 4, then], 7 [made 20], 7 [made 1]
+    for n in [3, 4, 5, -1, 11] {
+        println(told(n))
+    }
+    // out: 7 [made 33]
+    // out: 7 [made 44]
+    // out: 7 [made 5, kept 5]
+    // out: no -1
+    // out: too many
+    println(show(wishes(Wish.Small(3))))          // out: 16 [made 3, last]
+    println(show(wishes(Wish.Whole(make(8)))))    // out: 7 [made 8, last]
+    println(show(wishes(Wish.Nothing)))           // out: 7 [made 0, last]
+    println("{passes(6)}")                        // out: [made 1, made 2, made 1, made 1, made 2]
+    println("{show(nested(2))}, {show(nested(1))}, {show(nested(0))}")    // out: 7 [made 2, inner], 7 [made 1], 7 [made 5]
+    println("{same_names(Wish.Whole(make(3)), 3)}, {same_names(Wish.Small(4), 4)}")
+    // out: made 6
+    // out: 8, 8
+    println("{same_names(Wish.Nothing, 5)}, {same_names(Wish.Nothing, 0)}")
+    // out: 1
+    // out: 2
+    // out: 8, 9
+
+    let code = release_code()
+    for name in ["make", "either", "wishes", "kept"] {
+        let found = function(code, name)
+        println("{name}: {found.contains("ret")}, copies {found.contains("llvm.memcpy")}")
+    }
+    // out: make: true, copies false
+    // out: either: true, copies false
+    // out: wishes: true, copies false
+    // A value that goes in a list has one, so there is something to see.
+    // out: kept: true, copies true
+}
+
+// What clang makes of the C of `PROGRAM`.
+fn release_code() -> String {
+    let dir = temp_dir()!
+    let calx = variable("CALX") ?? String("calx")
+    let file = join(dir.copy(), "place.calx")
+    let c = join(dir.copy(), "place.c")
+    write_text(file, PROGRAM)!
+    let made = Command.new(calx).args(["emit-c", "--release", "--no-line", file, "-o", c.copy()]).output()!
+    let root = parent_dir(parent_dir(parent_dir(script() ?? String()) ?? String()) ?? String()) ?? String()
+    let clang = variable("CALX_CC") ?? String("clang")
+    let ll = join(dir.copy(), "place.ll")
+    let done = Command.new(clang).args(["-S", "-emit-llvm", "-O2", "-w", "-std=gnu17", "-fwrapv", "-I{root}/runtime", c, "-o", ll.copy()]).output()!
+    if not made.status.success() or not done.status.success() {
+        println("{made.error_text()}{done.error_text()}")
+    }
+    let text = read_text(ll)! ?? String()
+    remove_dir_all(dir)!
+    return text
+}
+
+fn function(code: String, name: str) -> String {
+    var out = String()
+    var inside = false
+    for l in code.lines() {
+        if l.starts_with("define") and l.contains("place__{name}(") {
+            inside = true
+        }
+        if inside {
+            out.push_str("{l}\n")
+        }
+        if l.starts_with("\}") {
+            inside = false
+        }
+    }
+    return out
+}

@@ -1,0 +1,145 @@
+// The three kinds of shared library Calx builds from one source, told apart: a C-ABI one, a plugin,
+// whose descriptor says which version of the plugin's ABI it has, and a Calx one, which only a
+// program of the same build opens. A C host loads one of each and asks, and so does a Calx one.
+// mode: once
+// file: main.calx
+import std.c.{CLibrary}
+import std.env.{os, script, variable}
+import std.path.{join, parent_dir}
+import std.plugin
+import std.plugin.file.{read_head_file}
+import std.process.{Command}
+
+fn run(exe: String, args: List<String>, dir: String) -> String {
+    match Command.new(exe).args(args).dir(dir).output() {
+        ok(o) => {
+            let text = "{o.text()}{o.error_text()}".trim_end()
+            if not o.status.success() {
+                return "{text} [{o.status}]"
+            }
+            return if text == "" { String("ok") } else { text }
+        },
+        err(e) => return "can't run {exe}: {e}",
+    }
+}
+
+fn main() {
+    let calx = variable("CALX") ?? String("calx")
+    let clang = variable("CALX_CC") ?? String("clang")
+    let dir = parent_dir(script()!)!
+    let end = match os() {
+        "windows" => ".dll",
+        "macos" => ".dylib",
+        _ => ".so",
+    }
+    for kind in ["cdylib", "plugin", "lib"] {
+        println("{kind}: {run(calx.copy(), ["build", "--{kind}", "{kind}.calx", "-o", "{kind}{end}"], dir.copy())}")
+    }
+    // out: cdylib: ok
+    // out: plugin: ok
+    // out: lib: ok
+    let host = join(dir.copy(), if os() == "windows" { "host.exe" } else { "host" })
+    var words: List<String> = ["host.c", "-Wall", "-Wextra", "-Werror", "-o", host.copy()]
+    if os() == "linux" {
+        words.push("-ldl")
+    }
+    println("host: {run(clang, words, dir.copy())}")    // out: host: ok
+    for kind in ["cdylib", "plugin", "lib"] {
+        println("{kind}: {run(host.copy(), [join(dir.copy(), "{kind}{end}")], dir.copy())}")
+    }
+    // out: cdylib: C ABI, twice 42, status 0
+    // out: plugin: plugin ABI 1, descriptor the header's size 1, trusted 0, symbols plugin_twice, twice 42, status 0
+    // out: lib: neither
+
+    for kind in ["cdylib", "plugin", "lib"] {
+        let path = join(dir.copy(), "{kind}{end}")
+        // From the file, without running any of its code.
+        let head = match read_head_file(path.copy()) {
+            ok(h) => "head {h.abi_version}",
+            err(e) => "{e}",
+        }
+        let bound = unsafe {
+            let lib = CLibrary.open(path.copy())!
+            let said = match plugin.bind(lib) {
+                ok => String("bound"),
+                err(e) => e,
+            }
+            lib.close()
+            said
+        }
+        println("{kind}: {head}; {bound}")
+    }
+    // out: cdylib: no plugin descriptor head; it isn't a Calx plugin: it has no `calx_plugin_info`
+    // out: plugin: head 1; bound
+    // out: lib: no plugin descriptor head; it isn't a Calx plugin: it has no `calx_plugin_info`
+}
+
+// file: cdylib.calx
+@export_c
+fn cdylib_twice(n: i32) -> i32 {
+    return n * 2
+}
+
+// file: plugin.calx
+@export_c
+fn plugin_twice(n: i32) -> i32 {
+    return n * 2
+}
+
+// file: lib.calx
+@export
+fn lib_twice(n: i32) -> i32 {
+    return n * 2
+}
+
+// file: host.c
+#include <stdio.h>
+#include "cdylib.h"
+#include "plugin.h"
+
+#ifdef _WIN32
+#include <windows.h>
+#define FIND(to, lib, name) (*(void**)(void*)&(to) = (void*)GetProcAddress(lib, name))
+typedef HMODULE library;
+static library load(const char* p) { return LoadLibraryA(p); }
+#else
+#include <dlfcn.h>
+#define FIND(to, lib, name) (*(void**)(void*)&(to) = dlsym(lib, name))
+typedef void* library;
+static library load(const char* p) { return dlopen(p, RTLD_NOW | RTLD_LOCAL); }
+#endif
+
+int main(int argc, char** argv) {
+    if (argc != 2) return 2;
+    library lib = load(argv[1]);
+    if (!lib) return 3;
+    const calx_plugin_descriptor* (*info)(void);
+    const calx_panic* (*panicked)(void);
+    void (*init)(void);
+    int (*down)(void);
+    int32_t (*twice)(int32_t) = NULL;
+    FIND(info, lib, "calx_plugin_info");
+    FIND(panicked, lib, "calx_panicked");
+    FIND(init, lib, "calx_init");
+    FIND(down, lib, "calx_shutdown");
+    if (info) {
+        const calx_plugin_descriptor* d = info();
+        printf("plugin ABI %u, descriptor the header's size %d, trusted %d, symbols", d->abi_version,
+               d->abi_version == CALX_PLUGIN_ABI_VERSION && d->struct_size == sizeof *d, d->trusted_required);
+        for (size_t i = 0; i < d->symbol_count; i++) {
+            printf(" %s,", d->symbols[i].name);
+            *(void**)(void*)&twice = d->symbols[i].addr;
+        }
+        printf(" ");
+    } else if (init && down && panicked) {
+        printf("C ABI, ");
+        FIND(twice, lib, "cdylib_twice");
+    } else {
+        printf("neither\n");
+        return 0;
+    }
+    init();
+    int n = twice(21);
+    printf("twice %d, status %d\n", n, down());
+    return 0;
+}

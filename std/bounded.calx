@@ -1,0 +1,349 @@
+/// A list and a deque with room for a fixed number of items, which give back the item past it
+/// instead of growing.
+///
+/// Their memory is made once, by `new`, and nothing after that allocates. So they're for code that
+/// can't be late, such as a callback of the system's, and wherever something from outside could
+/// otherwise make a program use more and more memory. What to do with an item there's no room for is
+/// the caller's to say, each time.
+module std.bounded
+
+/// A list that holds up to a number of items that's set when it's made.
+pub struct BoundedList<T> {
+    // One for each item there's room for, and the first `count` have theirs. A list of the items
+    // alone would be smaller, but its `push` can grow, and a copy of it has no room to spare.
+    slots: List<T?>
+    count: usize
+}
+
+impl<T> BoundedList<T> {
+    /// An empty list with room for `capacity` items, in one allocation.
+    pub fn new(capacity: usize) -> BoundedList<T> {
+        return BoundedList<T> { slots: empty_slots<T>(capacity), count: 0 }
+    }
+
+    /// Adds `value` at the end, or gives it back when there's no room.
+    pub fn push(mut self, value: own T) -> T? {
+        if self.count >= self.slots.len() {
+            return some(value)
+        }
+        self.slots[self.count] = some(value)
+        self.count += 1
+        return none
+    }
+
+    /// Removes the last item and gives it, or `none` when there is none.
+    pub fn pop(mut self) -> T? {
+        if self.count == 0 {
+            return none
+        }
+        self.count -= 1
+        return self.slots[self.count].take()
+    }
+
+    /// Removes the item at `i` and gives it, moving the rest down.
+    @track_caller
+    pub fn remove(mut self, i: usize) -> T {
+        self.check(i)
+        let removed = self.slots[i].take()!
+        for k in i + 1..self.count {
+            self.slots[k - 1] = self.slots[k].take()
+        }
+        self.count -= 1
+        return removed
+    }
+
+    /// Removes the item at `i` and gives it, putting the last one in its place.
+    @track_caller
+    pub fn swap_remove(mut self, i: usize) -> T {
+        self.check(i)
+        let removed = self.slots[i].take()!
+        self.count -= 1
+        if i < self.count {
+            self.slots[i] = self.slots[self.count].take()
+        }
+        return removed
+    }
+
+    /// Calls `f` on each item, in order.
+    pub fn each(self, f: fn(T)) {
+        for i in 0..self.count {
+            if let x = self.slots[i] {
+                f(x)
+            }
+        }
+    }
+
+    /// Frees every item. The memory stays.
+    pub fn clear(mut self) {
+        for i in 0..self.count {
+            self.slots[i] = none
+        }
+        self.count = 0
+    }
+
+    /// How many items there are.
+    pub fn len(self) -> usize {
+        return self.count
+    }
+
+    /// Whether there are none.
+    pub fn is_empty(self) -> bool {
+        return self.count == 0
+    }
+
+    /// Whether the next `push` gives its item back.
+    pub fn is_full(self) -> bool {
+        return self.count >= self.slots.len()
+    }
+
+    /// How many items there's room for.
+    pub fn capacity(self) -> usize {
+        return self.slots.len()
+    }
+
+    @track_caller
+    fn check(self, i: usize) {
+        if i >= self.count {
+            panic("index {i} is past the end of a list of {self.count}")
+        }
+    }
+}
+
+impl<T: Copy> Index<usize> for BoundedList<T> {
+    type Value = T
+
+    /// The item at `key`.
+    @track_caller
+    fn index(self, key: usize) -> T {
+        self.check(key)
+        return self.slots[key]!
+    }
+}
+
+impl<T: Copy> SetIndex<usize, T> for BoundedList<T> {
+    /// Puts another item in the place of the one at `key`.
+    @track_caller
+    fn set_index(mut self, key: usize, value: own T) {
+        self.check(key)
+        self.slots[key] = some(value)
+    }
+}
+
+impl<T: Equal> Equal for BoundedList<T> {
+    /// Whether both have the same items, however many more there's room for.
+    fn eq(self, other: BoundedList<T>) -> bool {
+        if self.count != other.count {
+            return false
+        }
+        for i in 0..self.count {
+            if self.slots[i] != other.slots[i] {
+                return false
+            }
+        }
+        return true
+    }
+}
+
+impl<T: Hash> Hash for BoundedList<T> {
+    /// The same for two with the same items.
+    fn hash(self, h: mut Hasher) {
+        h.add(self.count)
+        for i in 0..self.count {
+            h.add(self.slots[i])
+        }
+    }
+}
+
+impl<T: Display> Display for BoundedList<T> {
+    /// As a list of the same items.
+    fn show(self) {
+        print("[")
+        for i in 0..self.count {
+            print(if i > 0 { ", " } else { "" })
+            if let x = self.slots[i] {
+                print("{x}")
+            }
+        }
+        print("]")
+    }
+}
+
+/// A queue with two ends that holds up to a number of items that's set when it's made.
+pub struct BoundedDeque<T> {
+    // The items are in `count` slots from `head` on, and go on from the first slot after the last.
+    slots: List<T?>
+    head: usize
+    count: usize
+}
+
+impl<T> BoundedDeque<T> {
+    /// An empty deque with room for `capacity` items, in one allocation.
+    pub fn new(capacity: usize) -> BoundedDeque<T> {
+        return BoundedDeque<T> { slots: empty_slots<T>(capacity), head: 0, count: 0 }
+    }
+
+    /// Adds `value` at the end, or gives it back when there's no room.
+    pub fn push_last(mut self, value: own T) -> T? {
+        if self.count >= self.slots.len() {
+            return some(value)
+        }
+        let at = self.slot(self.count)
+        self.slots[at] = some(value)
+        self.count += 1
+        return none
+    }
+
+    /// Adds `value` before the first item, or gives it back when there's no room.
+    pub fn push_first(mut self, value: own T) -> T? {
+        if self.count >= self.slots.len() {
+            return some(value)
+        }
+        self.head = if self.head == 0 { self.slots.len() - 1 } else { self.head - 1 }
+        self.slots[self.head] = some(value)
+        self.count += 1
+        return none
+    }
+
+    /// Adds `value` at the end, and when there's no room takes the first item out and gives it: a
+    /// history of the last so many. With a capacity of 0 it gives `value` back.
+    pub fn push_over(mut self, value: own T) -> T? {
+        if self.slots.is_empty() {
+            return some(value)
+        }
+        let first = if self.count >= self.slots.len() { self.pop_first() } else { none }
+        _ = self.push_last(value)
+        return first
+    }
+
+    /// Removes the first item and gives it, or `none` when there is none.
+    pub fn pop_first(mut self) -> T? {
+        if self.count == 0 {
+            return none
+        }
+        let at = self.head
+        self.head = self.slot(1)
+        self.count -= 1
+        return self.slots[at].take()
+    }
+
+    /// Removes the last item and gives it, or `none` when there is none.
+    pub fn pop_last(mut self) -> T? {
+        if self.count == 0 {
+            return none
+        }
+        self.count -= 1
+        let at = self.slot(self.count)
+        return self.slots[at].take()
+    }
+
+    /// Calls `f` on each item, from the first to the last.
+    pub fn each(self, f: fn(T)) {
+        for i in 0..self.count {
+            if let x = self.slots[self.slot(i)] {
+                f(x)
+            }
+        }
+    }
+
+    /// Frees every item. The memory stays.
+    pub fn clear(mut self) {
+        for i in 0..self.count {
+            let at = self.slot(i)
+            self.slots[at] = none
+        }
+        self.head = 0
+        self.count = 0
+    }
+
+    /// How many items there are.
+    pub fn len(self) -> usize {
+        return self.count
+    }
+
+    /// Whether there are none.
+    pub fn is_empty(self) -> bool {
+        return self.count == 0
+    }
+
+    /// Whether the next `push_last` or `push_first` gives its item back.
+    pub fn is_full(self) -> bool {
+        return self.count >= self.slots.len()
+    }
+
+    /// How many items there's room for.
+    pub fn capacity(self) -> usize {
+        return self.slots.len()
+    }
+
+    // Where the item `i` after the first is, or would be, for an `i` up to the capacity.
+    fn slot(self, i: usize) -> usize {
+        let to_the_end = self.slots.len() - self.head
+        return if i >= to_the_end { i - to_the_end } else { self.head + i }
+    }
+
+    @track_caller
+    fn check(self, i: usize) {
+        if i >= self.count {
+            panic("index {i} is past the end of a deque of {self.count}")
+        }
+    }
+}
+
+impl<T: Copy> Index<usize> for BoundedDeque<T> {
+    type Value = T
+
+    /// The item at `key`, from the first.
+    @track_caller
+    fn index(self, key: usize) -> T {
+        self.check(key)
+        return self.slots[self.slot(key)]!
+    }
+}
+
+impl<T: Equal> Equal for BoundedDeque<T> {
+    /// Whether both have the same items in the same order, wherever in the memory they are.
+    fn eq(self, other: BoundedDeque<T>) -> bool {
+        if self.count != other.count {
+            return false
+        }
+        for i in 0..self.count {
+            if self.slots[self.slot(i)] != other.slots[other.slot(i)] {
+                return false
+            }
+        }
+        return true
+    }
+}
+
+impl<T: Hash> Hash for BoundedDeque<T> {
+    /// The same for two with the same items.
+    fn hash(self, h: mut Hasher) {
+        h.add(self.count)
+        for i in 0..self.count {
+            h.add(self.slots[self.slot(i)])
+        }
+    }
+}
+
+impl<T: Display> Display for BoundedDeque<T> {
+    /// As a deque of the same items.
+    fn show(self) {
+        print("[")
+        for i in 0..self.count {
+            print(if i > 0 { ", " } else { "" })
+            if let x = self.slots[self.slot(i)] {
+                print("{x}")
+            }
+        }
+        print("]")
+    }
+}
+
+fn empty_slots<T>(capacity: usize) -> List<T?> {
+    var slots: List<T?> = []
+    slots.reserve(capacity)
+    for _ in 0..capacity {
+        slots.push(none)
+    }
+    return slots
+}

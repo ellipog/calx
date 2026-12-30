@@ -2691,7 +2691,7 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
     const std::vector<fs::path> rt_header_paths = {
         runtime / "calx_rt.h",        runtime / "calx_sort.h",  runtime / "calx_btree.h",
         runtime / "calx_heap.h",      runtime / "calx_slots.h", runtime / "calx_win32_min.h",
-        runtime / "calx_rt_internal.h"};
+        runtime / "calx_rt_internal.h", runtime / "calx_probe.h"};
     for (const fs::path& p : rt_header_paths) r.inputs.push_back(p.string());
     r.inputs.push_back((runtime / rt_file).string());
     // Cache the 180 KB runtime header digest and 300 KB calx_rt.c digest by stamp so warm and
@@ -2925,7 +2925,7 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
         rt_format, rt_text, rt_tls, rt_digest, rt_crypto, rt_argon2, rt_ed25519, rt_p256, rt_aead,
         rt_zlib, rt_http, rt_keyring, rt_lz4, rt_log, rt_xz, rt_xzenc, rt_zstd, rt_zstdenc, rt_bz2,
         rt_bz2enc, rt_jpeg, rt_fs, rt_proc, rt_signal, rt_thread, rt_sort, rt_sqlite, rt_opus, rt_wants_info,
-        rt_stacks, rt_sched
+        rt_stacks, rt_sched, rt_sync, rt_probe
     };
     auto rt_bit = [](RtPartBit b) -> std::uint64_t { return std::uint64_t{1} << static_cast<int>(b); };
     auto scan_rt_mask = [&](std::string_view s) -> std::uint64_t {
@@ -3000,6 +3000,7 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
                 case 'p':
                     if (starts(id, "cx_proc_")) mask |= rt_bit(rt_proc);
                     else if (starts(id, "cx_parallel_order")) mask |= rt_bit(rt_sched) | rt_bit(rt_thread) | rt_bit(rt_crypto);
+                    else if (starts(id, "cx_probe_")) mask |= rt_bit(rt_probe);
                     else if (starts(id, "cx_print_f")) mask |= rt_bit(rt_float) | rt_bit(rt_format);
                     else if (starts(id, "cx_parse_f")) mask |= rt_bit(rt_fparse);
                     else if (starts(id, "cx_p256_")) mask |= rt_bit(rt_p256) | rt_bit(rt_digest);
@@ -3015,6 +3016,7 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
                     else if (starts(id, "cx_stacks_")) mask |= rt_bit(rt_stacks);
                     // std.schedule's threads and queues are calx_sched.c's, which holds calx_thread.c.
                     else if (starts(id, "cx_sched_")) mask |= rt_bit(rt_sched) | rt_bit(rt_thread) | rt_bit(rt_crypto);
+                    else if (starts(id, "cx_sync_")) mask |= rt_bit(rt_sync);
                     else if (starts(id, "cx_sqlite_")) mask |= rt_bit(rt_sqlite);
                     else if (starts(id, "cx_sort_i8(") || starts(id, "cx_sort_i16(") || starts(id, "cx_sort_i32(") ||
                              starts(id, "cx_sort_i64(") || starts(id, "cx_sort_u8(") || starts(id, "cx_sort_u16(") ||
@@ -3101,6 +3103,17 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
     bool opens = !library && ((combined_rt_mask & rt_bit(rt_opens)) != 0);
     bool wants_id = (combined_rt_mask & rt_bit(rt_wants_id)) != 0;
     bool wants_info = (combined_rt_mask & rt_bit(rt_wants_info)) != 0;
+    // std.probe reads what a runtime built to count has counted, so only a program that uses it gets one.
+    const bool probe = (combined_rt_mask & rt_bit(rt_probe)) != 0;
+    if (probe) {
+        if (library) {
+            std::fprintf(stderr, "calx: a library made with --lib runs on the runtime of the program that opens it, so std.probe can't count there; use it in the program\n");
+            return r;
+        }
+        rt_key = hash_hex({"runtime", "CX_PROBE", rt_key});
+        rt_obj = (fs::path(obj_dir) / (rt_key + ".o")).string();
+        all_keys = rt_key;
+    }
     // A library takes the runtime's functions from the program that opens it, and a program that
     // opens libraries has every one of them to give (D123).
     if (library || opens) {
@@ -3144,6 +3157,9 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
     };
     std::vector<RtPart> parts;               // each file and its object
     std::vector<std::string> part_hashes;    // and its digest, for the build ID
+    auto scheduled_part = [&](std::string_view file) {
+        return sched && (file == "calx_rt_par.c" || file == "calx_sync.c");
+    };
     auto part = [&](const char* file, bool keep_lto = false, std::uint8_t opt_tier = 1, const char* holds = nullptr) {
         fs::path p = runtime / file;
         r.inputs.push_back(p.string());
@@ -3154,7 +3170,8 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
         }
         std::string dig;
         if (!cached_files_digest(tc.cache, "runtime-part-src", sources, dig)) return false;
-        if (sched && std::string_view(file) == "calx_rt_par.c") dig = hash_hex({"CX_SCHED", dig});
+        if (probe) dig = hash_hex({"CX_PROBE", dig});
+        if (scheduled_part(file)) dig = hash_hex({"CX_SCHED", dig});
         std::uint8_t fm = 0;
         if (mode == BuildMode::release && !full_lto && !keep_lto) {
             if (opt_tier == 3) fm = 3;
@@ -3210,6 +3227,7 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
     if (parts_ok && !wasm && has_part(rt_proc)) parts_ok = part("calx_proc.c");
     if (parts_ok && !wasm && has_part(rt_signal)) parts_ok = part("calx_signal.c");
     if (parts_ok && !wasm && has_part(rt_stacks)) parts_ok = part("calx_stacks.c");
+    if (parts_ok && !wasm && has_part(rt_sync)) parts_ok = part("calx_sync.c");
     if (parts_ok && !wasm && has_part(rt_thread)) {
         parts_ok = sched ? part("calx_sched.c", true, 1, "calx_thread.c") : part("calx_thread.c", true);
     }
@@ -3323,6 +3341,7 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
             return r;
         }
         std::string alloc_key = hash_hex({"runtime-alloc", rt_hash, alloc_hash, flag_text, tc.identity});
+        if (probe) alloc_key = hash_hex({"CX_PROBE", alloc_key});
         alloc_obj = (fs::path(obj_dir) / (alloc_key + ".o")).string();
         all_keys += " " + alloc_key;
     }
@@ -3793,14 +3812,16 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
         if (!library) {  // a library links none of the runtime
             constexpr std::size_t kVendoredWeight = ~std::size_t{0};
             constexpr std::size_t kRuntimeWeight = kVendoredWeight - 2;
+            std::vector<std::string> rt_defs = {"-D_CRT_SECURE_NO_WARNINGS"};
+            if (probe) rt_defs.push_back("-DCX_PROBE");
             if (!cache_hit_touch(rt_obj)) {
-                std::vector<std::string> extra = {"-D_CRT_SECURE_NO_WARNINGS"};
+                std::vector<std::string> extra = rt_defs;
                 if (sched) extra.push_back("-DCX_SCHED");
                 compile((runtime / rt_file).string(), rt_obj, extra, rt_native ? &glue_flags : nullptr, kRuntimeWeight);
                 runtime_too = true;
             }
             if (!wasm && !cache_hit_touch(alloc_obj)) {
-                compile((runtime / "calx_alloc.c").string(), alloc_obj, {"-D_CRT_SECURE_NO_WARNINGS"}, nullptr, kRuntimeWeight);
+                compile((runtime / "calx_alloc.c").string(), alloc_obj, rt_defs, nullptr, kRuntimeWeight);
             }
             for (const RtPart& rp : parts) {
                 const std::vector<std::string>* pflags = rp.flag_mode == 3 ? &cold_flags
@@ -3808,15 +3829,14 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
                                                        : rp.flag_mode == 1 ? &native_flags
                                                                            : nullptr;
                 if (cache_hit_touch(rp.obj)) continue;
+                std::vector<std::string> extra = rt_defs;
+                if (scheduled_part(rp.file)) extra.push_back("-DCX_SCHED");
                 if (rp.file == "calx_http.c" && tc.target.os == Os::ios) {
                     // On iOS, HTTP is URLSession's and WebSockets' connections Network.framework's,
                     // so that part is Objective-C, which links its frameworks itself (CLX-410).
-                    compile((runtime / rp.file).string(), rp.obj, {"-D_CRT_SECURE_NO_WARNINGS", "-x", "objective-c"}, pflags, kRuntimeWeight);
-                } else {
-                    std::vector<std::string> extra = {"-D_CRT_SECURE_NO_WARNINGS"};
-                    if (sched && rp.file == "calx_rt_par.c") extra.push_back("-DCX_SCHED");
-                    compile((runtime / rp.file).string(), rp.obj, extra, pflags, kRuntimeWeight);
+                    extra.insert(extra.end(), {"-x", "objective-c"});
                 }
+                compile((runtime / rp.file).string(), rp.obj, extra, pflags, kRuntimeWeight);
             }
             for (std::size_t i = 0; i < vendored.size(); i++) {
                 const Vendored& v = vendored[i];
@@ -4098,6 +4118,7 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
     // Windows the PDB keeps the unique name, which the executable records, so debuggers find it.
     std::string stamp = unique_stamp();
     std::string temp_exe = (fs::path(tc.cache) / "bin" / (exe_key + "." + stamp + suffix)).string();
+    std::string link_to;  // the name the linker is given, where it isn't `temp_exe`
 #ifdef _WIN32
     fs::path temp_cdylib_dir;
     std::string temp_implib, final_implib, temp_pdb;
@@ -4112,6 +4133,9 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
         final_implib = fs::path(r.exe).replace_extension(".lib").string();
         temp_pdb = (fs::path(tc.cache) / "bin" / (exe_key + "." + stamp + ".pdb")).string();
         if (tc.mingw) {
+            // clang adds `.exe` to a name without a suffix, but not to one that ends with a dot, which
+            // Windows drops.
+            if (fs::path(dll_name).extension().empty()) link_to = temp_exe + ".";
             link_flags.push_back("-Xlinker");
             link_flags.push_back("--pdb=" + temp_pdb);
             link_flags.push_back("-Xlinker");
@@ -4141,7 +4165,7 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
     auto put_together = [&]() {
         return staticlib ? archive_objects(tc, inputs, temp_exe, verbose)
                : wasm    ? link_wasm(tc, inputs, temp_exe, link_flags, verbose)
-                         : link_program(tc, inputs, temp_exe, link_flags, verbose);
+                         : link_program(tc, inputs, link_to.empty() ? temp_exe : link_to, link_flags, verbose);
     };
     bool linked = put_together();
     if (!linked && std::any_of(inputs.begin(), inputs.end(), [](const std::string& f) { return !file_exists(f); })) {

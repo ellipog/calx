@@ -1,0 +1,575 @@
+// Checks std.kernels against plain loops on random values.
+//
+//     calx run --release tools/kernels/check.calx -- [--seed N] [--count N]
+//
+// Each kernel runs `count` times on lists of every length from 0 to a few vectors and at every
+// offset, with ends of ranges, halves, infinities and NaNs among the values, and the whole list
+// it wrote is compared with what the loop in its description gives, element by element, so one
+// written past the stretch is found too. Floats are compared by their bits, but for NaNs, which
+// are all alike. The last line is a hash of every result: it's the same in a debug build, in a
+// release build at each `--cpu` level, and on every system. tests/std/kernels_levels.calx runs it
+// at each level.
+import std.env
+import std.kernels
+import std.kernels.{Box3, Boxes, Colors, Matrix, Range, Rows}
+import std.process
+import std.random.{Random}
+
+struct Check {
+    r: Random
+    hash: u64
+    wrong: i32
+    runs: i32
+}
+
+impl Check {
+    fn note(mut self, x: u64) {
+        self.hash = (self.hash ^ x) * 1099511628211
+    }
+
+    fn fail_in(mut self, what: str, i: usize, got: String, want: String) {
+        self.wrong += 1
+        if self.wrong <= 30 {
+            println("{what} at {i}: got {got}, not {want}")
+        }
+    }
+
+    fn i16s(mut self, what: str, got: List<i16>, want: List<i16>) {
+        self.runs += 1
+        assert(got.len() == want.len())
+        for i in 0usize..got.len() {
+            self.note(u64.wrap(got[i]))
+            if got[i] != want[i] {
+                self.fail_in(what, i, "{got[i]}", "{want[i]}")
+            }
+        }
+    }
+
+    fn u8s(mut self, what: str, got: List<u8>, want: List<u8>) {
+        self.runs += 1
+        assert(got.len() == want.len())
+        for i in 0usize..got.len() {
+            self.note(u64(got[i]))
+            if got[i] != want[i] {
+                self.fail_in(what, i, "{got[i]}", "{want[i]}")
+            }
+        }
+    }
+
+    fn u32s(mut self, what: str, got: List<u32>, want: List<u32>) {
+        self.runs += 1
+        if got.len() != want.len() {
+            self.fail_in(what, got.len(), "that many", "{want.len()}")
+            return
+        }
+        for i in 0usize..got.len() {
+            self.note(u64(got[i]))
+            if got[i] != want[i] {
+                self.fail_in(what, i, "{got[i]}", "{want[i]}")
+            }
+        }
+    }
+
+    fn f32s(mut self, what: str, got: List<f32>, want: List<f32>) {
+        self.runs += 1
+        assert(got.len() == want.len())
+        for i in 0usize..got.len() {
+            let (g, w) = (bits(got[i]), bits(want[i]))
+            self.note(u64(g))
+            if g != w {
+                self.fail_in(what, i, "{got[i]}", "{want[i]}")
+            }
+        }
+    }
+
+    // A length for a list: often short, so every tail comes up, and sometimes a few vectors.
+    fn length(mut self) -> usize {
+        return if self.r.chance(0.7) { self.r.index(70) } else { self.r.index(400) }
+    }
+
+    fn i16_value(mut self) -> i16 {
+        let ends: [i16; 8] = [-32768, -32767, -1, 0, 1, 2, 32766, 32767]
+        return if self.r.chance(0.3) { ends[self.r.index(8)] } else { i16.wrap(self.r.next_u32()) }
+    }
+
+    fn f32_value(mut self) -> f32 {
+        let odd: [f32; 14] = [0.0, -0.0, 1.0, -1.0, 0.99999994, -1.0000001, 0.5, 1.5, 0.000015258789, 0.000045776367, -0.000015258789,
+            f32.INFINITY, f32.NEG_INFINITY, f32.NAN]
+        let k = self.r.below(10)
+        if k < 2 {
+            return odd[self.r.index(14)]
+        }
+        if k == 2 {
+            return f32.from_bits(self.r.next_u32())
+        }
+        if k < 5 {
+            // Halfway between two 16-bit samples, where rounding is decided.
+            return (f32.nearest(self.r.range(-32768, 32768)) + 0.5) / 32768.0
+        }
+        return f32.nearest(self.r.uniform(-1.1, 1.1))
+    }
+
+    fn i16_list(mut self, n: usize) -> List<i16> {
+        var xs = List<i16>()
+        for _ in 0usize..n {
+            let x = self.i16_value()
+            xs.push(x)
+        }
+        return xs
+    }
+
+    fn f32_list(mut self, n: usize) -> List<f32> {
+        var xs = List<f32>()
+        for _ in 0usize..n {
+            let x = self.f32_value()
+            xs.push(x)
+        }
+        return xs
+    }
+
+    // `n` random bytes, and up to `more - 1` more.
+    fn bytes(mut self, n: usize, more: u64) -> List<u8> {
+        let extra = usize.wrap(self.r.below(more))
+        return self.r.bytes(n + extra)
+    }
+
+    // How a stretch of `src` goes into `out`: (at, from, n, out's length, src's length).
+    fn stretch(mut self) -> (usize, usize, usize, usize, usize) {
+        let n = self.length()
+        let (at, from) = (self.r.index(18), self.r.index(18))
+        return (at, from, n, at + n + self.r.index(18), from + n + self.r.index(18))
+    }
+}
+
+fn bits(x: f32) -> u32 {
+    return if x.is_nan() { 0x7FC00000u32 } else { x.to_bits() }
+}
+
+fn clamp16(x: i64) -> i16 {
+    return if x < -32768 { -32768i16 } else if x > 32767 { 32767i16 } else { i16.wrap(x) }
+}
+
+// `x * scale` to the nearest integer, halves to the even one, from `-scale` to `scale - 1`.
+fn quantized(x: f32, scale: f64) -> i64 {
+    if x.is_nan() {
+        return 0
+    }
+    let y = f64(x) * scale
+    if y <= -scale {
+        return i64.saturate(-scale)
+    }
+    if y >= scale - 1.0 {
+        return i64.saturate(scale - 1.0)
+    }
+    let low = y.floor()
+    let over = y - low
+    let down = i64.saturate(low)
+    if over > 0.5 or (over == 0.5 and down % 2 != 0) {
+        return down + 1
+    }
+    return down
+}
+
+fn audio(c: mut Check, which: i32) {
+    let (at, from, n, out_len, src_len) = c.stretch()
+    if which == 0 {
+        var out = c.i16_list(out_len)
+        let src = c.i16_list(src_len)
+        var want = out.copy()
+        for i in 0usize..n {
+            want[at + i] = clamp16(i64(out[at + i]) + i64(src[from + i]))
+        }
+        kernels.mix_i16(mut out, src, at, from, some(n))
+        c.i16s("mix_i16", out, want)
+    } else if which == 1 {
+        var out = c.i16_list(out_len)
+        let src = c.i16_list(src_len)
+        let ends: [i64; 6] = [-65535, 65535, 0, 32768, -32768, 1]
+        let gain = if c.r.chance(0.4) { ends[c.r.index(6)] } else { c.r.range(-65535, 65536) }
+        var want = out.copy()
+        for i in 0usize..n {
+            want[at + i] = clamp16(i64(out[at + i]) + (i64(src[from + i]) * gain * 2 + 32768).floor_div(65536))
+        }
+        kernels.mix_scaled_i16(mut out, src, i32.wrap(gain), at, from, some(n))
+        c.i16s("mix_scaled_i16", out, want)
+    } else if which == 2 {
+        let len = n + 40
+        let (a, b) = (c.r.index(41), c.r.index(41))
+        var xs = c.i16_list(len)
+        let was = xs.copy()
+        var want = xs.copy()
+        for i in 0usize..n {
+            want[a + i] = clamp16(i64(was[a + i]) + i64(was[b + i]))
+        }
+        kernels.mix_within_i16(mut xs, a, b, n)
+        c.i16s("mix_within_i16", xs, want)
+    } else if which == 3 {
+        var out = c.f32_list(out_len)
+        let src = c.f32_list(src_len)
+        let gain = c.f32_value()
+        var want = out.copy()
+        for i in 0usize..n {
+            let part = src[from + i] * gain
+            want[at + i] = out[at + i] + part
+        }
+        kernels.mix_f32(mut out, src, gain, at, from, some(n))
+        c.f32s("mix_f32", out, want)
+    } else if which == 4 {
+        var xs = c.f32_list(src_len)
+        // Rounding shows in ordinary numbers, which a NaN or an infinity would hide.
+        if c.r.chance(0.8) {
+            for x in mut xs {
+                if not (x.abs() < 100.0) {
+                    x = 0.1
+                }
+            }
+        }
+        var lanes: [f32; 8] = [0.0; 8]
+        let whole = n - n % 8
+        for i in 0usize..whole {
+            lanes[i % 8] += xs[from + i]
+        }
+        var want: f32 = 0.0
+        for k in 0usize..8 {
+            want = if k == 0 { lanes[0] } else { want + lanes[k] }
+        }
+        for i in whole..n {
+            want += xs[from + i]
+        }
+        c.f32s("sum_f32", [kernels.sum_f32(xs, from, some(n))], [want])
+    } else if which == 5 {
+        var out = c.f32_list(out_len)
+        let src = c.i16_list(src_len)
+        var want = out.copy()
+        for i in 0usize..n {
+            want[at + i] = f32.nearest(f64(src[from + i]) / 32768.0)
+        }
+        kernels.i16_to_f32(mut out, src, at, from, some(n))
+        c.f32s("i16_to_f32", out, want)
+    } else if which == 6 {
+        var out = c.i16_list(out_len)
+        let src = c.f32_list(src_len)
+        var want = out.copy()
+        for i in 0usize..n {
+            want[at + i] = clamp16(quantized(src[from + i], 32768.0))
+        }
+        kernels.f32_to_i16(mut out, src, at, from, some(n))
+        c.i16s("f32_to_i16", out, want)
+    } else if which == 7 {
+        var out = c.f32_list(out_len)
+        var src = c.bytes(src_len * 3, 3)
+        if n > 0 {
+            for k in 0usize..3 {
+                src[from * 3 + k] = if k == 2 { 128 } else { 0 }
+            }
+        }
+        var want = out.copy()
+        for i in 0usize..n {
+            let b = (from + i) * 3
+            var x = i64(src[b]) + i64(src[b + 1]) * 256 + i64(src[b + 2]) * 65536
+            if x >= 8388608 {
+                x -= 16777216
+            }
+            want[at + i] = f32.nearest(f64.nearest(x) / 8388608.0)
+        }
+        kernels.i24_to_f32(mut out, src, at, from, some(n))
+        c.f32s("i24_to_f32", out, want)
+    } else if which == 8 {
+        var out = c.bytes(out_len * 3, 3)
+        let src = c.f32_list(src_len)
+        var want = out.copy()
+        for i in 0usize..n {
+            let x = quantized(src[from + i], 8388608.0).floor_mod(16777216)
+            want[(at + i) * 3] = u8.wrap(x % 256)
+            want[(at + i) * 3 + 1] = u8.wrap(x / 256 % 256)
+            want[(at + i) * 3 + 2] = u8.wrap(x / 65536)
+        }
+        kernels.f32_to_i24(mut out, src, at, from, some(n))
+        c.u8s("f32_to_i24", out, want)
+    } else if which == 9 {
+        let odd = c.r.index(2)
+        var out = c.i16_list(out_len * 2 + odd)
+        let left = c.i16_list(src_len)
+        let more = c.r.index(3)
+        let right = c.i16_list(src_len + more)
+        var want = out.copy()
+        for i in 0usize..n {
+            want[(at + i) * 2] = left[from + i]
+            want[(at + i) * 2 + 1] = right[from + i]
+        }
+        kernels.interleave2(mut out, left, right, at, from, some(n))
+        c.i16s("interleave2", out, want)
+    } else {
+        var left = c.f32_list(out_len)
+        let more = c.r.index(3)
+        var right = c.f32_list(out_len + more)
+        let odd = c.r.index(2)
+        let src = c.f32_list(src_len * 2 + odd)
+        var want_left = left.copy()
+        var want_right = right.copy()
+        for i in 0usize..n {
+            want_left[at + i] = src[(from + i) * 2]
+            want_right[at + i] = src[(from + i) * 2 + 1]
+        }
+        kernels.deinterleave2(mut left, mut right, src, at, from, some(n))
+        c.f32s("deinterleave2", left, want_left)
+        c.f32s("deinterleave2", right, want_right)
+    }
+}
+
+// The numbers std.kernels states for a matrix and a range, worked out again from the shares of
+// red and blue, in floats: Y's three, then U's, then V's.
+fn numbers(matrix: Matrix, range: Range) -> [i64; 9] {
+    let kr = if matrix == Matrix.Bt601 { 0.299 } else { 0.2126 }
+    let kb = if matrix == Matrix.Bt601 { 0.114 } else { 0.0722 }
+    let steps = if range == Range.Limited { 219.0 } else { 255.0 }
+    let color = if range == Range.Limited { 224.0 } else { 255.0 }
+    let whole = i64.round(steps / 255.0 * 65536.0)
+    let (yr, yb) = (i64.round(kr * steps / 255.0 * 65536.0), i64.round(kb * steps / 255.0 * 65536.0))
+    let half = i64.round(color / 255.0 * 32768.0)
+    let ur = -i64.round(kr / (1.0 - kb) * color / 255.0 * 32768.0)
+    let vb = -i64.round(kb / (1.0 - kr) * color / 255.0 * 32768.0)
+    return [yr, whole - yr - yb, yb, ur, -half - ur, half, half, -half - vb, vb]
+}
+
+fn clamp8(x: i64) -> u8 {
+    return u8.wrap(if x < 0 { 0i64 } else if x > 255 { 255i64 } else { x })
+}
+
+fn pictures(c: mut Check, planar: bool) {
+    let matrix = if c.r.coin() { Matrix.Bt601 } else { Matrix.Bt709 }
+    let range = if c.r.coin() { Range.Limited } else { Range.Full }
+    let m = numbers(matrix, range)
+    let black = if range == Range.Limited { 16i64 } else { 0i64 }
+    let (w, h) = (c.r.index(75), c.r.index(7))
+    let (cw, ch) = ((w + 1) / 2, (h + 1) / 2)
+    let px_rows = Rows { at: c.r.index(9), stride: w * 4 + c.r.index(9) }
+    let y_rows = Rows { at: c.r.index(9), stride: w + c.r.index(9) }
+    let a_rows = Rows { at: c.r.index(9), stride: if planar { cw } else { cw * 2 } + c.r.index(9) }
+    let b_rows = Rows { at: c.r.index(9), stride: cw + c.r.index(9) }
+    var px = c.r.bytes(px_rows.at + px_rows.stride * h)
+    if c.r.chance(0.3) {
+        // Only black, white and the pure colours, whose results are at the ends.
+        for x in mut px {
+            x = if x < 128 { 0 } else { 255 }
+        }
+    }
+    var y = c.r.bytes(y_rows.at + y_rows.stride * h)
+    var a = c.r.bytes(a_rows.at + a_rows.stride * ch)
+    var b = c.r.bytes(b_rows.at + b_rows.stride * ch)
+    var want_y = y.copy()
+    var want_a = a.copy()
+    var want_b = b.copy()
+    for row in 0usize..h {
+        for x in 0usize..w {
+            let p = px_rows.at + row * px_rows.stride + x * 4
+            let sum = m[0] * i64(px[p + 2]) + m[1] * i64(px[p + 1]) + m[2] * i64(px[p])
+            want_y[y_rows.at + row * y_rows.stride + x] = clamp8((sum + black * 65536 + 32768).floor_div(65536))
+        }
+    }
+    for row in 0usize..ch {
+        for x in 0usize..cw {
+            var sums: [i64; 3] = [0; 3]
+            for dy in 0usize..2 {
+                for dx in 0usize..2 {
+                    let p = px_rows.at + (row * 2 + dy).min(h - 1) * px_rows.stride + (x * 2 + dx).min(w - 1) * 4
+                    for k in 0usize..3 {
+                        sums[k] += i64(px[p + k])
+                    }
+                }
+            }
+            let u = clamp8((m[3] * sums[2] + m[4] * sums[1] + m[5] * sums[0] + 131072).floor_div(262144) + 128)
+            let v = clamp8((m[6] * sums[2] + m[7] * sums[1] + m[8] * sums[0] + 131072).floor_div(262144) + 128)
+            if planar {
+                want_a[a_rows.at + row * a_rows.stride + x] = u
+                want_b[b_rows.at + row * b_rows.stride + x] = v
+            } else {
+                want_a[a_rows.at + row * a_rows.stride + x * 2] = u
+                want_a[a_rows.at + row * a_rows.stride + x * 2 + 1] = v
+            }
+        }
+    }
+    let colors = Colors.new(matrix, range)
+    if planar {
+        kernels.bgra_to_i420(mut y, y_rows, mut a, a_rows, mut b, b_rows, px, px_rows, w, h, colors)
+        c.u8s("bgra_to_i420's v", b, want_b)
+    } else {
+        kernels.bgra_to_nv12(mut y, y_rows, mut a, a_rows, px, px_rows, w, h, colors)
+    }
+    c.u8s(if planar { "bgra_to_i420's y" } else { "bgra_to_nv12's y" }, y, want_y)
+    c.u8s(if planar { "bgra_to_i420's u" } else { "bgra_to_nv12's uv" }, a, want_a)
+}
+
+fn movement(c: mut Check, which: i32) {
+    if which == 0 {
+        let (at, from, n, out_len, src_len) = c.stretch()
+        var x = List<f64>()
+        for _ in 0usize..out_len {
+            x.push(c.r.normal(0.0, 1000.0))
+        }
+        var v = List<f64>()
+        for _ in 0usize..src_len {
+            v.push(c.r.normal(0.0, 3.0))
+        }
+        var want = x.copy()
+        for i in 0usize..n {
+            let step = v[from + i] * 0.05
+            want[at + i] = x[at + i] + step
+        }
+        kernels.advance_f64(mut x, v, 0.05, at, from, some(n))
+        c.runs += 1
+        for i in 0usize..x.len() {
+            c.note(x[i].to_bits())
+            if x[i].to_bits() != want[i].to_bits() {
+                c.fail_in("advance_f64", i, "{x[i]}", "{want[i]}")
+            }
+        }
+        return
+    }
+    let n = c.length()
+    var x = c.f32_list(n)
+    var v = c.f32_list(n)
+    let (low, high): (f32, f32) = if c.r.coin() { (-1.0, 1.0) } else { (0.0, 0.0) }
+    var want_x = x.copy()
+    var want_v = v.copy()
+    for i in 0usize..n {
+        let step = v[i] * 0.25
+        let to = x[i] + step
+        want_x[i] = to
+        if to < low {
+            want_x[i] = low
+            want_v[i] = -v[i]
+        }
+        if to > high {
+            want_x[i] = high
+            want_v[i] = -v[i]
+        }
+    }
+    kernels.bounce_f32(mut x, mut v, 0.25, low, high)
+    c.f32s("bounce_f32's x", x, want_x)
+    c.f32s("bounce_f32's v", v, want_v)
+}
+
+fn collisions(c: mut Check, ids: mut List<u32>) {
+    let n = c.length()
+    var boxes = Boxes.new()
+    var all = List<Box3>()
+    for _ in 0usize..n {
+        let b = some_box(mut c.r)
+        all.push(b)
+        boxes.push(b)
+    }
+    let q = some_box(mut c.r)
+    var want = List<u32>()
+    for i in 0usize..n {
+        let b = all[i]
+        let apart_x = not (b.min_x < q.max_x) or not (q.min_x < b.max_x)
+        let apart_y = not (b.min_y < q.max_y) or not (q.min_y < b.max_y)
+        let apart_z = not (b.min_z < q.max_z) or not (q.min_z < b.max_z)
+        if not (apart_x or apart_y or apart_z) {
+            want.push(u32.wrap(i))
+        }
+    }
+    kernels.overlap_ids(mut ids, boxes, q)
+    c.u32s("overlap_ids", ids, want)
+}
+
+// A box with whole numbers for sides, so two often touch, which isn't an overlap.
+fn some_box(r: mut Random) -> Box3 {
+    var v: [f32; 6] = [0.0; 6]
+    for k in 0usize..3 {
+        let low = r.range(0, 8)
+        v[k] = f32.nearest(low)
+        v[k + 3] = f32.nearest(low + r.range(0, 5))
+    }
+    if r.chance(0.05) {
+        v[r.index(6)] = f32.NAN
+    }
+    return Box3 { min_x: v[0], min_y: v[1], min_z: v[2], max_x: v[3], max_y: v[4], max_z: v[5] }
+}
+
+fn palettes(c: mut Check, which: i32) {
+    let (at, from, n, out_len, src_len) = c.stretch()
+    let size = 1 + c.r.index(256)
+    if which == 0 {
+        var src = c.r.bytes(src_len)
+        for i in 0usize..n {
+            src[from + i] = u8.wrap(usize(src[from + i]) % size)
+        }
+        var table = List<u32>()
+        for _ in 0usize..size {
+            table.push(c.r.next_u32())
+        }
+        var out: List<u32> = [7; out_len]
+        var want = out.copy()
+        for i in 0usize..n {
+            want[at + i] = table[usize(src[from + i])]
+        }
+        kernels.lookup(mut out, src, table, at, from, some(n))
+        c.u32s("lookup", out, want)
+        return
+    }
+    var src = c.r.bytes(src_len)
+    for x in mut src {
+        x &= 15
+    }
+    var packed = c.r.bytes(out_len)
+    var want = packed.copy()
+    for i in 0usize..n {
+        if i % 2 == 0 {
+            want[at + i / 2] = src[from + i]
+        } else {
+            want[at + i / 2] += src[from + i] * 16
+        }
+    }
+    kernels.pack4(mut packed, src, at, from, some(n))
+    c.u8s("pack4", packed, want)
+    var back = c.r.bytes(src_len)
+    var want_back = back.copy()
+    for i in 0usize..n {
+        want_back[from + i] = src[from + i]
+    }
+    kernels.unpack4(mut back, packed, n, from, at)
+    c.u8s("unpack4", back, want_back)
+}
+
+fn stop(why: String) {
+    eprintln("kernels check: {why}")
+    process.exit(2)
+}
+
+fn main() {
+    let a = env.args()
+    var seed: u64 = 1
+    var count: i32 = 2000
+    var k: usize = 0
+    while k < a.len() {
+        if a[k] == "--seed" and k + 1 < a.len() {
+            seed = u64.parse(a[k + 1].copy()) ?? 1
+        } else if a[k] == "--count" and k + 1 < a.len() {
+            count = i32.parse(a[k + 1].copy()) ?? 2000
+        } else {
+            stop("usage: calx run --release tools/kernels/check.calx -- [--seed N] [--count N]")
+        }
+        k += 2
+    }
+    var c = Check { r: Random.new(seed), hash: 14695981039346656037, wrong: 0, runs: 0 }
+    var ids = List<u32>()
+    for _ in 0..count {
+        for which in 0..11 {
+            audio(mut c, which)
+        }
+        pictures(mut c, false)
+        pictures(mut c, true)
+        movement(mut c, 0)
+        movement(mut c, 1)
+        collisions(mut c, mut ids)
+        palettes(mut c, 0)
+        palettes(mut c, 1)
+    }
+    println("{c.runs} lists compared: {c.wrong} wrong")
+    println("{c.hash:016x}")
+    if c.wrong > 0 {
+        process.exit(1)
+    }
+}

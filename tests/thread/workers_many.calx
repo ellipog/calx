@@ -1,0 +1,112 @@
+// A group that starts a worker for each job, for as long as the program runs: it keeps none of the
+// system's objects for those that have ended, so no number of jobs runs it out of them. Ending such a
+// group takes no time worth naming, though a debug build has checked each job's locks against all the
+// others'. And with many workers that each end after all before them, saying so and ending the group
+// take no longer than there are pairs.
+
+import std.c.{CLibrary}
+import std.env.{os}
+import std.fs.{list}
+import std.sync.{Lock, Stop}
+import std.thread.{sleep}
+import std.time.{Instant}
+import std.workers.{Ending, Group, Work, WorkerId}
+
+struct Job {
+    n: i32
+    done: Sender<i32>
+}
+
+impl Work for Job {
+    fn run(own self, stop: Stop) {
+        var done = self.done
+        if not unsafe { stop.is_told() } {
+            done.send(self.n)
+        }
+    }
+}
+
+// Takes a lock that all of them share.
+struct Shares {
+    lock: Lock
+}
+
+impl Work for Shares {
+    fn run(own self, stop: Stop) {
+        assert(not unsafe { stop.is_cancelled() })
+        unsafe { self.lock.take() }.give()
+    }
+}
+
+struct Waits {}
+
+impl Work for Waits {
+    fn run(own self, stop: Stop) {
+        _ = unsafe { stop.wait() }
+    }
+}
+
+// How many objects of the system this program has open: handles on Windows, and elsewhere files.
+fn objects() -> usize {
+    if os() != "windows" {
+        return list(String("/dev/fd"))!.len()
+    }
+    let kernel = unsafe { CLibrary.open(String("kernel32.dll")) }!
+    unsafe {
+        let this = kernel.symbol("GetCurrentProcess").to_fn<extern "C" fn() -> *u8>()
+        let count = kernel.symbol("GetProcessHandleCount").to_fn<extern "C" fn(*u8, *u32) -> i32>()
+        var n = 0u32
+        _ = count(this(), addr_of(mut n))
+        return usize(n)
+    }
+}
+
+fn main() {
+    var done = Receiver<i32>()
+    var g = Group.new()
+    var before = 0usize
+    var sum = 0
+    for n in 0..500 {
+        _ = unsafe { g.start(String("job"), Job { n: n, done: done.sender() }) }!
+        sum += done.wait() ?? 0
+        // Those that ended are let go of as the next starts, but the last few may be ending yet.
+        if n == 20 {
+            before = objects()
+        }
+    }
+    println("{sum}, few more objects: {objects() < before + 60}")    // out: 124750, few more objects: true
+    // On a busy computer the last ones take a moment to end.
+    while g.running() > 0 {
+        unsafe { sleep(1000000) }
+    }
+    let r = unsafe { g.finish(Ending.Drain) }
+    println("{r.workers.len()} ended, {r.panics()} panicked")    // out: 500 ended, 0 panicked
+
+    let start = unsafe { Instant.now() }
+    let lock = Lock.new("shared")
+    var many = Group.new()
+    for _ in 0..6000 {
+        _ = unsafe { many.start(String("shares"), Shares { lock: lock.share() }) }!
+    }
+    let started = unsafe { Instant.now() }
+    let all = unsafe { many.finish(Ending.Drain) }
+    let finished = unsafe { Instant.now() }
+    println("{all.workers.len()} ended, soon: {finished.secs_since(started) * 4.0 < started.secs_since(start)}")
+    // out: 6000 ended, soon: true
+
+    // There are 2 to the power of 26 ways from the last of these to the first.
+    let from = unsafe { Instant.now() }
+    var dense = Group.new()
+    var ids: List<WorkerId> = []
+    for _ in 0..28 {
+        ids.push(unsafe { dense.start(String("dense"), Waits {}, after: ids.copy()) }!)
+    }
+    let last = unsafe { dense.start(String("last"), Waits {}) }!
+    for id in ids {
+        dense.ends_before(id, last)
+    }
+    let ended = unsafe { dense.finish(Ending.Drain) }
+    let took = unsafe { Instant.now() }.secs_since(from)
+    println("{ended.workers.len()} ended, `{ended.workers[28].name}` at the end, in time: {took < 3.0}")
+    // out: 29 ended, `last` at the end, in time: true
+}

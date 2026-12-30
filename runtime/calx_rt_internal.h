@@ -90,6 +90,7 @@ extern _Thread_local int cx_rt_out_held;
 extern _Thread_local panic_capture* cx_rt_panic_cap;
 extern _Thread_local char cx_rt_thread_name[NAME_CAP];
 extern _Thread_local int cx_rt_par_service;
+extern _Thread_local int cx_rt_main_thread;
 extern _Thread_local ctx_stack cx_rt_my_ctx;
 extern int cx_rt_rt_state;
 extern int cx_rt_catch_ever;
@@ -109,6 +110,11 @@ extern cx_u32 cx_rt_lib_stopped;
 extern _Thread_local cx_u32 cx_rt_lib_my_run;
 extern int cx_rt_lib_ever_panicked;
 void cx_rt_lib_tell_threads(void);
+void cx_rt_term_disarm(void);
+void cx_rt_par_end_main(void);
+#ifdef _WIN32
+int cx_rt_os_ending(void);
+#endif
 #endif
 
 int cx_rt_flush_out(void);

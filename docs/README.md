@@ -22,6 +22,7 @@ Installing Calx, then learning it by building one small program, `stash`, which 
 5. [The stash](guide/stash.md): a sorted map, parameters that own or change what they're given, `try`, the whole program, and modules
 6. [Packages](guide/packages.md): code from another folder or git repository, with `calx.toml`, path and git dependencies, `calx.lock`, builds that work offline, and the C and C++ a package compiles
 7. [Coming from Python](guide/from-python.md): the Python a script reaches for next to the Calx that does the same, from text, lists and files to JSON, CSV, the web and dates, and where Calx differs on purpose
+8. [Between two threads](guide/queues.md): a queue with a fixed amount of room between a thread that can't wait and one that may be slow, what goes when it's full, pictures that stay where they are, and ending both without losing anything
 
 ### Reference
 
@@ -80,7 +81,7 @@ The `std` modules, one page each ([modules](reference/modules.md#the-standard-li
 5. [std.env](std/env.md): the command-line arguments, the environment variables, the system the program runs on, and the user it runs as
 6. [std.pool](std/pool.md): the threads `parallel for` runs on
 7. [std.net](std/net.md): TCP connections and UDP sockets driven by events, on IOCP, epoll and kqueue, with multicast, IP addresses and the machine's interfaces
-8. [std.hint](std/hint.md): `black_box`, `likely`, and `unlikely`, hints to the optimizer for benchmarks and hot branches
+8. [std.hint](std/hint.md): `black_box`, `likely`, and `unlikely`, hints to the optimizer for benchmarks and hot branches, and `spin`, one to the processor for a loop that waits
 9. [std.text.mutf8](std/text-mutf8.md): Java's Modified UTF-8, as `DataOutputStream.writeUTF` writes it
 10. [std.mail](std/mail.md): messages between actors, delivered at the barrier in order of sender, then of sending
 11. [std.hash](std/hash.md): MD5, SHA-1, SHA-256, SHA-384, SHA-512, and HMAC, PBKDF2 and HKDF with any of them, as Java's `MessageDigest` and `Mac` and Python's `hashlib` give them, with SHA-1 and SHA-256 on the processor's SHA instructions, and BLAKE2b and BLAKE2s
@@ -159,6 +160,17 @@ The `std` modules, one page each ([modules](reference/modules.md#the-standard-li
 84. [std.schedule](std/schedule.md): a program's threads run in every order that can matter, or in many at random, and the order that fails taken again
 85. [std.sim](std/sim.md): a clock, chance, files and a network as interfaces, with ones in memory that a test decides, down to a power cut and a lost packet
 86. [std.replay](std/replay.md): a log of what a program was told by the world outside, which runs it again the same way and says where a run first differs
+87. [std.sync](std/sync.md): events and sets of them, stop tokens, waits on a word in memory, and locks whose order a debug build checks
+88. [std.ring](std/ring.md): a ring one thread puts items in and another takes them from, with no lock, allocation or wait on either side, for threads that can't be late
+89. [std.bounded](std/bounded.md): a list and a deque with room for a fixed number of items, which give back the one past it instead of growing
+90. [std.buffers](std/buffers.md): a pool of aligned buffers that go to other threads and to devices, and come back when the last of them is done
+91. [std.stage](std/stage.md): a queue with room for a fixed number of items between two steps, with a policy for when the second falls behind
+92. [std.workers](std/workers.md): a group of threads that ends before whoever made it goes on, with stopping, draining in order, and panics reported
+93. [std.probe](std/probe.md): what a part of a program makes its thread do, counted as it runs: memory taken and given back, locks, waits and calls to the system, to test a function held to a contract
+94. [std.kernels](std/kernels.md): loops over whole lists that become vector code and give the same bits everywhere: mixing and converting audio, BGRA to NV12 and I420, moving points, finding overlapping boxes, and palettes
+95. [std.layout](std/layout.md): tables of structs laid out as rows, columns or blocks, with the fields a loop seldom reads kept apart, and cells that keep each thread's writes off the others' cache lines
+96. [std.blocks](std/blocks.md): parallel sums, fills and collected lists whose result never depends on the number of threads, and a grain that keeps small jobs where they're called
+97. [std.observe](std/observe.md): counters for what only a running program can say, its slowest turns, how full its queues got, how evenly threads shared work and how much was copied, as text or JSON
 
 ### Java compatibility
 
@@ -171,6 +183,7 @@ Hash tables that iterate in exactly the order Java's or fastutil's do, for code 
 
 1. [Roadmap](roadmap.md): what's built, what's being built now, and what comes after
 2. [Calx spec](CALX_SPEC.md): the design of every feature that isn't built yet
+3. [Fewer allocations and copies](design-notes/fewer-allocations.md): what the compiler does so that code allocates and copies less, the generated C for each change and their combined effect on program size, build time and memory
 
 ### Performance
 
@@ -188,6 +201,7 @@ Hash tables that iterate in exactly the order Java's or fastutil's do, for code 
 | Reference | `reference/` | One page per shipped feature: syntax, meaning, examples, errors | Yes |
 | Standard library | `std/` | One page per `std` module | Yes |
 | Spec | `CALX_SPEC.md` | Features that are designed but not built yet | Yes, until the feature ships |
+| Design notes | `design-notes/` | What was measured and decided, and why | No |
 
 A feature lives in exactly one normative place. When it ships, its spec section moves to a reference page, and a link is left behind in the spec.
 

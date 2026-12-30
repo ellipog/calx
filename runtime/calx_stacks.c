@@ -62,6 +62,7 @@
 #include <sys/syscall.h>
 #endif
 #endif
+#include "calx_probe.h"
 
 CX_COLD void cx_panic_text(const char* at, const char* message);
 void cx_test_dirty(void);

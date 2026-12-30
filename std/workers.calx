@@ -1,0 +1,468 @@
+/// A group of threads that ends before whoever made it goes on.
+///
+/// A thread that's started and forgotten may still be working when what it works with is gone, and
+/// if it panics nobody hears of it but by the program ending. A `Group` owns the threads it starts. It
+/// can't end before they have: `finish` waits for each, in an order in which none ends while another
+/// still sends to it, and says how each went, and a group that's just dropped cancels them and
+/// waits. A worker that panics ends alone, and the group has the panic.
+///
+/// A worker is asked to stop, not made to. It's given a `Stop`, which it looks at between two
+/// pieces of work, or waits on together with what it waits for. One that never looks is waited for
+/// for as long as it goes on.
+module std.workers
+
+import std.panic.{isolate_owned, Panic}
+import std.sync.{Event, FOREVER, Stop}
+import std.thread.{Task, stopping}
+
+extern "C" {
+    fn cx_clock_ns() -> u64
+    fn cx_sync_serial() -> u64
+    fn cx_sync_order_node(name: *const u8, len: usize, task: bool) -> u64
+    fn cx_sync_order_forget(node: u64)
+    fn cx_sync_order_before(node: u64, at: *const u8, len: usize) -> usize
+    fn cx_sync_order_why() -> *const u8
+    fn cx_sync_order_held(node: u64, at: *const u8, len: usize)
+    fn cx_sync_order_checked() -> bool
+    fn cx_thread_set_name(name: *const u8, len: usize)
+    fn memcpy(to: *u8, from: *const u8, n: usize) -> *u8
+}
+
+/// What a worker does. `run` owns the value, and returns when it's done, or soon after `stop` says to
+/// finish or to end now.
+pub interface Work {
+    fn run(own self, stop: Stop)
+}
+
+/// A worker of a group.
+pub struct WorkerId {
+    group: u64,
+    index: usize,
+}
+
+/// How a group ends.
+pub enum Ending {
+    /// Each worker is told to finish what there is, once those that end before it have, and waited for
+    /// however long that takes. Those that end before one that has panicked are told to end now, since
+    /// nobody takes what they send it.
+    Drain,
+    /// The same, for this many nanoseconds. Then those that are left are told to end now.
+    DrainWithin(u64),
+    /// All are told to end now.
+    Cancel,
+}
+
+/// How one worker ended.
+pub struct WorkerEnd {
+    pub name: String,
+    /// The panic it ended with, or `none` when `run` returned.
+    pub panic: Panic?,
+}
+
+/// How a group ended.
+pub struct GroupReport {
+    /// Every worker, in the order in which they ended, with one that ends before another in front of it.
+    pub workers: List<WorkerEnd>,
+    /// Whether the time for `DrainWithin` ran out, so that some were told to end now.
+    pub timed_out: bool,
+    /// How many workers were refused because the group had closed.
+    pub refused: u64,
+}
+
+impl GroupReport {
+    /// How many workers panicked.
+    pub fn panics(self) -> usize {
+        return self.workers.count(|w| w.panic != none)
+    }
+}
+
+struct Worker {
+    name: String
+    // Both `none` once the group has noted that it has ended: a group that goes on for long and starts
+    // one for each job has the system's objects only for those that run.
+    thread: Thread?
+    stop: Stop?
+    // The workers that end before it.
+    after: List<usize>
+    told: bool
+    ended: bool
+    // Told to end now, since one it ends before has panicked.
+    cut: bool
+    // It counts as a lock that its thread has, in a debug build's check of the order of locks.
+    node: u64
+}
+
+struct Finished {
+    index: usize
+    panic: Panic?
+}
+
+struct Ended {
+    index: usize
+    how: WorkerEnd
+}
+
+struct Runner<W> {
+    work: W
+    stop: Stop
+    name: String
+    node: u64
+    index: usize
+    said: Sender<Finished>
+    panicked: Event
+}
+
+fn run_work<W: Work>(input: own (W, Stop)) {
+    let (work, stop) = input
+    work.run(stop)
+}
+
+impl<W: Work> Task for Runner<W> {
+    fn run(own self) {
+        unsafe {
+            cx_thread_set_name(self.name.as_ptr(), self.name.len())
+            cx_sync_order_held(self.node, "".as_ptr(), 0)
+        }
+        var said = self.said
+        let index = self.index
+        match isolate_owned((self.work, self.stop), run_work<W>) {
+            ok => said.send(Finished { index: index, panic: none }),
+            err(p) => {
+                said.send(Finished { index: index, panic: some(p) })
+                self.panicked.set()
+            },
+        }
+    }
+}
+
+/// Threads that end before the group does.
+@handle
+pub struct Group {
+    serial: u64,
+    workers: List<Worker>,
+    ends: List<Ended>,
+    // The workers that panicked, until those that end before them have been told.
+    broke: List<usize>,
+    said: Receiver<Finished>,
+    alarm: Event,
+    open: bool,
+    // Every worker has been waited for.
+    over: bool,
+    refused: u64,
+}
+
+impl Group {
+    /// A group with no workers yet.
+    pub fn new() -> Group {
+        return Group { serial: unsafe { cx_sync_serial() }, workers: [], ends: [], broke: [], said: Receiver<Finished>(), alarm: Event.manual(), open: true, over: false, refused: 0 }
+    }
+
+    /// Starts a thread called `name` that runs `work`, which ends after the workers `after`: those it
+    /// takes work from. Once the group has closed it gives `work` back instead, and counts it.
+    pub unsafe fn start<W: Work + Send>(mut self, name: String, work: own W, after: List<WorkerId> = []) -> WorkerId ! W {
+        if not self.open {
+            self.refused += 1
+            fail work
+        }
+        self.look()
+        let index = self.workers.len()
+        var before: List<usize> = []
+        for id in after {
+            before.push(self.place(id))
+        }
+        unsafe {
+            let node = cx_sync_order_node(name.as_ptr(), name.len(), true)
+            let stop = Stop.new()
+            let runner = Runner<W> {
+                work: work,
+                stop: stop.share(),
+                name: name.copy(),
+                node: node,
+                index: index,
+                said: self.said.sender(),
+                panicked: self.alarm.share(),
+            }
+            let thread = Thread.spawn(runner)
+            self.workers.push(Worker { name: name.copy(), thread: some(thread), stop: some(stop), after: before, told: false, ended: false, cut: false, node: node })
+        }
+        return WorkerId { group: self.serial, index: index }
+    }
+
+    /// Says that `first` ends before `second`, because it sends to it. Panics if `second` ends before
+    /// `first` already, by what was said before, since then neither could.
+    @track_caller
+    pub fn ends_before(mut self, first: WorkerId, second: WorkerId) {
+        let a = self.place(first)
+        let b = self.place(second)
+        if a == b or self.comes_before(b, a) {
+            panic("`{self.workers[b].name}` ends before `{self.workers[a].name}` already, so it can't end after it too")
+        }
+        self.workers[b].after.push(a)
+    }
+
+    /// Takes no more workers from here on. Those there are go on.
+    pub fn close(mut self) {
+        self.open = false
+    }
+
+    /// Tells every worker to end now, and takes no more. It doesn't wait: `finish` does.
+    pub fn cancel(mut self) {
+        self.open = false
+        for w in self.workers {
+            if let s = w.stop {
+                s.cancel()
+            }
+        }
+    }
+
+    /// How many workers haven't ended.
+    pub fn running(mut self) -> usize {
+        self.look()
+        return self.workers.count(|w| not w.ended)
+    }
+
+    /// The names of the workers that have panicked so far.
+    pub fn panicked(mut self) -> List<String> {
+        self.look()
+        var names: List<String> = []
+        for e in self.ends {
+            if e.how.panic != none {
+                names.push(e.how.name.copy())
+            }
+        }
+        return names
+    }
+
+    /// An event that's set once a worker has panicked, for a `WaitSet`: the others go on, and whoever
+    /// has the group says what's to become of them.
+    pub fn trouble(self) -> Event {
+        return self.alarm.share()
+    }
+
+    /// Ends the group as `how` says, waits for every worker, and says how each ended. In a debug
+    /// build it panics if this thread has a lock that one of them takes, since then each could wait for
+    /// the other for ever.
+    @track_caller
+    pub unsafe fn finish(own self, how: Ending) -> GroupReport {
+        var g = self
+        g.check("{caller()}")
+        let timed_out = g.settle(how)
+        return GroupReport { workers: g.in_order(), timed_out: timed_out, refused: g.refused }
+    }
+
+    fn drop(mut self) {
+        if self.over {
+            return
+        }
+        self.check(String("the end of a group"))
+        if not self.workers.all(|w| w.ended) {
+            _ = self.settle(Ending.Cancel)
+            return
+        }
+        // There's nothing to wait for, so this can be inside a `parallel for`, where nothing waits.
+        for w in self.workers {
+            unsafe {
+                cx_sync_order_forget(w.node)
+            }
+        }
+    }
+
+    // How each ended. A worker can be done as soon as the last of its work is there, a moment before
+    // the one that sent it is. So the next is always the first to end whose own come before it.
+    fn in_order(mut self) -> List<WorkerEnd> {
+        var left: List<bool> = []
+        for _ in self.workers {
+            left.push(false)
+        }
+        var ends: List<Ended?> = []
+        while let e = self.ends.pop() {
+            left[e.index] = true
+            ends.push(some(e))
+        }
+        ends.reverse()
+        var all: List<WorkerEnd> = []
+        var first = 0usize
+        while first < ends.len() {
+            // There is one, since `ends_before` lets no order go round.
+            var at = first
+            while at + 1 < ends.len() and not self.is_next(ends[at], left) {
+                at += 1
+            }
+            if let e = ends[at].take() {
+                left[e.index] = false
+                all.push(e.how)
+            }
+            while first < ends.len() and ends[first] == none {
+                first += 1
+            }
+        }
+        return all
+    }
+
+    // Whether none of those that come before it is left.
+    fn is_next(self, ended: Ended?, left: List<bool>) -> bool {
+        let e = ended else return false
+        return not self.workers[e.index].after.any(|k| left[k])
+    }
+
+    // Waits for every worker, and gives whether they had to be told to end after all.
+    fn settle(mut self, how: Ending) -> bool {
+        self.open = false
+        var limit = match how {
+            Ending.Drain => FOREVER,
+            Ending.DrainWithin(ns) => ns,
+            Ending.Cancel => 0,
+        }
+        var timed_out = false
+        if how == Ending.Cancel {
+            self.cancel()
+            limit = FOREVER
+        }
+        let from = unsafe { cx_clock_ns() }
+        loop {
+            self.look()
+            if self.workers.all(|w| w.ended) {
+                break
+            }
+            self.tell()
+            let gone = unsafe { cx_clock_ns() } - from
+            let next = if limit == FOREVER {
+                self.said.wait()
+            } else if gone < limit {
+                unsafe { self.said.wait_for(limit - gone) }
+            } else {
+                none
+            }
+            if let f = next {
+                self.note(f)
+            } else if limit == FOREVER or unsafe { stopping() } {
+                // Only in a library that's stopping, whose queues don't wait: the joins do.
+                self.cancel()
+                break
+            } else if unsafe { cx_clock_ns() } - from >= limit {
+                self.cancel()
+                timed_out = true
+                limit = FOREVER
+            }
+        }
+        for w in mut self.workers {
+            if let t = w.thread.take() {
+                t.join()
+            }
+            // A worker's place in the check of the order of locks stays until here, so that waiting for it
+            // with a lock is told whether or not it has ended already.
+            unsafe {
+                cx_sync_order_forget(w.node)
+            }
+        }
+        self.look()
+        self.over = true
+        return timed_out
+    }
+
+    // Tells the workers to finish that have none left that ends before them, and those to end now that
+    // end before one that has panicked. What it had is never dropped, so the way to it stays open and
+    // full, and one that waits there for room would wait for ever.
+    fn tell(mut self) {
+        while let i = self.broke.pop() {
+            for k in self.workers[i].after.copy() {
+                if self.workers[k].cut {
+                    continue
+                }
+                self.workers[k].cut = true
+                self.broke.push(k)
+                if let s = self.workers[k].stop {
+                    s.cancel()
+                }
+            }
+        }
+        for i in 0..self.workers.len() {
+            if self.workers[i].told {
+                continue
+            }
+            var ready = true
+            for k in self.workers[i].after {
+                ready = ready and self.workers[k].ended
+            }
+            if ready {
+                self.workers[i].told = true
+                if let s = self.workers[i].stop {
+                    s.finish()
+                }
+            }
+        }
+    }
+
+    // Notes the workers that have ended since.
+    fn look(mut self) {
+        while let f = self.said.next() {
+            self.note(f)
+        }
+    }
+
+    fn note(mut self, f: own Finished) {
+        let Finished { index: i, panic: p } = f
+        self.workers[i].ended = true
+        if p != none {
+            self.broke.push(i)
+        }
+        if let t = self.workers[i].thread.take() {
+            // It has said so as the last thing it does.
+            t.join()
+        }
+        if let s = self.workers[i].stop.take() {
+            // For what it may have left behind, which hears no more after this.
+            s.cancel()
+        }
+        self.ends.push(Ended { index: i, how: WorkerEnd { name: self.workers[i].name.copy(), panic: p } })
+    }
+
+    @track_caller
+    fn place(self, id: WorkerId) -> usize {
+        if id.group != self.serial {
+            panic("that worker is another group's")
+        }
+        return id.index
+    }
+
+    // Whether `a` ends before `b`, by any number of steps.
+    fn comes_before(self, a: usize, b: usize) -> bool {
+        var seen: List<bool> = []
+        for _ in self.workers {
+            seen.push(false)
+        }
+        var left: List<usize> = [b]
+        while let i = left.pop() {
+            for k in self.workers[i].after {
+                if k == a {
+                    return true
+                }
+                if not seen[k] {
+                    seen[k] = true
+                    left.push(k)
+                }
+            }
+        }
+        return false
+    }
+
+    // Waiting for a worker is taking a lock that its thread has for as long as it runs.
+    @track_caller
+    fn check(self, at: String) {
+        unsafe {
+            if not cx_sync_order_checked() {
+                return
+            }
+            for w in self.workers {
+                let n = cx_sync_order_before(w.node, at.as_ptr(), at.len())
+                if n > 0 {
+                    var bytes = List<u8>()
+                    bytes.reserve(n)
+                    _ = memcpy(bytes.as_mut_ptr(), cx_sync_order_why(), n)
+                    bytes.set_len(n)
+                    panic(String.from_utf8(bytes) ?? String("a lock that a worker takes is held"))
+                }
+            }
+        }
+    }
+}

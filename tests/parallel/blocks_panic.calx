@@ -1,0 +1,34 @@
+// Panics in blocks of std.blocks: the first block's that has one is the loop's, whichever came first.
+import std.blocks
+import std.panic.{isolate_unsafe}
+
+fn part(from: usize) -> i64 {
+    if from >= 300 {
+        panic("the block from {from}")
+    }
+    return 1
+}
+
+fn words(from: usize) -> List<String> {
+    return ["{part(from)}"]
+}
+
+fn main() {
+    var wrong = 0
+    for _ in 0..50 {
+        match unsafe { isolate_unsafe(|| assert(blocks.reduce(1000, 100, 0i64, |from, _| part(from), |a, b| a + b) == 0)) } {
+            ok => wrong += 1,
+            err(p) => if p.message != "the block from 300" {
+                wrong += 1
+            },
+        }
+        // The lists of the blocks before it own memory.
+        match unsafe { isolate_unsafe(|| assert(blocks.collect(1000, 100, |from, _| words(from)).is_empty())) } {
+            ok => wrong += 1,
+            err(p) => if p.message != "the block from 300" {
+                wrong += 1
+            },
+        }
+    }
+    println("{wrong} wrong")    // out: 0 wrong
+}

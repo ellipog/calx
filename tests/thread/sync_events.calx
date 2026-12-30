@@ -1,0 +1,168 @@
+// std.sync's events, stops and word waits between threads. Every wait here but the ones that are
+// meant to run out has no time limit, so a wake that's lost leaves the test hanging, and a thread
+// that waits uses no processor time: it sleeps until it's woken, and looks at nothing meanwhile.
+
+import std.stacks
+import std.sync
+import std.sync.{Event, Stop, WaitSet}
+import std.thread.{Task, sleep}
+import std.time.{Instant}
+
+// Answers each `ask` with an `answer`, and counts them, until it's told to stop.
+struct Echo {
+    ask: Event
+    answer: Event
+    stop: Stop
+    out: Sender<String>
+}
+
+impl Task for Echo {
+    fn run(own self) {
+        let set = WaitSet.new([self.stop.event(), self.ask.share()])
+        var n = 0
+        while unsafe { set.wait() } == some(1) {
+            n += 1
+            self.answer.set()
+        }
+        self.out.send("answered {n}, cancelled {unsafe { self.stop.is_cancelled() }}")
+    }
+}
+
+// Waits for an event that stays set, with others.
+struct Gate {
+    open: Event
+    out: Sender<u64>
+}
+
+impl Task for Gate {
+    fn run(own self) {
+        self.out.send(0)
+        _ = unsafe { self.open.wait() }
+        self.out.send(1)
+    }
+}
+
+// Sleeps on a word until it's 2, and counts how many times it was woken.
+struct OnWord {
+    at: usize
+    ids: Sender<u64>
+    out: Sender<u64>
+}
+
+impl Task for OnWord {
+    fn run(own self) {
+        self.ids.send(stacks.thread_id())
+        var turns: u64 = 0
+        unsafe {
+            let word = self.at.to_ptr<u32>()
+            loop {
+                let seen = word.atomic_load_acquire()
+                if seen == 2 {
+                    break
+                }
+                _ = sync.wait_word(word, seen)
+                turns += 1
+            }
+        }
+        self.out.send(turns)
+    }
+}
+
+fn millis_of(from: Instant) -> f64 {
+    return unsafe { Instant.now() }.secs_since(from) * 1000.0
+}
+
+fn main() {
+    // One thread asks and another answers, a thousand times, each asleep in between.
+    var said = Receiver<String>()
+    let ask = Event.auto()
+    let answer = Event.auto()
+    let stop = Stop.new()
+    let echo = unsafe { Thread.spawn(Echo { ask: ask.share(), answer: answer.share(), stop: stop.share(), out: said.sender() }) }
+    var answers = 0
+    for _ in 0..1000 {
+        ask.set()
+        if unsafe { answer.wait() } {
+            answers += 1
+        }
+    }
+    println("{answers} answers")    // out: 1000 answers
+    stop.finish()
+    echo.join()
+    println(said.wait() ?? String())    // out: answered 1000, cancelled false
+
+    // An event that stays set lets every thread through.
+    let open = Event.manual()
+    var passed = Receiver<u64>()
+    var gates: List<Thread> = []
+    for _ in 0..4 {
+        gates.push(unsafe { Thread.spawn(Gate { open: open.share(), out: passed.sender() }) })
+    }
+    for _ in 0..4 {
+        println("{passed.wait() ?? 9}")
+    }
+    // out: 0
+    // out: 0
+    // out: 0
+    // out: 0
+    println("{passed.next() == none}")    // out: true
+    open.set()
+    var through = 0
+    while let _ = passed.wait() {
+        through += 1
+    }
+    println("{through} through")    // out: 4 through
+
+    // A thread asleep on a word is woken by a wake and by nothing else: it uses no processor time
+    // while it waits, and goes round once.
+    var words: List<u32> = [1]
+    let at = unsafe { words.as_mut_ptr().addr() }
+    var ids = Receiver<u64>()
+    var turns = Receiver<u64>()
+    let sleeper = unsafe { Thread.spawn(OnWord { at: at, ids: ids.sender(), out: turns.sender() }) }
+    let id = ids.wait() ?? 0
+    unsafe {
+        sleep(100000000)
+        let first = stacks.look_at(id, 5000000000)!
+        sleep(300000000)
+        let second = stacks.look_at(id, 5000000000)!
+        println("at most a tick of work: {second.cpu_ns - first.cpu_ns < 16000000}")    // out: at most a tick of work: true
+        at.to_ptr<u32>().atomic_store_release(2)
+        sync.wake_all(at.to_ptr<u32>())
+    }
+    // Being looked at may wake it, once for each look.
+    println("woken {if (turns.wait() ?? 99) <= 3 { "as often as it was" } else { "too often" }}")    // out: woken as often as it was
+    sleeper.join()
+
+    // A wait whose time runs out says so, no sooner than it was told to.
+    let never = Event.auto()
+    let from = unsafe { Instant.now() }
+    println("{unsafe { never.wait(30000000) }} {millis_of(from) >= 29.9}")    // out: false true
+    let from2 = unsafe { Instant.now() }
+    unsafe {
+        println("{sync.wait_word(at.to_ptr<u32>(), 2, 30000000)} {millis_of(from2) >= 29.9}")    // out: false true
+        // Another number there, so it doesn't sleep.
+        println("{sync.wait_word(at.to_ptr<u32>(), 1)}")    // out: true
+        println("{WaitSet.new([never.share(), stop.event()]).wait(0) ?? 99}")    // out: 1
+    }
+
+    // An event of the system's own, through its handle, and one that's reset.
+    let theirs = unsafe { Event.given(never.object()) }
+    never.set()
+    println("{unsafe { theirs.wait() }}")    // out: true
+    open.reset()
+    println("{unsafe { open.wait(0) }}")    // out: false
+    open.set()
+    open.set()
+    open.reset()
+    println("{unsafe { open.wait(0) }}")    // out: false
+
+    // A cancel after a finish is heard, and asking twice changes nothing.
+    println("{unsafe { stop.is_told() }} {unsafe { stop.is_cancelled() }}")    // out: true false
+    let other = stop.share()
+    other.cancel()
+    stop.finish()
+    println("{unsafe { stop.is_told() }} {unsafe { stop.is_cancelled() }} {unsafe { stop.wait(0) }}")    // out: true true true
+    let quiet = Stop.new()
+    println("{unsafe { quiet.is_told() }} {unsafe { quiet.wait(1000000) }}")    // out: false false
+}

@@ -1,0 +1,800 @@
+/// Loops over whole lists of samples, pixels, positions and indexes, written so they become vector
+/// code: mixing audio and changing its format, BGRA pixels to NV12 and I420, moving points,
+/// finding the boxes a box overlaps, and looking colours up in a palette.
+///
+/// Each gives exactly what the plain loop in its description gives, at every length and offset,
+/// on every processor and at every `--cpu` level, but for which NaN a NaN is. And on 32-bit Arm,
+/// whose vectors take numbers too small for a full `f32` as 0, `sum_f32` and `overlap_ids` do too.
+/// None allocates, but for `overlap_ids`' room for its answer. They check their ranges once, before
+/// they change anything, and panic when one doesn't fit.
+///
+/// Those that work on a stretch of a list take `at`, where it starts in the list that's written,
+/// `from`, where it starts in the one that's read, and `n`, how many elements it is. Left out,
+/// they're 0, 0 and the rest of the list that's read.
+module std.kernels
+
+// Panics unless `n` elements from `at` are all in a list of `len`.
+@inline
+@track_caller
+fn in_list(len: usize, at: usize, n: usize, what: str) {
+    if n > len or at > len - n {
+        out_of_list(len, at, n, what)
+    }
+}
+
+@cold
+@track_caller
+fn out_of_list(len: usize, at: usize, n: usize, what: str) {
+    panic("{n} elements from {at} aren't all in {what}, which has {len}")
+}
+
+// How many elements a call is for: `n`, or those from `from` on.
+@inline
+@track_caller
+fn count_of(len: usize, from: usize, n: usize?) -> usize {
+    if from > len {
+        out_of_list(len, from, n ?? 0, "the list that's read")
+    }
+    let count = n ?? (len - from)
+    in_list(len, from, count, "the list that's read")
+    return count
+}
+
+// --- Audio -------------------------------------------------------------------------------------
+
+/// Adds `src` to `out`, sample by sample, each sum clamped to an `i16`'s range:
+/// `out[at + i] = out[at + i].saturating_add(src[from + i])`.
+@track_caller
+pub fn mix_i16(out: mut List<i16>, src: List<i16>, at: usize = 0, from: usize = 0, n: usize? = none) {
+    let count = count_of(src.len(), from, n)
+    in_list(out.len(), at, count, "the list that's written")
+    if count == 0 {
+        return
+    }
+    unsafe {
+        let o = out.as_mut_ptr().add(at)
+        let s = src.as_ptr().add(from)
+        for i in 0usize..count {
+            o.write_at(i, o.read_at(i).saturating_add(s.read_at(i)))
+        }
+    }
+}
+
+/// Adds `src` times `gain / 32768` to `out`, the product rounded to the nearest integer, halves
+/// up, and the sum clamped to an `i16`'s range. `gain` is from -65535 to 65535, so just under
+/// twice as loud at most; a negative one turns the wave over. Panics if it's outside that.
+@track_caller
+pub fn mix_scaled_i16(out: mut List<i16>, src: List<i16>, gain: i32, at: usize = 0, from: usize = 0, n: usize? = none) {
+    if gain < -65535 or gain > 65535 {
+        panic("a gain of {gain} isn't from -65535 to 65535")
+    }
+    let count = count_of(src.len(), from, n)
+    in_list(out.len(), at, count, "the list that's written")
+    if count == 0 {
+        return
+    }
+    unsafe {
+        let o = out.as_mut_ptr().add(at)
+        let s = src.as_ptr().add(from)
+        for i in 0usize..count {
+            // -32768 * 65535 and the half still fit in an `i32`.
+            let scaled = (i32(s.read_at(i)) * gain + 16384) >> 15
+            o.write_at(i, i16.wrap((i32(o.read_at(i)) + scaled).max(-32768).min(32767)))
+        }
+    }
+}
+
+/// Adds the `n` samples from `from` in `xs` to the `n` from `at` in the same list, clamped as
+/// `mix_i16` clamps, as an echo is made. The two stretches may overlap: what's added is what
+/// `xs` held before the call.
+@track_caller
+pub fn mix_within_i16(xs: mut List<i16>, at: usize, from: usize, n: usize) {
+    in_list(xs.len(), from, n, "the list")
+    in_list(xs.len(), at, n, "the list")
+    if n == 0 {
+        return
+    }
+    unsafe {
+        let o = xs.as_mut_ptr().add(at)
+        let s = xs.as_ptr().add(from)
+        if at > from {
+            // From the end, so each sample is read before it's written.
+            var i = n
+            while i > 0 {
+                i -= 1
+                o.write_at(i, o.read_at(i).saturating_add(s.read_at(i)))
+            }
+        } else {
+            for i in 0usize..n {
+                o.write_at(i, o.read_at(i).saturating_add(s.read_at(i)))
+            }
+        }
+    }
+}
+
+/// Adds `src` times `gain` to `out`: `out[at + i] += src[from + i] * gain`. Nothing is clamped.
+@track_caller
+pub fn mix_f32(out: mut List<f32>, src: List<f32>, gain: f32 = 1.0, at: usize = 0, from: usize = 0, n: usize? = none) {
+    let count = count_of(src.len(), from, n)
+    in_list(out.len(), at, count, "the list that's written")
+    if count == 0 {
+        return
+    }
+    unsafe {
+        let o = out.as_mut_ptr().add(at)
+        let s = src.as_ptr().add(from)
+        for i in 0usize..count {
+            o.write_at(i, o.read_at(i) + s.read_at(i) * gain)
+        }
+    }
+}
+
+/// The sum of the samples from `from`, added up in eight lanes: element `i` goes to lane `i % 8`
+/// while eight are left, the lanes are added from the first to the last, and then the elements
+/// left over, in order. So it isn't the sum a plain loop gives, whose additions can't be made at
+/// once without changing their rounding, but it's the same one everywhere.
+@track_caller
+pub fn sum_f32(xs: List<f32>, from: usize = 0, n: usize? = none) -> f32 {
+    let count = count_of(xs.len(), from, n)
+    var lanes = f32x8.zero()
+    let whole = count / 8 * 8
+    var total: f32 = 0.0
+    unsafe {
+        let p = xs.as_ptr().add(from)
+        var i: usize = 0
+        while i < whole {
+            lanes = lanes + f32x8.load(p.add(i))
+            i += 8
+        }
+        total = lanes.reduce_add()
+        while i < count {
+            total += p.read_at(i)
+            i += 1
+        }
+    }
+    return total
+}
+
+/// Each sample as an `f32`, divided by 32768, which is exact: from -1.0 to just under 1.0.
+@track_caller
+pub fn i16_to_f32(out: mut List<f32>, src: List<i16>, at: usize = 0, from: usize = 0, n: usize? = none) {
+    let count = count_of(src.len(), from, n)
+    in_list(out.len(), at, count, "the list that's written")
+    if count == 0 {
+        return
+    }
+    unsafe {
+        let o = out.as_mut_ptr().add(at)
+        let s = src.as_ptr().add(from)
+        for i in 0usize..count {
+            o.write_at(i, f32(s.read_at(i)) * 0.000030517578125)
+        }
+    }
+}
+
+/// Each sample as an `i16`: times 32768, clamped to -32768 and 32767, then rounded to the nearest
+/// integer, halves to the even one. A NaN gives 0. No noise is added (dither); what wants it adds
+/// it before.
+@track_caller
+pub fn f32_to_i16(out: mut List<i16>, src: List<f32>, at: usize = 0, from: usize = 0, n: usize? = none) {
+    let count = count_of(src.len(), from, n)
+    in_list(out.len(), at, count, "the list that's written")
+    if count == 0 {
+        return
+    }
+    unsafe {
+        let o = out.as_mut_ptr().add(at)
+        let s = src.as_ptr().add(from)
+        for i in 0usize..count {
+            let x = (s.read_at(i) * 32768.0).max(-32768.0).min(32767.0)
+            // Adding 1.5 * 2^23 leaves no bits below 1, so the addition rounds, halves to even, as
+            // `rint` does, on processors without an instruction for it too.
+            o.write_at(i, i16.wrap(i32.saturate(x + 12582912.0 - 12582912.0)))
+        }
+    }
+}
+
+/// Each 24-bit sample, three bytes from the lowest up as a WAV file holds them, as an `f32`,
+/// divided by 8388608, which is exact. `from` and `n` count samples, not bytes.
+@track_caller
+pub fn i24_to_f32(out: mut List<f32>, src: List<u8>, at: usize = 0, from: usize = 0, n: usize? = none) {
+    let count = count_of(src.len() / 3, from, n)
+    in_list(out.len(), at, count, "the list that's written")
+    if count == 0 {
+        return
+    }
+    unsafe {
+        let o = out.as_mut_ptr().add(at)
+        let s = src.as_ptr().add(from * 3)
+        for i in 0usize..count {
+            let low = i32(s.read_at(i * 3)) | (i32(s.read_at(i * 3 + 1)) << 8)
+            let x = ((low | (i32(s.read_at(i * 3 + 2)) << 16)) << 8) >> 8
+            o.write_at(i, f32.nearest(x) * 0.00000011920928955078125)
+        }
+    }
+}
+
+/// Each sample as 24 bits in three bytes, from the lowest up: times 8388608, clamped to -8388608
+/// and 8388607, then rounded to the nearest integer, halves to the even one. A NaN gives 0. `at`
+/// counts samples, not bytes.
+@track_caller
+pub fn f32_to_i24(out: mut List<u8>, src: List<f32>, at: usize = 0, from: usize = 0, n: usize? = none) {
+    let count = count_of(src.len(), from, n)
+    in_list(out.len() / 3, at, count, "the list that's written, in samples,")
+    if count == 0 {
+        return
+    }
+    unsafe {
+        let o = out.as_mut_ptr().add(at * 3)
+        let s = src.as_ptr().add(from)
+        for i in 0usize..count {
+            let x = i32.saturate((s.read_at(i) * 8388608.0).max(-8388608.0).min(8388607.0).rint())
+            o.write_at(i * 3, u8.wrap(x))
+            o.write_at(i * 3 + 1, u8.wrap(x >> 8))
+            o.write_at(i * 3 + 2, u8.wrap(x >> 16))
+        }
+    }
+}
+
+/// Two channels into one list, a sample of each in turn: `out[2 * (at + i)]` is
+/// `left[from + i]`, and the one after it `right[from + i]`. `at` counts pairs.
+@track_caller
+pub fn interleave2<T: Copy>(out: mut List<T>, left: List<T>, right: List<T>, at: usize = 0, from: usize = 0, n: usize? = none) {
+    let count = count_of(left.len(), from, n)
+    in_list(right.len(), from, count, "the right channel")
+    in_list(out.len() / 2, at, count, "the list that's written, in pairs,")
+    if count == 0 {
+        return
+    }
+    unsafe {
+        let o = out.as_mut_ptr().add(at * 2)
+        let l = left.as_ptr().add(from)
+        let r = right.as_ptr().add(from)
+        for i in 0usize..count {
+            o.write_at(i * 2, l.read_at(i))
+            o.write_at(i * 2 + 1, r.read_at(i))
+        }
+    }
+}
+
+/// The two channels of a list that holds a sample of each in turn: `left[at + i]` is
+/// `src[2 * (from + i)]`, and `right[at + i]` the one after it. `from` and `n` count pairs.
+@track_caller
+pub fn deinterleave2<T: Copy>(left: mut List<T>, right: mut List<T>, src: List<T>, at: usize = 0, from: usize = 0, n: usize? = none) {
+    let count = count_of(src.len() / 2, from, n)
+    in_list(left.len(), at, count, "the left channel")
+    in_list(right.len(), at, count, "the right channel")
+    if count == 0 {
+        return
+    }
+    unsafe {
+        let l = left.as_mut_ptr().add(at)
+        let r = right.as_mut_ptr().add(at)
+        let s = src.as_ptr().add(from * 2)
+        for i in 0usize..count {
+            l.write_at(i, s.read_at(i * 2))
+            r.write_at(i, s.read_at(i * 2 + 1))
+        }
+    }
+}
+
+// --- Colour ------------------------------------------------------------------------------------
+
+/// How much of each colour brightness is made of.
+pub enum Matrix {
+    /// Red 0.299, green 0.587, blue 0.114: standard definition, and JPEG.
+    Bt601
+    /// Red 0.2126, green 0.7152, blue 0.0722: high definition.
+    Bt709
+}
+
+/// Which values stand for black and white.
+pub enum Range {
+    /// Brightness from 16 to 235 and colour from 16 to 240, as video has them.
+    Limited
+    /// 0 to 255 for all three, as JPEG has them.
+    Full
+}
+
+/// The numbers that turn red, green and blue into brightness (Y) and two colour differences (U,
+/// blue's, and V, red's), in 65536ths. Each is the exact one rounded to the nearest, except
+/// green's, which is what makes a row come to what it must: Y's to the whole range, so white is
+/// exactly 235 or 255, and U's and V's to 0, so a grey is exactly 128.
+pub struct Colors {
+    y_add: i32
+    yr: i32
+    yg: i32
+    yb: i32
+    ur: i32
+    ug: i32
+    ub: i32
+    vr: i32
+    vg: i32
+    vb: i32
+}
+
+// `a / b` to the nearest, halves up, for positive numbers.
+fn nearest(a: i64, b: i64) -> i32 {
+    return i32.wrap((2 * a + b) / (2 * b))
+}
+
+impl Colors {
+    pub fn new(matrix: Matrix, range: Range) -> Colors {
+        // Red's and blue's share, in 10000ths.
+        let (kr, kb): (i64, i64) = match matrix {
+            Bt601 => (2990, 1140),
+            Bt709 => (2126, 722),
+        }
+        let (steps, color_steps, black): (i64, i64, i32) = match range {
+            Limited => (219, 224, 16),
+            Full => (255, 255, 0),
+        }
+        let whole = nearest(steps * 65536, 255)
+        let yr = nearest(kr * steps * 65536, 2550000)
+        let yb = nearest(kb * steps * 65536, 2550000)
+        let half = nearest(color_steps * 32768, 255)
+        let ur = -nearest(kr * color_steps * 32768, 255 * (10000 - kb))
+        let vb = -nearest(kb * color_steps * 32768, 255 * (10000 - kr))
+        return Colors {
+            y_add: black * 65536 + 32768,
+            yr: yr,
+            yg: whole - yr - yb,
+            yb: yb,
+            ur: ur,
+            ug: -half - ur,
+            ub: half,
+            vr: half,
+            vg: -half - vb,
+            vb: vb,
+        }
+    }
+
+    /// One pixel's Y: `(yr * r + yg * g + yb * b) / 65536`, plus black's value, to the nearest,
+    /// halves up. It's what the conversions of whole pictures give for it.
+    pub fn y(self, r: u8, g: u8, b: u8) -> u8 {
+        return u8.wrap((i32(r) * self.yr + i32(g) * self.yg + i32(b) * self.yb + self.y_add) >> 16)
+    }
+
+    /// The U and V of four pixels, from the sums of their reds, greens and blues: the same rule
+    /// on their average, plus 128, clamped to a `u8`.
+    pub fn uv(self, r4: i32, g4: i32, b4: i32) -> (u8, u8) {
+        // 128 and a half, in 4 * 65536ths.
+        let add = 33685504
+        let u = (r4 * self.ur + g4 * self.ug + b4 * self.ub + add) >> 18
+        let v = (r4 * self.vr + g4 * self.vg + b4 * self.vb + add) >> 18
+        return (u8.wrap(u.max(0).min(255)), u8.wrap(v.max(0).min(255)))
+    }
+}
+
+/// Where a picture's rows are in a list: the first starts at `at`, and each starts `stride`
+/// elements after the one before.
+pub struct Rows {
+    pub at: usize
+    pub stride: usize
+}
+
+// Panics unless `rows` rows of `width` bytes each are all in a list of `len`, without overlapping.
+@track_caller
+fn rows_in(len: usize, r: Rows, width: usize, rows: usize, what: str) {
+    if rows > 1 and r.stride < width {
+        panic("{what}'s rows are {width} bytes, more than its stride, {r.stride}")
+    }
+    // Worked out by dividing, as a product could wrap.
+    var fits = width <= len and r.at <= len - width
+    if fits and rows > 1 and r.stride > 0 {
+        fits = (len - width - r.at) / r.stride >= rows - 1
+    }
+    if not fits {
+        panic("{rows} rows of {width} bytes, {r.stride} apart from {r.at}, aren't all in {what}, which has {len}")
+    }
+}
+
+unsafe fn y_row(y: *u8, px: *const u8, n: usize, c: Colors) {
+    let (yr, yg, yb, add) = (c.yr, c.yg, c.yb, c.y_add)
+    unsafe {
+        for i in 0usize..n {
+            let b = i32(px.read_at(i * 4))
+            let g = i32(px.read_at(i * 4 + 1))
+            let r = i32(px.read_at(i * 4 + 2))
+            y.write_at(i, u8.wrap((r * yr + g * yg + b * yb + add) >> 16))
+        }
+    }
+}
+
+// The sums of the four pixels at column `x` and the next in two rows. In the last column of an
+// odd width, the column counts twice.
+@inline
+unsafe fn four(p: *const u8, q: *const u8, x: usize, width: usize, channel: usize) -> i32 {
+    let next = (x + 1).min(width - 1)
+    unsafe {
+        let upper = i32(p.read_at(x * 4 + channel)) + i32(p.read_at(next * 4 + channel))
+        return upper + i32(q.read_at(x * 4 + channel)) + i32(q.read_at(next * 4 + channel))
+    }
+}
+
+// U and V of two rows of pixels, `p` and `q`, `step` bytes apart in `u` and `v`.
+unsafe fn uv_rows(u: *u8, v: *u8, step: usize, p: *const u8, q: *const u8, width: usize, c: Colors) {
+    let (ur, ug, ub) = (c.ur, c.ug, c.ub)
+    let (vr, vg, vb) = (c.vr, c.vg, c.vb)
+    let add = 33685504
+    let pairs = width / 2
+    unsafe {
+        for i in 0usize..pairs {
+            let b = i32(p.read_at(i * 8)) + i32(p.read_at(i * 8 + 4)) + i32(q.read_at(i * 8)) + i32(q.read_at(i * 8 + 4))
+            let g = i32(p.read_at(i * 8 + 1)) + i32(p.read_at(i * 8 + 5)) + i32(q.read_at(i * 8 + 1)) + i32(q.read_at(i * 8 + 5))
+            let r = i32(p.read_at(i * 8 + 2)) + i32(p.read_at(i * 8 + 6)) + i32(q.read_at(i * 8 + 2)) + i32(q.read_at(i * 8 + 6))
+            u.write_at(i * step, u8.wrap(((r * ur + g * ug + b * ub + add) >> 18).max(0).min(255)))
+            v.write_at(i * step, u8.wrap(((r * vr + g * vg + b * vb + add) >> 18).max(0).min(255)))
+        }
+        if width % 2 == 1 {
+            let x = width - 1
+            let (last_u, last_v) = c.uv(four(p, q, x, width, 2), four(p, q, x, width, 1), four(p, q, x, width, 0))
+            u.write_at(pairs * step, last_u)
+            v.write_at(pairs * step, last_v)
+        }
+    }
+}
+
+/// `bgra_to_nv12` between pointers, for pictures that aren't in lists, such as a mapped texture's.
+/// Callers promise that the rows are there and that what's written overlaps nothing else.
+pub unsafe fn bgra_to_nv12_at(
+    y: *u8,
+    y_stride: usize,
+    uv: *u8,
+    uv_stride: usize,
+    px: *const u8,
+    px_stride: usize,
+    width: usize,
+    height: usize,
+    c: Colors,
+) {
+    if width == 0 {
+        return
+    }
+    unsafe {
+        for row in 0usize..height {
+            y_row(y.add(row * y_stride), px.add(row * px_stride), width, c)
+        }
+        for half in 0usize..(height + 1) / 2 {
+            let p = px.add(half * 2 * px_stride)
+            let q = px.add((half * 2 + 1).min(height - 1) * px_stride)
+            let to = uv.add(half * uv_stride)
+            uv_rows(to, to.add(1), 2, p, q, width, c)
+        }
+    }
+}
+
+/// A picture of 4 bytes a pixel, blue, green, red and one that's ignored, as NV12: a Y for each
+/// pixel in `y`, and in `uv` a U and a V for each square of four pixels, from their average, so
+/// the colour sits in the middle of the square. A width or height that's odd counts its last
+/// column or row twice. `c` says how the numbers are worked out and rounded.
+@track_caller
+pub fn bgra_to_nv12(
+    y: mut List<u8>,
+    y_rows: Rows,
+    uv: mut List<u8>,
+    uv_at: Rows,
+    px: List<u8>,
+    px_rows: Rows,
+    width: usize,
+    height: usize,
+    c: Colors,
+) {
+    if width == 0 or height == 0 {
+        return
+    }
+    if width > 536870911 {
+        panic("a row of {width} pixels is too long")
+    }
+    rows_in(px.len(), px_rows, width * 4, height, "the picture")
+    rows_in(y.len(), y_rows, width, height, "the Y plane")
+    rows_in(uv.len(), uv_at, (width + 1) / 2 * 2, (height + 1) / 2, "the UV plane")
+    unsafe {
+        bgra_to_nv12_at(
+            y.as_mut_ptr().add(y_rows.at),
+            y_rows.stride,
+            uv.as_mut_ptr().add(uv_at.at),
+            uv_at.stride,
+            px.as_ptr().add(px_rows.at),
+            px_rows.stride,
+            width,
+            height,
+            c,
+        )
+    }
+}
+
+/// The same picture as I420: as `bgra_to_nv12`, with the Us and the Vs in planes of their own.
+@track_caller
+pub fn bgra_to_i420(
+    y: mut List<u8>,
+    y_rows: Rows,
+    u: mut List<u8>,
+    u_rows: Rows,
+    v: mut List<u8>,
+    v_rows: Rows,
+    px: List<u8>,
+    px_rows: Rows,
+    width: usize,
+    height: usize,
+    c: Colors,
+) {
+    if width == 0 or height == 0 {
+        return
+    }
+    if width > 536870911 {
+        panic("a row of {width} pixels is too long")
+    }
+    rows_in(px.len(), px_rows, width * 4, height, "the picture")
+    rows_in(y.len(), y_rows, width, height, "the Y plane")
+    rows_in(u.len(), u_rows, (width + 1) / 2, (height + 1) / 2, "the U plane")
+    rows_in(v.len(), v_rows, (width + 1) / 2, (height + 1) / 2, "the V plane")
+    unsafe {
+        let from = px.as_ptr().add(px_rows.at)
+        for row in 0usize..height {
+            y_row(y.as_mut_ptr().add(y_rows.at + row * y_rows.stride), from.add(row * px_rows.stride), width, c)
+        }
+        for half in 0usize..(height + 1) / 2 {
+            let p = from.add(half * 2 * px_rows.stride)
+            let q = from.add((half * 2 + 1).min(height - 1) * px_rows.stride)
+            uv_rows(
+                u.as_mut_ptr().add(u_rows.at + half * u_rows.stride),
+                v.as_mut_ptr().add(v_rows.at + half * v_rows.stride),
+                1,
+                p,
+                q,
+                width,
+                c,
+            )
+        }
+    }
+}
+
+// --- Movement ----------------------------------------------------------------------------------
+
+/// Moves each position by its speed: `x[at + i] += v[from + i] * dt`.
+@track_caller
+pub fn advance_f32(x: mut List<f32>, v: List<f32>, dt: f32, at: usize = 0, from: usize = 0, n: usize? = none) {
+    mix_f32(mut x, v, dt, at, from, n)
+}
+
+/// `advance_f32` for `f64`s.
+@track_caller
+pub fn advance_f64(x: mut List<f64>, v: List<f64>, dt: f64, at: usize = 0, from: usize = 0, n: usize? = none) {
+    let count = count_of(v.len(), from, n)
+    in_list(x.len(), at, count, "the list that's written")
+    if count == 0 {
+        return
+    }
+    unsafe {
+        let o = x.as_mut_ptr().add(at)
+        let s = v.as_ptr().add(from)
+        for i in 0usize..count {
+            o.write_at(i, o.read_at(i) + s.read_at(i) * dt)
+        }
+    }
+}
+
+/// Moves each position by its speed and keeps it from `low` to `high`: one that would pass an
+/// end stops there, and its speed turns round. A NaN stays as it is. `x` and `v` are as long as
+/// each other. Panics if they aren't, or unless `low <= high`.
+@track_caller
+pub fn bounce_f32(x: mut List<f32>, v: mut List<f32>, dt: f32, low: f32, high: f32) {
+    if x.len() != v.len() {
+        panic("there are {x.len()} positions and {v.len()} speeds")
+    }
+    if not (low <= high) {
+        panic("the range is from {low} to {high}")
+    }
+    let count = x.len()
+    if count == 0 {
+        return
+    }
+    unsafe {
+        let xp = x.as_mut_ptr()
+        let vp = v.as_mut_ptr()
+        for i in 0usize..count {
+            let speed = vp.read_at(i)
+            let to = xp.read_at(i) + speed * dt
+            let under = to < low
+            let over = to > high
+            xp.write_at(i, if under { low } else if over { high } else { to })
+            vp.write_at(i, if under or over { -speed } else { speed })
+        }
+    }
+}
+
+// --- Collisions --------------------------------------------------------------------------------
+
+/// A box with its sides along the axes.
+pub struct Box3 {
+    pub min_x: f32
+    pub min_y: f32
+    pub min_z: f32
+    pub max_x: f32
+    pub max_y: f32
+    pub max_z: f32
+}
+
+/// Many boxes, a list for each of their numbers.
+pub struct Boxes {
+    pub min_x: List<f32>
+    pub min_y: List<f32>
+    pub min_z: List<f32>
+    pub max_x: List<f32>
+    pub max_y: List<f32>
+    pub max_z: List<f32>
+}
+
+impl Boxes {
+    pub fn new() -> Boxes {
+        return Boxes { min_x: [], min_y: [], min_z: [], max_x: [], max_y: [], max_z: [] }
+    }
+
+    pub fn push(mut self, b: Box3) {
+        self.min_x.push(b.min_x)
+        self.min_y.push(b.min_y)
+        self.min_z.push(b.min_z)
+        self.max_x.push(b.max_x)
+        self.max_y.push(b.max_y)
+        self.max_z.push(b.max_z)
+    }
+
+    pub fn len(self) -> usize {
+        return self.min_x.len()
+    }
+
+    /// Drops them all, and keeps the memory.
+    pub fn clear(mut self) {
+        self.min_x.clear()
+        self.min_y.clear()
+        self.min_z.clear()
+        self.max_x.clear()
+        self.max_y.clear()
+        self.max_z.clear()
+    }
+}
+
+/// The indexes of the boxes that overlap `q`, from the lowest, in `out`, in place of what it
+/// held. Boxes that only touch don't overlap: `a` and `q` do when `a.min_x < q.max_x`,
+/// `a.max_x > q.min_x`, and the same for `y` and `z`, so a box with a NaN overlaps nothing.
+/// `out` gets room for every box at first, so one that's used again allocates nothing. Panics
+/// unless the lists are as long as each other, and at most 2^32 - 1.
+@track_caller
+pub fn overlap_ids(out: mut List<u32>, boxes: Boxes, q: Box3) {
+    let n = boxes.min_x.len()
+    var same = boxes.min_y.len() == n and boxes.min_z.len() == n and boxes.max_x.len() == n
+    same = same and boxes.max_y.len() == n and boxes.max_z.len() == n
+    if not same or n > 4294967295 {
+        panic("the boxes' lists aren't as long as each other, or are too long")
+    }
+    out.clear()
+    out.reserve(n)
+    if n == 0 {
+        return
+    }
+    let whole = n / 8 * 8
+    var found: usize = 0
+    unsafe {
+        let to = out.as_mut_ptr()
+        let x0 = boxes.min_x.as_ptr()
+        let y0 = boxes.min_y.as_ptr()
+        let z0 = boxes.min_z.as_ptr()
+        let x1 = boxes.max_x.as_ptr()
+        let y1 = boxes.max_y.as_ptr()
+        let z1 = boxes.max_z.as_ptr()
+        let (qx0, qx1) = (f32x8.splat(q.min_x), f32x8.splat(q.max_x))
+        let (qy0, qy1) = (f32x8.splat(q.min_y), f32x8.splat(q.max_y))
+        let (qz0, qz1) = (f32x8.splat(q.min_z), f32x8.splat(q.max_z))
+        var i: usize = 0
+        while i < whole {
+            let x = f32x8.load(x0.add(i)).lt(qx1) & f32x8.load(x1.add(i)).gt(qx0)
+            let y = f32x8.load(y0.add(i)).lt(qy1) & f32x8.load(y1.add(i)).gt(qy0)
+            let z = f32x8.load(z0.add(i)).lt(qz1) & f32x8.load(z1.add(i)).gt(qz0)
+            var hits = (x & y & z).movemask()
+            while hits != 0 {
+                to.write_at(found, u32.wrap(i) + u32.wrap(hits.trailing_zeros()))
+                found += 1
+                hits &= hits - 1
+            }
+            i += 8
+        }
+        while i < n {
+            let x = x0.read_at(i) < q.max_x and x1.read_at(i) > q.min_x
+            let y = y0.read_at(i) < q.max_y and y1.read_at(i) > q.min_y
+            let z = z0.read_at(i) < q.max_z and z1.read_at(i) > q.min_z
+            if x and y and z {
+                to.write_at(found, u32.wrap(i))
+                found += 1
+            }
+            i += 1
+        }
+        out.set_len(found)
+    }
+}
+
+// --- Palettes ----------------------------------------------------------------------------------
+
+// The largest of `n` bytes, 0 for none.
+unsafe fn largest(p: *const u8, n: usize) -> u8 {
+    var most: u8 = 0
+    unsafe {
+        for i in 0usize..n {
+            most = most.max(p.read_at(i))
+        }
+    }
+    return most
+}
+
+/// Each index's entry in `table`, such as a pixel's colour: `out[at + i] = table[src[from + i]]`.
+/// Every index is checked first, so nothing is written when one is past the table's end, which
+/// panics.
+@track_caller
+pub fn lookup<T: Copy>(out: mut List<T>, src: List<u8>, table: List<T>, at: usize = 0, from: usize = 0, n: usize? = none) {
+    let count = count_of(src.len(), from, n)
+    in_list(out.len(), at, count, "the list that's written")
+    if count == 0 {
+        return
+    }
+    unsafe {
+        let s = src.as_ptr().add(from)
+        let most = usize(largest(s, count))
+        if most >= table.len() {
+            panic("index {most} isn't in the table, which has {table.len()} entries")
+        }
+        let o = out.as_mut_ptr().add(at)
+        let t = table.as_ptr()
+        for i in 0usize..count {
+            o.write_at(i, t.read_at(usize(s.read_at(i))))
+        }
+    }
+}
+
+/// Indexes from 0 to 15, two to a byte, the first in the low half: `out[at + i]` is
+/// `src[from + 2 * i] | src[from + 2 * i + 1] << 4`. `n` counts indexes, and the high half of an
+/// odd one's byte is 0. Panics, before it writes, if one is over 15.
+@track_caller
+pub fn pack4(out: mut List<u8>, src: List<u8>, at: usize = 0, from: usize = 0, n: usize? = none) {
+    let count = count_of(src.len(), from, n)
+    in_list(out.len(), at, count / 2 + count % 2, "the list that's written")
+    if count == 0 {
+        return
+    }
+    unsafe {
+        let s = src.as_ptr().add(from)
+        let most = largest(s, count)
+        if most > 15 {
+            panic("index {most} doesn't fit in 4 bits")
+        }
+        let o = out.as_mut_ptr().add(at)
+        for i in 0usize..count / 2 {
+            o.write_at(i, u8.wrap(i32(s.read_at(i * 2)) | (i32(s.read_at(i * 2 + 1)) << 4)))
+        }
+        if count % 2 == 1 {
+            o.write_at(count / 2, s.read_at(count - 1))
+        }
+    }
+}
+
+/// What `pack4` packed: `n` indexes from byte `from` of `src` on, two from each byte, the low
+/// half's first.
+@track_caller
+pub fn unpack4(out: mut List<u8>, src: List<u8>, n: usize, at: usize = 0, from: usize = 0) {
+    in_list(src.len(), from, n / 2 + n % 2, "the list that's read")
+    in_list(out.len(), at, n, "the list that's written")
+    if n == 0 {
+        return
+    }
+    unsafe {
+        let s = src.as_ptr().add(from)
+        let o = out.as_mut_ptr().add(at)
+        for i in 0usize..n / 2 {
+            let both = s.read_at(i)
+            o.write_at(i * 2, both & 15)
+            o.write_at(i * 2 + 1, u8.wrap(i32(both) >> 4))
+        }
+        if n % 2 == 1 {
+            o.write_at(n - 1, s.read_at(n / 2) & 15)
+        }
+    }
+}

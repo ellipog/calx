@@ -1,0 +1,11 @@
+// A wait inside a `parallel for` panics, since what each iteration saw would depend on timing.
+
+import std.sync.{Event}
+
+fn main() {
+    let events: List<Event> = [Event.auto(), Event.auto()]
+    parallel for i in 0usize..2 {
+        _ = unsafe { events[i].wait(0) }
+        // panic: std.sync: a thread can't wait for another inside a `parallel for`
+    }
+}
