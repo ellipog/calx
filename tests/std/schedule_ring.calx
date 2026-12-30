@@ -1,0 +1,93 @@
+// std.ring itself, not a model of it, with a thread at each end, in every order their atomic steps can
+// go in. What tests/thread/ring_model.calx shows of weaker orders of memory isn't seen here.
+import std.ring.{Producer, ring}
+import std.schedule.{Report, explore}
+import std.thread.{Task}
+
+// Offers `most` items, by `push_or_drop` or, with `keeps`, by `try_push`, which gives one back.
+struct Offers {
+    to: Producer<i32>,
+    most: i32,
+    keeps: bool,
+}
+
+impl Task for Offers {
+    fn run(own self) {
+        var to = self.to
+        for n in 1..=self.most {
+            if self.keeps {
+                if let back = to.try_push(n) {
+                    assert(back == n)
+                }
+            } else {
+                _ = to.push_or_drop(n)
+            }
+        }
+        to.wake()
+        let c = to.counts()
+        assert(c.pushed + c.refused + c.dropped == u64.wrap(self.most))
+    }
+}
+
+// Takes `early` times while the other thread puts in, and the rest once it has ended.
+fn both(holds: usize, most: i32, early: i32, keeps: bool) {
+    let (to, consumer) = ring<i32>(holds)
+    var from = consumer
+    let t = unsafe { Thread.spawn(Offers { to: to, most: most, keeps: keeps }) }
+    var got: List<i32> = []
+    for _ in 0..early {
+        if let n = from.try_pop() {
+            got.push(n)
+        }
+        assert(from.len() <= holds)
+    }
+    t.join()
+    while let n = from.try_pop() {
+        got.push(n)
+    }
+    assert(from.is_finished())
+    // In their order, none twice, and as many as went in.
+    for i in 1..got.len() {
+        assert(got[i - 1] < got[i], "{got}")
+    }
+    assert(u64(got.len()) == from.counts().pushed, "{got}")
+    // The first always finds room.
+    assert(got[0] == 1, "{got}")
+}
+
+// The last end to go frees the memory, whichever that is.
+fn ends() {
+    let (to, from) = ring<i32>(1)
+    let t = unsafe { Thread.spawn(Offers { to: to, most: 1, keeps: true }) }
+    from.close()
+    t.join()
+}
+
+// Wrong: it takes an item that isn't there yet for one that's lost.
+fn asks_once() {
+    let (to, consumer) = ring<i32>(4)
+    var from = consumer
+    let t = unsafe { Thread.spawn(Offers { to: to, most: 1, keeps: true }) }
+    let n = from.try_pop() ?? 0
+    t.join()
+    assert(n == 1, "it found {n}")
+}
+
+fn say(name: str, r: Report) {
+    let how = match r.outcome {
+        Failed { why, .. } => "Failed: {why}",
+        _ => "{r.outcome}",
+    }
+    println("{name}: {how}, {r.runs} runs, {r.threads} threads")
+}
+
+fn main() {
+    say("room for one", explore(|| both(1, 3, 2, true)))
+    say("room for two", explore(|| both(2, 3, 2, false)))
+    say("ends", explore(|| ends()))
+    say("asks once", explore(|| asks_once()))
+    // out: room for one: Verified, 25 runs, 2 threads
+    // out: room for two: Verified, 37 runs, 2 threads
+    // out: ends: Verified, 4 runs, 2 threads
+    // out: asks once: Failed: assertion failed: it found 0, 1 runs, 2 threads
+}

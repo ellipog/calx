@@ -1,0 +1,1052 @@
+/// A pool of buffers of one size that go to other threads, to the system and to a device, and come
+/// back when the last of them is done.
+///
+/// A device or a codec works on a buffer after the call that gave it the buffer has returned. So
+/// giving a buffer to it isn't the end of the buffer's use, and neither is the program being done
+/// with it. The pool keeps who still has each one:
+///
+/// - `take` gives a buffer, which is owned until `release`.
+/// - `map` says that the program writes in it, until `unmap`.
+/// - A `Link`'s `borrow` lets another thread read it, until that `Borrowed` ends.
+/// - `submit` says that a device has it, and gives a number. It's done once `signal` is called with
+///   that number or a later one, which is what the device's fence or its callback says, and nothing
+///   else says so.
+/// - `release` retires it. It can be taken again once nobody has it any more, and not before.
+///
+/// A call that doesn't fit the state a buffer is in gives an error and changes nothing. A
+/// `BufferId` names one taking of a buffer, so one kept past its release is refused, also when the
+/// same memory has been taken again.
+///
+/// One thread owns the pool and does the taking and freeing. Its links go to the others, which only
+/// read, give back and signal.
+module std.buffers
+
+import std.memory.{fence_seq_cst}
+import std.sync.{FOREVER, wait_word, wake_all}
+
+extern "C" {
+    fn calloc(n: usize, size: usize) -> *u8
+    fn free(p: *u8)
+    fn memcpy(to: *u8, from: *const u8, n: usize) -> *u8
+    fn cx_clock_ns() -> u64
+    fn cx_sync_serial() -> u64
+    fn cx_sync_order_checked() -> bool
+    fn cx_sync_in_loop() -> bool
+}
+
+// The memory all ends share, which they reach by its address:
+//
+//    0  how many ends there are, a u32: the pool, its links and what's borrowed
+//    4  a u32 that changes whenever a buffer may have become free, which waits sleep on
+//    8  how many threads sleep on it, a u32
+//   12  LOST and CLOSED, a u32
+//   16  the last number signalled, a u64
+//   24  the last number `submit` gave, a u64
+//   32  calls refused for a buffer's state or generation, a u64
+//   40  where the block starts, as malloc gave it
+//   64  for each buffer its word and the number of its last `submit`, two u64
+//
+// and then the buffers. It's from C's malloc, since what a device may still write in is never freed,
+// and that isn't a mistake of the program's that a debug build should end with.
+const OWNERS: usize = 0
+const CHANGES: usize = 4
+const SLEEPERS: usize = 8
+const FLAGS: usize = 12
+const DONE: usize = 16
+const GIVEN: usize = 24
+const REFUSALS: usize = 32
+const START: usize = 40
+const SLOTS: usize = 64
+const SLOT_BYTES: usize = 16
+
+const LOST: u32 = 1
+const CLOSED: u32 = 2
+
+// A buffer's word: how many threads have borrowed it in the low bits, then what else is so, and from
+// bit 16 its generation, which goes up each time it's freed. At a million a second that's nine years.
+const READERS: u64 = 0xFFF
+const OUT: u64 = 0x1000
+const RETIRED: u64 = 0x2000
+const SUBMITTED: u64 = 0x4000
+const MAPPED: u64 = 0x8000
+const GENERATION: u64 = 0x10000
+
+/// Who has a buffer.
+pub enum BufferState {
+    /// Only the pool's owner, who may do anything with it.
+    Owned,
+    /// Other threads read it, and nobody may change it.
+    Borrowed,
+    /// The pool's owner writes in it, and nobody else may look.
+    Mapped,
+    /// A device has it, until its number is signalled.
+    Submitted,
+    /// It's released, and waits for the last that has it.
+    Retired,
+}
+
+impl Display for BufferState {
+    fn show(self) {
+        match self {
+            BufferState.Owned => print("owned"),
+            BufferState.Borrowed => print("borrowed"),
+            BufferState.Mapped => print("mapped"),
+            BufferState.Submitted => print("submitted"),
+            BufferState.Retired => print("retired"),
+        }
+    }
+}
+
+/// Why a call on a buffer was refused. Nothing has changed then.
+pub enum BufferError {
+    /// The id is of an earlier taking of the buffer, which has been released, or of another pool.
+    Stale,
+    /// The buffer is in a state in which the call can't be made.
+    Is(BufferState),
+    /// The mapping isn't the last one made of the buffer.
+    OutOfOrder,
+    /// The mapping has ended already.
+    NotMapped,
+    /// More threads or mappings at once than the pool counts.
+    TooMany,
+    /// The device is lost.
+    Lost,
+    /// The pool has closed.
+    Closed,
+    /// `submit` never gave that number.
+    NeverSubmitted,
+    /// The bytes aren't all in the buffer.
+    PastEnd,
+}
+
+impl Display for BufferError {
+    fn show(self) {
+        match self {
+            BufferError.Stale => print("the buffer was released since"),
+            BufferError.Is(state) => print("the buffer is {state}"),
+            BufferError.OutOfOrder => print("the buffer was mapped again since, and that mapping ends first"),
+            BufferError.NotMapped => print("the mapping has ended already"),
+            BufferError.TooMany => print("the buffer is mapped or borrowed too many times at once"),
+            BufferError.Lost => print("the device is lost"),
+            BufferError.Closed => print("the pool has closed"),
+            BufferError.NeverSubmitted => print("nothing was submitted with that number"),
+            BufferError.PastEnd => print("the bytes go past the buffer's end"),
+        }
+    }
+}
+
+/// One taking of a buffer. It's a few numbers, which can go to any thread, through a ring for
+/// one, and it's worth nothing once the buffer is released.
+pub struct BufferId {
+    pool: u64,
+    generation: u64,
+    slot: u32,
+}
+
+/// A buffer that was still in use when its pool ended.
+pub struct Leak {
+    /// Which of the pool's buffers, from 0.
+    pub slot: usize,
+    /// Who had it. For a retired one that's who the pool waited for.
+    pub state: BufferState,
+    /// Whether it had been released.
+    pub released: bool,
+    /// How many threads still had it borrowed.
+    pub readers: usize,
+    /// Where it was taken, such as `src/main.calx:20:16`, in a debug build.
+    pub taken_at: String,
+}
+
+impl Display for Leak {
+    fn show(self) {
+        print("buffer {self.slot} is {self.state}")
+        if self.readers > 0 {
+            print(" by {self.readers}")
+        }
+        print(if self.released { ", released" } else { ", never released" })
+        if not self.taken_at.is_empty() {
+            print(", taken at {self.taken_at}")
+        }
+    }
+}
+
+/// What a pool did.
+pub struct BufferCounts {
+    /// Buffers taken.
+    pub taken: u64,
+    /// Buffers that nobody had any more after their release, and could be taken again.
+    pub freed: u64,
+    /// `take`s that found none free.
+    pub empty: u64,
+    /// Calls refused with a `BufferError`.
+    pub refused: u64,
+}
+
+/// What was so when a pool closed.
+pub struct PoolReport {
+    pub counts: BufferCounts,
+    pub leaks: List<Leak>,
+}
+
+// --- what every end does -------------------------------------------------------------------------
+
+unsafe fn u32_at(block: usize, offset: usize) -> *u32 {
+    unsafe {
+        return (block + offset).to_ptr<u32>()
+    }
+}
+
+unsafe fn u64_at(block: usize, offset: usize) -> *u64 {
+    unsafe {
+        return (block + offset).to_ptr<u64>()
+    }
+}
+
+unsafe fn word_of(block: usize, slot: usize) -> *u64 {
+    unsafe {
+        return u64_at(block, SLOTS + slot * SLOT_BYTES)
+    }
+}
+
+unsafe fn number_of(block: usize, slot: usize) -> *u64 {
+    unsafe {
+        return u64_at(block, SLOTS + slot * SLOT_BYTES + 8)
+    }
+}
+
+// Wakes the threads that wait for a buffer or for a number, after a change that may be what they
+// wait for. A thread that's about to sleep counts itself, and then reads `CHANGES` and looks; this
+// changes `CHANGES` and then reads the count. The fences have one of the two see the other.
+unsafe fn changed(block: usize) {
+    unsafe {
+        _ = u32_at(block, CHANGES).atomic_fetch_add_acq_rel(1)
+        fence_seq_cst()
+        if u32_at(block, SLEEPERS).atomic_load_relaxed() != 0 {
+            wake_all(u32_at(block, CHANGES))
+        }
+    }
+}
+
+unsafe fn is_lost(block: usize) -> bool {
+    return unsafe { u32_at(block, FLAGS).atomic_load_acquire() } & LOST != 0
+}
+
+// Whether the device is done with a buffer that has this word. A lost device touches nothing.
+unsafe fn is_over(block: usize, slot: usize, word: u64) -> bool {
+    unsafe {
+        return word & SUBMITTED == 0 or u64_at(block, DONE).atomic_load_acquire() >= number_of(block, slot).atomic_load_relaxed() or is_lost(block)
+    }
+}
+
+unsafe fn state_of(block: usize, slot: usize, word: u64) -> BufferState {
+    unsafe {
+        return if word & RETIRED != 0 {
+            BufferState.Retired
+        } else {
+            holder_of(block, slot, word)
+        }
+    }
+}
+
+// Who has it, released or not.
+unsafe fn holder_of(block: usize, slot: usize, word: u64) -> BufferState {
+    unsafe {
+        return if not is_over(block, slot, word) {
+            BufferState.Submitted
+        } else if word & MAPPED != 0 {
+            BufferState.Mapped
+        } else if word & READERS != 0 {
+            BufferState.Borrowed
+        } else {
+            BufferState.Owned
+        }
+    }
+}
+
+unsafe fn refuse(block: usize, why: own BufferError) -> BufferError {
+    unsafe {
+        _ = u64_at(block, REFUSALS).atomic_fetch_add_relaxed(1)
+    }
+    return why
+}
+
+@track_caller
+fn check_loop() {
+    if unsafe { cx_sync_in_loop() } {
+        panic("a pool's buffers can't be used inside a `parallel for`, since who has one would depend on timing")
+    }
+}
+
+// The word of the buffer `id` names, if it's still that taking of it.
+@track_caller
+unsafe fn word_for(block: usize, pool: u64, id: BufferId) -> u64 ! BufferError {
+    check_loop()
+    unsafe {
+        if id.pool != pool {
+            fail refuse(block, BufferError.Stale)
+        }
+        let word = word_of(block, usize(id.slot)).atomic_load_acquire()
+        if word / GENERATION != id.generation or word & OUT == 0 {
+            fail refuse(block, BufferError.Stale)
+        }
+        return word
+    }
+}
+
+@track_caller
+unsafe fn say_done(block: usize, number: u64) ! BufferError {
+    check_loop()
+    unsafe {
+        if number > u64_at(block, GIVEN).atomic_load_acquire() {
+            fail refuse(block, BufferError.NeverSubmitted)
+        }
+        let done = u64_at(block, DONE)
+        var was = done.atomic_load_relaxed()
+        while was < number {
+            let seen = done.atomic_cas_seen_acq_rel(was, number)
+            if seen == was {
+                break
+            }
+            was = seen
+        }
+        changed(block)
+    }
+}
+
+@track_caller
+unsafe fn say_lost(block: usize) {
+    check_loop()
+    unsafe {
+        _ = u32_at(block, FLAGS).atomic_fetch_or_acq_rel(LOST)
+        changed(block)
+    }
+}
+
+unsafe fn share(block: usize) {
+    unsafe {
+        _ = u32_at(block, OWNERS).atomic_fetch_add_relaxed(1)
+    }
+}
+
+// Lets one end go. The last frees the memory, unless a device may still write in it: then it's kept
+// for good, since nobody is left to be told that the device is done.
+unsafe fn let_go(block: usize, count: usize) {
+    unsafe {
+        if u32_at(block, OWNERS).atomic_fetch_sub_acq_rel(1) != 1 {
+            return
+        }
+        for slot in 0..count {
+            if not is_over(block, slot, word_of(block, slot).atomic_load_acquire()) {
+                return
+            }
+        }
+        free(u64_at(block, START).cast<usize>().read().to_ptr<u8>())
+    }
+}
+
+// --- the pool ------------------------------------------------------------------------------------
+
+struct Mapped {
+    slot: u32
+    serial: u64
+}
+
+/// The pool, which one thread has. Dropping it closes it, and writes to standard error which
+/// buffers were still in use. `close` gives them instead.
+@handle
+pub struct BufferPool {
+    block: usize,
+    serial: u64,
+    count: usize,
+    bytes: usize,
+    stride: usize,
+    // Where the first buffer is.
+    data: usize,
+    free_slots: List<u32>,
+    retired: List<u32>,
+    maps: List<Mapped>,
+    map_serial: u64,
+    taken: u64,
+    freed: u64,
+    empty: u64,
+    // Where each was taken, in a debug build.
+    places: List<String>,
+}
+
+impl BufferPool {
+    /// A pool of `count` buffers of `size` bytes each, every one starting at a multiple of `align`, a
+    /// power of two. All its memory is made here, as zeros, and a buffer that's taken again holds what
+    /// it held.
+    @track_caller
+    pub fn new(count: usize, size: usize, align: usize = 64) -> BufferPool {
+        if count == 0 or size == 0 {
+            panic("a pool needs at least one buffer of at least one byte")
+        }
+        if align == 0 or align & (align - 1) != 0 {
+            panic("{align} isn't a power of two")
+        }
+        // At least 64, so that two buffers are never on one line of the processor's cache.
+        let step = align.max(64)
+        let limit = ~0usize / 4
+        if u64(count) > 0xFFFF_FFFF or step > limit or size > limit or limit / count <= SLOT_BYTES or size + step > limit / count - SLOT_BYTES {
+            panic("{count} buffers of {size} bytes are more than there's memory for")
+        }
+        let stride = (size + step - 1) / step * step
+        let head = SLOTS + count * SLOT_BYTES
+        unsafe {
+            let start = calloc(head + step + stride * count + 8, 1)
+            if start.addr() == 0 {
+                panic("no memory for {count} buffers of {size} bytes")
+            }
+            let block = (start.addr() + 7) / 8 * 8
+            u32_at(block, OWNERS).write(1)
+            u64_at(block, START).cast<usize>().write(start.addr())
+            var free_slots: List<u32> = []
+            free_slots.reserve(count)
+            var retired: List<u32> = []
+            retired.reserve(count)
+            var maps: List<Mapped> = []
+            maps.reserve(count * 4)
+            var places: List<String> = []
+            for i in 0..count {
+                word_of(block, i).write(GENERATION)
+                free_slots.push(u32.wrap(count - 1 - i))
+                if cx_sync_order_checked() {
+                    places.push(String())
+                }
+            }
+            return BufferPool {
+                block: block,
+                serial: cx_sync_serial(),
+                count: count,
+                bytes: size,
+                stride: stride,
+                data: (block + head + step - 1) / step * step,
+                free_slots: free_slots,
+                retired: retired,
+                maps: maps,
+                map_serial: 0,
+                taken: 0,
+                freed: 0,
+                empty: 0,
+                places: places,
+            }
+        }
+    }
+
+    /// Takes a buffer, or gives `none` when all are in use, which is counted. It never waits, and in
+    /// a release build never allocates.
+    @track_caller
+    pub fn take(mut self) -> BufferId? {
+        check_loop()
+        if self.free_slots.is_empty() {
+            _ = self.collect()
+        }
+        if self.is_over() {
+            return none
+        }
+        let slot = self.free_slots.pop() else {
+            self.empty += 1
+            return none
+        }
+        if not self.places.is_empty() {
+            self.places[usize(slot)] = "{caller()}"
+        }
+        self.taken += 1
+        unsafe {
+            let word = word_of(self.block, usize(slot))
+            // Nobody else touches the word of a buffer that's free: their ids are all stale.
+            let now = word.atomic_load_relaxed()
+            word.atomic_store_release(now | OUT)
+            return some(BufferId { pool: self.serial, generation: now / GENERATION, slot: slot })
+        }
+    }
+
+    /// Takes a buffer, and waits for one to be free for `ns` nanoseconds at most. It gives `none` when
+    /// the time is up, and at once when the device is lost.
+    @track_caller
+    pub unsafe fn take_within(mut self, ns: u64) -> BufferId? {
+        unsafe {
+            let from = cx_clock_ns()
+            loop {
+                let seen = self.begin_wait()
+                let id = self.take()
+                if id != none or self.is_over() or not self.sleep(seen, from, ns) {
+                    self.end_wait()
+                    return id
+                }
+                self.end_wait()
+                // That one was only not free yet.
+                self.empty -= 1
+            }
+        }
+    }
+
+    /// Gives the buffer back. It's free at once when nobody else has it, and otherwise once the
+    /// last that has it is done. The id is worth nothing from here on.
+    pub fn release(mut self, id: BufferId) ! BufferError {
+        unsafe {
+            let slot = usize(id.slot)
+            loop {
+                let word = try word_for(self.block, self.serial, id)
+                if word & (RETIRED | MAPPED) != 0 {
+                    fail refuse(self.block, BufferError.Is(if word & RETIRED != 0 { BufferState.Retired } else { BufferState.Mapped }))
+                }
+                if word_of(self.block, slot).atomic_cas_acq_rel(word, word | RETIRED) {
+                    break
+                }
+            }
+            if not self.free(id.slot) {
+                self.retired.push(id.slot)
+            }
+        }
+    }
+
+    /// Frees the released buffers that nobody has any more, and gives how many. `take` does this
+    /// when there's none free, so it's only for a thread that wants it done at a time of its choice.
+    @track_caller
+    pub fn collect(mut self) -> usize {
+        check_loop()
+        return self.free_retired()
+    }
+
+    fn free_retired(mut self) -> usize {
+        var n = 0usize
+        var i = 0usize
+        while i < self.retired.len() {
+            let slot = self.retired[i]
+            if unsafe { self.free(slot) } {
+                _ = self.retired.swap_remove(i)
+                n += 1
+            } else {
+                i += 1
+            }
+        }
+        return n
+    }
+
+    /// Says that the owner writes in the buffer from here on, until `unmap`. No other thread may have
+    /// it. It can be mapped again while it is, and the last mapping ends first.
+    pub fn map(mut self, id: BufferId) -> Mapping ! BufferError {
+        unsafe {
+            let word = try self.own_word(id)
+            if word & READERS != 0 {
+                fail refuse(self.block, BufferError.Is(BufferState.Borrowed))
+            }
+            if word & MAPPED != 0 {
+                var depth = 0
+                for m in self.maps {
+                    if m.slot == id.slot {
+                        depth += 1
+                    }
+                }
+                if depth >= 4 {
+                    fail refuse(self.block, BufferError.TooMany)
+                }
+            }
+            if not word_of(self.block, usize(id.slot)).atomic_cas_acq_rel(word, (word & ~SUBMITTED) | MAPPED) {
+                // Only a thread that borrows it changes the word meanwhile.
+                fail refuse(self.block, BufferError.Is(BufferState.Borrowed))
+            }
+            self.map_serial += 1
+            self.maps.push(Mapped { slot: id.slot, serial: self.map_serial })
+            return Mapping { id: id, serial: self.map_serial, at: self.start_of(id.slot), bytes: self.bytes }
+        }
+    }
+
+    /// Ends a mapping, which has to be the last one made of that buffer.
+    pub fn unmap(mut self, m: Mapping) ! BufferError {
+        unsafe {
+            _ = try word_for(self.block, self.serial, m.id)
+            var last: usize? = none
+            var mine: usize? = none
+            var others = 0
+            for i in 0..self.maps.len() {
+                if self.maps[i].slot == m.id.slot {
+                    last = some(i)
+                    others += 1
+                    if self.maps[i].serial == m.serial {
+                        mine = some(i)
+                    }
+                }
+            }
+            let i = mine else fail refuse(self.block, BufferError.NotMapped)
+            if mine != last {
+                fail refuse(self.block, BufferError.OutOfOrder)
+            }
+            _ = self.maps.remove(i)
+            if others == 1 {
+                _ = word_of(self.block, usize(m.id.slot)).atomic_fetch_and_acq_rel(~MAPPED)
+            }
+        }
+    }
+
+    /// Copies `bytes` into the buffer from its byte `at` on. The buffer has to be the owner's alone.
+    pub fn write(mut self, id: BufferId, at: usize, bytes: List<u8>) ! BufferError {
+        unsafe {
+            if at > self.bytes or bytes.len() > self.bytes - at {
+                fail refuse(self.block, BufferError.PastEnd)
+            }
+            let m = try self.map(id)
+            _ = memcpy((m.at + at).to_ptr<u8>(), bytes.as_ptr(), bytes.len())
+            try self.unmap(m)
+        }
+    }
+
+    /// Adds the `n` bytes of the buffer from `at` on to the end of `out`. The device has to be done
+    /// with it.
+    pub fn read(self, id: BufferId, at: usize, n: usize, out: mut List<u8>) ! BufferError {
+        unsafe {
+            _ = try self.own_word(id)
+            if at > self.bytes or n > self.bytes - at {
+                fail refuse(self.block, BufferError.PastEnd)
+            }
+            append(mut out, self.start_of(id.slot) + at, n)
+        }
+    }
+
+    /// Says that a device has the buffer from here on, and gives the number that says it's done, once
+    /// `signal` is called with it or with a later one. Call it before the device is given the buffer.
+    /// Nobody else may have it.
+    pub fn submit(self, id: BufferId) -> u64 ! BufferError {
+        unsafe {
+            var word = try self.own_word(id)
+            if word & MAPPED != 0 {
+                fail refuse(self.block, BufferError.Is(BufferState.Mapped))
+            }
+            if word & READERS != 0 {
+                fail refuse(self.block, BufferError.Is(BufferState.Borrowed))
+            }
+            // The last `submit` is over. Its mark goes first, or a thread that borrows the buffer now
+            // would take the new number for one a device has.
+            if word & SUBMITTED != 0 {
+                if not word_of(self.block, usize(id.slot)).atomic_cas_acq_rel(word, word & ~SUBMITTED) {
+                    fail refuse(self.block, BufferError.Is(BufferState.Borrowed))
+                }
+                word = word & ~SUBMITTED
+            }
+            // The number is there before the word says there's one to look at.
+            let number = u64_at(self.block, GIVEN).atomic_load_relaxed() + 1
+            number_of(self.block, usize(id.slot)).atomic_store_relaxed(number)
+            if not word_of(self.block, usize(id.slot)).atomic_cas_acq_rel(word, word | SUBMITTED) {
+                // A thread borrowed it since. The number was never given out, and doesn't count.
+                number_of(self.block, usize(id.slot)).atomic_store_relaxed(0)
+                fail refuse(self.block, BufferError.Is(BufferState.Borrowed))
+            }
+            u64_at(self.block, GIVEN).atomic_store_release(number)
+            return number
+        }
+    }
+
+    /// Takes a `submit` back, since the device refused the buffer, so nothing will ever signal its
+    /// number. It's `unsafe`, since a device that has the buffer after all would write in it while
+    /// others use it.
+    pub unsafe fn withdraw(self, id: BufferId) ! BufferError {
+        unsafe {
+            let word = try word_for(self.block, self.serial, id)
+            if word & SUBMITTED == 0 {
+                fail refuse(self.block, BufferError.Is(state_of(self.block, usize(id.slot), word)))
+            }
+            _ = word_of(self.block, usize(id.slot)).atomic_fetch_and_acq_rel(~SUBMITTED)
+            changed(self.block)
+        }
+    }
+
+    /// Says that the device is done with everything submitted up to `number`: see `Link.signal`.
+    @track_caller
+    pub fn signal(self, number: u64) ! BufferError {
+        unsafe {
+            try say_done(self.block, number)
+        }
+    }
+
+    /// Whether `number` was signalled.
+    @track_caller
+    pub fn is_done(self, number: u64) -> bool {
+        check_loop()
+        return unsafe { u64_at(self.block, DONE).atomic_load_acquire() } >= number
+    }
+
+    /// Waits until `number` is signalled, for `ns` nanoseconds at most, and gives whether it was. It
+    /// gives false at once when the device is lost. When the time is up the device still has the
+    /// buffer.
+    pub unsafe fn wait_done(self, number: u64, ns: u64 = FOREVER) -> bool {
+        unsafe {
+            let from = cx_clock_ns()
+            loop {
+                let seen = self.begin_wait()
+                if self.is_done(number) or is_lost(self.block) or not self.sleep(seen, from, ns) {
+                    self.end_wait()
+                    return self.is_done(number)
+                }
+                self.end_wait()
+            }
+        }
+    }
+
+    /// Says that the device is lost: it does nothing more with any buffer, so all it had are done
+    /// with, though nothing was signalled. From here on a buffer can only be released.
+    @track_caller
+    pub fn lose(self) {
+        unsafe {
+            say_lost(self.block)
+        }
+    }
+
+    /// Who has the buffer now.
+    pub fn state(self, id: BufferId) -> BufferState ! BufferError {
+        unsafe {
+            let word = try word_for(self.block, self.serial, id)
+            return state_of(self.block, usize(id.slot), word)
+        }
+    }
+
+    /// Where the buffer's memory starts, for a device or a C library: `to_ptr` makes it a pointer.
+    /// The memory is the buffer's until the release.
+    pub fn address(self, id: BufferId) -> usize ! BufferError {
+        unsafe {
+            _ = try word_for(self.block, self.serial, id)
+            if is_lost(self.block) {
+                fail refuse(self.block, BufferError.Lost)
+            }
+            return self.start_of(id.slot)
+        }
+    }
+
+    /// An end for another thread.
+    pub fn link(self) -> Link {
+        unsafe {
+            share(self.block)
+        }
+        return Link { block: self.block, serial: self.serial, count: self.count, data: self.data, stride: self.stride, bytes: self.bytes }
+    }
+
+    /// How many buffers it has.
+    pub fn len(self) -> usize {
+        return self.count
+    }
+
+    /// How many buffers are free now.
+    @track_caller
+    pub fn free_count(mut self) -> usize {
+        _ = self.collect()
+        return self.free_slots.len()
+    }
+
+    /// How many bytes each buffer has.
+    pub fn size(self) -> usize {
+        return self.bytes
+    }
+
+    /// What the pool did so far.
+    @track_caller
+    pub fn counts(self) -> BufferCounts {
+        check_loop()
+        return BufferCounts {
+            taken: self.taken,
+            freed: self.freed,
+            empty: self.empty,
+            refused: unsafe { u64_at(self.block, REFUSALS).atomic_load_relaxed() },
+        }
+    }
+
+    /// Frees all the memory here, on the calling thread, or gives the live pool back
+    /// if any link, reader or outstanding buffer remains. Never waits for a worker or device.
+    pub fn try_close_on_owner(own self) -> PoolReport ! BufferPool {
+        var pool = self
+        // Check the current count with a read-modify-write. Only an existing link or
+        // this pool could add an end, so once alone we stay alone through the drop.
+        let alone = unsafe { u32_at(pool.block, OWNERS).atomic_cas_acq_rel(1, 1) }
+        if not alone {
+            fail pool
+        }
+        // A device can still be working without a link. Reclaim only retired slots
+        // whose number was signalled or whose device is gone.
+        let free_now = pool.free_count()
+        if free_now != pool.count {
+            fail pool
+        }
+        return PoolReport { counts: pool.counts(), leaks: unsafe { pool.end() } }
+    }
+
+    /// Ends the pool: waits up to `ns` nanoseconds for whoever still has buffers that were released,
+    /// and gives which are still in use, those that were never released among them. Their memory stays
+    /// for as long as a thread or a device has them.
+    pub unsafe fn close(own self, ns: u64 = 0) -> PoolReport {
+        unsafe {
+            var pool = self
+            let from = cx_clock_ns()
+            loop {
+                let seen = pool.begin_wait()
+                _ = pool.collect()
+                let more = not pool.retired.is_empty() and pool.sleep(seen, from, ns)
+                pool.end_wait()
+                if not more {
+                    break
+                }
+            }
+            return PoolReport { counts: pool.counts(), leaks: pool.end() }
+        }
+    }
+
+    // Has its links refuse from here on, and gives what's still in use.
+    unsafe fn end(mut self) -> List<Leak> {
+        unsafe {
+            // Also where a pool ends in a `parallel for`, which asks nothing.
+            _ = self.free_retired()
+            var leaks: List<Leak> = []
+            for slot in 0..self.count {
+                let word = word_of(self.block, slot).atomic_load_acquire()
+                if word & OUT != 0 {
+                    leaks.push(Leak {
+                        slot: slot,
+                        state: holder_of(self.block, slot, word),
+                        released: word & RETIRED != 0,
+                        readers: usize.wrap(word & READERS),
+                        taken_at: if self.places.is_empty() { String() } else { self.places[slot].copy() },
+                    })
+                }
+            }
+            _ = u32_at(self.block, FLAGS).atomic_fetch_or_acq_rel(CLOSED)
+            return leaks
+        }
+    }
+
+    fn drop(mut self) {
+        unsafe {
+            if u32_at(self.block, FLAGS).atomic_load_relaxed() & CLOSED == 0 {
+                for leak in self.end() {
+                    eprintln("std.buffers: a pool ended with a buffer in use: {leak}")
+                }
+            }
+            let_go(self.block, self.count)
+        }
+    }
+
+    // The word of a buffer that the owner may use: released, lost and submitted ones are refused.
+    unsafe fn own_word(self, id: BufferId) -> u64 ! BufferError {
+        unsafe {
+            let word = try word_for(self.block, self.serial, id)
+            if is_lost(self.block) {
+                fail refuse(self.block, BufferError.Lost)
+            }
+            if word & RETIRED != 0 or not is_over(self.block, usize(id.slot), word) {
+                fail refuse(self.block, BufferError.Is(state_of(self.block, usize(id.slot), word)))
+            }
+            return word
+        }
+    }
+
+    // Frees a released buffer if nobody has it any more.
+    unsafe fn free(mut self, slot: u32) -> bool {
+        unsafe {
+            let at = word_of(self.block, usize(slot))
+            // Acquire: what the last reader read, it has read by now.
+            let word = at.atomic_load_acquire()
+            if word & READERS != 0 or not is_over(self.block, usize(slot), word) {
+                return false
+            }
+            // Nobody new can have it, since it's retired.
+            at.atomic_store_release((word / GENERATION + 1) * GENERATION)
+            self.free_slots.push(slot)
+            self.freed += 1
+            return true
+        }
+    }
+
+    fn is_over(self) -> bool {
+        return unsafe { is_lost(self.block) }
+    }
+
+    fn start_of(self, slot: u32) -> usize {
+        return self.data + usize(slot) * self.stride
+    }
+
+    // Counts this thread as one that's about to sleep, and gives what `sleep` compares with. What it
+    // sleeps for is looked at between the two.
+    unsafe fn begin_wait(self) -> u32 {
+        unsafe {
+            _ = u32_at(self.block, SLEEPERS).atomic_fetch_add_acq_rel(1)
+            fence_seq_cst()
+            return u32_at(self.block, CHANGES).atomic_load_acquire()
+        }
+    }
+
+    unsafe fn end_wait(self) {
+        unsafe {
+            _ = u32_at(self.block, SLEEPERS).atomic_fetch_sub_acq_rel(1)
+        }
+    }
+
+    // Sleeps until something changes, and gives whether it did, rather than the time being up.
+    unsafe fn sleep(self, seen: u32, from: u64, ns: u64) -> bool {
+        unsafe {
+            let gone = cx_clock_ns() - from
+            if ns != FOREVER and gone >= ns {
+                return false
+            }
+            return wait_word(u32_at(self.block, CHANGES), seen, if ns == FOREVER { FOREVER } else { ns - gone })
+        }
+    }
+}
+
+/// The owner's right to write in a buffer, from `map` to `unmap`.
+pub struct Mapping {
+    id: BufferId,
+    serial: u64,
+    at: usize,
+    bytes: usize,
+}
+
+impl Mapping {
+    /// The buffer's memory, good until `unmap`.
+    pub unsafe fn ptr(self) -> *u8 {
+        unsafe {
+            return self.at.to_ptr<u8>()
+        }
+    }
+
+    /// How many bytes there are.
+    pub fn size(self) -> usize {
+        return self.bytes
+    }
+}
+
+unsafe fn append(out: mut List<u8>, from: usize, n: usize) {
+    unsafe {
+        out.reserve(n)
+        let len = out.len()
+        _ = memcpy(out.as_mut_ptr().add(len), from.to_ptr<u8>(), n)
+        out.set_len(len + n)
+    }
+}
+
+/// An end of a pool for another thread, which reads buffers, and says when a device is done.
+@handle
+pub struct Link {
+    block: usize,
+    serial: u64,
+    count: usize,
+    data: usize,
+    stride: usize,
+    bytes: usize,
+}
+
+impl Link {
+    /// Another end, for one more thread.
+    pub fn share(self) -> Link {
+        unsafe {
+            share(self.block)
+        }
+        return Link { block: self.block, serial: self.serial, count: self.count, data: self.data, stride: self.stride, bytes: self.bytes }
+    }
+
+    /// Lets this thread read the buffer until the `Borrowed` ends. Until then it isn't changed, and
+    /// isn't taken again, even when its owner has released it or closed the pool.
+    pub fn borrow(self, id: BufferId) -> Borrowed ! BufferError {
+        unsafe {
+            let slot = usize(id.slot)
+            loop {
+                let word = try word_for(self.block, self.serial, id)
+                let flags = u32_at(self.block, FLAGS).atomic_load_acquire()
+                if flags != 0 {
+                    fail refuse(self.block, if flags & LOST != 0 { BufferError.Lost } else { BufferError.Closed })
+                }
+                if word & (RETIRED | MAPPED) != 0 or not is_over(self.block, slot, word) {
+                    fail refuse(self.block, BufferError.Is(state_of(self.block, slot, word)))
+                }
+                if word & READERS == READERS {
+                    fail refuse(self.block, BufferError.TooMany)
+                }
+                if not word_of(self.block, slot).atomic_cas_acq_rel(word, word + 1) {
+                    continue
+                }
+                share(self.block)
+                let mine = Borrowed { block: self.block, slot: slot, count: self.count, at: self.data + slot * self.stride, bytes: self.bytes }
+                // The owner may have submitted it again between the look and the change, with the
+                // word the same as it was. The change reads the owner's, so the number is there now.
+                if not is_over(self.block, slot, word) {
+                    fail refuse(self.block, BufferError.Is(BufferState.Submitted))
+                }
+                return mine
+            }
+        }
+    }
+
+    /// Says that the device is done with everything submitted up to `number`, because its fence has
+    /// been reached or its callback has been called. Nothing else may be a reason to call it: not
+    /// that `submit` returned, nor that a time has passed. Numbers can come in any order, and one
+    /// that `submit` never gave is refused.
+    @track_caller
+    pub fn signal(self, number: u64) ! BufferError {
+        unsafe {
+            try say_done(self.block, number)
+        }
+    }
+
+    /// Says that the device is lost: see `BufferPool.lose`.
+    @track_caller
+    pub fn lose(self) {
+        unsafe {
+            say_lost(self.block)
+        }
+    }
+
+    fn drop(mut self) {
+        unsafe {
+            let_go(self.block, self.count)
+        }
+    }
+}
+
+/// A buffer that this thread reads. It's given back where this ends, or by `give_back`.
+@handle
+pub struct Borrowed {
+    block: usize,
+    slot: usize,
+    count: usize,
+    at: usize,
+    bytes: usize,
+}
+
+impl Borrowed {
+    /// Adds the `n` bytes from `at` on to the end of `out`.
+    @track_caller
+    pub fn read(self, at: usize, n: usize, out: mut List<u8>) ! BufferError {
+        check_loop()
+        unsafe {
+            if is_lost(self.block) {
+                fail refuse(self.block, BufferError.Lost)
+            }
+            if at > self.bytes or n > self.bytes - at {
+                fail refuse(self.block, BufferError.PastEnd)
+            }
+            append(mut out, self.at + at, n)
+        }
+    }
+
+    /// The buffer's memory, to read from until this ends.
+    pub unsafe fn ptr(self) -> *const u8 {
+        unsafe {
+            return self.at.to_ptr<u8>()
+        }
+    }
+
+    /// How many bytes there are.
+    pub fn size(self) -> usize {
+        return self.bytes
+    }
+
+    /// Gives it back now.
+    pub fn give_back(own self) {
+        _ = self
+    }
+
+    fn drop(mut self) {
+        unsafe {
+            _ = word_of(self.block, self.slot).atomic_fetch_sub_acq_rel(1)
+            changed(self.block)
+            let_go(self.block, self.count)
+        }
+    }
+}

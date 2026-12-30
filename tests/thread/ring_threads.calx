@@ -1,0 +1,206 @@
+// std.ring between two threads: every item arrives once, whole and in order, at small capacities
+// where the ring is full or empty most of the time, one at a time and in batches; a consumer that
+// sleeps is woken for each item, with no time limit to save it if a wake were lost; and a consumer
+// that waits for several things hears the ring's bell.
+
+import std.hint.{spin}
+import std.ring
+import std.ring.{Consumer, Producer}
+import std.sync.{Event, Stop, WaitSet}
+import std.thread.{Task}
+
+// Four words that say the same in four ways, so an item that's half one and half another shows.
+struct Item {
+    n: u64
+    inverse: u64
+    twice: u64
+    tag: u64
+}
+
+fn item(n: u64) -> Item {
+    return Item { n: n, inverse: ~n, twice: n.wrapping_mul(2), tag: 0xABCD }
+}
+
+fn is_whole(x: Item) -> bool {
+    return x.inverse == ~x.n and x.twice == x.n.wrapping_mul(2) and x.tag == 0xABCD
+}
+
+// How the producer puts its items in.
+enum Way {
+    Spin,       // one at a time, again until it's in
+    Batches,    // several at a time
+    Lossy,      // each once: the ring refuses some
+}
+
+struct Maker {
+    to: Producer<Item>
+    count: u64
+    way: Way
+    sleeps: bool
+    done: Sender<u64>
+}
+
+impl Task for Maker {
+    fn run(own self) {
+        var to = self.to
+        var next: u64 = 0
+        var in_there: u64 = 0
+        var batch: List<Item> = []
+        batch.reserve(7)
+        while next < self.count {
+            match self.way {
+                Way.Spin => {
+                    while to.try_push(item(next)) != none {
+                        spin()
+                    }
+                    next += 1
+                    in_there += 1
+                },
+                Way.Lossy => {
+                    if to.push_or_drop(item(next)) {
+                        in_there += 1
+                    }
+                    next += 1
+                },
+                Way.Batches => {
+                    batch.clear()
+                    while batch.len() < 7 and next + u64(batch.len()) < self.count {
+                        batch.push(item(next + u64(batch.len())))
+                    }
+                    let n = batch.len()
+                    var went = 0usize
+                    while went < n {
+                        went += to.try_push_all(batch, went, n - went)
+                        if self.sleeps {
+                            to.wake()
+                        }
+                    }
+                    next += u64(n)
+                    in_there += u64(n)
+                },
+            }
+            if self.sleeps {
+                to.wake()
+            }
+        }
+        let n = to.counts()
+        if n.pushed != in_there or (self.way == Way.Lossy and n.pushed + n.dropped != self.count) {
+            println("the counts are wrong: {n.pushed} {n.dropped}")
+        }
+        self.done.send(in_there)
+    }
+}
+
+// Takes everything until the producer has gone, and says what's wrong with it.
+fn take_all(from: own Consumer<Item>, sleeps: bool, batches: bool, gaps: bool) -> (u64, String) {
+    var c = from
+    var got: u64 = 0
+    var last: u64? = none
+    var out: List<Item> = []
+    out.reserve(5)
+    var wrong = String("fine")
+    loop {
+        out.clear()
+        if batches {
+            _ = c.try_pop_all(mut out, 5)
+        } else if let x = c.try_pop() {
+            out.push(x)
+        }
+        for x in out {
+            let follows = match last {
+                some(l) => if gaps { x.n > l } else { x.n == l + 1 },
+                none => gaps or x.n == 0,
+            }
+            if not is_whole(x) or not follows {
+                wrong = "{x.n} came after {last}"
+            }
+            last = some(x.n)
+            got += 1
+        }
+        if out.is_empty() {
+            if sleeps {
+                if not unsafe { c.wait() } {
+                    break
+                }
+            } else if c.is_finished() {
+                break
+            } else {
+                spin()
+            }
+        }
+    }
+    return (got, wrong)
+}
+
+fn hammer(capacity: usize, count: u64, way: Way, sleeps: bool, batches: bool) {
+    let (p, c) = ring.ring<Item>(capacity)
+    var done = Receiver<u64>()
+    let t = unsafe { Thread.spawn(Maker { to: p, count: count, way: way, sleeps: sleeps, done: done.sender() }) }
+    let (got, wrong) = take_all(c, sleeps, batches, way == Way.Lossy)
+    t.join()
+    let sent = done.next() ?? 0
+    if got != sent or wrong != "fine" {
+        println("capacity {capacity}: {got} of {sent} arrived, {wrong}")
+    }
+}
+
+struct Ringer {
+    to: Producer<i32>
+    heard: Event
+}
+
+impl Task for Ringer {
+    fn run(own self) {
+        var to = self.to
+        for i in 1..=3 {
+            _ = to.try_push(i)
+            to.wake()
+            _ = unsafe { self.heard.wait() }
+        }
+    }
+}
+
+fn main() {
+    for capacity in [1usize, 2, 3, 7, 64] {
+        hammer(capacity, 30000, Way.Spin, false, false)
+        hammer(capacity, 30000, Way.Batches, false, true)
+        hammer(capacity, 30000, Way.Lossy, false, false)
+        hammer(capacity, 5000, Way.Spin, true, false)
+        hammer(capacity, 20000, Way.Batches, true, true)
+        hammer(capacity, 30000, Way.Lossy, true, false)
+    }
+    println("every item arrived once")    // out: every item arrived once
+
+    // A consumer that waits for the ring and for a stop at once.
+    let (p, c) = ring.ring<i32>(4)
+    var from = c
+    var to = p
+    let bell = Event.auto()
+    to.bell(bell.share())
+    let stop = Stop.new()
+    let heard = Event.auto()
+    let set = WaitSet.new([stop.event(), bell.share()])
+    let t = unsafe { Thread.spawn(Ringer { to: to, heard: heard.share() }) }
+    var sum = 0
+    // Acknowledge one item per bell. Draining here can take the next item before
+    // waiting again, and the producer can close before we check is_finished.
+    for _ in 0..3 {
+        println("woken by {unsafe { set.wait() } ?? 9}")
+        sum += from.try_pop()!
+        heard.set()
+    }
+    println("woken by {unsafe { set.wait() } ?? 9}")
+    t.join()
+    assert(from.is_finished())
+    // out: woken by 1
+    // out: woken by 1
+    // out: woken by 1
+    // out: woken by 1
+    println("{sum}")    // out: 6
+    println("{unsafe { from.wait() }}")    // out: false
+
+    // A wait that runs out, with the producer still there.
+    let (quiet, never) = ring.ring<i32>(1)
+    var empty = never
+    println("{unsafe { empty.wait(2000000) }} {quiet.is_abandoned()}")    // out: false false
+}

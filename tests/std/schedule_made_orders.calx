@@ -1,0 +1,524 @@
+// What schedule_orders.calx does for threads and queues that are there from the start, for ones that
+// are made and dropped at every point of a run: senders made from a receiver, atomics in memory that's
+// given back, threads that start threads, and receivers that go. What the threads of small programs
+// made at random see in the orders a check runs has to be what they see in every order there is.
+import std.check.{Source, arbitrary, find}
+import std.check.cases.{text_hash}
+import std.memory.{Global}
+import std.ring.{Producer, ring}
+import std.schedule.{Limits, Outcome, Report, choose, explore, point}
+import std.sync.{Event, FOREVER, Held, Lock, WaitSet, wait_word, wake_all, wake_one}
+import std.thread.{Task, sleep}
+import std.time.{Instant}
+
+@arbitrary
+enum Op {
+    // Makes a sender from its receiver, and keeps it.
+    Open(bool),
+    // Makes one, sends with it, and drops it.
+    OpenSend(bool),
+    // Sends with the one it keeps, if there is one.
+    Send(bool),
+    Drop(bool),
+    // Drops its receiver.
+    Leave(bool),
+    Next(bool),
+    WaitFor(bool),
+    Wait(bool),
+    // Uses an atomic of its own, whose memory it then gives back.
+    Own,
+    // Adds two to an atomic of its own while a thread it starts does too, each by reading it and
+    // then writing one more, and gives its memory back.
+    Count,
+    Load(bool),
+    Store(bool),
+    Add(bool),
+    // Starts a thread, which is joined by `Join`, or at the end.
+    Child,
+    Join,
+    // Holds the lock until the next one, or the thread's end.
+    Hold,
+    Try,
+    Set(bool),
+    Reset,
+    WaitSet(bool),
+    AnyFor,
+    // Sleeps on a word while it's 0.
+    Sleeps,
+    SleepsFor,
+    Wakes(bool),
+    Change,
+    Take,
+    Put,
+    Later,
+    Now,
+    Choose,
+    Point,
+}
+
+struct Program {
+    threads: List<List<Op>>,
+    // What a thread that `Child` starts does.
+    child: List<Op>,
+    // Atomics the run uses and gives back before its threads start.
+    before: usize,
+    // Whether a thread that sends has a sender from the start.
+    given: bool,
+}
+
+// The steps of a program are mostly of one sort, so that its threads get in each other's way.
+fn program(s: mut Source) -> Program {
+    let q = false
+    let sorts: List<List<Op>> = [
+        [Op.Open(q), Op.OpenSend(q), Op.Wait(q), Op.Drop(q), Op.Send(q), Op.WaitFor(q)],
+        [Op.OpenSend(q), Op.Wait(q), Op.Next(q), Op.Leave(q), Op.Send(q)],
+        [Op.Child, Op.OpenSend(q), Op.Wait(q), Op.Join, Op.Send(q)],
+        [Op.Child, Op.WaitFor(q), Op.OpenSend(q), Op.Now, Op.Later],
+        [Op.OpenSend(q), Op.Wait(true), Op.OpenSend(true), Op.Wait(q)],
+        [Op.Own, Op.Load(q), Op.Store(q), Op.Add(q), Op.Count],
+        [Op.Child, Op.Own, Op.Load(q), Op.Store(true), Op.Store(q), Op.Join],
+        [Op.Hold, Op.Try, Op.Child, Op.Hold, Op.OpenSend(q), Op.Wait(q)],
+        [Op.Set(q), Op.WaitSet(q), Op.Child, Op.AnyFor, Op.Set(true), Op.Reset],
+        [Op.Sleeps, Op.Wakes(q), Op.Child, Op.Change, Op.Wakes(true), Op.SleepsFor],
+        [Op.Take, Op.Put, Op.Child, Op.Join],
+        [Op.Now, Op.SleepsFor, Op.AnyFor, Op.WaitFor(q), Op.OpenSend(q), Op.Later],
+    ]
+    let sort = s.index(0, sorts.len() - 1)
+    let n = s.index(2, 3)
+    let most: usize = if n == 2 { 3 } else { 1 }
+    var threads = List<List<Op>>()
+    for _ in 0..n {
+        threads.push(steps(mut s, sorts[sort], most))
+    }
+    return Program { threads: threads, child: steps(mut s, sorts[sort], 2), before: s.index(0, 2), given: s.bool() }
+}
+
+fn steps(s: mut Source, sort: List<Op>, most: usize) -> List<Op> {
+    var ops = List<Op>()
+    for _ in 0..s.index(1, most) {
+        ops.push(if s.index(0, 7) == 7 { Op.arbitrary(mut s) } else { sort[s.index(0, sort.len() - 1)] })
+    }
+    return ops
+}
+
+struct Mark {
+    n: i64,
+}
+
+// What the threads of a run share: two atomics, a word to sleep on, a number that isn't one, and what
+// each thread saw.
+const WORD: usize = 2
+const PLAIN: usize = 3
+const SAW: usize = 4
+const SHARED: usize = 4 + 6
+
+struct Common {
+    at: *i64,
+    lock: Lock,
+    one: Event,
+    stays: Event,
+    start: Instant,
+}
+
+unsafe impl Send for Common {}
+
+impl Common {
+    fn share(self) -> Common {
+        unsafe {
+            return Common { at: self.at, lock: self.lock.share(), one: self.one.share(), stays: self.stays.share(), start: self.start }
+        }
+    }
+
+    unsafe fn word(self) -> *u32 {
+        unsafe {
+            return self.at.add(WORD).cast<u32>()
+        }
+    }
+
+    fn event(self, stays: bool) -> Event {
+        return if stays { self.stays.share() } else { self.one.share() }
+    }
+}
+
+struct Runs {
+    // Which thread of the program's it is. One that `Child` starts comes after them.
+    id: usize,
+    ops: List<Op>,
+    child: List<Op>,
+    // An end of each queue it uses, and no other, which it would only have to close.
+    from: [Receiver<i64>?; 2],
+    to: [Sender<i64>?; 2],
+    with: Common,
+}
+
+unsafe impl Send for Runs {}
+
+struct Counts {
+    number: *u32,
+    to: i32,
+}
+
+unsafe impl Send for Counts {}
+
+impl Task for Counts {
+    fn run(own self) {
+        unsafe {
+            count(self.number, self.to)
+        }
+    }
+}
+
+unsafe fn count(number: *u32, to: i32) {
+    unsafe {
+        for _ in 0..to {
+            let v = number.atomic_load_acquire()
+            number.atomic_store_release(v + 1)
+        }
+    }
+}
+
+fn at(q: bool) -> usize {
+    return if q { 1 } else { 0 }
+}
+
+fn receives(ops: List<Op>, q: bool) -> bool {
+    return ops.contains(Op.Open(q)) or ops.contains(Op.OpenSend(q)) or ops.contains(Op.Next(q)) or ops.contains(Op.WaitFor(q)) or
+        ops.contains(Op.Wait(q)) or ops.contains(Op.Leave(q))
+}
+
+fn sends(ops: List<Op>, q: bool) -> bool {
+    return ops.contains(Op.Send(q))
+}
+
+impl Task for Runs {
+    fn run(own self) {
+        var me = self
+        var saw = String()
+        var held: Held? = none
+        var children = List<Thread>()
+        for i in 0..me.ops.len() {
+            let next = i64.wrap(me.id * 100 + i + 1)
+            unsafe {
+                match me.ops[i] {
+                    Open(q) => {
+                        let to = me.from[at(q)].map(|from| from.sender())
+                        if to != none {
+                            me.to[at(q)] = to
+                        }
+                    },
+                    OpenSend(q) => {
+                        if let from = me.from[at(q)] {
+                            var to = from.sender()
+                            to.send(next)
+                        }
+                    },
+                    Send(q) => {
+                        if let to = mut me.to[at(q)] {
+                            to.send(next)
+                        }
+                    },
+                    Drop(q) => me.to[at(q)] = none,
+                    Leave(q) => me.from[at(q)] = none,
+                    Next(q) => {
+                        if let from = mut me.from[at(q)] {
+                            saw.push_str("n{from.next()} ")
+                        }
+                    },
+                    WaitFor(q) => {
+                        if let from = mut me.from[at(q)] {
+                            saw.push_str("f{from.wait_for(5)} ")
+                        }
+                    },
+                    Wait(q) => {
+                        if let from = mut me.from[at(q)] {
+                            saw.push_str("w{from.wait()} ")
+                        }
+                    },
+                    Own => {
+                        var own_one: List<u32> = [0]
+                        let p = own_one.as_mut_ptr()
+                        p.atomic_store_release(1)
+                    },
+                    Count => {
+                        var number: List<u32> = [0]
+                        let p = number.as_mut_ptr()
+                        let other = Thread.spawn(Counts { number: p, to: 2 })
+                        count(p, 2)
+                        other.join()
+                        saw.push_str("c{p.atomic_load_acquire()} ")
+                    },
+                    Load(b) => saw.push_str("l{me.with.at.add(at(b)).atomic_load_relaxed()} "),
+                    Store(b) => me.with.at.add(at(b)).atomic_store_relaxed(next),
+                    Add(b) => saw.push_str("a{me.with.at.add(at(b)).atomic_fetch_add_relaxed(next)} "),
+                    Child => {
+                        // One each, and those have none, so there are never many.
+                        if children.is_empty() and me.id < 3 {
+                            children.push(Thread.spawn(Runs { id: me.id + 3, ops: me.child.copy(), child: [], with: me.with.share(),
+                                from: [end(me.from[0], receives(me.child, false)), end(me.from[1], receives(me.child, true))],
+                                to: [other_end(me.to[0], sends(me.child, false)), other_end(me.to[1], sends(me.child, true))] }))
+                        }
+                    },
+                    Join => {
+                        if let t = children.pop() {
+                            t.join()
+                        }
+                    },
+                    Hold => held = if held == none { some(me.with.lock.take()) } else { none },
+                    Try => {
+                        if held == none {
+                            saw.push_str(if me.with.lock.try_take() == none { "t- " } else { "t " })
+                        }
+                    },
+                    Set(b) => me.with.event(b).set(),
+                    Reset => me.with.stays.reset(),
+                    WaitSet(b) => saw.push_str("e{me.with.event(b).wait()} "),
+                    AnyFor => saw.push_str("a{WaitSet.new([me.with.one.share(), me.with.stays.share()]).wait(7)} "),
+                    Sleeps => saw.push_str("s{wait_word(me.with.word(), 0, FOREVER)} "),
+                    SleepsFor => saw.push_str("S{wait_word(me.with.word(), 0, 3)} "),
+                    Wakes(all) => if all { wake_all(me.with.word()) } else { wake_one(me.with.word()) },
+                    Change => me.with.word().atomic_store_release(1),
+                    Take => {
+                        let h = Global<Mark>.take()
+                        saw.push_str(if let v = h { "g{v.n} " } else { String("g ") })
+                    },
+                    Put => Global<Mark>.put(Mark { n: next }),
+                    Later => sleep(11),
+                    Now => saw.push_str("k{Instant.now().nanos_since(me.with.start)} "),
+                    Choose => saw.push_str("c{choose(2)} "),
+                    Point => {
+                        point()
+                        saw.push_str("p{me.with.at.read_at(PLAIN)} ")
+                        me.with.at.write_at(PLAIN, next)
+                    },
+                }
+            }
+        }
+        held = none
+        me.to = [none, none]
+        while let t = children.pop() {
+            t.join()
+        }
+        unsafe {
+            me.with.at.write_at(SAW + me.id, i64.wrap(text_hash(saw)))
+        }
+    }
+}
+
+fn end(from: Receiver<i64>?, needs: bool) -> Receiver<i64>? {
+    if needs {
+        if let r = from {
+            return some(r.share())
+        }
+    }
+    return none
+}
+
+fn other_end(to: Sender<i64>?, needs: bool) -> Sender<i64>? {
+    if needs {
+        if let s = to {
+            return some(s.share())
+        }
+    }
+    return none
+}
+
+// One run of the program, which adds what its threads saw to `out`, whose first number is how many
+// there are.
+unsafe fn once(p: Program, out: *i64, room: usize) {
+    var tasks = List<Runs>()
+    var threads = List<Thread>()
+    unsafe {
+        for _ in 0..p.before {
+            var number: List<u32> = [0]
+            number.as_mut_ptr().atomic_store_release(1)
+        }
+        let shared = Box([0i64; SHARED]).into_ptr()
+        {
+            let with = Common { at: shared.cast<i64>(), lock: Lock.new("the lock"), one: Event.auto(), stays: Event.manual(), start: Instant.now() }
+            let a = Receiver<i64>()
+            let b = Receiver<i64>()
+            for id in 0..p.threads.len() {
+                let ops = p.threads[id].copy()
+                // What it hands to one it starts, it needs too.
+                var all = ops.copy()
+                if ops.contains(Op.Child) {
+                    all.extend(p.child)
+                }
+                tasks.push(Runs { id: id, ops: ops, child: p.child.copy(), with: with.share(),
+                    from: [if receives(all, false) { some(a.share()) } else { none }, if receives(all, true) { some(b.share()) } else { none }],
+                    to: [if p.given and sends(all, false) { some(a.sender()) } else { none }, if p.given and sends(all, true) { some(b.sender()) } else { none }] })
+            }
+        }
+        while let t = tasks.pop() {
+            threads.push(Thread.spawn(t))
+        }
+        while let t = threads.pop() {
+            t.join()
+        }
+        let all = shared.to_box()
+        let h = i64.wrap(text_hash("{all.value}"))
+        let n = out.read()
+        assert(usize.wrap(n) + 1 < room)
+        out.write_at(usize.wrap(n) + 1, h)
+        out.write(n + 1)
+    }
+}
+
+fn outcomes(p: Program, skip_alike: bool, room: usize) -> (Report, Set<i64>) {
+    var out: List<i64> = []
+    for _ in 0..room {
+        out.push(0)
+    }
+    var seen = Set<i64>()
+    unsafe {
+        let to = out.as_mut_ptr()
+        let r = explore(|| once(p, to, room), Limits { skip_alike: skip_alike, runs: room - 2 })
+        for i in 0..usize.wrap(out[0]) {
+            seen.insert(out[i + 1])
+        }
+        return (r, seen)
+    }
+}
+
+// How many of the programs had every order run, how many have one in which a thread waits for ever,
+// and how many had too many orders. Of the first, how many had an order skipped, and how many
+// different things the threads saw.
+struct Tally {
+    whole: usize = 0,
+    stuck: usize = 0,
+    too_many: usize = 0,
+    fewer: usize = 0,
+    saw: usize = 0,
+}
+
+fn same(p: Program, room: usize) {
+    let (every, all) = outcomes(p, false, room)
+    var t = unsafe { Global<Tally>.take() } ?? Tally {}
+    if let Inconclusive(_) = every.outcome {
+        // With too many orders for the plain search, there's nothing to hold the other to.
+        t.too_many += 1
+        unsafe { Global<Tally>.put(t) }
+        return
+    }
+    let (few, found) = outcomes(p, true, room)
+    assert(few.outcome == every.outcome, "{few.outcome}, not {every.outcome}")
+    if every.outcome == Outcome.Verified {
+        assert(found == all, "{found.len()} outcomes, not {all.len()}, in {few.runs} runs, not {every.runs}")
+        assert(few.runs <= every.runs, "{few.runs} runs, not {every.runs}")
+        t.whole += 1
+        t.fewer += if few.runs < every.runs { 1 } else { 0 }
+        t.saw += all.len()
+    } else {
+        t.stuck += 1
+    }
+    unsafe { Global<Tally>.put(t) }
+}
+
+fn tally() {
+    println("{unsafe { Global<Tally>.take() }}")
+}
+
+// What the threads of a program see, in every order and in those a check runs.
+fn picked(what: str, threads: List<List<Op>>, child: List<Op> = []) {
+    let p = Program { threads: threads.copy(), child: child.copy(), before: 0, given: false }
+    let (every, all) = outcomes(p, false, 5000)
+    let (few, found) = outcomes(p, true, 5000)
+    println("{what}: {every.outcome} with {all.len()} outcomes, {few.outcome} with {found.len()}, in fewer runs: {few.runs < every.runs}")
+}
+
+// How many checks find what's wrong with `body`, which is given how much memory to use and give back
+// first. What's given back is used again in one run and not in the next, so one check isn't enough.
+fn finds<F: Fn(usize)>(what: str, body: F, checks: usize) {
+    var n = 0
+    for i in 0usize..checks {
+        if "{explore(|| body(i % 4)).outcome}".contains(what) {
+            n += 1
+        }
+    }
+    println("{what}: {n} of {checks}")
+}
+
+// Says that two threads that count to three each make at least three of it, which is wrong.
+fn lost(before: usize) {
+    unsafe {
+        for _ in 0..before {
+            var number: List<u32> = [0]
+            number.as_mut_ptr().atomic_store_release(1)
+        }
+        var number: List<u32> = [0]
+        let p = number.as_mut_ptr()
+        let a = Thread.spawn(Counts { number: p, to: 3 })
+        let b = Thread.spawn(Counts { number: p, to: 3 })
+        a.join()
+        b.join()
+        assert(p.atomic_load_acquire() >= 3, "it counted to two")
+    }
+}
+
+// Offers three items, dropping those there's no room for.
+struct Offers {
+    to: Producer<i32>,
+}
+
+impl Task for Offers {
+    fn run(own self) {
+        var to = self.to
+        for n in 1..=3 {
+            _ = to.push_or_drop(n)
+        }
+    }
+}
+
+// Says that the last item is never lost, which is wrong: a ring of one has no room for it if the
+// second is still there. Rings like it are used and dropped first.
+fn rings(before: usize) {
+    for _ in 0..before {
+        let (to, consumer) = ring<i32>(1)
+        var early = to
+        var from = consumer
+        _ = early.push_or_drop(7)
+        assert(from.try_pop() == some(7))
+    }
+    let (to, consumer) = ring<i32>(1)
+    var from = consumer
+    let t = unsafe { Thread.spawn(Offers { to: to }) }
+    var got: List<i32> = []
+    for _ in 0..2 {
+        if let n = from.try_pop() {
+            got.push(n)
+        }
+    }
+    t.join()
+    while let n = from.try_pop() {
+        got.push(n)
+    }
+    assert(got != [1, 2], "the last was lost")
+}
+
+fn main() {
+    // Atomics where others were, which every run gives back.
+    finds("it counted to two", lost, 40)
+    finds("the last was lost", rings, 20)
+    // A sender that's made in time, or once the other thread found that there was none.
+    picked("a sender made", [[Op.Wait(false)], [Op.Open(false), Op.Child]], child: [Op.Send(false)])
+    // Of two steps that a third changes, either can come first and see it as it was.
+    picked("two read, one writes", [[Op.Load(false)], [Op.Load(false)], [Op.Store(false)]])
+    picked("two read the clock, one sleeps", [[Op.Now], [Op.Now], [Op.SleepsFor]])
+    // One that isn't started yet when the steps it changes are done.
+    picked("two put, one started later takes", [[Op.Child], [Op.Put], [Op.Put]], child: [Op.Take])
+
+    for seed in [2u64, 14] {
+        if let p = find(program, |made| same(made, 1000), inputs: 30, seed: seed) {
+            println("{p}")
+            same(p, 1000)
+        }
+    }
+    tally()
+    // out: it counted to two: 40 of 40
+    // out: the last was lost: 20 of 20
+    // out: a sender made: Verified with 2 outcomes, Verified with 2, in fewer runs: true
+    // out: two read, one writes: Verified with 4 outcomes, Verified with 4, in fewer runs: true
+    // out: two read the clock, one sleeps: Verified with 4 outcomes, Verified with 4, in fewer runs: true
+    // out: two put, one started later takes: Verified with 3 outcomes, Verified with 3, in fewer runs: true
+    // out: some(Tally { whole: 34, stuck: 7, too_many: 19, fewer: 34, saw: 51 })
+}

@@ -1,0 +1,42 @@
+// A pool that ends without `close` writes what was still in use to standard error, and the memory a
+// device may still write in stays.
+// mode: once
+// file: main.calx
+import std.env.{script, variable}
+import std.path.{parent_dir}
+import std.process.{Command}
+
+fn main() {
+    let dir = parent_dir(script()!)!
+    for mode in ["--debug", "--release"] {
+        var words: List<String> = ["run", "leaks.calx"]
+        if mode == "--release" {
+            words.insert(1, String(mode))
+        }
+        let done = Command.new(variable("CALX") ?? String("calx")).args(words).dir(dir.copy()).output()!
+        println("{done.status.success()}")
+        print(done.text())
+        print(done.error_text())
+    }
+    // out: true
+    // out: std.buffers: a pool ended with a buffer in use: buffer 0 is submitted, released, taken at leaks.calx:33:17
+    // out: std.buffers: a pool ended with a buffer in use: buffer 1 is owned, never released, taken at leaks.calx:36:9
+    // out: true
+    // out: std.buffers: a pool ended with a buffer in use: buffer 0 is submitted, released
+    // out: std.buffers: a pool ended with a buffer in use: buffer 1 is owned, never released
+}
+
+// file: leaks.calx
+import std.buffers.{BufferPool}
+
+fn use_some(p: mut BufferPool) {
+    let first = p.take()!
+    _ = p.submit(first)!
+    p.release(first)!
+    _ = p.take()
+}
+
+fn main() {
+    var p = BufferPool.new(3, 1000)
+    use_some(mut p)
+}
