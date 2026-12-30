@@ -1,0 +1,345 @@
+/// A library that works on a thread of its own and tells the program about it, built with
+///
+///     calx build --cdylib examples/native/jobs.calx -o jobs.dll
+///
+/// which writes `jobs.h` beside it. A job is some bytes, and what comes of it is their checksum. The
+/// program says with `jobs_watch` what to call as each job ends, and the library calls it from its own
+/// thread, one job at a time, in the order they were given.
+///
+/// - `calx_init` and `jobs_start` come first, `jobs_end` and `calx_shutdown` last. Any thread can call
+///   the rest, and `jobs_start` can come again after `jobs_end`.
+/// - Every job that was taken is told of once: as done, or as cancelled. If nobody watches, it's counted.
+/// - Once `jobs_watch` or `jobs_unwatch` has returned, what was called before isn't called again, and
+///   isn't running, so what its context points to can be freed. They wait for a call that's running.
+/// - A callback may call the library: to give it another job, or cancel one. What would wait for that
+///   same callback to end, which is `jobs_watch`, `jobs_unwatch` and `jobs_end`, gives 5 at once.
+/// - The library copies the bytes it's given, keeps no pointer but the context, and gives out none.
+///
+/// | Status | Means |
+/// | --- | --- |
+/// | 0 | Done |
+/// | 1 | An argument can't be right, such as a null pointer |
+/// | 2 | No job has this number, or it has ended |
+/// | 3 | There's no room for another job until one ends |
+/// | 4 | The library isn't started, or is ending |
+/// | 5 | Not from inside the callback |
+/// | 6 | The job was cancelled |
+/// | 7 | The program was built for another version of the library |
+/// | 12 | Something went wrong inside the library, which does nothing until `calx_init` |
+import std.memory.{Global}
+import std.thread.{Task}
+
+const VERSION: u32 = 1
+
+/// How many jobs can wait at once, and how many bytes one can have.
+const WAITING: usize = 8
+const LARGEST: u32 = 1 << 20
+
+enum Status: i32 {
+    Ok = 0
+    BadArgument = 1
+    NoJob = 2
+    Full = 3
+    Stopped = 4
+    Inside = 5
+    Cancelled = 6
+    BadVersion = 7
+    Broken = 12
+}
+
+/// How a job ended.
+@repr(c, "jobs_result")
+struct Ended {
+    job: u64
+    /// 0 with `sum`, or 6.
+    status: i32
+    size: u32
+    /// The FNV-1a checksum of its bytes.
+    sum: u64
+}
+
+/// Bytes of the program's, of which there are `size`.
+@repr(c, "jobs_bytes")
+struct Given {
+    bytes: *const u8
+    size: u32
+    /// 0.
+    reserved: u32
+}
+
+@repr(c, "jobs_counts")
+struct Counts {
+    taken: u64
+    done: u64
+    cancelled: u64
+    /// Of those, the ones that ended with nobody watching.
+    unheard: u64
+}
+
+struct Job {
+    number: u64
+    bytes: List<u8>
+    cancelled: bool
+}
+
+struct Totals {
+    taken: u64 = 0
+    done: u64 = 0
+    cancelled: u64 = 0
+    unheard: u64 = 0
+}
+
+/// What every call and the library's thread share. Whoever has it out of its cell has it alone, and puts
+/// it back on every path, since the others wait for that. The watcher is never waited for while holding
+/// it: a callback has the watcher, and may be waiting for this.
+struct State {
+    jobs: Jobs?
+}
+
+struct Jobs {
+    waiting: Deque<Job>
+    next: u64
+    ending: bool
+    totals: Totals
+    wake: Sender<bool>
+    thread: Thread?
+}
+
+/// What to call. It has a cell of its own, which the library's thread leaves empty while the call runs,
+/// so whoever takes it waits for that, and the callback itself is told there's nothing there.
+struct Watcher {
+    back: extern "C" fn(*u8, *const Ended)
+    context: *u8
+    watching: bool
+}
+
+// The program vouches for its context, which is only handed back to it.
+unsafe impl Send for Watcher {}
+
+fn checksum(bytes: List<u8>) -> u64 {
+    var h: u64 = 0xcbf29ce484222325
+    for b in bytes {
+        h = (h ^ u64(b)).wrapping_mul(0x100000001b3)
+    }
+    return h
+}
+
+struct Work {
+    bell: Receiver<bool>
+}
+
+impl Task for Work {
+    fn run(own self) {
+        // Rung once for each job, and once more to end.
+        while let _ = self.bell.wait() {
+            var state = unsafe { Global<State>.take() } else return
+            var job: Job? = none
+            if let jobs = mut state.jobs {
+                job = jobs.waiting.pop_first()
+            }
+            unsafe { Global.put(state) }
+            let j = job else return
+            var ended = Ended { job: j.number, status: i32(Status.Cancelled), size: u32.wrap(j.bytes.len()), sum: 0 }
+            if not j.cancelled {
+                ended.status = i32(Status.Ok)
+                ended.sum = checksum(j.bytes)
+            }
+            tell(ended)
+        }
+    }
+}
+
+/// Counts a job that ended, and calls the program if it watches. No cell is held but the watcher's, so
+/// the callback can give the library more to do.
+fn tell(ended: Ended) {
+    var heard = false
+    if let w = unsafe { Global<Watcher>.take() } {
+        if w.watching {
+            heard = true
+            unsafe { (w.back)(w.context, addr_of(ended)) }
+        }
+        unsafe { Global.put(w) }
+    }
+    var state = unsafe { Global<State>.take() } else return
+    if let jobs = mut state.jobs {
+        if ended.status == 0 {
+            jobs.totals.done += 1
+        } else {
+            jobs.totals.cancelled += 1
+        }
+        if not heard {
+            jobs.totals.unheard += 1
+        }
+    }
+    unsafe { Global.put(state) }
+}
+
+/// Whether the library has a thread, which it does from `jobs_start` to the end of `jobs_end`.
+fn is_started() -> bool {
+    let state = unsafe { Global<State>.take() } else return false
+    let started = state.jobs != none
+    unsafe { Global.put(state) }
+    return started
+}
+
+/// Whether this thread is in the callback now. If another is, waits for it to end first. It's only asked
+/// once the library was started, as the watcher's cell is empty before that too.
+unsafe fn calling() -> bool {
+    let w = unsafe { Global<Watcher>.take() } else return true
+    unsafe { Global.put(w) }
+    return false
+}
+
+/// Starts the library's thread, for a program built with version `version` of the header, which is 1.
+/// Nothing else is called until it returns.
+@export_c(on_panic: 12)
+fn jobs_start(version: u32) -> i32 {
+    if version != VERSION {
+        return i32(Status.BadVersion)
+    }
+    // The first time there's nothing to wait for, so two threads that came here at once would each start one.
+    var state = unsafe { Global<State>.take() } ?? State { jobs: none }
+    if state.jobs == none {
+        let bell: Receiver<bool> = Receiver()
+        let wake = bell.sender()
+        unsafe {
+            Global.put(Watcher { back: 0usize.to_fn<extern "C" fn(*u8, *const Ended)>(), context: null_ptr(), watching: false })
+            let thread = Thread.spawn(Work { bell: bell })
+            state.jobs = some(Jobs { waiting: Deque(), next: 1, ending: false, totals: Totals {}, wake: wake, thread: some(thread) })
+        }
+    }
+    unsafe { Global.put(state) }
+    return i32(Status.Ok)
+}
+
+/// Ends the library's thread, once every job that waits is done if `finish` isn't 0, or else as soon as
+/// each has been told of as cancelled. No callback runs after it returns. What came of all the jobs goes
+/// to `counts`, if it isn't null.
+@export_c(on_panic: 12)
+fn jobs_end(finish: i32, counts: *Counts) -> i32 {
+    if not is_started() {
+        return i32(Status.Stopped)
+    }
+    if unsafe { calling() } {
+        return i32(Status.Inside)
+    }
+    var thread: Thread? = none
+    var state = unsafe { Global<State>.take() } else return i32(Status.Stopped)
+    if let jobs = mut state.jobs {
+        if not jobs.ending {
+            jobs.ending = true
+            if finish == 0 {
+                for j in mut jobs.waiting {
+                    j.cancelled = true
+                }
+            }
+            jobs.wake.send(true)
+            thread = jobs.thread.take()
+        }
+    }
+    unsafe { Global.put(state) }
+    // Another call is ending it, or it was never started.
+    let t = thread else return i32(Status.Stopped)
+    t.join()
+    var after = unsafe { Global<State>.take() } else return i32(Status.Stopped)
+    let ended = after.jobs.take()
+    unsafe { Global.put(after) }
+    if let jobs = ended {
+        unsafe {
+            if not counts.is_null() {
+                let all = jobs.totals
+                counts.write(Counts { taken: all.taken, done: all.done, cancelled: all.cancelled, unheard: all.unheard })
+            }
+        }
+    }
+    return i32(Status.Ok)
+}
+
+/// Gives the library `count` jobs, and writes the number of each to `numbers`. It takes them in order
+/// until there's no room, and how many it took goes to `taken`.
+@export_c(on_panic: 12)
+fn jobs_give(jobs: *const Given, count: u32, numbers: *u64, taken: *u32) -> i32 {
+    let bad = unsafe { jobs.is_null() or numbers.is_null() or taken.is_null() }
+    if bad or count == 0 {
+        return i32(Status.BadArgument)
+    }
+    unsafe { taken.write(0) }
+    // All of them are looked at first, so a bad one leaves nothing half done.
+    for i in 0..usize(count) {
+        let g = unsafe { jobs.add(i).read() }
+        let bytes = unsafe { g.bytes.is_null() }
+        if bytes or g.size == 0 or g.size > LARGEST or g.reserved != 0 {
+            return i32(Status.BadArgument)
+        }
+    }
+    var state = unsafe { Global<State>.take() } else return i32(Status.Stopped)
+    var status = Status.Stopped
+    if let j = mut state.jobs {
+        if not j.ending {
+            status = Status.Ok
+            for i in 0..usize(count) {
+                if j.waiting.len() == WAITING {
+                    status = Status.Full
+                    break
+                }
+                let g = unsafe { jobs.add(i).read() }
+                var bytes: List<u8> = [0; usize(g.size)]
+                unsafe {
+                    bytes.as_mut_ptr().copy_from(g.bytes, usize(g.size))
+                    numbers.add(i).write(j.next)
+                    taken.write(u32.wrap(i + 1))
+                }
+                j.waiting.push_last(Job { number: j.next, bytes: bytes, cancelled: false })
+                j.next += 1
+                j.totals.taken += 1
+                j.wake.send(true)
+            }
+        }
+    }
+    unsafe { Global.put(state) }
+    return i32(status)
+}
+
+/// Cancels a job that still waits. The program is told of it in its turn, with status 6.
+@export_c(on_panic: 12)
+fn jobs_cancel(job: u64) -> i32 {
+    var state = unsafe { Global<State>.take() } else return i32(Status.Stopped)
+    var status = Status.Stopped
+    if let jobs = mut state.jobs {
+        status = Status.NoJob
+        for j in mut jobs.waiting {
+            if j.number == job and not j.cancelled {
+                j.cancelled = true
+                status = Status.Ok
+            }
+        }
+    }
+    unsafe { Global.put(state) }
+    return i32(status)
+}
+
+/// Has `back` called, with `context`, as each job ends from now on, instead of what was called before.
+@export_c(on_panic: 12)
+fn jobs_watch(back: extern "C" fn(*u8, *const Ended), context: *u8) -> i32 {
+    if unsafe { back.addr() } == 0 {
+        return i32(Status.BadArgument)
+    }
+    return i32(unsafe { watch(Watcher { back: back, context: context, watching: true }) })
+}
+
+/// Has nothing called any more.
+@export_c(on_panic: 12)
+fn jobs_unwatch() -> i32 {
+    return i32(unsafe { watch(Watcher { back: 0usize.to_fn<extern "C" fn(*u8, *const Ended)>(), context: null_ptr(), watching: false }) })
+}
+
+unsafe fn watch(w: own Watcher) -> Status {
+    if not is_started() {
+        return Status.Stopped
+    }
+    // Waits for a call that's running, unless it's this one.
+    let old = unsafe { Global<Watcher>.take() } else return Status.Inside
+    _ = old
+    unsafe { Global.put(w) }
+    return Status.Ok
+}
