@@ -3,5 +3,5 @@ import std.text.utf16.{decode_lossy}
 
 fn main() {
     let units: List<u16> = [97, 98, 99]
-    println(decode_lossy(units, 1, 4))    // panic: decode: 1..4 isn't inside 3 units
+    println(decode_lossy(units, 1, 4))    // panic: std.text.utf16: 1..4 isn't inside 3 units
 }

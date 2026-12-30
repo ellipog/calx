@@ -60,7 +60,7 @@ pub fn decode_lossy(units: List<u16>, from: usize, to: usize) -> String {
 @track_caller
 fn read(units: List<u16>, from: usize, to: usize, out: mut String, lossy: bool) -> usize {
     if from > to or to > units.len() {
-        panic("decode: {from}..{to} isn't inside {units.len()} units")
+        panic("std.text.utf16: {from}..{to} isn't inside {units.len()} units")
     }
     out.reserve(to - from)
     var first = to
