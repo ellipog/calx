@@ -12,6 +12,14 @@ fn say(what: fn()) {
     }
 }
 
+// For sizes that aren't the same number on a system of 32 bits.
+fn says_too_many(what: fn()) {
+    match unsafe { isolate_unsafe(what) } {
+        ok => println("fine"),
+        err(p) => println("too many: {p.message.ends_with(" items is more than there's memory for")}"),
+    }
+}
+
 fn no_room() {
     _ = ring.ring<i32>(0)
 }
@@ -24,7 +32,7 @@ fn all_but_one() {
 }
 
 fn wraps_to_none() {
-    _ = ring.ring<u64>(1usize << 61)
+    _ = ring.ring<u64>(~0usize / 8 + 1)
 }
 
 fn half_of_all() {
@@ -71,9 +79,9 @@ fn count_in_loop() {
 
 fn main() {
     say(no_room)    // out: a ring needs room for at least one item
-    say(all_but_one)    // out: a ring of 18446744073709551615 items is more than there's memory for
-    say(wraps_to_none)    // out: a ring of 2305843009213693952 items is more than there's memory for
-    say(half_of_all)    // out: a ring of 9223372036854775807 items is more than there's memory for
+    says_too_many(all_but_one)    // out: too many: true
+    says_too_many(wraps_to_none)    // out: too many: true
+    says_too_many(half_of_all)    // out: too many: true
     say(past_the_end)    // out: 3 items from 1 on are more than the list's 3
     say(push_in_loop)
     // out: a ring can't be used inside a `parallel for`, since what each iteration found in it would depend on timing

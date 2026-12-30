@@ -126,9 +126,11 @@ fn show(n: Counts) -> String {
     return "pushed {n.pushed} refused {n.refused} dropped {n.dropped} skipped {n.skipped}"
 }
 
-// The ring's memory, whose address is the first thing in each end.
+// The ring's memory, whose address is the first thing in a producer. Where a `usize` is 4 bytes, its
+// three `u64` counts are laid out before that.
 unsafe fn memory_of(p: Producer<u64>) -> usize {
-    return unsafe { addr_of(p).cast<usize>().read() }
+    let first = if ~0usize >> 31 == 1 { 6usize } else { 0 }
+    return unsafe { addr_of(p).cast<usize>().add(first).read() }
 }
 
 // The three lines before the items, as 8 bytes each.
