@@ -2830,6 +2830,10 @@ CX_DIV_UNSIGNED(u32)
 CX_DIV_UNSIGNED(u64)
 CX_DIV_UNSIGNED(usize)
 
+/* Keep the emitted C (and std.build's code ID) independent of optimization level. */
+#if defined(CX_DEBUG) || defined(__wasm__) || __SIZEOF_POINTER__ < 8
+#define cx_rem_loop_u32 cx_rem_u32
+#else
 /* Many remainders by one unsigned divisor. For B = 2^32 and m = floor((B - 1) / d),
  * 1 <= B - m*d <= d. Thus n/d - n*m/B is in [0, n/B], strictly less than one.
  * The high half of n*m gives the quotient or one less. In the latter case r >= d.
@@ -2849,6 +2853,7 @@ CX_INLINE cx_u32 cx_rem_loop_u32(cx_u32 n, cx_u32 d, const char* at) {
     cx_u32 r = n - q * d;
     return r - d < r ? r - d : r;
 }
+#endif
 
 /* Java's Math.floorDiv and Math.floorMod. */
 #define CX_FLOOR(T)                                                                      \

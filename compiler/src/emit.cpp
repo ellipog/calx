@@ -6044,10 +6044,13 @@ $dropall    m->len = 0;
     // Counts the loops being emitted, for the time `f` runs, so a copy goes only around the
     // outermost.
     template <typename F>
-    void in_loop(F&& f) {
+    void in_loop(Span span, F&& f) {
+        Span outer = loop_span_;
+        loop_span_ = span;
         loop_depth_++;
         f();
         loop_depth_--;
+        loop_span_ = outer;
     }
 
     // `std.hint.black_box`, or an instance of it. Its Calx body says what it gives back; the
@@ -6459,11 +6462,11 @@ $dropall    m->len = 0;
                 line("{");
                 indent_++;
                 std::string cond;
-                in_loop([&] { cond = condition_expr(s->cond); });
+                in_loop(s->span, [&] { cond = condition_expr(s->cond); });
                 line("while (" + cond + ") {");
                 indent_++;
                 loop_frames_[s->loop_id] = frames_.size();
-                in_loop([&] { stmts(s->body, false); });
+                in_loop(s->span, [&] { stmts(s->body, false); });
                 line("cx_cont" + id + ":;");
                 fuel_tick();
                 indent_--;
@@ -6473,7 +6476,10 @@ $dropall    m->len = 0;
                 line("}");
                 break;
             }
-            case StmtKind::for_: full([&] { in_loop([&] { s->is_parallel ? parallel_loop(s) : for_loop(s); }); }); break;
+            case StmtKind::for_:
+                // The range and step are evaluated once. Only the body can reuse a reciprocal.
+                full([&] { in_loop(s->body->span, [&] { s->is_parallel ? parallel_loop(s) : for_loop(s); }); });
+                break;
             default: line("/* unsupported statement */"); break;
         }
     }
@@ -7720,7 +7726,7 @@ $dropall    m->len = 0;
                 line("for (;;) {");
                 indent_++;
                 loop_frames_[e->parts->loop_id] = frames_.size();
-                in_loop([&] { stmts(e->block, false); });
+                in_loop(e->span, [&] { stmts(e->block, false); });
                 line("cx_cont" + id + ":;");
                 fuel_tick();
                 indent_--;
@@ -9834,11 +9840,13 @@ $dropall    m->len = 0;
                 }
                 // Let the C optimizer share the reciprocal across iterations. Keep
                 // the zero test at the use, including for a loop that never runs.
-                if (op == Op::rem && opt_.release && loop_depth_ && !lt->is_signed && !lt->is_usize && lt->bits == 32 &&
+                if (op == Op::rem && loop_depth_ && !lt->is_signed && !lt->is_usize && lt->bits == 32 &&
+                    rhs->span.file == loop_span_.file && rhs->span.begin >= loop_span_.begin &&
                     rhs->kind == ExprKind::name && rhs->ref == Ref::local && rhs->local) {
                     const Local* l = rhs->local;
-                    if (l->is_param && !l->is_var && !l->is_view && !l->is_part_view && l->mode != ParamMode::mut &&
-                        !l->addressed && !l->captured && !l->reassigned && !l->mutated) {
+                    bool before = l->is_param || (l->span.file == loop_span_.file && l->span.end <= loop_span_.begin);
+                    if (before && !l->is_loop_var && !l->is_var && !l->is_view && !l->is_part_view &&
+                        l->mode != ParamMode::mut && !l->addressed && !l->captured && !l->reassigned && !l->mutated) {
                         name = "cx_rem_loop_u32";
                     }
                 }
@@ -10633,7 +10641,7 @@ $dropall    m->len = 0;
             line("for (;;) {");
             indent_++;
             loop_frames_[e->parts->loop_id] = frames_.size();
-            in_loop([&] { stmts(e->block, false); });
+            in_loop(e->span, [&] { stmts(e->block, false); });
             line("cx_cont" + id + ":;");
             fuel_tick();
             indent_--;
@@ -12601,6 +12609,7 @@ $dropall    m->len = 0;
     std::vector<Copy> copies_;  // the function's copied `mut` views, copied around each outer loop
     bool copying_ = false;      // emitting a loop that works on the copies, which are written back as it ends
     int loop_depth_ = 0;        // the loops around what's being emitted
+    Span loop_span_{};          // compare a local's declaration with the innermost loop
     std::unordered_map<std::uint32_t, std::string>& abs_paths_;
     std::unordered_map<const Item*, FnOut>& fns_;
     std::unordered_map<const Item*, ConstOut>& consts_;
