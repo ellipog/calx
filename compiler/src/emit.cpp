@@ -6508,6 +6508,7 @@ $dropall    m->len = 0;
         for (Local* l : ls) {
             std::string k = local_name(l);
             line("cx_free(" + k + ".ptr, " + k + ".cap" + (l->type->kind == TypeKind::string ? "" : " * sizeof(*" + k + ".ptr)") + ");");
+            if (spots_) note("cx_free(", notes_, {nullptr, l});
         }
     }
 

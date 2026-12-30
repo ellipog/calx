@@ -167,7 +167,7 @@ const std::vector<RuntimeRow>& runtime_rows() {
         {"lytF",
          "cx_log_write"},
         {"aflpy",
-         "cx_isolate cx_panic_caught_trace cx_realloc cx_grow_to cx_deque_grow_to cx_arena_reset cx_sort_i8 "
+         "cx_panic_caught_trace cx_realloc cx_grow_to cx_deque_grow_to cx_arena_reset cx_sort_i8 "
          "cx_sort_i16 cx_sort_i32 cx_sort_i64 cx_sort_u8 cx_sort_u16 cx_sort_u32 cx_sort_u64 cx_sort_usize "
          "cx_sort_char cx_sort_rune cx_sort_bool cx_sort_total_f32 cx_sort_total_f64 cx_string_grow_to "
          "cx_string_push_rune_to cx_string_reserve cx_case_lower cx_case_upper cx_text_replace cx_text_repeat "
@@ -197,8 +197,9 @@ const std::vector<RuntimeRow>& runtime_rows() {
         {"aflpyc",
          "cx_string_from cx_skey_long cx_string_interned cx_string_owned cx_string_part_of cx_skey_own "
          "cx_skey_take"},
+        // `cx_isolate` gives back the threads a loop had when what it caught was a panic in one.
         {"aflpswy",
-         "cx_panic_trace_read cx_panic_trace_mut cx_panic_trace_retain cx_panic_trace_release "
+         "cx_isolate cx_panic_trace_read cx_panic_trace_mut cx_panic_trace_retain cx_panic_trace_release "
          "cx_trace_symbolize_count cx_trace_write cx_alloc_trim cx_argon2_hash cx_rsa_primes cx_rsa_from_primes "
          "cx_rsa_from_parts cx_rsa_public_der cx_rsa_public_setup cx_rsa_public_op cx_rsa_decrypt cx_rsa_size "
          "cx_xze_start cx_xz_blocks cx_zse_train cx_bz2e_compress cx_zstd_blocks cx_zse_compress cx_zse_compress_dict cx_zse_finalize "
@@ -279,7 +280,8 @@ const std::vector<RuntimeRow>& runtime_rows() {
          "cx_stacks_settle cx_stacks_names cx_stacks_names_text cx_stacks_names_len cx_stacks_names_free "
          "cx_stacks_place cx_stacks_exit_in"},
         {"aflpswyX",
-         "cx_sched_inside cx_sched_begin cx_sched_end cx_sched_steps cx_sched_step cx_sched_ran cx_sched_thread "
+         "cx_sched_inside cx_sched_claim cx_sched_release cx_sched_begin cx_sched_end cx_sched_steps cx_sched_step "
+         "cx_sched_ran cx_sched_thread "
          "cx_sched_depends cx_sched_text cx_sched_text_len cx_sched_choose cx_sched_point cx_sched_place "
          "cx_parallel_order "
          "cx_start cx_finish cx_exit_status cx_test_start cx_test_worker_next cx_test_worker_done cx_export_enter "

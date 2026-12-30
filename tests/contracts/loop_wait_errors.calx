@@ -20,7 +20,7 @@ pub unsafe fn by_load(p: *u32) {
 
 @no_blocking
 pub fn by_stop(s: Stop) {
-    while not s.is_told() {}    // error: this loop tries again until it works, with no bound on how often, and `by_stop` is `@no_blocking`
+    while not unsafe { s.is_told() } {}    // error: this loop tries again until it works, with no bound on how often, and `by_stop` is `@no_blocking`
 }
 
 interface Try {

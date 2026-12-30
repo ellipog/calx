@@ -1460,8 +1460,11 @@ void check_contracts(const Program& program, const Sources& sources, const Names
                 auto subject = [&](const Lowered::Spot& s) -> std::string {
                     std::string t = first->type ? "`" + std::string(first->type->name) + "`" : "";
                     if (first->name == "cx_drop_String" || first->name == "cx_copy_String" || first->name == "cx_copy_String_fast") t = "`String`";
-                    if (starts(first->name, "cx_drop_")) {
-                        if (s.local && s.local->name) return "dropping `" + std::string(names.text(s.local->name)) + "`, a " + (t.empty() ? "value" : t) + ",";
+                    // A list that a loop empties on each pass gives its memory to the next one, when it's not too much.
+                    if (starts(first->name, "cx_drop_") || starts(first->name, "cx_keep")) {
+                        if (s.local && s.local->name) {
+                            return "dropping `" + std::string(names.text(s.local->name)) + "`, a `" + std::string(s.local->type->name) + "`,";
+                        }
                         return t.empty() ? "what's dropped here" : "dropping a " + t;
                     }
                     if (starts(first->name, "->") || first->name.find("_vtab_") != std::string::npos) return "what this `dyn` holds";

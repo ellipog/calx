@@ -12,6 +12,10 @@ pub struct Job {
     n: i32
 }
 
+pub struct Named {
+    name: String
+}
+
 impl Task for Job {
     fn run(own self) {
         println("{self.n}")
@@ -26,6 +30,27 @@ pub fn waits(from: mut Receiver<i32>) -> i32? {
 @no_blocking
 pub fn naps() {
     unsafe { sleep(100) }    // error: `std.thread.sleep` can wait, and `naps` is `@no_blocking`
+}
+
+// A list each pass starts empty hands its memory on, and what's large or left at the end is given back.
+@no_blocking
+pub fn passes(n: usize) -> usize {
+    var all: usize = 0
+    for i in 0..n {
+        var xs: List<usize> = []    // error: dropping `xs`, a `List<usize>`, can give memory back, which can wait for the allocator's lock, and `passes` is `@no_blocking`
+        for k in 0..i {
+            xs.push(k)    // error: this can allocate memory, which can wait for the allocator's lock, and `passes` is `@no_blocking`
+        }
+        all += xs.len()
+    }
+    return all
+}
+
+// The list is on the stack, and what its elements hold isn't.
+@no_blocking
+pub fn pair(a: own Named, b: own Named) -> usize {
+    let xs: List<Named> = [a, b]    // error: dropping `xs`, a `List<Named>`, can give memory back, which can wait for the allocator's lock, and `pair` is `@no_blocking`
+    return xs.len()
 }
 
 // Even looking whether there's a message takes the queue's lock.

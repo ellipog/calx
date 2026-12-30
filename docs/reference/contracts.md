@@ -177,7 +177,7 @@ main
     ...
 ```
 
-With `--json` it's a line of JSON for each function. `calx effects --runtime` prints what the compiler takes each of the runtime's own functions to do, which every contract rests on.
+A function that breaks its contract is listed too, though `calx check` and a build refuse it. With `--json` it's a line of JSON for each function. `calx effects --runtime` prints what the compiler takes each of the runtime's own functions to do, which every contract rests on.
 
 ## What no contract proves
 
