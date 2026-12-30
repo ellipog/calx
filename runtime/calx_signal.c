@@ -50,6 +50,7 @@
 #include <string.h>
 
 #include "calx_rt.h"
+#include "calx_probe.h"
 
 int cx_in_parallel(void);
 CX_COLD void cx_panic_text(const char* at, const char* message);

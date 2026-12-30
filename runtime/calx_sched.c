@@ -57,13 +57,14 @@ static int sched_spawns(void);
 /* A run's thread, as `Thread` holds it, which no thread of the system's is. */
 #define SCHED_THREAD ((cx_u64)1 << 63)
 
-#include "calx_thread.c"
-
 #include <stdint.h>
 #include <stdio.h>
 #ifndef _WIN32
 #include <unistd.h>
 #endif
+
+/* The thread implementation installs the probe macros after system declarations. */
+#include "calx_thread.c"
 
 /* What std/schedule.calx calls, by the names it has there (CLX-279). They aren't in calx_rt.h, since a
  * library can't have any of them. */

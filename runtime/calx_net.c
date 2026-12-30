@@ -102,6 +102,7 @@ HRESULT WINAPI DeriveAppContainerSidFromAppContainerName(PCWSTR name, PSID* sid)
 #elif defined(CX_IOS) && !defined(TCPS_LISTEN)
 #define TCPS_LISTEN 1
 #endif
+#include "calx_probe.h"
 
 int cx_in_parallel(void);
 CX_COLD void cx_panic_text(const char* at, const char* message);
@@ -531,7 +532,7 @@ static void file_done(net_slot* s) {
 /* Frees a connection's TLS and a listener's ALPN protocols. A certificate is kept until the
  * program ends. */
 static void tls_drop(net_slot* s) {
-    if (s->tls) s->tls_ops->free(s->tls);
+    if (s->tls) (s->tls_ops->free)(s->tls);
     s->tls = NULL;
     buf_free(&s->clear);
     free(s->alpn);
@@ -2543,7 +2544,7 @@ static void send_now(net* n, net_slot* s) {
 
 static void tls_begin(net_slot* s, void* cert, const cx_u8* alpn, size_t alpn_len) {
     s->tls_ops = *(const cx_tls_ops_t* const*)cert;
-    s->tls = s->tls_ops->open(cert, alpn, alpn_len);
+    s->tls = (s->tls_ops->open)(cert, alpn, alpn_len);
     if (!s->tls) net_out_of_memory();
 }
 

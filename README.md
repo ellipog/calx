@@ -23,7 +23,7 @@ Status: Calcite's Phases 0 to 6 have passed their gates (the compiler's core, th
 - **Compression and archives:** `std.zlib`, `std.zstd`, `std.xz`, `std.lz4`, `std.zip` and `std.tar`.
 - **Numbers:** `std.math`, `std.bigint`, `std.decimal`, `std.stats`, `std.random` and `std.java.math`.
 - **Networking and threads:** `std.net` (TCP and UDP driven by events on IOCP, epoll and kqueue, with multicast), `std.net.tls` (a client's side of TLS for any protocol), `std.net.mdns` (mDNS and DNS-SD, as zeroconf does), `std.http`, `std.http.server`, `std.http.websocket` and `std.http.sse`, `std.mail` (messages between actors), `std.thread`, `std.stacks` (what each thread is doing) and `std.pool`.
-- **The rest:** `std.crypto`, `std.hash`, `std.keyring` (the system's credential store), `std.c` (C's type names, C strings, and C libraries opened while the program runs), `std.image` (PNG and JPEG), `std.time`, `std.meta` (declarations for attributes), `std.build`, and, for Calcite, `std.palette`, `std.text.mutf8` and the Java-compatible collections and strings.
+- **The rest:** `std.crypto`, `std.hash`, `std.keyring` (the system's credential store), `std.c` (C's type names, C strings, and C libraries opened while the program runs), `std.image` (PNG and JPEG), `std.time`, `std.meta` (declarations for attributes), `std.build`, `std.probe` (what a part of a program allocates and waits for), and, for Calcite, `std.palette`, `std.text.mutf8` and the Java-compatible collections and strings.
 
 The [reference](docs/README.md#reference) lists what's built.
 
