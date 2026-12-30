@@ -231,6 +231,8 @@ static int object_new(event* e) {
     }
     e->from = fd[0];
     e->to = fd[1];
+    /* The library's stop event is freed while it's set, and made again. */
+    e->set = 0;
     return 1;
 #endif
 }
