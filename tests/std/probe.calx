@@ -1,7 +1,8 @@
 // std.probe counts what a thread's calls into the runtime take, give back, lock, wait for and ask the
 // system for, and nothing for work on memory that's there already.
 import std.crypto.{random_bytes}
-import std.fs.{copy, exists, is_file, list, make_dir, metadata, read, read_text, remove_dir, remove_dir_all, remove_file, rename, temp_dir, write_text}
+import std.env.{os}
+import std.fs.{copy, current_dir, exists, is_file, list, make_dir, make_link, metadata, read, read_link, read_text, real_path, remove_dir, remove_dir_all, remove_file, rename, temp_dir, write_text}
 import std.memory.{Global}
 import std.panic.{isolate}
 import std.probe.{Counts}
@@ -90,7 +91,7 @@ fn main() {
     var never = Receiver<i32>()
     let keeps = never.sender()
     before = unsafe { Counts.now() }
-    let came = unsafe { never.wait_for(1000) }
+    let came = unsafe { never.wait_for(50000000) }
     println("{came} {unsafe { Counts.now() }.since(before).waits >= 1}")    // out: none true
     _ = keeps
 
@@ -121,7 +122,24 @@ fn main() {
     asks("list", || list("{dir}/b")! == ["d"])
     asks("remove_file", || { remove_file("{dir}/b/d")!; true })
     asks("remove_dir", || { remove_dir("{dir}/b")!; true })
-    asks("temp_dir", || { remove_dir(temp_dir()!)!; true })
+    var made = String()
+    before = unsafe { Counts.now() }
+    made = temp_dir()!
+    println("{unsafe { Counts.now() }.since(before).system >= 1}")    // out: true
+    remove_dir(made.copy())!
+    asks("current_dir", || current_dir()! != "")
+    asks("real_path", || real_path("{dir}/a")! != "")
+    // The runtime's own blocks on the way are all given back.
+    before = unsafe { Counts.now() }
+    println("{real_path("{dir}/a")!.ends_with("a")}")    // out: true
+    did = unsafe { Counts.now() }.since(before)
+    println("{did.allocations >= did.frees}")    // out: true
+    asks("read_link", || { if let _ = read_link("{dir}/a")! { false } else { true } })
+    // Windows doesn't let every user make one.
+    if os() != "windows" {
+        asks("make_link", || { make_link("a", "{dir}/l")!; true })
+        asks("read_link of a link", || { if let _ = read_link("{dir}/l")! { true } else { false } })
+    }
     asks("remove_dir_all", || { remove_dir_all(dir)!; true })
 
     // What another thread does is its own.

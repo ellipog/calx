@@ -2570,7 +2570,7 @@ static void tls_wait_start(net* n, net_slot* s, cx_i64 linger_ms) {
 
 static void tls_wait_over(net* n, net_slot* s) {
     linger_stop(n, s);
-    s->tls_ops->close(s->tls, &s->out);
+    (s->tls_ops->close)(s->tls, &s->out);
     close_slot(n, s, 0);
 }
 
@@ -2592,7 +2592,7 @@ static void tls_arrived(net* n, net_slot* s, const cx_u8* p, size_t len) {
     if (!was_ready && ready) tls_seal_clear(s);
     if (s->tls_wait && (ready || r != CX_TLS_GO)) {
         linger_stop(n, s);
-        s->tls_ops->close(s->tls, &s->out);
+        (s->tls_ops->close)(s->tls, &s->out);
         close_slot(n, s, ready ? s->linger_ms : TLS_LINGER_MS);
         return;
     }
@@ -2610,7 +2610,7 @@ static void tls_arrived(net* n, net_slot* s, const cx_u8* p, size_t len) {
         if (buf_live(&s->out) != wire) send_now(n, s);
         return;
     }
-    s->tls_ops->close(s->tls, &s->out);
+    (s->tls_ops->close)(s->tls, &s->out);
     close_slot(n, s, TLS_LINGER_MS);
 }
 
@@ -2623,7 +2623,7 @@ static void send_dirty(net* n) {
         if (s->kind != SLOT_CONN) continue;
         if (s->tls) tls_seal_clear(s);
         if (s->tls_end && s->state == CONN_OPEN) {
-            s->tls_ops->close(s->tls, &s->out);
+            (s->tls_ops->close)(s->tls, &s->out);
             close_slot(n, s, TLS_LINGER_MS);
             continue;
         }
@@ -3099,7 +3099,7 @@ static void close_conn(net* n, cx_u32 id, cx_i64 linger_ms) {
             return;
         }
         tls_seal_clear(s);
-        s->tls_ops->close(s->tls, &s->out);
+        (s->tls_ops->close)(s->tls, &s->out);
     }
     close_slot(n, s, linger_ms);
 }

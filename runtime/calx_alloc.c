@@ -109,6 +109,12 @@ static inline cx_usize large_size(unsigned c) {
 #endif
 #define CX_PROBE_ALLOCATOR
 #include "calx_probe.h"
+#ifdef CX_PROBE
+/* An allocation of the program's, which this file's own functions don't count. */
+#define CX_PROBE_ALLOC(n) ((void)(cx_probe_counts[CX_PROBE_ALLOCATIONS]++, cx_probe_counts[CX_PROBE_BYTES] += (n)))
+#else
+#define CX_PROBE_ALLOC(n) ((void)0)
+#endif
 
 /* Panics a plugin's heap gives, in calx_rt.c: full at its limit of `limit` bytes. */
 CX_COLD void cx_panic_plugin_full(cx_usize limit);
@@ -532,6 +538,7 @@ static void* ph_cur_alloc(cx_usize n);
  * can't give, for the library to panic over. The heap is asked straight: clang takes cx_alloc's
  * promise never to give null, so a null must not come through it. */
 void* cx_ph_lend(cx_usize n) {
+    CX_PROBE_ALLOC(n);
     ph_trying = 1;
     void* p = cx_ph_cur ? ph_cur_alloc(n) : cx_alloc(n);
     ph_trying = 0;
@@ -540,6 +547,7 @@ void* cx_ph_lend(cx_usize n) {
 
 void* cx_ph_relend(void* p, cx_usize old, cx_usize n, cx_usize keep) {
     if (!p) return cx_ph_lend(n);
+    CX_PROBE_ALLOC(n);
     ph_trying = 1;
     void* q = cx_realloc_keep(p, old, n, keep);
     ph_trying = 0;
@@ -1851,6 +1859,7 @@ static __attribute__((noinline, cold)) int sweep_lets_go(unsigned c) {
  * can't be caught, as the class would stay held (CLX-535). */
 static cx_usize trim_class(unsigned c) {
     if (!arena) return 0;
+    CX_PROBE_LOCK();
     while (__atomic_exchange_n(&trimming_class[c], 1, __ATOMIC_SEQ_CST)) {
 #ifdef _WIN32
         SwitchToThread();
@@ -2750,20 +2759,16 @@ cx_usize cx_alloc_trim_test(int what, cx_usize n) {
 #undef cx_realloc_keep
 #undef cx_free
 
-static void count_alloc(cx_usize n) {
-    cx_probe_counts[CX_PROBE_ALLOCATIONS]++;
-    cx_probe_counts[CX_PROBE_BYTES] += n;
-}
 void* cx_alloc(cx_usize n) {
-    count_alloc(n);
+    CX_PROBE_ALLOC(n);
     return probed_alloc(n);
 }
 void* cx_realloc(void* p, cx_usize old, cx_usize n) {
-    count_alloc(n);
+    CX_PROBE_ALLOC(n);
     return probed_realloc(p, old, n);
 }
 void* cx_realloc_keep(void* p, cx_usize old, cx_usize n, cx_usize keep) {
-    count_alloc(n);
+    CX_PROBE_ALLOC(n);
     return probed_realloc_keep(p, old, n, keep);
 }
 void cx_free(void* p, cx_usize n) {

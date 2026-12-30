@@ -7,11 +7,11 @@ extern "C" fn cx_probe_read(out: *u64)
 
 /// What one thread has done since it started, or between two readings.
 pub struct Counts {
-    /// How many times it asked for memory, for a new block or to make one bigger.
+    /// How many times it asked for memory, for a new block or for another size of one.
     pub allocations: u64
     /// The bytes it asked for.
     pub bytes: u64
-    /// How many blocks it gave back.
+    /// How many blocks it gave back. One that moves as it gets another size isn't counted here.
     pub frees: u64
     /// How many times the runtime asked for a lock, had or not by another thread, the allocator's too
     /// in a release build. A debug build takes its memory from malloc, which has its own.

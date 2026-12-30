@@ -42,7 +42,8 @@ fn missing(file: String, text: String, names: List<String>) -> List<String> {
 }
 
 fn main() {
-    var names: List<String> = []
+    // Those the header counts in another way than with CX_PROBED.
+    var names: List<String> = ["malloc", "calloc", "realloc", "free", "syscall", "__atomic_exchange_n", "CX_SPIN_PAUSE"]
     for line in text_of("runtime/calx_probe.h").split("\n") {
         if line.starts_with("#define ") and line.contains("CX_PROBED(") {
             let name = line[8..line.find("(")!]

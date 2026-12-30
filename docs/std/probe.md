@@ -45,9 +45,9 @@ fn main() {
 
 | Field | Counts |
 | --- | --- |
-| `allocations` | Each time memory was asked for, for a new block or to make one bigger |
+| `allocations` | Each time memory was asked for, for a new block or for another size of one |
 | `bytes` | The bytes asked for |
-| `frees` | The blocks given back |
+| `frees` | The blocks given back. A block that moves as it gets another size isn't counted here |
 | `locks` | Each time the runtime asked for a lock, whether or not another thread had it, and each time it asked again |
 | `waits` | Each time the runtime slept or waited, for another thread, a program or the network, and each turn of a loop that looks again |
 | `system` | Each time the runtime called the system for something that can take its time: files, the terminal, the network, programs, threads, libraries, random numbers, and memory from the system |
@@ -58,7 +58,9 @@ A program that uses the module gets a runtime built to count, so it's for tests 
 
 Counting nothing doesn't show that nothing happened. These aren't counted:
 
-- **The program's own C**, the C in [packages](../guide/packages.md#c-and-c-in-a-package), and SQLite, libopus and the runtime's compression and cryptography. An `extern` function that allocates or waits counts nothing.
+- **The program's own C**, the C in [packages](../guide/packages.md#c-and-c-in-a-package), and SQLite and libopus. An `extern` function that allocates or waits counts nothing.
+- **Quick questions to the system**: the clock, what it says of the process or a thread, and setting up locks and signal handlers.
+- **Waking another thread.** Only the waiting is counted.
 - **A debug build's allocator.** It takes memory from the C library's `malloc`, whose locks and calls to the system aren't seen. `--release` has Calx's own allocator, whose are, so measure `locks` and `system` there.
 - **What the system does by itself**: memory put on disk or touched for the first time, and a thread stopped so that another can run.
 - **What the system's libraries do inside a call** that is counted, or in one that isn't thought to take long, such as reading a clock.

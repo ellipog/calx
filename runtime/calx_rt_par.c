@@ -416,7 +416,7 @@ static void par_wake(cx_u32* word) { __ulock_wake(CX_UL_COMPARE_AND_WAIT | CX_UL
 static void par_yield(void) { sched_yield(); }
 #else
 static void par_sleep(cx_u32* word, cx_u32 seen) { syscall(SYS_futex, word, FUTEX_WAIT_PRIVATE, seen, NULL, NULL, 0); }
-static void par_wake(cx_u32* word) { syscall(SYS_futex, word, FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0); }
+static void par_wake(cx_u32* word) { (syscall)(SYS_futex, word, FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0); }
 static void par_yield(void) { sched_yield(); }
 #endif
 
@@ -439,7 +439,7 @@ static void par_notify(par_pool* p, cx_usize begin, cx_usize end, cx_u32 ticket,
         if (parked) mask |= line->bit;
         if (mask && (k % 32 == 31 || k + 1 == end || last)) {
             __atomic_fetch_add(line->epoch, 1, __ATOMIC_SEQ_CST);
-            syscall(SYS_futex, line->epoch, FUTEX_WAKE_BITSET | FUTEX_PRIVATE_FLAG, INT_MAX, NULL, NULL, mask);
+            (syscall)(SYS_futex, line->epoch, FUTEX_WAKE_BITSET | FUTEX_PRIVATE_FLAG, INT_MAX, NULL, NULL, mask);
             mask = 0;
         }
 #else
@@ -2367,7 +2367,7 @@ cx_i32 cx_plugin_bind(const void* descriptor) {
     const plugin_desc* d = (const plugin_desc*)descriptor;
     if (!d || d->abi_version != 1) return 1;
     if (d->struct_size < sizeof(plugin_desc) || !d->bind) return 2;
-    cx_i32 r = d->bind(&host_rt);
+    cx_i32 r = (d->bind)(&host_rt);
     if (r > 0) return 0;
     return r < 0 ? 4 : 3;
 }
