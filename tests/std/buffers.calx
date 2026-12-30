@@ -246,7 +246,7 @@ fn main() {
     println("{release(mut p, d)} {unmap(mut p, m)} {release(mut p, e)} {p.take() == none} {p.free_count()}")    // out: done done done true 2
     let report = unsafe { p.close() }
     println("{report.counts.taken} taken, {report.counts.freed} freed, {report.counts.empty} times none, {report.counts.refused} refused, {report.leaks.len()} left")
-    // out: 6 taken, 6 freed, 1 times none, 25 refused, 0 left
+    // out: 6 taken, 6 freed, 1 times none, 26 refused, 0 left
     println("{borrow(link, d)}")    // out: the buffer was released since
 
     // What's never given back is reported by name.

@@ -122,7 +122,7 @@ These rest on [atomics](../reference/unsafe.md#pointers) in the pool's memory. A
 ## Limits
 
 - Up to 4,095 threads at once can have one buffer borrowed, and up to four mappings for each buffer can be open.
-- Inside a `parallel for`, what changes a pool or asks who has a buffer panics, since the answer would depend on timing.
+- Inside a `parallel for`, what changes a pool, reads a buffer or asks who has one panics, since the answer would depend on timing. `b.ptr()` can be read there.
 - WebAssembly modules have no threads, so `std.buffers` isn't there.
 
 `std.buffers` is written in Calx: [std/buffers.calx](../../std/buffers.calx).

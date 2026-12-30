@@ -388,7 +388,7 @@ impl BufferPool {
         // At least 64, so that two buffers are never on one line of the processor's cache.
         let step = align.max(64)
         let limit = ~0usize / 4
-        if u64(count) > 0xFFFF_FFFF or step > limit or size > limit or size + step > limit / count - SLOT_BYTES {
+        if u64(count) > 0xFFFF_FFFF or step > limit or size > limit or limit / count <= SLOT_BYTES or size + step > limit / count - SLOT_BYTES {
             panic("{count} buffers of {size} bytes are more than there's memory for")
         }
         let stride = (size + step - 1) / step * step
@@ -507,6 +507,10 @@ impl BufferPool {
     @track_caller
     pub fn collect(mut self) -> usize {
         check_loop()
+        return self.free_retired()
+    }
+
+    fn free_retired(mut self) -> usize {
         var n = 0usize
         var i = 0usize
         while i < self.retired.len() {
@@ -606,12 +610,20 @@ impl BufferPool {
     /// Nobody else may have it.
     pub fn submit(self, id: BufferId) -> u64 ! BufferError {
         unsafe {
-            let word = try self.own_word(id)
+            var word = try self.own_word(id)
             if word & MAPPED != 0 {
                 fail refuse(self.block, BufferError.Is(BufferState.Mapped))
             }
             if word & READERS != 0 {
                 fail refuse(self.block, BufferError.Is(BufferState.Borrowed))
+            }
+            // The last `submit` is over. Its mark goes first, or a thread that borrows the buffer now
+            // would take the new number for one a device has.
+            if word & SUBMITTED != 0 {
+                if not word_of(self.block, usize(id.slot)).atomic_cas_acq_rel(word, word & ~SUBMITTED) {
+                    fail refuse(self.block, BufferError.Is(BufferState.Borrowed))
+                }
+                word = word & ~SUBMITTED
             }
             // The number is there before the word says there's one to look at.
             let number = u64_at(self.block, GIVEN).atomic_load_relaxed() + 1
@@ -758,8 +770,8 @@ impl BufferPool {
     }
 
     /// Ends the pool: waits up to `ns` nanoseconds for whoever still has buffers that were released,
-    /// and gives which are still in use, those that were never released first of all. Their memory
-    /// stays for as long as a thread or a device has them.
+    /// and gives which are still in use, those that were never released among them. Their memory stays
+    /// for as long as a thread or a device has them.
     pub unsafe fn close(own self, ns: u64 = 0) -> PoolReport {
         unsafe {
             var pool = self
@@ -780,7 +792,8 @@ impl BufferPool {
     // Has its links refuse from here on, and gives what's still in use.
     unsafe fn end(mut self) -> List<Leak> {
         unsafe {
-            _ = self.collect()
+            // Also where a pool ends in a `parallel for`, which asks nothing.
+            _ = self.free_retired()
             var leaks: List<Leak> = []
             for slot in 0..self.count {
                 let word = word_of(self.block, slot).atomic_load_acquire()
@@ -998,16 +1011,16 @@ pub struct Borrowed {
 
 impl Borrowed {
     /// Adds the `n` bytes from `at` on to the end of `out`.
+    @track_caller
     pub fn read(self, at: usize, n: usize, out: mut List<u8>) ! BufferError {
+        check_loop()
         unsafe {
             if is_lost(self.block) {
                 fail refuse(self.block, BufferError.Lost)
             }
-        }
-        if at > self.bytes or n > self.bytes - at {
-            fail BufferError.PastEnd
-        }
-        unsafe {
+            if at > self.bytes or n > self.bytes - at {
+                fail refuse(self.block, BufferError.PastEnd)
+            }
             append(mut out, self.at + at, n)
         }
     }
