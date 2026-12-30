@@ -86,4 +86,4 @@ fn main() {
 - `set_workers` sets the main pool's threads only, so it panics on a thread `Thread.spawn` or C started, whose loops don't run on them. In a library any thread of the host's can call it.
 - A pool's threads wait for its next loop as the main pool's do: they spin for a fifth of a millisecond, then sleep.
 
-`std.pool` is written in Calx: [std/pool.calx](../../std/pool.calx). The pool itself is in the runtime, [runtime/calx_rt.c](../../runtime/calx_rt.c).
+`std.pool` is written in Calx: [std/pool.calx](../../std/pool.calx). The pool itself is in the runtime, [runtime/calx_rt_par.c](../../runtime/calx_rt_par.c).

@@ -308,14 +308,15 @@ typedef struct par_pool {
     PAR_SHARED cx_u64 offer; /* sparse top job's word and remaining worker slots */
     cx_u32 offer_width;
     PAR_SHARED cx_u32 opened; /* inner jobs opened, ever */
-    cx_usize target;          /* threads to use, its owner included; 0 in the main pool until set or read */
     /* Owner-only fields on their own cache line, away from worker reads. */
     PAR_SHARED cx_u64 closed_at; /* when the last top job closed, by `cx_clock_ns`, or 0 */
     par_line** lines;            /* each worker's, by its number, which only the owner reads */
     cx_usize lines_cap;
     cx_usize started;            /* worker threads started */
+    /* What's from here on stays when a forked process empties the pool (`par_here`). */
+    cx_usize target; /* threads to use, its owner included; 0 in the main pool until set or read */
 #if defined(CX_STATICLIB) && !defined(_WIN32)
-    pid_t pid; /* the process that uses it, 0 before any, or -1 while a forked one empties it; last (`par_here`) */
+    pid_t pid; /* the process that uses it, 0 before any, or its negative while that empties it */
 #endif
 } par_pool;
 
@@ -3347,24 +3348,19 @@ static void par_top(par_pool* p, cx_usize threads, cx_u64 base, cx_u64 n, par_bo
 #if defined(CX_STATICLIB) && !defined(_WIN32)
 /* Before a thread takes `p`. In a process a host forked, neither the workers nor a thread that had the
  * pool is there, only what they left in it: the first thread to come empties it, rather than wait for
- * them, so that it's as a new one. */
+ * them, so that it's as a new one. It frees nothing, as one of them could have been about to. */
 static void par_here(par_pool* p) {
     pid_t me = getpid();
     for (;;) {
         pid_t was = __atomic_load_n(&p->pid, __ATOMIC_ACQUIRE);
         if (was == me) return;
-        if (was == -1) {
+        if (was == -me) {
             par_yield();
             continue;
         }
-        if (!__atomic_compare_exchange_n(&p->pid, &was, was ? -1 : me, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) continue;
+        if (!__atomic_compare_exchange_n(&p->pid, &was, was ? -me : me, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) continue;
         if (!was) return;
-        for (cx_usize k = 0; k < p->started; k++) par_aligned_free(p->lines[k]);
-        free(p->lines);
-        par_free_jobs(p);
-        cx_usize target = p->target;
-        memset(p, 0, offsetof(par_pool, pid));
-        p->target = target;
+        memset(p, 0, offsetof(par_pool, target));
         p->top.panic = PAR_NONE;
         __atomic_store_n(&p->pid, me, __ATOMIC_RELEASE);
         return;

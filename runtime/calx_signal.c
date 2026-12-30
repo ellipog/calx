@@ -465,8 +465,7 @@ void cx_signal_handle(cx_u32 kinds) {
         struct sigaction was;
         /* One the program was started ignoring stays ignored, as nohup ignores SIGHUP, and a shell
          * SIGINT for a program it runs in the background. */
-        if (sigaction(signal_of[k], NULL, &was) == 0 && !(was.sa_flags & SA_SIGINFO) && was.sa_handler == SIG_IGN &&
-            (k == K_INTERRUPT || k == K_HANGUP)) {
+        if (sigaction(signal_of[k], NULL, &was) == 0 && was.sa_handler == SIG_IGN && (k == K_INTERRUPT || k == K_HANGUP)) {
             continue;
         }
         struct sigaction a;

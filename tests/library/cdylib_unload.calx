@@ -113,9 +113,36 @@ fn main() {
 }
 
 // file: core.calx
-import std.pool.{set_workers}
+import std.memory.{Global}
+import std.pool.{Pool, set_workers}
 import std.schedule.{with_loop_order}
 import std.thread.{Task, sleep, stopping}
+
+struct Keeps {
+    pool: Pool
+}
+
+/// Makes a pool, runs a loop on it, and keeps it for `core_pool_close`.
+@export_c
+fn core_pool() {
+    let k = Keeps { pool: Pool.new(4) }
+    var xs: List<u64> = []
+    for i in 0u64..100000 {
+        xs.push(i)
+    }
+    parallel(k.pool) for x in mut xs {
+        x += 1
+    }
+    unsafe { Global<Keeps>.put(k) }
+}
+
+/// Closes the pool `core_pool` made.
+@export_c
+fn core_pool_close() {
+    if let k = unsafe { Global<Keeps>.take() } {
+        k.pool.close()
+    }
+}
 
 /// Runs the library's loops on `n` threads, however many processors there are.
 @export_c
@@ -760,11 +787,16 @@ int main(int argc, char** argv) {
         init();
         workers(4);
         want = sum(2000);
+        void (*pool)(void) = (void (*)(void))find(lib, "core_pool");
+        void (*pool_close)(void) = (void (*)(void))find(lib, "core_pool_close");
+        if (!pool || !pool_close) return 5;
+        pool();
 #ifndef _WIN32
         /* None of the library's threads is in the child, which stops it, and starts it with new ones. */
         pid_t child = fork();
         if (child == 0) {
             alarm(60);
+            pool_close();
             int fine = sum(2000) == want && down() == 0;
             init();
             fine = fine && sum(2000) == want && down() == 0;
@@ -772,6 +804,7 @@ int main(int argc, char** argv) {
         }
         waitpid(child, &code, 0);
 #endif
+        pool_close();
         int ok = sum(2000) == want, status = down(), left = threads();
         printf("forked: child %d, sum good %d, status %d, threads %d, gone %d\n", code, ok, status, left, unloaded(path));
     } else if (!strcmp(part, "busy")) {
