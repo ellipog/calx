@@ -1,0 +1,84 @@
+// `unsafe impl<T: Send> Send for S<T> {}`: a generic struct with a pointer goes to another thread when
+// what it points at can, and its `drop` runs there, once. One that a panic left in `isolate` isn't dropped.
+import std.panic.{isolate_owned}
+import std.thread.{Task}
+
+extern "C" {
+    fn malloc(n: usize) -> *u8
+    fn free(p: *u8)
+}
+
+// Room for `N` values, which this owns.
+@handle
+struct Room<T: Copy, const N: usize> {
+    at: *T
+    len: usize
+    kept: [bool; N]
+}
+
+unsafe impl<T: Send + Copy, const N: usize> Send for Room<T, N> {}
+
+impl<T: Copy, const N: usize> Room<T, N> {
+    fn new() -> Room<T, N> {
+        return unsafe { Room<T, N> { at: malloc(N * 16).cast<T>(), len: 0, kept: [false; N] } }
+    }
+
+    fn push(mut self, value: T) {
+        if self.len == N {
+            panic("the room is full")
+        }
+        unsafe { self.at.add(self.len).write(value) }
+        self.kept[self.len] = true
+        self.len += 1
+    }
+
+    fn get(self, i: usize) -> T {
+        assert(self.kept[i])
+        return unsafe { self.at.add(i).read() }
+    }
+
+    fn drop(mut self) {
+        println("room of {self.len} freed")
+        unsafe { free(self.at.cast<u8>()) }
+    }
+}
+
+struct Sum {
+    room: Room<i32, 4>
+}
+
+impl Task for Sum {
+    fn run(own self) {
+        var sum = 0
+        for i in 0..self.room.len {
+            sum += self.room.get(i)
+        }
+        println("sum {sum}")
+    }
+}
+
+fn overfill(room: own Room<u8, 1>) -> i32 {
+    var mine = room
+    mine.push(1)
+    mine.push(2)
+    return 0
+}
+
+fn main() {
+    var room: Room<i32, 4> = Room.new()
+    for i in 1..4 {
+        room.push(i)
+    }
+    unsafe { Thread.spawn(Sum { room: room }).join() }
+    // out: sum 6
+    // out: room of 3 freed
+    println("joined")
+    // out: joined
+
+    let small: Room<u8, 1> = Room.new()
+    match isolate_owned(small, overfill) {
+        ok(n) => println("{n}")
+        err(p) => println("caught: {p.message}")
+    }
+    // out: caught: the room is full
+}

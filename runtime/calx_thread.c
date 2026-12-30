@@ -47,6 +47,17 @@ void cx_staticlib_thread(void (*run)(void*), void* task, cx_u32 run_of);
 int cx_staticlib_told(void);
 extern void (*cx_staticlib_wake)(void);
 #endif
+#ifdef CX_DEBUG
+/* In calx_rt.c: a check of the order `Global`s are taken in, which a program may ask for. */
+extern void (*cx_global_order)(const void* cell, const char* name, const char* at, int step);
+static void g_order(const cx_global* g, const char* at, int step);
+#define G_ORDER(g, at, step) \
+    do { \
+        if (!SCHED_MINE()) g_order(g, at, step); \
+    } while (0)
+#else
+#define G_ORDER(g, at, step) ((void)0)
+#endif
 
 /* How many messages a queue has room for at first. */
 #define RING_FIRST 16
@@ -744,9 +755,17 @@ cx_global* cx_global_cell(const void* binary, const char* key, cx_usize size, vo
     return g;
 }
 
+#ifdef CX_DEBUG
+static void g_order(const cx_global* g, const char* at, int step) {
+    void (*order)(const void*, const char*, const char*, int) = __atomic_load_n(&cx_global_order, __ATOMIC_ACQUIRE);
+    if (order) order(g, g->key, at, step);
+}
+#endif
+
 cx_bool cx_global_take(cx_global* g, void* out, const char* at) {
     g_check(at);
     SCHED(g = sched_global(g); if (sched_mine()) (void)sched_step(ST_TAKE, g->id, g, 0, at);)
+    G_ORDER(g, at, 0);
     g_lock(g);
     for (;;) {
         /* A static library that has stopped gives none, and puts back nothing. */
@@ -757,6 +776,7 @@ cx_bool cx_global_take(cx_global* g, void* out, const char* at) {
             g->lent_to = &g_me;
             g_unlock(g);
             SCHED(sched_got(1);)
+            G_ORDER(g, at, 1);
             return 1;
         }
         if (g->state == G_EMPTY || g->lent_to == &g_me) break;
@@ -771,6 +791,7 @@ cx_bool cx_global_take(cx_global* g, void* out, const char* at) {
 cx_bool cx_global_put(cx_global* g, void* value, void* old, const char* at) {
     g_check(at);
     SCHED(g = sched_global(g); if (sched_mine()) (void)sched_step(ST_PUT, g->id, g, 0, at);)
+    G_ORDER(g, at, 2);
     g_lock(g);
     /* Under the cell's lock, so the value either goes in before the library's end empties the
      * cell, or is the caller's to drop. */

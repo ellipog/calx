@@ -166,6 +166,15 @@ const LOAD: u32 = 14
 const UPDATE: u32 = 16
 const POINT: u32 = 18
 const TOOK: u32 = 19
+const ASLEEP: u32 = 20
+const AWAKE: u32 = 21
+const AWAKE_FOR: u32 = 22
+const WAKE_ALL: u32 = 24
+const LOCK: u32 = 25
+const TRY: u32 = 26
+const GIVE: u32 = 27
+const EVENT: u32 = 28
+const EVENT_FOR: u32 = 29
 
 // How a run ended, as it numbers them.
 const FINE: u32 = 1
@@ -388,8 +397,15 @@ fn groups(kind: u32, object: u32) -> (usize?, usize?) {
     if kind == SLEEP or kind == NOW {
         return (some(1), none)
     }
-    if kind >= LOAD and kind <= UPDATE {
-        return (some(2), none)
+    if (kind >= LOAD and kind <= UPDATE) or (kind >= ASLEEP and kind <= WAKE_ALL) {
+        return (some(2), if kind == AWAKE_FOR { some(1) } else { none })
+    }
+    if kind >= LOCK and kind <= GIVE {
+        return (some(usize(object) + 3), none)
+    }
+    // A thread can wait for several events at once.
+    if kind >= EVENT {
+        return (some(3), if kind == EVENT_FOR { some(1) } else { none })
     }
     return if kind == POINT { (some(0), none) } else { (none, none) }
 }
@@ -518,14 +534,14 @@ impl Before {
     fn without(self, path: List<Node>, g: usize, k: usize, thread: u32, act: Act) -> Could {
         let i = usize(self.grouped[g][k] - 1)
         let was = path[i].act.kind
-        if act.kind == TAKE {
-            return if self.held_at(path, g, k, thread) { Could.No } else { Could.Yes }
+        if act.kind == TAKE or act.kind == LOCK {
+            return if was == GIVE or self.held_at(path, g, k, thread) { Could.No } else { Could.Yes }
         }
         // It took just that message, or waited for all the senders to go, of which that's one.
         if act.kind == WAIT and (was == SEND or was == CLOSE_S) {
             return Could.No
         }
-        if act.kind == WAIT {
+        if act.kind == WAIT or act.kind == AWAKE or act.kind == EVENT {
             // Whether it could go there as it was, if the thread had come to it by then.
             let there = self.last(thread) != 0 and self.last(thread) <= u32.wrap(i) and (path[i].enabled & bit(thread)) != 0
             return if there or (path[i].act.did == TOOK and act.did == TOOK) { Could.Yes } else { Could.Maybe }
@@ -533,19 +549,19 @@ impl Before {
         return Could.Yes
     }
 
-    // Whether another thread than `thread` had the value of a `Global` out where the `k`th step of its
-    // group is. It can be taken only once that one has put it back, and each step on it depends on each
-    // other, so what's left out leaves it as that step found it.
+    // Whether another thread than `thread` had the value of a `Global` out, or a lock, where the `k`th
+    // step of its group is. It can be taken only once that one has put it back, and each step on it
+    // depends on each other, so what's left out leaves it as that step found it.
     fn held_at(self, path: List<Node>, g: usize, k: usize, thread: u32) -> bool {
         var j = k
         while j > 0 {
             j -= 1
             let i = usize(self.grouped[g][j] - 1)
             let kind = path[i].act.kind
-            if kind == PUT {
+            if kind == PUT or kind == GIVE {
                 return false
             }
-            if kind == TAKE and step_of(i, 8) != 0 {
+            if (kind == TAKE or kind == LOCK or kind == TRY) and step_of(i, 8) != 0 {
                 return path[i].thread != thread
             }
         }
@@ -1184,7 +1200,38 @@ fn said(kind: u32, object: u32, got: bool, values: u32, value: u32) -> String {
         16 => "updates atomic {object >> 8}",
         17 => "gets {value} of the {values} to choose from",
         18 => String("is at a point"),
+        20 => if got { "goes to sleep on word {object >> 8}" } else { "sees that word {object >> 8} has changed" },
+        21 => "wakes up from word {object >> 8}",
+        22 => if got { "wakes up from word {object >> 8}" } else { "stops sleeping on word {object >> 8}, as its time is up" },
+        23 => if not got {
+            "wakes nobody on word {object >> 8}"
+        } else if values > 1 {
+            "wakes the {ordinal(value)} of the {values} that sleep on word {object >> 8}"
+        } else {
+            "wakes the one that sleeps on word {object >> 8}"
+        },
+        24 => if got { "wakes all that sleep on word {object >> 8}" } else { "wakes nobody on word {object >> 8}" },
+        25 => "takes lock {object}",
+        26 => if got { "takes lock {object}" } else { "tries lock {object}, which another has" },
+        27 => "gives lock {object} back",
+        28 => "sees that {event(object)} is set",
+        29 => if got { "sees that {event(object)} is set" } else { "stops waiting for {event(object)}, as its time is up" },
+        30 => "sets event {object}",
+        31 => if got { "resets event {object}" } else { "resets event {object}, which wasn't set" },
         _ => "takes a step of kind {kind}",
+    }
+}
+
+fn event(object: u32) -> String {
+    return if object == 0 { String("one of the events it waits for") } else { "event {object}" }
+}
+
+fn ordinal(i: u32) -> String {
+    return match i {
+        0 => String("first"),
+        1 => String("second"),
+        2 => String("third"),
+        _ => "{i + 1}th",
     }
 }
 
@@ -1194,6 +1241,9 @@ fn waits(kind: u32, object: u32) -> String {
         4 => "a message in queue {object}",
         9 => "{name_of(object)} to end",
         12 => "the value of `Global` {object}",
+        21 => "another to wake it on word {object >> 8}",
+        25 => "lock {object}",
+        28 => event(object),
         _ => String("its turn"),
     }
 }

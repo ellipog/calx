@@ -193,6 +193,7 @@ fn main() ! Error {
 | pywin32's `win32serviceutil.ServiceFramework` | `service()` from [`std.signal`](../std/signal.md#windows-services), which runs the program as a Windows service, its stop coming as `Terminate` |
 | `sys.excepthook`, `threading.excepthook`, `faulthandler.enable()` | `unsafe { on_panic(hook) }` from [`std.panic`](../std/panic.md), which runs on a thread of its own at the first panic on any thread, or a crash such as SIGSEGV, before the program ends |
 | `faulthandler.dump_traceback(all_threads=True)`, `faulthandler.dump_traceback_later(10, exit=True)` | `unsafe { look(within_ns) }` from [`std.stacks`](../std/stacks.md), each thread's calls, C's functions too, and `unsafe { exit_in(10000, 1) }` |
+| `threading.Event()`, `threading.Lock()` | `Event.manual()` and `Lock.new("name")` from [`std.sync`](../std/sync.md), whose lock guards what's outside the program, since threads share no memory. A debug build finds two locks taken in opposite orders |
 | `contextvars`, or what's being worked on in a log record | `push_context_values("chunk", [x, z])` and `pop_context()` from [`std.panic`](../std/panic.md), which a panic prints after its message |
 
 ```calx

@@ -1,0 +1,17 @@
+// What the atomic operations refuse: a pointer that's only read through, one to something other
+// than an integer, and the wrong number of values.
+
+fn main() {
+    let xs: List<u32> = [1]
+    var fs: List<f64> = [1.0]
+    unsafe {
+        let p = xs.as_ptr()
+        println("{p.atomic_load_seq_cst()}")
+        _ = p.atomic_exchange_acq_rel(1)    // error: can't write through `*const u32`; that needs a `*` pointer
+        _ = p.atomic_fetch_or_acq_rel(1)    // error: can't write through `*const u32`; that needs a `*` pointer
+        let f = fs.as_mut_ptr()
+        _ = f.atomic_exchange_acq_rel(2.0)    // error: `atomic_exchange_acq_rel` needs a pointer to an integer type, not a `*f64`
+        _ = p.atomic_cas_seen_acq_rel(1)      // error: `atomic_cas_seen_acq_rel` takes two arguments
+    }
+    _ = xs.as_ptr().atomic_load_seq_cst()    // error: which can only be used inside `unsafe`
+}

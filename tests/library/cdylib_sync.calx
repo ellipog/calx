@@ -1,0 +1,157 @@
+// A library's threads asleep in std.sync, on an event, a word, a `Stop`, a ring and a set of events,
+// are woken by its host's `calx_shutdown`, as those that wait on a queue are, and their waits say
+// they weren't woken for what they wait for. Then the library starts again, and waits as it did.
+// mode: once
+// file: main.calx
+import std.c.{CLibrary}
+import std.env.{os, script, variable}
+import std.io.{flush}
+import std.path.{join, parent_dir}
+import std.process.{Command}
+import std.thread.{sleep}
+
+// What the five waits gave, once each has: see `Sleeper`.
+unsafe fn gave(board: *u8) -> u32 {
+    unsafe {
+        let words = board.cast<u32>()
+        var tries = 0
+        while words.add(3).atomic_load_acquire() < 5 and tries < 5000 {
+            sleep(1000000)
+            tries += 1
+        }
+        return words.add(2).atomic_load_acquire()
+    }
+}
+
+fn main() {
+    let calx = variable("CALX") ?? String("calx")
+    let dir = parent_dir(script()!)!
+    let file = match os() {
+        "windows" => String("core.dll"),
+        "macos" => String("libcore.dylib"),
+        _ => String("libcore.so"),
+    }
+    for mode in ["debug", "release"] {
+        var words: List<String> = ["build", "--cdylib", "core.calx", "-o", "{mode}/{file}"]
+        if mode == "release" {
+            words.push("--release")
+        }
+        let built = Command.new(calx.copy()).args(words).dir(dir.copy()).output()!
+        if not built.status.success() {
+            println("{built.text()}{built.error_text()}")
+            continue
+        }
+        let lib = unsafe { CLibrary.open(join(dir.copy(), "{mode}/{file}"))! }
+        let init = unsafe { lib.symbol("calx_init").to_fn<extern "C" fn()>() }
+        let shutdown = unsafe { lib.symbol("calx_shutdown").to_fn<extern "C" fn() -> i32>() }
+        let start = unsafe { lib.symbol("core_start").to_fn<extern "C" fn() -> *u8>() }
+        let wake = unsafe { lib.symbol("core_wake").to_fn<extern "C" fn(*u8)>() }
+        let forget = unsafe { lib.symbol("core_forget").to_fn<extern "C" fn(*u8)>() }
+        unsafe {
+            // The library's end wakes them all. Each writes what its wait gave, a bit for each
+            // thread, and these are the ones that ended without what they waited for.
+            init()
+            let first = start()
+            forget(first)
+            _ = shutdown()
+            println("{mode}: {gave(first)}")
+            flush()
+            // Started again, they sleep until they're woken for what they wait for.
+            init()
+            let second = start()
+            wake(second)
+            println("{mode}: {gave(second)}")
+            _ = shutdown()
+        }
+    }
+    // out: debug: 31
+    // out: debug: 3100
+    // out: release: 31
+    // out: release: 3100
+}
+
+// file: core.calx
+import std.sync
+import std.sync.{Event, Stop, WaitSet}
+import std.thread.{Task, sleep}
+
+// The board the threads write on, which outlives the library's run: how many are about to sleep,
+// the word one sleeps on, and what each wait gave, by thread, in the low bits for a wait that gave
+// up and from the hundreds for one that was woken for what it waits for.
+extern "C" {
+    fn malloc(n: usize) -> *u8
+}
+
+struct Sleeper {
+    board: usize
+    which: u32
+    event: Event
+    stop: Stop
+}
+
+impl Task for Sleeper {
+    fn run(own self) {
+        unsafe {
+            let ready = self.board.to_ptr<u32>()
+            _ = ready.atomic_fetch_add_acq_rel(1)
+            let word = ready.add(1)
+            let set = WaitSet.new([self.stop.event(), self.event.share()])
+            let bit = 1u32 << self.which
+            let woken = match self.which {
+                0 => self.event.wait(),
+                1 => sync.wait_word(word, 7),
+                2 => self.stop.wait(),
+                3 => set.wait() != none,
+                _ => self.event.wait(60000000000),
+            }
+            _ = ready.add(2).atomic_fetch_add_acq_rel(if woken { bit * 100 } else { bit })
+            _ = ready.add(3).atomic_fetch_add_acq_rel(1)
+        }
+    }
+}
+
+struct Core {
+    event: Event
+    stop: Stop
+}
+
+@export_c
+fn core_start() -> *u8 {
+    unsafe {
+        let board = malloc(24).cast<u32>()
+        board.zero(6)
+        board.write_at(1, 7)
+        let event = Event.manual()
+        let stop = Stop.new()
+        for which in 0u32..5 {
+            _ = Thread.spawn(Sleeper { board: board.addr(), which: which, event: event.share(), stop: stop.share() })
+        }
+        while board.atomic_load_acquire() < 5 {
+            sleep(1000000)
+        }
+        // Most are asleep by now; one that isn't has to find out all the same.
+        sleep(20000000)
+        board.add(4).cast<usize>().write(Box(Core { event: event, stop: stop }).into_ptr().addr())
+        return board.cast<u8>()
+    }
+}
+
+@export_c
+fn core_wake(board: *u8) {
+    unsafe {
+        let words = board.cast<u32>()
+        let core = words.add(4).cast<usize>().read().to_ptr<Core>().to_box()
+        words.add(1).atomic_store_release(8)
+        sync.wake_all(words.add(1))
+        core.value.event.set()
+        core.value.stop.finish()
+    }
+}
+
+/// Drops the library's own ends, and leaves the threads asleep on theirs.
+@export_c
+fn core_forget(board: *u8) {
+    unsafe {
+        _ = board.cast<u32>().add(4).cast<usize>().read().to_ptr<Core>().to_box()
+    }
+}

@@ -5619,6 +5619,11 @@ $dropall    m->len = 0;
                 finish();
                 return o;
             }
+            if (h == 7) {
+                line("CX_SPIN_PAUSE();");
+                finish();
+                return o;
+            }
             if (h == 6) {
                 if (f->result_type->kind != TypeKind::unit) {
                     line(ctype(f->result_type) + " cx_u; return cx_u;");
@@ -6054,7 +6059,6 @@ $dropall    m->len = 0;
         return m.parts.size() == 2 && text(m.parts[0]) == "std" && text(m.parts[1]) == "hint";
     }
 
-    // 1 = std.hint.likely, 2 = std.hint.unlikely, 3/4/5 = std.memory.fence_{acquire,release,seq_cst}.
     // In a program that uses std.schedule, the clocks, `sleep` and random bytes are the check's on a
     // thread it runs, so the same schedule gives the same run (runtime/calx_sched.c).
     std::string_view sched_name(std::string_view fname) const {
@@ -6071,6 +6075,8 @@ $dropall    m->len = 0;
         return sched_ ? "cx_sched_atomic((const void*)" + pointer + ", " + std::to_string(kind) + ", sizeof(*" + pointer + ")); " : std::string();
     }
 
+    // 1 = std.hint.likely, 2 = std.hint.unlikely, 3/4/5 = std.memory.fence_{acquire,release,seq_cst},
+    // 6 = std.memory.uninit, 7 = std.hint.spin.
     int hint_builtin(const Item* f) const {
         const Item* g = f->origin ? f->origin : f;
         if (!g->module) return 0;
@@ -6081,6 +6087,7 @@ $dropall    m->len = 0;
         if (mod == "hint") {
             if (n == "likely") return 1;
             if (n == "unlikely") return 2;
+            if (n == "spin") return 7;
         } else if (mod == "memory") {
             if (n == "fence_acquire") return 3;
             if (n == "fence_release") return 4;
@@ -9955,6 +9962,7 @@ $dropall    m->len = 0;
                 const char* ord = h == 3 ? "__ATOMIC_ACQUIRE" : h == 4 ? "__ATOMIC_RELEASE" : "__ATOMIC_SEQ_CST";
                 return wrap(decls, std::string("({ __atomic_thread_fence(") + ord + "); (void)0; })");
             }
+            if (h == 7) return wrap(decls, "({ CX_SPIN_PAUSE(); (void)0; })");
             if (h == 6) {
                 if (f->result_type->kind == TypeKind::unit) return wrap(decls, "(void)0");
                 std::string u = tmp();
@@ -11834,6 +11842,15 @@ $dropall    m->len = 0;
         }
     }
 
+    // What `unsafe` code reads or writes at the pointer `at`. C lets clang take two pointers to
+    // different types for different places, and `cast` makes such a pair, so a release build says
+    // this one may be any place. A byte may already.
+    std::string any_ptr(const std::string& at, const Type* t) {
+        if (!opt_.release || (t->kind == TypeKind::int_ && approx_bytes(t) == 1)) return at;
+        return "CX_ANY(" + ctype(t) + ", " + at + ")";
+    }
+    std::string any_at(const std::string& at, const Type* t) { return "(*(" + any_ptr(at, t) + "))"; }
+
     // The methods of `String` and `List`, and `x.copy()`. Each finds the value it's called on,
     // then works out its arguments in order.
     std::string builtin_method(Expr* e) {
@@ -11952,21 +11969,21 @@ $dropall    m->len = 0;
         if (t->kind == TypeKind::pointer) {
             std::string pt = ctype(t);
             switch (e->bmethod) {
-                case BMethod::ptr_read: return "(*" + expr(recv) + ")";
+                case BMethod::ptr_read: return any_at(expr(recv), t->elem);
                 case BMethod::ptr_write: {
                     std::string v = tmp();
                     return InOrder() << "({ " << pt << " " << p << " = " << expr(recv) << "; " << ctype(t->elem) << " " << v << " = " << arg(0, t->elem) <<
-                           "; *" << p << " = " << v << "; })";
+                           "; " << any_at(p, t->elem) << " = " << v << "; })";
                 }
                 case BMethod::ptr_read_at: {
                     std::string i = tmp();
                     return InOrder() << "({ " << pt << " " << p << " = " << expr(recv) << "; cx_usize " << i << " = " << arg(0, e->args[0].value->type) <<
-                           "; " << p << "[" << i << "]; })";
+                           "; " << any_at(p + " + " + i, t->elem) << "; })";
                 }
                 case BMethod::ptr_write_at: {
                     std::string i = tmp(), v = tmp();
                     return InOrder() << "({ " << pt << " " << p << " = " << expr(recv) << "; cx_usize " << i << " = " << arg(0, e->args[0].value->type) <<
-                           "; " << ctype(t->elem) << " " << v << " = " << arg(1, t->elem) << "; " << p << "[" << i << "] = " << v << "; })";
+                           "; " << ctype(t->elem) << " " << v << " = " << arg(1, t->elem) << "; " << any_at(p + " + " + i, t->elem) << " = " << v << "; })";
                 }
                 case BMethod::ptr_add: {
                     std::string n = tmp();
@@ -11987,23 +12004,29 @@ $dropall    m->len = 0;
                            "; if (" << n << ") __builtin_memset(" << p << ", 0, " << n << " * sizeof(" << ctype(t->elem) << ")); })";
                 }
                 case BMethod::ptr_atomic_load_relaxed:
-                case BMethod::ptr_atomic_load_acquire: {
-                    std::string ord = e->bmethod == BMethod::ptr_atomic_load_relaxed ? "__ATOMIC_RELAXED" : "__ATOMIC_ACQUIRE";
-                    if (!sched_) return "__atomic_load_n(" + expr(recv) + ", " + ord + ")";
-                    return "({ " + pt + " " + p + " = " + expr(recv) + "; " + sched_atomic(p, 14) + "__atomic_load_n(" + p + ", " + ord + "); })";
+                case BMethod::ptr_atomic_load_acquire:
+                case BMethod::ptr_atomic_load_seq_cst: {
+                    std::string ord = e->bmethod == BMethod::ptr_atomic_load_relaxed   ? "__ATOMIC_RELAXED"
+                                      : e->bmethod == BMethod::ptr_atomic_load_acquire ? "__ATOMIC_ACQUIRE"
+                                                                                       : "__ATOMIC_SEQ_CST";
+                    if (!sched_) return "__atomic_load_n(" + any_ptr(expr(recv), t->elem) + ", " + ord + ")";
+                    return "({ " + pt + " " + p + " = " + expr(recv) + "; " + sched_atomic(p, 14) + "__atomic_load_n(" + any_ptr(p, t->elem) + ", " + ord + "); })";
                 }
                 case BMethod::ptr_atomic_store_relaxed:
-                case BMethod::ptr_atomic_store_release: {
+                case BMethod::ptr_atomic_store_release:
+                case BMethod::ptr_atomic_store_seq_cst: {
                     std::string v = tmp();
-                    const char* ord = e->bmethod == BMethod::ptr_atomic_store_relaxed ? "__ATOMIC_RELAXED" : "__ATOMIC_RELEASE";
+                    const char* ord = e->bmethod == BMethod::ptr_atomic_store_relaxed   ? "__ATOMIC_RELAXED"
+                                      : e->bmethod == BMethod::ptr_atomic_store_release ? "__ATOMIC_RELEASE"
+                                                                                        : "__ATOMIC_SEQ_CST";
                     return InOrder() << "({ " << pt << " " << p << " = " << expr(recv) << "; " << ctype(t->elem) << " " << v << " = " << arg(0, t->elem) <<
-                           "; " << sched_atomic(p, 15) << "__atomic_store_n(" << p << ", " << v << ", " << ord << "); })";
+                           "; " << sched_atomic(p, 15) << "__atomic_store_n(" << any_ptr(p, t->elem) << ", " << v << ", " << ord << "); })";
                 }
                 case BMethod::ptr_atomic_cas_acq_rel: {
                     std::string ex = tmp(), des = tmp();
                     return InOrder() << "({ " << pt << " " << p << " = " << expr(recv) << "; " << ctype(t->elem) << " " << ex << " = " << arg(0, t->elem) <<
                            "; " << ctype(t->elem) << " " << des << " = " << arg(1, t->elem) <<
-                           "; " << sched_atomic(p, 16) << "(cx_bool)__atomic_compare_exchange_n(" << p << ", &" << ex << ", " << des <<
+                           "; " << sched_atomic(p, 16) << "(cx_bool)__atomic_compare_exchange_n(" << any_ptr(p, t->elem) << ", &" << ex << ", " << des <<
                            ", 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED); })";
                 }
                 case BMethod::ptr_atomic_fetch_add_relaxed:
@@ -12011,7 +12034,29 @@ $dropall    m->len = 0;
                     std::string v = tmp();
                     const char* ord = e->bmethod == BMethod::ptr_atomic_fetch_add_relaxed ? "__ATOMIC_RELAXED" : "__ATOMIC_ACQ_REL";
                     return InOrder() << "({ " << pt << " " << p << " = " << expr(recv) << "; " << ctype(t->elem) << " " << v << " = " << arg(0, t->elem) <<
-                           "; " << sched_atomic(p, 16) << "__atomic_fetch_add(" << p << ", " << v << ", " << ord << "); })";
+                           "; " << sched_atomic(p, 16) << "__atomic_fetch_add(" << any_ptr(p, t->elem) << ", " << v << ", " << ord << "); })";
+                }
+                // The value found is what a failed swap goes on from, so it's read with acquire.
+                case BMethod::ptr_atomic_cas_seen_acq_rel: {
+                    std::string ex = tmp(), des = tmp();
+                    return InOrder() << "({ " << pt << " " << p << " = " << expr(recv) << "; " << ctype(t->elem) << " " << ex << " = " << arg(0, t->elem) <<
+                           "; " << ctype(t->elem) << " " << des << " = " << arg(1, t->elem) <<
+                           "; " << sched_atomic(p, 16) << "(void)__atomic_compare_exchange_n(" << any_ptr(p, t->elem) << ", &" << ex << ", " << des <<
+                           ", 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE); " << ex << "; })";
+                }
+                case BMethod::ptr_atomic_exchange_acq_rel:
+                case BMethod::ptr_atomic_fetch_sub_relaxed:
+                case BMethod::ptr_atomic_fetch_sub_acq_rel:
+                case BMethod::ptr_atomic_fetch_or_acq_rel:
+                case BMethod::ptr_atomic_fetch_and_acq_rel: {
+                    std::string v = tmp();
+                    const char* fn = e->bmethod == BMethod::ptr_atomic_exchange_acq_rel    ? "__atomic_exchange_n"
+                                     : e->bmethod == BMethod::ptr_atomic_fetch_or_acq_rel  ? "__atomic_fetch_or"
+                                     : e->bmethod == BMethod::ptr_atomic_fetch_and_acq_rel ? "__atomic_fetch_and"
+                                                                                           : "__atomic_fetch_sub";
+                    const char* ord = e->bmethod == BMethod::ptr_atomic_fetch_sub_relaxed ? "__ATOMIC_RELAXED" : "__ATOMIC_ACQ_REL";
+                    return InOrder() << "({ " << pt << " " << p << " = " << expr(recv) << "; " << ctype(t->elem) << " " << v << " = " << arg(0, t->elem) <<
+                           "; " << sched_atomic(p, 16) << fn << "(" << any_ptr(p, t->elem) << ", " << v << ", " << ord << "); })";
                 }
                 case BMethod::ptr_is_null: return "(" + expr(recv) + " == 0)";
                 // A box is a list of its one value (see `Box(v)`), whose memory `into_ptr` gave.

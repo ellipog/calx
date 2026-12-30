@@ -1435,6 +1435,12 @@ void cx_foreign_threads(void) { __atomic_store_n(&out_shared, 1, __ATOMIC_RELEAS
 
 int init_lock;
 
+#ifdef CX_DEBUG
+/* Set by calx_sync.c in a program that asks for its `Global`s to be taken in one order, and called by
+ * calx_thread.c: before one is taken, 0, once it has been, 1, and as it's put back, 2. */
+void (*cx_global_order)(const void* cell, const char* name, const char* at, int step);
+#endif
+
 #ifdef CX_STATICLIB
 /* Each time `calx_init` starts the library counts one more run, from 1, and the last run that
  * has stopped, by a panic or `calx_shutdown`, is `lib_stopped`. A thread works for the run it
@@ -1449,6 +1455,8 @@ int lib_ever_panicked;
  * every thread waiting on a queue or for a `Global`'s value, so a thread of a run that has
  * stopped sees it has. */
 void (*cx_staticlib_wake)(void);
+/* The same for calx_sync.c, once a thread has slept on something of std.sync's. */
+void (*cx_staticlib_wake_sync)(void);
 /* The same for calx_signal.c, once the library handles a signal or waits for one. With 1, for `calx_shutdown`, it also
  * gives the host back what it had for each. */
 void (*cx_staticlib_signals)(int over);
@@ -1460,6 +1468,8 @@ void lib_tell_threads(void) {
 #endif
     /* After the store, so a thread about to wait either sees it or is woken (see calx_thread.c). */
     void (*wake)(void) = __atomic_load_n(&cx_staticlib_wake, __ATOMIC_SEQ_CST);
+    if (wake) wake();
+    wake = __atomic_load_n(&cx_staticlib_wake_sync, __ATOMIC_SEQ_CST);
     if (wake) wake();
     void (*signals)(int) = __atomic_load_n(&cx_staticlib_signals, __ATOMIC_SEQ_CST);
     if (signals) signals(0);

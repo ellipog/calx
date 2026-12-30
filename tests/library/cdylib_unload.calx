@@ -3,8 +3,9 @@
 // nothing; started, stopped and started again; called by threads the host made, whose loops run at the
 // same time; stopped while a loop runs, which ends first, and with a thread of its own still running,
 // which is told; and unloaded each time without taking the code from under a thread. Then it's stopped as
-// the process ends, when Windows has ended every other thread wherever it was, one asleep on a queue
-// among them. Built in debug and release.
+// the process ends, when Windows has ended every other thread wherever it was, one asleep on a queue and
+// one in std.sync among them. Last, a wait for an object that isn't one panics, and leaves nothing behind
+// that would keep the library from stopping. Built in debug and release.
 // mode: once
 // file: main.calx
 import std.env.{os, script, variable}
@@ -74,7 +75,7 @@ fn main() {
         }
         println("{mode}: {run(calx.copy(), words, dir.copy())}")
         let path = join(dir.copy(), lib)
-        for part in ["load", "weight", "early", "again", "threads", "ordered", "forked", "busy", "inside", "panic", "service", "left", "exit", "killed", "asleep"] {
+        for part in ["load", "weight", "early", "again", "threads", "ordered", "forked", "busy", "inside", "panic", "service", "left", "exit", "killed", "asleep", "object"] {
             println(run(host.copy(), [path.copy(), String(part), late.copy()], dir.copy()))
         }
     }
@@ -94,6 +95,7 @@ fn main() {
     // out: exit: stopped as the process ended
     // out: killed: stopped as the process ended
     // out: asleep: stopped as the process ended
+    // out: object: -1, told once 1, status 101, then caught 1, status 0, gone 1
     // out: release: ok
     // out: load: threads 0, threads 0 after, gone 1
     // out: weight: loading is light, idle is light, started and idle is light
@@ -110,12 +112,15 @@ fn main() {
     // out: exit: stopped as the process ended
     // out: killed: stopped as the process ended
     // out: asleep: stopped as the process ended
+    // out: object: -1, told once 1, status 101, then caught 1, status 0, gone 1
 }
 
 // file: core.calx
 import std.memory.{Global}
+import std.panic.{isolate_unsafe}
 import std.pool.{Pool, set_workers}
 import std.schedule.{with_loop_order}
+import std.sync.{Event}
 import std.thread.{Task, sleep, stopping}
 
 struct Keeps {
@@ -245,24 +250,58 @@ impl Task for Sleeper {
     }
 }
 
-/// Starts a thread that waits for what never comes, and gives it time to fall asleep.
+struct SyncSleeper {
+    never: Event
+    awake: Event
+}
+
+impl Task for SyncSleeper {
+    fn run(own self) {
+        self.awake.set()
+        _ = unsafe { self.never.wait() }
+    }
+}
+
+/// Starts two threads that wait for what never comes, one on a queue and one for an event, and gives
+/// them time to fall asleep.
 @export_c
 fn core_sleeper() {
     var awake = Receiver<i32>()
+    let also = Event.manual()
     unsafe {
         _ = Thread.spawn(Sleeper { awake: awake.sender() })
+        _ = Thread.spawn(SyncSleeper { never: Event.manual(), awake: also.share() })
         _ = awake.wait()
+        _ = also.wait()
         sleep(20000000)
     }
 }
 
-/// Makes the library wait on a queue without starting another thread.
+/// Makes the library wait on a queue and for an event without starting another thread.
 @export_c
 fn core_wait() {
     var q = Receiver<i32>()
     var keeps = q.sender()
     _ = unsafe { q.wait_for(1000) }
     keeps.send(1)
+    let e = Event.manual()
+    _ = unsafe { e.wait(1000) }
+}
+
+/// Waits for an object the system doesn't have, which panics. Gives 1 if `caught` has it caught here.
+@export_c(on_panic: -1)
+fn core_object(caught: i32) -> i32 {
+    unsafe {
+        let e = Event.given(0x7ffffff0)
+        if caught == 0 {
+            _ = e.wait(1000000)
+            return 0
+        }
+        return match isolate_unsafe(|| e.wait(1000000)) {
+            ok(_) => 0,
+            err(p) => if p.message.contains("isn't one") { 1 } else { 0 },
+        }
+    }
 }
 
 /// Starts a thread that runs until the library stops.
@@ -424,6 +463,7 @@ static int32_t (*each)(int32_t, void (*)(int32_t));
 static int32_t (*bad)(int32_t);
 static void (*serve)(void (*)(int32_t));
 static void (*sleeper)(void);
+static int32_t (*object)(int32_t);
 static void (*workers)(uint32_t);
 static int64_t (*ordered)(uint64_t, uint64_t);
 static void (*on_panic)(void (*)(void*, const void*), void*);
@@ -480,10 +520,11 @@ static int open_library(const char* path) {
     bad = (int32_t(*)(int32_t))find(lib, "core_bad");
     serve = (void (*)(void (*)(int32_t)))find(lib, "core_serve");
     sleeper = (void (*)(void))find(lib, "core_sleeper");
+    object = (int32_t(*)(int32_t))find(lib, "core_object");
     workers = (void (*)(uint32_t))find(lib, "core_workers");
     ordered = (int64_t(*)(uint64_t, uint64_t))find(lib, "core_ordered");
     on_panic = (void (*)(void (*)(void*, const void*), void*))find(lib, "calx_on_panic");
-    return init && down && sum && each && bad && serve && sleeper && workers && ordered && on_panic;
+    return init && down && sum && each && bad && serve && sleeper && object && workers && ordered && on_panic;
 }
 
 /* Unloads the library, and says whether it went, within a few seconds if a thread of its was still
@@ -693,6 +734,11 @@ static void quiet(void* ctx, const void* panic) {
     (void)panic;
 }
 
+static void counts(void* ctx, const void* panic) {
+    (void)panic;
+    ++*(int*)ctx;
+}
+
 int main(int argc, char** argv) {
     if (argc < 3) return 2;
     const char* path = argv[1];
@@ -865,6 +911,15 @@ int main(int argc, char** argv) {
             while (!__atomic_load_n(&count, __ATOMIC_SEQ_CST)) nap(0);
         }
         if (!strcmp(part, "asleep")) sleeper();
+    } else if (!strcmp(part, "object")) {
+        int heard = 0;
+        init();
+        on_panic(counts, &heard);
+        int gave = object(0), status = down();
+        init();
+        int caught = object(1), again = down();
+        printf("object: %d, told once %d, status %d, then caught %d, status %d, gone %d\n", gave, heard == 1, status, caught, again,
+               unloaded(path));
     } else if (!strcmp(part, "left")) {
         /* Never stopped: its threads keep it loaded, so they still have their code. */
         init();

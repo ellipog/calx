@@ -1,0 +1,297 @@
+// What schedule_orders.calx does for threads, queues and atomics, for std.sync's words, locks and
+// events: what the threads of small programs made at random see in the orders a check runs has to be
+// what they see in every order there is.
+import std.check.{Source, arbitrary, check}
+import std.check.cases.{text_hash}
+import std.memory.{Global}
+import std.schedule.{Limits, Report, explore}
+import std.sync.{Event, FOREVER, Held, Lock, WaitSet, wait_word, wake_all, wake_one}
+import std.thread.{Task}
+import std.time.{Instant}
+
+@arbitrary
+enum Op {
+    // Sleeps on a word while it's 0, for at most a while, or as long as it takes.
+    SleepFor(bool),
+    Sleep(bool),
+    // Changes the word, which wakes nobody.
+    Change(bool),
+    WakeOne(bool),
+    WakeAll(bool),
+    // Notes the last to have the lock, and that it's this one.
+    Under,
+    Try,
+    // Takes the lock until the next one, or the thread's end.
+    Hold,
+    // The event that wakes one thread, or the one that stays set.
+    Set(bool),
+    Reset(bool),
+    WaitFor(bool),
+    Wait(bool),
+    // The first of the two.
+    AnyFor,
+    Now,
+}
+
+struct Program {
+    threads: List<List<Op>>,
+}
+
+// The steps of a program are mostly of one sort, so that its threads get in each other's way.
+fn program(s: mut Source) -> Program {
+    let sorts: List<List<Op>> = [
+        [Op.SleepFor(false), Op.WakeOne(false), Op.Change(false), Op.WakeAll(false)],
+        [Op.Sleep(false), Op.WakeAll(false), Op.Change(false), Op.WakeOne(false), Op.WakeAll(false)],
+        [Op.SleepFor(false), Op.SleepFor(true), Op.WakeOne(true), Op.WakeOne(false)],
+        [Op.Under, Op.Hold, Op.Try, Op.Under],
+        [Op.Set(false), Op.WaitFor(false), Op.Reset(false), Op.Set(true), Op.AnyFor],
+        [Op.Set(false), Op.Set(true), Op.Wait(false), Op.Wait(true), Op.Set(false)],
+        [Op.WaitFor(true), Op.Set(true), Op.Now, Op.SleepFor(false), Op.Change(false)],
+    ]
+    let sort = s.index(0, sorts.len() - 1)
+    let n = s.index(2, 3)
+    let most: usize = if n == 2 { 3 } else { 2 }
+    var threads = List<List<Op>>()
+    for _ in 0..n {
+        var ops = List<Op>()
+        for _ in 0..s.index(1, most) {
+            ops.push(if s.index(0, 7) == 7 {
+                Op.arbitrary(mut s)
+            } else {
+                sorts[sort][s.index(0, sorts[sort].len() - 1)]
+            })
+        }
+        threads.push(ops)
+    }
+    return Program { threads: threads }
+}
+
+// What the threads of a run share: the two words, the last to have the lock, and what each saw.
+struct Common {
+    words: [u32; 2],
+    last: i64,
+    saw: [i64; 3],
+}
+
+struct Runs {
+    id: usize,
+    ops: List<Op>,
+    shared: *Common,
+    lock: Lock,
+    one: Event,
+    stays: Event,
+    start: Instant,
+}
+
+unsafe impl Send for Runs {}
+
+impl Runs {
+    unsafe fn word(self, b: bool) -> *u32 {
+        unsafe {
+            return self.shared.cast<u32>().add(if b { 1 } else { 0 })
+        }
+    }
+
+    unsafe fn last(self) -> *i64 {
+        unsafe {
+            return self.shared.cast<i64>().add(1)
+        }
+    }
+
+    fn event(self, b: bool) -> Event {
+        return if b { self.stays.share() } else { self.one.share() }
+    }
+
+    fn has_lock(self, next: i64, saw: mut String) {
+        unsafe {
+            saw.push_str("{self.last().read()} ")
+            self.last().write(next)
+        }
+    }
+}
+
+impl Task for Runs {
+    fn run(own self) {
+        let me = self
+        var saw = String()
+        var held: Held? = none
+        for i in 0..me.ops.len() {
+            let next = i64.wrap(me.id * 100 + i + 1)
+            unsafe {
+                match me.ops[i] {
+                    SleepFor(b) => saw.push_str("s{wait_word(me.word(b), 0, 5)} "),
+                    Sleep(b) => saw.push_str("S{wait_word(me.word(b), 0, FOREVER)} "),
+                    Change(b) => me.word(b).atomic_store_release(1),
+                    WakeOne(b) => wake_one(me.word(b)),
+                    WakeAll(b) => wake_all(me.word(b)),
+                    Under => {
+                        if held == none {
+                            let h = me.lock.take()
+                            saw.push_str("u")
+                            me.has_lock(next, mut saw)
+                            h.give()
+                        }
+                    },
+                    Try => {
+                        if held == none {
+                            if let h = me.lock.try_take() {
+                                saw.push_str("t")
+                                me.has_lock(next, mut saw)
+                                h.give()
+                            } else {
+                                saw.push_str("t ")
+                            }
+                        }
+                    },
+                    Hold => {
+                        if held == none {
+                            held = some(me.lock.take())
+                            saw.push_str("h")
+                            me.has_lock(next, mut saw)
+                        } else {
+                            held = none
+                        }
+                    },
+                    Set(b) => me.event(b).set(),
+                    Reset(b) => me.event(b).reset(),
+                    WaitFor(b) => saw.push_str("w{me.event(b).wait(5)} "),
+                    Wait(b) => saw.push_str("W{me.event(b).wait()} "),
+                    AnyFor => saw.push_str("a{WaitSet.new([me.one.share(), me.stays.share()]).wait(7)} "),
+                    Now => saw.push_str("k{Instant.now().nanos_since(me.start)} "),
+                }
+            }
+        }
+        held = none
+        unsafe {
+            me.shared.cast<i64>().write_at(2 + me.id, i64.wrap(text_hash(saw)))
+        }
+    }
+}
+
+// One run of the program, which adds what its threads saw to `out`, whose first number is how many
+// there are.
+unsafe fn once(p: Program, out: *i64, room: usize) {
+    var tasks = List<Runs>()
+    var threads = List<Thread>()
+    unsafe {
+        let shared = Box(Common { words: [0, 0], last: 0, saw: [0, 0, 0] }).into_ptr()
+        let start = Instant.now()
+        {
+            let lock = Lock.new("the lock")
+            let one = Event.auto()
+            let stays = Event.manual()
+            for id in 0..p.threads.len() {
+                tasks.push(Runs { id: id, ops: p.threads[id].copy(), shared: shared, lock: lock.share(), one: one.share(), stays: stays.share(), start: start })
+            }
+        }
+        while let t = tasks.pop() {
+            threads.push(Thread.spawn(t))
+        }
+        while let t = threads.pop() {
+            t.join()
+        }
+        let all = shared.to_box()
+        let h = i64.wrap(text_hash("{all.value}"))
+        let n = out.read()
+        assert(usize.wrap(n) + 1 < room)
+        out.write_at(usize.wrap(n) + 1, h)
+        out.write(n + 1)
+    }
+}
+
+fn outcomes(p: Program, skip_alike: bool, room: usize) -> (Report, Set<i64>) {
+    var out: List<i64> = []
+    for _ in 0..room {
+        out.push(0)
+    }
+    var seen = Set<i64>()
+    unsafe {
+        let to = out.as_mut_ptr()
+        let r = explore(|| once(p, to, room), Limits { skip_alike: skip_alike, runs: room - 2 })
+        for i in 0..usize.wrap(out[0]) {
+            seen.insert(out[i + 1])
+        }
+        return (r, seen)
+    }
+}
+
+// How many of the programs had every order run, how many have one in which a thread waits for ever,
+// and how many had too many orders. Of the first, how many had an order skipped, how many different
+// things the threads saw, and how many orders that took.
+struct Tally {
+    whole: usize = 0,
+    stuck: usize = 0,
+    too_many: usize = 0,
+    fewer: usize = 0,
+    saw: usize = 0,
+    runs: usize = 0,
+}
+
+fn same(p: Program, room: usize) {
+    let (every, all) = outcomes(p, false, room)
+    let (few, found) = outcomes(p, true, room)
+    var t = unsafe { Global<Tally>.take() } ?? Tally {}
+    match every.outcome {
+        Verified => {
+            assert(found == all, "{found.len()} outcomes, not {all.len()}, in {few.runs} runs, not {every.runs}")
+            assert(few.outcome == every.outcome, "{few.outcome}, not {every.outcome}")
+            assert(few.runs <= every.runs, "{few.runs} runs, not {every.runs}")
+            t.whole += 1
+            t.fewer += if few.runs < every.runs { 1 } else { 0 }
+            t.saw += all.len()
+            t.runs += few.runs
+        },
+        // With too many orders for the plain search, there's nothing to hold the other to.
+        Inconclusive(_) => t.too_many += 1,
+        _ => {
+            assert(few.outcome == every.outcome, "{few.outcome}, not {every.outcome}")
+            t.stuck += 1
+        },
+    }
+    unsafe { Global<Tally>.put(t) }
+}
+
+fn tally() {
+    println("{unsafe { Global<Tally>.take() }}")
+}
+
+fn main() {
+    let a = false
+    let b = true
+    let programs: List<List<List<Op>>> = [
+        // A wake before the sleep is lost, and so is a change that wakes nobody.
+        [[Op.Sleep(a)], [Op.WakeOne(a)]],
+        [[Op.Sleep(a)], [Op.Change(a)]],
+        [[Op.Sleep(a)], [Op.WakeAll(a), Op.Change(a)]],
+        [[Op.Sleep(a)], [Op.Change(a), Op.WakeOne(a)]],
+        [[Op.Sleep(a)], [Op.Sleep(a)], [Op.Change(a), Op.WakeOne(a)]],
+        [[Op.Sleep(a)], [Op.Sleep(a)], [Op.Change(a), Op.WakeAll(a)]],
+        [[Op.Sleep(a)], [Op.Sleep(a), Op.WakeOne(a)], [Op.Change(a), Op.WakeOne(a)]],
+        [[Op.SleepFor(a)], [Op.SleepFor(a)], [Op.WakeOne(a)]],
+        [[Op.SleepFor(a)], [Op.SleepFor(a)], [Op.WakeOne(a), Op.WakeAll(a)]],
+        [[Op.SleepFor(a), Op.Now], [Op.WakeOne(a)], [Op.Change(a)]],
+        [[Op.SleepFor(a), Op.WakeOne(b)], [Op.SleepFor(b), Op.WakeOne(a)]],
+        [[Op.Under], [Op.Under], [Op.Under]],
+        [[Op.Hold, Op.WakeOne(a)], [Op.Try, Op.Under]],
+        [[Op.Hold, Op.Hold, Op.Try], [Op.Try, Op.Hold]],
+        [[Op.Hold, Op.Sleep(a)], [Op.Under, Op.WakeOne(a)]],
+        [[Op.Wait(a)], [Op.Set(a)]],
+        [[Op.Wait(a)], [Op.Wait(a)], [Op.Set(a), Op.Set(a)]],
+        [[Op.Wait(b)], [Op.Wait(b)], [Op.Set(b)]],
+        [[Op.Wait(b)], [Op.Set(b), Op.Reset(b)]],
+        [[Op.Set(b), Op.Reset(b)], [Op.Wait(b)]],
+        [[Op.Set(a), Op.Set(a)], [Op.Now, Op.Wait(a)], [Op.Wait(a)]],
+        [[Op.Wait(a), Op.Set(a)], [Op.WaitFor(a)], [Op.Set(a)]],
+        [[Op.WaitFor(a)], [Op.WaitFor(a)], [Op.Set(a)]],
+        [[Op.WaitFor(b), Op.Now], [Op.Set(b), Op.Reset(b)]],
+        [[Op.AnyFor], [Op.Set(a)], [Op.Set(b)]],
+        [[Op.AnyFor, Op.WaitFor(a)], [Op.Set(b), Op.Set(a)]],
+        [[Op.AnyFor], [Op.WaitFor(a)], [Op.Set(a), Op.Reset(a)]],
+    ]
+    for p in programs {
+        same(Program { threads: p.copy() }, 60000)
+    }
+    tally()    // out: some(Tally { whole: 16, stuck: 11, too_many: 0, fewer: 16, saw: 54, runs: 134 })
+    check(program, |p| same(p, 2500), 40)
+    tally()    // out: some(Tally { whole: 28, stuck: 8, too_many: 4, fewer: 28, saw: 57, runs: 117 })
+}
