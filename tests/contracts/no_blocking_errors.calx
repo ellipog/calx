@@ -139,6 +139,20 @@ pub unsafe fn looks_at(p: *u32) {
     }
 }
 
+// The same with a call of itself in place of the loop.
+@no_blocking
+pub unsafe fn comes_back(p: *u32) {
+    if unsafe { p.atomic_exchange_acq_rel(1) } == 1 {
+        unsafe { comes_back(p) }    // error: `comes_back` calls itself here, which tries again until it works, with no bound on how often, and `comes_back` is `@no_blocking`
+    }
+}
+
+// Calling itself is nothing to wait for on its own.
+@no_blocking
+pub fn counts_down(n: u32) -> u32 {
+    return if n == 0 { 0 } else { counts_down(n - 1) }
+}
+
 unsafe fn takes_it(p: *u32) -> bool {
     return unsafe { p.atomic_exchange_acq_rel(1) } == 0
 }

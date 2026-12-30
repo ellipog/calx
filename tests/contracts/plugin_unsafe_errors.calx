@@ -14,3 +14,18 @@ pub fn size(x: i32) -> i32 {
 pub fn turns(x: i32) -> i32 {
     return unsafe { abs(x) }    // error: nothing says that the C function `abs` is `bounded`, and `turns` is `@bounded`
 }
+
+// The ticks of a plugin's budget aren't the function's own panics.
+@no_panic
+fn total(xs: List<i32>) -> i32 {
+    var n = 0
+    for x in xs {
+        n += x
+    }
+    return n
+}
+
+@export_c
+pub fn adds(x: i32) -> i32 {
+    return total([x, 2])
+}

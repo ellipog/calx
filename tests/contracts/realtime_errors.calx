@@ -74,5 +74,34 @@ pub fn typed(size_t: fn(i32) -> i32) -> i32 {
     return size_t(1)    // error: this calls a function value, so what it does isn't known, and `typed` is `@realtime`
 }
 
+// However long what's called with is to write.
+pub struct Voice {
+    current_voice_effect: usize
+}
+
+fn noisy(x: f32) -> f32 {
+    println("{x}")
+    return x
+}
+
+@realtime
+pub fn picked(v: Voice, x: f32) -> f32 {
+    let effects_by_voice_kind = [[noisy; 4]; 8]
+    return (effects_by_voice_kind[v.current_voice_effect][v.current_voice_effect])(x)    // error: this calls a function value, so what it does isn't known, and `picked` is `@realtime`
+}
+
+// The three it covers leave out what else it refuses.
+@no_alloc
+@no_blocking
+@bounded
+fn elevated() -> bool {
+    return env.is_elevated()    // error: `std.env.is_elevated` can read the environment, and `through` is `@realtime`
+}
+
+@realtime
+pub fn through() -> bool {
+    return elevated()
+}
+
 fn main() {
 }

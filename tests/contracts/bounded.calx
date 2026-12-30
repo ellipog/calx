@@ -1,5 +1,8 @@
 // What `@bounded` takes: loops over ranges and collections, and loops that count to a number that's fixed
 // while they run.
+import std.kernels.{sum_f32}
+import std.math.{cos, sin, tan}
+
 struct Cursor {
     at: usize
     ends: usize
@@ -116,7 +119,14 @@ fn two_steps() -> i32 {
     return turns
 }
 
+// What sound is made with, from the standard library.
+@realtime
+fn tone(xs: List<f32>, at: f64) -> f64 {
+    return sin(at) + cos(at) + tan(at) + f64(sum_f32(xs))
+}
+
 fn main() {
+    println("{tone([1.0, 2.0], 0.0)} {tone([], 1.0e22) < 1.0e9}")    // out: 4.0 true
     println("{two_steps()}")    // out: 305
     println("{sum([1, 2])} {up(4)} {down([1, 2, 0])} {to_ten()} {field(Cursor { at: 1, ends: 4 })}")    // out: 6 4 2 12 4
     var xs: List<i32> = [0; 10].to_list()

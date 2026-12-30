@@ -80,6 +80,10 @@ const std::vector<RuntimeRow>& runtime_rows() {
          "cx_simd_load_u8x16 cx_simd_store_u8x16 cx_simd_load_u8x32 cx_simd_store_u8x32 cx_simd_min_f32x4 "
          "cx_simd_max_f32x4 cx_simd_min_f32x8 cx_simd_max_f32x8 cx_simd_min_f64x2 cx_simd_max_f64x2 "
          "cx_simd_min_f64x4 cx_simd_max_f64x4"},
+        // A plugin's budget and a full stack stop a call wherever it is, which isn't the function's doing.
+        {"",
+         "CX_FUEL_TICK CX_FUEL_CHARGE CX_FUEL_ENTER CX_STACK_ENTER CX_PLUGIN_TICK CX_PLUGIN_ENTER CX_PLUGIN_CHARGE "
+         "cx_fuel_out cx_stack_out cx_plugin_ticked cx_plugin_charged cx_plugin_poll"},
         {"E",
          "cx_arg_count cx_arg cx_arg_len cx_env_elevated cx_env_user_id cx_script cx_script_len"},
         {"G",
@@ -92,14 +96,13 @@ const std::vector<RuntimeRow>& runtime_rows() {
         {"l",
          "cx_alloc_live"},
         {"p",
-         "cx_panic_begin cx_panic_end cx_panic_capacity_held cx_fuel_out cx_stack_out cx_panic_index "
+         "cx_panic_begin cx_panic_end cx_panic_capacity_held cx_panic_index "
          "cx_panic_div_zero cx_panic_unwrap cx_panic_unwrap_err cx_panic_insert cx_panic_set_len "
          "cx_panic_capacity cx_panic_order cx_panic_truncate cx_panic_radix cx_panic_slice cx_panic_elements "
          "cx_table_buckets_for cx_panic_key cx_panic_handle cx_panic_range cx_panic_text cx_panic_marks "
          "cx_panic_key_marks cx_panic_load_factor cx_panic_table_size cx_oh_new cx_oh_array_size "
-         "cx_oh_reserve_size cx_string_truncate cx_str_slice cx_slice_end cx_index CX_FUEL_TICK CX_FUEL_CHARGE "
-         "CX_PLUGIN_TICK CX_PLUGIN_ENTER CX_PLUGIN_CHARGE cx_plugin_ticked cx_plugin_charged cx_plugin_poll "
-         "CX_STACK_ENTER CX_FUEL_ENTER CX_DIV_SMALL CX_DIV_SIGNED CX_DIV_UNSIGNED cx_div_i8 "
+         "cx_oh_reserve_size cx_string_truncate cx_str_slice cx_slice_end cx_index "
+         "CX_DIV_SMALL CX_DIV_SIGNED CX_DIV_UNSIGNED cx_div_i8 "
          "cx_rem_i8 cx_div_i16 cx_rem_i16 cx_div_i32 cx_rem_i32 cx_div_i64 cx_rem_i64 cx_div_u8 cx_rem_u8 "
          "cx_div_u16 cx_rem_u16 cx_div_u32 cx_rem_u32 cx_div_u64 cx_rem_u64 cx_div_usize cx_rem_usize "
          "cx_floor_div_i8 cx_floor_mod_i8 cx_floor_div_i16 cx_floor_mod_i16 cx_floor_div_i32 cx_floor_mod_i32 "

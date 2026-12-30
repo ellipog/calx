@@ -85,12 +85,15 @@ Bits refused(std::uint16_t contract) {
         default: return bits("XaflwstFNPEGTRUAQB");
     }
 }
-// What `said` holds a function to, counting what `realtime` covers.
+constexpr std::uint16_t kRealtime = ct_no_alloc | ct_no_blocking | ct_bounded;
+// What `said` holds a function to, counting what `realtime` covers. `realtime` refuses more than the
+// three it covers do, such as reading the environment, so they don't come to it.
 bool covers(std::uint16_t said, std::uint16_t contract) {
-    constexpr std::uint16_t kRealtime = ct_no_alloc | ct_no_blocking | ct_bounded;
-    if (said & contract) return true;
-    if (contract == ct_realtime) return (said & kRealtime) == kRealtime;
-    return (said & ct_realtime) && (contract & kRealtime);
+    return (said & contract) || ((said & ct_realtime) && (contract & kRealtime));
+}
+// The same for what's assumed of a C function, where the three are all there is to say.
+bool assumed(std::uint16_t said, std::uint16_t contract) {
+    return covers(said, contract) || (contract == ct_realtime && (said & kRealtime) == kRealtime);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -175,6 +178,7 @@ struct Reader {
     // way to the panic. When it can be left before, as by a `try` in the message, only what comes after
     // `cx_panic_begin` is.
     std::vector<std::pair<std::size_t, std::size_t>> dying;
+    std::vector<char> in_dying;                       // for each token from `from`, whether it's in one
     std::unordered_set<std::string_view> only_dying;  // the temporaries only those give a value
 
     Reader(const std::vector<std::string_view>& tokens, std::size_t a, std::size_t b) : t(tokens), from(a), to(b) {
@@ -205,6 +209,17 @@ struct Reader {
             }
         }
         if (dying.empty()) return;
+        std::vector<int> change(to - from + 1, 0);
+        for (auto [a, b] : dying) {
+            if (a + 1 >= b) continue;
+            change[a + 1 - from]++;
+            change[b - from]--;
+        }
+        in_dying.resize(to - from);
+        for (std::size_t i = 0, depth = 0; i < in_dying.size(); i++) {
+            depth += static_cast<std::size_t>(change[i]);
+            in_dying[i] = depth != 0;
+        }
         std::unordered_set<std::string_view> elsewhere;
         for (std::size_t i = from; i + 1 < to; i++) {
             if (!starts(t[i], "cx_t") || t[i + 1] != "=" || (i + 2 < to && t[i + 2] == "=")) continue;
@@ -216,12 +231,7 @@ struct Reader {
         for (std::string_view x : elsewhere) only_dying.erase(x);
     }
 
-    bool is_dying(std::size_t i) const {
-        for (auto [a, b] : dying) {
-            if (i > a && i < b) return true;
-        }
-        return false;
-    }
+    bool is_dying(std::size_t i) const { return !in_dying.empty() && in_dying[i - from]; }
 
     std::size_t opening(std::size_t close) const {
         int depth = 0;
@@ -232,9 +242,10 @@ struct Reader {
         return from;
     }
 
+    // All of it: what's called with `(...)(x)` can only be told from a cast by its whole text.
     std::string text(std::size_t a, std::size_t b) const {
         std::string s;
-        for (std::size_t i = a; i < b && s.size() < 80; i++) {
+        for (std::size_t i = a; i < b; i++) {
             if (!s.empty() && word_char(s.back()) && word_char(t[i][0])) s += ' ';
             s += t[i];
         }
@@ -252,17 +263,24 @@ struct Reader {
         return {};
     }
 
-    // The name `x` is given as its value, when it's given one once: `F x = double;`.
+    // The name `x` is given as its value, when it's given one once: `F x = double;`. Worked out for all
+    // names at once, as each `(T)` that may be one is asked about.
     std::string_view only_value(std::string_view x) const {
-        std::string_view value;
-        for (std::size_t i = from + 1; i + 3 < to; i++) {
-            if (t[i] == "&" && t[i + 1] == x) return {};
-            if (t[i] != x || t[i + 1] != "=" || t[i + 2] == "=" || t[i - 1] == "." || t[i - 1] == "->") continue;
-            if (!value.empty() || !is_name(t[i + 2]) || t[i + 3] != ";" || !is_name(t[i - 1])) return {};
-            value = t[i + 2];
+        if (!valued) {
+            valued = true;
+            for (std::size_t i = from + 1; i + 3 < to; i++) {
+                if (t[i] == "&") values[t[i + 1]] = {};
+                if (t[i + 1] != "=" || t[i + 2] == "=" || !is_name(t[i]) || t[i - 1] == "." || t[i - 1] == "->") continue;
+                bool plain = is_name(t[i + 2]) && t[i + 3] == ";" && is_name(t[i - 1]);
+                auto [it, first] = values.try_emplace(t[i], plain ? t[i + 2] : std::string_view());
+                if (!first) it->second = {};
+            }
         }
-        return value;
+        auto it = values.find(x);
+        return it == values.end() ? std::string_view() : it->second;
     }
+    mutable bool valued = false;
+    mutable std::unordered_map<std::string_view, std::string_view> values;  // "" for more than one, or none that's a name
 
     // Each call, with where its name is.
     void each(const std::function<void(Call&&, std::size_t)>& give) const {
@@ -858,6 +876,7 @@ struct Node {
     bool std_ = false;                     // one of the standard library's
     bool loops = false;                    // it's among functions that call each other
     bool dead = false;                     // only checked: no program calls it
+    bool tries = false;                    // it, or what it calls, looks at what an atomic gave
     std::uint32_t group = 0;
     struct Edge {
         std::size_t to;
@@ -1014,6 +1033,7 @@ private:
                 }
             }
         }
+        for (std::size_t i = 0; i < nodes_.size(); i++) nodes_[i].tries = tries[i];
         for (Node& n : nodes_) {
             for (Fact& f : n.facts) {
                 if (f.does != bits("U")) continue;
@@ -1071,6 +1091,7 @@ private:
 
     // `(T)(x)` in C, rather than a call of what `(f)` is.
     bool is_cast(const std::string& group) const {
+        if (group.size() < 3 || group.front() != '(' || group.back() != ')') return false;
         std::string_view s = std::string_view(group).substr(1, group.size() - 2);
         if (s.empty()) return false;
         if (s.back() == '*' && (word_char(s[0]) || s.size() == 1)) return true;
@@ -1289,8 +1310,8 @@ public:
                 bool to_text = steps[i].to_text || e.to_text;
                 const Node& m = graph_.nodes()[e.to];
                 dead = dead || m.dead;
-                if (n.loops && m.group == n.group && (no_ & bits("Q"))) {
-                    out.push_back({i, e.key, nullptr, first_of(bits("Q")), {{e.to}}});
+                if (n.loops && m.group == n.group) {
+                    if (Bits again = comes_back(n)) out.push_back({i, e.key, nullptr, first_of(again), {{e.to}}});
                 }
                 if (own(m)) {
                     go(e.to, to_text, i, e.key, {});
@@ -1316,7 +1337,7 @@ public:
         if (n.item && n.item->is_extern) {
             // A C function: what's assumed of it, and nothing else, is known.
             std::uint16_t a = n.item->assumes;
-            Bits b = covers(a, contract_) ? 0 : bits("X");
+            Bits b = assumed(a, contract_) ? 0 : bits("X");
             if (a & (ct_copies | ct_copies_on_device | ct_reads_back | ct_transfers)) {
                 if (contract_ == ct_no_hidden_copies) b = 0;
                 if (a & ct_copies) b |= bits("c");
@@ -1335,6 +1356,13 @@ public:
     }
 
 private:
+    // What this contract refuses of a function that comes back to itself. One that looks at an atomic
+    // may be trying again until it works, as a loop would.
+    Bits comes_back(const Node& n) const {
+        if (no_ & bits("Q")) return bits("Q");
+        return n.tries ? no_ & bits("A") : 0;
+    }
+
     const Graph& graph_;
     const Names& names_;
     std::uint16_t contract_;
@@ -1364,7 +1392,7 @@ private:
             dead = dead || n.dead;
             Bits d = does(n, to_text);
             // Glue that comes back to itself goes as deep as the value does.
-            if (n.loops && (no_ & bits("Q"))) d |= bits("Q");
+            if (n.loops) d |= comes_back(n);
             auto add = [&](Bits does, const Fact* fact) {
                 for (int k = 0; k < kLetters; k++) {
                     if ((does & (Bits{1} << k)) && !b.ways.count(k)) b.ways[k] = {way(i), fact};
@@ -1474,7 +1502,8 @@ void check_contracts(const Program& program, const Sources& sources, const Names
                     return "this";
                 };
                 // Functions that call each other are told of once.
-                if (w.letter == 'Q' && first && Check::own(*first) && !rounds.insert({n.group, bit}).second) continue;
+                bool round = (w.letter == 'Q' || w.letter == 'A') && first && Check::own(*first);
+                if (round && !rounds.insert({n.group, bit}).second) continue;
                 std::unordered_set<std::uint64_t> places;
                 for (const Lowered::Spot& s : f.fact ? std::vector<Lowered::Spot>{{}} : spots) {
                     if (w.letter == 'c' && f.step == 0 && !f.fact && says_copy(s)) continue;
@@ -1492,9 +1521,10 @@ void check_contracts(const Program& program, const Sources& sources, const Names
                         what = "this calls a function value, so what it does isn't known";
                     } else if (w.letter == 'X' && last && starts(last->name, "a function of a `dyn`")) {
                         what = "a program that opens this library can pass any `dyn`, so what this calls isn't known";
-                    } else if (w.letter == 'Q' && first && Check::own(*first)) {
+                    } else if (round) {
                         what = first->item == n.item ? graph.quoted(n.item) + " calls itself here"
                                                      : graph.quoted(first->item) + " can come back to " + graph.quoted(n.item);
+                        if (w.letter == 'A') what += ", which tries again until it works, with no bound on how often";
                     } else if (f.fact) {
                         what = f.fact->what;
                     } else {
@@ -1608,7 +1638,7 @@ std::string list_contracts(const Program& program, const Sources& sources, const
                 const Node& n = graph.nodes()[at];
                 Bits d = n.does;
                 if (to_text && (starts(n.name, "cx_print_") || starts(n.name, "cx_format_"))) d &= ~bits("tw");
-                if (n.loops) d |= bits("Q");
+                if (n.loops) d |= bits(n.tries ? "QA" : "Q");
                 for (const Fact& x : n.facts) d |= x.does;
                 if (n.item && n.item->is_extern) {
                     auto& list = n.item->assumes ? assumed : unknown;
