@@ -59,7 +59,7 @@ struct IncrementalEmit {
     std::unordered_map<std::string, std::vector<std::string>> out_group_members;  // "__grp_<g>" -> member prefixes
     std::unordered_map<std::string, std::string> out_embed_consts; // embed CFile name -> const c_name
     std::vector<std::string> out_external_fns;  // what this run adds to `external_fns`
-    // A function this run calls that a cached object defines as `static`, so only a full build can
+    // A function this run calls that cached objects omitted or kept `static`, so only a full build can
     // link it. `emit_c` returns no files then.
     std::string out_needs_full;
 };
