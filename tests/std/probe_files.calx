@@ -32,7 +32,7 @@ const UNCOUNTED: [str; 12] = [
     // Memory, text and numbers.
     #"
     atoi clearerr feof htonl memchr memcmp memcpy memmove memset ntohs qsort snprintf sscanf strchr strcmp strcpy strcspn
-    strerror strlen strncmp strpbrk strrchr strstr strtoul strtoull swprintf wcschr wcscmp wcscpy wcslen wcsncmp wcsrchr
+    strerror strlen strncmp strpbrk strrchr strspn strstr strtoul strtoull swprintf wcschr wcscmp wcscpy wcslen wcsncmp wcsrchr
     _fileno _wcsicmp CompareStringOrdinal FormatMessageW LocalFree MultiByteToWideChar SecureZeroMemory
     WideCharToMultiByte freeaddrinfo freeifaddrs dispatch_data_apply dispatch_data_create CFArrayAppendValue
     CFArrayCreateMutable CFDataCreate CFDataGetBytePtr CFDataGetLength CFRelease
@@ -76,8 +76,9 @@ const UNCOUNTED: [str; 12] = [
     // Letting a lock go, and waking a thread.
     #"
     funlockfile pthread_cond_broadcast pthread_cond_signal pthread_kill pthread_mutex_unlock os_sync_wake_by_address_all
-    dispatch_after dispatch_semaphore_signal PostQueuedCompletionStatus ReleaseMutex ReleaseSRWLockExclusive
-    ReleaseSRWLockShared ResetEvent SetEvent WakeAllConditionVariable WakeByAddressAll WakeConditionVariable
+    os_sync_wake_by_address_any dispatch_after dispatch_semaphore_signal PostQueuedCompletionStatus ReleaseMutex
+    ReleaseSRWLockExclusive ReleaseSRWLockShared ResetEvent SetEvent WakeAllConditionVariable WakeByAddressAll
+    WakeByAddressSingle WakeConditionVariable
     "#,
     // What a program is started with, and who may use what, put together in memory before the call that counts.
     #"

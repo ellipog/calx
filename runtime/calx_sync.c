@@ -392,8 +392,25 @@ static void retire_stop_event(void) {
     }
 }
 
+#ifndef _WIN32
+/* The process the sleepers are in, or 0 before the first. */
+static pid_t sleepers_pid;
+/* With own held. In a process a host forked, the threads that slept aren't there to look or to leave, and
+ * the stop event is one the two processes share, so setting it here would wake the first one's. */
+static void sleepers_here(void) {
+    pid_t me = getpid();
+    if (sleepers_pid == me) return;
+    sleepers = 0;
+    retire_stop_event();
+    sleepers_pid = me;
+}
+#else
+#define sleepers_here() ((void)0)
+#endif
+
 static void wake_sleepers(void) {
     own_take();
+    sleepers_here();
     if (stop_event_made) object_set(&stop_event);
     for (sleeper* s = sleepers; s; s = s->next) {
         cx_u32 looks = __atomic_load_n(&s->looks, __ATOMIC_SEQ_CST);
@@ -414,6 +431,7 @@ static void sleeper_join(sleeper* s, cx_u32* word) {
     s->leaving = 0;
     s->prev = 0;
     own_take();
+    sleepers_here();
     if (!word && !stop_event_made) {
         stop_event.kind = MANUAL;
         if (!object_new(&stop_event)) {
@@ -1017,6 +1035,17 @@ void cx_sync_order_given(cx_u64 node) {
 #ifdef CX_DEBUG
 extern void (*cx_global_order)(const void* cell, const char* name, const char* at, int step);
 
+/* Takes out of a type's name in C the `_` and 16 digits that tell it from another of the same name. */
+static void plain_name(char* s) {
+    char* to = s;
+    while (*s) {
+        size_t n = *s == '_' ? strspn(s + 1, "0123456789abcdef") : 0;
+        if (n == 16) s += 17;
+        else *to++ = *s++;
+    }
+    *to = 0;
+}
+
 static void global_order(const void* cell, const char* name, const char* at, int step) {
     own_take();
     cx_u64 id = 0;
@@ -1030,6 +1059,7 @@ static void global_order(const void* cell, const char* name, const char* at, int
         char text[256];
         if (!strncmp(name, prefix, sizeof prefix - 1)) snprintf(text, sizeof text, "Global<%s>", name + sizeof prefix - 1);
         else snprintf(text, sizeof text, "%s", name);
+        plain_name(text);
         id = cx_sync_order_node((const cx_u8*)text, strlen(text), 0);
         own_take();
         for (cx_usize i = 0; i < nodes_len; i++) {

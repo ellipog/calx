@@ -838,7 +838,9 @@ int main(int argc, char** argv) {
         if (!pool || !pool_close) return 5;
         pool();
 #ifndef _WIN32
-        /* None of the library's threads is in the child, which stops it, and starts it with new ones. */
+        /* None of the library's threads is in the child, neither its loops' nor those asleep, which stops it,
+         * and starts it with new ones. */
+        sleeper();
         pid_t child = fork();
         if (child == 0) {
             alarm(60);
@@ -852,6 +854,9 @@ int main(int argc, char** argv) {
 #endif
         pool_close();
         int ok = sum(2000) == want, status = down(), left = threads();
+#ifdef __APPLE__
+        nap(200);
+#endif
         printf("forked: child %d, sum good %d, status %d, threads %d, gone %d\n", code, ok, status, left, unloaded(path));
     } else if (!strcmp(part, "busy")) {
         init();

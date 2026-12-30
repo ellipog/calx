@@ -227,6 +227,7 @@ constexpr Row kMethods[] = {
     {kPointer, "to_fn<F>() -> F", "The same address as a C function."},
     {kPointer, "atomic_load_relaxed() -> T", "An atomic load, relaxed."},
     {kPointer, "atomic_load_acquire() -> T", "An atomic load, acquire."},
+    {kPointer, "atomic_load_seq_cst() -> T", "An atomic load, sequentially consistent."},
     {kMutPointer, "write(v: T)", "Stores `v` where it points."},
     {kMutPointer, "write_at(i: usize, v: T)", "Stores `v` in the `i`-th element from it."},
     {kMutPointer, "copy_from(src: *const T, n: usize)", "Copies `n` elements that don't overlap, as C's `memcpy`."},
@@ -235,9 +236,16 @@ constexpr Row kMethods[] = {
     {kMutPointer, "to_box() -> Box<T>", "Takes back the box `into_ptr` gave."},
     {kMutPointer, "atomic_store_relaxed(v: T)", "An atomic store, relaxed."},
     {kMutPointer, "atomic_store_release(v: T)", "An atomic store, release."},
+    {kMutPointer, "atomic_store_seq_cst(v: T)", "An atomic store, sequentially consistent."},
+    {kMutPointer, "atomic_exchange_acq_rel(v: T) -> T", "Stores `v`, acquire and release, and gives the value before."},
     {kMutPointer, "atomic_cas_acq_rel(expected: T, desired: T) -> bool", "Compare and swap, and whether it swapped."},
+    {kMutPointer, "atomic_cas_seen_acq_rel(expected: T, desired: T) -> T", "Compare and swap, and the value it found."},
     {kMutPointer, "atomic_fetch_add_relaxed(v: T) -> T", "Adds `v`, relaxed, and gives the value before."},
     {kMutPointer, "atomic_fetch_add_acq_rel(v: T) -> T", "Adds `v`, acquire and release, and gives the value before."},
+    {kMutPointer, "atomic_fetch_sub_relaxed(v: T) -> T", "Takes `v` away, relaxed, and gives the value before."},
+    {kMutPointer, "atomic_fetch_sub_acq_rel(v: T) -> T", "Takes `v` away, acquire and release, and gives the value before."},
+    {kMutPointer, "atomic_fetch_or_acq_rel(v: T) -> T", "Bitwise OR with `v`, acquire and release, and gives the value before."},
+    {kMutPointer, "atomic_fetch_and_acq_rel(v: T) -> T", "Bitwise AND with `v`, acquire and release, and gives the value before."},
 };
 
 constexpr Row kStatics[] = {
