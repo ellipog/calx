@@ -2154,6 +2154,12 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "calx: `calx analyze` takes a program, not a library; give it one that calls the library's functions\n");
             return 2;
         }
+        const char* unused = !opt.output.empty() ? "-o" : opt.verbose ? "--verbose" : opt.timings ? "--timings" : !opt.libraries.empty() ? "-l"
+                             : !opt.library_folders.empty() ? "-L" : nullptr;
+        if (unused) {
+            std::fprintf(stderr, "calx: `calx analyze` builds no program; leave out %s\n", unused);
+            return 2;
+        }
     }
     if (opt.library && opt.command == "run") {
         std::fprintf(stderr, "calx: a library doesn't run by itself; build it with `calx build --lib`, and open it from a program\n");
@@ -2214,9 +2220,9 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "calx: --trust-package is for `--sealed` builds; every package is trusted without it\n");
         return 2;
     }
-    if (opt.sealing.on && !only_builds && opt.command != "expand") {
+    if (opt.sealing.on && !only_builds && opt.command != "expand" && opt.command != "analyze") {
         std::fprintf(stderr, "calx: --sealed is about what a build does, and `calx %s` runs the program too; use it with `build`, `check`, "
-                             "`emit-c`, `effects` or `expand`\n", opt.command.c_str());
+                             "`emit-c`, `effects`, `analyze` or `expand`\n", opt.command.c_str());
         return 2;
     }
     if (opt.allow_unsafe && !opt.plugin) {
@@ -2632,6 +2638,7 @@ int main(int argc, char** argv) {
         ao.all = opt.all;
         if (front->loader) {
             const std::vector<Package>& packages = front->loader->packages().packages;
+            if (!packages.empty()) ao.own = packages[0].dir;
             for (std::size_t i = 1; i < packages.size(); i++) ao.others.push_back(packages[i].dir);
         }
         return analyze(program, sources, names, files, tc, ao);

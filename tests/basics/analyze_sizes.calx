@@ -85,10 +85,18 @@ const TYPES: str = #"
         lanes: f32x4
         n: i64
     }
+
+    @repr(c_union)
+    pub struct Either {
+        a: [u8; 9]
+        b: [i64; 4]
+        c: [i32; 7]
+    }
 "#
 
 // Each with a value of it.
-const VALUES: [(str, str); 16] = [
+const VALUES: [(str, str); 17] = [
+    ("Either", "Either \{ b: [1; 4] \}"),
     ("Pairs", "Pairs \{ a: 1, b: 2, c: 3, d: 4, e: 5, f: 6, g: 7, h: 8 \}"),
     ("AsWritten", "AsWritten \{ a: 1, b: 2, c: 3, d: 4 \}"),
     ("Mixed", "Mixed \{ flag: true, letter: 'a', rune: 'b', count: 1, ratio: 0.5, pair: (1, 2.0, 3), some: none \}"),
@@ -138,7 +146,7 @@ fn main() {
         assert(said == some(i64.parse(real[i])! * 64), "{VALUES[i].0} takes {real[i]} bytes, and analyze says {said} for 64")
     }
     println("{VALUES.len()} kinds of value")
-    // out: 16 kinds of value
+    // out: 17 kinds of value
     println("{bytes(report, "eight")} {bytes(report, "seven")} {bytes(report, "pairs")}")
     // out: some(64) none none
     assert(bytes(report, "held") == some(64))

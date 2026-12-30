@@ -133,6 +133,8 @@ struct Lowered {
 };
 Lowered lower(const Program& program, const Sources& sources, const Names& names, const EmitOptions& options,
               const std::vector<Item*>& roots);
+// Whether the parts a call such as `s.split(",")` gives are views of the text rather than copies.
+bool parts_are_views(const Expr* e);
 
 // CLX-334, CLX-390, CLX-620: the C header of a static library, C-ABI shared library, or plugin
 // named `name`, declaring `calx_init`, `calx_shutdown`, panic hooks, (for plugins)

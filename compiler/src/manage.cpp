@@ -8,6 +8,7 @@
 #include <string>
 #include <vector>
 
+#include "analyze.h"
 #include "target.h"
 #include "term.h"
 #include "toolchain.h"
@@ -279,6 +280,7 @@ int run_clean(const std::vector<std::string>& args) {
         std::uintmax_t budget = static_cast<std::uintmax_t>(megabytes) << 20;
         Trimmed objects = trim_cache((dir / "obj").string(), static_cast<std::size_t>(-1), budget);
         Trimmed programs = trim_cache((dir / "bin").string(), static_cast<std::size_t>(-1), budget);
+        trim_analyses(dir.string());
         std::printf("Removed %s of builds from %s. %s of compiled files and %s of programs are left.\n",
                     human(objects.freed + programs.freed).c_str(), dir.string().c_str(), human(objects.left).c_str(),
                     human(programs.left).c_str());

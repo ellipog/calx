@@ -2802,6 +2802,10 @@ std::vector<std::string> object_command(const Toolchain& tc, const std::string& 
     cmd.push_back("-O3");
     std::string march = cpu.empty() ? std::string(release_cpu_flag(tc.target)) : cpu;
     if (!march.empty()) cmd.push_back(march);
+    if (env("CALX_PROFILE") == "1") {
+        cmd.push_back("-fno-omit-frame-pointer");
+        cmd.push_back("-mno-omit-leaf-frame-pointer");
+    }
     cmd.push_back("-I" + (fs::path(tc.home) / "runtime").string());
     cmd.push_back(c);
     cmd.push_back("-o");

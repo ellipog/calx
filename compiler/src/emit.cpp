@@ -112,6 +112,8 @@ public:
     Emitter(const Program& prog, const Sources& sources, const Names& names, const EmitOptions& opt)
         : Emitter(prog, sources, names, opt, std::make_unique<SharedEmit>()) {}
 
+    static bool gives_views(const Expr* e) { return views_parts(e); }  // for analyze.cpp
+
     // Each module becomes one C file (or deterministic hash-bucketed shards when large), with
     // shared generic instances emitted once in shared units and exact per-file glue, so every
     // file's text says everything it depends on and its hash is a complete cache key (D64, D75).
@@ -14044,6 +14046,8 @@ const std::vector<Reach::Table>& Reach::tables() {
     }
     return *tables_;
 }
+
+bool parts_are_views(const Expr* e) { return Emitter::gives_views(e); }
 
 Lowered lower(const Program& program, const Sources& sources, const Names& names, const EmitOptions& options,
               const std::vector<Item*>& roots) {

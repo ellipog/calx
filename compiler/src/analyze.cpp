@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -53,9 +54,18 @@ constexpr std::uint64_t kBigCopy = 64;
 // How many elements a `parallel for` over constants needs before nothing's said of it.
 constexpr std::uint64_t kSmallParallel = 256;
 
+// A path on Linux can have bytes that aren't UTF-8, which JSON has no way to write.
 std::string json_text(std::string_view s) {
     std::string out = "\"";
-    for (char ch : s) {
+    std::size_t bad = utf8_error(s);
+    for (std::size_t i = 0; i < s.size(); i++) {
+        if (i == bad) {
+            out += "\xEF\xBF\xBD";
+            std::size_t next = utf8_error(s.substr(i + 1));
+            bad = next == std::string_view::npos ? next : i + 1 + next;
+            continue;
+        }
+        char ch = s[i];
         unsigned char c = static_cast<unsigned char>(ch);
         if (c == '"' || c == '\\') {
             out += '\\';
@@ -83,7 +93,9 @@ constexpr std::string_view kNotWorthALine[] = {"cx_print_*", "cx_format_*", "cx_
 // The table has what's about signals and the terminal as one, and these only look at a few numbers.
 constexpr std::string_view kTakesNone[] = {"cx_signal_take", "cx_signal_pending", "cx_term_size", "cx_term_cooked"};
 // What these note, for the order of locks, is a debug build's alone.
-constexpr std::string_view kDebugOnly[] = {"std_sync__Lock__take", "std_sync__Lock__take_brief", "std_sync__Lock__try_take"};
+constexpr std::string_view kDebugOnly[] = {"std_sync__Lock__take", "std_sync__Lock__take_brief", "std_sync__Lock__try_take",
+                                           "std_sync__Lock__wait_for", "std_sync__before", "std_sync__held"};
+bool is_debug_only(std::string_view f) { return std::find(std::begin(kDebugOnly), std::end(kDebugOnly), f) != std::end(kDebugOnly); }
 
 // A C function's name without the module a declaration of it is in: `std_fs__cx_fs_open` is
 // `cx_fs_open`.
@@ -203,8 +215,18 @@ struct Record {
     std::uint32_t line = 0;
 };
 
+void add_utf8(std::string& out, std::uint32_t c) {
+    if (c < 0x80) {
+        out += static_cast<char>(c);
+        return;
+    }
+    int more = c < 0x800 ? 1 : c < 0x10000 ? 2 : 3;
+    out += static_cast<char>((more == 1 ? 0xC0 : more == 2 ? 0xE0 : 0xF0) | (c >> (6 * more)));
+    while (more-- > 0) out += static_cast<char>(0x80 | ((c >> (6 * more)) & 0x3F));
+}
+
 // A YAML value as clang writes it on one line: bare, in single quotes, where `''` is a quote, or, for
-// one with letters past ASCII, in double quotes, where a backslash is before what it stands for.
+// one with letters past ASCII, in double quotes, with YAML's escapes for what can't be seen.
 std::string yaml_value(std::string_view v) {
     while (!v.empty() && v.front() == ' ') v.remove_prefix(1);
     while (!v.empty() && (v.back() == ' ' || v.back() == '\r')) v.remove_suffix(1);
@@ -213,7 +235,21 @@ std::string yaml_value(std::string_view v) {
     v = v.substr(1, v.size() - 2);
     std::string out;
     for (std::size_t i = 0; i < v.size(); i++) {
-        if (quote == '"' && v[i] == '\\' && i + 1 < v.size()) i++;
+        if (quote == '"' && v[i] == '\\' && i + 1 < v.size()) {
+            char c = v[++i];
+            std::size_t digits = c == 'x' ? 2 : c == 'u' ? 4 : c == 'U' ? 8 : 0;
+            if (digits) {
+                add_utf8(out, static_cast<std::uint32_t>(std::strtoul(std::string(v.substr(i + 1, digits)).c_str(), nullptr, 16)));
+                i += digits;
+                continue;
+            }
+            constexpr std::string_view kLetters = "0abtnvfre_NLP";
+            constexpr std::uint32_t kStandFor[] = {0, 7, 8, 9, 10, 11, 12, 13, 27, 0xA0, 0x85, 0x2028, 0x2029};
+            std::size_t k = kLetters.find(c);
+            if (k == std::string_view::npos) out += c;
+            else add_utf8(out, kStandFor[k]);
+            continue;
+        }
         out += v[i];
         if (quote == '\'' && v[i] == '\'' && i + 1 < v.size() && v[i + 1] == '\'') i++;
     }
@@ -334,7 +370,16 @@ Layout layout_of(const Type* t) {
         case TypeKind::struct_: {
             std::vector<const Type*> types;
             for (const FieldDecl& f : t->item->fields) types.push_back(f.resolved);
-            return one_by_one(types, t->item->repr_c);
+            if (!t->item->c_union) return one_by_one(types, t->item->repr_c);
+            Layout all;
+            for (const Type* x : types) {
+                Layout l = layout_of(x);
+                all.size = std::max(all.size, l.size);
+                all.align = std::max(all.align, l.align);
+                all.rank = std::max(all.rank, l.rank);
+            }
+            all.size = (all.size + all.align - 1) / all.align * all.align;
+            return all;
         }
         case TypeKind::enum_: {
             Layout tag = layout_of(t->repr);
@@ -369,6 +414,8 @@ public:
 
     int run() {
         for (std::uint32_t id = 1; id <= sources_.count(); id++) paths_.emplace(as_emitted(sources_.file(id).path), id);
+        own_ = folder(opt_.own);
+        for (const std::string& dir : opt_.others) others_.push_back(folder(dir));
         for (const Item* f : prog_.fns) {
             if (!f->c_name.empty()) items_.emplace(f->c_name, f);
         }
@@ -397,19 +444,30 @@ private:
     static std::string as_emitted(const std::string& path) {
         std::error_code ec;
         fs::path p = fs::absolute(path, ec);
-        return (ec ? fs::path(path) : p).generic_string();
+        std::string s = (ec ? fs::path(path) : p).generic_string();
+        for (char& c : s) {
+            if (static_cast<unsigned char>(c) < 0x20) c = '_';
+        }
+        return s;
     }
 
     bool is_own(const Module* m) const {
         if (!m || m->builtin || m->file == 0) return false;
         if (opt_.all) return true;
         if (!m->name.parts.empty() && names_.text(m->name.parts[0]) == "std") return false;
-        std::string path = as_emitted(sources_.file(m->file).path);
-        for (const std::string& dir : opt_.others) {
-            std::string d = as_emitted(dir);
-            if (path.size() > d.size() && starts(path, d) && (path[d.size()] == '/' || d.back() == '/')) return false;
-        }
-        return true;
+        // A package can be in the folder of another, as an example is that uses the package it's in, so
+        // it's of the one whose folder is the closest around it.
+        std::string path = fs::path(as_emitted(sources_.file(m->file).path)).lexically_normal().generic_string();
+        std::size_t own = !own_.empty() && starts(path, own_) ? own_.size() : 0;
+        return std::none_of(others_.begin(), others_.end(), [&](const std::string& d) { return d.size() > own && starts(path, d); });
+    }
+
+    // A folder's whole path, with a `/` at its end.
+    static std::string folder(const std::string& dir) {
+        if (dir.empty()) return "";
+        std::string d = fs::path(as_emitted(dir)).lexically_normal().generic_string();
+        if (d.back() != '/') d += '/';
+        return d;
     }
 
     // Whether a function is of the code the report is about: the program's own, without what its
@@ -462,7 +520,7 @@ private:
             while (sources_.file(at.file).generated_at.file != 0) at = sources_.file(at.file).generated_at;
         }
         // The instances of a generic function are at the same places.
-        std::string key = std::to_string(at.file) + ":" + std::to_string(at.begin) + ":" + kind + ":" + message;
+        std::string key = std::to_string(at.file) + ":" + std::to_string(at.begin) + ":" + std::to_string(at.end) + ":" + kind + ":" + message;
         if (!seen_.insert(std::move(key)).second) return;
         found_.push_back({at, kind, basis, std::move(fn), std::move(message), std::move(values)});
     }
@@ -581,14 +639,30 @@ private:
             bool taken = params ? i < params->size() && (*params)[i].mode == ParamMode::own : e->call != CallKind::builtin;
             if (x && taken) look_at_copy(x, w);
         }
-        if ((e->bmethod == BMethod::ptr_atomic_fetch_add_relaxed || e->bmethod == BMethod::ptr_atomic_fetch_add_acq_rel) && !w.in.empty()) {
+        // One whose result is used, such as a ticket's number, can't wait until after the loop.
+        if (counts(e->bmethod) && !w.in.empty() && unused_.count(e)) {
             add(e->span, "synchronization", "guess", fn_name(w.fn),
-                "adds to a number other threads share on each pass of a loop; add up a number of its own, and add that once after the loop",
+                "changes a number other threads share on each pass of a loop; work it out in a variable of its own, and change the shared one "
+                "once after the loop",
                 {{"loops", std::to_string(w.in.size())}});
         }
     }
 
+    static bool counts(BMethod m) {
+        switch (m) {
+            case BMethod::ptr_atomic_fetch_add_relaxed: case BMethod::ptr_atomic_fetch_add_acq_rel:
+            case BMethod::ptr_atomic_fetch_sub_relaxed: case BMethod::ptr_atomic_fetch_sub_acq_rel:
+            case BMethod::ptr_atomic_fetch_or_acq_rel: case BMethod::ptr_atomic_fetch_and_acq_rel: return true;
+            default: return false;
+        }
+    }
+
     void look_at(Stmt* s, const Walk& w) {
+        if (s->kind == StmtKind::assign && s->target->kind == ExprKind::name && !s->target->local) {  // `_ = e`
+            const Expr* value = s->value;
+            while (value && (value->kind == ExprKind::block || value->kind == ExprKind::unsafe_block)) value = value->block->tail;
+            if (value) unused_.insert(value);
+        }
         if (s->local && s->local->stack_parts) on_stack_.insert(s->local->stack_parts);
         if (s->value && s->kind != StmtKind::expr && s->kind != StmtKind::for_) look_at_copy(s->value, w);
         if (s->is_parallel && s->value && s->value->kind == ExprKind::range && s->value->lhs && s->value->rhs &&
@@ -796,7 +870,8 @@ private:
         };
         for (const Item* f : prog_.fns) visit(f);
         // In particular, a recursive call may swap two arguments and return early. Until
-        // we have its summary the other branch alone can look like a fixed lock order.
+        // we have its summary the other branch alone can look like a fixed lock order. A third time
+        // would swap them back, which such a function never does.
         if (round) {
             for (const Item* f : order) lock_fn(f, false);
         }
@@ -945,6 +1020,7 @@ private:
             }
             const Local* l = s->local ? s->local : bound(s->pattern);
             if (s->local && !s->is_var) first_[s->local] = s->value;
+            if (value && value->lock.global && l) from_[l] = value->lock;
             keep(value, l);
             return;
         }
@@ -976,6 +1052,27 @@ private:
         if (s->kind == StmtKind::fail) {
             if (in_closure_) lock_out();
             now_.dead = true;
+        }
+    }
+
+    // Lets go of the locks that weren't taken where `cond` is `is`: those whose `Held?` it says is `none`.
+    void lock_none(const Expr* cond, bool is) {
+        if (cond->kind == ExprKind::unary && cond->op == Op::log_not) return lock_none(cond->lhs, !is);
+        if (cond->kind != ExprKind::binary) return;
+        if (cond->op == (is ? Op::log_and : Op::log_or)) {
+            lock_none(cond->lhs, is);
+            lock_none(cond->rhs, is);
+            return;
+        }
+        if (cond->op != (is ? Op::eq : Op::ne)) return;
+        const Expr* e = cond->rhs->kind == ExprKind::none_lit ? cond->lhs : cond->lhs->kind == ExprKind::none_lit ? cond->rhs : nullptr;
+        while (e && e->kind == ExprKind::unsafe_block && e->block->stmts.empty()) e = e->block->tail;
+        if (!e) return;
+        if (e->kind == ExprKind::name && e->local) {
+            lock_drop(e->local);
+            if (auto it = from_.find(e->local); it != from_.end()) let_go(it->second);
+        } else if (e->kind == ExprKind::call && e->item && what_of(e->item) == Does::take_global) {
+            let_go(global(e->item));
         }
     }
 
@@ -1011,6 +1108,7 @@ private:
                 At other = now_;
                 std::size_t ways = ways_.size();
                 ways_.push_back({e, 0});
+                if (!e->parts->let_pattern) lock_none(e->cond, true);
                 if (e->parts->let_pattern) {
                     depth_++;
                     keep(given, bound(e->parts->let_pattern));
@@ -1024,6 +1122,7 @@ private:
                 std::swap(now_, other);
                 ways_.resize(ways);
                 ways_.push_back({e, 1});
+                if (!e->parts->let_pattern) lock_none(e->cond, false);
                 if (given) let_go(given->lock);
                 if (e->parts->else_) lock_expr(e->parts->else_);
                 ways_.resize(ways);
@@ -1069,6 +1168,7 @@ private:
                 if (e->op == Op::coalesce || e->op == Op::log_and || e->op == Op::log_or) {
                     At before = now_;
                     if (value) let_go(value->lock);
+                    if (e->op != Op::coalesce) lock_none(e->lhs, e->op == Op::log_and);
                     lock_expr(e->rhs);
                     now_ = e->op == Op::coalesce ? before : meet(before, now_);
                 } else {
@@ -1112,6 +1212,13 @@ private:
         const Item* f = e->item;
         Does does = f && (e->call == CallKind::fn || e->call == CallKind::method) ? what_of(f) : Does::nothing;
         if (e->call == CallKind::some && e->args.size() == 1) return lock_expr(e->args[0].value);
+        if (e->call == CallKind::context) {
+            std::optional<Holding> value = lock_expr(e->callee->lhs, success);
+            lock_maybe([&] {  // the text is only worked out for an error
+                for (const Arg& a : e->args) lock_expr(a.value);
+            });
+            return value;
+        }
         std::vector<std::pair<const Expr*, Holding>> moved;
         auto argument = [&](const Expr* x) {
             if (auto h = lock_expr(x); h && !h->lock.global) moved.emplace_back(x, *h);
@@ -1457,7 +1564,7 @@ private:
         Lowered c = lower(prog_, sources_, names_, EmitOptions{}, roots);
         find_allocators(c);
         for (const Lowered::Fn& f : c.fns) {
-            if (is_ours(f.item)) read_fn(f);
+            if (is_ours(f.item) && !is_debug_only(f.item->c_name)) read_fn(f);
         }
     }
 
@@ -1467,7 +1574,7 @@ private:
         std::unordered_map<std::string, std::vector<std::string>> callers;
         std::vector<std::string> work;
         auto take = [&](const std::string& f) {
-            if (std::find(std::begin(kDebugOnly), std::end(kDebugOnly), f) != std::end(kDebugOnly)) return;
+            if (is_debug_only(f)) return;
             if (may_.insert(f).second) work.push_back(f);
         };
         for (const Item* f : c.c_fns) {
@@ -1530,6 +1637,8 @@ private:
             bool whole = name == "(copy)" || name == "(copy64)";
             if (!whole && !allocates(name) && !may_.count(name)) continue;
             for (const Lowered::Spot& s : spots) {
+                // The list is on the stack, and has only views of the text.
+                if (name == "cx_text_split_into" && s.expr && parts_are_views(s.expr)) continue;
                 if (whole) {
                     Span at = s.expr ? s.expr->span : s.local ? s.local->span : s.stmt ? s.stmt->span : Span{};
                     auto it = around_.find(s.expr);
@@ -1663,7 +1772,8 @@ private:
     // is kept as it stands, beside its inlined copies, or one that's only called with constants
     // would leave nothing of its loops to look at.
     bool ask_clang(std::string& why) {
-        fs::path dir = fs::path(tc_.cache) / ("analyze" + unique_stamp());
+        trim_analyses(tc_.cache);
+        fs::path dir = fs::path(tc_.cache) / "analyze" / unique_stamp();
         std::error_code ec;
         fs::create_directories(dir, ec);
         struct Remove {
@@ -1711,13 +1821,29 @@ private:
             std::string text;
             if (read_file(base + ".yaml", text)) {
                 for (Record& r : read_records(text)) {
-                    auto it = paths_.find(r.file);
-                    if (it != paths_.end()) records_[it->second].push_back(std::move(r));
+                    if (std::uint32_t file = file_of(r.file)) records_[file].push_back(std::move(r));
                 }
             }
             if (read_file(base + ".su", text)) read_stack(text);
         }
         return true;
+    }
+
+    // The source file a record is of, or 0. clang ends a path at the first byte that isn't UTF-8, with
+    // U+FFFD there, so such a path is known by what comes before it, where only one file has that.
+    std::uint32_t file_of(const std::string& path) const {
+        auto it = paths_.find(path);
+        if (it != paths_.end()) return it->second;
+        constexpr std::string_view kBad = "\xEF\xBF\xBD";
+        if (path.size() < kBad.size() || std::string_view(path).substr(path.size() - kBad.size()) != kBad) return 0;
+        std::string_view begins = std::string_view(path).substr(0, path.size() - kBad.size());
+        std::uint32_t found = 0;
+        for (const auto& [p, id] : paths_) {
+            if (!starts(p, begins) || utf8_error(p) != begins.size()) continue;
+            if (found) return 0;
+            found = id;
+        }
+        return found;
     }
 
     // Each line is a function's place and name, how many bytes its frame takes, and whether that's
@@ -1865,6 +1991,9 @@ private:
     const AnalyzeOptions& opt_;
 
     std::unordered_map<std::string, std::uint32_t> paths_;          // each source file, as `#line` has it
+    std::string own_;                                               // the program's own package's folder
+    std::vector<std::string> others_;                               // and those of the packages it uses
+    std::unordered_set<const Expr*> unused_;                        // what `_ = e` works out
     std::unordered_map<std::string_view, const Item*> items_;       // each function, by its name in C
     std::unordered_map<const Expr*, Around> around_;                // each expression of the functions the report is about
     std::unordered_set<const Expr*> on_stack_;                      // list literals whose elements are on the stack
@@ -1884,6 +2013,7 @@ private:
     std::unordered_map<const Item*, Locking> locking_;              // what each function does with locks
     Orders globals_, fields_;                           // of the `Global`s, and of the fields of each type
     std::unordered_map<const Local*, const Expr*> first_;           // what a `let` gives its variable
+    std::unordered_map<const Local*, Lock> from_;                   // the `Global` a variable's value was taken from
     std::set<std::set<std::string>> cycles_;                        // told of, by their places
     std::set<std::set<std::pair<const Type*, std::uint32_t>>> cycles_by_field_;  // and by the fields its locks are
     // For the function whose locks are being looked at.
@@ -1902,6 +2032,17 @@ private:
 };
 
 }  // namespace
+
+void trim_analyses(const std::string& cache) {
+    std::error_code ec;
+    std::vector<fs::path> old;
+    for (const fs::directory_entry& e : fs::directory_iterator(fs::path(cache) / "analyze", ec)) {
+        std::error_code err;
+        auto at = fs::last_write_time(e.path(), err);
+        if (!err && fs::file_time_type::clock::now() - at > std::chrono::hours(1)) old.push_back(e.path());
+    }
+    for (const fs::path& p : old) fs::remove_all(p, ec);
+}
 
 int analyze(const Program& program, const Sources& sources, const Names& names, const std::vector<CFile>& files, const Toolchain& tc,
             const AnalyzeOptions& options) {

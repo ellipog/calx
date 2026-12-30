@@ -17,6 +17,7 @@ struct AnalyzeOptions {
     std::string cpu;                  // clang's flag for the processor, or "" for the default
     bool json = false;
     bool all = false;                 // the standard library's and other packages' code too
+    std::string own;                  // the folder of the program's own package, or "" without a calx.toml
     std::vector<std::string> others;  // the folders of the packages the program depends on
 };
 
@@ -24,5 +25,8 @@ struct AnalyzeOptions {
 // 0 whatever it finds, and 1 if clang can't compile the C.
 int analyze(const Program& program, const Sources& sources, const Names& names, const std::vector<CFile>& files,
             const Toolchain& tc, const AnalyzeOptions& options);
+
+// Removes what runs that were stopped left in the cache.
+void trim_analyses(const std::string& cache);
 
 }  // namespace calx

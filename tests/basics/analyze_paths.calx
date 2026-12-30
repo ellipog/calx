@@ -16,6 +16,10 @@ fn findings(dir: String, program: String) -> List<Json> {
     }
 }
 
+fn told(report: List<Json>, name: str, kind: str) -> usize {
+    return report.count(|f| f.pointer("/name")!.as_str()! == name and f.pointer("/kind")!.as_str()! == kind)
+}
+
 fn cycles(dir: String, program: String, count: usize, limited: bool = false) {
     var seen: usize = 0
     var warning = false
@@ -456,6 +460,147 @@ fn main() {
         assert(kind != "allocation" or f.pointer("/name")!.as_str()! == "main", "{f}")
     }
     assert(orders == 1, "{brief}")
+
+    // A lock that a check against `none` says wasn't taken isn't held there.
+    with_locks(dir, #"
+fn returns(a: Lock, b: Lock) {
+    let h = unsafe { a.try_take() }
+    if h == none {
+        deeper(b)
+        return
+    }
+    h!.give()
+}
+
+fn turned(a: Lock, b: Lock) {
+    let h = unsafe { a.try_take() }
+    if not (h == none) {
+        h!.give()
+    } else {
+        deeper(b)
+    }
+}
+
+fn main() {
+    let a = Lock.new("a")
+    let b = Lock.new("b")
+    returns(a, b)
+    turned(a, b)
+    under(b, a)
+}
+"#, 0)
+    with_locks(dir, #"
+fn tried(a: Lock, b: Lock) {
+    let h = unsafe { a.try_take() }
+    if h != none {
+        deeper(b)
+    }
+}
+
+fn main() {
+    let a = Lock.new("a")
+    let b = Lock.new("b")
+    tried(a, b)
+    under(b, a)
+}
+"#, 1)
+    let globals = #"
+import std.memory.{Global}
+
+struct A {
+    n: i32
+}
+
+struct B {
+    n: i32
+}
+
+fn first() {
+    unsafe {
+        let a = Global<A>.take()
+        if a WHICH none {
+            if let b = Global<B>.take() {
+                Global<B>.put(b)
+            }
+        }
+        if a != none {
+            Global<A>.put(a!)
+        }
+    }
+}
+
+fn second() {
+    unsafe {
+        let b = Global<B>.take()!
+        let a = Global<A>.take()!
+        Global<A>.put(a)
+        Global<B>.put(b)
+    }
+}
+
+fn main() {
+    first()
+    second()
+}
+"#
+    cycles(dir, globals.replace("WHICH", "=="), 0)
+    cycles(dir, globals.replace("WHICH", "!="), 1)
+
+    // `context` keeps the lock of the call it's on.
+    with_locks(dir, #"
+fn hold(l: Lock, fine: bool) -> Held ! str {
+    if not fine {
+        fail "no"
+    }
+    return unsafe { l.take() }
+}
+
+fn run(a: Lock, b: Lock) ! Error {
+    let h = try hold(a, true).context("a")
+    deeper(b)
+    h.give()
+    under(b, a)
+}
+
+fn main() {
+    run(Lock.new("a"), Lock.new("b"))!
+}
+"#, 1)
+
+    // A number whose old value is used can't be added up first, parts that are only looked at take no
+    // memory, and each call in a chain is told of.
+    let small = findings(dir, #"
+unsafe fn tickets(next: *u64, out: mut List<u64>) {
+    for i in 0..out.len() {
+        out[i] = unsafe { next.atomic_fetch_add_relaxed(1) }
+    }
+}
+
+unsafe fn less(total: *u64, xs: List<u64>) {
+    for x in xs {
+        _ = unsafe { total.atomic_fetch_sub_relaxed(x) }
+    }
+}
+
+fn first(line: String) -> usize {
+    let fields = line.split(",")
+    return fields[0].len() + fields[2].len()
+}
+
+fn chain(line: String) -> String {
+    return line.replace("a", "b").replace("b", "c")
+}
+
+fn main() {
+    var n: List<u64> = [9]
+    var out: List<u64> = [0; 9]
+    unsafe { tickets(n.as_mut_ptr(), mut out) }
+    unsafe { less(n.as_mut_ptr(), out) }
+    println("{first("a,b,c")} {chain("a")} {n[0]}")
+}
+"#)
+    assert(told(small, "tickets", "synchronization") == 0 and told(small, "less", "synchronization") == 1, "{small}")
+    assert(told(small, "first", "allocation") == 0 and told(small, "chain", "allocation") == 2, "{small}")
     remove_dir_all(dir)!
     println("ok")
     // out: ok

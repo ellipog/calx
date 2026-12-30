@@ -3,7 +3,7 @@
 // stack frames. What the compiler leaves out isn't listed, nor what only looks like it.
 // mode: once
 import std.env.{arch, variable}
-import std.fs.{list, make_dir, remove_dir_all, temp_dir, write_text}
+import std.fs.{list, make_dir, make_dir_all, remove_dir_all, temp_dir, write_text}
 import std.json
 import std.json.{Json}
 import std.path.{join}
@@ -345,7 +345,7 @@ fn main() {
             println("{f.place} {f.name} {f.kind} [{f.basis}] {f.message}")
         }
     }
-    // out: 17:21 tally synchronization [guess] adds to a number other threads share on each pass of a loop; add up a number of its own, and add that once after the loop
+    // out: 17:21 tally synchronization [guess] changes a number other threads share on each pass of a loop; work it out in a variable of its own, and change the shared one once after the loop
     // out: 24:16 bytes copy [static] copies the text's bytes into a list
     // out: 28:30 kept copy [static] a part of text that's kept is a copy, in memory of its own
     // out: 32:16 owned copy [static] a `str` that's kept becomes a `String`, which copies it
@@ -358,7 +358,7 @@ fn main() {
     // out: 81:9 main allocation [static] `texts.DotTable.push` may take memory
 
     // Nothing it made stays in the cache.
-    println("{list(cache)!.count(|n| n.starts_with("analyze"))}")
+    println("{list(join(cache.copy(), "analyze"))!.len()}")
     // out: 0
 
     // Nothing found is still a success; a program with an error isn't, nor one that isn't there; and
@@ -378,6 +378,42 @@ fn main() {
     // out: 2 calx: `calx analyze` takes a program, not a library; give it one that calls the library's functions
     // out: 2 calx: `calx analyze` finds its places by the C's #line directives; leave out --no-line
     // out: 2 calx: unknown option --all
+
+    // What's for a program that's built or run isn't taken, and `--sealed` is.
+    for line in ["analyze -o x none.calx", "analyze --verbose none.calx", "analyze --timings none.calx", "analyze -lm none.calx", "analyze -Lx none.calx"] {
+        let r = calx(line.split(" "), folder, cache)
+        println("{r.status.code ?? -1} {r.error_text().trim_end()}")
+    }
+    // out: 2 calx: `calx analyze` builds no program; leave out -o
+    // out: 2 calx: `calx analyze` builds no program; leave out --verbose
+    // out: 2 calx: `calx analyze` builds no program; leave out --timings
+    // out: 2 calx: `calx analyze` builds no program; leave out -l
+    // out: 2 calx: `calx analyze` builds no program; leave out -L
+    assert(calx(["analyze", "--sealed", "none.calx"], folder, cache).status.success())
+
+    // Loops are found in a file whose name has a space that clang writes as an escape.
+    let spaced = join(folder.copy(), "no\u{a0}break\u{200b}.calx")
+    write_text(spaced, "fn total(xs: List<f64>) -> f64 \{\n    var t = 0.0\n    for x in xs \{\n        t += x * t\n    \}\n    return t\n\}\n\nfn main() \{\n    println(\"\{total([1.0, 2.0])\}\")\n\}\n")!
+    let odd = findings(json.parse(calx(["analyze", "--json", spaced.copy()], folder, cache).text())!, spaced)
+    println("{odd.count(|f| f.kind == "loop")}")
+    // out: 1
+
+    // A program in the folder of a package it uses is still the one the report is about, and with
+    // `--all` the package is too.
+    let demo = join(join(folder.copy(), "shapes"), "demo")
+    make_dir_all(demo)!
+    write_text(join(join(folder.copy(), "shapes"), "calx.toml"), "[package]\nname = \"shapes\"\nversion = \"1.0.0\"\n")!
+    write_text(join(join(folder.copy(), "shapes"), "shapes.calx"), "pub fn names(n: usize) -> List<usize> \{\n    return [n; n]\n\}\n")!
+    write_text(join(demo.copy(), "calx.toml"), "[package]\nname = \"demo\"\nversion = \"1.0.0\"\n\n[dependencies]\nshapes = \{ path = \"..\" \}\n")!
+    write_text(join(demo.copy(), "demo.calx"), "import shapes\n\nfn main() \{\n    let xs: List<i32> = [1; 100]\n    println(\"\{xs.len() + shapes.names(3).len()\}\")\n\}\n")!
+    for line in ["analyze --json demo.calx", "analyze --json --all demo.calx"] {
+        let r = calx(line.split(" "), demo, cache)
+        assert(r.status.success(), r.error_text())
+        let told = items(json.parse(r.text())!, "/findings")
+        println("{told.any(|f| text(f, "/file") == "demo.calx")} {told.any(|f| text(f, "/file").ends_with("shapes.calx"))}")
+    }
+    // out: true false
+    // out: true true
     remove_dir_all(dir)!
 }
 
