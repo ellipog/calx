@@ -2707,15 +2707,29 @@ bool is_profile(const std::string& path) {
 struct ProfileFit {
     std::size_t functions = 0;  // in its C
     std::size_t changed = 0;    // that have other branches than when the profile was made
-    std::size_t missing = 0;    // that the profile has nothing of
+    bool foreign = false;       // the profile has nothing of its `main`, so it's another program's
 };
 
 // The runtime's functions, which each C file has its own copies of, aren't the program's.
 bool is_program_fn(std::string_view name) { return !name.empty() && name.substr(0, 3) != "cx_" && name != "main"; }
 
-// What clang said as it compiled a unit with a profile, without what it said of the functions, which
-// is counted in `fit`.
-std::string read_fit(const std::string& said, ProfileFit& fit) {
+// The C name of the program's `main`, which C's `main` calls, in the C file that has it, or "".
+std::string_view entry_of(std::string_view c) {
+    std::size_t at = c.find("\nint main(");
+    if (at == std::string_view::npos) return {};
+    std::size_t e = c.find("__main(", at);
+    if (e == std::string_view::npos) return {};
+    std::size_t b = e;
+    while (std::isalnum(static_cast<unsigned char>(c[b - 1])) || c[b - 1] == '_') b--;
+    return c.substr(b, e + 6 - b);
+}
+
+// What clang said as it compiled the unit `c` with a profile, without what it said of the functions,
+// which goes in `fit`. A function the profile has nothing of doesn't make it out of date: the linker
+// leaves what nothing calls out of the program that counts, so a new profile is without those too.
+// The program's `main` is always there.
+std::string read_fit(const std::string& said, std::string_view c, ProfileFit& fit) {
+    std::string_view entry = entry_of(c);
     std::string rest;
     std::size_t at = 0;
     while (at < said.size()) {
@@ -2730,7 +2744,7 @@ std::string read_fit(const std::string& said, ProfileFit& fit) {
         };
         if (l.find("[-Wbackend-plugin]") != std::string_view::npos) {
             if (is_program_fn(name_after("(hash mismatch) "))) fit.changed++;
-            else if (is_program_fn(name_after("no profile data available for function "))) fit.missing++;
+            else if (!entry.empty() && name_after("no profile data available for function ") == entry) fit.foreign = true;
         } else if (l.find(" generated.") == std::string_view::npos || l.find("warning") == std::string_view::npos) {
             rest += std::string(l) + "\n";
         }
@@ -2914,7 +2928,7 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
         if (pgo_use) {
             flags.push_back("-fprofile-use=" + pgo_env);
             // What clang says of a function whose branches changed since the profile was made, or that
-            // it has nothing of, is read rather than shown (read_fit).
+            // the profile has nothing of, is read rather than shown (read_fit).
             flags.erase(std::remove(flags.begin(), flags.end(), "-w"), flags.end());
             flags.insert(flags.end(), {"-Wno-everything", "-Wbackend-plugin", "-mllvm", "-pgo-warn-missing-function"});
         } else {
@@ -3843,23 +3857,24 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
         ProfileFit all;
         auto add = [&](const std::string& obj) {
             std::string kept;
-            unsigned long long n = 0, changed = 0, missing = 0;
-            if (!read_file(obj + ".fit", kept) || std::sscanf(kept.c_str(), "%llu %llu %llu", &n, &changed, &missing) != 3) return;
+            unsigned long long n = 0, changed = 0, foreign = 0;
+            if (!read_file(obj + ".fit", kept) || std::sscanf(kept.c_str(), "%llu %llu %llu", &n, &changed, &foreign) != 3) return;
             touch(obj + ".fit");  // or the trim could take it before the program it's about
             all.functions += n;
             all.changed += changed;
-            all.missing += missing;
+            all.foreign = all.foreign || foreign;
         };
         for (const std::string& obj : objs) add(obj);
         for (const PrebuiltUnit& pu : prebuilt) add(pu.obj_path);
-        if (all.changed + all.missing == 0) return;
+        if (!all.changed && !all.foreign) return;
         r.stale_profile = true;
-        auto some = [](std::size_t n, const char* one, const char* many) { return std::to_string(n) + (n == 1 ? one : many); };
-        std::string what;
-        if (all.changed) what = some(all.changed, " has", " have") + " changed since it was made";
-        if (all.missing) what += (what.empty() ? "" : " and ") + some(all.missing, " isn't", " aren't") + " in it";
-        std::fprintf(stderr, "calx: the profile %s is out of date: of the program's %s, %s; clang optimizes those without it\n",
-                     pgo_env.c_str(), some(all.functions, " function", " functions").c_str(), what.c_str());
+        if (all.foreign) {
+            std::fprintf(stderr, "calx: the profile %s is another program's: it has nothing of this one's `main`\n", pgo_env.c_str());
+            return;
+        }
+        std::fprintf(stderr, "calx: the profile %s is out of date: %zu of the program's %zu function%s changed since it was made; "
+                             "clang optimizes %s without it\n",
+                     pgo_env.c_str(), all.changed, all.functions, all.functions == 1 ? "" : "s", all.changed == 1 ? "that one" : "those");
     };
 #ifdef _WIN32
     if (cache_hit && cdylib) cache_hit = file_exists(fs::path(r.exe).replace_extension(".lib").string());
@@ -4199,13 +4214,15 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
                 fs::remove(logs[j], ec);
                 if (jobs[j].is_pch && status == 0) continue;
                 // As many clangs say the same of a file that isn't a profile, once is enough.
-                std::string rest = read_fit(said, fit);
-                if (!rest.empty() && (status == 0 || is_profile(pgo_env))) std::fputs(rest.c_str(), stderr);
                 auto unit = std::find(objs.begin(), objs.end(), jobs[j].obj);
+                std::string_view c;
+                if (unit != objs.end()) c = c_sources[static_cast<std::size_t>(unit - objs.begin())];
+                std::string rest = read_fit(said, c, fit);
+                if (!rest.empty() && (status == 0 || is_profile(pgo_env))) std::fputs(rest.c_str(), stderr);
                 if (status != 0 || unit == objs.end()) continue;
-                fit.functions = count_functions(c_sources[static_cast<std::size_t>(unit - objs.begin())]);
+                fit.functions = count_functions(c);
                 write_file_atomic(jobs[j].obj + ".fit", std::to_string(fit.functions) + " " + std::to_string(fit.changed) + " " +
-                                                            std::to_string(fit.missing) + "\n");
+                                                            (fit.foreign ? "1\n" : "0\n"));
             }
             if (status != 0) {
                 for (auto& [temp, obj] : renames) fs::remove(long_path(temp), ec);

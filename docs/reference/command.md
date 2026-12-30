@@ -397,7 +397,7 @@ llvm-profdata merge -o app.profdata app-*.profraw
 CALX_PGO=app.profdata calx build --release app.calx -o app
 ```
 
-- **A profile goes out of date.** clang matches a function to its counts by its file, its name and the shape of its branches, and builds one that doesn't match as if there were no profile, without a word. Calx counts those, and says how many functions of the program changed since the profile was made and how many it has nothing of. The build still succeeds.
+- **A profile goes out of date.** clang matches a function to its counts by its name and the shape of its branches, and builds one that doesn't match as if there were no profile, without a word. Calx says how many functions of the program changed since the profile was made, or that the profile is another program's. The build still succeeds. It can't say which functions are new, since a profile has nothing of functions the program never calls either.
 - **Counting takes a part of clang that not every toolchain has**, its profile runtime, and `llvm-profdata` comes with LLVM. The toolchain Calx carries on Windows has neither, so there `CALX_PGO=generate` is an error that says which file is missing. A clang that has it can be named in `CALX_CC`. Building with a profile takes nothing more, but it must be one the same major version of LLVM or an older one merged.
 - **It's for releases alone.** A debug build takes no notice of `CALX_PGO`.
 - **Without a profile, say it in the code**: [`@cold`, `@inline` and `@noinline`](attributes.md) mark what seldom runs and what belongs where it's called. Panics are cold already.

@@ -1,5 +1,5 @@
-// A release build with a profile says when the profile is out of date: how many functions changed
-// since it was made, and how many it has nothing of, whether the build compiles them or finds them
+// A release build with a profile says when the profile is out of date, with how many functions changed
+// since it was made, and when it's another program's, whether the build compiles them or finds them
 // made. A profile that fits says nothing. A path that isn't there, a file that isn't a profile and a
 // clang without its profile runtime are errors of their own, not a bug in the compiler. Debug builds
 // take no notice of any of it.
@@ -90,7 +90,19 @@ fn main() {
     write_text(program, "{edited}@noinline\nfn thrice(n: i32) -> i32 \{\n    return n * 3\n\}\n")!
     let old = build(dir, ["--release"], profile)
     println("{old.status.success()} {said(old, dir)}")
-    // out: true calx: the profile DIR/app.profdata is out of date: of the program's 4 functions, 1 has changed since it was made and 1 isn't in it; clang optimizes those without it
+    // out: true calx: the profile DIR/app.profdata is out of date: 1 of the program's 4 functions changed since it was made; clang optimizes that one without it
+
+    // A function the profile has nothing of is no sign of that: a program that counts has none that
+    // nothing calls. A profile without the program's `main` is another program's.
+    write_text(program, "{PROGRAM}\n@export\nfn spare(n: i32) -> i32 \{\n    return n * 3\n\}\n")!
+    let spare = build(dir, ["--release"], profile)
+    println("{spare.status.success()} [{said(spare, dir)}]")
+    // out: true []
+    write_text(join(dir.copy(), "other.calx"), PROGRAM)!
+    let other = calx(dir, ["build", "--release", "other.calx", "-o", "other.exe"], profile)
+    println("{other.status.success()} {said(other, dir)}")
+    // out: true calx: the profile DIR/app.profdata is another program's: it has nothing of this one's `main`
+    write_text(program, "{edited}@noinline\nfn thrice(n: i32) -> i32 \{\n    return n * 3\n\}\n")!
 
     // Found made, it says so again.
     let again = build(dir, ["--release"], profile)
