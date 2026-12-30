@@ -421,6 +421,41 @@ fn main() {
         }
     }
     assert(direct and condition and iterator, "{report}")
+
+    // `take_brief` takes a lock as `take` does, and neither takes memory in a release build.
+    let brief = findings(dir, #"
+import std.sync.{Lock}
+
+pub fn both(a: Lock, b: Lock) {
+    let x = unsafe { a.take_brief() }
+    let y = unsafe { b.take() }
+    y.give()
+    x.give()
+}
+
+pub fn back(a: Lock, b: Lock) {
+    let y = unsafe { b.take_brief() }
+    let x = unsafe { a.take_brief() }
+    x.give()
+    y.give()
+}
+
+fn main() {
+    let a = Lock.new("a")
+    let b = Lock.new("b")
+    both(a, b)
+    back(a, b)
+}
+"#)
+    var orders = 0
+    for f in brief {
+        let kind = f.pointer("/kind")!.as_str()!
+        if kind == "lock-order" {
+            orders += 1
+        }
+        assert(kind != "allocation" or f.pointer("/name")!.as_str()! == "main", "{f}")
+    }
+    assert(orders == 1, "{brief}")
     remove_dir_all(dir)!
     println("ok")
     // out: ok

@@ -83,7 +83,7 @@ constexpr std::string_view kNotWorthALine[] = {"cx_print_*", "cx_format_*", "cx_
 // The table has what's about signals and the terminal as one, and these only look at a few numbers.
 constexpr std::string_view kTakesNone[] = {"cx_signal_take", "cx_signal_pending", "cx_term_size", "cx_term_cooked"};
 // What these note, for the order of locks, is a debug build's alone.
-constexpr std::string_view kDebugOnly[] = {"std_sync__Lock__take", "std_sync__Lock__try_take"};
+constexpr std::string_view kDebugOnly[] = {"std_sync__Lock__take", "std_sync__Lock__take_brief", "std_sync__Lock__try_take"};
 
 // A C function's name without the module a declaration of it is in: `std_fs__cx_fs_open` is
 // `cx_fs_open`.
@@ -812,7 +812,7 @@ private:
         if (!f->impl_type || !f->module || f->module->name.parts.size() != 2 || names_.text(f->module->name.parts[0]) != "std" ||
             names_.text(f->module->name.parts[1]) != "sync" || f->impl_type->name != "Lock") return Does::nothing;
         std::string_view n = names_.text(f->name);
-        return n == "take" ? Does::take : n == "try_take" ? Does::try_take : n == "share" ? Does::share : Does::nothing;
+        return n == "take" || n == "take_brief" ? Does::take : n == "try_take" ? Does::try_take : n == "share" ? Does::share : Does::nothing;
     }
 
     void lock_fn(const Item* f, bool report) {
