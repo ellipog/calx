@@ -52,9 +52,9 @@ fn main() {
 | `l.worst() -> List<(u64, u64)>` | The 8 slowest, each its number and its nanoseconds |
 | `Pressure.new(room: u64)`, `p.add(n: u64)`, `p.refuse()` | How full a queue was each time it was looked at, and what was turned away. `room` is 0 for one with no limit. Its fields are `room`, `most`, `looks`, `full` and `refused`, and `p.mean()` is what it held on average |
 | `turns(n) -> List<Padded<Turn>>`, `turn(ns, items) -> Turn` | A cell for each of `n` blocks of work, off the others' [cache lines](layout.md#cells-for-threads), and what the thread that did one puts in it |
-| `Workers.of(cells)`, `w.imbalance() -> f64?` | Each thread's time and elements, the busiest first, in `w.busy`, and the busiest one's time over the mean: 1 when the work was shared out evenly |
+| `Workers.of(cells)`, `w.imbalance() -> f64?` | Each thread's time and elements, the busiest first, in `w.busy`, and the busiest one's time over the mean of those that did any: 1 when they shared it evenly. It's 1 too when one thread did everything, so look at `w.busy.len()` as well |
 | `Moved.new()`, `m.add(way: str, bytes: u64)`, `m.total()` | The bytes copied from one place to another, by the name of the way they went |
-| `l.join(other)`, `p.join(other)` | Adds another counter's, as another thread's |
+| `l.join(other)`, `p.join(other)`, `m.join(other)` | Adds another counter's, as another thread's. Panics if the two have different limits, or room for different numbers |
 | `Report.new()`, with `latency`, `queue`, `workers` and `moved` | The counters as findings with a name each |
 | `r.to_text() -> String`, `r.to_json() -> Json` | The findings, a line each, or as JSON |
 
@@ -93,5 +93,7 @@ An imbalance of 2 means the busiest thread had twice its share, so the loop took
 | `queue` | `room`, `most`, `mean`, `looks`, `full`, `refused` |
 | `workers` | `blocks`, `threads`, `imbalance`, and `busy`, a list of `[thread, ns, items]` |
 | `movement` | `bytes`, `copies` |
+
+`mean` and `imbalance` are `null` when there's nothing to work them out from. A number over `i64.MAX` is given as `i64.MAX`.
 
 `std.observe` is a Calx module: [std/observe.calx](../../std/observe.calx).

@@ -51,7 +51,7 @@ fn main() {
 | --- | --- | --- |
 | `Layout.Rows` | `rows`, a list of whole structs | Code that reads most fields of one row at a time, or rows in no order |
 | `Layout.Columns` | A list for each field, named as the field is | Loops that read a few fields of every row, which clang makes vector code of, and the loops of [`std.kernels`](kernels.md) |
-| `Layout.Blocks` | `blocks`, a list of `BodyBlock`, each with an array of `lanes` values for each field: row `i` is lane `i % lanes` of block `i / lanes` | Both at once: each field's values are beside each other for vector code, and a row's are near each other in memory |
+| `Layout.Blocks` | `blocks`, a list of `BodyBlock`, each with an array of `lanes` values for each field: row `i` is lane `i % lanes` of block `i / lanes`. The lanes of the last block past `t.len()` hold old values, so a loop that adds up whole blocks leaves those out | Both at once: each field's values are beside each other for vector code, and a row's are near each other in memory |
 
 | Method | Does |
 | --- | --- |
@@ -64,7 +64,7 @@ A row's number that's past the end panics, as an index does, at the call.
 
 - **`@rare` fields are kept apart**, in `t.rare`, a list of `BodyRare`, whatever the layout. Mark what the busy loops don't read, such as names' numbers, times and settings, and those loops bring none of it into the cache.
 - **The lists are the program's.** They're plain fields, so a loop, a kernel or a `parallel for` takes them as any list. Code that changes the length of one must change them all, which is what the methods are for.
-- **What it refuses** is an error that says why: a generic struct, a field that owns memory, one named as something the table has, a struct with nothing but `@rare` fields, and `lanes` for another layout or outside 2 to 1024.
+- **What it refuses** is an error that says why: a generic struct, a field that owns memory or is a pointer, one named as something the table has, such as `len`, or `x_at` beside a field `x`, a struct with nothing but `@rare` fields, and `lanes` for another layout or outside 2 to 1024.
 - [`calx expand`](../reference/attributes.md) shows the code it writes.
 
 ## Cells for threads

@@ -21,7 +21,8 @@ pub enum Plan {
     Blocks(usize)
 }
 
-/// What the functions here do with `n` elements in blocks of `grain`. Panics if `grain` is 0.
+/// What `reduce` and `collect` do with `n` elements in blocks of `grain`. `fill` runs in place at the
+/// same `n`, and otherwise in runs of the runtime's choice. Panics if `grain` is 0.
 @track_caller
 pub fn plan(n: usize, grain: usize) -> Plan {
     let count = block_count(n, grain)
@@ -161,8 +162,7 @@ pub fn collect<T, F: Fn(usize, usize) -> List<T>>(n: usize, grain: usize, block:
 /// Where to cut a list whose elements cost different amounts, so that `parts` stretches of it cost
 /// about the same: the first number of each stretch, and then the list's length, so stretch `p` is
 /// from `cuts[p]` to `cuts[p + 1]`. No stretch costs more than an even share and one element more.
-/// It depends only on the costs, so the stretches are the same in every run. Panics if `parts` is 0
-/// or the costs add up to more than a `u64` holds.
+/// It depends only on the costs, so the stretches are the same in every run. Panics if `parts` is 0.
 @track_caller
 pub fn balance(costs: List<u32>, parts: usize) -> List<usize> {
     if parts == 0 {

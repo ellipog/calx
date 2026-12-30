@@ -50,7 +50,7 @@ fn main() {
 | `collect(n, grain, block) -> List<T>` | The lists `block` gives, one after another in the blocks' order, whatever order they were done in |
 | `balance(costs: List<u32>, parts: usize) -> List<usize>` | Where to cut a list whose elements cost different amounts, so that `parts` stretches cost about the same: stretch `p` is from `cuts[p]` to `cuts[p + 1]`. No stretch costs more than an even share and one element more |
 | `grain_for(n, least) -> usize` | A grain for `n` elements, of which `least` are worth waking a thread for: enough for at most 256 blocks |
-| `plan(n, grain) -> Plan`, `block_count(n, grain) -> usize` | What the functions here do with `n` elements: `Plan.InPlace`, or `Plan.Blocks(count)` |
+| `plan(n, grain) -> Plan`, `block_count(n, grain) -> usize` | What `reduce` and `collect` do with `n` elements: `Plan.InPlace`, or `Plan.Blocks(count)`. `fill` runs in place at the same `n`, and otherwise in runs of the runtime's choice |
 
 ## Choosing a grain
 

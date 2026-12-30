@@ -3,6 +3,7 @@
 // queue that fills and turns work away, a loop whose blocks one thread got more of, and bytes
 // copied. The report says of each that it was observed.
 import std.json
+import std.panic.{isolate_unsafe}
 import std.observe
 import std.observe.{Latency, Moved, Pressure, Report, Turn, Workers}
 import std.pool.{set_workers}
@@ -11,6 +12,16 @@ import std.stacks.{thread_id}
 
 fn within(got: u64, want: u64) -> bool {
     return got >= want and got - want <= want / 31
+}
+
+fn joins_limits() {
+    var a = Latency.new(10)
+    a.join(Latency.new(100))
+}
+
+fn joins_rooms() {
+    var a = Pressure.new(2)
+    a.join(Pressure.new(3))
 }
 
 fn main() {
@@ -132,6 +143,33 @@ fn main() {
     bytes.add("texture to encoder", 1024)
     bytes.add("decoder to texture", 4096)
     println("{bytes.total()}")    // out: 9216
+    var elsewhere = Moved.new()
+    elsewhere.add("decoder to texture", 4)
+    elsewhere.add("to disk", 18446744073709551615)
+    elsewhere.join(bytes)
+    // What doesn't fit in a `u64` is the largest one.
+    println("{elsewhere.ways} {elsewhere.total()}")
+    // out: [(decoder to texture, 8196, 3), (to disk, 18446744073709551615, 1), (texture to encoder, 1024, 1)] 18446744073709551615
+
+    // Counters that don't count the same can't be joined.
+    match unsafe { isolate_unsafe(|| joins_limits()) } {
+        ok => println("joined"),
+        err(p) => println(p.message),    // out: a counter with a limit of 10 can't take in one with a limit of 100
+    }
+    match unsafe { isolate_unsafe(|| joins_rooms()) } {
+        ok => println("joined"),
+        err(p) => println(p.message),    // out: a counter for a queue with room for 2 can't take in one with room for 3
+    }
+
+    // Nothing seen, and a name that isn't one line.
+    var unseen = Report.new()
+    unseen.queue("a\nb", Pressure.new(0))
+    unseen.workers("idle", Workers.of(observe.turns(2)))
+    print(unseen.to_text())
+    // out: a b: held 0 at most, with no limit; full at 0 of 0 looks, and 0 turned away [observed]
+    // out: idle: 0 blocks on 0 threads; none took any time [observed]
+    let empty = unseen.to_json()
+    println("{empty.pointer("/findings/0/values/mean")!} {empty.pointer("/findings/1/values/imbalance")!}")    // out: null null
 
     var report = Report.new()
     report.latency("frame", frames)

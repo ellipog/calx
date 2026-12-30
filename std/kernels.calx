@@ -3,9 +3,10 @@
 /// finding the boxes a box overlaps, and looking colours up in a palette.
 ///
 /// Each gives exactly what the plain loop in its description gives, at every length and offset,
-/// on every processor and at every `--cpu` level. None allocates, but for `overlap_ids`' room for
-/// its answer. They check their ranges once, before they change anything, and panic when one
-/// doesn't fit.
+/// on every processor and at every `--cpu` level, but for which NaN a NaN is. And on 32-bit Arm,
+/// whose vectors take numbers too small for a full `f32` as 0, `sum_f32` and `overlap_ids` do too.
+/// None allocates, but for `overlap_ids`' room for its answer. They check their ranges once, before
+/// they change anything, and panic when one doesn't fit.
 ///
 /// Those that work on a stretch of a list take `at`, where it starts in the list that's written,
 /// `from`, where it starts in the one that's read, and `n`, how many elements it is. Left out,

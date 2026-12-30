@@ -63,8 +63,13 @@ impl Latency {
         }
     }
 
-    /// Adds another counter's times, as another thread's.
+    /// Adds another counter's times, as another thread's. Panics if its limit is another, since how
+    /// many of its times are over this one's isn't known.
+    @track_caller
     pub fn join(mut self, other: Latency) {
+        if other.limit != self.limit {
+            panic("a counter with a limit of {self.limit} can't take in one with a limit of {other.limit}")
+        }
         for i in 0usize..self.counts.len() {
             self.counts[i] += other.counts[i]
         }
@@ -175,8 +180,12 @@ impl Pressure {
         return if self.looks == 0 { none } else { some(self.sum / f64.nearest(self.looks)) }
     }
 
-    /// Adds what another counter saw of the same queue.
+    /// Adds what another counter saw of the same queue. Panics if it has room for another number.
+    @track_caller
     pub fn join(mut self, other: Pressure) {
+        if other.room != self.room {
+            panic("a counter for a queue with room for {self.room} can't take in one with room for {other.room}")
+        }
         self.most = self.most.max(other.most)
         self.looks += other.looks
         self.full += other.full
@@ -227,8 +236,8 @@ impl Workers {
             }
             blocks += 1
             if let i = busy.position(|b| b.thread == t.thread) {
-                busy[i].ns += t.ns
-                busy[i].items += t.items
+                busy[i].ns = busy[i].ns.saturating_add(t.ns)
+                busy[i].items = busy[i].items.saturating_add(t.items)
             } else {
                 busy.push(t)
             }
@@ -237,9 +246,10 @@ impl Workers {
         return Workers { busy: busy, blocks: blocks }
     }
 
-    /// The busiest thread's time over the mean of those that did any: 1 when it was shared out
-    /// evenly, and 2 when the busiest had twice its share, so that the loop took twice as long as it
-    /// needed to. `none` when no time was counted.
+    /// The busiest thread's time over the mean of those that did any: 1 when they shared it evenly,
+    /// and 2 when the busiest had twice its share, so that the loop took twice as long as they needed.
+    /// A thread that did nothing isn't known here, so it's 1 too when one did everything:
+    /// `busy.len()` is how many did any. `none` when no time was counted.
     pub fn imbalance(self) -> f64? {
         var sum: f64 = 0.0
         for t in self.busy {
@@ -265,25 +275,32 @@ impl Moved {
 
     /// Adds a copy of `bytes` bytes. It allocates the first time a name is seen.
     pub fn add(mut self, way: str, bytes: u64) {
-        self.put(way, bytes, 1)
+        self.put(String(way), bytes, 1)
     }
 
-    fn put(mut self, way: str, bytes: u64, copies: u64) {
+    fn put(mut self, way: String, bytes: u64, copies: u64) {
         for i in 0usize..self.ways.len() {
             if self.ways[i].0 == way {
-                self.ways[i].1 += bytes
-                self.ways[i].2 += copies
+                self.ways[i].1 = self.ways[i].1.saturating_add(bytes)
+                self.ways[i].2 = self.ways[i].2.saturating_add(copies)
                 return
             }
         }
-        self.ways.push((String(way), bytes, copies))
+        self.ways.push((way.copy(), bytes, copies))
+    }
+
+    /// Adds another counter's, as another thread's.
+    pub fn join(mut self, other: Moved) {
+        for (way, bytes, copies) in other.ways {
+            self.put(way, bytes, copies)
+        }
     }
 
     /// All the bytes.
     pub fn total(self) -> u64 {
         var sum: u64 = 0
         for (_, bytes, _) in self.ways {
-            sum += bytes
+            sum = sum.saturating_add(bytes)
         }
         return sum
     }
@@ -312,7 +329,7 @@ impl Report {
         f.insert("message", Json.Str(message.copy()))
         f.insert("values", Json.Object(v))
         self.found.push(Json.Object(f))
-        self.lines.push("{name}: {message} [observed]")
+        self.lines.push("{name}: {message} [observed]".replace("\r", " ").replace("\n", " "))
     }
 
     pub fn latency(mut self, name: String, l: Latency) {
@@ -337,19 +354,20 @@ impl Report {
     pub fn queue(mut self, name: String, p: Pressure) {
         let room = if p.room == 0 { String("no limit") } else { "room for {p.room}" }
         self.add("queue", name, "held {p.most} at most, with {room}; full at {p.full} of {p.looks} looks, and {p.refused} turned away", [
-            ("room", count(p.room)), ("most", count(p.most)), ("mean", Json.Float(p.mean() ?? 0.0)), ("looks", count(p.looks)),
+            ("room", count(p.room)), ("most", count(p.most)), ("mean", number(p.mean())), ("looks", count(p.looks)),
             ("full", count(p.full)), ("refused", count(p.refused)),
         ])
     }
 
     pub fn workers(mut self, name: String, w: Workers) {
-        let share = w.imbalance() ?? 0.0
+        let share = w.imbalance()
+        let how = if let s = share { "the busiest had {s:.2} times an even share" } else { String("none took any time") }
         var each = List<Json>()
         for t in w.busy {
             each.push(Json.Array([count(t.thread), count(t.ns), count(t.items)]))
         }
-        self.add("workers", name, "{w.blocks} blocks on {w.busy.len()} threads; the busiest had {share:.2} times an even share", [
-            ("blocks", count(w.blocks)), ("threads", count(u64(w.busy.len()))), ("imbalance", Json.Float(share)), ("busy", Json.Array(each)),
+        self.add("workers", name, "{w.blocks} blocks on {w.busy.len()} threads; {how}", [
+            ("blocks", count(w.blocks)), ("threads", count(u64(w.busy.len()))), ("imbalance", number(share)), ("busy", Json.Array(each)),
         ])
     }
 
@@ -379,6 +397,11 @@ impl Report {
     }
 }
 
+// JSON's integers are an `i64` here, so a larger one is the largest of those.
 fn count(n: u64) -> Json {
     return Json.Int(i64.wrap(n.min(u64.wrap(i64.MAX))))
+}
+
+fn number(x: f64?) -> Json {
+    return if let n = x { Json.Float(n) } else { Json.Null }
 }

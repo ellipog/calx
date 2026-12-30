@@ -7,7 +7,10 @@ description: Loops over whole lists that become vector code - mixing and convert
 
 Some loops run over every sample, pixel or position a program has, many times a second. Written out by hand they often stay one element at a time: an [index check](../reference/lists.md) in the way, a stride clang doesn't see through, or a sum whose order it can't change. `std.kernels` has the common ones, written so they become vector code.
 
-Each gives exactly what the plain loop in its description gives, bit for bit, at every length and offset, on every processor and at every [`--cpu` level](../reference/command.md#processor-levels).
+Each gives exactly what the plain loop in its description gives, bit for bit, at every length and offset, on every processor and at every [`--cpu` level](../reference/command.md#processor-levels). There are two exceptions:
+
+- **Which NaN a NaN is** can differ, as its sign and payload can between two builds of any program. Whether a value is NaN can't.
+- **On 32-bit Arm**, `sum_f32` and `overlap_ids` take subnormals, those closer to 0 than `f32.MIN_POSITIVE`, as 0. That's how its vectors work.
 
 ```calx
 import std.kernels

@@ -24,6 +24,18 @@ struct Line {
     len: f32
 }
 
+@table    // error: the table has a `x_at` for the field `x`, so a field can't be called that
+struct Place {
+    x: f32
+    x_at: f32
+}
+
+@table(Layout.Rows)    // error: the fields `x` and `set_x` would each give the table a `set_x_at`
+struct Setting {
+    set_x: f32
+    x: f32
+}
+
 @table    // error: `Tag` needs a field that isn't `@rare`
 struct Tag {
     @rare

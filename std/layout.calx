@@ -36,12 +36,20 @@ pub fn table(decl: StructDecl, layout: Layout = Layout.Columns, lanes: usize = 8
         fail "`lanes` is for `Layout.Blocks`"
     }
     let own_names: List<String> = ["new", "len", "is_empty", "reserve", "clear", "push", "get", "set", "swap_remove", "from_rows", "to_rows", "rows",
-        "blocks", "rare", "count"]
+        "blocks", "rare", "count", "check_row"]
     var often = List<Field>()
     var rare = List<Field>()
     for f in decl.fields {
         if own_names.contains(f.name) {
             fail "the table has a `{f.name}` of its own, so a field can't be called that"
+        }
+        for other in decl.fields {
+            if f.name == "{other.name}_at" or f.name == "set_{other.name}_at" {
+                fail "the table has a `{f.name}` for the field `{other.name}`, so a field can't be called that"
+            }
+            if f.name == "set_{other.name}" {
+                fail "the fields `{other.name}` and `{f.name}` would each give the table a `{f.name}_at`"
+            }
         }
         if let why = owned(f.ty) {
             fail "`@table` is for fields that are `Copy`, and `{f.name}` {why}"
@@ -65,7 +73,6 @@ pub fn table(decl: StructDecl, layout: Layout = Layout.Columns, lanes: usize = 8
 
     let w = Writer { row: decl.name.copy(), vis: String(if decl.is_pub { "pub " } else { "" }), layout: layout, lanes: lanes }
     var g = Generated.new()
-    g.add("import std.layout.\{no_row\}")
     var fields = String()
     var made = String()
     if not rare.is_empty() {
@@ -228,7 +235,8 @@ impl Writer {
             },
             Blocks => {
                 let n = self.lanes
-                reserve.push_str("        let blocks = (self.count + n + {n - 1}) / {n}\n        self.blocks.reserve(blocks - self.blocks.len())\n")
+                reserve.push_str("        let left = self.blocks.len() * {n} - self.count\n        if n > left \{\n")
+                reserve.push_str("            self.blocks.reserve((n - left - 1) / {n} + 1)\n        \}\n")
                 clear.push_str("        self.blocks.clear()\n        self.count = 0\n")
                 // A new block has the row in each lane, so every lane always holds a value.
                 push.push_str("        if self.count % {n} == 0 \{\n            self.blocks.push({row}Block \{ {parts(often, "[v.", "; {n}]")} \})\n")
@@ -302,6 +310,14 @@ impl Writer {
                     return self.len() == 0
                 }
 
+                @inline
+                @track_caller
+                fn check_row(self, i: usize) {
+                    if i >= self.len() {
+                        panic("row {i} isn't in the table, which has {self.len()}")
+                    }
+                }
+
                 /// Makes room for `n` more rows, so adding them doesn't allocate.
                 #{vis}fn reserve(mut self, n: usize) {
             #{reserve}    }
@@ -335,14 +351,7 @@ impl Writer {
     }
 }
 
-const CHECK: str = "if i >= self.len() \{ no_row(i, self.len()) \}"
-
-/// What a table's methods do with a row's number that's past its end.
-@cold
-@track_caller
-pub fn no_row(i: usize, len: usize) {
-    panic("row {i} isn't in the table, which has {len}")
-}
+const CHECK: str = "self.check_row(i)"
 
 // `x: v.x, y: v.y`, each value between `before` and `after`.
 fn parts(fields: List<Field>, before: str, after: String) -> String {
