@@ -117,9 +117,9 @@ pub fn pending() -> bool {
 }
 
 /// As `take`, but waiting up to `timeout_ms` milliseconds for a signal, or forever if it's
-/// negative. `none` once the time is up. Waiting forever panics if no signal is handled, since
-/// none would come. It panics inside a `parallel for`, since what each iteration saw would
-/// depend on timing.
+/// negative. `none` once the time is up, or once the library this is in has stopped. Waiting
+/// forever panics if no signal is handled, since none would come. It panics inside a
+/// `parallel for`, since what each iteration saw would depend on timing.
 @track_caller
 pub fn wait(timeout_ms: i64 = -1) -> Signal? {
     return from_runtime(unsafe { cx_signal_wait(timeout_ms) })

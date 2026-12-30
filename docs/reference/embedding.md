@@ -232,11 +232,26 @@ Each library also has a `calx_init`, `calx_shutdown`, `calx_on_panic` and `calx_
 The host calls `calx_init` before anything else in the library, and `calx_shutdown` last, unless the library [starts itself as it's loaded](#starting-as-the-library-loads):
 
 - `calx_init` does what a program's start does for the whole process, without its command line, which is the host's: std.env's `args` is empty. Calling it again while the runtime runs does nothing, and calling it after `calx_shutdown` starts the library again.
-- `calx_shutdown` writes out what the library printed and puts the terminal back as it was. The library's threads must have stopped first, as a stop function of its own would see to. What its [`Global`s](#state-between-calls) hold is dropped. A debug build then checks that everything Calx allocated was freed, says what wasn't, and gives 102; otherwise it gives 0. After a [panic](#panics) it gives 101.
+- `calx_shutdown` writes out what the library printed and puts the terminal back as it was. The library's threads must have stopped first, as a stop function of its own would see to. What its [`Global`s](#state-between-calls) hold is dropped. The threads its `parallel for` loops ran on have ended when it returns, after any loop another thread was still running. A debug build then checks that everything Calx allocated was freed, says what wasn't, and gives 102; otherwise it gives 0. After a [panic](#panics) it gives 101.
 - A call into the library before `calx_init`, or after `calx_shutdown`, is refused: the runtime says which function was called and ends the process with status 101.
 - A panic in the library doesn't end the process: the call returns, and the host hears why ([panics](#panics)).
 
-Any of the host's threads can call in, and the library's threads can call the host back, at the same time ([callbacks on C's threads](unsafe.md#callbacks-on-cs-threads)).
+Any of the host's threads can call in, and the library's threads can call the host back, at the same time ([callbacks on C's threads](unsafe.md#callbacks-on-cs-threads)). When several of them run a [`parallel for`](parallel.md) at once, the first one's has the library's threads, and the others run theirs on their own thread, with the same result.
+
+### Unloading
+
+A host that opened a shared library with `LoadLibrary` or `dlopen` can close it once `calx_shutdown` has returned, and open it again. Loading it starts no thread, and neither does `calx_init`: the threads for `parallel for` start with the first loop that needs them, and start again after a `calx_shutdown` and a `calx_init`.
+
+- **Calls end first.** The host waits for its own threads to come back from the library before it closes it. `calx_shutdown` waits for the loop that's running on the library's threads, but not for a loop on a host's own thread. A loop such a call starts after `calx_shutdown` runs on the call's own thread.
+- **One at a time.** `calx_init` and `calx_shutdown` aren't called while another thread is in `calx_shutdown`.
+- **Threads `Thread.spawn` started** are told by `calx_shutdown`: `stopping()` is true, and a queue's `wait` gives `none`. It doesn't wait for them. On Windows each thread the library started keeps the DLL loaded until it ends, so closing the library while one is on its way out is safe, and the DLL goes with the last of them. On Linux and macOS nothing does that, so the library's own stop function has to `join` them before the host closes it.
+- **Signals and the terminal.** What a library handles with [`std.signal`](../std/signal.md), or looks after with [`std.term`](../std/term.md), is the process's. `calx_shutdown` gives the host back what it had for each signal, unless the host has set its own since, and a signal that comes after is the host's. A thread of the library's that waits for one is told, and `wait` gives `none`. On Windows the DLL goes once the system lets its handler go, which it doesn't while another handler runs, such as one of the host's that waits for the host to finish.
+- **Several libraries that handle one signal** are shut down in the opposite order they first handled it, as each gives back what it found. In another order, the last one gives back the handler of one that has stopped, which ignores the signal, and once that library is closed the signal crashes the host. If it's closed already as the last one stops, the signal gets the system's own handling.
+- **A signal the host had blocked** on the thread that called the library's `handle` is no longer blocked there, also after `calx_shutdown`. A host that blocks signals, to read them with `sigwait` or a `signalfd`, blocks them again.
+- **A library that used [`std.http`](../std/http.md)** stays loaded on Linux and macOS after the host closes it, since the thread that runs its requests goes on. Opening it again gives the same one, which the host starts with `calx_init`, also if it [started itself](#starting-as-the-library-loads) the first time.
+- **A process the host forks** has none of the library's threads. Loops and `calx_shutdown` work there, with new threads for the loops, if none of the host's threads was in the library at the fork: one that was can have held a lock that nobody gives back in the new process. `std.http` doesn't work there if the library used it before the fork, and a debug build doesn't check there that everything was freed.
+- **A library that's never shut down** stays loaded on Windows after a loop, or once it handles signals, since its threads and its handler are still there. On Linux and macOS closing it then takes the code from under them, which crashes the host.
+- **Not from `DllMain`.** `calx_shutdown` waits for threads to end, which they can't do while Windows holds its loader lock. Called there as the library is unloaded, it gives up waiting after 2 seconds; as the process ends, Windows has already ended every other thread, and it doesn't wait. Called from inside a loop of the library's own, by a function a chunk calls, it doesn't end the loop's threads; calling it again afterwards does.
 
 ## Starting as the library loads
 
@@ -375,7 +390,7 @@ The library holds the runtime's code, not the system's, so the host links the sy
 
 | Platform | The host links |
 | --- | --- |
-| Windows | Nothing more: the library names the system libraries it needs, such as `ws2_32.lib`, for the linker. It's built for the MSVC ABI with the DLL C runtime, `/MD`, which is what Rust's `x86_64-pc-windows-msvc` and Visual Studio's defaults use |
+| Windows | Nothing more, unless a [package](../guide/packages.md#c-and-c-in-a-package) names libraries, which the host then links too: the library names those that Calx itself needs, such as `ws2_32.lib`, for the linker. It's built for the MSVC ABI with the DLL C runtime, `/MD`, which is what Rust's `x86_64-pc-windows-msvc` and Visual Studio's defaults use |
 | Linux | `-lm -lpthread -ldl` |
 | macOS | Nothing more |
 | iOS | Nothing more: build it as an [XCFramework](#ios-and-swift) for Xcode |

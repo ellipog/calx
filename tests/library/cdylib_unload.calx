@@ -1,0 +1,882 @@
+// A C-ABI library through its whole life in a host that doesn't know Calx: loaded, which starts no
+// thread and does next to nothing, since the system's loader waits for it; left alone, which costs
+// nothing; started, stopped and started again; called by threads the host made, whose loops run at the
+// same time; stopped while a loop runs, which ends first, and with a thread of its own still running,
+// which is told; and unloaded each time without taking the code from under a thread. Then it's stopped as
+// the process ends, when Windows has ended every other thread wherever it was, one asleep on a queue
+// among them. Built in debug and release.
+// mode: once
+// file: main.calx
+import std.env.{os, script, variable}
+import std.path.{join, parent_dir}
+import std.process.{Command}
+
+fn run(exe: String, args: List<String>, dir: String, building: bool = false) -> String {
+    match Command.new(exe).args(args).dir(dir).output() {
+        ok(o) => {
+            // A debug build stopped with a call still going says on standard error what the call holds.
+            if o.status.success() {
+                // Visual Studio's linker reports the import library it wrote on stdout.
+                if building {
+                    return String("ok")
+                }
+                let text = o.text().trim_end()
+                return if text == "" { String("ok") } else { text }
+            }
+            return "{"{o.text()}{o.error_text()}".trim_end()} [{o.status}]"
+        },
+        err(e) => return "can't run {exe}: {e}",
+    }
+}
+
+fn main() {
+    let calx = variable("CALX") ?? String("calx")
+    let clang = variable("CALX_CC") ?? String("clang")
+    let dir = parent_dir(script()!)!
+    let windows = os() == "windows"
+    let host = join(dir.copy(), if windows { "host.exe" } else { "host" })
+    var cc: List<String> = ["host.c", "-Wall", "-Wextra", "-Werror", "-o", host.copy()]
+    if not windows {
+        cc.push("-lpthread")
+    }
+    if os() == "linux" {
+        cc.push("-ldl")
+    }
+    println("host: {run(clang.copy(), cc, dir.copy(), building: true)}")    // out: host: ok
+    let late = join(dir.copy(), if windows { "late.dll" } else { "late.so" })
+    let heavy = join(dir.copy(), if windows { "heavy.dll" } else { "heavy.so" })
+    for (name, out) in [("late", late.copy()), ("heavy", heavy.copy())] {
+        var shared: List<String> = ["-shared", "{name}.c", "-Wall", "-Wextra", "-Werror", "-o", out.copy()]
+        if not windows {
+            shared.push("-fPIC")
+        }
+        println("{name}: {run(clang.copy(), shared, dir.copy(), building: true)}")
+    }
+    // out: late: ok
+    // out: heavy: ok
+
+    // What a library that's busy as it's loaded looks like, so the measures below would tell.
+    for does in ["nothing", "runs", "writes", "takes", "sleeps"] {
+        println(run(host.copy(), [heavy.copy(), String("noticed"), String(does)], dir.copy()))
+    }
+    // out: a library that does nothing: loading is light
+    // out: a library that runs: loading isn't light: processor time, time
+    // out: a library that writes: loading isn't light: input and output
+    // out: a library that takes: loading isn't light: memory
+    // out: a library that sleeps: loading isn't light: time
+    println(run(host.copy(), [heavy, String("works")], dir.copy()))    // out: a thread that works: idle isn't light: processor time
+
+    for mode in ["debug", "release"] {
+        let lib = "{mode}{if windows { ".dll" } else if os() == "macos" { ".dylib" } else { ".so" }}"
+        var words: List<String> = ["build", "--cdylib", "core.calx", "-o", lib.copy()]
+        if mode == "release" {
+            words.push("--release")
+        }
+        println("{mode}: {run(calx.copy(), words, dir.copy())}")
+        let path = join(dir.copy(), lib)
+        for part in ["load", "weight", "early", "again", "threads", "ordered", "forked", "busy", "inside", "panic", "service", "left", "exit", "killed", "asleep"] {
+            println(run(host.copy(), [path.copy(), String(part), late.copy()], dir.copy()))
+        }
+    }
+    // out: debug: ok
+    // out: load: threads 0, threads 0 after, gone 1
+    // out: weight: loading is light, idle is light, started and idle is light
+    // out: calx: C called `core_sum` before `calx_init`, so the runtime hasn't started; call `calx_init` first [exited with status 101]
+    // out: again: 40 good sums in 20 loads, threads after a stop 0, gone 20
+    // out: threads: 800 good sums, status 0, threads 0, gone 1
+    // out: ordered: 800 good sums, status 0, threads 0, gone 1
+    // out: forked: child 0, sum good 1, status 0, threads 0, gone 1
+    // out: busy: 64 of 64 iterations done as it stopped, sum good 1, threads 0, gone 1
+    // out: inside: came back 1, sum good 1, threads 0, gone 1
+    // out: panic: -1, status 101, threads 0, then sum good 1, status 0, gone 1
+    // out: service: told 1, gone 1
+    // out: left: loaded 1
+    // out: exit: stopped as the process ended
+    // out: killed: stopped as the process ended
+    // out: asleep: stopped as the process ended
+    // out: release: ok
+    // out: load: threads 0, threads 0 after, gone 1
+    // out: weight: loading is light, idle is light, started and idle is light
+    // out: calx: C called `core_sum` before `calx_init`, so the runtime hasn't started; call `calx_init` first [exited with status 101]
+    // out: again: 40 good sums in 20 loads, threads after a stop 0, gone 20
+    // out: threads: 800 good sums, status 0, threads 0, gone 1
+    // out: ordered: 800 good sums, status 0, threads 0, gone 1
+    // out: forked: child 0, sum good 1, status 0, threads 0, gone 1
+    // out: busy: 64 of 64 iterations done as it stopped, sum good 1, threads 0, gone 1
+    // out: inside: came back 1, sum good 1, threads 0, gone 1
+    // out: panic: -1, status 101, threads 0, then sum good 1, status 0, gone 1
+    // out: service: told 1, gone 1
+    // out: left: loaded 1
+    // out: exit: stopped as the process ended
+    // out: killed: stopped as the process ended
+    // out: asleep: stopped as the process ended
+}
+
+// file: core.calx
+import std.memory.{Global}
+import std.pool.{Pool, set_workers}
+import std.schedule.{with_loop_order}
+import std.thread.{Task, sleep, stopping}
+
+struct Keeps {
+    pool: Pool
+}
+
+/// Makes a pool, runs a loop on it, and keeps it for `core_pool_close`.
+@export_c
+fn core_pool() {
+    let k = Keeps { pool: Pool.new(4) }
+    var xs: List<u64> = []
+    for i in 0u64..100000 {
+        xs.push(i)
+    }
+    parallel(k.pool) for x in mut xs {
+        x += 1
+    }
+    unsafe { Global<Keeps>.put(k) }
+}
+
+/// Closes the pool `core_pool` made.
+@export_c
+fn core_pool_close() {
+    if let k = unsafe { Global<Keeps>.take() } {
+        k.pool.close()
+    }
+}
+
+/// Runs the library's loops on `n` threads, however many processors there are.
+@export_c
+fn core_workers(n: u32) {
+    set_workers(usize(n))
+}
+
+/// `core_sum`, with its iterations in an order `order` chooses.
+@export_c(on_panic: -1)
+fn core_ordered(n: u64, order: u64) -> i64 {
+    return with_loop_order(order, || core_sum(n))
+}
+
+/// Adds up with a loop on the library's threads.
+@export_c(on_panic: -1)
+fn core_sum(n: u64) -> i64 {
+    var xs: List<i64> = []
+    for i in 0..200 {
+        xs.push(i64(i))
+    }
+    parallel for x in mut xs {
+        for k in 0..n {
+            x = (x * 31 + i64.wrap(k)) % 1000003
+        }
+    }
+    var total: i64 = 0
+    for x in xs {
+        total += x
+    }
+    return total
+}
+
+/// Calls `each` in every iteration of a loop on the library's threads, then with -1, runs another
+/// loop, and gives how many iterations of the first ran.
+@export_c
+fn core_each(n: i32, each: extern "C" fn(i32)) -> i32 {
+    var ran: List<i32> = []
+    for i in 0..n {
+        ran.push(i)
+    }
+    parallel for x in mut ran {
+        unsafe { each(x) }
+        x = 1
+    }
+    var total = 0
+    for x in ran {
+        total += x
+    }
+    unsafe { each(-1) }
+    parallel for x in mut ran {
+        for k in 0..2000 {
+            x = (x * 31 + k) % 1000
+        }
+    }
+    return if ran[0] >= 0 { total } else { 0 }
+}
+
+/// Panics in one iteration.
+@export_c(on_panic: -1)
+fn core_bad(n: i32) -> i32 {
+    var xs: List<i32> = []
+    for _ in 0..200 {
+        xs.push(1)
+    }
+    parallel for x in mut xs {
+        x = 10 / (x + n)
+    }
+    return xs[0]
+}
+
+struct Service {
+    ended: extern "C" fn(i32)
+}
+
+unsafe impl Send for Service {}
+
+impl Task for Service {
+    fn run(own self) {
+        unsafe {
+            while not stopping() {
+                sleep(1000000)
+            }
+            (self.ended)(1)
+        }
+    }
+}
+
+struct Sleeper {
+    awake: Sender<i32>
+}
+
+impl Task for Sleeper {
+    fn run(own self) {
+        var never = Receiver<i32>()
+        var keeps = never.sender()
+        var awake = self.awake
+        awake.send(1)
+        _ = never.wait()
+        keeps.send(1)
+    }
+}
+
+/// Starts a thread that waits for what never comes, and gives it time to fall asleep.
+@export_c
+fn core_sleeper() {
+    var awake = Receiver<i32>()
+    unsafe {
+        _ = Thread.spawn(Sleeper { awake: awake.sender() })
+        _ = awake.wait()
+        sleep(20000000)
+    }
+}
+
+/// Makes the library wait on a queue without starting another thread.
+@export_c
+fn core_wait() {
+    var q = Receiver<i32>()
+    var keeps = q.sender()
+    _ = unsafe { q.wait_for(1000) }
+    keeps.send(1)
+}
+
+/// Starts a thread that runs until the library stops.
+@export_c
+fn core_serve(ended: extern "C" fn(i32)) {
+    _ = unsafe { Thread.spawn(Service { ended: ended }) }
+}
+
+// file: late.c
+#include <stdio.h>
+
+/* Calls what the host gave it as the process ends, from the loader, after the host's `main`. */
+#ifdef _WIN32
+#include <windows.h>
+__declspec(dllexport)
+#endif
+void (*late_call)(void);
+
+#ifdef _WIN32
+BOOL WINAPI DllMain(HINSTANCE self, DWORD why, void* ending) {
+    (void)self;
+    if (why == DLL_PROCESS_DETACH && ending && late_call) late_call();
+    return TRUE;
+}
+#else
+__attribute__((destructor)) static void at_end(void) {
+    if (late_call) late_call();
+}
+#endif
+
+// file: heavy.c
+#define _CRT_SECURE_NO_WARNINGS
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* Does as it's loaded what the variable HEAVY says. */
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <time.h>
+#include <unistd.h>
+#endif
+
+static void busy(void) {
+#ifdef _WIN32
+    char does[16] = "";
+    GetEnvironmentVariableA("HEAVY", does, sizeof does);
+#else
+    const char* does = getenv("HEAVY") ? getenv("HEAVY") : "";
+#endif
+    if (!strcmp(does, "runs")) {
+#ifdef _WIN32
+        FILETIME made, ended, kernel, user;
+        ULONGLONG from = 0, at;
+        do {
+            GetThreadTimes(GetCurrentThread(), &made, &ended, &kernel, &user);
+            at = ((ULONGLONG)user.dwHighDateTime << 32 | user.dwLowDateTime) + ((ULONGLONG)kernel.dwHighDateTime << 32 | kernel.dwLowDateTime);
+            if (!from) from = at + 1;
+        } while (at + 1 - from < 2500000);
+#else
+        struct timespec from, at;
+        clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &from);
+        do {
+            clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &at);
+        } while ((at.tv_sec - from.tv_sec) * 1000 + (at.tv_nsec - from.tv_nsec) / 1000000 < 250);
+#endif
+    } else if (!strcmp(does, "writes")) {
+        FILE* f = fopen("loaded.txt", "w");
+        if (f) {
+            fputs("loaded", f);
+            fclose(f);
+        }
+    } else if (!strcmp(does, "takes")) {
+        size_t n = (size_t)64 << 20;
+        char* p = malloc(n);
+        if (p) memset(p, 1, n);
+        /* So that the memory is written to, whatever the compiler thinks of it. */
+        if (p && *(volatile char*)(p + n / 2) != 1) abort();
+        free(p);
+    } else if (!strcmp(does, "sleeps")) {
+#ifdef _WIN32
+        Sleep(250);
+#else
+        usleep(250000);
+#endif
+    }
+}
+
+#ifdef _WIN32
+BOOL WINAPI DllMain(HINSTANCE self, DWORD why, void* ending) {
+    (void)self;
+    (void)ending;
+    if (why == DLL_PROCESS_ATTACH) busy();
+    return TRUE;
+}
+#else
+__attribute__((constructor)) static void at_load(void) { busy(); }
+#endif
+
+// file: host.c
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#ifdef _WIN32
+#include <windows.h>
+#include <psapi.h>
+#include <tlhelp32.h>
+typedef HMODULE library;
+typedef HANDLE thread;
+#define THREAD DWORD WINAPI
+static library load(const char* p) { return LoadLibraryA(p); }
+static void* find(library h, const char* n) { return (void*)GetProcAddress(h, n); }
+static void unload(library h) { FreeLibrary(h); }
+static thread start(LPTHREAD_START_ROUTINE run) { return CreateThread(NULL, 0, run, NULL, 0, NULL); }
+static void join(thread t) { WaitForSingleObject(t, INFINITE); CloseHandle(t); }
+static void nap(int ms) { Sleep((DWORD)ms); }
+#else
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <stdlib.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+#ifdef __APPLE__
+#include <libproc.h>
+#include <sys/resource.h>
+#endif
+typedef void* library;
+typedef pthread_t thread;
+#define THREAD void*
+static library load(const char* p) { return dlopen(p, RTLD_NOW | RTLD_LOCAL); }
+static void* find(library h, const char* n) { return dlsym(h, n); }
+static void unload(library h) { dlclose(h); }
+static thread start(void* (*run)(void*)) { pthread_t t; pthread_create(&t, NULL, run, NULL); return t; }
+static void join(thread t) { pthread_join(t, NULL); }
+static void nap(int ms) { usleep((useconds_t)ms * 1000); }
+#endif
+
+static int handles(void) {
+#ifdef _WIN32
+    DWORD n;
+    return GetProcessHandleCount(GetCurrentProcess(), &n) ? (int)n : -1;
+#else
+    int n = 0;
+    for (int i = 0; i < 1024; i++) n += fcntl(i, F_GETFD) >= 0;
+    return n;
+#endif
+}
+
+static library lib;
+static void (*init)(void);
+static int (*down)(void);
+static int64_t (*sum)(uint64_t);
+static int32_t (*each)(int32_t, void (*)(int32_t));
+static int32_t (*bad)(int32_t);
+static void (*serve)(void (*)(int32_t));
+static void (*sleeper)(void);
+static void (*workers)(uint32_t);
+static int64_t (*ordered)(uint64_t, uint64_t);
+static void (*on_panic)(void (*)(void*, const void*), void*);
+
+/* The threads that started in the library's code, or on Linux, all but the first. */
+static int threads(void) {
+#ifdef _WIN32
+    typedef LONG(NTAPI * query)(HANDLE, int, void*, ULONG, ULONG*);
+    query ask = (query)(void*)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQueryInformationThread");
+    HANDLE all = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    THREADENTRY32 e;
+    int n = 0;
+    e.dwSize = sizeof e;
+    for (BOOL more = Thread32First(all, &e); more; more = Thread32Next(all, &e)) {
+        if (e.th32OwnerProcessID != GetCurrentProcessId()) continue;
+        HANDLE t = OpenThread(THREAD_QUERY_INFORMATION, FALSE, e.th32ThreadID);
+        void* at = NULL;
+        HMODULE in = NULL;
+        if (t && ask(t, 9, &at, sizeof at, NULL) == 0 &&
+            GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCSTR)at, &in) &&
+            in == lib) {
+            n++;
+        }
+        if (t) CloseHandle(t);
+    }
+    CloseHandle(all);
+    return n;
+#elif defined(__linux__)
+    /* Linux still counts a thread for a moment after `pthread_join` gives it back. */
+    int n = 0;
+    for (int tries = 0; tries < 200; tries++) {
+        FILE* f = fopen("/proc/self/status", "r");
+        char line[256];
+        while (f && fgets(line, sizeof line, f)) {
+            if (sscanf(line, "Threads: %d", &n) == 1) break;
+        }
+        if (f) fclose(f);
+        if (n == 1) break;
+        nap(1);
+    }
+    return n - 1;
+#else
+    return 0;
+#endif
+}
+
+static int open_library(const char* path) {
+    lib = load(path);
+    if (!lib) return 0;
+    init = (void (*)(void))find(lib, "calx_init");
+    down = (int (*)(void))find(lib, "calx_shutdown");
+    sum = (int64_t(*)(uint64_t))find(lib, "core_sum");
+    each = (int32_t(*)(int32_t, void (*)(int32_t)))find(lib, "core_each");
+    bad = (int32_t(*)(int32_t))find(lib, "core_bad");
+    serve = (void (*)(void (*)(int32_t)))find(lib, "core_serve");
+    sleeper = (void (*)(void))find(lib, "core_sleeper");
+    workers = (void (*)(uint32_t))find(lib, "core_workers");
+    ordered = (int64_t(*)(uint64_t, uint64_t))find(lib, "core_ordered");
+    on_panic = (void (*)(void (*)(void*, const void*), void*))find(lib, "calx_on_panic");
+    return init && down && sum && each && bad && serve && sleeper && workers && ordered && on_panic;
+}
+
+/* Unloads the library, and says whether it went, within a few seconds if a thread of its was still
+ * ending. Only Windows says; elsewhere a library can stay for reasons of the system's own. */
+static int unloaded(const char* path) {
+    unload(lib);
+#ifdef _WIN32
+    const char* name = strrchr(path, '\\') ? strrchr(path, '\\') + 1 : path;
+    for (int i = 0; i < 5000; i++) {
+        if (!GetModuleHandleA(name)) return 1;
+        nap(1);
+    }
+    return 0;
+#else
+    (void)path;
+    return 1;
+#endif
+}
+
+/* What the process has used up to now: its processor time and the time that has passed, in
+ * milliseconds, how often it has read and written or how much, and the most memory it has had. */
+struct used {
+    double ran, at;
+    uint64_t moved, memory;
+};
+
+static struct used used_now(void) {
+    struct used u = {0, 0, 0, 0};
+#ifdef _WIN32
+    static double cycles;
+    LARGE_INTEGER rate, a, b;
+    ULONG64 from, to;
+    QueryPerformanceFrequency(&rate);
+    if (cycles == 0) {
+        /* How many cycles a millisecond of work is: the most of twenty tries, since a thread that's
+         * switched out in the middle of one has fewer. */
+        for (int i = 0; i < 20; i++) {
+            QueryPerformanceCounter(&a);
+            QueryThreadCycleTime(GetCurrentThread(), &from);
+            do {
+                QueryPerformanceCounter(&b);
+            } while (b.QuadPart - a.QuadPart < rate.QuadPart / 1000);
+            QueryThreadCycleTime(GetCurrentThread(), &to);
+            double had = (double)(to - from) * (double)rate.QuadPart / 1000 / (double)(b.QuadPart - a.QuadPart);
+            if (had > cycles) cycles = had;
+        }
+    }
+    IO_COUNTERS io;
+    PROCESS_MEMORY_COUNTERS memory;
+    GetProcessIoCounters(GetCurrentProcess(), &io);
+    K32GetProcessMemoryInfo(GetCurrentProcess(), &memory, sizeof memory);
+    u.moved = io.ReadOperationCount + io.WriteOperationCount;
+    u.memory = memory.PeakPagefileUsage;
+    QueryProcessCycleTime(GetCurrentProcess(), &to);
+    u.ran = (double)to / cycles;
+    QueryPerformanceCounter(&b);
+    u.at = (double)b.QuadPart * 1000 / (double)rate.QuadPart;
+#else
+#ifdef __linux__
+    char line[256];
+    unsigned long long n;
+    FILE* f = fopen("/proc/self/io", "r");
+    while (f && fgets(line, sizeof line, f)) {
+        if (sscanf(line, "syscw: %llu", &n) == 1) u.moved = n;
+    }
+    if (f) fclose(f);
+    f = fopen("/proc/self/status", "r");
+    while (f && fgets(line, sizeof line, f)) {
+        if (sscanf(line, "VmPeak: %llu", &n) == 1) u.memory = n << 10;
+    }
+    if (f) fclose(f);
+#elif defined(__APPLE__)
+    struct rusage_info_v4 all;
+    if (proc_pid_rusage(getpid(), RUSAGE_INFO_V4, (rusage_info_t*)&all) == 0) {
+        u.moved = all.ri_logical_writes;
+        u.memory = all.ri_lifetime_max_phys_footprint;
+    }
+#endif
+    struct timespec t;
+    clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &t);
+    u.ran = (double)t.tv_sec * 1000 + (double)t.tv_nsec / 1000000;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    u.at = (double)t.tv_sec * 1000 + (double)t.tv_nsec / 1000000;
+#endif
+    return u;
+}
+
+/* Says which of what was used is too much: more than `ran` or `at` milliseconds, more than 8 MB, or any
+ * input or output at all. */
+static void light(const char* what, struct used u, double ran, double at) {
+    int heavy = 0;
+    printf("%s ", what);
+    if (u.ran > ran) printf("%s%s", heavy++ ? ", " : "isn't light: ", "processor time");
+    if (u.moved > 0) printf("%s%s", heavy++ ? ", " : "isn't light: ", "input and output");
+    if (u.memory > (uint64_t)8 << 20) printf("%s%s", heavy++ ? ", " : "isn't light: ", "memory");
+    if (u.at > at) printf("%s%s", heavy++ ? ", " : "isn't light: ", "time");
+    if (!heavy) printf("is light");
+}
+
+/* What loading the library takes: the least of the time of five loads, since a scanner may read a new
+ * file and other programs run, and all of the rest. */
+static struct used used_by_loading(const char* path) {
+    struct used all = {0, 0, 0, 0};
+    for (int i = 0; i < 5; i++) {
+        struct used from = used_now();
+        library one = load(path);
+        struct used to = used_now();
+        if (!one) exit(6);
+        unload(one);
+        if (i == 0 || to.ran - from.ran < all.ran) all.ran = to.ran - from.ran;
+        if (i == 0 || to.at - from.at < all.at) all.at = to.at - from.at;
+        all.moved += to.moved - from.moved;
+        all.memory += to.memory - from.memory;
+    }
+    return all;
+}
+
+/* What the process uses while nobody asks anything of it for a third of a second: the least processor
+ * time of three times, since on a busy virtual machine a thread that's just waking is charged for the
+ * time the machine itself was kept waiting, and all of the rest. */
+static struct used used_while_idle(void) {
+    struct used all = {0, 0, 0, 0};
+    for (int i = 0; i < 3; i++) {
+        struct used from = used_now();
+        nap(300);
+        struct used to = used_now();
+        if (i == 0 || to.ran - from.ran < all.ran) all.ran = to.ran - from.ran;
+        all.moved += to.moved - from.moved;
+        all.memory += to.memory - from.memory;
+    }
+    return all;
+}
+
+static int64_t want;
+static int good, count, finished, stopped, told;
+
+/* Works for a few milliseconds every so often, as a thread that looks for something to do would. */
+static THREAD works(void* arg) {
+    (void)arg;
+    while (!__atomic_load_n(&stopped, __ATOMIC_SEQ_CST)) {
+        double from = used_now().at;
+        while (used_now().at - from < 10) {
+        }
+        nap(1);
+    }
+    return 0;
+}
+
+static THREAD caller(void* arg) {
+    int mine = 0;
+    (void)arg;
+    for (int i = 0; i < 100; i++) mine += sum(2000) == want;
+    __atomic_fetch_add(&good, mine, __ATOMIC_SEQ_CST);
+    return 0;
+}
+
+/* Half its loops in a chosen order, which run beside the others. */
+static THREAD orderer(void* arg) {
+    int mine = 0;
+    (void)arg;
+    for (int i = 0; i < 100; i++) mine += (i % 2 ? sum(2000) : ordered(2000, (uint64_t)i + 1)) == want;
+    __atomic_fetch_add(&good, mine, __ATOMIC_SEQ_CST);
+    return 0;
+}
+
+static void slow(int32_t i) {
+    if (i < 0) {
+        while (!__atomic_load_n(&stopped, __ATOMIC_SEQ_CST)) nap(1);
+        return;
+    }
+    __atomic_fetch_add(&count, 1, __ATOMIC_SEQ_CST);
+    nap(2);
+    __atomic_fetch_add(&finished, 1, __ATOMIC_SEQ_CST);
+}
+
+static int slow_ran;
+static THREAD slow_caller(void* arg) {
+    (void)arg;
+    slow_ran = each(64, slow);
+    return 0;
+}
+
+static void stops(int32_t i) {
+    if (i != 5) return;
+    down();
+    __atomic_store_n(&stopped, 1, __ATOMIC_SEQ_CST);
+}
+
+static void ended(int32_t n) { __atomic_store_n(&told, n, __ATOMIC_SEQ_CST); }
+
+static const char* ending;
+static void stop_late(void) {
+    char said[64];
+    down();
+    int n = snprintf(said, sizeof said, "%s: stopped as the process ended\n", ending);
+    /* C's own output has ended by now. */
+#ifdef _WIN32
+    DWORD wrote;
+    WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), said, (DWORD)n, &wrote, NULL);
+#else
+    if (write(1, said, (size_t)n) != n) _exit(5);
+#endif
+}
+
+static void quiet(void* ctx, const void* panic) {
+    (void)ctx;
+    (void)panic;
+}
+
+int main(int argc, char** argv) {
+    if (argc < 3) return 2;
+    const char* path = argv[1];
+    const char* part = argv[2];
+    if (!strcmp(part, "noticed")) {
+        if (argc < 4) return 2;
+#ifdef _WIN32
+        SetEnvironmentVariableA("HEAVY", argv[3]);
+#else
+        setenv("HEAVY", argv[3], 1);
+#endif
+        printf("a library that %s%s: ", strcmp(argv[3], "nothing") ? "" : "does ", argv[3]);
+        light("loading", used_by_loading(path), 50, 100);
+        puts("");
+        return 0;
+    }
+    if (!strcmp(part, "works")) {
+        printf("a thread that works: ");
+        used_now();
+        thread t = start(works);
+        nap(20);
+        light("idle", used_while_idle(), 10, 0);
+        puts("");
+        __atomic_store_n(&stopped, 1, __ATOMIC_SEQ_CST);
+        join(t);
+        return 0;
+    }
+    if (!strcmp(part, "weight")) {
+        printf("weight: ");
+        light("loading", used_by_loading(path), 50, 100);
+    }
+    if (strcmp(part, "again") != 0 && !open_library(path)) return 3;
+    if (!strcmp(part, "load")) {
+        int before = threads();
+        nap(20);
+        int after = threads();
+        printf("load: threads %d, threads %d after, gone %d\n", before, after, unloaded(path));
+    } else if (!strcmp(part, "weight")) {
+        light(", idle", used_while_idle(), 10, 0);
+        init();
+        sum(2000);
+        nap(100);
+        light(", started and idle", used_while_idle(), 10, 0);
+        puts("");
+        down();
+    } else if (!strcmp(part, "early")) {
+        sum(1);
+        puts("early: it ran");
+    } else if (!strcmp(part, "again")) {
+        int left = 0, gone = 0, baseline = 0;
+        for (int i = 0; i < 20; i++) {
+            if (!open_library(path)) return 3;
+            for (int k = 0; k < 2; k++) {
+                init();
+                void (*wait_once)(void) = (void (*)(void))find(lib, "core_wait");
+                if (!wait_once) return 5;
+                wait_once();
+                if (!want) want = sum(2000);
+                good += sum(2000) == want;
+                if (down() != 0) return 4;
+                left += threads();
+            }
+            gone += unloaded(path);
+            if (i == 1) baseline = handles();
+        }
+        /* Allow a few lazy handles, but not one more for every load. */
+        int after = handles();
+        if (baseline < 0 || after < 0 || after > baseline + 4) {
+            fprintf(stderr, "handles grew from %d to %d\n", baseline, after);
+            return 6;
+        }
+        printf("again: %d good sums in 20 loads, threads after a stop %d, gone %d\n", good, left, gone);
+    } else if (!strcmp(part, "threads")) {
+        thread t[8];
+        init();
+        want = sum(2000);
+        for (int i = 0; i < 8; i++) t[i] = start(caller);
+        for (int i = 0; i < 8; i++) join(t[i]);
+        int status = down(), left = threads();
+        printf("threads: %d good sums, status %d, threads %d, gone %d\n", good, status, left, unloaded(path));
+    } else if (!strcmp(part, "ordered")) {
+        thread t[8];
+        init();
+        workers(4);
+        want = sum(2000);
+        for (int i = 0; i < 8; i++) t[i] = start(orderer);
+        for (int i = 0; i < 8; i++) join(t[i]);
+        int status = down(), left = threads();
+        printf("ordered: %d good sums, status %d, threads %d, gone %d\n", good, status, left, unloaded(path));
+    } else if (!strcmp(part, "forked")) {
+        int code = 0;
+        init();
+        workers(4);
+        want = sum(2000);
+        void (*pool)(void) = (void (*)(void))find(lib, "core_pool");
+        void (*pool_close)(void) = (void (*)(void))find(lib, "core_pool_close");
+        if (!pool || !pool_close) return 5;
+        pool();
+#ifndef _WIN32
+        /* None of the library's threads is in the child, which stops it, and starts it with new ones. */
+        pid_t child = fork();
+        if (child == 0) {
+            alarm(60);
+            pool_close();
+            int fine = sum(2000) == want && down() == 0;
+            init();
+            fine = fine && sum(2000) == want && down() == 0;
+            _exit(fine ? 0 : 1);
+        }
+        waitpid(child, &code, 0);
+#endif
+        pool_close();
+        int ok = sum(2000) == want, status = down(), left = threads();
+        printf("forked: child %d, sum good %d, status %d, threads %d, gone %d\n", code, ok, status, left, unloaded(path));
+    } else if (!strcmp(part, "busy")) {
+        init();
+        workers(4);
+        thread t = start(slow_caller);
+        while (!__atomic_load_n(&count, __ATOMIC_SEQ_CST)) nap(0);
+        down();
+        int done = __atomic_load_n(&finished, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&stopped, 1, __ATOMIC_SEQ_CST);
+        join(t);
+        /* The call's second loop came after the stop, so it started no thread. */
+        int left = threads();
+        printf("busy: %d of 64 iterations done as it stopped, sum good %d, threads %d, gone %d\n", done, slow_ran == 64, left,
+               unloaded(path));
+    } else if (!strcmp(part, "inside")) {
+        init();
+        int ran = each(64, stops);
+        down();
+        int left = threads();
+        printf("inside: came back %d, sum good %d, threads %d, gone %d\n", stopped, ran == 64, left, unloaded(path));
+    } else if (!strcmp(part, "panic")) {
+        init();
+        want = sum(2000);
+        on_panic(quiet, NULL);
+        int gave = bad(-1), status = down(), left = threads();
+        init();
+        int ok = sum(2000) == want, again = down();
+        printf("panic: %d, status %d, threads %d, then sum good %d, status %d, gone %d\n", gave, status, left, ok, again,
+               unloaded(path));
+    } else if (!strcmp(part, "service")) {
+        init();
+        serve(ended);
+        down();
+#ifndef _WIN32
+        /* Nothing holds the library for the thread here, so it has to have ended. */
+        while (!__atomic_load_n(&told, __ATOMIC_SEQ_CST)) nap(1);
+#ifdef __linux__
+        for (int i = 0; i < 25 && threads(); i++) {
+        }
+#else
+        nap(200);
+#endif
+#endif
+        int gone = unloaded(path);
+        printf("service: told %d, gone %d\n", __atomic_load_n(&told, __ATOMIC_SEQ_CST), gone);
+    } else if (!strcmp(part, "exit") || !strcmp(part, "killed") || !strcmp(part, "asleep")) {
+        library late = argc > 3 ? load(argv[3]) : NULL;
+        void (**call)(void) = late ? (void (**)(void))find(late, "late_call") : NULL;
+        if (!call) return 4;
+        *call = stop_late;
+        ending = part;
+        init();
+        sum(2000);
+        if (!strcmp(part, "killed")) {
+            /* In the middle of a loop on another thread. */
+            start(slow_caller);
+            while (!__atomic_load_n(&count, __ATOMIC_SEQ_CST)) nap(0);
+        }
+        if (!strcmp(part, "asleep")) sleeper();
+    } else if (!strcmp(part, "left")) {
+        /* Never stopped: its threads keep it loaded, so they still have their code. */
+        init();
+        sum(2000);
+#ifdef _WIN32
+        unload(lib);
+        nap(100);
+        const char* name = strrchr(path, '\\') ? strrchr(path, '\\') + 1 : path;
+        printf("left: loaded %d\n", GetModuleHandleA(name) != NULL);
+#else
+        printf("left: loaded 1\n");
+#endif
+    }
+    return 0;
+}

@@ -60,7 +60,9 @@ impl Task for Panicker {
         push_context_values("chunk", [-3, 7])
         if self.what == "segv" {
             // Far past the end of the address space, by a distance the compiler can't know.
-            let xs: List<i64> = [1, 2]
+            // The list is on the heap, as one that grows is: clang can leave out a read past a constant.
+            var xs: List<i64> = [1, 2]
+            xs.push(3)
             unsafe {
                 let p = xs.as_ptr().add(self.what.len() << 44)
                 println("{p.read()}")

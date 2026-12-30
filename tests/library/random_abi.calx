@@ -1,0 +1,323 @@
+// What crosses between C and Calx, written at random. Structs with `@repr(c)`, of every width, floats, bools,
+// pointers, C functions, arrays and structs in structs: C fills one in the middle of an array and the library
+// reads each field, then the library writes one and C compares every byte of each field, and of what's beside
+// it. Functions of up to 12 parameters: C calls the library with values, those at the ends of each type among
+// them, and the library calls a C function it's given and gets one back. The host is compiled as C and as C++,
+// where the header's own checks of sizes and places hold as well, and the library is built both ways.
+// The same calls and pointers without `unsafe` are refused, each at its line.
+// CALX_TEST_INPUTS makes it more programs, and CALX_TEST_SEED others.
+// mode: once
+import std.check.{Source, check}
+import std.env.{os, variable}
+import std.fs.{remove_dir_all, temp_dir, write_text}
+import std.process.{Command}
+
+/// A type C and Calx both have, as each writes it.
+struct Type {
+    calx: String
+    c: String
+    bits: u32
+    /// `i`, `u`, `f`, `b`, `p` or `n`: signed, unsigned, float, bool, pointer or C function.
+    kind: char
+}
+
+fn scalar(s: mut Source) -> Type {
+    let n = s.pick(15)
+    if n < 4 {
+        let bits = [8u32, 16, 32, 64][n]
+        return Type { calx: "i{bits}", c: "int{bits}_t", bits: bits, kind: 'i' }
+    }
+    if n < 8 {
+        let bits = [8u32, 16, 32, 64][n - 4]
+        return Type { calx: "u{bits}", c: "uint{bits}_t", bits: bits, kind: 'u' }
+    }
+    return match n {
+        8 => Type { calx: "f32", c: "float", bits: 32, kind: 'f' },
+        9 | 10 => Type { calx: "f64", c: "double", bits: 64, kind: 'f' },
+        11 => Type { calx: "bool", c: "bool", bits: 1, kind: 'b' },
+        12 => Type { calx: "*u8", c: "uint8_t*", bits: 64, kind: 'p' },
+        13 => Type { calx: "*const i32", c: "const int32_t*", bits: 64, kind: 'p' },
+        _ => Type { calx: "extern \"C\" fn(u16) -> i64", c: "x_fn", bits: 64, kind: 'n' },
+    }
+}
+
+/// A value, as Calx and C write it.
+struct Value {
+    calx: String
+    c: String
+}
+
+impl Type {
+    fn value(self, s: mut Source) -> Value {
+        // The bits of one: often all of them, none, or just the highest.
+        let any = s.uint(0, u64.MAX)
+        let bits = match s.pick(6) {
+            0 => 0u64,
+            1 => u64.MAX,
+            2 => 1u64 << (self.bits - 1),
+            3 => (1u64 << (self.bits - 1)) - 1,
+            _ => any,
+        } & (if self.bits == 64 { u64.MAX } else { (1u64 << self.bits) - 1 })
+        return match self.kind {
+            'i' => Value { calx: "{self.calx}.wrap(0x{bits:x}u64)", c: "(({self.c})UINT64_C(0x{bits:x}))" },
+            'u' => Value { calx: "0x{bits:x}{self.calx}", c: "(({self.c})UINT64_C(0x{bits:x}))" },
+            'f' => Value { calx: "{self.calx}.from_bits(0x{bits:x})", c: "x_f{self.bits}(UINT64_C(0x{bits:x}))" },
+            'b' => Value { calx: "{bits == 1}", c: "{bits == 1}" },
+            'n' => Value { calx: "usize.wrap(0x{bits:x}u64).to_fn<{self.calx}>()", c: "(({self.c})(uintptr_t)UINT64_C(0x{bits:x}))" },
+            _ => {
+                let to = self.calx.replace("*const ", "").replace("*", "")
+                Value { calx: "usize.wrap(0x{bits:x}u64).to_ptr<{to}>()", c: "(({self.c})(uintptr_t)UINT64_C(0x{bits:x}))" }
+            },
+        }
+    }
+
+    /// Whether `at` holds something else than `v`, in Calx: bit for bit, so a float that isn't a number counts.
+    fn differs(self, at: String, v: String) -> String {
+        return match self.kind {
+            'f' => "{at}.to_bits() != {v}.to_bits()",
+            'p' | 'n' => "{at}.addr() != {v}.addr()",
+            _ => "{at} != {v}",
+        }
+    }
+
+    /// `code`, which is about a value of it, in `unsafe` where that's needed.
+    fn guarded(self, code: String) -> String {
+        return if self.kind == 'p' or self.kind == 'n' { "unsafe \{ {code} \}" } else { code.copy() }
+    }
+}
+
+/// A field, or an element or field in one: where it is, and its type.
+struct Leaf {
+    at: String
+    ty: Type
+}
+
+struct Struct {
+    leaves: List<Leaf>
+    /// How a value of it's written in Calx, with `@` where the next leaf's goes.
+    form: String
+}
+
+struct Writer {
+    s: Source
+    structs: List<Struct>
+    lib: String
+    host: String
+    main: String
+}
+
+impl Writer {
+    fn structure(mut self) {
+        let id = self.structs.len()
+        var leaves: List<Leaf> = []
+        var forms: List<String> = []
+        self.lib.push_str("\n@repr(c, \"x_s{id}\")\nstruct S{id} \{\n")
+        for k in 0..1 + self.s.pick(9) {
+            let nested = id > 0 and self.s.pick(4) == 0
+            let of = if nested { self.s.pick(id) } else { 0 }
+            let ty = scalar(mut self.s)
+            // An array can't hold pointers.
+            let many = if self.s.pick(4) != 0 or (not nested and (ty.kind == 'p' or ty.kind == 'n')) { 0usize } else { 1 + self.s.pick(5) }
+            let name = if nested { "S{of}" } else { ty.calx.copy() }
+            self.lib.push_str("    f{k}: {if many == 0 { name.copy() } else { "[{name}; {many}]" }}\n")
+            var each: List<String> = []
+            for i in 0..many.max(1) {
+                let at = if many == 0 { "f{k}" } else { "f{k}[{i}]" }
+                if nested {
+                    let inner = self.structs[of].copy()
+                    for l in inner.leaves {
+                        leaves.push(Leaf { at: "{at}.{l.at}", ty: l.ty.copy() })
+                    }
+                    each.push(inner.form)
+                } else {
+                    leaves.push(Leaf { at: at, ty: ty.copy() })
+                    each.push("@")
+                }
+            }
+            forms.push("f{k}: {if many == 0 { each[0].copy() } else { "[{each.join(", ")}]" }}")
+        }
+        self.lib.push_str("\}\n")
+        let form = "S{id} \{ {forms.join(", ")} \}"
+        self.lib.push_str("\n@export_c\nfn look{id}(p: *const S{id}) -> u32 \{\n    let v = unsafe \{ p.add(1).read() \}\n")
+        self.host.push_str("\nstatic void s{id}(void) \{\n    x_s{id} v[3];\n    memset(v, 0x5A, sizeof v);\n")
+        for (i, l) in leaves.enumerate() {
+            let v = l.ty.value(mut self.s)
+            self.lib.push_str("    if {l.ty.guarded(l.ty.differs("v.{l.at}", v.calx))} \{\n        return {i + 1}\n    \}\n")
+            self.host.push_str("    v[1].{l.at} = {v.c};\n")
+        }
+        self.lib.push_str("    return 0\n\}\n")
+        self.host.push_str("    say(\"look{id}\", look{id}(v));\n    fill{id}(v + 1);\n")
+        var filled = form.copy()
+        for (i, l) in leaves.enumerate() {
+            let v = l.ty.value(mut self.s)
+            if let (a, b) = filled.split_once("@") {
+                filled = "{a}{v.calx}{b}"
+            }
+            self.host.push_str("    \{ {l.ty.c} w = {v.c}; say(\"fill{id}\", memcmp(&w, &v[1].{l.at}, sizeof w) ? {i + 1} : 0); \}\n")
+        }
+        self.host.push_str("    say(\"beside{id}\", beside(&v[0], sizeof v[0]) + beside(&v[2], sizeof v[2]));\n\}\n")
+        self.lib.push_str("\n@export_c\nfn fill{id}(p: *S{id}) \{\n    unsafe \{\n        p.write({filled})\n    \}\n\}\n")
+        self.main.push_str("    s{id}();\n")
+        self.structs.push(Struct { leaves: leaves, form: form })
+    }
+
+    fn function(mut self, id: usize) {
+        let count = self.s.pick(13)
+        var params: List<String> = []
+        var types: List<String> = []
+        var c_params: List<String> = []
+        var sent: List<String> = []
+        var checks = String()
+        var given: List<String> = []
+        var c_checks = String()
+        for k in 0..count {
+            let ty = scalar(mut self.s)
+            let to = ty.value(mut self.s)
+            let back = ty.value(mut self.s)
+            params.push("a{k}: {ty.calx}")
+            types.push(ty.calx.copy())
+            c_params.push("{ty.c} a{k}")
+            sent.push(to.c)
+            checks.push_str("    if {ty.guarded(ty.differs("a{k}", to.calx))} \{\n        return {k + 1}\n    \}\n")
+            given.push(back.calx)
+            c_checks.push_str("    \{ {ty.c} w = {back.c}; say(\"back{id}\", memcmp(&w, &a{k}, sizeof w) ? {k + 1} : 0); \}\n")
+        }
+        let ty = scalar(mut self.s)
+        let back = ty.value(mut self.s)
+        let out = ty.value(mut self.s)
+        self.lib.push_str("\n@export_c\nfn take{id}({params.join(", ")}) -> u32 \{\n{checks}    return 0\n\}\n")
+        let points = ty.kind == 'p' or ty.kind == 'n'
+        let gives = if points { "    unsafe \{\n        return {out.calx}\n    \}\n" } else { "    return {out.calx}\n" }
+        self.lib.push_str("\n@export_c\nfn give{id}() -> {ty.calx} \{\n{gives}\}\n")
+        // The call is on a line of its own, which is where it needs its `unsafe`.
+        self.lib.push_str("\n@export_c\nfn call{id}(f: extern \"C\" fn({types.join(", ")}) -> {ty.calx}) -> bool \{\n    unsafe \{\n        let r = f({given.join(", ")})\n        if {ty.differs("r", back.calx)} \{\n            return false\n        \}\n    \}\n    return true\n\}\n")
+        self.host.push_str("\nstatic {ty.c} back{id}({if c_params.is_empty() { String("void") } else { c_params.join(", ") }}) \{\n{c_checks}    calls++;\n    return {back.c};\n\}\n")
+        self.host.push_str("\nstatic void f{id}(void) \{\n    say(\"take{id}\", take{id}({sent.join(", ")}));\n    \{ {ty.c} w = {out.c}; {ty.c} r = give{id}(); say(\"give{id}\", memcmp(&w, &r, sizeof w) != 0); \}\n    say(\"call{id}\", call{id}(back{id}) ? 0 : 1);\n\}\n")
+        self.main.push_str("    f{id}();\n")
+    }
+}
+
+const HOST: str = #"
+#include <stdio.h>
+#include <string.h>
+#include "lib.h"
+
+typedef int64_t (*x_fn)(uint16_t);
+
+static int calls;
+
+static void say(const char* what, unsigned at) {
+    if (at) printf("%s: %u\n", what, at);
+}
+
+static float x_f32(uint64_t bits) {
+    uint32_t low = (uint32_t)bits;
+    float f;
+    memcpy(&f, &low, sizeof f);
+    return f;
+}
+
+static double x_f64(uint64_t bits) {
+    double f;
+    memcpy(&f, &bits, sizeof f);
+    return f;
+}
+
+static unsigned beside(const void* p, size_t size) {
+    const unsigned char* b = (const unsigned char*)p;
+    for (size_t i = 0; i < size; i++) {
+        if (b[i] != 0x5A) return 1;
+    }
+    return 0;
+}
+"#
+
+struct Program {
+    lib: String
+    host: String
+    calls: usize
+}
+
+impl Display for Program {
+    fn show(self) {
+        println("{self.lib}\n// host.c\n{self.host}")
+    }
+}
+
+fn program(s: mut Source) -> Program {
+    var w = Writer { s: s.copy(), structs: [], lib: String(), host: String(HOST), main: String() }
+    for _ in 0..w.s.pick(7) {
+        w.structure()
+    }
+    let functions = 1 + w.s.pick(10)
+    for i in 0..functions {
+        w.function(i)
+    }
+    s = w.s
+    let host = "{w.host}\nint main(void) \{\n    calx_init();\n    x_f32(0);\n    x_f64(0);\n    beside(\"\", 0);\n{w.main}    printf(\"called %d\\n\", calls);\n    calx_shutdown();\n    return 0;\n\}\n"
+    return Program { lib: w.lib, host: host, calls: functions }
+}
+
+fn output(exe: String, words: List<String>, dir: String) -> String {
+    let out = Command.new(exe).args(words).dir(dir).output()!
+    return "{out.text()}{out.error_text()}{if out.status.success() { String() } else { "[{out.status}]\n" }}".replace("\r", "")
+}
+
+fn crosses(p: Program) {
+    let dir = temp_dir()!
+    let calx = variable("CALX") ?? String("calx")
+    let clang = variable("CALX_CC") ?? String("clang")
+    write_text("{dir}/lib.calx", p.lib)!
+    write_text("{dir}/host.c", p.host)!
+    let name = match os() {
+        "windows" => "lib.dll",
+        "macos" => "liblib.dylib",
+        _ => "liblib.so",
+    }
+    for (mode, language) in [("--debug", "-std=c11"), ("--release", "-xc++")] {
+        var build: List<String> = ["build", "--cdylib", "lib.calx", "-o", String(name)]
+        if mode == "--release" {
+            build.push(String(mode))
+        }
+        let built = output(calx, build, dir)
+        assert(built.is_empty(), built)
+        var words: List<String> = [String(language), "-Wall", "-Wextra", "-Werror", "-Wno-cast-function-type", "-Wno-unused-function", "host.c", "-xnone"]
+        if os() == "windows" {
+            words.push("lib.lib")
+        } else {
+            words.extend([String(name), if os() == "macos" { "-Wl,-rpath,@loader_path" } else { "-Wl,-rpath,$ORIGIN" }])
+        }
+        let exe = "host{if os() == "windows" { ".exe" } else { "" }}"
+        words.extend(["-o", exe.copy()])
+        let compiled = output(clang, words, dir)
+        assert(compiled.is_empty(), compiled)
+        let got = output("{dir}/{exe}", [], dir)
+        assert(got == "called {p.calls}\n", "{mode} {language}: {got}")
+    }
+    remove_dir_all(dir)!
+}
+
+/// The library with every `unsafe` taken out: each line that needed it is refused, and no other.
+fn refused(p: Program) {
+    let dir = temp_dir()!
+    let bare = p.lib.replace("    unsafe \{\n", "    \{\n").replace("unsafe \{ ", "( ")
+    var lines: List<String> = []
+    for l in bare.lines() {
+        lines.push(if l.contains("( ") { l.replace("( ", "(").replace(" \}", ")") } else { l.copy() })
+    }
+    write_text("{dir}/lib.calx", lines.join("\n"))!
+    let got = output(variable("CALX") ?? String("calx"), ["check", "lib.calx"], dir)
+    remove_dir_all(dir)!
+    for (i, line) in lines.enumerate() {
+        let here = got.lines().filter(|l| l.contains("lib.calx:{i + 1}:") and l.contains(" error: "))
+        let needs = line.contains("= f(") or line.contains(".addr()") or line.contains(".add(") or line.contains("p.write(") or line.contains(".to_ptr<") or line.contains(".to_fn<")
+        assert(here.is_empty() != needs and here.all(|l| l.contains("`unsafe`")), "line {i + 1}: {line.trim()}: {here}\n{got}")
+    }
+}
+
+fn main() {
+    check(program, crosses, inputs: 4)
+    println("crossed")    // out: crossed
+    check(program, refused, inputs: 6)
+    println("refused")    // out: refused
+}

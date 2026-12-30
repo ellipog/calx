@@ -31,6 +31,9 @@
  *
  * WebSockets, behind std.http.websocket, are at the end of the file: on libcurl's connections on
  * Linux and macOS, on Network.framework's on iOS, and on Winsock and Schannel on Windows. */
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE /* dladdr */
+#endif
 #include "calx_rt_internal.h"
 
 #include <stdio.h>
@@ -2883,6 +2886,12 @@ static void pool_open(pool* p) {
         fcntl(p->wake[i], F_SETFD, FD_CLOEXEC);
         fcntl(p->wake[i], F_SETFL, fcntl(p->wake[i], F_GETFL) | O_NONBLOCK);
     }
+#ifdef CX_STATICLIB
+    /* The thread never ends, so a host that closes the library mustn't take its code: this keeps it
+     * loaded, and a library opened again is the same one. */
+    Dl_info in;
+    if (dladdr((void*)(uintptr_t)transfers, &in) && in.dli_fname) (void)dlopen(in.dli_fname, RTLD_NOW | RTLD_NOLOAD | RTLD_NODELETE);
+#endif
     pthread_t t;
     if (cx_os_thread(&t, transfers, p) != 0) return;
     pthread_detach(t);

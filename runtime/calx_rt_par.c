@@ -271,6 +271,11 @@ typedef struct {
     cx_u32 parked;
     cx_u32* active;
     cx_u32 bit;
+#ifdef _WIN32
+    HANDLE thread; /* the worker's, for the thread that ends it */
+#else
+    pthread_t thread;
+#endif
     PAR_SHARED cx_u32 group_active;
 #ifdef __linux__
     cx_u32* epoch; /* the first worker's epoch in this group of 32 */
@@ -290,10 +295,10 @@ typedef struct par_pool {
     PAR_SHARED cx_u64 open;          /* bit k: `nest[k]` is open */
     PAR_SHARED cx_u32 help_word;     /* changes when an inner job opens or the top job's chunks finish */
     PAR_SHARED cx_u32 help_sleepers; /* threads asleep on it */
-    PAR_SHARED cx_u32 busy;          /* a program's pool: a thread runs a loop on it */
+    PAR_SHARED cx_u32 busy;          /* a program's pool, or a library's main one: a thread runs a loop on it */
     PAR_SHARED cx_u32 busy_sleepers; /* threads asleep waiting for it */
-    PAR_SHARED cx_u32 alive;         /* a program's pool: workers that haven't stopped */
-    cx_u32 stop;                     /* a program's pool: its workers stop */
+    PAR_SHARED cx_u32 alive;         /* workers that haven't stopped */
+    cx_u32 stop;                     /* its workers stop */
     /* How long workers spin waiting for the next loop, and whether the running top job's site
      * opened inner jobs the last time it ran; only the owner writes them, and only when they
      * change, so back-to-back loops never bounce this cache line (CLX-658). */
@@ -303,12 +308,16 @@ typedef struct par_pool {
     PAR_SHARED cx_u64 offer; /* sparse top job's word and remaining worker slots */
     cx_u32 offer_width;
     PAR_SHARED cx_u32 opened; /* inner jobs opened, ever */
-    cx_usize target;          /* threads to use, its owner included; 0 in the main pool until set or read */
     /* Owner-only fields on their own cache line, away from worker reads. */
     PAR_SHARED cx_u64 closed_at; /* when the last top job closed, by `cx_clock_ns`, or 0 */
     par_line** lines;            /* each worker's, by its number, which only the owner reads */
     cx_usize lines_cap;
     cx_usize started;            /* worker threads started */
+    /* What's from here on stays when a forked process empties the pool (`par_here`). */
+    cx_usize target; /* threads to use, its owner included; 0 in the main pool until set or read */
+#if defined(CX_STATICLIB) && !defined(_WIN32)
+    pid_t pid; /* the process that uses it, 0 before any, or its negative while that empties it */
+#endif
 } par_pool;
 
 static par_pool par_main = {.top = {.panic = PAR_NONE}};
@@ -325,8 +334,13 @@ static _Thread_local cx_u32 par_victim; /* the range it last took chunks from */
 static _Thread_local par_line* par_mine; /* a worker's own line */
 /* The pool of the loop this thread runs alone, outside a chunk. */
 static _Thread_local struct par_pool* par_home;
-/* The program's pool this thread has taken to run a loop on, which a panic in a static library
- * gives back (CLX-407). */
+#ifdef CX_SCHED
+/* The pool of this thread's own, for loops of a check's or in a chosen order (`par_checked`). */
+static _Thread_local struct par_pool* own;
+void cx_sched_thread_ends(void);
+#endif
+/* The program's pool this thread has taken to run a loop on, or a library's main one, which a panic
+ * in a static library gives back (CLX-407). */
 static _Thread_local struct par_pool* par_taken;
 
 static void par_pause(void) { CX_SPIN_PAUSE(); }
@@ -644,8 +658,11 @@ static __attribute__((noinline)) cx_u64 par_claim(par_job* j, int owner, par_met
     par_chunk = was_chunk;
     par_owner = was_owner;
     par_buffered = was != 0 || par_sink;
-    my_ctx.outer = was_outer;
-    my_ctx.outer_depth = was_outer_depth;
+    /* The owner's never changed, and a helper that panics may be reading them. */
+    if (!owner) {
+        my_ctx.outer = was_outer;
+        my_ctx.outer_depth = was_outer_depth;
+    }
     my_ctx.depth = was_depth;
     return ran;
 }
@@ -1817,6 +1834,10 @@ CX_COLD void catch_fatal_end(void) {
     end_now(101);
 }
 
+#ifdef CX_SCHED
+static void par_own_done(void);
+#endif
+
 static void lib_save(lib_state* s) {
     s->fmt_to = fmt_to;
     s->to_stderr = to_stderr;
@@ -1900,6 +1921,9 @@ static void lib_restore(const lib_state* s) {
     par_cur = s->par_cur;
     par_chunk = s->par_chunk;
     par_home = s->par_home;
+#ifdef CX_SCHED
+    par_own_done();
+#endif
     par_taken = s->par_taken;
     par_slot = s->par_slot;
 #ifdef CX_STATICLIB
@@ -2996,6 +3020,13 @@ void cx_set_workers(cx_usize n) {
         panic_text("can't change the number of workers on a thread `Thread.spawn` started, whose loops run on it alone");
         cx_panic_end();
     }
+#ifndef CX_STATICLIB
+    if (!cx_rt_main_thread) {
+        cx_panic_begin("std.pool.set_workers");
+        panic_text("can't change the number of workers on a thread C started, whose loops run on it alone");
+        cx_panic_end();
+    }
+#endif
     par_main.target = n;
 }
 
@@ -3042,15 +3073,61 @@ static void par_start_workers(par_pool* p, cx_usize threads) {
         __atomic_fetch_add(&p->alive, 1, __ATOMIC_SEQ_CST);
 #ifdef _WIN32
         HANDLE h;
-        if (cx_os_thread(&h, par_thread, s)) par_fail("panic at <parallel>: can't start a worker thread\n");
-        CloseHandle(h);
 #else
-        pthread_t t;
-        if (cx_os_thread(&t, par_thread, s)) par_fail("panic at <parallel>: can't start a worker thread\n");
-        pthread_detach(t);
+        pthread_t h;
 #endif
+        if (cx_os_thread(&h, par_thread, s)) par_fail("panic at <parallel>: can't start a worker thread\n");
+        line->thread = h;
         p->started++;
     }
+}
+
+/* Ends `p`'s workers, once no loop runs on it, which its caller has taken. Another loop on it starts
+ * new ones. When this returns, none of them runs any of this code, so a host can unload it. */
+static void par_end_workers(par_pool* p) {
+    __atomic_store_n(&p->stop, 1, __ATOMIC_SEQ_CST);
+    par_notify(p, 0, p->started, 0, 1, 0);
+    for (unsigned spins = 0; __atomic_load_n(&p->alive, __ATOMIC_SEQ_CST); spins++) {
+        if (spins < 4096) par_pause();
+        else par_yield();
+    }
+#ifdef _WIN32
+    /* They're past everything here, and hold a library's DLL until they've ended. A thread's end
+     * waits for the loader's lock, which a host that shuts a library down from its `DllMain` holds,
+     * so this doesn't wait for good. */
+    ULONGLONG until = GetTickCount64() + 2000;
+#endif
+    for (cx_usize k = 0; k < p->started; k++) {
+#ifdef _WIN32
+        ULONGLONG now = GetTickCount64();
+        WaitForSingleObject(p->lines[k]->thread, now < until ? (DWORD)(until - now) : 0);
+        CloseHandle(p->lines[k]->thread);
+#else
+        pthread_join(p->lines[k]->thread, NULL);
+#endif
+        par_aligned_free(p->lines[k]);
+    }
+    free(p->lines);
+    p->lines = NULL;
+    p->lines_cap = p->started = 0;
+    __atomic_store_n(&p->stop, 0, __ATOMIC_SEQ_CST);
+}
+
+/* What a job keeps from one loop to the next. */
+static void par_free_job(par_job* j) {
+    free(j->done);
+    free(j->outs);
+    if (j->ranges) par_aligned_free(j->ranges);
+    j->done = NULL;
+    j->outs = NULL;
+    j->ranges = NULL;
+    j->cap = 0;
+    j->ranges_cap = 0;
+}
+
+static void par_free_jobs(par_pool* p) {
+    par_free_job(&p->top);
+    for (int k = 0; k < PAR_NESTED; k++) par_free_job(&p->nest[k]);
 }
 
 /* Sets up `j` of `p` for iterations `base` to `base + n` of `body`, as its owner, on `threads`
@@ -3094,7 +3171,8 @@ static void par_setup(par_pool* p, par_job* j, cx_u64 base, cx_u64 n, par_body b
     j->n = n;
     j->chunk = chunk;
     j->chunks = chunks;
-    j->panic = PAR_NONE;
+    /* A worker that helped with the last loop may still look at it, before it sees that loop is over. */
+    __atomic_store_n(&j->panic, PAR_NONE, __ATOMIC_RELAXED);
     j->caught = catch_job();
     j->cap_chunk = PAR_NONE;
     j->ctx_owner = &my_ctx;
@@ -3267,6 +3345,92 @@ static void par_top(par_pool* p, cx_usize threads, cx_u64 base, cx_u64 n, par_bo
     if (!par_order || site) par_learn(site, body, m.ticks, m.iters);
 }
 
+#if defined(CX_STATICLIB) && !defined(_WIN32)
+/* Before a thread takes `p`. In a process a host forked, neither the workers nor a thread that had the
+ * pool is there, only what they left in it: the first thread to come empties it, rather than wait for
+ * them, so that it's as a new one. It frees nothing, as one of them could have been about to. */
+static void par_here(par_pool* p) {
+    pid_t me = getpid();
+    for (;;) {
+        pid_t was = __atomic_load_n(&p->pid, __ATOMIC_ACQUIRE);
+        if (was == me) return;
+        if (was == -me) {
+            par_yield();
+            continue;
+        }
+        if (!__atomic_compare_exchange_n(&p->pid, &was, was ? -me : me, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) continue;
+        if (!was) return;
+        memset(p, 0, offsetof(par_pool, target));
+        p->top.panic = PAR_NONE;
+        __atomic_store_n(&p->pid, me, __ATOMIC_RELEASE);
+        return;
+    }
+}
+#else
+#define par_here(p) ((void)0)
+#endif
+
+/* Waits until no other thread runs a loop on `p`, and takes it. */
+static void par_take(par_pool* p) {
+    par_here(p);
+    for (unsigned spins = 0;; spins++) {
+        cx_u32 was = 0;
+        if (__atomic_compare_exchange_n(&p->busy, &was, 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
+        if (spins < 4096) {
+            par_pause();
+            continue;
+        }
+        __atomic_fetch_add(&p->busy_sleepers, 1, __ATOMIC_SEQ_CST);
+        if (__atomic_load_n(&p->busy, __ATOMIC_SEQ_CST)) par_sleep(&p->busy, 1);
+        __atomic_fetch_sub(&p->busy_sleepers, 1, __ATOMIC_RELAXED);
+    }
+}
+
+static void par_give(par_pool* p) {
+    __atomic_store_n(&p->busy, 0, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&p->busy_sleepers, __ATOMIC_SEQ_CST)) par_wake(&p->busy);
+}
+
+#ifdef CX_STATICLIB
+/* Any thread of the host's can call in and run a loop, but one at a time runs one on the main pool.
+ * Another's runs on that thread alone, with the same result, rather than wait: what the first one's
+ * chunks call could be waiting for it. So do the loops of a call still going as the library stops,
+ * whose workers are ending. */
+static int par_take_main(par_pool* p) {
+    par_here(p);
+    cx_u32 was = 0;
+    if (!__atomic_compare_exchange_n(&p->busy, &was, 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return 0;
+    if (__atomic_load_n(&lib_runs, __ATOMIC_ACQUIRE) > __atomic_load_n(&lib_stopped, __ATOMIC_SEQ_CST)) return 1;
+    par_give(p);
+    return 0;
+}
+
+#ifdef _WIN32
+/* Whether the process is ending. Windows has ended every other thread by then, wherever it was, so
+ * none is left to end a loop or to say it has stopped. */
+int cx_rt_os_ending(void) {
+    typedef BOOLEAN(NTAPI * ending_fn)(void);
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    ending_fn ending = ntdll ? (ending_fn)(void*)GetProcAddress(ntdll, "RtlDllShutdownInProgress") : NULL;
+    return ending && ending();
+}
+#endif
+
+/* As the library stops: ends the main pool's workers, after the loop another thread is running on it.
+ * Not from inside a loop of the library's own, which would wait for itself, nor from a host's
+ * `DllMain` or static destructor as the process ends, when there's nothing left to wait for. */
+void cx_rt_par_end_main(void) {
+    if (par_depth) return;
+#ifdef _WIN32
+    if (cx_rt_os_ending()) return;
+#endif
+    par_take(&par_main);
+    par_end_workers(&par_main);
+    par_free_jobs(&par_main);
+    par_give(&par_main);
+}
+#endif
+
 /* `n` iterations of `body` on `p`, on `threads` threads: a loop of its own, or one inside a chunk
  * of `p`'s, or on this thread when it has one thread, one iteration, or every inner slot taken,
  * or looks like little work. */
@@ -3294,6 +3458,20 @@ static void par_run(par_pool* p, cx_usize threads, cx_u64 n, par_body body, void
         par_depth--;
     } else if (par_cur) {
         par_learn(site, body, m.ticks, m.iters);
+#ifdef CX_STATICLIB
+    } else if (p == &par_main && par_taken != p) {
+        if (par_take_main(p)) {
+            par_pool* was = par_taken;
+            par_taken = p;
+            par_top(p, threads, base, n, body, ctx, site);
+            par_taken = was;
+            par_give(p);
+        } else {
+            par_depth++;
+            body(ctx, base, n);
+            par_depth--;
+        }
+#endif
     } else {
         par_top(p, threads, base, n, body, ctx, site);
     }
@@ -3302,11 +3480,10 @@ static void par_run(par_pool* p, cx_usize threads, cx_u64 n, par_body body, void
 
 #ifdef CX_SCHED
 /* A thread of a check's runs its loops on a pool of its own, with no workers: it can be stopped
- * between two of a loop's steps while another runs one of its own. So does one `Thread.spawn` started
- * whose loops run in a chosen order, as the main pool is the main thread's. Nothing uses the pool as a
- * loop that's inside no other starts, so what a run that was cut short left in it goes. */
+ * between two of a loop's steps while another runs one of its own. So does one whose loops run in a
+ * chosen order, unless it's a program's main thread, whose pool the main one is. Nothing uses the pool as
+ * a loop that's inside no other starts, so what a run that was cut short left in it goes. */
 static par_pool* par_pool_alloc(void);
-static _Thread_local par_pool* own;
 static par_pool* par_checked(void) {
     if (!own) {
         own = par_pool_alloc();
@@ -3320,6 +3497,12 @@ static par_pool* par_checked(void) {
         own->nest[k].active = 0;
     }
     return own;
+}
+
+/* The runtime hears of the end of a thread `Thread.spawn` started, and frees its pool then
+ * (`cx_sched_thread_ends`), but not of one C started, so that one's goes once no loop is on it. */
+static void par_own_done(void) {
+    if (own && !par_service && !par_sink && par_home != own) cx_sched_thread_ends();
 }
 #endif
 
@@ -3342,33 +3525,27 @@ __attribute__((noinline, disable_tail_calls)) void cx_parallel(cx_u64 n, void (*
         return;
     }
     par_pool* p = par_cur ? par_cur->pool : par_home ? par_home : &par_main;
-#ifdef CX_SCHED
-    if (p == &par_main && (par_sink || (par_order && par_service))) p = par_checked();
+    /* The main pool is the main thread's, so any other runs its loops alone, whether `Thread.spawn` or
+     * C started it, unless it runs one on a pool of the program's. A library has no main thread: one of
+     * its host's at a time has the pool (`par_take_main`). */
+#ifdef CX_STATICLIB
+    int alone = par_service;
+#else
+    int alone = !cx_rt_main_thread && !par_cur;
 #endif
-    /* The main pool is the main thread's, so a thread `Thread.spawn` started runs its loops alone,
-     * unless it runs one on a pool of the program's. */
-    cx_usize threads = p != &par_main ? p->target : par_service ? 1 : par_threads();
+#ifdef CX_SCHED
+#ifdef CX_STATICLIB
+    int apart = !par_cur;
+#else
+    int apart = alone;
+#endif
+    if (p == &par_main && (par_sink || (par_order && apart))) p = par_checked();
+#endif
+    cx_usize threads = p != &par_main ? p->target : alone ? 1 : par_threads();
     par_run(p, threads, n, body, ctx);
-}
-
-/* Waits until no other thread runs a loop on `p`, and takes it. */
-static void par_take(par_pool* p) {
-    for (unsigned spins = 0;; spins++) {
-        cx_u32 was = 0;
-        if (__atomic_compare_exchange_n(&p->busy, &was, 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
-        if (spins < 4096) {
-            par_pause();
-            continue;
-        }
-        __atomic_fetch_add(&p->busy_sleepers, 1, __ATOMIC_SEQ_CST);
-        if (__atomic_load_n(&p->busy, __ATOMIC_SEQ_CST)) par_sleep(&p->busy, 1);
-        __atomic_fetch_sub(&p->busy_sleepers, 1, __ATOMIC_RELAXED);
-    }
-}
-
-static void par_give(par_pool* p) {
-    __atomic_store_n(&p->busy, 0, __ATOMIC_SEQ_CST);
-    if (__atomic_load_n(&p->busy_sleepers, __ATOMIC_SEQ_CST)) par_wake(&p->busy);
+#ifdef CX_SCHED
+    par_own_done();
+#endif
 }
 
 /* `parallel(pool) for` (CLX-71): the loop on the program's pool `pool`, a `par_pool*` as a number
@@ -3411,22 +3588,8 @@ cx_u64 cx_pool_new(cx_usize threads) {
 void cx_pool_close(cx_u64 pool) {
     par_pool* p = (par_pool*)(uintptr_t)pool;
     par_take(p);
-    __atomic_store_n(&p->stop, 1, __ATOMIC_SEQ_CST);
-    par_notify(p, 0, p->started, 0, 1, 0);
-    for (unsigned spins = 0; __atomic_load_n(&p->alive, __ATOMIC_SEQ_CST); spins++) {
-        if (spins < 4096) par_pause();
-        else par_yield();
-    }
-    free(p->top.done);
-    free(p->top.outs);
-    if (p->top.ranges) par_aligned_free(p->top.ranges);
-    for (cx_usize k = 0; k < p->started; k++) par_aligned_free(p->lines[k]);
-    free(p->lines);
-    for (int k = 0; k < PAR_NESTED; k++) {
-        free(p->nest[k].done);
-        free(p->nest[k].outs);
-        if (p->nest[k].ranges) par_aligned_free(p->nest[k].ranges);
-    }
+    par_end_workers(p);
+    par_free_jobs(p);
     par_aligned_free(p);
 }
 

@@ -36,8 +36,10 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdio.h>
+#include <sys/mman.h>
 #include <time.h>
 #include <unistd.h>
 #ifdef __linux__
@@ -58,12 +60,28 @@ extern void (*cx_signal_at_exit)(int normal, int code);
 #ifdef _WIN32
 extern unsigned cx_signal_console;
 void cx_signal_exit(void);
+/* Sets a handler of the console's events, or takes it back. */
+void cx_console_hook(PHANDLER_ROUTINE handler, int on);
+#endif
+#ifdef CX_STATICLIB
+/* In calx_rt.c: what a library that stops tells this file, and whether this thread's run has stopped. */
+extern void (*cx_staticlib_signals)(int over);
+int cx_staticlib_told(void);
+static void lib_signals(int over);
+#define LIB_TOLD() cx_staticlib_told()
+#else
+#define LIB_TOLD() 0
 #endif
 
 enum { K_INTERRUPT = 0, K_TERMINATE = 1, K_HANGUP = 2, K_USER1 = 3, K_USER2 = 4, K_COUNT = 5 };
 
+#define KINDS ((1u << K_COUNT) - 1)
 static unsigned handled; /* a bit for each kind the program handles */
-static unsigned arrived; /* a bit for each kind that arrived and hasn't been taken */
+/* A bit for each kind that arrived and hasn't been taken. The bits over `KINDS` count how often a
+ * library's threads were told it has stopped, so one about to wait on this word doesn't miss it. */
+static unsigned arrived;
+#define STOPS (1u << 16)
+static unsigned pending(void) { return __atomic_load_n(&arrived, __ATOMIC_ACQUIRE) & KINDS; }
 
 static void check_thread(void) {
     if (cx_in_parallel()) {
@@ -122,13 +140,33 @@ static unsigned events_of(unsigned kinds) {
     return events;
 }
 
+static int installed;
+
+/* What `wait` needs before it looks at anything. */
+static void wait_ready(void) {}
+
 void cx_signal_handle(cx_u32 kinds) {
-    static int installed;
-    kinds &= (1u << K_COUNT) - 1;
+    kinds &= KINDS;
+#ifdef CX_STATICLIB
+    __atomic_store_n(&cx_staticlib_signals, lib_signals, __ATOMIC_SEQ_CST);
+#endif
     __atomic_or_fetch(&cx_signal_console, events_of(kinds), __ATOMIC_SEQ_CST);
     __atomic_or_fetch(&handled, kinds, __ATOMIC_SEQ_CST);
-    if (!__atomic_exchange_n(&installed, 1, __ATOMIC_ACQ_REL)) SetConsoleCtrlHandler(on_control, TRUE);
+    if (!__atomic_exchange_n(&installed, 1, __ATOMIC_ACQ_REL)) cx_console_hook(on_control, 1);
 }
+
+#ifdef CX_STATICLIB
+static void lib_signals(int over) {
+    __atomic_fetch_add(&arrived, STOPS, __ATOMIC_SEQ_CST);
+    WakeByAddressAll(&arrived);
+    if (!over) return;
+    /* Until the handler is gone, it leaves each event to the host's. */
+    __atomic_store_n(&handled, 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&cx_signal_console, 0, __ATOMIC_SEQ_CST);
+    __atomic_and_fetch(&arrived, ~KINDS, __ATOMIC_SEQ_CST);
+    if (__atomic_exchange_n(&installed, 0, __ATOMIC_ACQ_REL)) cx_console_hook(on_control, 0);
+}
+#endif
 
 /* Windows has no execve: a program put in this one's place is another process, so there's
  * nothing to hold for (CLX-528). */
@@ -138,8 +176,8 @@ void cx_signal_hold(void) {}
 static void wait_arrival(cx_i64 timeout_ms) {
     ULONGLONG deadline = timeout_ms > 0 ? GetTickCount64() + (ULONGLONG)timeout_ms : 0;
     for (;;) {
-        unsigned seen = __atomic_load_n(&arrived, __ATOMIC_ACQUIRE);
-        if (seen || timeout_ms == 0) return;
+        unsigned seen = __atomic_load_n(&arrived, __ATOMIC_SEQ_CST);
+        if ((seen & KINDS) || timeout_ms == 0 || LIB_TOLD()) return;
         DWORD wait = INFINITE;
         if (timeout_ms > 0) {
             ULONGLONG now = GetTickCount64();
@@ -239,9 +277,15 @@ cx_bool cx_signal_service(void) {
     if (!svc_decided) return 0;
     HANDLE t = CreateThread(NULL, 64 * 1024, svc_dispatch, NULL, 0, NULL);
     if (!t) return 0;
-    CloseHandle(t);
     WaitForSingleObject(svc_decided, INFINITE);
     answer = __atomic_load_n(&svc_running, __ATOMIC_ACQUIRE);
+#ifdef CX_STATICLIB
+    /* The Service Control Manager calls the DLL this is in for as long as the process runs. */
+    HMODULE self;
+    if (answer) GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN, (LPCWSTR)(void*)svc_dispatch, &self);
+    else WaitForSingleObject(t, INFINITE);
+#endif
+    CloseHandle(t);
     /* A service is asked to stop as Terminate, which the program handles once it is one. */
     if (answer) cx_signal_handle(1u << K_TERMINATE);
     return (cx_bool)answer;
@@ -251,9 +295,18 @@ cx_bool cx_signal_service(void) {
 
 /* --- POSIX ------------------------------------------------------------------------------------ */
 
+static int started;             /* the pipe and the thread that reads it are there */
 static int pipe_r = -1, pipe_w = -1;
+static struct sigaction was_of[K_COUNT]; /* what there was for each before it was handled */
+#ifdef CX_STATICLIB
+static pthread_t listener;
+static pid_t listener_pid; /* the process it was started in, and not in one the host forked since */
+static int listener_ends;
+static int in_handler; /* threads in `on_signal` */
+#endif
 static pthread_mutex_t wait_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t wait_cond;
+static pthread_once_t wait_once = PTHREAD_ONCE_INIT;
 static const int signal_of[K_COUNT] = {SIGINT, SIGTERM, SIGHUP, SIGUSR1, SIGUSR2};
 
 /* Once `cx_signal_hold` has run, the thread that ran it, which has the handled signals blocked, so
@@ -266,19 +319,37 @@ static int holding;
  * which has it blocked, so it waits there, pending: tgkill, which pthread_kill is, is safe here. */
 static void on_signal(int sig) {
     int saved = errno;
+#ifdef CX_STATICLIB
+    __atomic_fetch_add(&in_handler, 1, __ATOMIC_SEQ_CST);
+#endif
     if (__atomic_load_n(&holding, __ATOMIC_ACQUIRE)) {
         pthread_kill(held_by, sig);
-        errno = saved;
-        return;
+    } else {
+        for (int k = 0; k < K_COUNT; k++) {
+            if (signal_of[k] == sig) __atomic_or_fetch(&arrived, 1u << k, __ATOMIC_SEQ_CST);
+        }
+        char b = 0;
+        ssize_t r = write(pipe_w, &b, 1);
+        (void)r;
     }
-    for (int k = 0; k < K_COUNT; k++) {
-        if (signal_of[k] == sig) __atomic_or_fetch(&arrived, 1u << k, __ATOMIC_SEQ_CST);
-    }
-    char b = 0;
-    ssize_t r = write(pipe_w, &b, 1);
-    (void)r;
+#ifdef CX_STATICLIB
+    __atomic_fetch_sub(&in_handler, 1, __ATOMIC_SEQ_CST);
+#endif
     errno = saved;
 }
+
+static void make_cond(void) {
+    pthread_condattr_t ca;
+    pthread_condattr_init(&ca);
+#ifndef __APPLE__
+    pthread_condattr_setclock(&ca, CLOCK_MONOTONIC);
+#endif
+    pthread_cond_init(&wait_cond, &ca);
+    pthread_condattr_destroy(&ca);
+}
+/* What `wait` needs before it looks at anything. A signal may be handled only once a thread waits
+ * already, and a library's threads are told that it has stopped with none handled. */
+static void wait_ready(void) { pthread_once(&wait_once, make_cond); }
 
 /* Those waiting told: `wait`'s condition, and the polls. */
 static void tell(void) {
@@ -296,6 +367,9 @@ static void* listen_thread(void* unused) {
         ssize_t r = read(pipe_r, buf, sizeof buf);
         if (r < 0 && errno == EINTR) continue;
         if (r <= 0) return NULL;
+#ifdef CX_STATICLIB
+        if (__atomic_load_n(&listener_ends, __ATOMIC_ACQUIRE)) return NULL;
+#endif
         tell();
     }
 }
@@ -341,9 +415,18 @@ static int start_thread(void) {
         e = pthread_attr_init(&attr);
         if (e) break;
         if (sized) e = pthread_attr_setstacksize(&attr, listen_stack());
-        if (!e) e = pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
         pthread_t t;
+#ifdef CX_STATICLIB
+        /* `calx_shutdown` waits for it to end, since the host may unload its code after. */
         if (!e) e = pthread_create(&t, &attr, listen_thread, NULL);
+        if (!e) {
+            listener = t;
+            listener_pid = getpid();
+        }
+#else
+        if (!e) e = pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+        if (!e) e = pthread_create(&t, &attr, listen_thread, NULL);
+#endif
         pthread_attr_destroy(&attr);
         if (!e) break;
     }
@@ -357,20 +440,13 @@ static int start(void) {
     if (pipe(fds) != 0) return errno;
     for (int i = 0; i < 2; i++) fcntl(fds[i], F_SETFD, FD_CLOEXEC);
     fcntl(fds[1], F_SETFL, fcntl(fds[1], F_GETFL) | O_NONBLOCK);
-    pipe_r = fds[0];
     pipe_w = fds[1];
-    pthread_condattr_t ca;
-    pthread_condattr_init(&ca);
-#ifndef __APPLE__
-    pthread_condattr_setclock(&ca, CLOCK_MONOTONIC);
-#endif
-    pthread_cond_init(&wait_cond, &ca);
-    pthread_condattr_destroy(&ca);
+    __atomic_store_n(&pipe_r, fds[0], __ATOMIC_RELEASE);
+    wait_ready();
     return start_thread();
 }
 
 void cx_signal_handle(cx_u32 kinds) {
-    static int started;
     check_thread();
     if (!started) {
         int e = start();
@@ -380,14 +456,16 @@ void cx_signal_handle(cx_u32 kinds) {
             cx_panic_text("std.signal", text);
         }
         started = 1;
+#ifdef CX_STATICLIB
+        __atomic_store_n(&cx_staticlib_signals, lib_signals, __ATOMIC_SEQ_CST);
+#endif
     }
     for (int k = 0; k < K_COUNT; k++) {
         if (!(kinds & (1u << k)) || (handled & (1u << k))) continue;
         struct sigaction was;
         /* One the program was started ignoring stays ignored, as nohup ignores SIGHUP, and a shell
          * SIGINT for a program it runs in the background. */
-        if (sigaction(signal_of[k], NULL, &was) == 0 && !(was.sa_flags & SA_SIGINFO) && was.sa_handler == SIG_IGN &&
-            (k == K_INTERRUPT || k == K_HANGUP)) {
+        if (sigaction(signal_of[k], NULL, &was) == 0 && was.sa_handler == SIG_IGN && (k == K_INTERRUPT || k == K_HANGUP)) {
             continue;
         }
         struct sigaction a;
@@ -395,7 +473,7 @@ void cx_signal_handle(cx_u32 kinds) {
         a.sa_handler = on_signal;
         a.sa_flags = SA_RESTART;
         sigemptyset(&a.sa_mask);
-        if (sigaction(signal_of[k], &a, NULL) == 0) __atomic_or_fetch(&handled, 1u << k, __ATOMIC_SEQ_CST);
+        if (sigaction(signal_of[k], &a, &was_of[k]) == 0) __atomic_or_fetch(&handled, 1u << k, __ATOMIC_SEQ_CST);
     }
     /* A program started with them blocked, as one a held program put in its place with execve
      * is, gets them now, those that waited first (CLX-528). */
@@ -423,15 +501,62 @@ void cx_signal_hold(void) {
     __atomic_store_n(&holding, 1, __ATOMIC_RELEASE);
 }
 
-static void wait_arrival(cx_i64 timeout_ms) {
-    if (timeout_ms == 0 || __atomic_load_n(&arrived, __ATOMIC_ACQUIRE)) return;
-    if (pipe_r < 0) {
-        /* Nothing is handled, so nothing will come: only the time passes. */
-        struct timespec ts = {(time_t)(timeout_ms / 1000), (long)(timeout_ms % 1000) * 1000000};
-        while (nanosleep(&ts, &ts) != 0 && errno == EINTR) {
+#ifdef CX_STATICLIB
+/* Whether nothing is at `at` any more, as a handler of another library's that was unloaded since. */
+static int unmapped(uintptr_t at) {
+    long page = sysconf(_SC_PAGESIZE);
+    if (page <= 0) return 0;
+    return msync((void*)(at / (uintptr_t)page * (uintptr_t)page), (size_t)page, MS_ASYNC) != 0 && errno == ENOMEM;
+}
+
+static void lib_signals(int over) {
+    __atomic_fetch_add(&arrived, STOPS, __ATOMIC_SEQ_CST);
+    pthread_mutex_lock(&wait_mutex);
+    pthread_cond_broadcast(&wait_cond);
+    pthread_mutex_unlock(&wait_mutex);
+    if (!over || !started) return;
+    /* What there was, but where the host has set its own since. */
+    unsigned h = __atomic_exchange_n(&handled, 0, __ATOMIC_SEQ_CST);
+    for (int k = 0; k < K_COUNT; k++) {
+        struct sigaction now;
+        if (!(h & (1u << k)) || sigaction(signal_of[k], NULL, &now) != 0) continue;
+        if ((now.sa_flags & SA_SIGINFO) || now.sa_handler != on_signal) continue;
+        struct sigaction was = was_of[k];
+        /* SIG_DFL and SIG_IGN can come with SA_SIGINFO too, and mean the same with it. */
+        uintptr_t at = (was.sa_flags & SA_SIGINFO) ? (uintptr_t)was.sa_sigaction : (uintptr_t)was.sa_handler;
+        if (at != (uintptr_t)SIG_DFL && at != (uintptr_t)SIG_IGN && unmapped(at)) {
+            memset(&was, 0, sizeof was);
+            was.sa_handler = SIG_DFL;
+            sigemptyset(&was.sa_mask);
         }
-        return;
+        sigaction(signal_of[k], &was, NULL);
     }
+    __atomic_store_n(&holding, 0, __ATOMIC_RELEASE);
+    if (listener_pid == getpid()) {
+        /* A thread stopped by one just before is still to write to the pipe. */
+        while (__atomic_load_n(&in_handler, __ATOMIC_SEQ_CST)) sched_yield();
+        /* With the pipe full there's a byte in it already, which wakes the thread as well. */
+        __atomic_store_n(&listener_ends, 1, __ATOMIC_SEQ_CST);
+        char b = 0;
+        ssize_t r = write(pipe_w, &b, 1);
+        (void)r;
+        pthread_join(listener, NULL);
+        listener_ends = 0;
+    } else {
+        /* A process the host forked has neither the thread nor those that were in the handler, and
+         * the pipe is the one of the process it came from. */
+        in_handler = 0;
+    }
+    close(__atomic_exchange_n(&pipe_r, -1, __ATOMIC_SEQ_CST));
+    close(pipe_w);
+    pipe_w = -1;
+    started = 0;
+    __atomic_and_fetch(&arrived, ~KINDS, __ATOMIC_SEQ_CST);
+}
+#endif
+
+static void wait_arrival(cx_i64 timeout_ms) {
+    if (timeout_ms == 0 || pending() || LIB_TOLD()) return;
     pthread_mutex_lock(&wait_mutex);
 #ifdef __APPLE__
     struct timespec start;
@@ -446,7 +571,7 @@ static void wait_arrival(cx_i64 timeout_ms) {
         deadline.tv_nsec -= 1000000000;
     }
 #endif
-    while (!__atomic_load_n(&arrived, __ATOMIC_ACQUIRE)) {
+    while (!pending() && !LIB_TOLD()) {
         if (timeout_ms < 0) {
             pthread_cond_wait(&wait_cond, &wait_mutex);
             continue;
@@ -494,14 +619,19 @@ cx_u32 cx_signal_take(void) {
     return 0;
 }
 
-cx_bool cx_signal_pending(void) { return __atomic_load_n(&arrived, __ATOMIC_ACQUIRE) != 0; }
+cx_bool cx_signal_pending(void) { return pending() != 0; }
 
 /* As `take`, waiting up to `timeout_ms` for one, or forever if it's negative. */
 cx_u32 cx_signal_wait(cx_i64 timeout_ms) {
     check_thread();
-    if (timeout_ms < 0 && !__atomic_load_n(&handled, __ATOMIC_ACQUIRE) && !__atomic_load_n(&arrived, __ATOMIC_ACQUIRE)) {
+    if (timeout_ms < 0 && !__atomic_load_n(&handled, __ATOMIC_ACQUIRE) && !pending() && !LIB_TOLD()) {
         cx_panic_text("std.signal", "wait() would wait forever, since no signal is handled: call handle() first");
     }
+    wait_ready();
+#ifdef CX_STATICLIB
+    /* Before it looks whether the library has stopped, so it either sees that or is woken. */
+    __atomic_store_n(&cx_staticlib_signals, lib_signals, __ATOMIC_SEQ_CST);
+#endif
     wait_arrival(timeout_ms);
     return cx_signal_take();
 }

@@ -47,6 +47,9 @@ extern unsigned cx_signal_console;
 #endif
 #endif
 
+#ifdef _WIN32
+void cx_console_hook(PHANDLER_ROUTINE handler, int on);
+#endif
 extern void cx_rt_flush_stdout_and_write(const void* p, size_t n);
 extern void cx_rt_panic_text(const char* s);
 extern int cx_in_parallel(void);
@@ -504,6 +507,8 @@ static BOOL WINAPI term_control(DWORD event) {
     return FALSE;
 }
 #else
+static const int term_signals[] = {SIGINT, SIGTERM, SIGHUP, SIGQUIT};
+
 /* The handler is reset to the system's as it's entered, and the signal is blocked until it
  * returns, so raising it again ends the program as it would have. */
 static void term_signal(int sig) {
@@ -515,22 +520,41 @@ static void term_signal(int sig) {
 static void term_arm(void) {
     if (__atomic_exchange_n(&term_armed, 1, __ATOMIC_ACQ_REL)) return;
 #ifdef _WIN32
-    SetConsoleCtrlHandler(term_control, TRUE);
+    cx_console_hook(term_control, 1);
 #else
     /* Only where the program, or what started it, hasn't set its own. */
-    static const int signals[] = {SIGINT, SIGTERM, SIGHUP, SIGQUIT};
-    for (size_t i = 0; i < sizeof signals / sizeof signals[0]; i++) {
+    for (size_t i = 0; i < sizeof term_signals / sizeof term_signals[0]; i++) {
         struct sigaction was;
-        if (sigaction(signals[i], NULL, &was) != 0 || (was.sa_flags & SA_SIGINFO) || was.sa_handler != SIG_DFL) continue;
+        if (sigaction(term_signals[i], NULL, &was) != 0 || (was.sa_flags & SA_SIGINFO) || was.sa_handler != SIG_DFL) continue;
         struct sigaction a;
         memset(&a, 0, sizeof a);
         a.sa_handler = term_signal;
         a.sa_flags = SA_RESETHAND;
         sigemptyset(&a.sa_mask);
-        sigaction(signals[i], &a, NULL);
+        sigaction(term_signals[i], &a, NULL);
     }
 #endif
 }
+
+#ifdef CX_STATICLIB
+/* The host's process as it was before `term_arm`, once the terminal has been put back, and ready for
+ * the library's next run to arm it again. A handler that's no longer this one is the host's own. */
+void cx_rt_term_disarm(void) {
+    if (!__atomic_load_n(&term_armed, __ATOMIC_ACQUIRE)) return;
+#ifdef _WIN32
+    cx_console_hook(term_control, 0);
+#else
+    for (size_t i = 0; i < sizeof term_signals / sizeof term_signals[0]; i++) {
+        struct sigaction now;
+        if (sigaction(term_signals[i], NULL, &now) != 0 || (now.sa_flags & SA_SIGINFO) || now.sa_handler != term_signal) continue;
+        signal(term_signals[i], SIG_DFL);
+    }
+#endif
+    term_text_len[0] = term_text_len[1] = 0;
+    __atomic_store_n(&term_ended, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&term_armed, 0, __ATOMIC_RELEASE);
+}
+#endif
 
 void cx_term_at_exit(const cx_u8* p, cx_usize n) {
     if (n > TERM_TEXT) n = TERM_TEXT;
