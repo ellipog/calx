@@ -433,6 +433,12 @@ static void write_bytes(const void* p, size_t n) {
 static int exit_taken;
 static _Thread_local int exit_mine;
 
+#if defined(__linux__) && defined(__aarch64__)
+int cx_thread_owns_exit(void) {
+    return __atomic_load_n(&exit_mine, __ATOMIC_RELAXED);
+}
+#endif
+
 static __attribute__((noreturn)) void park(void) {
     for (;;) {
 #ifdef _WIN32
@@ -483,7 +489,7 @@ static void take_exit_as(int normal) {
         normal = 0;
     }
     if (__atomic_exchange_n(&exit_taken, 1, __ATOMIC_ACQ_REL)) park();
-    exit_mine = 1;
+    __atomic_store_n(&exit_mine, 1, __ATOMIC_RELAXED);
     void (*children)(int) = __atomic_load_n(&cx_children_at_exit, __ATOMIC_ACQUIRE);
     if (children) children(normal);
     cx_rt_term_end(1);

@@ -738,6 +738,10 @@ static void walk_frames(cx_look* s, const cx_thread_rec* t, void* context) {
 #endif
 
 /* On the thread that's looked at, in the middle of anything, so only what a signal handler can do. */
+#if defined(__linux__) && defined(__aarch64__)
+int cx_thread_owns_exit(void);
+#endif
+
 static void look_handler(int sig, siginfo_t* info, void* context) {
     int e = errno;
     (void)sig;
@@ -745,6 +749,15 @@ static void look_handler(int sig, siginfo_t* info, void* context) {
     cx_look* s = t ? __atomic_load_n(&t->look, __ATOMIC_ACQUIRE) : NULL;
     int asked = LOOK_ASKED;
     if (s && __atomic_compare_exchange_n(&s->step, &asked, LOOK_TAKING, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+#if defined(__linux__) && defined(__aarch64__)
+        /* libgcc's unwinder can stop on an illegal instruction when this signal
+         * lands while the thread is ending the program. */
+        if (cx_thread_owns_exit()) {
+            __atomic_store_n(&s->step, LOOK_ENDED, __ATOMIC_RELEASE);
+            errno = e;
+            return;
+        }
+#endif
         struct timespec used;
         if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &used) == 0) s->cpu_ns = time_ns(&used);
         name_of(s, t);
