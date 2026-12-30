@@ -1,0 +1,415 @@
+// `calx analyze` lists where a program allocates, copies and may wait for no reason, at the places
+// in its source, each `static` or a `guess`; which loops clang couldn't make vectors of; and large
+// stack frames. What the compiler leaves out isn't listed, nor what only looks like it.
+// mode: once
+import std.env.{arch, variable}
+import std.fs.{list, make_dir, remove_dir_all, temp_dir, write_text}
+import std.json
+import std.json.{Json}
+import std.path.{join}
+import std.process.{Command, Output}
+
+const PROGRAM: str = #"
+    import std.thread.{Task}
+    import std.url
+
+    struct Big {
+        xs: [i64; 32]
+    }
+
+    struct Work {
+        n: i32
+    }
+
+    impl Task for Work {
+        fn run(own self) {
+            println("work {self.n}")
+        }
+    }
+
+    fn floats(xs: List<f32>) -> f32 {
+        var sum: f32 = 0.0
+        for x in xs {
+            sum += x
+        }
+        return sum
+    }
+
+    fn mix(a: mut List<i16>, b: List<i16>) {
+        for i in 0usize..a.len().min(b.len()) {
+            a[i] = i16.wrap(i32(a[i]) + i32(b[i]))
+        }
+    }
+
+    fn part(xs: List<i32>) -> i32 {
+        let middle = xs[1..3]
+        return middle[0] + middle[1]
+    }
+
+    fn grow(n: usize) -> List<i32> {
+        var out = List<i32>()
+        for i in 0usize..n {
+            out.push(i32.wrap(i))
+        }
+        return out
+    }
+
+    fn asked(xs: List<i32>) -> List<i32> {
+        return xs.copy()
+    }
+
+    fn big(b: Big) -> i64 {
+        let c = b
+        return c.xs[3]
+    }
+
+    fn deep(n: usize) -> i32 {
+        var room: [i32; 4096] = [0; 4096]
+        for i in 0usize..n {
+            room[i % 4096] += 1
+        }
+        return room[n % 4096]
+    }
+
+    fn quiet(s: String) -> usize {
+        return s.len() + "cx_alloc(1) cx_copy_String(2)".len()
+    }
+
+    fn encoded(s: String) -> String {
+        return url.encode(s)
+    }
+
+    fn alone() -> i32 {
+        var r = Receiver<i32>()
+        var s = r.sender()
+        s.send(4)
+        return r.wait() ?? 0
+    }
+
+    fn shared() -> i32 {
+        var r = Receiver<i32>()
+        let s = r.sender()
+        hand(s)
+        return r.wait() ?? 0
+    }
+
+    fn hand(sent: own Sender<i32>) {
+        var s = sent
+        s.send(5)
+    }
+
+    fn small(xs: mut List<i32>) {
+        parallel for i in 0usize..8 {
+            xs[i] += 1
+        }
+    }
+
+    fn wide(xs: mut List<i32>) {
+        parallel for i in 0usize..xs.len() {
+            xs[i] += 1
+        }
+    }
+
+    fn at_once() {
+        unsafe {
+            let t = Thread.spawn(Work { n: 1 })
+            t.join()
+        }
+    }
+
+    fn main() {
+        var a: List<i16> = [1, 2]
+        mix(mut a, [3, 4])
+        var xs = grow(8)
+        small(mut xs)
+        wide(mut xs)
+        println("{floats([1.0, 2.0])} {a} {part(xs)} {asked(xs)} {big(Big { xs: [1; 32] })} {deep(9)}")
+        println("{quiet("a")} {encoded("a b")} {alone()} {shared()}")
+        at_once()
+    }
+"#
+
+// Text and its copies, a number added to on each pass that other threads may share, and code an
+// attribute wrote.
+const TEXTS: str = #"
+    import std.html
+    import std.json.{Json}
+    import std.layout.{table}
+
+    struct Named {
+        name: String
+    }
+
+    @table
+    struct Dot {
+        x: f32
+    }
+
+    unsafe fn tally(total: *u64, xs: List<u64>) {
+        unsafe {
+            for x in xs {
+                _ = total.atomic_fetch_add_relaxed(x)
+            }
+            _ = total.atomic_fetch_add_relaxed(1)
+        }
+    }
+
+    fn bytes(s: String) -> List<u8> {
+        return s.to_bytes()
+    }
+
+    fn kept(s: String) -> Named {
+        return Named { name: s[1..3] }
+    }
+
+    fn owned(s: str) -> String {
+        return String(s)
+    }
+
+    fn put(n: i32) -> String {
+        return "n is {n}"
+    }
+
+    fn deep(s: String) -> usize {
+        return html.start_tags(s).len()
+    }
+
+    struct Eight {
+        xs: [i64; 8]
+    }
+
+    struct Seven {
+        xs: [i64; 7]
+    }
+
+    fn sizes(a: Eight, b: Seven) -> i64 {
+        let c = a
+        let d = b
+        return c.xs[1] + d.xs[1]
+    }
+
+    fn given() -> i32 {
+        let r = Receiver<i32>()
+        var s = r.sender()
+        s.send(6)
+        return last(r)
+    }
+
+    fn last(r: own Receiver<i32>) -> i32 {
+        var here = r
+        return here.wait() ?? 0
+    }
+
+    // The code that puts it together takes memory several calls down.
+    fn shown(v: Json) {
+        println("{v}")
+    }
+
+    fn main() {
+        shown(Json.Int(1))
+        var n: List<u64> = [0]
+        unsafe {
+            tally(n.as_mut_ptr(), [1, 2])
+        }
+        var t = DotTable.new()
+        t.push(Dot { x: 1.5 })
+        println("{n[0]} {bytes("ab")} {kept("abcd").name} {owned("x")} {put(4)} {t.x_at(0)}")
+        println("{deep("<a>")} {sizes(Eight { xs: [1; 8] }, Seven { xs: [1; 7] })} {given()}")
+    }
+"#
+
+struct Found {
+    kind: String
+    basis: String
+    name: String
+    place: String
+    message: String
+    values: Json
+}
+
+fn main() {
+    let dir = temp_dir()!
+    let folder = join(dir.copy(), "deux été (2)")
+    make_dir(folder)!
+    let file = join(folder.copy(), "naïve plan.calx")
+    write_text(file, PROGRAM)!
+    let cache = join(dir.copy(), "cache")
+    make_dir(cache)!
+
+    // What each kind of finding is, and where.
+    let o = calx(["analyze", "--json", file.copy()], folder, cache)
+    assert(o.status.code == some(0), "{o.text()}{o.error_text()}")
+    let report = json.parse(o.text())!
+    println("{num(report, "/schema")} {text(report, "/tool")} {report.pointer("/lto")!}")
+    // out: 1 calx analyze false
+    assert(text(report, "/input") == file)
+    let found = findings(report, file)
+    for name in ["part", "grow", "asked", "big", "quiet", "encoded", "alone", "shared", "hand", "small", "wide", "at_once"] {
+        println("{name}:")
+        for f in found {
+            if f.name == name and f.kind != "loop" {
+                println("  {f.place} {f.kind} [{f.basis}] {f.message}")
+            }
+        }
+    }
+    // out: part:
+    // out:   33:22 copy [static] a part of a list is a copy, in memory of its own; to only look at it, go over its indexes
+    // out: grow:
+    // out:   40:13 allocation [static] takes more memory as it grows; `reserve` room first where the number is known, on each pass of a loop
+    // out: asked:
+    // out:   46:16 allocation [static] copies it, as asked
+    // out: big:
+    // out:   50:17 copy [static] copies a whole `Big`, 256 bytes
+    // out: quiet:
+    // out: encoded:
+    // out:   67:16 allocation [static] `std.url.encode` may take memory
+    // out: alone:
+    // out:   71:17 allocation [static] makes a queue
+    // out:   71:17 synchronization [guess] makes a queue between threads, but neither end leaves this function; a `Deque` does the same without its lock
+    // out:   73:9 allocation [static] a message sent waits in memory of the queue's, which may grow
+    // out: shared:
+    // out:   78:17 allocation [static] makes a queue
+    // out: hand:
+    // out:   86:9 allocation [static] a message sent waits in memory of the queue's, which may grow
+    // out: small:
+    // out:   90:9 synchronization [guess] goes over 8 elements with several threads; unless each takes a while, starting and waiting for them takes longer than a plain `for`
+    // out: wide:
+    // out: at_once:
+    // out:   103:21 allocation [static] starts a thread, with memory for what it's given
+    // out:   103:21 synchronization [guess] starts a thread and waits for it at once, so nothing runs beside it; a call does the same without one
+
+    for f in found {
+        if f.name == "asked" {
+            println("asked: {f.values.pointer("/asked")!}, in {num(f.values, "/loops")} loops")
+        }
+        if f.name == "grow" and f.kind == "allocation" {
+            println("grow: in {num(f.values, "/loops")} loop")
+        }
+        if f.kind == "stack" {
+            println("{f.place} {f.name} {num(f.values, "/bytes") >= 16384}")
+        }
+    }
+    // out: grow: in 1 loop
+    // out: asked: true, in 0 loops
+    // out: 54:8 deep true
+
+    // On Arm, clang can vectorize the sum while keeping the additions in order.
+    // When it can't, it should explain why. Adding the two integer lists always vectorizes.
+    let loops = found.filter(|f| f.kind == "loop")
+    let sums = loops.count(|f| f.name == "floats")
+    assert(sums == 1 or (arch() == "aarch64" and sums == 0))
+    assert(not loops.is_empty())
+    for f in loops {
+        let reason = text(f.values, "/reason")
+        assert(f.basis == "static" and not reason.is_empty() and not text(f.values, "/clang").is_empty())
+        assert(f.message.starts_with("no vectors: "), f.message.copy())
+        if f.name == "floats" {
+            assert(f.place == "20:9" and reason == "CantReorderFPOps", "{f.place} {reason}")
+            assert(f.message == "no vectors: it adds floats in order, which vectors wouldn't; keep the sums in the lanes of an `f32x8` and add those up after it", f.message.copy())
+        }
+        assert(f.name != "mix", f.message.copy())
+    }
+    let inner = num(report, "/loops/inner")
+    let vectorized = num(report, "/loops/vectorized")
+    assert(vectorized >= 1)
+    let sum = vectorized + num(report, "/loops/by_hand") + num(report, "/loops/gone") + i64.wrap(loops.len())
+    println("{inner} loops, each judged: {sum == inner}")
+    // out: 6 loops, each judged: true
+
+    // The same as text, in order, with the numbers after it; twice the same.
+    let plain = calx(["analyze", file.copy()], folder, cache)
+    assert(plain.status.code == some(0))
+    let lines = plain.text().trim_end().lines()
+    println("{found.len() + 4 == lines.len()}")
+    // out: true
+    for i in 0usize..found.len() {
+        let f = found[i].copy()
+        let line = lines[i].replace(folder, "DIR").replace("\\", "/")
+        assert(line == "DIR/naïve plan.calx:{f.place}: {f.kind}: {f.message} [{f.basis}]", line.copy())
+    }
+    let missed = if loops.len() == 1 { String("1 loop") } else { "{loops.len()} loops" }
+    let summary = lines[lines.len() - 3].copy()
+    assert(summary == "9 allocations, 2 implicit copies, {missed} without vectors, 3 waits that could go, 1 large stack frame", summary.copy())
+    assert(calx(["analyze", file.copy()], folder, cache).text() == plain.text())
+
+    // With `--all`, the standard library's too, at its own places.
+    let all = json.parse(calx(["analyze", "--all", "--json", file.copy()], folder, cache).text())!
+    let more = items(all, "/findings")
+    println("{more.len() > found.len()} {more.any(|f| text(f, "/file").replace("\\", "/").ends_with("std/url.calx"))}")
+    // out: true true
+
+    let texts = join(folder.copy(), "texts.calx")
+    write_text(texts, TEXTS)!
+    for f in findings(json.parse(calx(["analyze", "--json", texts.copy()], folder, cache).text())!, texts) {
+        if f.kind != "loop" and (f.name != "main" or f.message.contains("DotTable")) {
+            println("{f.place} {f.name} {f.kind} [{f.basis}] {f.message}")
+        }
+    }
+    // out: 17:21 tally synchronization [guess] adds to a number other threads share on each pass of a loop; add up a number of its own, and add that once after the loop
+    // out: 24:16 bytes copy [static] copies the text's bytes into a list
+    // out: 28:30 kept copy [static] a part of text that's kept is a copy, in memory of its own
+    // out: 32:16 owned copy [static] a `str` that's kept becomes a `String`, which copies it
+    // out: 36:16 put allocation [static] puts text together
+    // out: 40:16 deep allocation [static] `std.html.start_tags` may take memory
+    // out: 52:17 sizes copy [static] copies a whole `Eight`, 64 bytes
+    // out: 58:17 given allocation [static] makes a queue
+    // out: 60:9 given allocation [static] a message sent waits in memory of the queue's, which may grow
+    // out: 71:9 shown allocation [static] takes more memory as it grows
+    // out: 81:9 main allocation [static] `texts.DotTable.push` may take memory
+
+    // Nothing it made stays in the cache.
+    println("{list(cache)!.count(|n| n.starts_with("analyze"))}")
+    // out: 0
+
+    // Nothing found is still a success; a program with an error isn't, nor one that isn't there; and
+    // a wrong command line is 2.
+    write_text(join(folder.copy(), "none.calx"), "fn main() \{\n    println(\"hi\")\n\}\n")!
+    println(calx(["analyze", "none.calx"], folder, cache).text().lines()[0])
+    // out: 0 allocations, 0 implicit copies, 0 loops without vectors, 0 waits that could go, 0 large stack frames
+    write_text(join(folder.copy(), "wrong.calx"), "fn main() \{\n    println(x)\n\}\n")!
+    for line in ["analyze wrong.calx", "analyze gone.calx", "analyze", "analyze --target wasm32 none.calx", "analyze --lib none.calx", "analyze --no-line none.calx", "check --all none.calx"] {
+        let r = calx(line.split(" "), folder, cache)
+        println("{r.status.code ?? -1} {r.error_text().lines()[0].split(" for this ")[0]}")
+    }
+    // out: 1 wrong.calx:2:13: error: unknown name `x`
+    // out: 1 calx: can't read gone.calx
+    // out: 2 usage: calx <command> [options] <file.calx>
+    // out: 2 calx: `calx analyze` looks at a program as it's built
+    // out: 2 calx: `calx analyze` takes a program, not a library; give it one that calls the library's functions
+    // out: 2 calx: `calx analyze` finds its places by the C's #line directives; leave out --no-line
+    // out: 2 calx: unknown option --all
+    remove_dir_all(dir)!
+}
+
+fn calx(args: List<String>, folder: String, cache: String) -> Output {
+    let program = variable("CALX") ?? String("calx")
+    return Command.new(program).args(args).dir(folder).env("CALX_CACHE", cache).output()!
+}
+
+fn text(j: Json, at: String) -> String {
+    return j.pointer(at)!.as_str()!
+}
+
+fn num(j: Json, at: String) -> i64 {
+    return j.pointer(at)!.as_i64()!
+}
+
+fn items(j: Json, at: String) -> List<Json> {
+    return match j.pointer(at)! {
+        Json.Array(a) => a.copy(),
+        _ => panic("{at} isn't an array"),
+    }
+}
+
+fn findings(report: Json, file: String) -> List<Found> {
+    var out = List<Found>()
+    for f in items(report, "/findings") {
+        assert(text(f, "/file") == file)
+        out.push(Found {
+            kind: text(f, "/kind"), basis: text(f, "/basis"), name: text(f, "/name"),
+            place: "{num(f, "/range/start/line") + 1}:{num(f, "/range/start/character") + 1}", message: text(f, "/message"),
+            values: f.get("values")!,
+        })
+    }
+    return out
+}

@@ -79,6 +79,10 @@ fn main() {
     for shell in shells {
         let all = calx(exe, ["completions", shell.copy()], List(), dir)
         println(all.lines()[0])
+        // Every command that takes a program.
+        for word in ["new", "check", "build", "run", "test", "replay", "eval", "emit-c", "expand", "effects", "analyze", "fmt", "lsp"] {
+            assert(all.contains(word), "{shell}'s completions have no `{word}`")
+        }
     }
     // out: # calx completions for bash: add `eval "$(calx completions bash)"` to ~/.bashrc
     // out: #compdef calx
@@ -101,6 +105,11 @@ fn main() {
             let all = calx(exe, ["completions", shell.copy()], List(), dir)
             assert(all.contains("--{o}") or all.contains("from effects' -l {o}"), "{shell} has no --{o}")
         }
+    }
+    // And those `calx analyze` takes.
+    for shell in shells {
+        let all = calx(exe, ["completions", shell.copy()], List(), dir)
+        assert(all.contains("--cpu --jobs --all --json") or all.contains("'--all[") or all.contains("from analyze' -l all"), "{shell} has no --all")
     }
     println(calx(exe, ["completions", "tcsh"], List(), dir))    // out: calx completions: name the shell: bash, zsh, fish or powershell [exited with status 2]
 

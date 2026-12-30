@@ -1,0 +1,187 @@
+// The sizes `calx analyze` gives are the ones values have: for each type here, how far apart two of a
+// list lie, and what analyze says is copied with 64 of them. A value under 64 bytes isn't told of, and
+// a `parallel for` over numbers from below 0 goes over as many as it does.
+// mode: once
+import std.env.{variable}
+import std.fs.{remove_dir_all, temp_dir, write_text}
+import std.json
+import std.json.{Json}
+import std.process.{Command}
+
+const TYPES: str = #"
+    pub struct Pairs {
+        a: u8
+        b: i64
+        c: u8
+        d: i64
+        e: u8
+        f: i64
+        g: u8
+        h: i64
+    }
+
+    @repr(c)
+    pub struct AsWritten {
+        a: u8
+        b: i64
+        c: u8
+        d: i64
+    }
+
+    pub struct Mixed {
+        flag: bool
+        letter: char
+        rune: rune
+        count: usize
+        ratio: f32
+        pair: (u8, f64, u8)
+        some: u16?
+    }
+
+    pub struct Owner {
+        flag: bool
+        name: String
+        items: List<u8>
+        flags: [bool; 3]
+        box: Box<i64>?
+    }
+
+    pub struct Tables {
+        flag: bool
+        a: Map<i32, u8>
+        b: LinkedMap<i32, u8>
+        c: SortedMap<i32, u8>
+        d: OpenHashMap<i32, u8>
+        e: JavaHashMap<i32, u8>
+        f: Set<String>
+    }
+
+    pub struct Rest {
+        flag: bool
+        a: Deque<u8>
+        b: SlotMap<u8>
+        c: Handle<u8>
+        d: u32
+        e: PriorityQueue<u8>
+        f: str
+        g: fn(i32) -> i32
+        h: Shared<u8>
+    }
+
+    pub enum Plain {
+        One
+        Two
+    }
+
+    pub enum Shape {
+        Dot
+        Circle(u8, f64, u8)
+        Label(String, bool)
+        Small(u16)
+    }
+
+    pub struct Wide {
+        flag: bool
+        lanes: f32x4
+        n: i64
+    }
+"#
+
+// Each with a value of it.
+const VALUES: [(str, str); 16] = [
+    ("Pairs", "Pairs \{ a: 1, b: 2, c: 3, d: 4, e: 5, f: 6, g: 7, h: 8 \}"),
+    ("AsWritten", "AsWritten \{ a: 1, b: 2, c: 3, d: 4 \}"),
+    ("Mixed", "Mixed \{ flag: true, letter: 'a', rune: 'b', count: 1, ratio: 0.5, pair: (1, 2.0, 3), some: none \}"),
+    ("Owner", "Owner \{ flag: true, name: \"a\", items: [1], flags: [true; 3], box: none \}"),
+    ("Tables", "Tables \{ flag: true, a: Map(), b: LinkedMap(), c: SortedMap(), d: OpenHashMap(), e: JavaHashMap(), f: Set() \}"),
+    ("Rest", "Rest \{ flag: true, a: Deque(), b: SlotMap(), c: handle(), d: 1, e: PriorityQueue(), f: \"a\", g: twice, h: Shared(1u8) \}"),
+    ("Plain", "Plain.Two"),
+    ("Shape", "Shape.Dot"),
+    ("Wide", "Wide \{ flag: true, lanes: f32x4.splat(1.0), n: 1 \}"),
+    ("(u8, i64, u8)", "(1, 2, 3)"),
+    ("i64?", "some(1)"),
+    ("Box<i64>?", "some(Box(1))"),
+    ("(bool, char)?", "none"),
+    ("[Pairs; 3]", "[Pairs \{ a: 1, b: 2, c: 3, d: 4, e: 5, f: 6, g: 7, h: 8 \}; 3]"),
+    ("(String, u8)", "(\"a\", 1)"),
+    ("usize", "1"),
+]
+
+fn main() {
+    let dir = temp_dir()!
+    let file = "{dir}/sizes.calx"
+    var program = String(TYPES)
+    program.push_str("fn twice(n: i32) -> i32 \{\n    return n * 2\n\}\n")
+    program.push_str("fn handle() -> Handle<u8> \{\n    var m: SlotMap<u8> = SlotMap()\n    return m.insert(1)\n\}\n")
+    program.push_str("fn apart<T>(xs: List<T>) -> usize \{\n    return unsafe \{ addr_of(xs[1]).addr() - addr_of(xs[0]).addr() \}\n\}\n")
+    for i in 0..VALUES.len() {
+        program.push_str("pub fn keep{i}(xs: own [{VALUES[i].0}; 64]) -> [{VALUES[i].0}; 64] \{\n    return xs\n\}\n")
+    }
+    program.push_str("pub struct Mat4 \{\n    cells: [f32; 16]\n\}\n")
+    program.push_str("@no_hidden_copies\npub fn held(o: Mat4?) -> f32 \{\n    if let a = o \{\n        return a.cells[0]\n    \}\n    return 0.0\n\}\n")
+    program.push_str("pub fn eight(xs: [i64; 8]) -> [i64; 8] \{\n    return xs\n\}\n")
+    program.push_str("pub fn seven(xs: [i64; 7]) -> [i64; 7] \{\n    return xs\n\}\n")
+    program.push_str("pub fn pairs(p: Pairs) -> Pairs \{\n    return p\n\}\n")
+    program.push_str("fn main() \{\n")
+    for v in VALUES {
+        program.push_str("    \{\n        let xs: List<{v.0}> = [{v.1}, {v.1}]\n        println(\"\{apart(xs)\}\")\n    \}\n")
+    }
+    program.push_str("\}\n")
+    write_text(file, program)!
+
+    let o = calx(["run", file.copy()])
+    let report = json.parse(calx(["analyze", "--json", file.copy()]))!
+    let real = o.lines()
+    assert(real.len() == VALUES.len(), o.copy())
+    for i in 0..VALUES.len() {
+        let said = bytes(report, "keep{i}")
+        assert(said == some(i64.parse(real[i])! * 64), "{VALUES[i].0} takes {real[i]} bytes, and analyze says {said} for 64")
+    }
+    println("{VALUES.len()} kinds of value")
+    // out: 16 kinds of value
+    println("{bytes(report, "eight")} {bytes(report, "seven")} {bytes(report, "pairs")}")
+    // out: some(64) none none
+    assert(bytes(report, "held") == some(64))
+
+    // How many a `parallel for` over constants goes over.
+    let loops = "{dir}/loops.calx"
+    program = "fn main() \{\n"
+    for r in ["-100000..100000", "-3i64..500000", "-3..4", "-3..=3", "4..-3", "250u8..=255", "-9223372036854775808i64..=9223372036854775807", "-200i64..100"] {
+        program.push_str("    parallel for i in {r} \{\n        if i == 7 \{\n            println(\"7\")\n        \}\n    \}\n")
+    }
+    program.push_str("\}\n")
+    write_text(loops, program)!
+    for f in items(json.parse(calx(["analyze", "--json", loops.copy()]))!) {
+        if f.pointer("/kind")!.as_str()! == "synchronization" {
+            println("{f.pointer("/range/start/line")!} {f.pointer("/values/elements")!}")
+        }
+    }
+    // out: 11 7
+    // out: 16 7
+    // out: 21 0
+    // out: 26 6
+    remove_dir_all(dir)!
+}
+
+fn calx(args: List<String>) -> String {
+    let o = Command.new(variable("CALX") ?? String("calx")).args(args).output()!
+    assert(o.status.success(), "{o.text()}{o.error_text()}")
+    return o.text()
+}
+
+fn items(report: Json) -> List<Json> {
+    return match report.pointer("/findings")! {
+        Json.Array(a) => a.copy(),
+        _ => panic("no list of findings"),
+    }
+}
+
+// How many bytes a function copies, by its one finding of a copy.
+fn bytes(report: Json, name: String) -> i64? {
+    for f in items(report) {
+        if f.pointer("/name")!.as_str()! == name and f.pointer("/kind")!.as_str()! == "copy" {
+            return some(f.pointer("/values/bytes")!.as_i64()!)
+        }
+    }
+    return none
+}

@@ -33,6 +33,7 @@ calx emit-c hello.calx         # print the C it compiles to
 calx expand hello.calx         # print the code its attributes generate
 calx effects hello.calx        # say what each function depends on, such as the clock or files
 calx effects --contracts hello.calx  # say what each function can do: allocate, wait, copy, panic and so on
+calx analyze hello.calx        # say where it takes memory, and which loops aren't vector code
 calx version                   # print the version, the commit and the date
 calx update                    # install the newest release
 calx doctor                    # check that programs build and run, and say how to fix what doesn't
@@ -315,6 +316,70 @@ Serving HTTP on 127.0.0.1 port 8000 (http://127.0.0.1:8000/) ...
 - Each request is logged to standard error, as Python logs it.
 - The program that serves is built the first time, optimized, and reused after that, so it starts at once.
 - `calx serve` exits with status 2 for arguments it can't use, and 1 for a folder that isn't there or a port it can't listen on.
+
+## Finding what costs time
+
+`calx analyze` says what a program's code will cost before it runs: where it takes memory, where a large struct is copied without a `.copy()` in sight, which loops didn't become vector code and why, waits between threads that could go, locks that are taken in two orders, and functions with large stack frames. It builds nothing and changes nothing.
+
+```sh
+calx analyze frame.calx            # the program's own code
+calx analyze --all frame.calx      # std's, its packages' and what its attributes generate too
+calx analyze --cpu x86-64-v2 frame.calx
+calx analyze --json frame.calx     # one JSON object, for other tools
+```
+
+```calx
+// frame.calx: how bright each pixel of a picture of 4 bytes a pixel is.
+fn brightness(px: List<u8>) -> List<u8> {
+    var out: List<u8> = []
+    for i in 0usize..px.len() / 4 {
+        let at = i * 4
+        out.push(px[at + 1])
+    }
+    return out
+}
+
+fn main() {
+    let px: List<u8> = [90; 64]
+    println("{brightness(px).len()}")    // out: 16
+}
+```
+
+```text
+frame.calx:4:5: loop: no vectors: each pass calls a function that isn't inlined [static]
+frame.calx:6:9: allocation: takes more memory as it grows; `reserve` room first where the number is known, on each pass of a loop [static]
+frame.calx:12:24: allocation: makes a list [static]
+
+2 allocations, 0 implicit copies, 1 loop without vectors, 0 waits that could go, 0 large stack frames
+Of 1 loop with no loop inside, 0 became vectors, 0 use them already and 0 left no loop behind.
+The largest stack frame is 120 bytes. Loops and frames are clang's for x86-64-v3 without ThinLTO, which may do better.
+```
+
+| Finding | Is |
+| --- | --- |
+| `allocation` | What takes memory: a list or a string made, one that grows, a value put into text, a value copied as asked, a box. It says so when it's in a loop, or in a function a loop calls |
+| `copy` | A value of 64 bytes or more that's copied whole, as when it's passed to an `own` parameter, returned, or put into a list or a struct: moving one copies its bytes too. And a `str`, or a part of text or a list, that's kept, whose copy takes memory |
+| `loop` | A loop with no loop inside it that clang left without vectors, with clang's reason in Calx's words. A loop that's written with [vector types](simd.md) isn't one |
+| `synchronization` | A queue whose ends are both used by one thread, a thread that's joined as soon as it's started, or a `parallel for` over a few turns |
+| `lock-order` | [Locks](../std/sync.md#locks), or [`Global`](../std/memory.md)s, that are taken in one order in one place and in another order in another, so two threads could wait for each other for ever |
+| `lock-limit` | The search reached a limit. There may be more lock orders or longer cycles |
+| `stack` | A function whose frame is 4 KB or more |
+
+- **Each finding says what it's based on.** `static` is a fact about the code: the C has the call, or clang said so. `guess` is a rule of thumb, as all of `synchronization` is, since the program knows more than the compiler.
+- **It isn't a list of mistakes.** Most allocations are what a program needs. Look at those on each pass of a loop that runs often. What isn't listed is memory the runtime keeps for itself: what `println` puts text together in, and what a `parallel for` starts its threads with.
+- **Loops and frames are those of a release build** for the processor `--cpu` says, compiled a file at a time. A release build's [ThinLTO](#build-modes) can still inline a call from another module and make vectors of a loop that has none here.
+- **The order of locks goes through calls**, to what each function takes while its caller holds something, and into a task that `Thread.spawn` is given. The finding names every place in the cycle:
+
+  ```text
+  main.calx:13:22: lock-order: `files` is taken here with `disk` held since main.calx:12:22, but `disk` is taken at main.calx:6:22 with `files` held since main.calx:5:22: two threads could wait for each other for ever [static]
+  ```
+
+  It's `static` where one function has both orders, itself or through its calls, or where they're of `Global`s. It's a `guess` where all it knows is that two functions take the same two fields of a type, since each may be given another value of it.
+  The search follows an iterator's `next`, a local guard's `drop` at scope exit, and a `Held` passed to an `own` parameter. For a call unwrapped with `!`, `try`, or `let ... else`, it looks at locks kept on success. An explicit `fail` or `return none` cannot reach that point.
+- **The search has limits.** It keeps up to 1,000 acquisitions and 1,000 orders per function, 4,096 orders across functions for globals and another 4,096 for fields. It looks for cycles of up to 16 locks. A `lock-limit` finding in text and JSON says if it cut the search short.
+- **It says nothing about a lock it can't name**, so no finding doesn't mean no cycle. It knows a lock by the variable or the parameter it's in and the fields to it, and past `share()`. It can't tell which one it is in a list or a map, or in what a function gives back, and it doesn't see what a `dyn` value, a function value, or a function of std or a package runs, or that a lock is held when its `Held` isn't in a variable of its own. Where an `if` or a `match` decides which of two values' locks comes first, it takes that to be on purpose. A [debug build](../std/sync.md#locks) doesn't have to know: it looks at the locks that are taken as the program runs, and at `Global`s after `check_globals()`, but only on the ways a run goes.
+- `--json` gives one object: `schema`, which is 1 and changes if a field's meaning does; `tool`; `input`; `cpu`; `lto`, which is `false`; `loops`, how many there are with no loop inside, and how many of those became vectors, use them already or left no loop; `most_stack`; and `findings`. Each finding has `kind`, `basis`, `name`, the function it's in, `message`, `file` and `range`, as [an error's](#errors-for-editors) are, and `values`: `bytes`, `elements`, `loops`, how many loops it's in, `cycle`, or clang's own `reason` and text. `cycle` has an object for each lock in a `lock-order`: `takes`, the lock, `at`, where, `holds`, the one that's held then, `since`, where that was taken, and `call`, the call that comes to `at`, if there's one between.
+- It exits with status 0 whatever it finds, 1 if the program has errors, and 2 for options it doesn't take, such as `--lib` or another system's `--target`.
 
 ## Exit status
 

@@ -25,6 +25,7 @@
 #include <malloc.h>
 #endif
 
+#include "analyze.h"
 #include "check.h"
 #include "contracts.h"
 #include "effects.h"
@@ -119,7 +120,8 @@ const std::vector<HelpGroup>& help_groups() {
           {"serve", "[FOLDER]", "serve a folder's files over HTTP on this machine (`--port N`, `--bind ADDRESS`)"},
           {"emit-c", "FILE", "print the C a program compiles to (`-o` names a file)"},
           {"expand", "FILE", "print the code a program's attributes generate"},
-          {"effects", "FILE", "say what each of a file's functions depends on: the clock, chance, files and so on (`--contracts`: whether it allocates, waits, copies or panics)"}}},
+          {"effects", "FILE", "say what each of a file's functions depends on: the clock, chance, files and so on (`--contracts`: whether it allocates, waits, copies or panics)"},
+          {"analyze", "FILE", "list where a program allocates and copies, and which loops clang couldn't make vectors of (`--all`, `--json`)"}}},
         {"calx itself",
          {{"update", "", "install the newest release (`--check`, `--nightly`, `--stable`, `--to V`, `--rollback`)"},
           {"doctor", "", "check that Calx can build and run programs, and say how to fix what's wrong"},
@@ -226,6 +228,9 @@ int usage(bool asked = false) {
         "  expand    print the code a program's attributes generate\n"
         "  effects   say what each of a file's functions depends on: the clock, chance, files and so on\n"
         "            (--contracts: whether it allocates, waits, copies or panics)\n"
+        "  analyze   list where a program allocates, copies and waits, locks taken in different\n"
+        "            orders, large stack frames, and which loops clang couldn't make vectors of, with\n"
+        "            why (--all takes in the standard library, --json prints it for tools)\n"
         "  fmt       format .calx files in place, or those under a folder (--check changes nothing,\n"
         "            --stdin formats standard input to standard output)\n"
         "  serve     serve a folder's files over HTTP on this machine, as python -m http.server\n"
@@ -316,6 +321,7 @@ struct Options {
     bool line_directives = true;
     bool json = false;
     bool contracts = false;  // `calx effects --contracts`: what a contract is about, rather than what it depends on
+    bool all = false;  // `--all`, for `analyze`: the standard library's code too
     bool stdin_text = false;
     // CLX-331: `-l NAME`, C libraries to link, and `-L FOLDER`, where to look for them, absolute.
     std::vector<std::string> libraries;
@@ -591,7 +597,8 @@ int target_option(int argc, char** argv, int& i, Options& opt) {
 }
 
 bool is_command(const std::string& c) {
-    return c == "check" || c == "build" || c == "run" || c == "test" || c == "eval" || c == "emit-c" || c == "expand" || c == "effects";
+    return c == "check" || c == "build" || c == "run" || c == "test" || c == "eval" || c == "emit-c" || c == "expand" ||
+           c == "effects" || c == "analyze";
 }
 
 // `calx [options] file.calx args...` is `calx run [options] file.calx -- args...`, as `python
@@ -2080,6 +2087,8 @@ int main(int argc, char** argv) {
             std::string list = list_runtime();
             std::fwrite(list.data(), 1, list.size(), stdout);
             return 0;
+        } else if (a == "--all" && opt.command == "analyze") {
+            opt.all = true;
         } else if (a == "--stdin") {
             opt.stdin_text = true;
         } else if (int got = opt.command == "test" ? test_option(argc, argv, i, opt) : 0) {
@@ -2129,6 +2138,23 @@ int main(int argc, char** argv) {
         }
     }
     if (!opt.json) update_notice();
+    if (opt.command == "analyze") {
+        // What it says is of a release build, and of this system's, whose clang it asks.
+        opt.mode = BuildMode::release;
+        if (opt.target != kHost) {
+            std::fprintf(stderr, "calx: `calx analyze` looks at a program as it's built for this %s; leave out --target\n",
+                         target_label(kHost).c_str());
+            return 2;
+        }
+        if (!opt.line_directives) {
+            std::fprintf(stderr, "calx: `calx analyze` finds its places by the C's #line directives; leave out --no-line\n");
+            return 2;
+        }
+        if (opt.library || opt.is_clib()) {
+            std::fprintf(stderr, "calx: `calx analyze` takes a program, not a library; give it one that calls the library's functions\n");
+            return 2;
+        }
+    }
     if (opt.library && opt.command == "run") {
         std::fprintf(stderr, "calx: a library doesn't run by itself; build it with `calx build --lib`, and open it from a program\n");
         return 2;
@@ -2597,6 +2623,18 @@ int main(int argc, char** argv) {
     if (!find_toolchain(tc, error)) {
         std::fprintf(stderr, "calx: %s\n", error.c_str());
         return 1;
+    }
+    if (opt.command == "analyze") {
+        AnalyzeOptions ao;
+        ao.input = opt.input;
+        ao.cpu = march;
+        ao.json = opt.json;
+        ao.all = opt.all;
+        if (front->loader) {
+            const std::vector<Package>& packages = front->loader->packages().packages;
+            for (std::size_t i = 1; i < packages.size(); i++) ao.others.push_back(packages[i].dir);
+        }
+        return analyze(program, sources, names, files, tc, ao);
     }
     std::vector<std::string> c_sources;
     for (CFile& f : files) c_sources.push_back(std::move(f.text));

@@ -1,0 +1,433 @@
+// Three things say what a function costs: `calx analyze` where it takes memory and copies, the contracts
+// whether it can, and std.probe how often it did. For each function here they have to agree. The first
+// two are worked out from the same program, and the third shares nothing with them but the program.
+// mode: once
+import std.env.{variable}
+import std.fs.{remove_dir_all, temp_dir, write_text}
+import std.json
+import std.json.{Json}
+import std.process.{Command}
+
+// What's after `//:` is run to see how often the function under it takes memory, in a block of its own. The
+// others, whose names start with `big_`, are compared by what they copy.
+const FUNCTIONS: str = #"
+    import std.json
+    import std.url
+
+    pub struct Point {
+        x: i32
+        y: f64
+    }
+
+    pub struct Named {
+        name: String
+        tags: List<i32>
+    }
+
+    pub enum Shape {
+        Dot
+        Circle(f64)
+        Label(String)
+    }
+
+    pub interface Speaks {
+        fn say(self) -> String
+    }
+
+    impl Speaks for Point {
+        fn say(self) -> String {
+            return "at {self.x}"
+        }
+    }
+
+    pub struct Big {
+        xs: [i64; 40]
+    }
+
+    pub struct Owner {
+        xs: [i64; 20]
+        name: String
+    }
+
+    //: _ = text_int(1)
+    pub fn text_int(n: i32) -> String { return "{n}" }
+
+    //: _ = text_spec(1)
+    pub fn text_spec(n: i32) -> String { return "{n:08}" }
+
+    //: _ = text_float(1.5)
+    pub fn text_float(x: f64) -> String { return "{x}" }
+
+    //: _ = text_digits(1.5)
+    pub fn text_digits(x: f64) -> String { return "{x:.2} ms" }
+
+    //: _ = text_struct(Point { x: 1, y: 2.5 })
+    pub fn text_struct(p: Point) -> String { return "{p}" }
+
+    //: let xs: List<i32> = [1, 2];; _ = text_list(xs)
+    pub fn text_list(xs: List<i32>) -> String { return "{xs}" }
+
+    //: _ = text_bool(true, 'c')
+    pub fn text_bool(b: bool, c: char) -> String { return "{b} {c}" }
+
+    //: let e = Shape.Circle(1.5);; _ = text_enum(e)
+    pub fn text_enum(e: Shape) -> String { return "{e}" }
+
+    //: _ = text_optional(some(4))
+    pub fn text_optional(o: i32?) -> String { return "{o}" }
+
+    //: _ = text_tuple((1, 2.0))
+    pub fn text_tuple(t: (i32, f64)) -> String { return "{t}" }
+
+    //: _ = text_text(long)
+    pub fn text_text(s: String) -> String { return "<{s}>" }
+
+    //: _ = text_looked_at(3)
+    pub fn text_looked_at(n: i32) -> usize { return "{n:04}".len() }
+
+    //: _ = text_in_text(long, 3)
+    pub fn text_in_text(s: String, n: i32) -> String { return "{s.pad_start(4, '0')} {n:03}" }
+
+    //: _ = text_compared(3, long)
+    pub fn text_compared(n: i32, s: String) -> bool { return "{n:03}" == s }
+
+    //: _ = text_let(3)
+    pub fn text_let(n: i32) -> usize {
+        let s = "{n:03}"
+        return s.len()
+    }
+
+    //: var s = String();; text_push(mut s, 3)
+    pub fn text_push(s: mut String, n: i32) { s.push_str("{n:03},") }
+
+    //: var s = String();; text_push_str(mut s, "a, b and c, which is longer than a few bytes")
+    pub fn text_push_str(s: mut String, t: str) { s.push_str(t) }
+
+    //: _ = text_literal()
+    pub fn text_literal() -> String { return "abc" }
+
+    //: _ = text_own("abc")
+    pub fn text_own(s: str) -> String { return String(s) }
+
+    //: _ = text_copy(long)
+    pub fn text_copy(s: String) -> String { return s.copy() }
+
+    //: _ = text_part(long)
+    pub fn text_part(s: String) -> String { return s[1..3] }
+
+    //: _ = text_part_seen(long)
+    pub fn text_part_seen(s: String) -> usize { return s[1..3].len() }
+
+    //: _ = text_trim(long)
+    pub fn text_trim(s: String) -> String { return s.trim() }
+
+    //: _ = text_replace(long)
+    pub fn text_replace(s: String) -> String { return s.replace("a", "b") }
+
+    //: _ = text_split(long)
+    pub fn text_split(s: String) -> usize { return s.split(",").len() }
+
+    //: let xs: List<String> = ["a", "b"];; _ = text_join(xs)
+    pub fn text_join(xs: List<String>) -> String { return xs.join(",") }
+
+    //: _ = text_repeat(long)
+    pub fn text_repeat(s: String) -> String { return s.repeat(3) }
+
+    //: _ = text_bytes(long)
+    pub fn text_bytes(s: String) -> List<u8> { return s.to_bytes() }
+
+    //: _ = text_find(long)
+    pub fn text_find(s: String) -> bool { return s.contains("a") and s.starts_with("b") }
+
+    //: _ = text_match(long)
+    pub fn text_match(s: String) -> i32 { return match s { "a" => 1, _ => 2 } }
+
+    //: _ = list_literal()
+    pub fn list_literal() -> List<i32> { return [1, 2, 3] }
+
+    //: _ = list_filled(10)
+    pub fn list_filled(n: usize) -> List<i32> { return [0; n] }
+
+    //: _ = list_empty()
+    pub fn list_empty() -> List<i32> { return [] }
+
+    //: var xs = List<i32>();; list_push(mut xs)
+    pub fn list_push(xs: mut List<i32>) { xs.push(4) }
+
+    //: var xs = List<i32>();; list_insert(mut xs)
+    pub fn list_insert(xs: mut List<i32>) { xs.insert(0, 4) }
+
+    //: var xs = List<i32>();; list_reserve(mut xs)
+    pub fn list_reserve(xs: mut List<i32>) { xs.reserve(400) }
+
+    //: var xs = List<i32>();; let ys: List<i32> = [1];; list_extend(mut xs, ys)
+    pub fn list_extend(xs: mut List<i32>, ys: List<i32>) { xs.extend(ys) }
+
+    //: let xs: List<i32> = [1, 2];; _ = list_copy(xs)
+    pub fn list_copy(xs: List<i32>) -> List<i32> { return xs.copy() }
+
+    //: let xs: List<i32> = [1, 2];; _ = list_part(xs)
+    pub fn list_part(xs: List<i32>) -> List<i32> { return xs[0..2] }
+
+    //: let xs: List<i32> = [1, 2];; _ = list_map(xs)
+    pub fn list_map(xs: List<i32>) -> List<i32> { return xs.map(|x| x + 1) }
+
+    //: let xs: List<i32> = [1, 2];; _ = list_filter(xs)
+    pub fn list_filter(xs: List<i32>) -> List<i32> { return xs.filter(|x| x > 1) }
+
+    //: var xs: List<i32> = [1, 2];; list_reverse(mut xs)
+    pub fn list_reverse(xs: mut List<i32>) { xs.reverse() }
+
+    //: var xs: List<i32> = [1, 2];; _ = list_pop(mut xs)
+    pub fn list_pop(xs: mut List<i32>) -> i32? { return xs.pop() }
+
+    //: let xs: List<i32> = [1, 2];; _ = list_index(xs)
+    pub fn list_index(xs: List<i32>) -> i32 { return xs[1] }
+
+    //: _ = list_of_lists()
+    pub fn list_of_lists() -> List<List<i32>> { return [[1], [2, 3]] }
+
+    //: _ = list_from_array([1, 2, 3, 4])
+    pub fn list_from_array(a: [i32; 4]) -> List<i32> { return a.to_list() }
+
+    //: _ = array_made()
+    pub fn array_made() -> i32 {
+        let a: [i32; 4] = [1, 2, 3, 4]
+        return a[2]
+    }
+
+    //: var m = Map<i32, i32>();; map_insert(mut m)
+    pub fn map_insert(m: mut Map<i32, i32>) { m.insert(1, 2) }
+
+    //: var m = Map<String, i32>();; map_set(mut m, long)
+    pub fn map_set(m: mut Map<String, i32>, k: String) { m.insert(k.copy(), 2) }
+
+    //: let m = Map<String, i32>();; _ = map_get(m)
+    pub fn map_get(m: Map<String, i32>) -> i32 { return m.get("a") ?? 0 }
+
+    //: var m = Map<i32, i32>();; _ = map_remove(mut m)
+    pub fn map_remove(m: mut Map<i32, i32>) -> i32? { return m.remove(1) }
+
+    //: var m = SortedMap<i32, i32>();; sorted_insert(mut m)
+    pub fn sorted_insert(m: mut SortedMap<i32, i32>) { m.insert(1, 2) }
+
+    //: var m = LinkedMap<i32, String>();; linked_insert(mut m, long)
+    pub fn linked_insert(m: mut LinkedMap<i32, String>, s: String) { m.insert(1, s.copy()) }
+
+    //: var m = Set<String>();; set_insert(mut m, long)
+    pub fn set_insert(m: mut Set<String>, s: String) { m.insert(s.copy()) }
+
+    //: var m = SlotMap<i32>();; _ = slot_insert(mut m)
+    pub fn slot_insert(m: mut SlotMap<i32>) -> bool {
+        let h = m.insert(3)
+        return m.contains(h)
+    }
+
+    //: var d = Deque<i32>();; deque_push(mut d)
+    pub fn deque_push(d: mut Deque<i32>) { d.push_last(3) }
+
+    //: var q = PriorityQueue<i32>();; queue_push(mut q)
+    pub fn queue_push(q: mut PriorityQueue<i32>) { q.push(3) }
+
+    //: _ = boxed(1)
+    pub fn boxed(n: i32) -> Box<Point> { return Box(Point { x: n, y: 0.5 }) }
+
+    //: _ = shared(1)
+    pub fn shared(n: i32) -> Shared<Point> { return Shared(Point { x: n, y: 0.5 }) }
+
+    //: let s = Shared(Point { x: 1, y: 2.5 });; _ = shared_again(s)
+    pub fn shared_again(s: Shared<Point>) -> Shared<Point> { return s.copy() }
+
+    //: _ = boxed_dyn(1)
+    pub fn boxed_dyn(n: i32) -> Box<dyn Speaks> { return Box(Point { x: n, y: 0.5 }) }
+
+    //: let n = Named { name: long.copy(), tags: [1] };; _ = struct_copy(n)
+    pub fn struct_copy(n: Named) -> Named { return n.copy() }
+
+    //: _ = struct_made(long)
+    pub fn struct_made(s: String) -> Named { return Named { name: s.copy(), tags: [] } }
+
+    //: _ = enum_made(long)
+    pub fn enum_made(s: String) -> Shape { return Shape.Label(s.copy()) }
+
+    //: _ = enum_plain(1.5)
+    pub fn enum_plain(x: f64) -> Shape { return Shape.Circle(x) }
+
+    //: _ = enum_seen(Shape.Circle(1.5))
+    pub fn enum_seen(e: Shape) -> f64 { return match e { Circle(r) => r, _ => 0.0 } }
+
+    //: _ = optional_text(long)
+    pub fn optional_text(s: String) -> String? { return some(s.copy()) }
+
+    //: match failed(3) { ok(_) => {}, err(_) => {} }
+    pub fn failed(n: i32) -> i32!String {
+        if n > 2 { fail "{n:03} is too much" }
+        return n
+    }
+
+    //: _ = encoded(long)
+    pub fn encoded(s: String) -> String { return url.encode(s) }
+
+    //: _ = encoded_twice(long)
+    pub fn encoded_twice(s: String) -> String { return url.encode(url.encode(s)) }
+
+    //: _ = parsed(long)
+    pub fn parsed(s: String) -> bool { return match json.parse(s) { ok(_) => true, err(_) => false } }
+
+    //: _ = queue_made()
+    pub fn queue_made() -> bool {
+        let r = Receiver<i32>()
+        var s = r.sender()
+        s.send(3)
+        var t = r
+        return t.next() == some(3)
+    }
+
+    //: _ = arena(10)
+    pub fn arena(n: usize) -> usize {
+        let a = Arena()
+        var xs = a.list<i32>()
+        for i in 0..n { xs.push(i32.wrap(i)) }
+        return xs.len()
+    }
+
+    //: let xs: List<i32> = [1, 2];; _ = closure_text(xs)
+    pub fn closure_text(xs: List<i32>) -> usize { return xs.map(|x| "{x:02}").len() }
+
+    //: _ = loop_text(3)
+    pub fn loop_text(n: i32) -> usize {
+        var k: usize = 0
+        for i in 0..n { k += "{i:02}".len() }
+        return k
+    }
+
+    pub fn big_passed(b: Big) -> i64 { return big_taken(b) }
+    pub fn big_taken(b: own Big) -> i64 { return b.xs[0] }
+    pub fn big_pushed(xs: mut List<Big>, b: Big) { xs.push(b) }
+    pub fn big_optional(b: Big) -> Big? { return some(b) }
+    pub fn big_listed(b: Big) -> List<Big> { return [b] }
+    pub fn big_tupled(b: Big) -> (Big, i32) { return (b, 1) }
+    pub fn big_stored(h: mut Big, b: Big) { h = b }
+    pub fn big_kept(b: Big) -> i64 {
+        var c = b
+        c.xs[0] = 2
+        return c.xs[0]
+    }
+    pub fn big_returned(xs: List<Big>) -> Big { return xs[0] }
+    pub fn big_picked(c: bool, a: Big, b: Big) -> Big { return if c { a } else { b } }
+    pub fn big_moved(b: own Owner) -> Owner { return b }
+    pub fn big_wrapped(b: own Owner) -> Owner? { return some(b) }
+    pub fn big_seen(b: Big) -> i64 { return b.xs[1] }
+    pub fn big_looked_at(xs: List<Big>) -> i64 { return big_seen(xs[0]) }
+    pub fn big_matched(b: Big?) -> i64 { return match b { some(x) => x.xs[1], none => 0 } }
+"#
+
+fn main() {
+    let dir = temp_dir()!
+    let file = "{dir}/main.calx"
+    var program = "import std.probe.\{Counts\}\n{FUNCTIONS}\n"
+    program.push_str("fn told(name: str, before: Counts) \{\n    let did = unsafe \{ Counts.now() \}.since(before)\n")
+    program.push_str("    println(\"\{name\} \{did.allocations\}\")\n\}\n")
+    program.push_str("fn main() \{\n    let one = 1\n    let long = \"\{one\} a, b and c, which is longer than a few bytes\"\n")
+    var names = List<String>()
+    var calls = List<String>()
+    for line in FUNCTIONS.lines() {
+        let text = line.trim()
+        if text.starts_with("//: ") {
+            calls = text[4..].split(";; ")
+        } else if text.starts_with("pub fn ") {
+            let name = text[7..text.find("(")!]
+            names.push(name.copy())
+            let call = calls.pop() else continue
+            program.push_str("    \{\n")
+            for c in calls {
+                program.push_str("        {c}\n")
+            }
+            program.push_str("        let before = unsafe \{ Counts.now() \}\n        {call}\n        told(\"{name}\", before)\n    \}\n")
+            calls.clear()
+        }
+    }
+    program.push_str("\}\n")
+    write_text(file, program)!
+
+    // What analyze lists, by function. A copy of so many bytes takes no memory, and any other copy does.
+    var takes = Set<String>()
+    var copies = Set<String>()
+    let report = json.parse(calx(["analyze", "--json", file.copy()]))!
+    let found = match report.pointer("/findings")! {
+        Json.Array(a) => a.copy(),
+        _ => panic("no list of findings"),
+    }
+    for f in found {
+        let name = f.pointer("/name")!.as_str()!
+        match f.pointer("/kind")!.as_str()! {
+            "allocation" => takes.insert(name),
+            "copy" => {
+                if f.pointer("/values/bytes") == none {
+                    takes.insert(name)
+                } else {
+                    copies.insert(name)
+                }
+            },
+            _ => {},
+        }
+    }
+    // What the contracts would refuse in it.
+    var can_take = Set<String>()
+    var can_copy = Set<String>()
+    for line in calx(["effects", "--contracts", "--json", file.copy()]).lines() {
+        let f = json.parse(line)!
+        let name = f.get("function")!.as_str()!
+        for i in 0..20 {
+            let what = f.pointer("/can/{i}/what") else break
+            match what.as_str()! {
+                "allocates" => can_take.insert(name.copy()),
+                "copies" => can_copy.insert(name.copy()),
+                _ => {},
+            }
+        }
+    }
+
+    let options: List<List<String>> = [["run", file.copy()], ["run", "--release", file.copy()]]
+    for option in options {
+        var some_taken = 0
+        var none_taken = 0
+        for line in calx(option).lines() {
+            let parts = line.split(" ")
+            let name = parts[0].copy()
+            let took = parts[1] != "0"
+            if took {
+                some_taken += 1
+            } else {
+                none_taken += 1
+            }
+            if takes.contains(name) != took or can_take.contains(name) != took {
+                println("{name} takes memory {parts[1]} times: analyze says {takes.contains(name)}, contracts {can_take.contains(name)}")
+            }
+        }
+        println("{some_taken} take memory, {none_taken} take none")
+    }
+    // out: 61 take memory, 14 take none
+    // out: 61 take memory, 14 take none
+
+    var copied = 0
+    for name in names {
+        if name.starts_with("big_") {
+            if copies.contains(name) != can_copy.contains(name) {
+                println("{name} copies: analyze says {copies.contains(name)}, contracts {can_copy.contains(name)}")
+            }
+            if copies.contains(name) {
+                copied += 1
+            }
+        }
+    }
+    println("{copied} copy")
+    // out: 11 copy
+    remove_dir_all(dir)!
+}
+
+fn calx(args: List<String>) -> String {
+    let o = Command.new(variable("CALX") ?? String("calx")).args(args).output()!
+    assert(o.status.success(), "{o.text()}{o.error_text()}")
+    return o.text()
+}

@@ -382,6 +382,7 @@ const Command kCommands[] = {
     {"emit-c", "print the C a program compiles to"},
     {"expand", "print the code attributes generate"},
     {"effects", "say what each function depends on"},
+    {"analyze", "list allocations, copies and loops without vectors"},
     {"fmt", "format files in the one Calx format"},
     {"lsp", "tell an editor about a file as it is written"},
     {"serve", "serve a folder over HTTP"},
@@ -397,6 +398,7 @@ const Command kCommands[] = {
 const char* const kBuildOptions = "--release --cpu --target --jobs --lib --staticlib --cdylib --plugin --safe-only --sealed --trust-package --allow-unsafe --allow-unsafe-module --xcframework -o -l -L --timings --verbose --no-line --json --stdin";
 const char* const kTestOptions = "--seed --inputs --replay --save --workers";
 const char* const kEffectsOptions = "--contracts --runtime";
+const char* const kAnalyzeOptions = "--cpu --jobs --all --json";
 const char* const kUpdateOptions = "--check --nightly --stable --to --rollback --force";
 const char* const kServeOptions = "--port --bind";
 const char* const kReplayOptions = "--release --json";
@@ -456,6 +458,12 @@ std::string bash() {
            "            else\n"
            "                COMPREPLY=($(compgen -f -X '!*.calx' -- \"$cur\") $(compgen -d -- \"$cur\"))\n"
            "            fi ;;\n"
+           "        analyze)\n"
+           "            if [[ \"$cur\" == -* ]]; then\n"
+           "                COMPREPLY=($(compgen -W \"" + std::string(kAnalyzeOptions) + "\" -- \"$cur\"))\n"
+           "            else\n"
+           "                COMPREPLY=($(compgen -f -X '!*.calx' -- \"$cur\") $(compgen -d -- \"$cur\"))\n"
+           "            fi ;;\n"
            "        *)\n"
            "            if [[ \"$cur\" == -* ]]; then\n"
            "                COMPREPLY=($(compgen -W \"" + std::string(kBuildOptions) + "\" -- \"$cur\"))\n"
@@ -503,6 +511,8 @@ std::string zsh() {
            "        test) _arguments" + options + tests + " '*:file:_files -g \"*.calx\"' ;;\n"
            "        effects) _arguments" + options + " '--contracts[say whether each function allocates, waits, copies or panics]' "
            "'--runtime[say what each function of the runtime can do]' '*:file:_files -g \"*.calx\"' ;;\n"
+           "        analyze) _arguments '--cpu[the processor a release build counts on]:level:' '--jobs[how many processors to use at most]:number:' "
+           "'--all[the standard library too]' '--json[print JSON, for tools]' '*:file:_files -g \"*.calx\"' ;;\n"
            "        *) _arguments" + options + " '*:file:_files -g \"*.calx\"' ;;\n"
            "    esac\n"
            "}\n"
@@ -541,6 +551,12 @@ std::string fish() {
     for (const char* o : {"contracts", "runtime"}) {
         out += std::string("complete -c calx -n '__fish_seen_subcommand_from effects' -l ") + o + "\n";
     }
+    out += "complete -c calx -n '__fish_seen_subcommand_from analyze' -a '(__fish_complete_suffix .calx)'\n";
+    for (const char* o : {"all", "json"}) {
+        out += std::string("complete -c calx -n '__fish_seen_subcommand_from analyze' -l ") + o + "\n";
+    }
+    out += "complete -c calx -n '__fish_seen_subcommand_from analyze' -l cpu -r -a '" + levels + "'\n";
+    out += "complete -c calx -n '__fish_seen_subcommand_from analyze' -l jobs -x -d 'how many processors to use at most'\n";
     for (const char* o : {"check", "nightly", "stable", "to", "rollback", "force"}) {
         out += std::string("complete -c calx -n '__fish_seen_subcommand_from update' -l ") + o + "\n";
     }
@@ -586,6 +602,7 @@ std::string powershell() {
            "        { $_ -in 'doctor', 'version', 'help' } { '' }\n"
            "        'test' { if ($wordToComplete -like '-*') { '" + std::string(kBuildOptions) + " " + kTestOptions + "' } else { $null } }\n"
            "        'effects' { if ($wordToComplete -like '-*') { '" + std::string(kBuildOptions) + " " + kEffectsOptions + "' } else { $null } }\n"
+           "        'analyze' { if ($wordToComplete -like '-*') { '" + std::string(kAnalyzeOptions) + "' } else { $null } }\n"
            "        default { if ($wordToComplete -like '-*') { '" + std::string(kBuildOptions) + "' } else { $null } }\n"
            "    }\n"
            "    if ($null -eq $options) { & $files; return }\n"
