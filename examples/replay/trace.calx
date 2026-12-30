@@ -1,0 +1,171 @@
+/// What's done to a replay window, written down so that it can be done again: to both versions of
+/// it, and through the C interface by a program in another language, which reads the same file.
+///
+/// A trace is text, a line for each thing done, after one with the window's `Config` and how many
+/// saves it can have open. What comes back is text too, a line for each, so two versions agree when
+/// the texts are the same.
+///
+/// ```text
+/// window PACKETS BYTES KEEP TOLERANCE TRACKS SAVES
+/// push ID PTS DTS DURATION SIZE TRACK FLAGS
+/// cut
+/// open LENGTH
+/// read N
+/// close N
+/// stop
+/// ```
+///
+/// `N` counts back from the last save that was opened, which is 0. When fewer were, it's passed on as
+/// it is, which is never the number of a save. A line that starts with `#` says something about the
+/// ones after it.
+import packet.{Config, Packet, Replay}
+
+pub enum Op {
+    Push(Packet)
+    Cut
+    Open(i64)
+    Read(usize)
+    Close(usize)
+    Stop
+}
+
+impl Op {
+    pub fn text(self) -> String {
+        return match self {
+            Push(p) => "push {p.id} {p.pts} {p.dts} {p.duration} {p.size} {p.track} {p.flags}",
+            Cut => "cut",
+            Open(length) => "open {length}",
+            Read(n) => "read {n}",
+            Close(n) => "close {n}",
+            Stop => "stop",
+        }
+    }
+}
+
+pub struct Trace {
+    pub config: Config
+    pub saves: usize
+    pub ops: List<Op>
+}
+
+impl Trace {
+    pub fn text(self) -> String {
+        let c = self.config
+        var out = "window {c.packets} {c.bytes} {c.keep} {c.tolerance} {c.tracks} {self.saves}\n"
+        for op in self.ops {
+            out.push_str("{op.text()}\n")
+        }
+        return out
+    }
+
+    /// Reads one back, or says which line is wrong.
+    pub fn parse(text: String) -> Trace ! String {
+        var trace: Trace? = none
+        var line: usize = 0
+        for row in text.lines() {
+            line += 1
+            let words = row.split_whitespace()
+            if words.is_empty() or words[0].starts_with("#") {
+                continue
+            }
+            var n = List<i64>()
+            for w in words[1..] {
+                let x = i64.parse(w) else fail "line {line}: `{w}` isn't a number"
+                n.push(x)
+            }
+            if let t = mut trace {
+                let op = parse_op(words[0].copy(), n) else fail "line {line}: `{row}` isn't something to do"
+                t.ops.push(op)
+            } else {
+                if words[0] != "window" or n.len() != 6 or n.any(|x| x < 0) {
+                    fail "line {line}: a trace starts with `window` and 6 numbers"
+                }
+                let config = Config {
+                    packets: usize.wrap(n[0]), bytes: usize.wrap(n[1]), keep: n[2], tolerance: n[3], tracks: usize.wrap(n[4]),
+                }
+                trace = some(Trace { config: config, saves: usize.wrap(n[5]), ops: [] })
+            }
+        }
+        let done = trace else fail "a trace starts with `window` and 6 numbers"
+        return done
+    }
+}
+
+fn parse_op(name: own String, n: List<i64>) -> Op? {
+    return match (name, n.len()) {
+        ("push", 7) => some(Op.Push(Packet {
+            id: u64.wrap(n[0]), pts: n[1], dts: n[2], duration: n[3], size: u32.wrap(n[4]), track: u8.wrap(n[5]), flags: u8.wrap(n[6]),
+            reserved: 0,
+        })),
+        ("cut", 0) => some(Op.Cut),
+        ("open", 1) => some(Op.Open(n[0])),
+        ("read", 1) => some(Op.Read(usize.wrap(n[0]))),
+        ("close", 1) => some(Op.Close(usize.wrap(n[0]))),
+        ("stop", 0) => some(Op.Stop),
+        _ => none,
+    }
+}
+
+/// The bytes of a packet, which follow from its number.
+pub fn payload(p: Packet) -> List<u8> {
+    var out = List<u8>()
+    out.reserve(usize(p.size))
+    for i in 0..p.size {
+        out.push(u8.wrap(p.id.wrapping_mul(31).wrapping_add(u64(i).wrapping_mul(7))))
+    }
+    return out
+}
+
+/// A number to know bytes by: FNV-1a's, of 32 bits.
+pub fn mark(bytes: List<u8>) -> u32 {
+    var h: u32 = 2166136261
+    for b in bytes {
+        h = (h ^ u32(b)).wrapping_mul(16777619)
+    }
+    return h
+}
+
+/// The number of the save that was opened before `n` others.
+fn number(saves: List<u64>, n: usize) -> u64 {
+    return if n < saves.len() { saves[saves.len() - 1 - n] } else { u64(n) }
+}
+
+/// Does all of a trace to `w`, and says what came back.
+pub fn replay<W: Replay>(w: mut W, trace: Trace) -> List<String> {
+    var out = List<String>()
+    var saves = List<u64>()
+    var bytes = List<u8>()
+    for op in trace.ops {
+        match op {
+            Push(p) => out.push("push {i32(w.push(p, payload(p)))}"),
+            Cut => {
+                w.cut()
+                out.push("cut")
+            }
+            Open(length) => match w.open(length) {
+                ok(o) => {
+                    saves.push(o.save)
+                    let s = o.selection
+                    var text = "open 0 {o.save} {s.start} {s.from} {s.end} {s.packets} {s.bytes} {s.epoch} {s.flags}"
+                    for t in 0..trace.config.tracks {
+                        text.push_str(" {s.tracks[t].packets} {s.tracks[t].gaps} {s.tracks[t].missing}")
+                    }
+                    out.push(text)
+                }
+                err(e) => out.push("open {i32(e)}"),
+            },
+            Read(n) => match w.next(number(saves, n), mut bytes) {
+                ok(p) => out.push("read 0 {p.id} {p.pts} {p.dts} {p.duration} {p.size} {p.track} {p.flags} {mark(bytes)}"),
+                err(e) => out.push("read {i32(e)}"),
+            },
+            Close(n) => out.push("close {i32(w.close(number(saves, n)))}"),
+            Stop => {
+                w.stop()
+                out.push("stop")
+            }
+        }
+    }
+    let c = w.counts()
+    out.push("counts {c.kept} {c.let_go} {c.full} {c.undecodable} {c.refused}")
+    return out
+}

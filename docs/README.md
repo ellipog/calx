@@ -22,7 +22,8 @@ Installing Calx, then learning it by building one small program, `stash`, which 
 5. [The stash](guide/stash.md): a sorted map, parameters that own or change what they're given, `try`, the whole program, and modules
 6. [Packages](guide/packages.md): code from another folder or git repository, with `calx.toml`, path and git dependencies, `calx.lock`, builds that work offline, and the C and C++ a package compiles
 7. [Coming from Python](guide/from-python.md): the Python a script reaches for next to the Calx that does the same, from text, lists and files to JSON, CSV, the web and dates, and where Calx differs on purpose
-8. [Between two threads](guide/queues.md): a queue with a fixed amount of room between a thread that can't wait and one that may be slow, what goes when it's full, pictures that stay where they are, and ending both without losing anything
+8. [A library for C and .NET](guide/native-hosts.md): what a C-ABI library should promise its host, with numbers for handles, statuses, structs that can grow and callbacks that stop when they're told to, and hosts in C and C#
+9. [Between two threads](guide/queues.md): a queue with a fixed amount of room between a thread that can't wait and one that may be slow, what goes when it's full, pictures that stay where they are, and ending both without losing anything
 
 ### Reference
 

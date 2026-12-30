@@ -1,0 +1,188 @@
+/// What goes into a replay window and what comes out: packets of encoded video and audio, and the
+/// answers both of its versions give.
+///
+/// Times are whole ticks of 1/705,600,000 of a second, which every common frame rate, NTSC's
+/// included, and every common sample rate divides. So no time here is ever rounded, and none drifts.
+
+/// Ticks in a second.
+pub const TICKS: i64 = 705600000
+
+/// The video track, and how many there can be with the audio tracks.
+pub const VIDEO: usize = 0
+pub const TRACKS: usize = 5
+
+/// The most frames a codec may hold back to show later, which H.264 and HEVC both limit to 16.
+pub const REORDER: usize = 16
+
+/// The furthest a time may be from 0, so that adding two of them can't overflow.
+pub const FURTHEST: i64 = 1 << 61
+
+/// A packet can be decoded with none before it.
+pub const KEY: u8 = 1
+
+/// One encoded packet, without its bytes.
+@repr(c, "replay_packet")
+pub struct Packet {
+    /// The caller's own number for it.
+    pub id: u64
+    /// When it's shown or heard, and when it's decoded, in ticks.
+    pub pts: i64
+    pub dts: i64
+    /// How long it lasts, in ticks.
+    pub duration: i64
+    /// How many bytes it has.
+    pub size: u32
+    /// 0 for video, from 1 for audio.
+    pub track: u8
+    /// 1 for a keyframe. Other bits are 0.
+    pub flags: u8
+    /// 0.
+    pub reserved: u16
+}
+
+impl Packet {
+    /// When it ends.
+    pub fn end(self) -> i64 {
+        return self.pts + self.duration
+    }
+
+    pub fn is_video(self) -> bool {
+        return usize(self.track) == VIDEO
+    }
+
+    pub fn is_key(self) -> bool {
+        return self.flags & KEY != 0
+    }
+}
+
+/// How a call went. The numbers are part of the C interface, so they never change.
+pub enum Status: i32 {
+    Ok = 0
+    /// The handle isn't one of this library's.
+    BadHandle = 1
+    /// It was, before a restart or before it was given back.
+    Stale = 2
+    /// An argument can't be right, such as a length of 0.
+    BadArgument = 3
+    /// The packet can't be right, or can't follow the ones before it. It was dropped.
+    BadPacket = 4
+    /// There's no room, as a save still needs what the room is taken by. The packet was dropped.
+    Full = 5
+    /// The video packet can't be decoded, as no keyframe came yet, or as one it may need was dropped for
+    /// either of those reasons. It was dropped too, as all video is until a keyframe comes.
+    NeedsKey = 6
+    /// There's nothing that can be played.
+    Nothing = 7
+    /// Every save the window can have at once is open.
+    Busy = 8
+    /// The window has been stopped.
+    Stopped = 9
+    /// The struct is of a version this library doesn't know.
+    BadVersion = 10
+    /// The caller's buffer is smaller than the packet. The packet hasn't been taken.
+    TooSmall = 11
+    /// Something went wrong inside the library, which does nothing more until it's started again.
+    Broken = 12
+}
+
+/// How much a window holds.
+pub struct Config {
+    /// The most packets, and the most bytes in all of them.
+    pub packets: usize
+    pub bytes: usize
+    /// How long to keep, in ticks. What a player needs to start there is kept too.
+    pub keep: i64
+    /// The longest silence or stutter that isn't a gap, in ticks.
+    pub tolerance: i64
+    /// How many tracks there are, video included.
+    pub tracks: usize
+}
+
+impl Config {
+    pub fn is_valid(self) -> bool {
+        return self.packets > 0 and self.packets <= 1 << 24 and self.bytes > 0 and self.bytes <= 1 << 40 and
+            self.keep > 0 and self.keep < FURTHEST and self.tolerance >= 0 and self.tolerance < FURTHEST and
+            self.tracks > 0 and self.tracks <= TRACKS
+    }
+}
+
+/// The most saves a window can have open at once.
+pub const SAVES: usize = 16
+
+/// What a window does, whichever way it's written.
+pub interface Replay {
+    /// Adds a packet with its bytes, which are copied.
+    fn push(mut self, p: Packet, bytes: List<u8>) -> Status
+    /// Says that nothing before this plays together with what comes next: the encoder was started
+    /// again, a device was lost, or the clock jumped.
+    fn cut(mut self)
+    /// Picks the last `length` ticks that can be played, or all the window keeps if that's less, and
+    /// holds on to them until they've been read.
+    fn open(mut self, length: i64) -> Opened ! Status
+    /// The next packet of a save, in the order to decode them, with its bytes put in `into`.
+    /// Fails with `Nothing` after the last.
+    fn next(mut self, save: u64, into: mut List<u8>) -> Packet ! Status
+    /// Ends a save, whether or not it was read to its end.
+    fn close(mut self, save: u64) -> Status
+    /// Takes no more packets and opens no more saves. Those that are open can still be read.
+    fn stop(mut self)
+    fn counts(self) -> Counts
+}
+
+/// A save that was opened, and what it holds.
+pub struct Opened {
+    pub save: u64
+    pub selection: Selection
+}
+
+/// What a selection has of one track.
+@repr(c, "replay_track")
+pub struct TrackPart {
+    pub packets: u32 = 0
+    /// Where the track has nothing for longer than the tolerance, and how long that is in all.
+    pub gaps: u32 = 0
+    pub missing: i64 = 0
+}
+
+/// The selection is shorter than was asked for.
+pub const SHORT: u32 = 1
+
+/// It's shorter because of the cut right before it, which nothing plays across.
+pub const CUT: u32 = 2
+
+/// Frames at its end aren't shown, as ones to be shown before them hadn't come yet.
+pub const LATER: u32 = 4
+
+/// The stretch of a recording a save holds.
+@repr(c, "replay_selection")
+pub struct Selection {
+    /// Where decoding starts, at a keyframe, and where what was asked for starts, which is later
+    /// unless the selection is short.
+    pub start: i64
+    pub from: i64
+    /// Where the last frame shown ends.
+    pub end: i64
+    pub bytes: u64
+    pub packets: u32
+    /// Which stretch between two cuts it's from, counted from 0.
+    pub epoch: u32
+    /// 1 when it's shorter than was asked for, 2 when that's because of a cut, and 4 when frames at
+    /// its end aren't shown, as ones to be shown before them hadn't come yet.
+    pub flags: u32
+    /// 0.
+    pub reserved: u32 = 0
+    pub tracks: [TrackPart; 5]
+}
+
+/// How much a window has turned away or let go.
+@repr(c, "replay_counts")
+pub struct Counts {
+    /// Packets kept, and packets let go to make room or because they were older than asked for.
+    pub kept: u64 = 0
+    pub let_go: u64 = 0
+    /// Packets dropped for want of room, and for want of a keyframe after a video packet was dropped.
+    pub full: u64 = 0
+    pub undecodable: u64 = 0
+    /// Packets dropped as wrong.
+    pub refused: u64 = 0
+}

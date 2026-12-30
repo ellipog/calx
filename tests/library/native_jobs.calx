@@ -1,0 +1,148 @@
+// The library of examples/native, which works on a thread of its own and calls back into a C program:
+// in order, cancelled, full, not called again, called from inside, ended with work left, given work by
+// several threads, and shut down and started again. It frees all it allocates, and the same program finds
+// out when it doesn't.
+// mode: once
+// file: main.calx
+import std.env.{os, script, variable}
+import std.fs.{make_dir, read_text, write_text}
+import std.path.{join, parent_dir}
+import std.process.{Command}
+
+fn run(exe: String, args: List<String>) -> String {
+    match Command.new(exe).args(args).output() {
+        ok(o) => {
+            let text = "{o.text()}{o.error_text()}".trim_end()
+            return if o.status.success() { text } else { "{text} [{o.status}]" }
+        },
+        err(e) => return "can't run {exe}: {e}",
+    }
+}
+
+// Builds the library in `source` and the C host in `dir`, and gives what the host says.
+fn host(dir: String, source: String, name: str, options: str, release: bool) -> String {
+    let windows = os() == "windows"
+    let lib = join(dir.copy(), match os() {
+        "windows" => "jobs.dll",
+        "macos" => "libjobs.dylib",
+        _ => "libjobs.so",
+    })
+    var build: List<String> = ["build", "--cdylib", source.copy(), "-o", lib]
+    if release {
+        build.push("--release")
+    }
+    print(run(variable("CALX") ?? String("calx"), build))
+    let exe = join(dir.copy(), "{name}{if windows { ".exe" } else { "" }}")
+    var words: List<String> = [String(options), "-Wall", "-Wextra", "-Werror", "-I", dir.copy(), "examples/native/hosts/host.c"]
+    if options == "-xc++" {
+        words.push("-std=c++17")
+    }
+    if windows {
+        words.extend(["-xnone", join(dir.copy(), "jobs.lib")])
+    } else {
+        words.extend(["-L", dir.copy(), "-ljobs", "-lpthread"])
+        words.push(if os() == "macos" { "-Wl,-rpath,@loader_path" } else { "-Wl,-rpath,$ORIGIN" })
+    }
+    words.extend(["-o", exe.copy()])
+    print(run(variable("CALX_CC") ?? String("clang"), words))
+    return run(exe, [])
+}
+
+fn main() {
+    let dir = parent_dir(script()!)!
+    var first = String()
+    for (name, options, release) in [("c99", "-std=c99", false), ("c11", "-std=c11", true), ("cxx", "-xc++", true)] {
+        let said = host(dir.copy(), "examples/native/jobs.calx", name, options, release)
+        if first.is_empty() {
+            println(said)
+            first = said
+        } else {
+            println("{name}: {said == first}")
+        }
+    }
+    // out: give before the start: 4
+    // out: end before the start: 4
+    // out: unwatch before the start: 4
+    // out: cancel before the start: 4
+    // out: another version: 7
+    // out: watch nothing: 1
+    // out: start: 0
+    // out: watch: 0
+    // out: give three: 0
+    // out: taken: 3
+    // out: number: 1
+    // out: number: 2
+    // out: number: 3
+    // out: one of three is bad: 1
+    // out: taken: 0
+    // out: end: 0
+    // out:   job 1: 0 af63dc4c8601ec8c
+    // out:   job 2: 0 85944171f73967e8
+    // out:   job 3: 0 08328807b4eb6fed
+    // out:   taken 3, done 3, cancelled 0, unheard 0
+    // out: the callback runs: 1
+    // out: job 9 more: 3
+    // out: cancel one that waits: 0
+    // out: again: 2
+    // out: cancel the one that runs: 2
+    // out: cancel one there never was: 2
+    // out: end: 0
+    // out: calls: 9
+    // out: the fourth was: 6
+    // out:   taken 9, done 8, cancelled 1, unheard 0
+    // out: unwatch returns while the callback runs: 0
+    // out: and once it has ended: 1
+    // out: with: 0
+    // out: end: 0
+    // out: untouched: 1
+    // out: all done: 1
+    // out: the third unheard: 1
+    // out: end, inside: 5
+    // out: unwatch, inside: 5
+    // out: watch, inside: 5
+    // out: give, inside: 0
+    // out: end: 0
+    // out: calls: 2
+    // out:   taken 2, done 2, cancelled 0, unheard 0
+    // out: kept waiting: 0
+    // out: end among many: 0
+    // out: calls: 200
+    // out:   taken 200, done 200, cancelled 0, unheard 0
+    // out: end without finishing: 0
+    // out: told of every one: 1
+    // out: all counted: 1
+    // out: give after the end: 4
+    // out: end again: 4
+    // out: end: 0
+    // out: calls: 800
+    // out:   taken 800, done 800, cancelled 0, unheard 0
+    // out: large jobs done: 100
+    // out: large jobs done: 2000
+    // out: more jobs take more memory: 0
+    // out: shutdown with every job done: 0
+    // out: end after that: 4
+    // out: shutdown: 0
+    // out: start: 0
+    // out: end: 0
+    // out:   taken 1, done 1, cancelled 0, unheard 1
+    // out: shutdown: 0
+    // out: c11: true
+    // out: cxx: true
+
+    // The library, once keeping the bytes of every job and once a few bytes for each. The first takes more
+    // and more memory, however it's built, and a debug build counts the second.
+    let source = (read_text("examples/native/jobs.calx")! ?? String()).replace("\r\n", "\n")
+    let after = "            tell(ended)\n"
+    assert(source.split(after).len() == 2, "jobs.calx doesn't tell of a job once")
+    for (name, kept, release, line) in [
+        ("bytes", "j.bytes", true, "more jobs take more memory: 1"), ("number", "j.number", false, "shutdown with every job done: 102"),
+    ] {
+        let copy = join(dir.copy(), name)
+        make_dir(copy.copy())!
+        write_text(join(copy.copy(), "jobs.calx"), source.replace(after, "{after}            unsafe \{ _ = Box({kept}).into_ptr() \}\n"))!
+        let said = host(copy.copy(), join(copy.copy(), "jobs.calx"), name, "-std=c11", release)
+        println("{name}: {if said.contains(line) { String("found") } else { said }}")
+    }
+    // out: bytes: found
+    // out: number: found
+}

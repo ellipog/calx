@@ -1,0 +1,239 @@
+/// Does the same things to both versions of the window and compares all that came back.
+///
+///     calx run examples/replay/compare.calx -- [FIRST [COUNT [LENGTH]]]
+///
+/// goes through COUNT made-up traces of about LENGTH packets, from seed FIRST. When two answers
+/// differ, or what a save gave can't be played, it takes out all it can of the trace while that's
+/// so, writes what's left to `failed.trace`, and ends with status 1. The others are for a trace that
+/// was written down, and for what a program in another language answered to it:
+///
+///     compare.calx -- check FILE.trace             holds both versions against it
+///     compare.calx -- write SEED LENGTH FILE.trace writes the trace of a seed
+///     compare.calx -- judge FILE.trace ANSWERS     holds a file of answers against it
+///
+/// And one that counts how many times the window asks for memory after it was made, in traces like
+/// those of the first, which should be never:
+///
+///     compare.calx -- memory FIRST COUNT LENGTH
+import std.env.{args}
+import std.fs.{read_text, write_text}
+import std.probe
+import std.process.{exit}
+
+import generate.{generate, Shape}
+import judge.{judge}
+import packet.{Counts, Opened, Packet, Replay, Status}
+import reference.{Reference}
+import trace.{Op, replay, Trace}
+import window.{Window}
+
+/// Where `found` isn't what was expected, or what's wrong with both.
+fn compare(t: Trace, expected: List<String>, found: List<String>) -> String? {
+    for i in 0..expected.len().min(found.len()) {
+        if expected[i] != found[i] {
+            let after = if i < t.ops.len() { t.ops[i].text() } else { String("all") }
+            return some("line {i + 1}, after `{after}`\n  reference: {expected[i]}\n  found:     {found[i]}")
+        }
+    }
+    return judge(t, found)
+}
+
+fn problem(t: Trace) -> String? {
+    var plain = Reference.new(t.config, t.saves)
+    var real = Window.new(t.config, t.saves)
+    return compare(t, replay(mut plain, t), replay(mut real, t))
+}
+
+/// Takes out runs of what's done, shorter and shorter ones, for as long as something is wrong.
+fn shrink(t: own Trace) -> Trace {
+    var trace = t
+    var n = trace.ops.len()
+    while n > 0 {
+        var i: usize = 0
+        while i < trace.ops.len() {
+            var ops: List<Op> = trace.ops[..i]
+            ops.extend(trace.ops[(i + n).min(trace.ops.len())..])
+            let less = Trace { config: trace.config, saves: trace.saves, ops: ops }
+            if problem(less) != none {
+                trace = less
+            } else {
+                i += n
+            }
+        }
+        n /= 2
+    }
+    return trace
+}
+
+fn read(path: String) -> String {
+    return read_text(path.copy())! ?? panic("{path} isn't text")
+}
+
+fn read_trace(path: String) -> Trace {
+    match Trace.parse(read(path)) {
+        ok(t) => return t,
+        err(e) => panic("{path}: {e}"),
+    }
+}
+
+fn number(word: String) -> u64 {
+    return u64.parse(word) ?? panic("`{word}` isn't a number")
+}
+
+/// Says what's wrong and ends the program, if anything is.
+fn settle(trace: Trace, wrong: String?) {
+    if let text = wrong {
+        println(text)
+        exit(1)
+    }
+    println("{trace.ops.len()} things done, no difference")
+}
+
+/// A window that adds up what each thing done to it asks for.
+struct Counted {
+    window: Window,
+    largest: usize,
+    calls: u64 = 0,
+    asked: u64 = 0,
+}
+
+impl Counted {
+    fn count(mut self, before: u64) {
+        self.calls += 1
+        self.asked += so_far() - before
+    }
+}
+
+fn so_far() -> u64 {
+    return unsafe { probe.Counts.now() }.allocations
+}
+
+impl Replay for Counted {
+    fn push(mut self, p: Packet, bytes: List<u8>) -> Status {
+        let before = so_far()
+        let status = self.window.push(p, bytes)
+        self.count(before)
+        return status
+    }
+
+    fn cut(mut self) {
+        let before = so_far()
+        self.window.cut()
+        self.count(before)
+    }
+
+    fn open(mut self, length: i64) -> Opened ! Status {
+        let before = so_far()
+        match self.window.open(length) {
+            ok(opened) => {
+                self.count(before)
+                return opened
+            }
+            err(e) => {
+                self.count(before)
+                fail e
+            }
+        }
+    }
+
+    fn next(mut self, save: u64, into: mut List<u8>) -> Packet ! Status {
+        // As a program does that knows how big its packets are.
+        into.reserve(self.largest)
+        let before = so_far()
+        match self.window.next(save, mut into) {
+            ok(packet) => {
+                self.count(before)
+                return packet
+            }
+            err(e) => {
+                self.count(before)
+                fail e
+            }
+        }
+    }
+
+    fn close(mut self, save: u64) -> Status {
+        let before = so_far()
+        let status = self.window.close(save)
+        self.count(before)
+        return status
+    }
+
+    fn stop(mut self) {
+        let before = so_far()
+        self.window.stop()
+        self.count(before)
+    }
+
+    fn counts(self) -> Counts {
+        return self.window.counts()
+    }
+}
+
+fn memory(first: u64, count: u64, length: usize) {
+    var calls: u64 = 0
+    var asked: u64 = 0
+    for seed in first..first + count {
+        let t = generate(seed, Shape { length: length })
+        let before = so_far()
+        var w = Counted { window: Window.new(t.config, t.saves), largest: t.config.bytes }
+        assert(so_far() > before)
+        _ = replay(mut w, t)
+        calls += w.calls
+        asked += w.asked
+    }
+    println("{calls} calls asked for memory {asked} times")
+}
+
+fn main() {
+    let words = args()
+    if words.len() == 2 and words[0] == "check" {
+        let t = read_trace(words[1])
+        settle(t, problem(t))
+    } else if words.len() == 4 and words[0] == "write" {
+        write_text(words[3].copy(), generate(number(words[1]), Shape { length: usize.wrap(number(words[2])) }).text())!
+    } else if words.len() == 4 and words[0] == "memory" {
+        memory(number(words[1]), number(words[2]), usize.wrap(number(words[3])))
+    } else if words.len() == 3 and words[0] == "judge" {
+        let t = read_trace(words[1])
+        let found: List<String> = read(words[2]).lines()
+        var plain = Reference.new(t.config, t.saves)
+        settle(t, compare(t, replay(mut plain, t), found))
+    } else {
+        var n: [u64; 3] = [1, 200, 200]
+        for i in 0..words.len().min(3) {
+            n[i] = number(words[i])
+        }
+        many(n[0], n[1], usize.wrap(n[2]))
+    }
+}
+
+fn many(first: u64, count: u64, length: usize) {
+    var done: usize = 0
+    var answers = SortedMap<String, usize>()
+    for seed in first..first + count {
+        let t = generate(seed, Shape { length: length })
+        done += t.ops.len()
+        if problem(t) != none {
+            println("seed {seed}")
+            let least = shrink(t.copy())
+            println(problem(least) ?? "")
+            write_text("failed.trace", least.text())!
+            println("{least.ops.len()} of its lines are in failed.trace")
+            exit(1)
+        }
+        // What the traces reach, so that a change to them can't quietly leave something out.
+        var w = Window.new(t.config, t.saves)
+        for line in replay(mut w, t) {
+            let parts = line.split_whitespace()
+            if parts.len() > 1 and parts[0] != "counts" {
+                let name = "{parts[0]} {parts[1]}"
+                answers.insert(name.copy(), (answers.get(name) ?? 0) + 1)
+            }
+        }
+    }
+    println("{count} traces, {done} things done, no difference")
+    for (name, n) in answers {
+        println("  {name}: {n}")
+    }
+}

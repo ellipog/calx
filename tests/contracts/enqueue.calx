@@ -1,0 +1,103 @@
+// The replay window's `put` (examples/replay/window.calx), which adds a packet, is held to `@realtime`, and
+// std.probe counts nothing while it's called. Then something is put in it that a thread with a deadline
+// can't have, one thing at a time, and the compiler refuses each.
+// mode: once
+import std.env.{variable}
+import std.fs.{copy, read_text, remove_dir_all, temp_dir, write_text}
+import std.process.{Command}
+
+// What it printed, or its first error and the code that's at.
+fn calx(args: List<String>, dir: String) -> String {
+    let out = Command.new(variable("CALX") ?? String("calx")).args(args).dir(dir).output()!
+    if out.status.success() {
+        return out.text().trim_end().copy()
+    }
+    let lines = out.error_text().lines()
+    for i in 1..lines.len() {
+        if let at = lines[i - 1].find("error: ") {
+            return "{lines[i].trim()}: {lines[i - 1][at + 7..]}"
+        }
+    }
+    return "failed: {out.error_text()}"
+}
+
+fn main() {
+    let dir = temp_dir()!
+    copy("examples/replay/packet.calx", "{dir}/packet.calx")!
+    let window = (read_text("examples/replay/window.calx")! ?? String()).replace("\r\n", "\n")
+    write_text("{dir}/window.calx", window.copy())!
+    write_text("{dir}/main.calx", #"
+        import packet.{Config, KEY, Packet, Status}
+        import std.probe.{Counts}
+        import window.{Window}
+
+        // 60 frames a second and an audio track beside them, with a keyframe each second.
+        fn main() {
+            let second: i64 = 705600000
+            var w = Window.new(Config { packets: 400, bytes: 100000, keep: second * 2, tolerance: 0, tracks: 2 }, 2)
+            let bytes: [u8; 512] = [7; 512]
+            var made = 0
+            var kept = 0
+            var saves = 0
+            var loud = Counts { allocations: 0, bytes: 0, frees: 0, locks: 0, waits: 0, system: 0 }
+            for n in 0i64..3000 {
+                let at = n * second / 60
+                for track in 0u8..2 {
+                    let flags = if track == 1 or n % 60 == 0 { KEY } else { 0u8 }
+                    let size = 100 + u32.wrap(n * 37 % 400)
+                    let p = Packet { id: u64.wrap(n), pts: at, dts: at, duration: second / 60, size: size, track: track, flags: flags, reserved: 0 }
+                    let before = unsafe { Counts.now() }
+                    let status = unsafe { w.put(p, bytes.as_ptr(), usize(size)) }
+                    let did = unsafe { Counts.now() }.since(before)
+                    if not did.is_quiet() {
+                        loud = did
+                    }
+                    made += 1
+                    if status == Status.Ok {
+                        kept += 1
+                    }
+                }
+                // A save that's open keeps its packets, so the window fills and says so.
+                if n == 1000 {
+                    _ = w.open(second)!
+                    saves += 1
+                }
+            }
+            let c = w.counts()
+            println("{made} {kept < made} {c.full > 0} {c.let_go > 500} {saves} {loud.is_quiet()}")
+        }
+    "#)!
+    println(calx(["run", "main.calx"], dir.copy()))
+    println(calx(["run", "--release", "main.calx"], dir.copy()))
+    // out: 6000 true true true 1 true
+    // out: 6000 true true true 1 true
+
+    let start = "        if self.stopped \{\n            return Status.Stopped\n        \}\n        if not self.fits(p, size) \{"
+    assert(window.contains(start))
+    let bump = "    /// Adds a packet whose bytes"
+    assert(window.contains(bump))
+    for (what, line, more, uses) in [
+        ("an allocation", "self.note(p)", "    fn note(mut self, p: Packet) \{\n        self.bytes.push(p.flags)\n    \}\n\n", ""),
+        ("a message", "log(p.id)", "", "\nfn log(id: u64) \{\n    println(\"\{id\}\")\n\}\n"),
+        ("a lock", "count()", "", "\nimport std.memory.\{Global\}\n\nstruct Total \{\n    n: u64\n\}\n\nfn count() \{\n    let t = unsafe \{ Global<Total>.take() \} else return\n    unsafe \{ Global<Total>.put(t) \}\n\}\n"),
+        ("a callback", "(self.config.told)(p.id)", "", ""),
+        ("a readback", "unsafe \{ replay_read_back(p.size) \}", "", "\nextern \"C\" \{\n    @assume(no_alloc, reads_back, reason: \"it maps the frame, which waits for the device\")\n    fn replay_read_back(n: u32)\n\}\n"),
+        ("a C function", "unsafe \{ replay_note(p.size) \}", "", "\nextern \"C\" fn replay_note(n: u32)\n"),
+        ("a loop", "while self.has_key() \{\n            self.epoch += 1\n        \}", "", ""),
+    ] {
+        var text = window.replace(start, "        {line}\n{start}").replace(bump, "{more}{bump}")
+        text.push_str(uses)
+        write_text("{dir}/window.calx", text)!
+        let packet = read_text("examples/replay/packet.calx")! ?? String()
+        write_text("{dir}/packet.calx", if what == "a callback" { packet.replace("pub struct Config \{\n", "pub struct Config \{\n    pub told: fn(u64)\n") } else { packet })!
+        println("{what}: {calx(["check", "window.calx"], dir.copy())}")
+    }
+    // out: an allocation: self.bytes.push(p.flags): this can allocate memory, and `Window.put` is `@realtime`
+    // out: a message: println("{id}"): this can use the terminal, and `Window.put` is `@realtime`
+    // out: a lock: let t = unsafe { Global<Total>.take() } else return: `std.memory.Global<Total>.take` can use what the whole program shares, and `Window.put` is `@realtime`
+    // out: a callback: (self.config.told)(p.id): this calls a function value, so what it does isn't known, and `Window.put` is `@realtime`
+    // out: a readback: unsafe { replay_read_back(p.size) }: this can read back from a device, and `Window.put` is `@realtime`
+    // out: a C function: unsafe { replay_note(p.size) }: nothing says that the C function `replay_note` is `realtime`, and `Window.put` is `@realtime`
+    // out: a loop: while self.has_key() {: this loop has no bound that shows, and `Window.put` is `@realtime`
+    remove_dir_all(dir)!
+}
