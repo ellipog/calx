@@ -124,6 +124,15 @@ fn main() {
     }
     println("{seen.join(" ")} {row.len()}")           // out: [id][name] [1][a,b] () [2][c] 0
 
+    // Reuse fields across doubled quotes, empty fields, a suffix and a missing close.
+    var mixed = Reader.new("\"é\"\"😀\"x;;\"\";\r\n\"\"\"\";\r\"a\"\"b", ';')
+    while mixed.read(mut row) {
+        println(show([row.copy()]))
+    }
+    // out: [é"😀x][][][]
+    // out: ["][]
+    // out: [a"b]
+
     // StreamReader matches parse across 64-byte chunk boundaries (split CRLF, quotes, UTF-8).
     check_stream("a,b,c\r\n\"hello, \"\"world\"\"\",\"multi\nline\r\nvalue\",ééééééééééééééééééééééééééééééééééééééééééééé\r\n\nx,\"ab\"c,d\"e,f,\r\nlast1,last2,")
     check_stream("a,\"unclosed,still\"\"inside\nnext line")

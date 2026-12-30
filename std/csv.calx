@@ -363,39 +363,29 @@ fn read_row(text: String, at: usize, d: u8, row: mut List<String>) -> usize {
             break
         }
         var end = i
-        if text.byte_at(i) != b'"' {
-            // Without quotes, a field runs to the delimiter or the line's end; a quote in it is text.
-            end = field_end(text, i, d)
-            row[used - 1].push_str(text[i..end])
-        } else {
-            // In quotes, a field runs to the closing quote, a doubled quote being one.
-            var j = i + 1
-            var start = j
-            var closed = false
-            while j < n {
-                j = unsafe { cx_bytes_find3(text.as_ptr(), n, j, b'"', b'"', b'"') }
-                if j == n {
-                    break
-                }
-                row[used - 1].push_str(text[start..j])
-                if j + 1 < n and text.byte_at(j + 1) == b'"' {
-                    row[used - 1].push('"')
-                    j += 2
-                    start = j
+        if text.byte_at(i) == b'"' {
+            var start = i + 1
+            loop {
+                let q = unsafe { cx_bytes_find3(text.as_ptr(), n, start, b'"', b'"', b'"') }
+                if q < n and q + 1 < n and text.byte_at(q + 1) == b'"' {
+                    // Copy the first of a doubled quote with the text before it.
+                    row[used - 1].push_str(text[start..q + 1])
+                    start = q + 2
                     continue
                 }
-                closed = true
-                j += 1
+                // A missing closing quote takes the rest of the text.
+                row[used - 1].push_str(text[start..q])
+                end = if q == n { n } else { q + 1 }
                 break
             }
-            if not closed {
-                // Never closed: the rest of the text is the field, as Python reads it.
-                row[used - 1].push_str(text[start..n])
-                end = n
-            } else {
-                // After the closing quote, anything before the delimiter or the line's end is added.
-                end = field_end(text, j, d)
-                row[used - 1].push_str(text[j..end])
+        }
+        // An unquoted field, or text after a closing quote. Often the separator is right here.
+        if end < n {
+            let c = text.byte_at(end)
+            if c != d and c != b'\r' and c != b'\n' {
+                let start = end
+                end = field_end(text, start, d)
+                row[used - 1].push_str(text[start..end])
             }
         }
         if end == n {
