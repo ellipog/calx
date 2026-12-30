@@ -220,6 +220,8 @@ jobs:
           extra=()
           if command -v ccache > /dev/null; then extra+=(-DCMAKE_CXX_COMPILER_LAUNCHER=ccache); fi
           if [ "$RUNNER_OS" = Linux ]; then extra+=(-DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=lld); fi
+          # As in the package job, which doesn't run on pull requests for macOS (CLX-957).
+          if [ "$RUNNER_OS" = macOS ]; then extra+=(-DCMAKE_OSX_DEPLOYMENT_TARGET=11.0); fi
           cmake -S compiler -B "$dir" -G Ninja -DCMAKE_CXX_COMPILER=clang++ "${extra[@]}" > /dev/null
           ninja -C "$dir"
           if command -v ccache > /dev/null; then ccache -s; fi
