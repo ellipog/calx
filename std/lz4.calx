@@ -39,6 +39,14 @@ impl Display for Error {
     }
 }
 
+// Empty lists may have a null data pointer. Callers check the offset.
+unsafe fn input_at(bytes: List<u8>, from: usize) -> *const u8 {
+    unsafe {
+        let p = bytes.as_ptr()
+        return if from == 0 { p } else { p.add(from) }
+    }
+}
+
 /// The bytes compressed, in blocks of 64 KiB, as vanilla's `new LZ4BlockOutputStream(out)`
 /// writes them.
 pub fn compress(bytes: List<u8>) -> List<u8> {
@@ -58,7 +66,7 @@ pub fn compress_into(bytes: List<u8>, from: usize, to: usize, out: mut List<u8>)
     out.reserve(unsafe { cx_lz4_bound(n) })
     unsafe {
         let start = out.len()
-        let wrote = cx_lz4_compress(bytes.as_ptr().add(from), n, out.as_mut_ptr().add(start))
+        let wrote = cx_lz4_compress(input_at(bytes, from), n, out.as_mut_ptr().add(start))
         out.set_len(start + wrote)
     }
 }
@@ -95,7 +103,7 @@ pub fn decompress_into(bytes: List<u8>, from: usize, to: usize, limit: usize, ou
             room = left
         }
         out.reserve(room)
-        let status = unsafe { cx_lz4_decode(bytes.as_ptr().add(from), n, state.as_mut_ptr(), out.as_mut_ptr(), out.len() + room, room == left) }
+        let status = unsafe { cx_lz4_decode(input_at(bytes, from), n, state.as_mut_ptr(), out.as_mut_ptr(), out.len() + room, room == left) }
         unsafe {
             out.set_len(state[1])
         }
@@ -143,7 +151,7 @@ pub fn compress_block_into(bytes: List<u8>, from: usize, to: usize, out: mut Lis
     out.reserve(room)
     let start = out.len()
     unsafe {
-        let wrote = cx_lz4_compress_block(bytes.as_ptr().add(from), n, out.as_mut_ptr().add(start))
+        let wrote = cx_lz4_compress_block(input_at(bytes, from), n, out.as_mut_ptr().add(start))
         out.set_len(start + wrote)
     }
 }
@@ -176,7 +184,11 @@ fn append_block(bytes: List<u8>, from: usize, to: usize, limit: usize, history: 
         out.reserve(room)
         let spare = out.capacity() - start
         room = if spare < limit { spare } else { limit }
-        let made = unsafe { cx_lz4_decode_block(bytes.as_ptr().add(from), n, out.as_mut_ptr().add(start), room, history) }
+        let made = unsafe {
+            let p = out.as_mut_ptr()
+            let dst = if start == 0 { p } else { p.add(start) }
+            cx_lz4_decode_block(input_at(bytes, from), n, dst, room, history)
+        }
         if made >= 0 {
             let count = usize.wrap(made)
             unsafe { out.set_len(start + count) }
@@ -193,7 +205,7 @@ const FRAME_MAGIC: u32 = 0x184D2204
 const FRAME_BLOCK: usize = 4194304
 
 fn frame_hash(bytes: List<u8>, from: usize, to: usize) -> u32 {
-    return unsafe { cx_lz4_xxh32(bytes.as_ptr().add(from), to - from, 0) }
+    return unsafe { cx_lz4_xxh32(input_at(bytes, from), to - from, 0) }
 }
 
 /// An LZ4 frame with independent blocks of up to 4 MiB, the original size and a content checksum.

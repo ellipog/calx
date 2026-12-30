@@ -481,7 +481,7 @@ cx_i32 cx_lz4_decode(const cx_u8* in, cx_usize n, cx_usize* state, cx_u8* out, c
             cx_u8* aside = (cx_u8*)cx_alloc(olen);
             cx_i32 s = block_to(h + HEADER, method, clen, avail, olen, check, aside);
             if (s == 0) {
-                memcpy(out + len, aside, end - len);
+                if (end != len) memcpy(out + len, aside, end - len);
                 state[1] = end;
             }
             cx_free(aside, olen);

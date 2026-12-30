@@ -22,6 +22,8 @@ fn main() {
     let text = "hello hello hello hello hello hello".to_bytes()
     let raw = from_hex("6f68656c6c6f200600055068656c6c6f")!
     println(hex(compress_block([])))    // out: 00
+    println("{decompress_block([0], 0)!.len()}")    // out: 0
+    println("{decompress_frame(compress_frame([]), 0)!.len()}")    // out: 0
     println(check_block([0], 0))    // out: 0 61626364
     println("{decompress_block(raw, text.len())! == text}")    // out: true
     println(check_block(raw, text.len() - 1))    // out: longer than the limit when decompressed
@@ -89,6 +91,16 @@ fn main() {
     println(String.from_utf8(decompress_frame(linked, 16)!)!)    // out: abcdabcdabc12345
     println(check_frame(linked, 15))    // out: longer than the limit when decompressed
     println(check_frame(from_hex("04224d1860408204000080616263640900000003040050313233343500000000")!, 16))    // out: corrupt data
+    var far = from_hex("04224d184040c0ffff0080")!
+    far.extend("abcdefg".to_bytes())
+    far.extend([0u8; 65535 - 7])
+    far.extend(from_hex("0900000003ffff50313233343500000000")!)
+    let decoded = decompress_frame(far, 65547)!
+    println(String.from_utf8(decoded[65535..].copy())!)    // out: abcdefg12345
+    far[7] = 0xfe
+    _ = far.remove(11)
+    println(check_frame(far, 65547))    // out: corrupt data
+
     var frames = compress_frame("abcd".to_bytes())
     frames.extend(from_hex("5f2a4d1803000000616263")!)
     let boundary = frames.len()
