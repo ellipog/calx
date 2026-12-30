@@ -3,9 +3,9 @@
 
 import std.c.{CLibrary}
 import std.env.{arch, args, os, started_as, variable}
-import std.fs.{is_dir, is_file, make_dir_all, read, read_text, remove_dir_all, remove_file, temp_dir, write}
+import std.fs.{is_dir, is_file, make_dir, make_dir_all, read, read_text, remove_dir, remove_dir_all, remove_file, temp_dir, write}
 import std.path
-import std.process.{Command, exit}
+import std.process.{Command, exit, which}
 import std.time.{Instant}
 import ast.{Diag}
 import token.{TokKind, Token, lex, tok_text}
@@ -19,7 +19,7 @@ import arm64.{compile_arm64}
 import macho.{emit_elf64_arm64, emit_macho64}
 import pe.{PeExport, emit_coff_import_lib, emit_coff_staticlib, emit_pe64, emit_pe64_dll}
 import elf.{ElfExport, emit_elf64, emit_elf64_dyn, emit_elf64_so, emit_elf64_staticlib}
-import crt.{NO_SOURCE, find_system_lib, libc_has, linux_runtime, needed_libs, needs_large_runtime, runtime_dir, windows_runtime, windows_runtime_path}
+import crt.{NO_SOURCE, check_runtime_support, find_system_lib, libc_has, linux_runtime, needed_libs, needs_large_runtime, runtime_dir, windows_runtime, windows_runtime_path}
 import cheader.{CExportSig, emit_c_header_full}
 import sealed.{open_seal, seal_on, seal_takes_c, seal_trusts_dir, this_exe}
 import wasm.{emit_wasm32}
@@ -613,6 +613,7 @@ fn find_legacy_calx() -> String {
 
 struct CompileStats {
     pub ok: bool
+    pub diagnosed: bool = false
     pub cache_hit: bool
     pub front_ms: f64
     pub opt_ms: f64
@@ -2682,21 +2683,21 @@ fn compile_file_ex(
         if cdll_handle != 0 { __calxc_join(cdll_handle) }
         if bi_handle != 0 { __calxc_join(bi_handle) }
         print_diags_resolved(input_in.copy(), src, diags)
-        return CompileStats { ok: false, cache_hit: false, front_ms: t1.secs_since(t0) * 1000.0, opt_ms: 0.0, codegen_ms: 0.0, emit_ms: 0.0, total_ms: t1.secs_since(t0) * 1000.0, out_bytes: 0 }
+        return CompileStats { ok: false, diagnosed: true, cache_hit: false, front_ms: t1.secs_since(t0) * 1000.0, opt_ms: 0.0, codegen_ms: 0.0, emit_ms: 0.0, total_ms: t1.secs_since(t0) * 1000.0, out_bytes: 0 }
     }
 
     if mod.fns.len() < 4000 and mod.dep_files.len() > 0 {
         if not check_imported_call_arities(input_in.copy(), src.copy(), mod.dep_files.copy()) {
             if cdll_handle != 0 { __calxc_join(cdll_handle) }
             if bi_handle != 0 { __calxc_join(bi_handle) }
-            return CompileStats { ok: false, cache_hit: false, front_ms: t1.secs_since(t0) * 1000.0, opt_ms: 0.0, codegen_ms: 0.0, emit_ms: 0.0, total_ms: t1.secs_since(t0) * 1000.0, out_bytes: 0 }
+            return CompileStats { ok: false, diagnosed: true, cache_hit: false, front_ms: t1.secs_since(t0) * 1000.0, opt_ms: 0.0, codegen_ms: 0.0, emit_ms: 0.0, total_ms: t1.secs_since(t0) * 1000.0, out_bytes: 0 }
         }
     }
     if not do_write and src.len() > 65536 and mod.dep_files.len() <= 2 {
         if not check_unused_private_fns_single(input_in.copy(), src.copy()) {
             if cdll_handle != 0 { __calxc_join(cdll_handle) }
             if bi_handle != 0 { __calxc_join(bi_handle) }
-            return CompileStats { ok: false, cache_hit: false, front_ms: t1.secs_since(t0) * 1000.0, opt_ms: 0.0, codegen_ms: 0.0, emit_ms: 0.0, total_ms: t1.secs_since(t0) * 1000.0, out_bytes: 0 }
+            return CompileStats { ok: false, diagnosed: true, cache_hit: false, front_ms: t1.secs_since(t0) * 1000.0, opt_ms: 0.0, codegen_ms: 0.0, emit_ms: 0.0, total_ms: t1.secs_since(t0) * 1000.0, out_bytes: 0 }
         }
     }
 
@@ -3389,8 +3390,78 @@ fn default_out_opts(input: String, target: TargetOs, ct: CodegenTarget, opts: Ch
     }
 }
 
+fn verify_file(f: String, legacy: String, dir: String, opt_level: i32) -> bool {
+    let (host_t, host_ct) = host_default_target()
+    let ext = if match host_t { Windows => true, Linux => false } { ".exe" } else { "" }
+    let stem = path.file_stem(f.copy()) ?? String("program")
+    let name = if stem == "." or stem == ".." or stem.contains(":") { String("program") } else { stem }
+    let exe = path.join(dir, "{name}{ext}")
+    let other = "{exe}.legacy{ext}"
+    let st = compile_file_opts(f.copy(), exe.copy(), host_t, host_ct, opt_level, false, true, false, default_check_opts())
+
+    // Only a build can tell us that the compiler rejected the input. A program can exit 1 too.
+    let lt0 = unsafe { Instant.now() }
+    let build = match Command.new(legacy.copy()).arg("build").arg("--json").arg(f.copy()).arg("-o").arg(other.copy()).output() {
+        ok(o) => o,
+        err(e) => {
+            eprintln("FAIL {f}: cannot start legacy compiler `{legacy}`: {e}")
+            return false
+        },
+    }
+    let leg_ms = unsafe { Instant.now() }.secs_since(lt0) * 1000.0
+    if not build.status.success() {
+        // A missing file, failed linker or broken compiler is not a pair of source diagnostics.
+        if st.diagnosed and (build.status.code ?? -1) == 1 and build.text().contains("\"severity\":\"error\"") {
+            println("PASS {f} (both rejected with compile error) | calxc {st.total_ms:.1}ms vs legacy {leg_ms:.1}ms")
+            return true
+        }
+        eprintln("FAIL {f}: legacy build {build.status}")
+        eprint(build.text())
+        eprint(build.error_text())
+        return false
+    }
+    if not st.ok {
+        eprintln("FAIL {f}: calxc failed to compile, but legacy succeeded!")
+        return false
+    }
+
+    // Use the same argv[0], working directory and script environment for both programs.
+    let run = Command.new(exe.copy()).env("CALX", legacy).env("CALX_SCRIPT", make_abs_norm_path(f.copy()))
+    let nat = match run.output() {
+        ok(o) => o,
+        err(e) => {
+            eprintln("FAIL {f}: running native exe failed: {e}")
+            return false
+        },
+    }
+    if not c_rename_file(other, exe) {
+        eprintln("FAIL {f}: cannot put the legacy program in place")
+        return false
+    }
+    let leg = match run.output() {
+        ok(o) => o,
+        err(e) => {
+            eprintln("FAIL {f}: running legacy exe failed: {e}")
+            return false
+        },
+    }
+    // Decoding before comparison merges different invalid UTF-8 bytes.
+    if nat.status.code != none and nat.status.code == leg.status.code and nat.stdout == leg.stdout {
+        println("PASS {f} | parity=EXACT | calxc build: {st.total_ms:.2} ms ({st.out_bytes} B) | legacy build: {leg_ms:.1} ms")
+        return true
+    }
+    eprintln("FAIL {f}: output/exit mismatch!")
+    eprintln("  native {nat.status}, legacy {leg.status}")
+    eprintln("  native stdout: `{nat.stdout}`")
+    eprintln("  legacy stdout: `{leg.stdout}`")
+    eprint(nat.error_text())
+    eprint(leg.error_text())
+    return false
+}
+
 fn cmd_verify(files: List<String>, opt_level: i32) -> i32 {
-    let legacy = find_legacy_calx()
+    let compiler = find_legacy_calx()
+    let legacy = which(compiler.copy()) ?? compiler
     let tmp = match temp_dir() {
         ok(d) => d,
         err(e) => {
@@ -3398,62 +3469,31 @@ fn cmd_verify(files: List<String>, opt_level: i32) -> i32 {
             return 1
         },
     }
-    let (host_t, host_ct) = host_default_target()
-    let exe_ext = if match host_t { Windows => true, Linux => false } { ".exe" } else { "" }
-    let pid_tag = proc_pid_u32()
     var passed: i32 = 0
     var failed: i32 = 0
-    for i in 0usize..files.len() {
-        let f = files[i].copy()
-        let out_exe = path.join(tmp.copy(), "calxc_v_{pid_tag}_{i}{exe_ext}")
-        let st = compile_file_opts(f.copy(), out_exe.copy(), host_t, host_ct, opt_level, false, true, false, default_check_opts())
-        // Run legacy compiler on the same file
-        let lt0 = unsafe { Instant.now() }
-        let leg = match Command.new(legacy.copy()).arg("run").arg(f.copy()).output() {
-            ok(o) => o,
-            err(e) => {
-                eprintln("FAIL {f}: cannot start legacy compiler `{legacy}`: {e}")
-                failed += 1
-                continue
-            },
-        }
-        let leg_ms = unsafe { Instant.now() }.secs_since(lt0) * 1000.0
-        if not st.ok {
-            if not leg.status.success() {
-                println("PASS {f} (both rejected with compile error) | calxc {st.total_ms:.1}ms vs legacy {leg_ms:.1}ms")
-                passed += 1
-            } else {
-                eprintln("FAIL {f}: calxc failed to compile, but legacy succeeded!")
-                failed += 1
-            }
-            continue
-        }
-        let nat = match Command.new(out_exe.copy()).output() {
-            ok(o) => o,
-            err(e) => {
-                eprintln("FAIL {f}: running native exe failed: {e}")
-                failed += 1
-                continue
-            },
-        }
-        match remove_file(out_exe) {
+    for f in files {
+        let dir = path.join(tmp.copy(), "calxc_v_{unique_nonce_str(f.copy())}")
+        match make_dir(dir.copy()) {
             ok => {},
-            err(_) => {},
+            err(e) => {
+                eprintln("FAIL {f}: cannot create temporary directory: {e}")
+                failed += 1
+                continue
+            },
         }
-        let nat_out = nat.text().replace("\r\n", "\n")
-        let leg_out = leg.text().replace("\r\n", "\n")
-        let nat_code = nat.status.code ?? -1
-        let leg_code = leg.status.code ?? -1
-        if nat_code == leg_code and nat_out == leg_out {
-            println("PASS {f} | parity=EXACT | calxc build: {st.total_ms:.2} ms ({st.out_bytes} B) | legacy run: {leg_ms:.1} ms")
+        if verify_file(f.copy(), legacy.copy(), dir.copy(), opt_level) {
             passed += 1
         } else {
-            eprintln("FAIL {f}: output/exit mismatch!")
-            eprintln("  native exit={nat_code}, legacy exit={leg_code}")
-            eprintln("  native stdout: `{nat_out}`")
-            eprintln("  legacy stdout: `{leg_out}`")
             failed += 1
         }
+        match remove_dir_all(dir) {
+            ok => {},
+            err(e) => eprintln("calxc: cleaning up after {f}: {e}"),
+        }
+    }
+    match remove_dir(tmp) {
+        ok => {},
+        err(e) => eprintln("calxc: removing the temporary folder: {e}"),
     }
     println("verify summary: {passed} passed, {failed} failed")
     return if failed == 0 { 0 } else { 1 }
@@ -5247,6 +5287,7 @@ fn is_own_rt_dll(dll: String) -> bool {
 // why it can't be built.
 fn new_windows_runtime(mod: IrModule) -> String ! String {
     let names = windows_runtime_names(mod)
+    try check_runtime_support(names)
     if names.is_empty() { return String() }
     if os() != "windows" {
         eprintln("calx: this program needs calx_rt.dll beside it, which only calxc on Windows can build")

@@ -1,0 +1,80 @@
+// Run with CALXC naming the native compiler and the C++ compiler running tests/run.calx.
+// mode: once
+// file: main.calx
+import std.env.{args, script, variable}
+import std.path.{parent_dir}
+import std.process.{Command, current_exe, exit}
+
+fn main() {
+    var words = args()
+    if words.len() > 0 {
+        // Stand in for the reference compiler, swapping the two inputs to force both disagreements.
+        for i in 0usize..words.len() {
+            if words[i] == "reject.calx" {
+                words[i] = "one.calx"
+            } else if words[i] == "one.calx" {
+                words[i] = "reject.calx"
+            } else if words[i] == "byte.calx" {
+                words[i] = "other.calx"
+            }
+        }
+        let status = Command.new(variable("CALX")!).args(words).status()!
+        exit(u8.wrap(status.code ?? 2))
+    }
+
+    let calxc = Command.new(variable("CALXC") ?? String("calxc")).dir(parent_dir(script()!)!)
+    let missing = calxc.copy().args(["verify", "missing.calx"]).env("CALX_LEGACY", variable("CALX")!).output()!
+    println("{missing.status.code ?? -1} {missing.text().contains("0 passed, 1 failed")}")    // out: 1 true
+    let binary = calxc.copy().args(["verify", "byte.calx"])
+    let exact = binary.copy().env("CALX_LEGACY", variable("CALX")!).output()!
+    println("{exact.status.success()}")    // out: true
+    let different = binary.env("CALX_LEGACY", current_exe()).output()!
+    println("{different.status.code ?? -1} {different.error_text().contains("output/exit mismatch")}")    // out: 1 true
+    let unsupported = calxc.copy().args(["build", "scheduled.calx"]).output()!
+    println("{unsupported.status.code ?? -1} {unsupported.error_text().contains("std.schedule needs scheduler instrumentation")}")    // out: 1 true
+    let raw = calxc.copy().args(["build", "sched_call.calx"]).output()!
+    println("{raw.status.code ?? -1} {raw.error_text().contains("std.schedule needs scheduler instrumentation")}")    // out: 1 true
+    let cmd = calxc.args(["verify", "reject.calx", "one.calx"])
+    let same = cmd.copy().env("CALX_LEGACY", variable("CALX")!).output()!
+    println("{same.status.success()} {same.text().contains("2 passed, 0 failed")}")    // out: true true
+    let swapped = cmd.env("CALX_LEGACY", current_exe()).output()!
+    println("{swapped.status.code ?? -1} {swapped.text().contains("0 passed, 2 failed")}")    // out: 1 true
+    println("{swapped.error_text().contains("FAIL reject.calx: calxc failed to compile")}")    // out: true
+    println("{swapped.error_text().contains("FAIL one.calx: legacy build")}")    // out: true
+}
+
+// file: reject.calx
+fn main(n: i32) {
+    println("{n}")
+}
+
+// file: one.calx
+import std.process.{exit}
+
+fn main() {
+    exit(1)
+}
+
+// file: byte.calx
+import std.io.{write}
+fn main() {
+    write([0x80u8])
+}
+
+// file: other.calx
+import std.io.{write}
+fn main() {
+    write([0x81u8])
+}
+
+// file: scheduled.calx
+import std.schedule.{choose}
+fn main() {
+    println("{choose(2)}")
+}
+
+// file: sched_call.calx
+extern "C" fn cx_sched_choose(n: u32) -> u32
+fn main() {
+    println("{unsafe { cx_sched_choose(2) }}")
+}
