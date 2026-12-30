@@ -1,0 +1,100 @@
+// Header values and complete OTLP JSON bodies. No clock, ID generator or collector.
+import std.json.{Json, parse}
+import std.otel.{CONTENT_TYPE, Span, SpanKind, TraceParent, trace_request}
+
+const TRACE: str = "4bf92f3577b34da6a3ce929d0e0e4736"
+const ID: str = "00f067aa0ba902b7"
+const HEADER: str = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+
+fn headers() {
+    let parent = TraceParent.parse(String(HEADER))!
+    assert(parent.trace_id() == TRACE and parent.span_id() == ID)
+    assert(parent.sampled() and parent.flags() == 1 and "{parent}" == HEADER)
+    assert(parent == TraceParent.new(String(TRACE), String(ID), 1)!)
+    // A zero half is legal in either position. Keep leading zeros and all the flag bits.
+    for trace in ["00000000000000000000000000000001", "ffffffffffffffff0000000000000000", "ffffffffffffffffffffffffffffffff"] {
+        for i in 0u32..256 {
+            let header = "00-{trace}-0000000000000001-{i:02x}"
+            let p = TraceParent.parse(header)!
+            assert(p.flags() == u8.wrap(i) and p.sampled() == (i % 2 == 1))
+            assert("{p}" == header)
+        }
+    }
+    let h = String(HEADER)
+    for bad in [
+        String(), h[0..54], "{h}0", "{h}-more", " {h}", "{h}\r\n", "{h},{h}",
+        "01-{TRACE}-{ID}-01", "ff-{TRACE}-{ID}-01", "00_{TRACE}-{ID}-01",
+        "00-{TRACE}_{ID}-01", "00-{TRACE}-{ID}_01", "00-{TRACE}-{ID}-0F", "00-{TRACE}-{ID}-g0",
+        h.replace("4b", "4B"), h.replace("aa", "Aa"), h.replace("4b", "é"), h.replace("6-", "é"),
+        "00-00000000000000000000000000000000-{ID}-01", "00-{TRACE}-0000000000000000-01",
+    ] {
+        assert(TraceParent.parse(bad) == none, bad)
+    }
+    assert(TraceParent.new("abcd", String(ID), 0) == none)
+    assert(TraceParent.new(String(TRACE), "{ID}0", 0) == none)
+}
+
+fn request() {
+    assert(CONTENT_TYPE == "application/json")
+    let root = TraceParent.parse(String(HEADER))!
+    let child = TraceParent.new(String(TRACE), "ffffffffffffffff", 254)!
+    let a = Span {
+        context: root, parent: none, name: "frame \"A\"\n", kind: SpanKind.Internal,
+        start_unix_nano: 0, end_unix_nano: u64.MAX,
+    }
+    let b = Span {
+        context: child, parent: some(root), name: "encode", kind: SpanKind.Client,
+        start_unix_nano: 9007199254740993, end_unix_nano: 9007199254740993,
+    }
+    let body = trace_request("demo\\test", "video\té", [a.copy(), b])!
+    let expected = parse(#"
+    {"resourceSpans":[{
+        "resource":{"attributes":[{"key":"service.name","value":{"stringValue":"demo\\test"}}]},
+        "scopeSpans":[{"scope":{"name":"video\té"},"spans":[
+            {"traceId":"4bf92f3577b34da6a3ce929d0e0e4736","spanId":"00f067aa0ba902b7",
+             "flags":1,"name":"frame \"A\"\n","kind":1,
+             "startTimeUnixNano":"0","endTimeUnixNano":"18446744073709551615"},
+            {"traceId":"4bf92f3577b34da6a3ce929d0e0e4736","spanId":"ffffffffffffffff",
+             "parentSpanId":"00f067aa0ba902b7","flags":254,"name":"encode","kind":3,
+             "startTimeUnixNano":"9007199254740993","endTimeUnixNano":"9007199254740993"}
+        ]}]
+    }]}
+    "#)!
+    assert(parse(body)! == expected, body)
+    let empty = parse(trace_request("demo", "video", [])!)!
+    assert(empty.pointer("/resourceSpans/0/scopeSpans/0/spans") == some(Json.Array([])))
+    for (i, kind) in [SpanKind.Internal, SpanKind.Server, SpanKind.Client, SpanKind.Producer, SpanKind.Consumer].enumerate() {
+        var span = a.copy()
+        span.kind = kind
+        let json = parse(trace_request("demo", "video", [span])!)!
+        assert(json.pointer("/resourceSpans/0/scopeSpans/0/spans/0/kind") == some(Json.Int(i64.wrap(i) + 1)))
+    }
+}
+
+fn invalid() {
+    let ctx = TraceParent.parse(String(HEADER))!
+    var span = Span {
+        context: ctx, parent: none, name: "render", kind: SpanKind.Internal,
+        start_unix_nano: 2, end_unix_nano: 3,
+    }
+    assert(match trace_request("", "scope", []) { ok(_) => false, err(_) => true })
+    assert(match trace_request("demo", "", []) { ok(_) => false, err(_) => true })
+    let good = span.copy()
+    span.parent = some(TraceParent.new(String(TRACE), String(ID), 0)!)
+    assert(match trace_request("demo", "scope", [good, span.copy()]) { ok(_) => false, err(_) => true })
+    span.parent = some(TraceParent.new("4bf92f3577b34da6a3ce929d0e0e4737", "0000000000000001", 1)!)
+    assert(match trace_request("demo", "scope", [span.copy()]) { ok(_) => false, err(_) => true })
+    span.parent = none
+    span.end_unix_nano = 1
+    assert(match trace_request("demo", "scope", [span.copy()]) { ok(_) => false, err(_) => true })
+    span.end_unix_nano = 3
+    span.name = ""
+    assert(match trace_request("demo", "scope", [span]) { ok(_) => false, err(_) => true })
+}
+
+fn main() {
+    headers()
+    request()
+    invalid()
+    println("ok")    // out: ok
+}

@@ -1,0 +1,153 @@
+/// W3C traceparent version 00 and OTLP/HTTP JSON trace bodies.
+/// The caller supplies the IDs, timestamps and sampling decisions.
+module std.otel
+
+import std.json.{json_write_string}
+
+/// The HTTP Content-Type for `trace_request`.
+pub const CONTENT_TYPE: str = "application/json"
+
+/// A trace ID, the span ID carried as the header's parent ID, and the eight trace flags.
+pub struct TraceParent {
+    high: u64
+    low: u64
+    id: u64
+    bits: u8
+}
+
+// Each field has at most sixteen digits. The wire format permits only lowercase hex.
+fn hex(text: String, from: usize, to: usize) -> u64? {
+    var n: u64 = 0
+    for i in from..to {
+        let c = text.byte_at(i)
+        if c >= b'0' and c <= b'9' {
+            n = (n << 4) | u64(c - b'0')
+        } else if c >= b'a' and c <= b'f' {
+            n = (n << 4) | u64(c - b'a' + 10)
+        } else {
+            return none
+        }
+    }
+    return some(n)
+}
+
+impl TraceParent {
+    /// The 32 and 16 lowercase hex digits must each stand for a nonzero ID.
+    pub fn new(trace_id: String, span_id: String, flags: u8) -> TraceParent? {
+        if trace_id.len() != 32 or span_id.len() != 16 {
+            return none
+        }
+        let high = hex(trace_id, 0, 16) else return none
+        let low = hex(trace_id, 16, 32) else return none
+        let id = hex(span_id, 0, 16) else return none
+        if (high == 0 and low == 0) or id == 0 {
+            return none
+        }
+        return some(TraceParent { high, low, id, bits: flags })
+    }
+
+    /// One header value, without the field name, whitespace or extensions.
+    pub fn parse(text: String) -> TraceParent? {
+        if text.len() != 55 or not text.starts_with("00-") or text.byte_at(35) != b'-' or text.byte_at(52) != b'-' {
+            return none
+        }
+        let bits = hex(text, 53, 55) else return none
+        return TraceParent.new(text[3..35], text[36..52], u8.wrap(bits))
+    }
+
+    /// The trace ID with leading zeros.
+    pub fn trace_id(self) -> String {
+        return "{self.high:016x}{self.low:016x}"
+    }
+
+    /// The span ID with leading zeros.
+    pub fn span_id(self) -> String {
+        return "{self.id:016x}"
+    }
+
+    /// The complete flag byte, including bits this module doesn't interpret.
+    pub fn flags(self) -> u8 {
+        return self.bits
+    }
+
+    /// Whether bit zero is set.
+    pub fn sampled(self) -> bool {
+        return (self.bits & 1) != 0
+    }
+}
+
+impl Display for TraceParent {
+    fn show(self) {
+        print("00-{self.trace_id()}-{self.span_id()}-{self.bits:02x}")
+    }
+}
+
+/// What the operation represents in the trace.
+pub enum SpanKind {
+    Internal
+    Server
+    Client
+    Producer
+    Consumer
+}
+
+fn kind_number(kind: SpanKind) -> u8 {
+    return match kind {
+        SpanKind.Internal => 1,
+        SpanKind.Server => 2,
+        SpanKind.Client => 3,
+        SpanKind.Producer => 4,
+        SpanKind.Consumer => 5,
+    }
+}
+
+/// A completed operation. `context` identifies this span and `parent` its caller, if any.
+pub struct Span {
+    pub context: TraceParent
+    pub parent: TraceParent?
+    pub name: String
+    pub kind: SpanKind
+    pub start_unix_nano: u64
+    pub end_unix_nano: u64
+}
+
+/// One ExportTraceServiceRequest for a single service and instrumentation scope.
+/// Keeps the input order and includes unsampled spans if the caller supplies them.
+pub fn trace_request(service: String, scope: String, spans: List<Span>) -> String ! String {
+    if service.is_empty() or scope.is_empty() {
+        fail "the service and scope must each have a name"
+    }
+    var out = String(#"{"resourceSpans":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"#)
+    json_write_string(mut out, service)
+    out.push_str(#"}}]},"scopeSpans":[{"scope":{"name":"#)
+    json_write_string(mut out, scope)
+    out.push_str(#"},"spans":["#)
+    for (i, span) in spans.enumerate() {
+        if span.name.is_empty() {
+            fail "span {i} needs a name"
+        }
+        if span.end_unix_nano < span.start_unix_nano {
+            fail "span {i} ends before it starts"
+        }
+        if i > 0 {
+            out.push(',')
+        }
+        let ctx = span.context
+        out.push_str("\{\"traceId\":\"{ctx.trace_id()}\",\"spanId\":\"{ctx.span_id()}\"")
+        if let p = span.parent {
+            if p.high != ctx.high or p.low != ctx.low {
+                fail "span {i} and its parent belong to different traces"
+            }
+            if p.id == ctx.id {
+                fail "span {i} is its own parent"
+            }
+            out.push_str(",\"parentSpanId\":\"{p.span_id()}\"")
+        }
+        out.push_str(",\"flags\":{ctx.flags()},\"name\":")
+        json_write_string(mut out, span.name)
+        out.push_str(",\"kind\":{kind_number(span.kind)},\"startTimeUnixNano\":\"{span.start_unix_nano}\"")
+        out.push_str(",\"endTimeUnixNano\":\"{span.end_unix_nano}\"\}")
+    }
+    out.push_str(#"]}]}]}"#)
+    return out
+}

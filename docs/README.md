@@ -171,6 +171,8 @@ The `std` modules, one page each ([modules](reference/modules.md#the-standard-li
 95. [std.layout](std/layout.md): tables of structs laid out as rows, columns or blocks, with the fields a loop seldom reads kept apart, and cells that keep each thread's writes off the others' cache lines
 96. [std.blocks](std/blocks.md): parallel sums, fills and collected lists whose result never depends on the number of threads, and a grain that keeps small jobs where they're called
 97. [std.observe](std/observe.md): counters for what only a running program can say, its slowest turns, how full its queues got, how evenly threads shared work and how much was copied, as text or JSON
+98. [std.metrics](std/metrics.md) writes counters, gauges and histograms in the Prometheus text format
+99. [std.otel](std/otel.md) reads and writes trace IDs and prepares spans for an OTLP/HTTP request
 
 ### Java compatibility
 

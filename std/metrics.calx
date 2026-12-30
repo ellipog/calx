@@ -1,0 +1,159 @@
+/// Write a snapshot in the Prometheus text exposition format, version 0.0.4.
+module std.metrics
+
+/// The HTTP Content-Type for the UTF-8 text returned by Metrics.text().
+pub const CONTENT_TYPE: str = "text/plain; version=0.0.4; charset=utf-8"
+
+struct Family {
+    kind: str
+    help: String
+    samples: LinkedMap<String, String>
+}
+
+/// A single scrape. Families and their samples keep the order in which they first appear.
+pub struct Metrics {
+    families: LinkedMap<String, Family>
+    // A histogram owns these sample names even though they have no TYPE lines of their own.
+    reserved: Set<String>
+}
+
+fn valid_name(name: String, metric: bool) -> bool {
+    var first = true
+    for c in name.runes() {
+        let letter = (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z')
+        if not (letter or c == '_' or (metric and c == ':') or (not first and c >= '0' and c <= '9')) {
+            return false
+        }
+        first = false
+    }
+    return not first
+}
+
+fn escaped(value: String) -> String {
+    return value.replace("\\", "\\\\").replace("\n", "\\n")
+}
+
+// The label text doubles as the key. Prometheus treats an empty label as absent.
+fn label_text(labels: List<(String, String)>, histogram: bool) -> String ! String {
+    var ordered = labels.copy()
+    ordered.sort_by(|a, b| a.0.cmp(b.0))
+    var out = String()
+    for i in 0..ordered.len() {
+        let (name, value) = ordered[i]
+        if not valid_name(name, false) or name.starts_with("__") or (histogram and name == "le") {
+            fail "invalid or reserved label name: {name}"
+        }
+        if i > 0 and ordered[i - 1].0 == name {
+            fail "duplicate label: {name}"
+        }
+        if not value.is_empty() {
+            if not out.is_empty() {
+                out.push(',')
+            }
+            let quoted = escaped(value).replace("\"", "\\\"")
+            out.push_str("{name}=\"{quoted}\"")
+        }
+    }
+    return out
+}
+
+fn braces(labels: String) -> String {
+    return if labels.is_empty() { String() } else { "\{{labels}\}" }
+}
+
+fn number(value: f64) -> String {
+    if value.is_nan() { return String("NaN") }
+    if value == f64.INFINITY { return String("+Inf") }
+    if value == -f64.INFINITY { return String("-Inf") }
+    return "{value}"
+}
+
+impl Metrics {
+    /// An empty snapshot. Start a fresh one for each scrape.
+    pub fn new() -> Metrics {
+        return Metrics { families: LinkedMap<String, Family>(), reserved: Set<String>() }
+    }
+
+    /// Add an integer counter at its current total.
+    pub fn counter(mut self, name: String, total: u64, labels: List<(String, String)> = [], help: String = "") ! String {
+        let key = try label_text(labels, false)
+        let line = "{name}{braces(key)} {total}\n"
+        try self.add(name, "counter", key, line, help)
+    }
+
+    /// Add a gauge, including NaN or an infinity.
+    pub fn gauge(mut self, name: String, value: f64, labels: List<(String, String)> = [], help: String = "") ! String {
+        let key = try label_text(labels, false)
+        let line = "{name}{braces(key)} {number(value)}\n"
+        try self.add(name, "gauge", key, line, help)
+    }
+
+    /// Each pair gives a finite upper bound and the cumulative count through it.
+    /// The final +Inf bucket is supplied from count.
+    pub fn histogram(mut self, name: String, buckets: List<(f64, u64)>, count: u64, sum: f64, labels: List<(String, String)> = [], help: String = "") ! String {
+        let key = try label_text(labels, true)
+        let prefix = if key.is_empty() { String() } else { "{key}," }
+        var lines = String()
+        var last = -f64.INFINITY
+        var seen: u64 = 0
+        for (bound, n) in buckets {
+            if not bound.is_finite() or bound <= last {
+                fail "{name} needs increasing finite bucket bounds"
+            }
+            if n < seen or n > count {
+                fail "{name} needs cumulative bucket counts up to {count}"
+            }
+            lines.push_str("{name}_bucket\{{prefix}le=\"{bound}\"\} {n}\n")
+            last = bound
+            seen = n
+        }
+        lines.push_str("{name}_bucket\{{prefix}le=\"+Inf\"\} {count}\n")
+        let tags = braces(key)
+        lines.push_str("{name}_sum{tags} {number(sum)}\n{name}_count{tags} {count}\n")
+        try self.add(name, "histogram", key, lines, help)
+    }
+
+    // Commit a whole sample only once all the checks on it have succeeded.
+    fn add(mut self, name: String, kind: str, key: own String, lines: own String, help: String) ! String {
+        if not valid_name(name, true) or self.reserved.contains(name) {
+            fail "invalid or reserved metric name: {name}"
+        }
+        if let old = self.families.find(name) {
+            if old.kind != kind or (not help.is_empty() and help != old.help) {
+                fail "conflicting type or help for {name}"
+            }
+            if old.samples.contains(key) {
+                fail "duplicate series for {name}"
+            }
+        } else {
+            if kind == "histogram" {
+                let names = ["{name}_bucket", "{name}_sum", "{name}_count"]
+                for sample in names {
+                    if self.families.contains(sample) {
+                        fail "histogram {name} conflicts with {sample}"
+                    }
+                }
+                for sample in names {
+                    self.reserved.insert(sample.copy())
+                }
+            }
+            self.families.insert(name.copy(), Family { kind: kind, help: help.copy(), samples: LinkedMap<String, String>() })
+        }
+        self.families[name].samples.insert(key, lines)
+    }
+
+    /// Group the samples under one optional HELP and one TYPE line per family.
+    pub fn text(self) -> String {
+        var out = String()
+        for (name, family) in self.families {
+            if not family.help.is_empty() {
+                out.push_str("# HELP {name} {escaped(family.help)}\n")
+            }
+            out.push_str("# TYPE {name} {family.kind}\n")
+            for (_, sample) in family.samples {
+                out.push_str(sample)
+            }
+        }
+        return out
+    }
+}
