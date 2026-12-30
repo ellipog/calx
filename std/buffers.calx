@@ -25,7 +25,7 @@ import std.memory.{fence_seq_cst}
 import std.sync.{FOREVER, wait_word, wake_all}
 
 extern "C" {
-    fn malloc(size: usize) -> *u8
+    fn calloc(n: usize, size: usize) -> *u8
     fn free(p: *u8)
     fn memcpy(to: *u8, from: *const u8, n: usize) -> *u8
     fn cx_clock_ns() -> u64
@@ -270,13 +270,18 @@ unsafe fn refuse(block: usize, why: own BufferError) -> BufferError {
     return why
 }
 
+@track_caller
+fn check_loop() {
+    if unsafe { cx_sync_in_loop() } {
+        panic("a pool's buffers can't be used inside a `parallel for`, since who has one would depend on timing")
+    }
+}
+
 // The word of the buffer `id` names, if it's still that taking of it.
 @track_caller
 unsafe fn word_for(block: usize, pool: u64, id: BufferId) -> u64 ! BufferError {
+    check_loop()
     unsafe {
-        if cx_sync_in_loop() {
-            panic("a pool's buffers can't be used inside a `parallel for`, since who has one would depend on timing")
-        }
         if id.pool != pool {
             fail refuse(block, BufferError.Stale)
         }
@@ -288,7 +293,9 @@ unsafe fn word_for(block: usize, pool: u64, id: BufferId) -> u64 ! BufferError {
     }
 }
 
+@track_caller
 unsafe fn say_done(block: usize, number: u64) ! BufferError {
+    check_loop()
     unsafe {
         if number > u64_at(block, GIVEN).atomic_load_acquire() {
             fail refuse(block, BufferError.NeverSubmitted)
@@ -306,7 +313,9 @@ unsafe fn say_done(block: usize, number: u64) ! BufferError {
     }
 }
 
+@track_caller
 unsafe fn say_lost(block: usize) {
+    check_loop()
     unsafe {
         _ = u32_at(block, FLAGS).atomic_fetch_or_acq_rel(LOST)
         changed(block)
@@ -366,8 +375,8 @@ pub struct BufferPool {
 
 impl BufferPool {
     /// A pool of `count` buffers of `size` bytes each, every one starting at a multiple of `align`, a
-    /// power of two. All its memory is made here. It isn't zeroed, and a buffer that's taken again
-    /// holds what it held.
+    /// power of two. All its memory is made here, as zeros, and a buffer that's taken again holds what
+    /// it held.
     @track_caller
     pub fn new(count: usize, size: usize, align: usize = 64) -> BufferPool {
         if count == 0 or size == 0 {
@@ -385,12 +394,11 @@ impl BufferPool {
         let stride = (size + step - 1) / step * step
         let head = SLOTS + count * SLOT_BYTES
         unsafe {
-            let start = malloc(head + step + stride * count + 8)
+            let start = calloc(head + step + stride * count + 8, 1)
             if start.addr() == 0 {
                 panic("no memory for {count} buffers of {size} bytes")
             }
             let block = (start.addr() + 7) / 8 * 8
-            block.to_ptr<u8>().zero(head)
             u32_at(block, OWNERS).write(1)
             u64_at(block, START).cast<usize>().write(start.addr())
             var free_slots: List<u32> = []
@@ -430,6 +438,7 @@ impl BufferPool {
     /// a release build never allocates.
     @track_caller
     pub fn take(mut self) -> BufferId? {
+        check_loop()
         if self.free_slots.is_empty() {
             _ = self.collect()
         }
@@ -495,7 +504,9 @@ impl BufferPool {
 
     /// Frees the released buffers that nobody has any more, and gives how many. `take` does this
     /// when there's none free, so it's only for a thread that wants it done at a time of its choice.
+    @track_caller
     pub fn collect(mut self) -> usize {
+        check_loop()
         var n = 0usize
         var i = 0usize
         while i < self.retired.len() {
@@ -630,6 +641,7 @@ impl BufferPool {
     }
 
     /// Says that the device is done with everything submitted up to `number`: see `Link.signal`.
+    @track_caller
     pub fn signal(self, number: u64) ! BufferError {
         unsafe {
             try say_done(self.block, number)
@@ -637,7 +649,9 @@ impl BufferPool {
     }
 
     /// Whether `number` was signalled.
+    @track_caller
     pub fn is_done(self, number: u64) -> bool {
+        check_loop()
         return unsafe { u64_at(self.block, DONE).atomic_load_acquire() } >= number
     }
 
@@ -660,6 +674,7 @@ impl BufferPool {
 
     /// Says that the device is lost: it does nothing more with any buffer, so all it had are done
     /// with, though nothing was signalled. From here on a buffer can only be released.
+    @track_caller
     pub fn lose(self) {
         unsafe {
             say_lost(self.block)
@@ -700,6 +715,7 @@ impl BufferPool {
     }
 
     /// How many buffers are free now.
+    @track_caller
     pub fn free_count(mut self) -> usize {
         _ = self.collect()
         return self.free_slots.len()
@@ -711,7 +727,9 @@ impl BufferPool {
     }
 
     /// What the pool did so far.
+    @track_caller
     pub fn counts(self) -> BufferCounts {
+        check_loop()
         return BufferCounts {
             taken: self.taken,
             freed: self.freed,
@@ -946,6 +964,7 @@ impl Link {
     /// been reached or its callback has been called. Nothing else may be a reason to call it: not
     /// that `submit` returned, nor that a time has passed. Numbers can come in any order, and one
     /// that `submit` never gave is refused.
+    @track_caller
     pub fn signal(self, number: u64) ! BufferError {
         unsafe {
             try say_done(self.block, number)
@@ -953,6 +972,7 @@ impl Link {
     }
 
     /// Says that the device is lost: see `BufferPool.lose`.
+    @track_caller
     pub fn lose(self) {
         unsafe {
             say_lost(self.block)

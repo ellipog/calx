@@ -5,7 +5,6 @@
 /// can't be late, such as a callback of the system's, and wherever something from outside could
 /// otherwise make a program use more and more memory. What to do with an item there's no room for is
 /// the caller's to say, each time.
-///
 module std.bounded
 
 /// A list that holds up to a number of items that's set when it's made.

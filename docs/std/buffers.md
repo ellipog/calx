@@ -31,7 +31,7 @@ fn main() {
 }
 ```
 
-`BufferPool.new(count, size, align)` makes all the memory at once. Every buffer starts at a multiple of `align`, a power of two, and of 64, which is what `align` is when it's left out. The memory isn't zeroed, and a buffer that's taken again holds what it held.
+`BufferPool.new(count, size, align)` makes all the memory at once. Every buffer starts at a multiple of `align`, a power of two, and of 64, which is what `align` is when it's left out. The memory starts as zeros, and a buffer that's taken again holds what it held.
 
 ## Who has a buffer
 
@@ -122,7 +122,7 @@ These rest on [atomics](../reference/unsafe.md#pointers) in the pool's memory. A
 ## Limits
 
 - Up to 4,095 threads at once can have one buffer borrowed, and up to four mappings for each buffer can be open.
-- A pool's calls inside a `parallel for` panic, since who has a buffer would depend on timing.
+- Inside a `parallel for`, what changes a pool or asks who has a buffer panics, since the answer would depend on timing.
 - WebAssembly modules have no threads, so `std.buffers` isn't there.
 
 `std.buffers` is written in Calx: [std/buffers.calx](../../std/buffers.calx).

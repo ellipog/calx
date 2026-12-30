@@ -106,7 +106,7 @@ Each end writes to 128 bytes of its own, so neither slows the other by writing n
 
 - One thread at each end. For several producers, give each a ring, and have the consumer wait for their bells in a [`WaitSet`](sync.md#events).
 - The last end to go frees the memory. A thread that can't be late shouldn't be it: have the thread that started it stop it, wait until it's done with its end, and drop that.
-- Using it inside a `parallel for` panics, since what each iteration found in it would depend on timing.
+- Inside a `parallel for`, putting items in, taking them out and asking what's there panic, since what each iteration found would depend on timing.
 - WebAssembly modules have no threads, so `std.ring` isn't there.
 
 `std.ring` is written in Calx: [std/ring.calx](../../std/ring.calx).

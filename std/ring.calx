@@ -115,7 +115,9 @@ struct End {
 }
 
 impl End {
+    @track_caller
     fn counts(self) -> Counts {
+        check_loop()
         unsafe {
             return Counts {
                 pushed: (self.at + PUSHED).to_ptr<u64>().atomic_load_relaxed(),
@@ -274,7 +276,9 @@ impl<T: Copy + Send> Producer<T> {
 
     /// How many more items there's room for. There may be more by the time it's used, and never
     /// fewer.
+    @track_caller
     pub fn room(mut self) -> usize {
+        check_loop()
         let all = self.holds
         return self.has_room(all)
     }
@@ -286,11 +290,14 @@ impl<T: Copy + Send> Producer<T> {
 
     /// Whether the consumer has ended, so that nothing takes what's put in from now on. Pushes go on
     /// as they would with a consumer that never comes back: the ring fills, and refuses.
+    @track_caller
     pub fn is_abandoned(self) -> bool {
+        check_loop()
         return self.end.has_ended(CONSUMER)
     }
 
     /// What went through the ring so far.
+    @track_caller
     pub fn counts(self) -> Counts {
         return self.end.counts()
     }
@@ -411,6 +418,7 @@ impl<T: Copy + Send> Consumer<T> {
     /// consumer that has fallen behind does to catch up.
     @track_caller
     pub fn keep_newest(mut self, n: usize) -> usize {
+        check_loop()
         let all = self.holds
         let have = self.has(all)
         return if have > n { self.skip(have - n) } else { 0 }
@@ -449,13 +457,17 @@ impl<T: Copy + Send> Consumer<T> {
     }
 
     /// How many items there are to take. There may be more by the time it's used, and never fewer.
+    @track_caller
     pub fn len(mut self) -> usize {
+        check_loop()
         let all = self.holds
         return self.has(all)
     }
 
     /// Whether the ring is empty and the producer has ended, so nothing will ever come.
+    @track_caller
     pub fn is_finished(mut self) -> bool {
+        check_loop()
         // In this order: once the producer has ended, its last item is there to be seen.
         return self.end.has_ended(PRODUCER) and self.has(1) == 0
     }
@@ -466,6 +478,7 @@ impl<T: Copy + Send> Consumer<T> {
     }
 
     /// What went through the ring so far.
+    @track_caller
     pub fn counts(self) -> Counts {
         return self.end.counts()
     }

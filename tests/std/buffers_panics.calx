@@ -1,0 +1,76 @@
+// Inside a `parallel for`, a pool panics for what changes it or asks who has a buffer, also when an
+// iteration only signals or looks at a number. Its memory starts as zeros.
+
+import std.buffers.{BufferId, BufferPool}
+import std.panic.{isolate_unsafe}
+
+fn say(what: fn()) {
+    match unsafe { isolate_unsafe(what) } {
+        ok => println("fine"),
+        err(p) => println(p.message),
+    }
+}
+
+fn takes() {
+    parallel for _ in 0..4 {
+        var pool = BufferPool.new(1, 8)
+        _ = pool.take()
+    }
+}
+
+fn asks() {
+    let pool = BufferPool.new(1, 8)
+    parallel for _ in 0..4 {
+        _ = pool.is_done(0)
+    }
+}
+
+fn counts() {
+    let pool = BufferPool.new(1, 8)
+    parallel for _ in 0..4 {
+        _ = pool.counts()
+    }
+}
+
+fn loses() {
+    let link = BufferPool.new(1, 8).link()
+    parallel for _ in 0..4 {
+        link.lose()
+    }
+}
+
+fn signals() {
+    let link = BufferPool.new(1, 8).link()
+    parallel for _ in 0..4 {
+        link.signal(0)!
+    }
+}
+
+fn main() {
+    say(takes)    // out: a pool's buffers can't be used inside a `parallel for`, since who has one would depend on timing
+    say(asks)    // out: a pool's buffers can't be used inside a `parallel for`, since who has one would depend on timing
+    say(counts)    // out: a pool's buffers can't be used inside a `parallel for`, since who has one would depend on timing
+    say(loses)    // out: a pool's buffers can't be used inside a `parallel for`, since who has one would depend on timing
+    say(signals)    // out: a pool's buffers can't be used inside a `parallel for`, since who has one would depend on timing
+
+    // Memory of this size that was just used, and given back, is what the pool gets.
+    for _ in 0..3 {
+        var pool = BufferPool.new(3, 100)
+        var ids: List<BufferId> = []
+        for _ in 0..3 {
+            let id = pool.take()!
+            var bytes: List<u8> = []
+            pool.read(id, 0, 100, mut bytes)!
+            let used = bytes.any(|b| b != 0)
+            pool.write(id, 0, [255; 100])!
+            ids.push(id)
+            if used {
+                println("not zeros")
+            }
+        }
+        for id in ids {
+            pool.release(id)!
+        }
+    }
+    println("done")    // out: done
+}

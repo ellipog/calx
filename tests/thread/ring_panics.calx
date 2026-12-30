@@ -54,6 +54,21 @@ fn pop_in_loop() {
     }
 }
 
+// Only looking gives an answer that depends on timing too.
+fn look_in_loop() {
+    let (p, _c) = ring.ring<i32>(4)
+    parallel for _ in 0..4 {
+        _ = p.is_abandoned()
+    }
+}
+
+fn count_in_loop() {
+    let (_p, c) = ring.ring<i32>(4)
+    parallel for _ in 0..4 {
+        _ = c.counts()
+    }
+}
+
 fn main() {
     say(no_room)    // out: a ring needs room for at least one item
     say(all_but_one)    // out: a ring of 18446744073709551615 items is more than there's memory for
@@ -63,5 +78,9 @@ fn main() {
     say(push_in_loop)
     // out: a ring can't be used inside a `parallel for`, since what each iteration found in it would depend on timing
     say(pop_in_loop)
+    // out: a ring can't be used inside a `parallel for`, since what each iteration found in it would depend on timing
+    say(look_in_loop)
+    // out: a ring can't be used inside a `parallel for`, since what each iteration found in it would depend on timing
+    say(count_in_loop)
     // out: a ring can't be used inside a `parallel for`, since what each iteration found in it would depend on timing
 }
