@@ -1,0 +1,26 @@
+// An implementation that breaks the contract of its interface.
+interface Source {
+    @no_alloc
+    fn next(mut self) -> i32
+}
+
+struct Words {
+    all: List<String>
+}
+
+impl Source for Words {
+    fn next(mut self) -> i32 {
+        self.all.push("more")    // error: this can allocate memory, and `Words.next` is `@no_alloc` in its interface
+        return i32.wrap(self.all.len())
+    }
+}
+
+@no_alloc
+pub fn all(from: mut Box<dyn Source>) -> i32 {
+    return from.value.next()
+}
+
+fn main() {
+    var w: Box<dyn Source> = Box(Words { all: [] })
+    println("{all(mut w)}")
+}

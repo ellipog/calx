@@ -1,0 +1,54 @@
+// A contract is only checked: the C of a program with contracts is what it is without them, to the byte.
+// The attributes are blanked rather than taken out, so that every line stays where it is.
+// mode: once
+import std.env.{variable}
+import std.fs.{exists, list, make_dir_all, read, read_text, remove_dir_all, temp_dir, write_text}
+import std.process.{Command}
+
+// The C of `text`, which is always the same file, since its path is in the C.
+fn emit(dir: String, text: String, option: List<String>) -> List<(String, List<u8>)> {
+    if exists(dir.copy()) {
+        remove_dir_all(dir.copy())!
+    }
+    make_dir_all("{dir}/out")!
+    write_text("{dir}/main.calx", text)!
+    // A program of one module is a file, and one of several a folder of them.
+    var said = String()
+    for to in ["out", "out/main.c"] {
+        var args: List<String> = ["emit-c", "main.calx", "-o", String(to)]
+        args.extend(option.copy())
+        let out = Command.new(variable("CALX") ?? String("calx")).args(args).dir(dir.copy()).env("CALX_NO_INCR", "1").output()!
+        said = out.error_text()
+        if out.status.success() {
+            break
+        }
+    }
+    assert(said.is_empty(), "{dir}: {said}")
+    var all = List<(String, List<u8>)>()
+    for name in list("{dir}/out")! {
+        all.push((name.copy(), read("{dir}/out/{name}")!))
+    }
+    return all
+}
+
+fn main() {
+    let tmp = temp_dir()!
+    var files: usize = 0
+    let options: List<List<String>> = [[], ["--release"]]
+    for name in ["no_alloc", "bounded", "copies", "dyn", "no_panic", "assume"] {
+        let text = read_text("tests/contracts/{name}.calx")! ?? String()
+        var blank = text.copy()
+        for contract in ["no_alloc", "no_blocking", "no_hidden_copies", "bounded", "no_panic", "realtime"] {
+            blank = blank.replace("@{contract}\n", "\n")
+        }
+        assert(text != blank)
+        for option in options {
+            let with = emit("{tmp}/{name}", text.copy(), option.copy())
+            let without = emit("{tmp}/{name}", blank.copy(), option.copy())
+            assert(not with.is_empty() and with == without, "the C of {name} differs")
+            files += with.len()
+        }
+    }
+    println("{files >= 12}")    // out: true
+    remove_dir_all(tmp)!
+}

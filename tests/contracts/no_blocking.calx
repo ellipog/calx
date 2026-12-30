@@ -1,0 +1,61 @@
+// What `@no_blocking` leaves alone: loops with no bound, atomics, clocks, panics, and copies into room
+// that's there. std.probe sees no lock and no wait.
+import std.probe.{Counts}
+import std.time.{Instant}
+
+struct Meter {
+    peaks: [f32; 4] = [0.0; 4]
+    at: usize = 0
+    since: Instant
+}
+
+impl Meter {
+    @no_blocking
+    fn note(mut self, x: f32) -> bool {
+        self.peaks[self.at] = x
+        self.at = (self.at + 1) % 4
+        return unsafe { Instant.now() }.nanos_since(self.since) >= 0
+    }
+}
+
+@no_blocking
+fn steps(n: u64) -> i32 {
+    var x = n
+    var count = 0
+    while x != 1 {
+        x = if x % 2 == 0 { x / 2 } else { 3 * x + 1 }
+        count += 1
+    }
+    return count
+}
+
+// Whoever waits for `ready` sees `value`. This side only says so.
+@no_blocking
+unsafe fn publish(value: *u32, ready: *u32, x: u32) -> u32 {
+    unsafe {
+        value.write(x)
+        ready.atomic_store_release(1)
+        return ready.atomic_fetch_add_acq_rel(1)
+    }
+}
+
+// Not held to its bound, which another contract is for.
+@no_blocking
+fn copies(from: [i32; 8], to: mut [i32; 8]) {
+    to = from
+}
+
+fn main() {
+    var m = Meter { since: unsafe { Instant.now() } }
+    var value = 0u32
+    var ready = 0u32
+    var to: [i32; 8] = [0; 8]
+    let before = unsafe { Counts.now() }
+    let noted = m.note(0.5) and m.note(0.25)
+    let n = steps(27)
+    let was = unsafe { publish(addr_of(mut value), addr_of(mut ready), 7) }
+    copies([3; 8], mut to)
+    let did = unsafe { Counts.now() }.since(before)
+    println("{noted} {n} {was} {value} {ready} {to[7]} {m.peaks}")    // out: true 111 1 7 2 3 [0.5, 0.25, 0.0, 0.0]
+    println("{did.locks} {did.waits} {did.is_quiet()}")    // out: 0 0 true
+}

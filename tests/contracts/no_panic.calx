@@ -1,0 +1,38 @@
+// What `@no_panic` takes: arithmetic, which wraps, a division by a number that isn't 0, an index the
+// compiler knows is there, and what gives an optional or an error instead.
+@no_panic
+fn sum(xs: List<i32>) -> i32 {
+    var n = 0
+    for x in xs {
+        n += x * 3
+    }
+    return n / 2
+}
+
+@no_panic
+fn third(xs: [i32; 4]) -> i32 {
+    return xs[2]
+}
+
+@no_panic
+fn look(m: Map<i32, i32>, key: i32) -> i32 {
+    return m.get(key) ?? -1
+}
+
+@no_panic
+fn half(n: i32) -> i32 ! str {
+    if n % 2 != 0 {
+        fail "it's odd"
+    }
+    return n / 2
+}
+
+fn main() {
+    var m = Map<i32, i32>()
+    m.insert(1, 5)
+    println("{sum([1, 2])} {third([1, 2, 3, 4])} {look(m, 1)} {look(m, 2)}")    // out: 4 3 5 -1
+    match half(3) {
+        ok(n) => println("{n}"),
+        err(why) => println(why),    // out: it's odd
+    }
+}

@@ -1,0 +1,138 @@
+// What `@no_blocking` refuses: waiting, locks, files, the network, the terminal, other processes, starting
+// threads, and memory from the allocator, whose lock another thread can have.
+import std.crypto
+import std.fs
+import std.memory.{Global}
+import std.net.{resolve}
+import std.process.{Command}
+import std.thread.{Task, sleep}
+import std.zlib.{crc32}
+
+pub struct Job {
+    n: i32
+}
+
+impl Task for Job {
+    fn run(own self) {
+        println("{self.n}")
+    }
+}
+
+@no_blocking
+pub fn waits(from: mut Receiver<i32>) -> i32? {
+    return from.wait()    // error: this can wait, and `waits` is `@no_blocking`
+}
+
+@no_blocking
+pub fn naps() {
+    unsafe { sleep(100) }    // error: `std.thread.sleep` can wait, and `naps` is `@no_blocking`
+}
+
+// Even looking whether there's a message takes the queue's lock.
+@no_blocking
+pub fn looks(from: mut Receiver<i32>) -> i32? {
+    return from.next()    // error: this can use threads or queues, and `looks` is `@no_blocking`
+}
+
+@no_blocking
+pub fn takes() -> i32? {
+    return unsafe { Global<i32>.take() }    // error: `std.memory.Global<i32>.take` can wait, and `takes` is `@no_blocking`
+}
+
+@no_blocking
+pub fn says(n: i32) {
+    println("{n}")    // error: this can use the terminal, and `says` is `@no_blocking`
+}
+
+@no_blocking
+pub fn reads() -> bool {
+    return fs.exists("a")    // error: `std.fs.exists` can use files, and `reads` is `@no_blocking`
+}
+
+@no_blocking
+pub fn connects() -> bool {
+    match resolve("localhost") {    // error: `std.net.resolve` can use the network, and `connects` is `@no_blocking`
+        ok(_) => return true,
+        err(_) => return false,
+    }
+}
+
+@no_blocking
+pub fn starts() {
+    let t = unsafe { Thread.spawn(Job { n: 1 }) }    // error: this can use threads or queues, and `starts` is `@no_blocking`
+    t.join()    // error: this can wait, and `starts` is `@no_blocking`
+}
+
+@no_blocking
+pub fn runs(c: Command) -> bool {
+    match c.output() {    // error: `std.process.Command.output` can use other processes or signals, and `runs` is `@no_blocking`
+        ok(_) => return true,
+        err(_) => return false,
+    }
+}
+
+// The system's random numbers come from the system, which can take its time.
+@no_blocking
+pub fn chance() -> List<u8> {
+    return crypto.random_bytes(4)    // error: `std.crypto.random_bytes` can use the system's random numbers, and `chance` is `@no_blocking`
+}
+
+@no_blocking
+pub fn grows(xs: mut List<i32>) {
+    xs.push(1)    // error: this can allocate memory, which can wait for the allocator's lock, and `grows` is `@no_blocking`
+}
+
+@no_blocking
+pub fn drops(xs: own List<i32>) -> usize {    // error: dropping `xs`, a `List<i32>`, can give memory back, which can wait for the allocator's lock, and `drops` is `@no_blocking`
+    return xs.len()
+}
+
+// Work split over threads waits for them all.
+@no_blocking
+pub fn splits(xs: mut List<i32>) {
+    parallel for x in mut xs {    // error: this can wait, and `splits` is `@no_blocking`
+        x += 1
+    }
+}
+
+// Every way of trying again until another thread has let go.
+@no_blocking
+pub unsafe fn exchanges(p: *u32) {
+    while unsafe { p.atomic_exchange_acq_rel(1) } == 1 {    // error: this loop tries again until it works, with no bound on how often, and `exchanges` is `@no_blocking`
+    }
+}
+
+@no_blocking
+pub unsafe fn sees(p: *u32) {
+    while unsafe { p.atomic_cas_seen_acq_rel(0, 1) } != 0 {    // error: this loop tries again until it works, with no bound on how often, and `sees` is `@no_blocking`
+    }
+}
+
+@no_blocking
+pub unsafe fn looks_at(p: *u32) {
+    while unsafe { p.atomic_load_seq_cst() } == 1 {    // error: this loop tries again until it works, with no bound on how often, and `looks_at` is `@no_blocking`
+    }
+}
+
+unsafe fn takes_it(p: *u32) -> bool {
+    return unsafe { p.atomic_exchange_acq_rel(1) } == 0
+}
+
+unsafe fn asks(p: *u32) -> bool {
+    return unsafe { takes_it(p) }
+}
+
+@no_blocking
+pub unsafe fn through(p: *u32) {
+    while not unsafe { asks(p) } {    // error: this loop tries again until it works, with no bound on how often, and `through` is `@no_blocking`
+    }
+}
+
+// The first call makes a table, which other threads wait for.
+@no_blocking
+pub fn sums(bytes: List<u8>) -> u32 {
+    return crc32(bytes)    // error: `std.zlib.crc32` can wait in a busy loop, and `sums` is `@no_blocking`
+}
+
+fn main() {
+}

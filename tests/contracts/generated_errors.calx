@@ -1,0 +1,44 @@
+// Code an attribute generates is held to the same contracts, and an attribute isn't one.
+// file: main.calx
+import gen.{collects, trusts}
+
+@collects    // error: this can allocate memory, and `keep` is `@no_alloc`
+pub struct Sample {
+    n: i32
+}
+
+@no_alloc
+pub fn keep(s: Sample, into: mut List<i32>) {
+    s.collect(mut into)
+}
+
+// One that says it's trusted is only a mark, which makes nothing known.
+@trusts
+pub fn quiet(x: i32) -> i32 {
+    return unsafe { abs(x) }    // error: nothing says that the C function `abs` is `no_alloc`, and `asks` is `@no_alloc`
+}
+
+@no_alloc
+pub fn asks(x: i32) -> i32 {
+    return quiet(x)
+}
+
+extern "C" fn abs(x: i32) -> i32
+
+fn main() {
+}
+
+// file: gen.calx
+import std.meta.{FnDecl, Generated, StructDecl}
+
+@attribute
+pub fn collects(decl: StructDecl) -> Generated {
+    var g = Generated.new()
+    g.add("impl {decl.name} \{\n    pub fn collect(self, into: mut List<i32>) \{\n        into.push(self.n)\n    \}\n\}\n")
+    return g
+}
+
+@attribute
+pub fn trusts(_decl: FnDecl) -> Generated {
+    return Generated.new()
+}

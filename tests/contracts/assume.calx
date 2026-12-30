@@ -1,0 +1,26 @@
+// What's assumed of C functions, one at a time and for a block of them, and of one by another name.
+@assume(realtime, no_panic, no_hidden_copies, reason: "C11 7.22.6: they only do arithmetic")
+extern "C" {
+    fn abs(x: i32) -> i32
+    fn llabs(x: i64) -> i64
+}
+
+@assume(no_alloc, no_blocking, bounded, reason: "the three that `realtime` stands for")
+@link_name("abs")
+extern "C" fn magnitude(x: i32) -> i32
+
+@realtime
+@no_panic
+@no_hidden_copies
+fn distance(from: i32, to: i32) -> i32 {
+    return unsafe { abs(from - to) }
+}
+
+@realtime
+fn twice(x: i32) -> i32 {
+    return unsafe { i32.wrap(llabs(i64(x))) + magnitude(x) }
+}
+
+fn main() {
+    println("{distance(3, 10)} {twice(-4)}")    // out: 7 8
+}

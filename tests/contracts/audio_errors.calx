@@ -1,0 +1,67 @@
+// The sound callback of audio.calx with something in it that its thread can't have, one thing in each.
+import std.memory.{Global}
+
+extern "C" {
+    @assume(no_alloc, reads_back, reason: "it maps the meter's buffer, which waits for the device")
+    fn meter_read() -> f32
+}
+
+pub struct Mixer {
+    sound: List<f32>
+    at: usize
+    done: fn(usize)
+    log: List<String>
+}
+
+pub struct Level {
+    peak: f32
+}
+
+impl Mixer {
+    fn mix(mut self, out: mut [f32; 256]) {
+        for x in mut out {
+            x = self.sound[self.at % self.sound.len()]
+            self.at += 1
+        }
+    }
+
+    // The message is made even though nothing prints it.
+    fn trace(mut self) {
+        let said = "at {self.at}"    // error: this can allocate memory, and `hidden_allocation` is `@realtime`
+        self.log.push(said)    // error: this can allocate memory, and `hidden_allocation` is `@realtime`
+    }
+}
+
+@realtime
+pub fn quiet(m: mut Mixer, out: mut [f32; 256]) {
+    m.mix(mut out)
+}
+
+@realtime
+pub fn hidden_allocation(m: mut Mixer, out: mut [f32; 256]) {
+    m.mix(mut out)
+    m.trace()
+}
+
+@realtime
+pub fn lock(m: mut Mixer, out: mut [f32; 256]) {
+    m.mix(mut out)
+    if let l = unsafe { Global<Level>.take() } {    // error: `std.memory.Global<Level>.take` can use what the whole program shares, and `lock` is `@realtime`
+        unsafe { Global<Level>.put(Level { peak: l.peak.max(out[0]) }) }    // error: `std.memory.Global<Level>.put` can use what the whole program shares, and `lock` is `@realtime`
+    }
+}
+
+@realtime
+pub fn unknown_callback(m: mut Mixer, out: mut [f32; 256]) {
+    m.mix(mut out)
+    (m.done)(m.at)    // error: this calls a function value, so what it does isn't known, and `unknown_callback` is `@realtime`
+}
+
+@realtime
+pub fn readback(m: mut Mixer, out: mut [f32; 256]) {
+    m.mix(mut out)
+    out[0] = unsafe { meter_read() }    // error: this can read back from a device, and `readback` is `@realtime`
+}
+
+fn main() {
+}

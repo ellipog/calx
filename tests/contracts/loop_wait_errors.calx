@@ -1,0 +1,70 @@
+import std.sync.{Stop}
+
+fn until(done: Fn() -> bool) {
+    while not done() {}    // error: this loop tries again until it works, with no bound on how often, and `by_closure` is `@no_blocking`
+}
+
+@no_blocking
+pub unsafe fn by_closure(p: *u32) {
+    until(|| unsafe { p.atomic_exchange_acq_rel(1) == 0 })
+}
+
+unsafe fn is_free(p: *u32) -> bool {
+    return unsafe { p.atomic_load_acquire() == 0 }
+}
+
+@no_blocking
+pub unsafe fn by_load(p: *u32) {
+    while not unsafe { is_free(p) } {}    // error: this loop tries again until it works, with no bound on how often, and `by_load` is `@no_blocking`
+}
+
+@no_blocking
+pub fn by_stop(s: Stop) {
+    while not s.is_told() {}    // error: this loop tries again until it works, with no bound on how often, and `by_stop` is `@no_blocking`
+}
+
+interface Try {
+    fn get(self) -> bool
+}
+
+struct Flag {
+    p: usize
+}
+
+impl Try for Flag {
+    fn get(self) -> bool {
+        return unsafe { self.p.to_ptr<u32>().atomic_exchange_acq_rel(1) == 0 }
+    }
+}
+
+@no_blocking
+fn by_dyn(t: dyn Try) {
+    while not t.get() {}    // error: this loop tries again until it works, with no bound on how often, and `by_dyn` is `@no_blocking`
+}
+
+impl Iterator<i32> for Flag {
+    fn next(mut self) -> i32? {
+        let got = unsafe { self.p.to_ptr<u32>().atomic_exchange_acq_rel(1) == 0 }
+        if got { self.p = 0 }
+        return if got { none } else { some(1) }
+    }
+}
+
+@no_blocking
+fn by_next(p: usize) -> i32 {
+    var n = 0
+    for x in (Flag { p: p }) {    // error: this loop tries again until it works, with no bound on how often, and `by_next` is `@no_blocking`
+        n += x
+    }
+    return n
+}
+
+fn main() {
+    var held = 0u32
+    unsafe { by_closure(addr_of(mut held)) }
+    var w = 0u32
+    let p = unsafe { addr_of(mut w).addr() }
+    by_dyn(Flag { p: p })
+    w = 0
+    println("{by_next(p)}")
+}
