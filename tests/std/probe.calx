@@ -8,6 +8,7 @@ import std.net.{Net}
 import std.panic.{isolate}
 import std.pool.{Pool}
 import std.probe.{Counts}
+import std.sync.{Event, Lock}
 import std.thread.{Task, sleep}
 
 fn mix(out: mut [f32; 64], from: List<f32>) {
@@ -96,6 +97,22 @@ fn main() {
     let came = unsafe { never.wait_for(50000000) }
     println("{came} {unsafe { Counts.now() }.since(before).waits >= 1}")    // out: none true
     _ = keeps
+
+    // std.sync's: a wait whose time runs out, a lock that's free, and an event that's set, which isn't a wait.
+    let event = Event.manual()
+    let lock = Lock.new("state")
+    before = unsafe { Counts.now() }
+    let woken = unsafe { event.wait(1000) }
+    did = unsafe { Counts.now() }.since(before)
+    println("{woken} {did.waits >= 1}")    // out: false true
+    before = unsafe { Counts.now() }
+    unsafe { lock.take() }.give()
+    did = unsafe { Counts.now() }.since(before)
+    println("{did.locks >= 1} {did.waits}")    // out: true 0
+    before = unsafe { Counts.now() }
+    event.set()
+    did = unsafe { Counts.now() }.since(before)
+    println("{did.allocations} {did.frees} {did.locks} {did.waits}")    // out: 0 0 0 0
 
     // The system's random numbers.
     before = unsafe { Counts.now() }

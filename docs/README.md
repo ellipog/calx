@@ -80,7 +80,7 @@ The `std` modules, one page each ([modules](reference/modules.md#the-standard-li
 5. [std.env](std/env.md): the command-line arguments, the environment variables, the system the program runs on, and the user it runs as
 6. [std.pool](std/pool.md): the threads `parallel for` runs on
 7. [std.net](std/net.md): TCP connections and UDP sockets driven by events, on IOCP, epoll and kqueue, with multicast, IP addresses and the machine's interfaces
-8. [std.hint](std/hint.md): `black_box`, `likely`, and `unlikely`, hints to the optimizer for benchmarks and hot branches
+8. [std.hint](std/hint.md): `black_box`, `likely`, and `unlikely`, hints to the optimizer for benchmarks and hot branches, and `spin`, one to the processor for a loop that waits
 9. [std.text.mutf8](std/text-mutf8.md): Java's Modified UTF-8, as `DataOutputStream.writeUTF` writes it
 10. [std.mail](std/mail.md): messages between actors, delivered at the barrier in order of sender, then of sending
 11. [std.hash](std/hash.md): MD5, SHA-1, SHA-256, SHA-384, SHA-512, and HMAC, PBKDF2 and HKDF with any of them, as Java's `MessageDigest` and `Mac` and Python's `hashlib` give them, with SHA-1 and SHA-256 on the processor's SHA instructions, and BLAKE2b and BLAKE2s
@@ -159,7 +159,8 @@ The `std` modules, one page each ([modules](reference/modules.md#the-standard-li
 84. [std.schedule](std/schedule.md): a program's threads run in every order that can matter, or in many at random, and the order that fails taken again
 85. [std.sim](std/sim.md): a clock, chance, files and a network as interfaces, with ones in memory that a test decides, down to a power cut and a lost packet
 86. [std.replay](std/replay.md): a log of what a program was told by the world outside, which runs it again the same way and says where a run first differs
-87. [std.probe](std/probe.md): what a part of a program makes its thread do, counted as it runs: memory taken and given back, locks, waits and calls to the system, to test a function held to a contract
+87. [std.sync](std/sync.md): events and sets of them, stop tokens, waits on a word in memory, and locks whose order a debug build checks
+88. [std.probe](std/probe.md): what a part of a program makes its thread do, counted as it runs: memory taken and given back, locks, waits and calls to the system, to test a function held to a contract
 
 ### Java compatibility
 

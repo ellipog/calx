@@ -1,0 +1,119 @@
+// A debug build finds two locks taken in opposite orders before a thread waits, though nothing is in
+// the way this time, and names both places. The threads here run one after the other, so no run of
+// this program ever stops for good, which is why such a mistake lives long. A release build goes on.
+// However many locks there are, and ways from one to another, looking for a way round takes no time to
+// speak of, since every other thread's check waits for it.
+
+import std.build_info.{build_info}
+import std.panic.{isolate_unsafe}
+import std.sync.{Held, Lock}
+import std.time.{Instant}
+
+fn outer_first(a: Lock, b: Lock) {
+    unsafe {
+        let x = a.take()
+        let y = b.take()
+        y.give()
+        x.give()
+    }
+}
+
+fn inner_first(a: Lock, b: Lock) {
+    unsafe {
+        let y = b.take()
+        let x = a.take()
+        x.give()
+        y.give()
+    }
+}
+
+// Whether `message` has each of `parts`, in this order.
+fn has_all(message: String, parts: List<str>) -> bool {
+    var at = 0usize
+    for p in parts {
+        let found = message[at..].find(p) else {
+            return false
+        }
+        at += found + p.len()
+    }
+    return true
+}
+
+fn main() {
+    let release = build_info().release
+    let files = Lock.new("files")
+    let disk = Lock.new("disk")
+    let net = Lock.new("net")
+    outer_first(files, disk)
+    outer_first(files, disk)
+    outer_first(disk, net)
+    outer_first(files, net)
+
+    let expect_two: List<str> = ["`files` is taken here with `disk` held since ", "sync_lock_order.calx:23:17, but `disk` was taken at ",
+        "sync_lock_order.calx:15:17 with `files` held since ", "sync_lock_order.calx:14:17: each could wait for the other for ever"]
+    let two = match unsafe { isolate_unsafe(|| inner_first(files, disk)) } {
+        ok => release,
+        err(p) => not release and has_all(p.message, expect_two) and p.location.contains("sync_lock_order.calx:24:17"),
+    }
+    println("{two}")    // out: true
+
+    // A longer way round: a before b, b before c, and then c before a.
+    let a = Lock.new("a")
+    let b = Lock.new("b")
+    let c = Lock.new("c")
+    outer_first(a, b)
+    outer_first(b, c)
+    let expect_three: List<str> = ["`a` is taken here with `c` held since ", ":23:17, but `b` was taken at ", ":15:17 with `a` held since ",
+        ":14:17, and `c` was taken at ", ":15:17 with `b` held since ", ":14:17: each could wait"]
+    let three = match unsafe { isolate_unsafe(|| inner_first(a, c)) } {
+        ok => release,
+        err(p) => not release and has_all(p.message, expect_three),
+    }
+    println("{three}")    // out: true
+
+    // Through 42 locks: the message says how many it has no room for.
+    var ring: List<Lock> = []
+    for name in ["one", "of", "many", "one", "after", "the", "other"] {
+        for _ in 0..6 {
+            ring.push(Lock.new(name))
+        }
+    }
+    for i in 1..ring.len() {
+        outer_first(ring[i - 1], ring[i])
+    }
+    let expect_long: List<str> = ["`one` is taken here with `other` held since ", ", but `one` was taken at ", ", and `one` was taken at ", ", and `of` was taken at ",
+        ", and so on for ", " more: each could wait for the other for ever"]
+    let long = match unsafe { isolate_unsafe(|| inner_first(ring[0], ring[ring.len() - 1])) } {
+        ok => release,
+        err(p) => not release and has_all(p.message, expect_long),
+    }
+    println("{long}")    // out: true
+
+    // Each of these is taken with all before it held, so there are 2 to the power of 27 ways from the
+    // first to the last.
+    var dense: List<Lock> = []
+    for _ in 0..28 {
+        dense.push(Lock.new("dense"))
+    }
+    let from = unsafe { Instant.now() }
+    {
+        var all: List<Held> = []
+        for l in dense {
+            all.push(unsafe { l.take() })
+        }
+    }
+    outer_first(Lock.new("another"), dense[0])
+    let took = unsafe { Instant.now() }.secs_since(from)
+    println("{took < 1.0}")    // out: true
+
+    // A lock that has ended leaves nothing behind: its place in the order goes with it.
+    {
+        let early = Lock.new("early")
+        let late = Lock.new("late")
+        outer_first(early, late)
+    }
+    let early = Lock.new("early")
+    let late = Lock.new("late")
+    inner_first(early, late)
+    println("done")    // out: done
+}

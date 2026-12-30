@@ -1603,6 +1603,11 @@ static void lib_lock_take(void) {
 
 static void lib_lock_give(void) { __atomic_store_n(&lib_lock, 0, __ATOMIC_RELEASE); }
 
+/* The last run a thread of which panicked, also once the run had stopped. What that thread had hold of
+ * may never be given back. */
+static cx_u32 lib_panicked_run;
+extern void (*cx_staticlib_wake_sync)(void);
+
 void lib_forget_panic(void) {
     lib_lock_take();
     __atomic_store_n(&lib_has_first, 0, __ATOMIC_RELEASE);
@@ -1642,10 +1647,18 @@ static void lib_deliver(panic_capture* c, const char* function, int fatal) {
         __atomic_store_n(&rt_state, 3, __ATOMIC_RELEASE);
         first = 1;
     }
+    int late = !first && mine > lib_panicked_run;
+    if (mine > lib_panicked_run) __atomic_store_n(&lib_panicked_run, mine, __ATOMIC_SEQ_CST);
     void (*hook)(void*, const calx_panic*) = lib_hook;
     void* ctx = lib_hook_ctx;
     lib_lock_give();
     if (first) lib_tell_threads();
+    /* The threads were told before this panic, so one that waits for a lock went on waiting. */
+    void (*wake)(void) = late ? __atomic_load_n(&cx_staticlib_wake_sync, __ATOMIC_SEQ_CST) : 0;
+#ifdef _WIN32
+    if (cx_rt_os_ending()) wake = 0;
+#endif
+    if (wake) wake();
     if (hook) {
         hook(ctx, &p);
     } else {
@@ -2963,6 +2976,9 @@ int cx_staticlib_told(void) {
     cx_u32 run = lib_my_run ? lib_my_run : __atomic_load_n(&lib_runs, __ATOMIC_ACQUIRE);
     return run <= __atomic_load_n(&lib_stopped, __ATOMIC_SEQ_CST);
 }
+
+/* For calx_sync.c: whether a thread of the run this one works for, or of a later one, has panicked. */
+int cx_staticlib_panicked(void) { return cx_staticlib_run_now() <= __atomic_load_n(&lib_panicked_run, __ATOMIC_SEQ_CST); }
 #endif
 
 /* After a panic in `p`'s top job, whose open word was `w`, on its owner, once the chunks before

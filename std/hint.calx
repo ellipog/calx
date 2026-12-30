@@ -1,4 +1,4 @@
-/// Hints to the optimizer, for benchmarks.
+/// Hints to the optimizer, for benchmarks, and to the processor.
 ///
 /// Release builds optimize the whole program at once (D99), so a loop whose result is only
 /// summed can be moved out from between two readings of the clock, or computed when the program
@@ -23,3 +23,11 @@ pub fn likely(cond: bool) -> bool {
 pub fn unlikely(cond: bool) -> bool {
     return cond
 }
+
+/// Tells the processor that this thread is going round a loop until another thread changes
+/// something, so it runs the loop slower, draws less power and lets the other thread on its core go
+/// first: x86's `pause`, and `isb` on Arm. Nothing is waited for, so a program does the same with it
+/// or without. A loop that may go round for more than a microsecond or so should sleep instead, on a
+/// word or an event of std.sync.
+@inline
+pub fn spin() {}
