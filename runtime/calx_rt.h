@@ -2830,6 +2830,26 @@ CX_DIV_UNSIGNED(u32)
 CX_DIV_UNSIGNED(u64)
 CX_DIV_UNSIGNED(usize)
 
+/* Many remainders by one unsigned divisor. For B = 2^32 and m = floor((B - 1) / d),
+ * 1 <= B - m*d <= d. Thus n/d - n*m/B is in [0, n/B], strictly less than one.
+ * The high half of n*m gives the quotient or one less. In the latter case r >= d.
+ * Taking the unsigned minimum also handles r < d, where r - d wraps above r. */
+CX_INLINE cx_u32 cx_rem_loop_u32(cx_u32 n, cx_u32 d, const char* at) {
+    if (__builtin_expect(d == 0, 0)) cx_panic_div_zero(at);
+    if (__builtin_constant_p(d)) return n % d;
+    cx_u32 m = 0xffffffffu / d;
+    /* When n fits in 16 bits, floor((n+1)*m/B) is exact. For d > 2^16 both
+     * quotients are zero. Otherwise 0 < (n+1)*(B-m*d) <= B, which rounds
+     * down to floor(n/d), even when n+1 is a multiple of d. */
+    if (__builtin_constant_p(n <= 65535u) && n <= 65535u) {
+        cx_u32 exact = (cx_u32)(((cx_u64)(n + 1) * m) >> 32);
+        return n - exact * d;
+    }
+    cx_u32 q = (cx_u32)(((cx_u64)n * m) >> 32);
+    cx_u32 r = n - q * d;
+    return r - d < r ? r - d : r;
+}
+
 /* Java's Math.floorDiv and Math.floorMod. */
 #define CX_FLOOR(T)                                                                      \
     CX_INLINE cx_##T cx_floor_div_##T(cx_##T a, cx_##T b, const char* at) {              \

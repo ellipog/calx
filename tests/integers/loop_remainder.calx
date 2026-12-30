@@ -1,0 +1,28 @@
+// Compare a parameter reused as a divisor with a wider, independent calculation.
+import std.hint.{black_box}
+
+fn check(d: u32, values: List<u32>) {
+    for n in values {
+        let r = n % d
+        assert(u64(r) == u64(n) - u64(n) / u64(d) * u64(d))
+    }
+}
+
+fn skipped(d: u32, count: u32) -> u32 {
+    var total = 0u32
+    for i in 0u32..count {
+        if i != 0 { total += i % d }
+    }
+    return total
+}
+
+fn main() {
+    for d in [1u32, 2, 3, 7, 255, 256, 257, 65535, 65536, 65537, 2147483647,
+        2147483648, 2147483649, 3000000001, 4294967294, u32.MAX] {
+        let top = u32.MAX / d * d
+        check(black_box(d), [0, 1, d - 1, d, d + 1, d * 2, top - 1, top, top + 1, u32.MAX])
+    }
+    assert(skipped(black_box(0), 0) == 0)
+    assert(skipped(black_box(0), 1) == 0)
+    println("{skipped(black_box(3), 6)}")    // out: 6
+}

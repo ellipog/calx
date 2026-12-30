@@ -9832,6 +9832,16 @@ $dropall    m->len = 0;
                     auto d = static_cast<std::int64_t>(rhs->const_bits);
                     if (!lt->is_signed || d != -1) return "((" + c + ")(" + a + (op == Op::div ? " / " : " % ") + b + "))";
                 }
+                // Let the C optimizer share the reciprocal across iterations. Keep
+                // the zero test at the use, including for a loop that never runs.
+                if (op == Op::rem && opt_.release && loop_depth_ && !lt->is_signed && !lt->is_usize && lt->bits == 32 &&
+                    rhs->kind == ExprKind::name && rhs->ref == Ref::local && rhs->local) {
+                    const Local* l = rhs->local;
+                    if (l->is_param && !l->is_var && !l->is_view && !l->is_part_view && l->mode != ParamMode::mut &&
+                        !l->addressed && !l->captured && !l->reassigned && !l->mutated) {
+                        name = "cx_rem_loop_u32";
+                    }
+                }
                 return name + "(" + a + ", " + b + ", " + location(span) + ")";
             }
             case Op::bit_and: return "((" + c + ")(" + a + " & " + b + "))";
