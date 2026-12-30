@@ -104,6 +104,7 @@ fn main() {
     // out: end: 0
     // out: calls: 2
     // out:   taken 2, done 2, cancelled 0, unheard 0
+    // out: kept waiting: 0
     // out: end without finishing: 0
     // out: told of every one: 1
     // out: all counted: 1

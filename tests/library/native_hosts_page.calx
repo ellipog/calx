@@ -15,6 +15,7 @@ const MORE: str = #"
 int main(void) {
     counter_config config = {sizeof(counter_config), 0, 40};
     counter_config small = {sizeof(counter_config) - 1, 0, 40};
+    counter_config later = {sizeof(counter_config), 77, 40};
     uint64_t a, b, c;
     int64_t now = 0;
     calx_init();
@@ -22,6 +23,7 @@ int main(void) {
     printf("null: %d", counter_new(0, &a));
     printf(" %d\n", counter_new(&config, 0));
     printf("small: %d\n", counter_new(&small, &a));
+    printf("reserved: %d\n", counter_new(&later, &a));
     printf("none yet: %d", counter_add(0, 1, &now));
     printf(" %d\n", counter_free(0));
     printf("new: %d", counter_new(&config, &a));
@@ -56,6 +58,18 @@ fn block(page: String, heading: str, language: str) -> String {
     return "{text}\n"
 }
 
+// The page's two commands for this system: one builds the library, and one the host.
+fn commands(page: String) -> List<String> {
+    let system = match os() {
+        "windows" => "Windows",
+        "macos" => "macOS",
+        _ => "Linux",
+    }
+    let (_, from) = block(page, "A host in C", "sh").split_once("# {system}\n") ?? panic("the page has no commands for {system}")
+    let lines = from.lines()
+    return [lines[0].copy(), lines[1].copy()]
+}
+
 // Runs a line of the page in the folder, with the compilers of this test, and gives what it printed.
 fn run(dir: String, line: String) -> String {
     var words = line.replace("'", "").split_whitespace().map(|w| w.copy())
@@ -81,18 +95,11 @@ fn main() {
     write_text(join(dir.copy(), "counter.calx"), block(page, "The library", "calx"))!
     write_text(join(dir.copy(), "host.c"), host.copy())!
 
-    // One line builds the library, and one the host, which says after a `#` how it's done elsewhere.
-    let commands = block(page, "A host in C", "sh").trim().lines()
-    assert(commands.len() == 2 and commands[0].starts_with("calx build --cdylib ") and commands[1].contains("      # cc "), "other commands: {commands}")
-    let (here, there) = commands[1].split_once("#")!
-    let unix = there.replace(" elsewhere", "").trim()
-    let (library, build, program) = match os() {
-        "windows" => ("counter.dll", here.trim(), "host.exe"),
-        "macos" => ("libcounter.dylib", unix.replace("$ORIGIN", "@loader_path"), "a.out"),
-        _ => ("libcounter.so", unix, "a.out"),
-    }
-    print(run(dir, commands[0].replace("counter.dll", library)))
-    print(run(dir, build))
+    let lines = commands(page)
+    let build = lines[1].copy()
+    let program = if os() == "windows" { "host.exe" } else { "host" }
+    print(run(dir, lines[0].copy()))
+    print(run(dir, build.copy()))
 
     // `printf(...); /* 42 */`, and what's after a colon in it says why.
     let said = host.lines().filter(|l| l.contains("printf(")).map(|l| l.split_once("/* ")!.1.split_once(" */")!.0.split(":")[0].copy())
@@ -100,10 +107,11 @@ fn main() {
     println("{said.len() > 1} {if got.lines() == said { String("as the page says") } else { "{got}, and the page says {said}" }}")    // out: true as the page says
 
     write_text(join(dir.copy(), "more.c"), String(MORE))!
-    print(run(dir, build.replace("host.", "more.")))
-    println(run(dir, program.replace("host.", "more.")))
+    print(run(dir, build.replace("host", "more")))
+    println(run(dir, program.replace("host", "more")))
     // out: null: 1 1
     // out: small: 2
+    // out: reserved: 1
     // out: none yet: 3 3
     // out: new: 0 0
     // out: null: 1

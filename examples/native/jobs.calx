@@ -10,7 +10,9 @@
 ///   the rest, and `jobs_start` can come again after `jobs_end`.
 /// - Every job that was taken is told of once: as done, or as cancelled. If nobody watches, it's counted.
 /// - Once `jobs_watch` or `jobs_unwatch` has returned, what was called before isn't called again, and
-///   isn't running, so what its context points to can be freed. They wait for a call that's running.
+///   isn't running, so what its context points to can be freed. They wait for a call that's running, and
+///   go before the next one. Only status 0 says so: after any other the callback may still be running, or
+///   be called again. Don't hold a lock that the callback takes while calling them or `jobs_end`.
 /// - A callback may call the library: to give it another job, or cancel one. What would wait for that
 ///   same callback to end, which is `jobs_watch`, `jobs_unwatch` and `jobs_end`, gives 5 at once.
 /// - The library copies the bytes it's given, keeps no pointer but the context, and gives out none.
@@ -94,6 +96,9 @@ struct Totals {
 /// it: a callback has the watcher, and may be waiting for this.
 struct State {
     jobs: Jobs?
+    /// How many calls want the watcher's cell. The library's thread makes no call until they've had it, or
+    /// it could take the cell back each time before they wake up.
+    asking: u32 = 0
 }
 
 struct Jobs {
@@ -102,6 +107,9 @@ struct Jobs {
     ending: bool
     totals: Totals
     wake: Sender<bool>
+    /// Rung for the library's thread when nobody asks for the watcher any more, if it's `held` up by that.
+    go: Sender<bool>
+    held: bool
     thread: Thread?
 }
 
@@ -126,18 +134,30 @@ fn checksum(bytes: List<u8>) -> u64 {
 
 struct Work {
     bell: Receiver<bool>
+    go: Receiver<bool>
 }
 
 impl Task for Work {
     fn run(own self) {
         // Rung once for each job, and once more to end.
         while let _ = self.bell.wait() {
-            var state = unsafe { Global<State>.take() } else return
             var job: Job? = none
-            if let jobs = mut state.jobs {
-                job = jobs.waiting.pop_first()
+            var held = true
+            while held {
+                var state = unsafe { Global<State>.take() } else return
+                held = state.asking > 0
+                if let jobs = mut state.jobs {
+                    if held {
+                        jobs.held = true
+                    } else {
+                        job = jobs.waiting.pop_first()
+                    }
+                }
+                unsafe { Global.put(state) }
+                if held {
+                    _ = self.go.wait()
+                }
             }
-            unsafe { Global.put(state) }
             let j = job else return
             var ended = Ended { job: j.number, status: i32(Status.Cancelled), size: u32.wrap(j.bytes.len()), sum: 0 }
             if not j.cancelled {
@@ -174,16 +194,35 @@ fn tell(ended: Ended) {
     unsafe { Global.put(state) }
 }
 
-/// Whether the library has a thread, which it does from `jobs_start` to the end of `jobs_end`.
-fn is_started() -> bool {
-    let state = unsafe { Global<State>.take() } else return false
+/// Asks for the watcher's cell, which `asked` ends. False if the library has no thread, which it has from
+/// `jobs_start` to the end of `jobs_end`: the cell is empty before that too.
+fn ask() -> bool {
+    var state = unsafe { Global<State>.take() } else return false
     let started = state.jobs != none
+    if started {
+        state.asking += 1
+    }
     unsafe { Global.put(state) }
     return started
 }
 
-/// Whether this thread is in the callback now. If another is, waits for it to end first. It's only asked
-/// once the library was started, as the watcher's cell is empty before that too.
+/// Lets the library's thread go on, if nobody else asks.
+fn asked() {
+    var state = unsafe { Global<State>.take() } else return
+    state.asking -= 1
+    if state.asking == 0 {
+        if let jobs = mut state.jobs {
+            if jobs.held {
+                jobs.held = false
+                jobs.go.send(true)
+            }
+        }
+    }
+    unsafe { Global.put(state) }
+}
+
+/// Whether this thread is in the callback now. If another is, waits for it to end first. Only between
+/// `ask` and `asked`.
 unsafe fn calling() -> bool {
     let w = unsafe { Global<Watcher>.take() } else return true
     unsafe { Global.put(w) }
@@ -202,10 +241,14 @@ fn jobs_start(version: u32) -> i32 {
     if state.jobs == none {
         let bell: Receiver<bool> = Receiver()
         let wake = bell.sender()
+        let gate: Receiver<bool> = Receiver()
+        let go = gate.sender()
         unsafe {
             Global.put(Watcher { back: 0usize.to_fn<extern "C" fn(*u8, *const Ended)>(), context: null_ptr(), watching: false })
-            let thread = Thread.spawn(Work { bell: bell })
-            state.jobs = some(Jobs { waiting: Deque(), next: 1, ending: false, totals: Totals {}, wake: wake, thread: some(thread) })
+            let thread = Thread.spawn(Work { bell: bell, go: gate })
+            state.jobs = some(Jobs {
+                waiting: Deque(), next: 1, ending: false, totals: Totals {}, wake: wake, go: go, held: false, thread: some(thread),
+            })
         }
     }
     unsafe { Global.put(state) }
@@ -213,14 +256,17 @@ fn jobs_start(version: u32) -> i32 {
 }
 
 /// Ends the library's thread, once every job that waits is done if `finish` isn't 0, or else as soon as
-/// each has been told of as cancelled. No callback runs after it returns. What came of all the jobs goes
-/// to `counts`, if it isn't null.
+/// each has been told of as cancelled. No callback runs after it returns 0. While another thread's
+/// `jobs_end` is still at it this gives 4, and callbacks go on until that one returns. What came of all
+/// the jobs goes to `counts`, if it isn't null.
 @export_c(on_panic: 12)
 fn jobs_end(finish: i32, counts: *Counts) -> i32 {
-    if not is_started() {
+    if not ask() {
         return i32(Status.Stopped)
     }
-    if unsafe { calling() } {
+    let inside = unsafe { calling() }
+    asked()
+    if inside {
         return i32(Status.Inside)
     }
     var thread: Thread? = none
@@ -334,12 +380,15 @@ fn jobs_unwatch() -> i32 {
 }
 
 unsafe fn watch(w: own Watcher) -> Status {
-    if not is_started() {
+    if not ask() {
         return Status.Stopped
     }
     // Waits for a call that's running, unless it's this one.
-    let old = unsafe { Global<Watcher>.take() } else return Status.Inside
-    _ = old
-    unsafe { Global.put(w) }
-    return Status.Ok
+    var status = Status.Inside
+    if let _ = unsafe { Global<Watcher>.take() } {
+        unsafe { Global.put(w) }
+        status = Status.Ok
+    }
+    asked()
+    return status
 }

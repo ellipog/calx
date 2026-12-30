@@ -27,6 +27,7 @@
 ///
 /// A video packet that's dropped, whatever for, may be what the ones after it are made from. So those get
 /// 6 until a keyframe comes, and a program that's given 3, 4, 5 or 6 for one asks its encoder for that.
+/// With a null `packet` there's nothing to drop, so the library doesn't know that one is missing.
 import std.memory.{Global}
 import std.random.{Random}
 
@@ -47,7 +48,8 @@ struct HostConfig {
     struct_size: u32
     /// The most saves that can be open at once, up to 16.
     saves: u32
-    /// The most packets, and the most bytes in all of them.
+    /// The most packets, up to 16,777,216, and the most bytes in all of them, up to 1 TB. A window takes
+    /// this much memory at once, and if the computer doesn't have it the library ends with 12.
     packets: u64
     bytes: u64
     /// How long to keep, and the longest silence or stutter that isn't a gap, in ticks of
@@ -136,7 +138,8 @@ fn replay_start(version: u32) -> i32 {
     return i32(Status.Ok)
 }
 
-/// Frees every window. Their numbers, and their saves', mean nothing from then on.
+/// Frees every window. Their numbers, and their saves', mean nothing from then on. New ones can still be
+/// made, without another `replay_start`.
 @export_c(on_panic: 12)
 fn replay_end() -> i32 {
     var w = unsafe { Global<Windows>.take() } else return i32(Status.Stopped)

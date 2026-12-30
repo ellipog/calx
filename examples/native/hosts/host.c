@@ -262,6 +262,43 @@ static void from_inside(void) {
     counted(&c);
 }
 
+typedef struct { int calls; event never; } busy;
+
+static void on_busy(uint8_t* context, const jobs_result* r) {
+    busy* b = (busy*)(void*)context;
+    (void)r;
+    b->calls++;
+    event_wait(&b->never, 1);
+    give("and another", NULL);
+}
+
+/* Each callback gives the next job, so there's always more to do. A call that waits for the callback gets
+ * its turn at once all the same, and not only when the library's thread happens to lose. */
+static void not_kept_waiting(void) {
+    int round, late = 0;
+    for (round = 0; round < 10; round++) {
+        busy b;
+        int before;
+        b.calls = 0;
+        event_new(&b.never);
+        jobs_start(1);
+        jobs_watch(on_busy, (uint8_t*)&b);
+        give("first", NULL);
+        give("second", NULL);
+        event_wait(&b.never, 10);
+        jobs_unwatch();
+        before = b.calls;
+        jobs_watch(on_busy, (uint8_t*)&b);
+        give("third", NULL);
+        event_wait(&b.never, 10);
+        /* About ten callbacks fit in the 10 ms before this. */
+        jobs_unwatch();
+        late += b.calls - before;
+        jobs_end(0, NULL);
+    }
+    say("kept waiting", late > 1000);
+}
+
 THREAD(let_go) {
     watcher* w = (watcher*)given;
     /* `jobs_end` waits for the callback, which waits for this. */
@@ -360,6 +397,7 @@ int main(void) {
     full_and_cancelled();
     not_called_after();
     from_inside();
+    not_kept_waiting();
     end_with_work_left();
     many_threads();
     kept_nothing();
@@ -370,7 +408,8 @@ int main(void) {
     calx_init();
     say("end after that", jobs_end(1, NULL));
 
-    /* The whole library ends with its thread still waiting for work, and starts again. */
+    /* A program should call `jobs_end` first. This one doesn't, to test that the whole library can end
+     * with its thread still waiting for work, and start again. */
     jobs_start(1);
     give("left behind", NULL);
     say("shutdown", calx_shutdown());

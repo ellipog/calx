@@ -63,6 +63,9 @@ fn counter_new(config: *const Config, counter: *u64) -> i32 {
         let to = addr_of(mut c)
         let known = to.add(1).addr() - to.addr()
         to.cast<u8>().copy_from(config.cast<u8>(), known.min(usize(size)))
+        if c.reserved != 0 {
+            return 1
+        }
 
         var all = Global<Counters>.take() else return 3
         let i = all.places.position(|p| p.value == none) ?? all.places.len()
@@ -121,7 +124,7 @@ What it does on purpose:
 - **Numbers, not pointers.** A handle is a place and how many times that place has been given out. A made-up number, or one given back already, is an answer, 3, and never memory that's someone else's now. So is any call before `counter_start`. .NET's `SafeHandle` holds a number as well as it does a pointer.
 - **A status for every call**, with 0 for success, and what the call makes written through a pointer. `on_panic` gives the status a call returns when the library has panicked, since the 0 it would be otherwise reads as success ([panics](../reference/embedding.md#panics)).
 - **Every pointer looked at before it's read**, and nothing kept: the library copies what it needs before it returns, so a host only has to keep its memory still for the length of the call.
-- **`@repr(c)`** keeps a struct's fields in the order they're written, and declares it in the header with checks of its size and of each field's place, so a header that doesn't fit stops the host's compile ([structs](../reference/embedding.md#structs)). Fields that would leave a hole have a `reserved` one in it instead, which is 0.
+- **`@repr(c)`** keeps a struct's fields in the order they're written, and declares it in the header with checks of its size and of each field's place, so a header that doesn't fit stops the host's compile ([structs](../reference/embedding.md#structs)). Fields that would leave a hole have a `reserved` one in it instead, which is 0. Anything else there is refused, or the field could never be given a meaning later.
 - **Structs that can grow.** The host writes `sizeof` of the struct it was built with. The library reads that first, then only that many bytes, and never more than it knows. A field that an older host doesn't have is 0, so 0 has to mean what the library did before there was such a field. Reading the whole struct at once would take a later field from whatever the older host has behind its own.
 - **`Global`** holds the state between calls, and is a lock: one thread at a time has the value, and the others wait. Whoever takes it puts it back on every path.
 - **One start.** `Global`'s `take` only waits for a value that somebody has. Before the first `put` it gives `none` to every thread at once, so if `counter_new` made the table when it found none, two first calls would each make one, and the counters in one of them would be lost. `counter_start` puts it in while there's one thread, and everything else refuses to go on without it.
@@ -137,11 +140,16 @@ What a pointer points to needs a length beside it, also when the thing says itse
 
 A library with a thread of its own tells the host about things by calling a function the host gave it, with a pointer of the host's that it hands back each time. Where such code goes wrong is at the end: the host stops listening, frees what its callback uses, and one more call comes. So `examples/native` promises:
 
-- Once `jobs_unwatch` has returned, the callback isn't running and isn't called again. It waits for a call that's running.
+- Once `jobs_unwatch` has returned 0, the callback isn't running and isn't called again. It waits for a call that's running.
+- After any other status, the callback may still be running or be called again, so the host mustn't free what it uses. That's so when the library has panicked, and for a second `jobs_end` while the first is at work.
 - A callback may call the library. What would have to wait for that same callback to end, such as `jobs_unwatch` or `jobs_end`, gives a status that says so, at once.
 - Every job is told of exactly once, as done or as cancelled, also when the library ends with work left.
 
-It keeps the callback in a `Global` of its own, which its thread has out for as long as the call takes. That's all three: another thread's `take` waits for the call to end, and the callback's own `take` finds nothing, which is how the library knows it's being called from inside. While the callback runs, its thread holds nothing else, so the callback can give it more work.
+It keeps the callback in a `Global` of its own, which its thread has out for as long as the call takes. Another thread's `take` waits for the call to end, and the callback's own `take` finds nothing, which is how the library knows it's being called from inside. While the callback runs, its thread holds nothing else, so the callback can give it more work.
+
+`Global` doesn't say who's next, so a thread that puts a value back and takes it again at once can keep the others waiting for a long time. So whoever wants the callback's `Global` counts itself first, and the library's thread makes no call until that count is 0.
+
+What the library can't see is the host's own locks. If the callback takes a lock, and the host holds it while it calls `jobs_unwatch`, `jobs_watch` or `jobs_end`, each waits for the other for good.
 
 ## A host in C
 
@@ -165,32 +173,62 @@ int main(void) {
 ```
 
 ```sh
+# Windows
 calx build --cdylib --release counter.calx -o counter.dll
-clang host.c counter.lib -o host.exe      # cc host.c -L. -lcounter -Wl,-rpath,'$ORIGIN' elsewhere
+clang host.c counter.lib -o host.exe
+
+# Linux
+calx build --cdylib --release counter.calx -o libcounter.so
+cc host.c -L. -lcounter -Wl,-rpath,'$ORIGIN' -o host
+
+# macOS
+calx build --cdylib --release counter.calx -o libcounter.dylib
+cc host.c -L. -lcounter -Wl,-rpath,@loader_path -o host
 ```
 
 Everything the host calls comes between `calx_init` and `calx_shutdown`. A call outside them ends the process, as nothing is there to answer it.
 
 ## A host in .NET
 
-The same file, with no wrapper built in between:
+The same file, with no wrapper built in between. `LibraryImport` needs `<AllowUnsafeBlocks>true</AllowUnsafeBlocks>` in the project:
 
 ```csharp
-[LibraryImport("counter")] internal static partial void calx_init();
-[LibraryImport("counter")] internal static partial int counter_start();
-[LibraryImport("counter")] internal static partial int counter_new(in CounterConfig config, out ulong counter);
-[LibraryImport("counter")] internal static partial int counter_add(ulong counter, long n, out long now);
-[LibraryImport("counter")] internal static partial int counter_free(ulong counter);
+using System.Runtime.InteropServices;
+
+[StructLayout(LayoutKind.Sequential)]
+internal struct CounterConfig
+{
+    public uint StructSize;
+    public uint Reserved;
+    public long First;
+}
+
+internal static partial class Native
+{
+    [LibraryImport("counter")] internal static partial void calx_init();
+    [LibraryImport("counter")] internal static partial int calx_shutdown();
+    [LibraryImport("counter")] internal static partial int counter_start();
+    [LibraryImport("counter")] internal static partial int counter_new(in CounterConfig config, out CounterHandle counter);
+    [LibraryImport("counter")] internal static partial int counter_add(CounterHandle counter, long n, out long now);
+    [LibraryImport("counter")] internal static partial int counter_free(ulong counter);
+}
+
+internal sealed class CounterHandle : SafeHandle
+{
+    public CounterHandle() : base(0, ownsHandle: true) { }
+    public override bool IsInvalid => handle == 0;
+    protected override bool ReleaseHandle() => Native.counter_free((ulong)handle) == 0;
+}
 ```
 
 - **Structs** are `[StructLayout(LayoutKind.Sequential)]`, with the header's fields in the header's order. A `bool` in one is a `byte`.
 - **Where the library is** should be the program's to say: `NativeLibrary.SetDllImportResolver`, with a full path.
-- **Handles** go in a `SafeHandle`, whose `ReleaseHandle` gives the number back once, whichever of `Dispose` and the garbage collector comes first, and which other threads can't have given back under a call.
+- **Handles** go in a `SafeHandle`, whose `ReleaseHandle` gives the number back once, whichever of `Dispose` and the garbage collector comes first. Declare the calls with the handle's type, as `counter_add` is: then another thread's `Dispose` waits until the call is over. With a plain `ulong` the counter could be given back in the middle of one. A `SafeHandle` is as large as a pointer, so a 64-bit number only fits in a 64-bit process.
 - **Callbacks** are best a static method marked `[UnmanagedCallersOnly]`, whose address nothing moves or collects. A delegate works too, if the program keeps it in a field for as long as the library may call it: the library knows only its address, and the collector doesn't know the library does.
 - **Exceptions** mustn't leave a callback. Catch them inside it.
-- **At the end**, stop the library's own work first (`jobs_end`), then `calx_shutdown`. `Dispose` is a good place for the first.
+- **At the end**, stop the library's own work (`jobs_end`), dispose of every handle, and then call `calx_shutdown`. A handle that was forgotten is given back by the garbage collector, at any time. If that's after `calx_shutdown`, it ends the process, like any other call that late. A program that can't be sure of its handles is better off without `calx_shutdown`.
 
-[`Host.cs`](../../examples/native/hosts/dotnet/Host.cs) does each of these, with collections forced while callbacks run. A program published with `PublishAot` can use the same declarations.
+[`examples/replay`'s `Host.cs`](../../examples/replay/hosts/dotnet/Host.cs) has a handle that one thread gives back while others use it, and [`examples/native`'s](../../examples/native/hosts/dotnet/Host.cs) is called back, with collections forced while callbacks run. A program published with `PublishAot` can use the same declarations.
 
 ## What to test
 

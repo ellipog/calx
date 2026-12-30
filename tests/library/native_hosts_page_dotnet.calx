@@ -1,6 +1,6 @@
 // The .NET host of docs/guide/native-hosts.md: the page's own declarations, in a program that does what
-// the page's C host does, with the library that the page's own command builds. The struct and the way
-// the library is found are written as the page says they are.
+// the page's C host does, with the library that the page's own command builds. The way the library is
+// found is written as the page says it is.
 // mode: once
 // needs: dotnet
 import std.env.{os, variable}
@@ -10,34 +10,31 @@ import std.process.{Command}
 
 const HOST: str = #"
 using System.Reflection;
-using System.Runtime.InteropServices;
-
-[StructLayout(LayoutKind.Sequential)]
-internal struct CounterConfig
+THE PAGE'S DECLARATIONS
+internal static class Program
 {
-    public uint StructSize;
-    public uint Reserved;
-    public long First;
-}
-
-internal static partial class Program
-{
-    THE PAGE'S DECLARATIONS
-    [LibraryImport("counter")] internal static partial int calx_shutdown();
-
     private static int Main(string[] args)
     {
         NativeLibrary.SetDllImportResolver(Assembly.GetExecutingAssembly(), (_, _, _) => NativeLibrary.Load(args[0]));
         var config = new CounterConfig { StructSize = (uint)Marshal.SizeOf<CounterConfig>(), First = 40 };
-        calx_init();
-        Console.WriteLine($"start: {counter_start()}");
-        Console.WriteLine($"new: {counter_new(in config, out ulong counter)}");
-        Console.WriteLine($"add: {counter_add(counter, 2, out long now)}, {now}");
-        Console.WriteLine($"free: {counter_free(counter)}, again: {counter_free(counter)}");
-        Console.WriteLine($"add: {counter_add(counter, 1, out now)}");
+        Native.calx_init();
+        Console.WriteLine($"start: {Native.counter_start()}");
+        Console.WriteLine($"new: {Native.counter_new(in config, out CounterHandle counter)}");
+        Console.WriteLine($"add: {Native.counter_add(counter, 2, out long now)}, {now}");
+        ulong number = (ulong)counter.DangerousGetHandle();
+        counter.Dispose();
+        Console.WriteLine($"its number, given back: {Native.counter_free(number)}");
+        try
+        {
+            Native.counter_add(counter, 1, out now);
+        }
+        catch (ObjectDisposedException)
+        {
+            Console.WriteLine("add: refused");
+        }
         config.StructSize = 8;
-        Console.WriteLine($"a smaller struct: {counter_new(in config, out counter)}");
-        return calx_shutdown();
+        Console.WriteLine($"a smaller struct: {Native.counter_new(in config, out counter)}, {counter.IsInvalid}");
+        return Native.calx_shutdown();
     }
 }
 "#
@@ -68,10 +65,11 @@ fn block(page: String, heading: str, language: str) -> String {
 }
 
 fn run(dir: String, exe: String, args: List<String>) -> String {
-    // What dotnet leaves in the temporary folder goes in the test's own.
+    // What dotnet leaves in the home and temporary folders goes in the test's own.
+    // The first time in a new home it would also make a certificate, in the real one.
     let kept = join(dir.copy(), "dotnet")
     make_dir_all(kept.copy())!
-    var c = Command.new(exe.copy()).args(args).dir(dir.copy()).env("DOTNET_CLI_TELEMETRY_OPTOUT", "1").env("DOTNET_NOLOGO", "1")
+    var c = Command.new(exe.copy()).args(args).dir(dir.copy()).env("DOTNET_CLI_TELEMETRY_OPTOUT", "1").env("DOTNET_CLI_HOME", kept.copy()).env("DOTNET_GENERATE_ASPNET_CERTIFICATE", "false").env("DOTNET_NOLOGO", "1")
     for name in ["TMP", "TEMP", "TMPDIR"] {
         c = c.env(name, kept.copy())
     }
@@ -88,12 +86,13 @@ fn main() {
     let page = read_text("docs/guide/native-hosts.md")!!.replace("\r", "")
     let dir = temp_dir()!
     write_text(join(dir.copy(), "counter.calx"), block(page, "The library", "calx"))!
-    let library = match os() {
-        "windows" => "counter.dll",
-        "macos" => "libcounter.dylib",
-        _ => "libcounter.so",
+    let (system, library) = match os() {
+        "windows" => ("Windows", "counter.dll"),
+        "macos" => ("macOS", "libcounter.dylib"),
+        _ => ("Linux", "libcounter.so"),
     }
-    let command = block(page, "A host in C", "sh").lines()[0].replace("counter.dll", library)
+    let (_, from) = block(page, "A host in C", "sh").split_once("# {system}\n") ?? panic("the page has no commands for {system}")
+    let command = from.lines()[0].copy()
     assert(command.starts_with("calx build --cdylib "), command)
     print(run(dir, variable("CALX") ?? String("calx"), command.split_whitespace()[1..].map(|w| w.copy())))
 
@@ -105,8 +104,8 @@ fn main() {
     // out: start: 0
     // out: new: 0
     // out: add: 0, 42
-    // out: free: 0, again: 3
-    // out: add: 3
-    // out: a smaller struct: 2
+    // out: its number, given back: 3
+    // out: add: refused
+    // out: a smaller struct: 2, True
     remove_dir_all(dir)!
 }
