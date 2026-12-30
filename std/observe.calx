@@ -1,0 +1,407 @@
+/// Counters for what only a running program can say: how long the slowest turns took and which they
+/// were, how full a queue got and what it turned away, how evenly work was shared out, and how many
+/// bytes were copied from place to place.
+///
+/// They're plain values, with no clock, thread or lock of their own: the program puts the counts
+/// in, and keeps a counter for each thread and joins them, or a cell for each block of work. A
+/// program that doesn't import this module has none of it in its C.
+///
+/// `Report` puts them together as text, or as JSON, where each finding says it was observed.
+module std.observe
+
+import std.json.{Json}
+import std.layout.{Padded}
+import std.stacks.{thread_id}
+
+// The slowest times that are kept with what they were of.
+const KEPT: usize = 8
+
+/// How long something took, over many times: how many took how long, within 3.2%, and the 8
+/// slowest with the number each was given. Adding a time allocates nothing.
+pub struct Latency {
+    // Times under 32 one by one, and then 32 buckets for each power of 2.
+    counts: List<u64>
+    count: u64
+    sum: f64
+    // The slowest first: the number it was given, and its nanoseconds.
+    slowest: List<(u64, u64)>
+    limit: u64
+    over: u64
+}
+
+impl Latency {
+    /// For times of which those over `limit` nanoseconds are outliers, as 16,666,667 is for a
+    /// frame at 60 a second.
+    pub fn new(limit: u64) -> Latency {
+        var slowest = List<(u64, u64)>()
+        slowest.reserve(KEPT + 1)
+        return Latency { counts: [0; 1920], count: 0, sum: 0.0, slowest: slowest, limit: limit, over: 0 }
+    }
+
+    /// Adds a time of `ns` nanoseconds. `which` is what the program knows it by, as a frame's or a
+    /// tick's number.
+    pub fn add(mut self, which: u64, ns: u64) {
+        self.counts[bucket(ns)] += 1
+        self.count += 1
+        self.sum += f64.nearest(ns)
+        if ns > self.limit {
+            self.over += 1
+        }
+        self.keep(which, ns)
+    }
+
+    // Puts a time among the slowest if it's one. Of equal ones the one with the lower number is
+    // first, so joining counters in any order keeps the same ones.
+    fn keep(mut self, which: u64, ns: u64) {
+        var at = self.slowest.len()
+        while at > 0 and (self.slowest[at - 1].1 < ns or (self.slowest[at - 1].1 == ns and self.slowest[at - 1].0 > which)) {
+            at -= 1
+        }
+        if at < KEPT {
+            self.slowest.insert(at, (which, ns))
+            self.slowest.truncate(KEPT)
+        }
+    }
+
+    /// Adds another counter's times, as another thread's. Panics if its limit is another, since how
+    /// many of its times are over this one's isn't known.
+    @track_caller
+    pub fn join(mut self, other: Latency) {
+        if other.limit != self.limit {
+            panic("a counter with a limit of {self.limit} can't take in one with a limit of {other.limit}")
+        }
+        for i in 0usize..self.counts.len() {
+            self.counts[i] += other.counts[i]
+        }
+        self.count += other.count
+        self.sum += other.sum
+        self.over += other.over
+        for (which, ns) in other.slowest {
+            self.keep(which, ns)
+        }
+    }
+
+    /// How many times were added.
+    pub fn len(self) -> u64 {
+        return self.count
+    }
+
+    /// How many were over the limit.
+    pub fn outliers(self) -> u64 {
+        return self.over
+    }
+
+    /// The slowest ones, at most 8, each its number and its nanoseconds, the slowest first.
+    pub fn worst(self) -> List<(u64, u64)> {
+        return self.slowest.copy()
+    }
+
+    /// The mean, in nanoseconds, or `none` before the first time.
+    pub fn mean(self) -> f64? {
+        return if self.count == 0 { none } else { some(self.sum / f64.nearest(self.count)) }
+    }
+
+    /// The time that `per_mille` thousandths of them took at most, as 500 for the median and 999
+    /// for all but one in a thousand: the end of the bucket it's in, so at most 3.2% more than the
+    /// time itself, and never more than the slowest. `none` before the first time.
+    pub fn quantile(self, per_mille: u64) -> u64? {
+        if self.count == 0 {
+            return none
+        }
+        // The rank, counted from 1: `count * per_mille / 1000`, rounded up, without the product.
+        let part = per_mille.min(1000)
+        let rank = (self.count / 1000 * part + (self.count % 1000 * part + 999) / 1000).max(1)
+        var seen: u64 = 0
+        for i in 0usize..self.counts.len() {
+            seen += self.counts[i]
+            if seen >= rank {
+                return some(bucket_end(i).min(self.slowest[0].1))
+            }
+        }
+        return some(self.slowest[0].1)
+    }
+}
+
+// The bucket of a time: itself under 32, and then by its highest bit and the 5 under it.
+fn bucket(ns: u64) -> usize {
+    if ns < 32 {
+        return usize.wrap(ns)
+    }
+    let top = 63 - ns.leading_zeros()
+    return usize.wrap(top - 4) * 32 + usize.wrap((ns >> (top - 5)) & 31)
+}
+
+// The longest time in a bucket.
+fn bucket_end(i: usize) -> u64 {
+    if i < 32 {
+        return u64(i)
+    }
+    let up = i32.wrap(i / 32) - 1
+    return ((u64(i % 32) + 33) << up) - 1
+}
+
+/// How full a queue was, looked at whenever the program puts something in or takes it out, and what
+/// was turned away because it was full.
+pub struct Pressure {
+    /// How many it has room for, or 0 for one with no limit.
+    pub room: u64
+    /// The most it held.
+    pub most: u64
+    /// How many times it was looked at, and how many of those it was full.
+    pub looks: u64
+    pub full: u64
+    /// How many things didn't get in.
+    pub refused: u64
+    sum: f64
+}
+
+impl Pressure {
+    pub fn new(room: u64) -> Pressure {
+        return Pressure { room: room, most: 0, looks: 0, full: 0, refused: 0, sum: 0.0 }
+    }
+
+    /// Notes that the queue holds `n` things now.
+    pub fn add(mut self, n: u64) {
+        self.most = self.most.max(n)
+        self.looks += 1
+        self.sum += f64.nearest(n)
+        if self.room > 0 and n >= self.room {
+            self.full += 1
+        }
+    }
+
+    /// Notes that something was turned away.
+    pub fn refuse(mut self) {
+        self.refused += 1
+    }
+
+    /// How many it held on average, over the looks. `none` before the first.
+    pub fn mean(self) -> f64? {
+        return if self.looks == 0 { none } else { some(self.sum / f64.nearest(self.looks)) }
+    }
+
+    /// Adds what another counter saw of the same queue. Panics if it has room for another number.
+    @track_caller
+    pub fn join(mut self, other: Pressure) {
+        if other.room != self.room {
+            panic("a counter for a queue with room for {self.room} can't take in one with room for {other.room}")
+        }
+        self.most = self.most.max(other.most)
+        self.looks += other.looks
+        self.full += other.full
+        self.refused += other.refused
+        self.sum += other.sum
+    }
+}
+
+/// A block of work that was done: on which thread, how long it took, and how many elements it had.
+/// Each is written by the thread that did it, into a cell of its own, and `Workers.of` adds them up.
+pub struct Turn {
+    pub thread: u64
+    pub ns: u64
+    pub items: u64
+}
+
+/// Cells for `n` blocks of work, none done yet, each off the others' cache lines.
+pub fn turns(n: usize) -> List<Padded<Turn>> {
+    var cells = List<Padded<Turn>>()
+    cells.reserve(n)
+    for _ in 0usize..n {
+        cells.push(Padded.new(Turn { thread: 0, ns: 0, items: 0 }))
+    }
+    return cells
+}
+
+/// A block of `items` elements done on this thread in `ns` nanoseconds.
+pub fn turn(ns: u64, items: u64) -> Turn {
+    return Turn { thread: thread_id(), ns: ns, items: items }
+}
+
+/// How work was shared out: each thread's time and elements, the busiest first.
+pub struct Workers {
+    pub busy: List<Turn>
+    /// How many blocks there were.
+    pub blocks: u64
+}
+
+impl Workers {
+    /// The work of each thread, from the blocks. Cells that no thread wrote are left out.
+    pub fn of(cells: List<Padded<Turn>>) -> Workers {
+        var busy = List<Turn>()
+        var blocks: u64 = 0
+        for c in cells {
+            let t = c.value
+            if t.thread == 0 {
+                continue
+            }
+            blocks += 1
+            if let i = busy.position(|b| b.thread == t.thread) {
+                busy[i].ns = busy[i].ns.saturating_add(t.ns)
+                busy[i].items = busy[i].items.saturating_add(t.items)
+            } else {
+                busy.push(t)
+            }
+        }
+        busy.sort_by(|a, b| b.ns.cmp(a.ns))
+        return Workers { busy: busy, blocks: blocks }
+    }
+
+    /// The busiest thread's time over the mean of those that did any: 1 when they shared it evenly,
+    /// and 2 when the busiest had twice its share, so that the loop took twice as long as they needed.
+    /// A thread that did nothing isn't known here, so it's 1 too when one did everything:
+    /// `busy.len()` is how many did any. `none` when no time was counted.
+    pub fn imbalance(self) -> f64? {
+        var sum: f64 = 0.0
+        for t in self.busy {
+            sum += f64.nearest(t.ns)
+        }
+        if sum == 0.0 {
+            return none
+        }
+        return some(f64.nearest(self.busy[0].ns) * f64.nearest(self.busy.len()) / sum)
+    }
+}
+
+/// The bytes copied from one place to another, by the name of the way they went.
+pub struct Moved {
+    /// The name, the bytes and the number of copies, in the order they were first seen.
+    pub ways: List<(String, u64, u64)>
+}
+
+impl Moved {
+    pub fn new() -> Moved {
+        return Moved { ways: [] }
+    }
+
+    /// Adds a copy of `bytes` bytes. It allocates the first time a name is seen.
+    pub fn add(mut self, way: str, bytes: u64) {
+        self.put(String(way), bytes, 1)
+    }
+
+    fn put(mut self, way: String, bytes: u64, copies: u64) {
+        for i in 0usize..self.ways.len() {
+            if self.ways[i].0 == way {
+                self.ways[i].1 = self.ways[i].1.saturating_add(bytes)
+                self.ways[i].2 = self.ways[i].2.saturating_add(copies)
+                return
+            }
+        }
+        self.ways.push((way.copy(), bytes, copies))
+    }
+
+    /// Adds another counter's, as another thread's.
+    pub fn join(mut self, other: Moved) {
+        for (way, bytes, copies) in other.ways {
+            self.put(way, bytes, copies)
+        }
+    }
+
+    /// All the bytes.
+    pub fn total(self) -> u64 {
+        var sum: u64 = 0
+        for (_, bytes, _) in self.ways {
+            sum = sum.saturating_add(bytes)
+        }
+        return sum
+    }
+}
+
+/// What the counters saw, as findings with a name each, for people or for a tool.
+pub struct Report {
+    found: List<Json>
+    lines: List<String>
+}
+
+impl Report {
+    pub fn new() -> Report {
+        return Report { found: [], lines: [] }
+    }
+
+    fn add(mut self, kind: str, name: String, message: String, values: List<(str, Json)>) {
+        var v = LinkedMap<String, Json>()
+        for (key, value) in values {
+            v.insert(String(key), value.copy())
+        }
+        var f = LinkedMap<String, Json>()
+        f.insert("kind", Json.Str(String(kind)))
+        f.insert("basis", Json.Str("observed"))
+        f.insert("name", Json.Str(name.copy()))
+        f.insert("message", Json.Str(message.copy()))
+        f.insert("values", Json.Object(v))
+        self.found.push(Json.Object(f))
+        self.lines.push("{name}: {message} [observed]".replace("\r", " ").replace("\n", " "))
+    }
+
+    pub fn latency(mut self, name: String, l: Latency) {
+        let slow = l.worst()
+        if slow.is_empty() {
+            self.add("latency", name, "nothing was timed", [("count", Json.Int(0))])
+            return
+        }
+        let p50 = l.quantile(500) ?? 0
+        let p99 = l.quantile(990) ?? 0
+        let p999 = l.quantile(999) ?? 0
+        var worst = List<Json>()
+        for (which, ns) in slow {
+            worst.push(Json.Array([count(which), count(ns)]))
+        }
+        self.add("latency", name, "{l.over} of {l.count} took over {l.limit} ns; half took up to {p50}, 99% up to {p99}, and the slowest, number {slow[0].0}, {slow[0].1}", [
+            ("count", count(l.count)), ("limit_ns", count(l.limit)), ("outliers", count(l.over)), ("p50_ns", count(p50)),
+            ("p99_ns", count(p99)), ("p999_ns", count(p999)), ("max_ns", count(slow[0].1)), ("worst", Json.Array(worst)),
+        ])
+    }
+
+    pub fn queue(mut self, name: String, p: Pressure) {
+        let room = if p.room == 0 { String("no limit") } else { "room for {p.room}" }
+        self.add("queue", name, "held {p.most} at most, with {room}; full at {p.full} of {p.looks} looks, and {p.refused} turned away", [
+            ("room", count(p.room)), ("most", count(p.most)), ("mean", number(p.mean())), ("looks", count(p.looks)),
+            ("full", count(p.full)), ("refused", count(p.refused)),
+        ])
+    }
+
+    pub fn workers(mut self, name: String, w: Workers) {
+        let share = w.imbalance()
+        let how = if let s = share { "the busiest had {s:.2} times an even share" } else { String("none took any time") }
+        var each = List<Json>()
+        for t in w.busy {
+            each.push(Json.Array([count(t.thread), count(t.ns), count(t.items)]))
+        }
+        self.add("workers", name, "{w.blocks} blocks on {w.busy.len()} threads; {how}", [
+            ("blocks", count(w.blocks)), ("threads", count(u64(w.busy.len()))), ("imbalance", number(share)), ("busy", Json.Array(each)),
+        ])
+    }
+
+    pub fn moved(mut self, name: String, m: Moved) {
+        for (way, bytes, copies) in m.ways {
+            self.add("movement", "{name}, {way}", "{bytes} bytes in {copies} {if copies == 1 { "copy" } else { "copies" }}", [("bytes", count(bytes)), ("copies", count(copies))])
+        }
+    }
+
+    /// The findings as JSON: an object with `schema`, which is 1, `tool`, and `findings`, each with
+    /// `kind`, `basis`, which is `observed`, `name`, `message` and `values`.
+    pub fn to_json(self) -> Json {
+        var o = LinkedMap<String, Json>()
+        o.insert("schema", Json.Int(1))
+        o.insert("tool", Json.Str("std.observe"))
+        o.insert("findings", Json.Array(self.found.copy()))
+        return Json.Object(o)
+    }
+
+    /// The findings as text, one a line.
+    pub fn to_text(self) -> String {
+        var out = String()
+        for l in self.lines {
+            out.push_str("{l}\n")
+        }
+        return out
+    }
+}
+
+// JSON's integers are an `i64` here, so a larger one is the largest of those.
+fn count(n: u64) -> Json {
+    return Json.Int(i64.wrap(n.min(u64.wrap(i64.MAX))))
+}
+
+fn number(x: f64?) -> Json {
+    return if let n = x { Json.Float(n) } else { Json.Null }
+}

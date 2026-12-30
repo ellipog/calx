@@ -1,0 +1,178 @@
+// std.kernels on whole domains that are small enough to try in full: every 16-bit sample to a
+// float and back, every sample halfway between two, every pair of 256 evenly spread samples mixed,
+// every grey and every pure mix of two colours, every pair of 4-bit indexes, and every length and
+// offset up to a few vectors. Each is compared with a plain loop. Random values are
+// tools/kernels/check.calx's, which kernels_levels.calx runs.
+import std.kernels
+import std.kernels.{Box3, Boxes, Colors, Matrix, Range, Rows}
+
+// What `f32_to_i16` gives for `k / 65536`, worked out without floats: `k / 2` to the nearest, halves
+// to the even one.
+fn halved(k: i32) -> i32 {
+    let down = k.floor_div(2)
+    let up = if k.floor_mod(2) == 1 and down.floor_mod(2) == 1 { down + 1 } else { down }
+    return up.max(-32768).min(32767)
+}
+
+fn samples() -> bool {
+    var all = List<i16>()
+    for k in -32768..32768 {
+        all.push(i16.wrap(k))
+    }
+    var floats: List<f32> = [0.0; 65536]
+    kernels.i16_to_f32(mut floats, all)
+    var back: List<i16> = [0; 65536]
+    kernels.f32_to_i16(mut back, floats)
+    var fine = back == all and floats[0] == -1.0 and floats[65535] == 32767.0f32 / 32768.0f32
+    // Halves, a little under each and a little over, from -1.01 to 1.01.
+    var halves = List<f32>()
+    for k in -66000..66000 {
+        halves.push(f32.nearest(k) / 65536.0)
+    }
+    var got: List<i16> = [0; 132000]
+    kernels.f32_to_i16(mut got, halves)
+    for k in -66000..66000 {
+        fine = fine and i32(got[usize.wrap(k + 66000)]) == halved(k)
+    }
+    return fine
+}
+
+fn mixes() -> bool {
+    var a = List<i16>()
+    var b = List<i16>()
+    for x in 0..256 {
+        for y in 0..256 {
+            a.push(i16.wrap(x * 257 - 32768))
+            b.push(i16.wrap(y * 257 - 32768))
+        }
+    }
+    var fine = true
+    for gain in [-65535, -32768, -1, 0, 1, 16384, 32768, 65535] {
+        var out = a.copy()
+        kernels.mix_scaled_i16(mut out, b, gain)
+        for i in 0usize..65536 {
+            let part = (i64(b[i]) * i64(gain) + 16384).floor_div(32768)
+            fine = fine and i64(out[i]) == (i64(a[i]) + part).max(-32768).min(32767)
+        }
+    }
+    var out = a.copy()
+    kernels.mix_i16(mut out, b)
+    for i in 0usize..65536 {
+        fine = fine and i32(out[i]) == (i32(a[i]) + i32(b[i])).max(-32768).min(32767)
+    }
+    return fine
+}
+
+// Every length and offset up to `most`, with a guard on both sides that must stay.
+fn lengths(most: usize) -> bool {
+    var fine = true
+    for n in 0..=most {
+        for at in 0usize..5 {
+            let from = 4 - at
+            var src = List<i16>()
+            for i in 0..n + 9 {
+                src.push(i16.wrap(i * 7919 + 13))
+            }
+            var out: List<i16> = [1000; n + 9]
+            kernels.mix_i16(mut out, src, at, from, some(n))
+            var left: List<i16> = [-1; n + 9]
+            var right: List<i16> = [-2; n + 9]
+            kernels.deinterleave2(mut left, mut right, src, at, 0, some(n / 2))
+            var both: List<i16> = [-3; n + 9]
+            kernels.interleave2(mut both, left, right, 0, at, some(n / 2))
+            for i in 0..n + 9 {
+                let inside = i >= at and i < at + n
+                let want = if inside { 1000i16.saturating_add(src[i - at + from]) } else { 1000i16 }
+                fine = fine and out[i] == want
+                fine = fine and both[i] == if i < n / 2 * 2 { src[i] } else { -3i16 }
+                let half = i >= at and i < at + n / 2
+                fine = fine and left[i] == if half { src[(i - at) * 2] } else { -1i16 }
+                fine = fine and right[i] == if half { src[(i - at) * 2 + 1] } else { -2i16 }
+            }
+        }
+    }
+    return fine
+}
+
+fn colors() -> bool {
+    var fine = true
+    for matrix in [Matrix.Bt601, Matrix.Bt709] {
+        for range in [Range.Limited, Range.Full] {
+            let c = Colors.new(matrix, range)
+            let (black, white): (i32, i32) = if range == Range.Limited { (16, 235) } else { (0, 255) }
+            let (kr, kb) = if matrix == Matrix.Bt601 { (0.299, 0.114) } else { (0.2126, 0.0722) }
+            let color = if range == Range.Limited { 224.0 } else { 255.0 }
+            var last = -1
+            for k in 0..256 {
+                let g = u8.wrap(k)
+                let y = i32(c.y(g, g, g))
+                fine = fine and y >= last and c.uv(4 * k, 4 * k, 4 * k) == (128, 128)
+                last = y
+                // The exact value, from floats, is within what rounding the numbers and the result
+                // can move it: just over a half.
+                for j in 0..256 {
+                    let (r, b) = (f64(k), f64(j))
+                    let exact = f64(black) + (kr * r + kb * b) * f64(white - black) / 255.0
+                    fine = fine and (f64(i32(c.y(g, 0, u8.wrap(j)))) - exact).abs() < 0.51
+                    let luma = kr * r + kb * b
+                    let u = 128.0 + (b - luma) / (2.0 * (1.0 - kb)) * color / 255.0
+                    let v = 128.0 + (r - luma) / (2.0 * (1.0 - kr)) * color / 255.0
+                    let (gu, gv) = c.uv(4 * k, 0, 4 * j)
+                    fine = fine and (f64(i32(gu)) - u.min(255.0)).abs() < 0.51 and (f64(i32(gv)) - v.min(255.0)).abs() < 0.51
+                }
+            }
+            fine = fine and i32(c.y(0, 0, 0)) == black and i32(c.y(255, 255, 255)) == white
+        }
+    }
+    return fine
+}
+
+fn packed() -> bool {
+    var src = List<u8>()
+    for a in 0..16 {
+        for b in 0..16 {
+            src.push(u8.wrap(a))
+            src.push(u8.wrap(b))
+        }
+    }
+    var out: List<u8> = [0; 256]
+    kernels.pack4(mut out, src)
+    var fine = true
+    for i in 0..256 {
+        fine = fine and i32(out[usize.wrap(i)]) == i / 16 + i % 16 * 16
+    }
+    var back: List<u8> = [0; 512]
+    kernels.unpack4(mut back, out, 512)
+    return fine and back == src
+}
+
+fn main() {
+    println("{samples()} {mixes()} {lengths(70)} {colors()} {packed()}")    // out: true true true true true
+
+    // Empty lists are nothing to do, and none of these touches memory that isn't there.
+    var none16 = List<i16>()
+    var none32 = List<f32>()
+    kernels.mix_i16(mut none16, [])
+    kernels.i16_to_f32(mut none32, [])
+    var speeds = List<f32>()
+    kernels.bounce_f32(mut none32, mut speeds, 1.0, 0.0, 1.0)
+    var ids: List<u32> = [9, 9]
+    kernels.overlap_ids(mut ids, Boxes.new(), Box3 { min_x: 0.0, min_y: 0.0, min_z: 0.0, max_x: 1.0, max_y: 1.0, max_z: 1.0 })
+    var y = List<u8>()
+    var uv = List<u8>()
+    let rows = Rows { at: 0, stride: 0 }
+    kernels.bgra_to_nv12(mut y, rows, mut uv, rows, [], rows, 0, 0, Colors.new(Matrix.Bt709, Range.Limited))
+    println("{none16.len()} {none32.len()} {ids} {kernels.sum_f32([])}")    // out: 0 0 [] 0.0
+
+    // A list that's used again keeps its memory, however many boxes were found.
+    var boxes = Boxes.new()
+    for k in 0..100 {
+        let x = f32.nearest(k)
+        boxes.push(Box3 { min_x: x, min_y: 0.0, min_z: 0.0, max_x: x + 1.0, max_y: 1.0, max_z: 1.0 })
+    }
+    kernels.overlap_ids(mut ids, boxes, Box3 { min_x: 10.5, min_y: 0.5, min_z: 0.5, max_x: 13.0, max_y: 2.0, max_z: 2.0 })
+    let room = ids.capacity()
+    println("{ids}")    // out: [10, 11, 12]
+    kernels.overlap_ids(mut ids, boxes, Box3 { min_x: -1.0, min_y: 0.5, min_z: 0.5, max_x: 100.0, max_y: 2.0, max_z: 2.0 })
+    println("{ids.len()} {ids.capacity() == room}")    // out: 100 true
+}
