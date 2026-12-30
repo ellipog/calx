@@ -1026,7 +1026,7 @@ impl Net {
 
     /// Who's at the other end of a local connection, one of `listen_local`, `connect_local` or
     /// `pair`, as the system knows it and not as the other program says. A client asks before it
-    /// trusts what answers: on Windows another user's program can take a pipe's name before the one
+    /// trusts what answers, since another user's program can take a listener's name before the one
     /// that's meant to have it. `BadAddress` for a connection that isn't local or isn't open, so ask
     /// at `Accepted` or `Connected`: a program that says something and ends is soon gone.
     @track_caller

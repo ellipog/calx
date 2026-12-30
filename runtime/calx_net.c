@@ -3208,9 +3208,9 @@ static cx_i32 local_peer_os(net_slot* s, cx_u32* process) {
     if (!user_of(GetCurrentProcess(), mine, sizeof mine)) return 0;
     PSID me = ((TOKEN_USER*)mine)->User.Sid;
     /* A pipe's number can be anyone's too, so it isn't enough by itself. Here only this user and the
-     * system could connect (pipe_security). A client asks who owns the pipe, which nobody but an
-     * administrator can set to another user. The process counts as well, since an owner can let others
-     * make instances of a pipe. */
+     * system could connect (pipe_security). A client asks who owns the pipe, which takes the right to
+     * restore files, as administrators have, to set to another user. The process counts as well, since
+     * an owner can let others make instances of a pipe. */
     if (!listener && !pipe_is_of(h, me)) return 0;
     HANDLE p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, id);
     if (!p) return 0;

@@ -80,7 +80,7 @@ fn main() {
 
     // One in a user namespace that has no number for any user: this one's and root are both 65534 there,
     // and so is the program itself. By the path, as the folder of the names has the user's number in it. Not
-    // every Linux lets a program make a namespace.
+    // every Linux lets a program make a namespace, and where it can't this isn't tested.
     if os() == "linux" and has_namespaces() {
         var inside = Command.new("unshare").args(["-U", current_exe(), "{dir}/s"]).spawn()!
         let (from_inside, seen) = asked(net)

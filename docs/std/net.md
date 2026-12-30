@@ -304,11 +304,11 @@ let docker = net.connect_local("/var/run/docker.sock")!
 
 ### Who is at the other end
 
-`local_peer` gives the process that opened the other end of a local connection, and whether it did so as this program's user, both from the system. On Windows another user's program can take a listener's name before the one that's meant to have it. So a client of a program that runs as the same user asks at `Connected`, before it sends anything it wouldn't tell everyone, and closes the connection if `is_same_user` is `false`. A server asks at `Accepted`, since once the other program has gone the answer is `BadAddress`.
+`local_peer` gives the process that opened the other end of a local connection, and whether it did so as this program's user, both from the system. Another user's program can take a listener's name before the one that's meant to have it, on every system. So a client of a program that runs as the same user asks at `Connected`, before it sends anything it wouldn't tell everyone, and closes the connection if `is_same_user` is `false`. A server asks at `Accepted`, since once the other program has gone the answer is `BadAddress`.
 
-- **`false` isn't always wrong.** Docker's socket is root's. It's also `false` whenever the system can't say for certain: on Windows for every socket at a path, for a client that's confined, for a pipe that doesn't let its clients see who owns it, and for one that an elevated program which isn't Calx made; and in a Linux container for a user the container has no number for.
+- **`false` isn't always wrong.** Docker's socket is root's. It's also `false` whenever the system can't say for certain: on Windows for every socket at a path, for a client that's confined, for a pipe that doesn't let its clients see who owns it, and for one that an elevated program made, if it isn't Calx or the client isn't elevated too; and in a Linux container for a user the container has no number for.
 - **The same user isn't the same rights.** The other program can be confined, or on Windows be elevated when this one isn't.
-- **Who opened it isn't always who answers.** On Linux a client is told who called `listen`, and as which user, also when that program then changed its user or handed the socket to another, as systemd does. On macOS `process` is the one that last used that end. Both ends of a `pair` name the program that made it.
+- **Who opened it isn't always who answers.** On Linux a client is told who called `listen`, and as which user, also when that program then changed its user or handed the socket to another, as systemd does. On macOS `process` is the one that last used that end. Both ends of a `pair` are the user's that made it, and on Linux name the program that did.
 - **`process` is for logs.** Once a process has ended, its number can be another's.
 
 ## UDP
