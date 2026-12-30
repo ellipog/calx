@@ -2725,12 +2725,13 @@ std::string_view entry_of(std::string_view c) {
     return c.substr(b, e + 6 - b);
 }
 
-// What clang said as it compiled the unit `c` with a profile, without what it said of the functions,
+// What clang said as it compiled the unit `c` with `profile`, without what it said of the functions,
 // which goes in `fit`. A function the profile has nothing of doesn't make it out of date: the linker
 // leaves what nothing calls out of the program that counts, so a new profile is without those too.
 // The program's `main` is always there.
-std::string read_fit(const std::string& said, std::string_view c, ProfileFit& fit) {
+std::string read_fit(const std::string& said, std::string_view c, const std::string& profile, ProfileFit& fit) {
     std::string_view entry = entry_of(c);
+    const std::string cant = "error: Error in reading profile " + profile + ": ";
     std::string rest;
     std::size_t at = 0;
     while (at < said.size()) {
@@ -2743,10 +2744,8 @@ std::string read_fit(const std::string& said, std::string_view c, ProfileFit& fi
             b += what.size();
             return l.substr(b, std::min(l.find(' ', b), l.size()) - b);
         };
-        if (std::size_t b = l.find("Error in reading profile "); b != std::string_view::npos) {
-            // The reason is after the profile's path, which can have a colon too.
-            b = l.rfind(": ");
-            fit.unreadable = std::string(l.substr(b + 2));
+        if (std::size_t b = l.find(cant); b != std::string_view::npos) {
+            fit.unreadable = std::string(l.substr(b + cant.size()));
         } else if (l.find("[-Wbackend-plugin]") != std::string_view::npos) {
             if (is_program_fn(name_after("(hash mismatch) "))) fit.changed++;
             else if (!entry.empty() && name_after("no profile data available for function ") == entry) fit.foreign = true;
@@ -3396,12 +3395,13 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
         }
         Vendored v{name, time, src, {}, {}};
         for (const std::string& f : flags) {
-            if (f != "-O0" && f != "-O3" && f != "-flto=thin" && f != "-DCX_DEBUG" && f != "-gline-tables-only") {
+            if (f != "-O0" && f != "-O3" && f != "-flto=thin" && f != "-DCX_DEBUG" && f != "-gline-tables-only" &&
+                !(pgo_use && (f == "-Wno-everything" || f == "-Wbackend-plugin"))) {
                 v.flags.push_back(f);
             }
         }
         v.flags.push_back("-O2");
-        if (pgo_use) v.flags.push_back("-w");  // as for packages' C below
+        if (pgo_use) v.flags.push_back("-w");  // in place of those two, as for packages' C below
         v.flags.insert(v.flags.end(), own.begin(), own.end());
         std::string text;
         for (const std::string& f : v.flags) text += f + " ";
@@ -3472,8 +3472,14 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
     // with '_', so clang keeps a name an asm label gives, as Calx's calls and `@export_c` functions
     // have, apart from the plain one the C has, and ThinLTO took the two for two functions, and
     // dropped the one it found no call to. A linker finds machine code's by their real names.
+    // Nothing is read of what clang says of these files and a profile, so they're compiled as they are
+    // without one, with `-w`. `-Wno-everything` would let through what clang takes for an error by
+    // default, such as a call of a function nothing declares.
+    auto for_profile = [&](const std::string& f) { return pgo_use && (f == "-Wno-everything" || f == "-Wbackend-plugin"); };
     std::vector<std::string> foreign_flags;
+    if (pgo_use) foreign_flags.push_back("-w");
     for (const std::string& f : flags) {
+        if (for_profile(f)) continue;
         if (apple(tc.target) && f.rfind("-flto=", 0) == 0) continue;
         if (f == "-std=gnu17" || f == "-fwrapv" || f == "-ffp-contract=off" || f == "-fno-math-errno" ||
             f == "-fsigned-char" || f.rfind("-DCX_", 0) == 0) {
@@ -3481,8 +3487,6 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
         }
         foreign_flags.push_back(f);
     }
-    // Nothing is read of what clang says of these files and the profile, so it says nothing.
-    if (pgo_use) foreign_flags.push_back("-w");
     std::vector<std::pair<const ForeignSource*, std::string>> foreign;  // each file and its object
     bool cxx = false;
     if (!linking.sources.empty()) {
@@ -4232,7 +4236,7 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
                 auto unit = std::find(objs.begin(), objs.end(), jobs[j].obj);
                 std::string_view c;
                 if (unit != objs.end()) c = c_sources[static_cast<std::size_t>(unit - objs.begin())];
-                others += read_fit(said, c, fit);
+                others += read_fit(said, c, pgo_env, fit);
                 if (unreadable.empty()) unreadable = fit.unreadable;
                 if (status != 0 || unit == objs.end()) continue;
                 fit.functions = count_functions(c);

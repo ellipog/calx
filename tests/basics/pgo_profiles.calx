@@ -113,6 +113,11 @@ fn main() {
     let with_c = build(package.copy(), ["--release"], profile)
     println("{with_c.status.success()} [{said(with_c, dir)}]")
     // out: true []
+    // What's an error without a profile is one with it.
+    write_text(join(package.copy(), "one.c"), "int one(int n) \{\n    return nobody(n);\n\}\n")!
+    let undeclared = build(package.copy(), ["--release"], profile)
+    println("{undeclared.status.success()} {undeclared.error_text().contains("undeclared function 'nobody'")}")
+    // out: false true
 
     // A function that calls itself last is one of the program's too.
     write_text(program, "{edited.replace("thrice(4)", "last(9) ?? 0")}@noinline\nfn last(n: i32) -> i32? \{\n    if n < 5 \{\n        return some(n)\n    \}\n    return last(n - 1)\n\}\n")!
