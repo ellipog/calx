@@ -1220,7 +1220,7 @@ struct DagJob {
     std::function<bool(int)> on_done;  // called with exit status; return false to mark failure
 };
 
-int run_parallel_dag(const std::vector<DagJob>& jobs) {
+int run_parallel_dag(const std::vector<DagJob>& jobs, const std::vector<std::string>& logs = {}) {
 #ifdef _WIN32
     using Proc = HANDLE;
 #else
@@ -1266,7 +1266,9 @@ int run_parallel_dag(const std::vector<DagJob>& jobs) {
             if (idx == SIZE_MAX) break;
             int slot = slots.take(running.empty());
             if (slot == -1) break;
-            auto h = start(jobs[idx].cmd);
+            Redirect redirect;
+            if (!logs.empty()) redirect.output = &logs[idx];
+            auto h = start(jobs[idx].cmd, redirect);
 #ifdef _WIN32
             if (!h) {
 #else
@@ -2667,6 +2669,93 @@ std::string checkout_of(const std::string& main_file) {
     return commit + "\t" + branch + "\t" + (changed ? "1" : "0");
 }
 
+namespace {
+
+// The file of clang's profile runtime a program made with `-fprofile-generate` links, if this
+// toolchain is without it, or "".
+std::string missing_profile_runtime(const Toolchain& tc, const std::vector<std::string>& flags) {
+    std::string log = (fs::path(tc.cache) / ("profile" + unique_stamp() + ".txt")).string();
+    std::vector<std::string> cmd = {tc.clang, "-###"};
+    for (const std::string& f : flags) {
+        if (f.rfind("-flto", 0) != 0) cmd.push_back(f);
+    }
+    cmd.insert(cmd.end(), {"-x", "c", "-", "-o", "unused"});
+    std::string said, missing;
+    if (run_to_file(cmd, log) == 0) read_file(log, said);
+    std::error_code ec;
+    fs::remove(log, ec);
+    // The linker's command, each argument in quotes, with a backslash before one in it.
+    for (std::size_t i = 0; i < said.size(); i++) {
+        if (said[i] != '"') continue;
+        std::string arg;
+        for (i++; i < said.size() && said[i] != '"'; i++) {
+            if (said[i] == '\\' && i + 1 < said.size()) i++;
+            arg += said[i];
+        }
+        if (arg.find("clang_rt.profile") != std::string::npos && arg[0] != '-' && !file_exists(arg)) missing = arg;
+    }
+    return missing;
+}
+
+// Whether a file starts as a profile does that `llvm-profdata merge` made, which is what clang takes.
+bool is_profile(const std::string& path) {
+    std::string data;
+    return read_file(path, data) && data.compare(0, 8, "\xfflprofi\x81") == 0;
+}
+
+// How a program's functions stand against the profile it's built with.
+struct ProfileFit {
+    std::size_t functions = 0;  // in its C
+    std::size_t changed = 0;    // that have other branches than when the profile was made
+    std::size_t missing = 0;    // that the profile has nothing of
+};
+
+// The runtime's functions, which each C file has its own copies of, aren't the program's.
+bool is_program_fn(std::string_view name) { return !name.empty() && name.substr(0, 3) != "cx_" && name != "main"; }
+
+// What clang said as it compiled a unit with a profile, without what it said of the functions, which
+// is counted in `fit`.
+std::string read_fit(const std::string& said, ProfileFit& fit) {
+    std::string rest;
+    std::size_t at = 0;
+    while (at < said.size()) {
+        std::size_t e = std::min(said.find('\n', at), said.size());
+        std::string_view l = std::string_view(said).substr(at, e - at);
+        at = e + 1;
+        auto name_after = [&](std::string_view what) -> std::string_view {
+            std::size_t b = l.find(what);
+            if (b == std::string_view::npos) return {};
+            b += what.size();
+            return l.substr(b, std::min(l.find(' ', b), l.size()) - b);
+        };
+        if (l.find("[-Wbackend-plugin]") != std::string_view::npos) {
+            if (is_program_fn(name_after("(hash mismatch) "))) fit.changed++;
+            else if (is_program_fn(name_after("no profile data available for function "))) fit.missing++;
+        } else if (l.find(" generated.") == std::string_view::npos || l.find("warning") == std::string_view::npos) {
+            rest += std::string(l) + "\n";
+        }
+    }
+    return rest;
+}
+
+// How many functions of the program's a C file defines: each starts at the edge, with its `{` last.
+std::size_t count_functions(std::string_view c) {
+    std::size_t n = 0, at = 0;
+    while (at < c.size()) {
+        std::size_t e = std::min(c.find('\n', at), c.size());
+        std::string_view l = c.substr(at, e - at);
+        at = e + 1;
+        if (l.size() < 4 || l.substr(l.size() - 3) != ") {" || !(std::isalpha(static_cast<unsigned char>(l[0])) || l[0] == '_')) continue;
+        while (l.substr(0, 14) == "__attribute__(") l = l.substr(std::min(l.find(")) ") + 3, l.size()));
+        std::size_t open = l.find('('), b = open;
+        while (b > 0 && (std::isalnum(static_cast<unsigned char>(l[b - 1])) || l[b - 1] == '_')) b--;
+        if (is_program_fn(l.substr(b, open - b))) n++;
+    }
+    return n;
+}
+
+}  // namespace
+
 BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c_sources_in, BuildMode mode, BuildKind kind,
                           bool verbose, const std::string& cpu, const ProgramInfo& info, const Linking& linking,
                           const std::vector<PrebuiltUnit>& prebuilt, const std::string& soname,
@@ -2820,16 +2909,23 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
     std::string pgo_env = env("CALX_PGO");
     bool pgo = !wasm && mode == BuildMode::release && !pgo_env.empty();
     std::string pgo_key = pgo ? pgo_cache_key(pgo_env) : std::string();
+    bool pgo_use = pgo && pgo_env != "generate";
     if (pgo) {
-        if (pgo_env == "generate") flags.push_back("-fprofile-generate");
-        else flags.push_back("-fprofile-use=" + pgo_env);
+        if (pgo_use) {
+            flags.push_back("-fprofile-use=" + pgo_env);
+            // What clang says of a function whose branches changed since the profile was made, or that
+            // it has nothing of, is read rather than shown (read_fit).
+            flags.erase(std::remove(flags.begin(), flags.end(), "-w"), flags.end());
+            flags.insert(flags.end(), {"-Wno-everything", "-Wbackend-plugin", "-mllvm", "-pgo-warn-missing-function"});
+        } else {
+            flags.push_back("-fprofile-generate");
+        }
         // A static function's counts are kept under its file's name and its own. The C files have a
         // name of their own in every build, so the build that uses a profile would find none of
         // those functions in it. Here each file is `calx.c` in a folder of its own, and the folder
         // doesn't count. Static functions of one name are copies of one helper, such as the sort of
         // a `List<String>`, and their counts add up.
-        flags.push_back("-mllvm");
-        flags.push_back("-static-func-full-module-prefix=false");
+        flags.insert(flags.end(), {"-mllvm", "-static-func-full-module-prefix=false"});
     }
     if (library) {
         flags.push_back("-DCX_LIBRARY");
@@ -3740,6 +3836,31 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
     const char* suffix = staticlib ? staticlib_suffix(tc.target) : (library || cdylib) ? library_suffix(tc.target) : exe_suffix(tc.target.os);
     r.exe = (fs::path(tc.cache) / "bin" / (exe_key + suffix)).string();
     bool cache_hit = file_exists(r.exe);
+    // How the program fits its profile is kept beside each object made with it, as a build that finds
+    // some of them made says the same as the one that made them.
+    auto say_fit = [&] {
+        if (!pgo_use) return;
+        ProfileFit all;
+        auto add = [&](const std::string& obj) {
+            std::string kept;
+            unsigned long long n = 0, changed = 0, missing = 0;
+            if (!read_file(obj + ".fit", kept) || std::sscanf(kept.c_str(), "%llu %llu %llu", &n, &changed, &missing) != 3) return;
+            touch(obj + ".fit");  // or the trim could take it before the program it's about
+            all.functions += n;
+            all.changed += changed;
+            all.missing += missing;
+        };
+        for (const std::string& obj : objs) add(obj);
+        for (const PrebuiltUnit& pu : prebuilt) add(pu.obj_path);
+        if (all.changed + all.missing == 0) return;
+        r.stale_profile = true;
+        auto some = [](std::size_t n, const char* one, const char* many) { return std::to_string(n) + (n == 1 ? one : many); };
+        std::string what;
+        if (all.changed) what = some(all.changed, " has", " have") + " changed since it was made";
+        if (all.missing) what += (what.empty() ? "" : " and ") + some(all.missing, " isn't", " aren't") + " in it";
+        std::fprintf(stderr, "calx: the profile %s is out of date: of the program's %s, %s; clang optimizes those without it\n",
+                     pgo_env.c_str(), some(all.functions, " function", " functions").c_str(), what.c_str());
+    };
 #ifdef _WIN32
     if (cache_hit && cdylib) cache_hit = file_exists(fs::path(r.exe).replace_extension(".lib").string());
 #endif
@@ -3749,12 +3870,26 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
         if (cdylib) touch(fs::path(r.exe).replace_extension(".lib").string());
 #endif
         if (detail) std::fprintf(stderr, "  [build] prep+hash: %.1f ms (exe hit)\n", ms_since(tb0));
+        say_fit();
         r.ok = true;
         r.reused = true;
         return r;
     }
     double prep_ms = ms_since(tb0);
     if (detail) std::fprintf(stderr, "  [build] prep+hash: %.1f ms (%zu c files)\n", prep_ms, c_sources.size());
+    if (pgo_use && !file_exists(pgo_env)) {
+        std::fprintf(stderr, "calx: can't read the profile %s, which CALX_PGO names\n", pgo_env.c_str());
+        return r;
+    }
+    if (pgo && !pgo_use) {
+        std::string missing = missing_profile_runtime(tc, flags);
+        if (!missing.empty()) {
+            std::fprintf(stderr, "calx: CALX_PGO=generate needs clang's profile runtime, which this toolchain is without: %s; "
+                                 "name a clang that has it in CALX_CC\n",
+                         missing.c_str());
+            return r;
+        }
+    }
     if (before_compile) before_compile(r);
 
     auto t0 = std::chrono::steady_clock::now();
@@ -3783,6 +3918,7 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
             std::string pch_temp;
             std::string pch_final;
             std::string rm_c_path;
+            std::string obj;
         };
         std::vector<CompileJob> jobs;
         std::vector<std::pair<std::string, std::string>> renames;
@@ -3798,7 +3934,7 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
             cmd.push_back(src_path);
             cmd.push_back("-o");
             cmd.push_back(temp);
-            jobs.push_back({std::move(cmd), weight, pch_group, false, -1, {}, {}, rm_c});
+            jobs.push_back({std::move(cmd), weight, pch_group, false, -1, {}, {}, rm_c, obj});
             renames.push_back({temp, obj});
         };
         bool runtime_too = false;
@@ -3920,7 +4056,7 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
             pch_cmd.push_back("-o");
             pch_cmd.push_back(temp_pch);
             constexpr std::size_t kPchWeight = ~std::size_t{0} - 1;
-            jobs.push_back({std::move(pch_cmd), kPchWeight, -1, true, id, temp_pch, pch_path, {}});
+            jobs.push_back({std::move(pch_cmd), kPchWeight, -1, true, id, temp_pch, pch_path, {}, {}});
             return {{"-include-pch", pch_path}, id};
         };
         PchPlan pch_main = plan_pch(0, flavor_counts[0], flags, flag_text);
@@ -4041,7 +4177,14 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
                            ? "Compiling " + std::to_string(foreign_count) + (foreign_count == 1 ? " C file" : " C files")
                            : "Compiling " + std::to_string(n) + (n == 1 ? " module" : " modules"));
             auto tc0 = std::chrono::steady_clock::now();
-            int status = run_parallel_dag(dag_jobs);
+            std::vector<std::string> logs;
+            if (pgo_use) {
+                logs.reserve(jobs.size());
+                for (const CompileJob& job : jobs) {
+                    logs.push_back((job.is_pch ? job.pch_temp : job.obj) + "." + c_stamp + ".log");
+                }
+            }
+            int status = run_parallel_dag(dag_jobs, logs);
             double clang_only_ms = ms_since(tc0);
             if (detail) {
                 std::fprintf(stderr, "  [build] write_c: %.1f ms (%zu files), clang_parallel: %.1f ms (%zu jobs)\n",
@@ -4049,8 +4192,30 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
             }
             std::error_code ec;
             remove_c();
+            for (std::size_t j = 0; j < logs.size(); j++) {
+                std::string said;
+                ProfileFit fit;
+                read_file(logs[j], said);
+                fs::remove(logs[j], ec);
+                if (jobs[j].is_pch && status == 0) continue;
+                // As many clangs say the same of a file that isn't a profile, once is enough.
+                std::string rest = read_fit(said, fit);
+                if (!rest.empty() && (status == 0 || is_profile(pgo_env))) std::fputs(rest.c_str(), stderr);
+                auto unit = std::find(objs.begin(), objs.end(), jobs[j].obj);
+                if (status != 0 || unit == objs.end()) continue;
+                fit.functions = count_functions(c_sources[static_cast<std::size_t>(unit - objs.begin())]);
+                write_file_atomic(jobs[j].obj + ".fit", std::to_string(fit.functions) + " " + std::to_string(fit.changed) + " " +
+                                                            std::to_string(fit.missing) + "\n");
+            }
             if (status != 0) {
                 for (auto& [temp, obj] : renames) fs::remove(long_path(temp), ec);
+            }
+            if (status != 0 && pgo_use && !is_profile(pgo_env)) {
+                std::fprintf(stderr, "calx: %s, which CALX_PGO names, isn't a profile clang can use; `llvm-profdata merge -o "
+                                     "app.profdata FILES` makes one of the .profraw files a program built with "
+                                     "CALX_PGO=generate leaves\n",
+                             pgo_env.c_str());
+                return false;
             }
             if (status != 0 && foreign_count > 0) {
                 std::fprintf(stderr, "calx: clang failed (status %d); what it said above is about the files a calx.toml lists "
@@ -4112,6 +4277,7 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
     if (!make_objects()) return r;
     if (link_prewarm.joinable()) link_prewarm.join();
     r.compile_ms = ms_since(t0);
+    say_fit();
 
     auto t1 = std::chrono::steady_clock::now();
     // Linked under a unique name, then renamed, so two builds of one program can't collide. On

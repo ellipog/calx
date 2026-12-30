@@ -187,6 +187,7 @@ struct BuildResult {
     std::vector<std::string> inputs;  // the runtime's files it read, whose text is in the keys
     std::vector<PrebuiltUnit> units;  // compiled units parallel to `c_sources` (for incremental cache)
     std::string checkout;  // `checkout_of` as the program has it, if it asks for `build_info`
+    bool stale_profile = false;  // it said the profile is out of date, which each build says again
 };
 
 // CLX-331: the C libraries a build links besides the runtime's, from the program's `@link`s and
