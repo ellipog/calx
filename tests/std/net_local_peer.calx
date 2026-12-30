@@ -1,5 +1,6 @@
 // std.net: who's at the other end of a local connection, from both ends, by a name and by a path, in
-// this program and in another; and a connection that isn't local, or isn't open.
+// this program and in another; one of another user's, and one in a user namespace, which can't tell; and a
+// connection that isn't local, or isn't open.
 import std.env.{args, os}
 import std.fs.{remove_dir, remove_file, temp_dir}
 import std.net.{Conn, Event, LocalPeer, Net, NetError}
@@ -60,32 +61,35 @@ fn main() {
     let mine = net.local_peer(server)!.process
     assert(net.local_peer(client)!.process == mine)
 
-    // A Unix socket at a path.
+    // A Unix socket at a path, of which Windows only gives the process.
     let dir = temp_dir()!
     net.listen_local("{dir}/s")!
     let (far, near) = ends(net, net.connect_local("{dir}/s")!)
-    println("{net.local_peer(far)!.is_same_user} {net.local_peer(near)!.is_same_user}")    // out: true true
+    for c in [far, near] {
+        let p = net.local_peer(c)!
+        println("{p.process == mine} {p.is_same_user != (os() == "windows")}")
+    }
+    // out: true true
+    // out: true true
 
     // Another program.
     var child = Command.new(current_exe()).arg(name.copy()).spawn()!
-    var events = List<Event>()
-    var said = String()
-    var peer: LocalPeer? = none
-    while said.is_empty() {
-        net.poll(5000, mut events)
-        assert(not events.is_empty())
-        for e in events {
-            if let Received(c) = e {
-                var bytes = List<u8>()
-                _ = net.read(c, mut bytes)
-                said = String.from_utf8(bytes)!
-                peer = some(net.local_peer(c)!)
-                net.close(c)
-            }
-        }
-    }
-    println("{said == "{mine} true"} {peer!.process == child.id()} {peer!.is_same_user} {mine != child.id()}")    // out: true true true true
+    let (said, peer) = asked(net)
+    println("{said == "{mine} true"} {peer.process == child.id()} {peer.is_same_user} {mine != child.id()}")    // out: true true true true
     _ = child.wait()
+
+    // One in a user namespace that has no number for any user: this one's and root are both 65534 there,
+    // and so is the program itself. By the path, as the folder of the names has the user's number in it. Not
+    // every Linux lets a program make a namespace.
+    if os() == "linux" and has_namespaces() {
+        var inside = Command.new("unshare").args(["-U", current_exe(), "{dir}/s"]).spawn()!
+        let (from_inside, seen) = asked(net)
+        println("{from_inside.ends_with("false")} {seen.is_same_user}")
+        _ = inside.wait()
+    } else {
+        println("true true")
+    }
+    // out: true true
 
     // One over TCP, and one that's gone.
     let port = net.listen("127.0.0.1", 0)!
@@ -109,6 +113,31 @@ fn main() {
     // out: true false
     remove_file("{dir}/s")!
     remove_dir(dir)!
+}
+
+fn has_namespaces() -> bool {
+    match Command.new("unshare").args(["-U", "true"]).output() {
+        ok(o) => return o.status.success(),
+        err(_) => return false,
+    }
+}
+
+/// What the other program says of this one, and what this one is told of it.
+fn asked(net: Net) -> (String, LocalPeer) {
+    var events = List<Event>()
+    loop {
+        net.poll(5000, mut events)
+        assert(not events.is_empty())
+        for e in events {
+            if let Received(c) = e {
+                var bytes = List<u8>()
+                _ = net.read(c, mut bytes)
+                let peer = net.local_peer(c)!
+                net.close(c)
+                return (String.from_utf8(bytes)!, peer)
+            }
+        }
+    }
 }
 
 /// Closes a connection from its other end, and gives it once that's known.

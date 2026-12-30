@@ -634,10 +634,14 @@ pub fn resolve(host: String) -> List<Ip> ! NetError {
 
 /// The program at the other end of a local connection.
 pub struct LocalPeer {
-    /// The number of the process that opened that end, or 0 if the system doesn't say. It can have
-    /// handed its end to another since, and once it has ended its number can be another's.
+    /// The number of the process that opened that end, or 0 if the system doesn't say. For a listener
+    /// on Linux that's the one that called `listen`, and on macOS it's the one that last used that
+    /// end. It can have handed its end to another since, and once it has ended its number can be
+    /// another's, so don't decide by it whom to trust.
     pub process: u32
-    /// Whether it runs as the same user as this program.
+    /// Whether that end was opened as the same user as this program. `false` also when the system
+    /// can't say for certain, as for a socket at a path on Windows. It says nothing of what the other
+    /// program may do: it can be confined, or have more rights than this one.
     pub is_same_user: bool
 }
 
@@ -1020,10 +1024,11 @@ impl Net {
         return address_from(out, 0, family)
     }
 
-    /// Who's at the other end of a local connection, one of `listen_local` or `connect_local`, as
-    /// the system knows it and not as the other program says. A client asks before it trusts what
-    /// answers: on Windows another user's program can take a pipe's name before the one that's meant
-    /// to have it. `BadAddress` for a connection that isn't local or isn't open.
+    /// Who's at the other end of a local connection, one of `listen_local`, `connect_local` or
+    /// `pair`, as the system knows it and not as the other program says. A client asks before it
+    /// trusts what answers: on Windows another user's program can take a pipe's name before the one
+    /// that's meant to have it. `BadAddress` for a connection that isn't local or isn't open, so ask
+    /// at `Accepted` or `Connected`: a program that says something and ends is soon gone.
     @track_caller
     pub fn local_peer(self, conn: Conn) -> LocalPeer ! NetError {
         let id = self.id_of(conn)
