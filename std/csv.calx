@@ -101,6 +101,55 @@ pub fn parse_records(text: String, delimiter: rune = ',') -> List<LinkedMap<Stri
     return out
 }
 
+/// Decoded CSV fields in order. A value is borrowed for one call. Use value.copy() to keep it.
+pub interface Visitor {
+    /// One decoded field, with the first column of each row numbered zero.
+    fn field(mut self, column: usize, value: String)
+
+    /// A complete row, including an empty line (width zero). The line after consuming the row
+    /// starts at one and advances for every CR, LF or CRLF, including those inside quotes.
+    fn end_row(mut self, width: usize, line: usize)
+}
+
+/// Visits the rows parse would give, borrowing fields directly from the input. Doubled quotes
+/// and text after a closing quote may use one scratch string shared by the whole visit.
+@track_caller
+pub fn visit<V: Visitor>(text: String, visitor: mut V, delimiter: rune = ',') {
+    let d = delimiter_byte(delimiter)
+    let n = text.len()
+    var at: usize = 0
+    var line: usize = 1
+    var scratch = String()
+    while at < n {
+        var width: usize = 0
+        let first = text.byte_at(at)
+        if first != b'\r' and first != b'\n' {
+            loop {
+                let (start, end, next) = field_parts(text, at, d, mut scratch, mut line)
+                at = next
+                if scratch.is_empty() {
+                    visitor.field(width, text[start..end])
+                } else {
+                    scratch.push_str(text[start..end])
+                    visitor.field(width, scratch)
+                    scratch.clear()
+                }
+                width += 1
+                if at == n or text.byte_at(at) != d {
+                    break
+                }
+                // A delimiter always starts a field, even when it ends the input.
+                at += 1
+            }
+        }
+        if at < n {
+            at = after_break(text, at)
+            line += 1
+        }
+        visitor.end_row(width, line)
+    }
+}
+
 /// CSV text read a row at a time into one list of fields, whose strings are reused from row to
 /// row, so reading allocates almost nothing once the first rows are in: the way to go through a
 /// large file, as `for row in csv.reader(f)` does in Python. The rows are `parse`'s:
@@ -340,10 +389,60 @@ impl<R: io.Reader> StreamReader<R> {
     }
 }
 
+// Returns the last contiguous part of a decoded field and the offset of its separator.
+// Earlier parts, if any, are appended to prefix. A zero line disables line counting.
+fn field_parts(text: String, at: usize, d: u8, prefix: mut String, line: mut usize) -> (usize, usize, usize) {
+    let n = text.len()
+    if at == n {
+        return (n, n, n)
+    }
+    if text.byte_at(at) != b'"' {
+        let end = field_end(text, at, d)
+        return (at, end, end)
+    }
+
+    var start = at + 1
+    var i = start
+    loop {
+        let q = if line == 0 {
+            unsafe { cx_bytes_find3(text.as_ptr(), n, i, b'"', b'"', b'"') }
+        } else {
+            unsafe { cx_bytes_find3(text.as_ptr(), n, i, b'"', b'\r', b'\n') }
+        }
+        if q == n {
+            // An unclosed quote takes the rest of the text.
+            return (start, n, n)
+        }
+        if text.byte_at(q) != b'"' {
+            line += 1
+            i = after_break(text, q)
+            continue
+        }
+        if q + 1 == n {
+            return (start, q, n)
+        }
+        let c = text.byte_at(q + 1)
+        if c == d or c == b'\r' or c == b'\n' {
+            return (start, q, q + 1)
+        }
+        if c != b'"' {
+            // Extra text following a closing quote belongs to the same field.
+            prefix.push_str(text[start..q])
+            let end = field_end(text, q + 1, d)
+            return (q + 1, end, end)
+        }
+        // Retain the first of a doubled quote with the bytes before it.
+        prefix.push_str(text[start..q + 1])
+        start = q + 2
+        i = start
+    }
+}
+
 // Reads the row that starts at `at`, before the end of the text, into `row`, reusing the strings
 // it holds, and gives where the next row starts.
 fn read_row(text: String, at: usize, d: u8, row: mut List<String>) -> usize {
     let n = text.len()
+    var line = 0usize
     var used: usize = 0
     var i = at
     if text.byte_at(i) == b'\r' or text.byte_at(i) == b'\n' {
@@ -358,36 +457,9 @@ fn read_row(text: String, at: usize, d: u8, row: mut List<String>) -> usize {
         } else {
             row.push(String())
         }
+        let (start, stop, end) = field_parts(text, i, d, mut row[used], mut line)
+        row[used].push_str(text[start..stop])
         used += 1
-        if i == n {
-            break
-        }
-        var end = i
-        if text.byte_at(i) == b'"' {
-            var start = i + 1
-            loop {
-                let q = unsafe { cx_bytes_find3(text.as_ptr(), n, start, b'"', b'"', b'"') }
-                if q < n and q + 1 < n and text.byte_at(q + 1) == b'"' {
-                    // Copy the first of a doubled quote with the text before it.
-                    row[used - 1].push_str(text[start..q + 1])
-                    start = q + 2
-                    continue
-                }
-                // A missing closing quote takes the rest of the text.
-                row[used - 1].push_str(text[start..q])
-                end = if q == n { n } else { q + 1 }
-                break
-            }
-        }
-        // An unquoted field, or text after a closing quote. Often the separator is right here.
-        if end < n {
-            let c = text.byte_at(end)
-            if c != d and c != b'\r' and c != b'\n' {
-                let start = end
-                end = field_end(text, start, d)
-                row[used - 1].push_str(text[start..end])
-            }
-        }
         if end == n {
             i = n
             break

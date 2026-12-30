@@ -36,6 +36,7 @@ fn main() {
 | --- | --- |
 | `parse(text, delimiter = ',') -> List<List<String>>` | The rows, each a list of its fields. Python's `list(csv.reader(f))`, or `csv.reader(f, delimiter=...)` |
 | `parse_records(text, delimiter = ',') -> List<LinkedMap<String, String>>` | The rows after the first, each a map from the first row's names to its fields, in the header's order. Python's `list(csv.DictReader(f))` |
+| `visit(text, mut visitor, delimiter = ',')` | Calls `Visitor.field` for each borrowed field and `Visitor.end_row` for each row |
 | `Reader.new(text, delimiter = ',')` | A reader that goes a row at a time, below |
 | `reader.read(mut row) -> bool` | Reads the next row into `row`, replacing what it held, and gives `true`. At the end it empties `row` and gives `false` |
 | `StreamReader.new(source, delimiter = ',', chunk_size = 262144)` | A streaming reader over any `std.io.Reader` (such as a `std.fs.File`) using a fixed buffer so large files take constant memory |
@@ -125,6 +126,43 @@ fn main() {
 ```
 
 `Reader.new` takes the text and owns it, so pass the `String` that `read_text` gave rather than a copy.
+
+## Visiting fields
+
+`visit` borrows the input and calls `field` with each zero-based column number and its decoded text.
+Read or parse the value during the call. To keep it, take `value.copy()`. Contiguous fields use
+views into the original text. Doubled quotes and text after a closing quote can share one reusable
+buffer for the visit.
+
+`end_row` gets the field count, zero for an empty line, and the physical line reached after reading
+the row. The line starts at one and advances once per CR, LF or CRLF, even inside quotes.
+
+```calx
+import std.csv.{Visitor, visit}
+
+struct Size {
+    bytes: usize = 0
+}
+
+impl Visitor for Size {
+    fn field(mut self, column: usize, value: String) {
+        self.bytes += value.len()
+    }
+
+    fn end_row(mut self, width: usize, line: usize) {
+        println("{width} fields, {self.bytes} bytes")
+        self.bytes = 0
+    }
+}
+
+fn main() {
+    var size = Size {}
+    visit("id;name\n1;\"a;\"\"b\"\n\n", mut size, ';')
+    // out: 2 fields, 6 bytes
+    // out: 2 fields, 5 bytes
+    // out: 0 fields, 0 bytes
+}
+```
 
 ## Writing
 
