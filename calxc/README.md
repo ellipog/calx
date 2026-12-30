@@ -59,6 +59,8 @@ Source (.calx)
 
 The verifier builds the input separately with each compiler and compares standard output byte for byte and the exit status. Two source rejections count as agreement. A missing tool or file, a failed link, and a program that exits with status 1 are distinct from source rejections. Use `--release` for release builds of both programs. Use `CALX_LEGACY` to select the reference compiler. Each program runs in the caller's working directory with the same executable path. Use test programs that are safe to run twice.
 
+A self-built Windows compiler needs the Calx runtime for verification. If it cannot find the DLL, it builds one using the runtime sources and Clang. A standalone native build can still run without the DLL.
+
 The shared runtime uses ordinary threads. `std.schedule` needs instrumentation from the C++ compiler. Build scheduled tests with `calx`.
 
 ## Sealed builds

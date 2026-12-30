@@ -3,9 +3,9 @@
 
 import std.c.{CLibrary}
 import std.env.{arch, args, os, started_as, variable}
-import std.fs.{is_dir, is_file, make_dir, make_dir_all, read, read_text, remove_dir, remove_dir_all, remove_file, temp_dir, write}
+import std.fs.{is_dir, is_file, make_dir_all, read, read_text, remove_dir_all, remove_file, temp_dir, write}
 import std.path
-import std.process.{Command, exit, which}
+import std.process.{Command, exit}
 import std.time.{Instant}
 import ast.{Diag}
 import token.{TokKind, Token, lex, tok_text}
@@ -35,6 +35,12 @@ extern "C" {
     fn cx_clock_ns() -> u64
     fn cx_clock_unix_ms() -> i64
     fn cx_signal_handle(kinds: u32)
+    fn calx_init()
+    fn cx_thread_sleep(ns: u64)
+    fn cx_fs_error_code() -> i32
+    fn cx_fs_temp_dir() -> i32
+    fn cx_fs_remove_file(path: *const u8, len: usize) -> i32
+    fn cx_fs_remove_dir(path: *const u8, len: usize) -> i32
     fn cx_fs_current_dir() -> i32
     fn cx_fs_stat(path: *const u8, len: usize) -> i32
     fn cx_fs_stat_kind() -> u32
@@ -48,6 +54,10 @@ extern "C" {
     fn cx_fs_result_copy(to: *u8)
     fn cx_proc_spawn(spec: *const u8, spec_n: usize, input: *const u8, input_n: usize, group: i64) -> i64
     fn cx_proc_wait(h: i64)
+    fn cx_proc_state(h: i64) -> u32
+    fn cx_proc_which(name: *const u8, n: usize) -> i32
+    fn cx_proc_result_len() -> usize
+    fn cx_proc_result_copy(to: *u8)
     fn cx_proc_code(h: i64) -> i32
     fn cx_proc_available(h: i64, stream: u32) -> usize
     fn cx_proc_take(h: i64, stream: u32, to: *u8, n: usize)
@@ -3391,7 +3401,10 @@ fn verify_file(f: String, legacy: String, dir: String, opt_level: i32, is_releas
     let ext = if match host_t { Windows => true, Linux => false } { ".exe" } else { "" }
     let stem = path.file_stem(f.copy()) ?? String("program")
     let name = if stem == "." or stem == ".." or stem.contains(":") { String("program") } else { stem }
-    let exe = path.join(dir, "{name}{ext}")
+    // The bootstrap path.join uses '/' even on Windows. The native startup code
+    // obtains its path from the OS, while the reference program sees argv[0].
+    let joined = path.join(dir, "{name}{ext}")
+    let exe = if os() == "windows" { joined.replace("/", "\\") } else { joined }
     let other = "{exe}.legacy{ext}"
     let mode = build_extra_mode(is_release, false, false, false, false, false, false, false, f.copy(), String(), [], [])
     let st = compile_file_ex(f.copy(), exe.copy(), host_t, host_ct, opt_level, false, true, false, default_check_opts(),
@@ -3399,25 +3412,27 @@ fn verify_file(f: String, legacy: String, dir: String, opt_level: i32, is_releas
 
     // Only a build can tell us that the compiler rejected the input. A program can exit 1 too.
     let lt0 = unsafe { Instant.now() }
-    var cmd = Command.new(legacy.copy()).arg("build").arg("--json")
-    if is_release { cmd = cmd.arg("--release") }
-    let build = match cmd.arg(f.copy()).arg("-o").arg(other.copy()).output() {
-        ok(o) => o,
-        err(e) => {
-            eprintln("FAIL {f}: cannot start legacy compiler `{legacy}`: {e}")
-            return false
-        },
-    }
+    var argv: List<String> = ["build", "--json"]
+    if is_release { argv.push("--release") }
+    argv.push(f.copy())
+    argv.push("-o")
+    argv.push(other.copy())
+    let build = spawn_bytes(legacy.copy(), argv, String(), [], [], [], true)
     let leg_ms = unsafe { Instant.now() }.secs_since(lt0) * 1000.0
-    if not build.status.success() {
+    if not build.started {
+        eprintln("FAIL {f}: cannot start legacy compiler '{legacy}'")
+        return false
+    }
+    if not build.exited or build.code != 0 {
+        let diagnostics = decode_lossy_utf8_bytes(build.out)
         // A missing file, failed linker or broken compiler is not a pair of source diagnostics.
-        if st.diagnosed and (build.status.code ?? -1) == 1 and build.text().contains("\"severity\":\"error\"") {
+        if st.diagnosed and build.exited and build.code == 1 and diagnostics.contains("\"severity\":\"error\"") {
             println("PASS {f} (both rejected with compile error) | calxc {st.total_ms:.1}ms vs legacy {leg_ms:.1}ms")
             return true
         }
-        eprintln("FAIL {f}: legacy build {build.status}")
-        eprint(build.text())
-        eprint(build.error_text())
+        eprintln("FAIL {f}: legacy build failed")
+        eprint(diagnostics)
+        eprint(decode_lossy_utf8_bytes(build.errs))
         return false
     }
     if not st.ok {
@@ -3426,74 +3441,103 @@ fn verify_file(f: String, legacy: String, dir: String, opt_level: i32, is_releas
     }
 
     // Use the same argv[0], working directory and script environment for both programs.
-    let run = Command.new(exe.copy()).env("CALX", legacy).env("CALX_SCRIPT", make_abs_norm_path(f.copy()))
-    let nat = match run.output() {
-        ok(o) => o,
-        err(e) => {
-            eprintln("FAIL {f}: running native exe failed: {e}")
-            return false
-        },
-    }
-    if not c_rename_file(other, exe) {
-        eprintln("FAIL {f}: cannot put the legacy program in place")
+    let script = make_abs_norm_path(f.copy())
+    let nat = spawn_bytes(exe.copy(), [], String(), ["CALX", "CALX_SCRIPT"], [legacy.copy(), script.copy()], [], true)
+    if not nat.started {
+        eprintln("FAIL {f}: running native exe failed")
         return false
     }
-    let leg = match run.output() {
-        ok(o) => o,
-        err(e) => {
-            eprintln("FAIL {f}: running legacy exe failed: {e}")
+    // Windows can briefly retain the image after the child exits. Retry just access
+    // denied and sharing violations, using the same private paths on each attempt.
+    var retries = 0
+    while unsafe { cx_fs_rename(other.as_ptr(), other.len(), exe.as_ptr(), exe.len(), 0u32) } == 0 {
+        let code = unsafe { cx_fs_error_code() }
+        if os() != "windows" or (code != 5 and code != 32) or retries >= 10 {
+            eprintln("FAIL {f}: cannot put the legacy program in place (OS error {code})")
             return false
-        },
+        }
+        retries += 1
+        unsafe { cx_thread_sleep(10000000u64) }
+    }
+    let leg = spawn_bytes(exe, [], String(), ["CALX", "CALX_SCRIPT"], [legacy.copy(), script], [], true)
+    if not leg.started {
+        eprintln("FAIL {f}: running legacy exe failed")
+        return false
     }
     // Decoding before comparison merges different invalid UTF-8 bytes.
-    if nat.status.code != none and nat.status.code == leg.status.code and nat.stdout == leg.stdout {
+    if nat.exited and leg.exited and nat.code == leg.code and nat.out == leg.out {
         println("PASS {f} | parity=EXACT | calxc build: {st.total_ms:.2} ms ({st.out_bytes} B) | legacy build: {leg_ms:.1} ms")
         return true
     }
     eprintln("FAIL {f}: output/exit mismatch!")
-    eprintln("  native {nat.status}, legacy {leg.status}")
-    eprintln("  native stdout: `{nat.stdout}`")
-    eprintln("  legacy stdout: `{leg.stdout}`")
-    eprint(nat.error_text())
-    eprint(leg.error_text())
+    eprintln("  native exited={nat.exited} code={nat.code} stdout={nat.out}")
+    eprintln("  legacy exited={leg.exited} code={leg.code} stdout={leg.out}")
+    eprint(decode_lossy_utf8_bytes(nat.errs))
+    eprint(decode_lossy_utf8_bytes(leg.errs))
     return false
 }
 
+// The native compiler can build a standalone Windows program without calx_rt.dll.
+// Verification needs the runtime for separate output pipes and a private directory.
+fn load_verify_runtime() ! String {
+    if os() != "windows" or unsafe { cx_fs_current_dir() } != 0 { return }
+    var dll = resolve_calx_rt_dll_abs()
+    if dll.is_empty() {
+        let (dir, files) = runtime_source()
+        if dir.is_empty() { fail String(NO_SOURCE) }
+        dll = try windows_runtime(find_clang_for_c(TargetOs.Windows), dir, files, false)
+    }
+    // Keep the library loaded while the compiler uses its exported functions.
+    _ = try unsafe { CLibrary.open(dll) }
+}
+
 fn cmd_verify(files: List<String>, opt_level: i32, is_release: bool) -> i32 {
-    let compiler = find_legacy_calx()
-    let legacy = which(compiler.copy()) ?? compiler
-    let tmp = match temp_dir() {
-        ok(d) => d,
-        err(e) => {
-            eprintln("calxc: temp_dir failed: {e}")
-            return 1
-        },
+    if let err(e) = load_verify_runtime() {
+        eprintln("calxc verify: {e}")
+        return 1
+    }
+    var legacy = find_legacy_calx()
+    if unsafe { cx_proc_which(legacy.as_ptr(), legacy.len()) } != 0 {
+        let n = unsafe { cx_proc_result_len() }
+        var buf: List<u8> = [0u8; n]
+        unsafe { cx_proc_result_copy(buf.as_mut_ptr()) }
+        if let resolved = String.from_utf8(buf) {
+            if not resolved.is_empty() { legacy = resolved }
+        }
     }
     var passed: i32 = 0
     var failed: i32 = 0
     for f in files {
-        let dir = path.join(tmp.copy(), "calxc_v_{unique_nonce_str(f.copy())}")
-        match make_dir(dir.copy()) {
-            ok => {},
-            err(e) => {
-                eprintln("FAIL {f}: cannot create temporary directory: {e}")
-                failed += 1
-                continue
-            },
+        // The bootstrap temp_dir() can name the shared system folder. Ask the runtime
+        // for a new private directory, and only remove its direct children.
+        if unsafe { cx_fs_temp_dir() } == 0 {
+            eprintln("FAIL {f}: cannot create a private directory for verify (requires the Calx runtime)")
+            failed += 1
+            continue
+        }
+        let dir = rt_fs_result_str()
+        if dir.is_empty() {
+            eprintln("FAIL {f}: missing temporary directory")
+            failed += 1
+            continue
         }
         if verify_file(f.copy(), legacy.copy(), dir.copy(), opt_level, is_release) {
             passed += 1
         } else {
             failed += 1
         }
-        match remove_dir_all(dir) {
-            ok => {},
-            err(e) => eprintln("calxc: cleaning up after {f}: {e}"),
+        if unsafe { cx_fs_list(dir.as_ptr(), dir.len()) } != 0 {
+            // The runtime listing is NUL separated and preserves Unicode names on Windows.
+            let names = rt_fs_result_str()
+            for name in names.split("\0") {
+                if name.is_empty() { continue }
+                let file = path.join(dir.copy(), name.copy())
+                _ = unsafe { cx_fs_remove_file(file.as_ptr(), file.len()) }
+            }
         }
-    }
-    match remove_dir(tmp) {
-        ok => {},
-        err(e) => eprintln("calxc: removing the temporary folder: {e}"),
+        if unsafe { cx_fs_remove_dir(dir.as_ptr(), dir.len()) } == 0 {
+            eprintln("calxc: could not remove temporary directory '{dir}'")
+        }
     }
     println("verify summary: {passed} passed, {failed} failed")
     return if failed == 0 { 0 } else { 1 }
@@ -3946,6 +3990,14 @@ fn spec_push_text(out: mut List<u8>, s: String) {
     }
 }
 
+struct ChildOutput {
+    pub started: bool = false
+    pub exited: bool = false
+    pub code: i32 = -1
+    pub out: List<u8> = []
+    pub errs: List<u8> = []
+}
+
 fn rt_spawn_and_wait(
     prog: String,
     argv: List<String>,
@@ -3955,6 +4007,21 @@ fn rt_spawn_and_wait(
     env_rem: List<String>,
     capture: bool,
 ) -> (bool, i32, String, String) {
+    let r = spawn_bytes(prog, argv, dir, env_set_k, env_set_v, env_rem, capture)
+    return (r.started, r.code, decode_lossy_utf8_bytes(r.out), decode_lossy_utf8_bytes(r.errs))
+}
+
+// The bootstrap Command shim combines the two streams. Verification needs the original
+// stdout bytes separately from stderr and an exit code only for a normal termination.
+fn spawn_bytes(
+    prog: String,
+    argv: List<String>,
+    dir: String,
+    env_set_k: List<String>,
+    env_set_v: List<String>,
+    env_rem: List<String>,
+    capture: bool,
+) -> ChildOutput {
     var spec: List<u8> = []
     spec.push(if capture { 2u8 } else { 0u8 })   // stdin: Null if capture else Inherit
     spec.push(if capture { 1u8 } else { 0u8 })   // stdout: Pipe if capture else Inherit
@@ -3994,30 +4061,31 @@ fn rt_spawn_and_wait(
     spec_push_u32(mut spec, 0u32)                // passes len = 0
 
     let empty_in: List<u8> = [0u8]
+    // A self-built compiler can load the runtime on demand. Its Windows process clock
+    // needs initialization before the first spawn. A running runtime ignores this call.
+    if os() == "windows" { unsafe { calx_init() } }
     let h = unsafe { cx_proc_spawn(spec.as_ptr(), spec.len(), empty_in.as_ptr(), 0usize, 0i64) }
-    if h == 0 {
-        return (false, -1, String(), String())
-    }
+    if h == 0 { return ChildOutput {} }
     unsafe { cx_proc_wait(h) }
+    let state = unsafe { cx_proc_state(h) }
     let code = unsafe { cx_proc_code(h) }
-    var out_s = String()
-    var err_s = String()
+    var b1: List<u8> = []
+    var b2: List<u8> = []
     if capture {
         let n1 = unsafe { cx_proc_available(h, 1u32) }
         if n1 > 0 {
-            var b1: List<u8> = [0u8; n1]
+            b1 = [0u8; n1]
             unsafe { cx_proc_take(h, 1u32, b1.as_mut_ptr(), n1) }
-            out_s = decode_lossy_utf8_bytes(b1)
         }
         let n2 = unsafe { cx_proc_available(h, 2u32) }
         if n2 > 0 {
-            var b2: List<u8> = [0u8; n2]
+            b2 = [0u8; n2]
             unsafe { cx_proc_take(h, 2u32, b2.as_mut_ptr(), n2) }
-            err_s = decode_lossy_utf8_bytes(b2)
         }
     }
     unsafe { cx_proc_free(h) }
-    return (true, code, out_s, err_s)
+    // As in std.process, a termination by signal has no exit code.
+    return ChildOutput { started: true, exited: state & 16 != 0, code: code, out: b1, errs: b2 }
 }
 
 fn decode_lossy_utf8_bytes(raw: List<u8>) -> String {

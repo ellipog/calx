@@ -27,6 +27,8 @@ fn main() {
     let calxc = Command.new(variable("CALXC") ?? String("calxc")).dir(parent_dir(script()!)!)
     let missing = calxc.copy().args(["verify", "missing.calx"]).env("CALX_LEGACY", variable("CALX")!).output()!
     println("{missing.status.code ?? -1} {missing.text().contains("0 passed, 1 failed")}")    // out: 1 true
+    let paths = calxc.copy().args(["verify", "paths.calx"]).env("CALX_LEGACY", variable("CALX")!).output()!
+    println("{paths.status.success()} {paths.text().contains("1 passed, 0 failed")}")    // out: true true
     let binary = calxc.copy().args(["verify", "byte.calx"])
     let exact = binary.copy().env("CALX_LEGACY", variable("CALX")!).output()!
     println("{exact.status.success()}")    // out: true
@@ -59,6 +61,14 @@ import std.process.{exit}
 
 fn main() {
     exit(1)
+}
+
+// file: paths.calx
+import std.env.{script, started_as, variable}
+fn main() {
+    println(started_as())
+    println(script()!)
+    println(variable("CALX")!)
 }
 
 // file: byte.calx
