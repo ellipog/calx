@@ -102,6 +102,7 @@ HRESULT WINAPI DeriveAppContainerSidFromAppContainerName(PCWSTR name, PSID* sid)
 #elif defined(CX_IOS) && !defined(TCPS_LISTEN)
 #define TCPS_LISTEN 1
 #endif
+#include "calx_probe.h"
 
 int cx_in_parallel(void);
 CX_COLD void cx_panic_text(const char* at, const char* message);
@@ -341,7 +342,7 @@ static net* net_enter(cx_u64 h) {
     net* n = (net*)(uintptr_t)h;
     if (__atomic_load_n(&n->freed, __ATOMIC_ACQUIRE)) cx_panic_text("std.net", "the `Net` was freed");
     int idle = 0;
-    if (!__atomic_compare_exchange_n(&n->busy, &idle, 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+    if (!CX_PROBED(LOCKS, __atomic_compare_exchange_n(&n->busy, &idle, 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))) {
         cx_panic_text("std.net", "two threads used one `Net` at once: a `Net` is one thread's at a time, so each "
                                  "thread that polls needs its own, and other threads wake it with a `Waker`");
     }
@@ -531,7 +532,7 @@ static void file_done(net_slot* s) {
 /* Frees a connection's TLS and a listener's ALPN protocols. A certificate is kept until the
  * program ends. */
 static void tls_drop(net_slot* s) {
-    if (s->tls) s->tls_ops->free(s->tls);
+    if (s->tls) (s->tls_ops->free)(s->tls);
     s->tls = NULL;
     buf_free(&s->clear);
     free(s->alpn);
@@ -1050,7 +1051,7 @@ static void post_file(net* n, net_slot* s) {
     op_reset(&s->sop, s, OP_FILE);
     s->sop.ov.Offset = (DWORD)s->file_at;
     s->sop.ov.OffsetHigh = (DWORD)(s->file_at >> 32);
-    if (!transmit_file(s->s, s->file, want, 0, &s->sop.ov, NULL, 0) && WSAGetLastError() != WSA_IO_PENDING) {
+    if (!CX_PROBED(SYSTEM, transmit_file(s->s, s->file, want, 0, &s->sop.ov, NULL, 0)) && WSAGetLastError() != WSA_IO_PENDING) {
         lost(n, s);
         return;
     }
@@ -1139,7 +1140,7 @@ static void post_accept(net* n, net_slot* l) {
     op_reset(&l->cop, l, OP_ACCEPT);
     DWORD got;
     int size = sizeof(SOCKADDR_STORAGE) + 16;
-    if (!accept_ex(l->s, l->accept_s, l->abuf, 0, size, size, &got, &l->cop.ov) && WSAGetLastError() != ERROR_IO_PENDING) {
+    if (!CX_PROBED(SYSTEM, accept_ex(l->s, l->accept_s, l->abuf, 0, size, size, &got, &l->cop.ov)) && WSAGetLastError() != ERROR_IO_PENDING) {
         closesocket(l->accept_s);
         l->accept_s = INVALID_SOCKET;
         return;
@@ -1492,7 +1493,7 @@ static cx_u32 net_connect(net* n, const cx_u8* host, cx_usize len, cx_u16 port) 
     c->s = s;
     c->state = CONN_CONNECTING;
     op_reset(&c->cop, c, OP_CONNECT);
-    if (!connect_ex(s, a->ai_addr, (int)a->ai_addrlen, NULL, 0, NULL, &c->cop.ov) && WSAGetLastError() != ERROR_IO_PENDING) {
+    if (!CX_PROBED(SYSTEM, connect_ex(s, a->ai_addr, (int)a->ai_addrlen, NULL, 0, NULL, &c->cop.ov)) && WSAGetLastError() != ERROR_IO_PENDING) {
         freeaddrinfo(a);
         lost(n, c);
         return slot_id(c);
@@ -2543,7 +2544,7 @@ static void send_now(net* n, net_slot* s) {
 
 static void tls_begin(net_slot* s, void* cert, const cx_u8* alpn, size_t alpn_len) {
     s->tls_ops = *(const cx_tls_ops_t* const*)cert;
-    s->tls = s->tls_ops->open(cert, alpn, alpn_len);
+    s->tls = (s->tls_ops->open)(cert, alpn, alpn_len);
     if (!s->tls) net_out_of_memory();
 }
 
@@ -2569,7 +2570,7 @@ static void tls_wait_start(net* n, net_slot* s, cx_i64 linger_ms) {
 
 static void tls_wait_over(net* n, net_slot* s) {
     linger_stop(n, s);
-    s->tls_ops->close(s->tls, &s->out);
+    (s->tls_ops->close)(s->tls, &s->out);
     close_slot(n, s, 0);
 }
 
@@ -2591,7 +2592,7 @@ static void tls_arrived(net* n, net_slot* s, const cx_u8* p, size_t len) {
     if (!was_ready && ready) tls_seal_clear(s);
     if (s->tls_wait && (ready || r != CX_TLS_GO)) {
         linger_stop(n, s);
-        s->tls_ops->close(s->tls, &s->out);
+        (s->tls_ops->close)(s->tls, &s->out);
         close_slot(n, s, ready ? s->linger_ms : TLS_LINGER_MS);
         return;
     }
@@ -2609,7 +2610,7 @@ static void tls_arrived(net* n, net_slot* s, const cx_u8* p, size_t len) {
         if (buf_live(&s->out) != wire) send_now(n, s);
         return;
     }
-    s->tls_ops->close(s->tls, &s->out);
+    (s->tls_ops->close)(s->tls, &s->out);
     close_slot(n, s, TLS_LINGER_MS);
 }
 
@@ -2622,7 +2623,7 @@ static void send_dirty(net* n) {
         if (s->kind != SLOT_CONN) continue;
         if (s->tls) tls_seal_clear(s);
         if (s->tls_end && s->state == CONN_OPEN) {
-            s->tls_ops->close(s->tls, &s->out);
+            (s->tls_ops->close)(s->tls, &s->out);
             close_slot(n, s, TLS_LINGER_MS);
             continue;
         }
@@ -3098,7 +3099,7 @@ static void close_conn(net* n, cx_u32 id, cx_i64 linger_ms) {
             return;
         }
         tls_seal_clear(s);
-        s->tls_ops->close(s->tls, &s->out);
+        (s->tls_ops->close)(s->tls, &s->out);
     }
     close_slot(n, s, linger_ms);
 }

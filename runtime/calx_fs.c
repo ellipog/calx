@@ -44,6 +44,7 @@
 #include <string.h>
 
 #include "calx_rt.h"
+#include "calx_probe.h"
 
 CX_COLD void cx_panic_text(const char* at, const char* message);
 

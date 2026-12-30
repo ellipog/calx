@@ -1,0 +1,54 @@
+/// What a part of a program makes its thread do, counted by the runtime as it happens: memory taken
+/// and given back, locks, waits, and calls to the system.
+/// Only a program that uses this module has a runtime that counts.
+module std.probe
+
+extern "C" fn cx_probe_read(out: *u64)
+
+/// What one thread has done since it started, or between two readings.
+pub struct Counts {
+    /// How many times it asked for memory, for a new block or for another size of one.
+    pub allocations: u64
+    /// The bytes it asked for.
+    pub bytes: u64
+    /// How many blocks it gave back. One that moves as it gets another size isn't counted here.
+    pub frees: u64
+    /// How many times the runtime asked for a lock, had or not by another thread, the allocator's too
+    /// in a release build. A debug build takes its memory from malloc, which has its own.
+    pub locks: u64
+    /// How many times the runtime slept or waited: for another thread, for a program, for the network,
+    /// or for a turn of a loop that looks again.
+    pub waits: u64
+    /// How many times the runtime called the system for something that can take its time: files, the
+    /// terminal, the network, programs, threads, libraries, random numbers, and memory from the system.
+    pub system: u64
+}
+
+impl Counts {
+    /// What this thread has done since it started. Take one before the part to measure and one after,
+    /// and `since` gives the difference. Each thread has its own, so work that's given to another
+    /// thread isn't in this one's.
+    /// `unsafe`, since how often a lock is asked for depends on what else has run.
+    pub unsafe fn now() -> Counts {
+        var n: [u64; 6] = [0; 6]
+        unsafe { cx_probe_read(n.as_mut_ptr()) }
+        return Counts { allocations: n[0], bytes: n[1], frees: n[2], locks: n[3], waits: n[4], system: n[5] }
+    }
+
+    /// What was done between `earlier` and this reading.
+    pub fn since(self, earlier: Counts) -> Counts {
+        return Counts {
+            allocations: self.allocations - earlier.allocations,
+            bytes: self.bytes - earlier.bytes,
+            frees: self.frees - earlier.frees,
+            locks: self.locks - earlier.locks,
+            waits: self.waits - earlier.waits,
+            system: self.system - earlier.system,
+        }
+    }
+
+    /// Whether nothing was counted.
+    pub fn is_quiet(self) -> bool {
+        return self.allocations == 0 and self.frees == 0 and self.locks == 0 and self.waits == 0 and self.system == 0
+    }
+}

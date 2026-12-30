@@ -17,6 +17,7 @@
 #include <pthread.h>
 #include <unistd.h>
 #endif
+#include "calx_probe.h"
 
 #ifdef _WIN32
 static SRWLOCK log_mutex = SRWLOCK_INIT;

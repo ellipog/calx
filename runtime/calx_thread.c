@@ -27,6 +27,7 @@
 #include <pthread.h>
 #include <time.h>
 #endif
+#include "calx_probe.h"
 
 int cx_in_parallel(void);
 CX_COLD void cx_panic_text(const char* at, const char* message);

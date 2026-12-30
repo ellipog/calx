@@ -58,6 +58,8 @@ int cx_os_thread(pthread_t* thread, void* (*run)(void*), void* arg);
 int cx_os_thread_hidden(pthread_t* thread, void* (*run)(void*), void* arg);
 #endif
 
+#include "calx_probe.h"
+
 /* Only a program that uses std.schedule is built with CX_SCHED: no other pays for asking, and there
  * these are never set. */
 #ifdef CX_SCHED
@@ -414,7 +416,7 @@ static void par_wake(cx_u32* word) { __ulock_wake(CX_UL_COMPARE_AND_WAIT | CX_UL
 static void par_yield(void) { sched_yield(); }
 #else
 static void par_sleep(cx_u32* word, cx_u32 seen) { syscall(SYS_futex, word, FUTEX_WAIT_PRIVATE, seen, NULL, NULL, 0); }
-static void par_wake(cx_u32* word) { syscall(SYS_futex, word, FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0); }
+static void par_wake(cx_u32* word) { (syscall)(SYS_futex, word, FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0); }
 static void par_yield(void) { sched_yield(); }
 #endif
 
@@ -437,7 +439,7 @@ static void par_notify(par_pool* p, cx_usize begin, cx_usize end, cx_u32 ticket,
         if (parked) mask |= line->bit;
         if (mask && (k % 32 == 31 || k + 1 == end || last)) {
             __atomic_fetch_add(line->epoch, 1, __ATOMIC_SEQ_CST);
-            syscall(SYS_futex, line->epoch, FUTEX_WAKE_BITSET | FUTEX_PRIVATE_FLAG, INT_MAX, NULL, NULL, mask);
+            (syscall)(SYS_futex, line->epoch, FUTEX_WAKE_BITSET | FUTEX_PRIVATE_FLAG, INT_MAX, NULL, NULL, mask);
             mask = 0;
         }
 #else
@@ -2365,7 +2367,7 @@ cx_i32 cx_plugin_bind(const void* descriptor) {
     const plugin_desc* d = (const plugin_desc*)descriptor;
     if (!d || d->abi_version != 1) return 1;
     if (d->struct_size < sizeof(plugin_desc) || !d->bind) return 2;
-    cx_i32 r = d->bind(&host_rt);
+    cx_i32 r = (d->bind)(&host_rt);
     if (r > 0) return 0;
     return r < 0 ? 4 : 3;
 }
@@ -2590,7 +2592,7 @@ static int plug_call(const host_table* host, const char* name, void (*run)(void*
     }
     if (taken) {
         cap_free(c);
-        host->raise();
+        (host->raise)();
         return 0;
     }
     /* The program didn't take it after all, so the library hears of it, as it would unbound. */
@@ -3375,7 +3377,7 @@ static void par_take(par_pool* p) {
     par_here(p);
     for (unsigned spins = 0;; spins++) {
         cx_u32 was = 0;
-        if (__atomic_compare_exchange_n(&p->busy, &was, 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
+        if (CX_PROBED(LOCKS, __atomic_compare_exchange_n(&p->busy, &was, 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))) return;
         if (spins < 4096) {
             par_pause();
             continue;
@@ -3399,7 +3401,7 @@ static void par_give(par_pool* p) {
 static int par_take_main(par_pool* p) {
     par_here(p);
     cx_u32 was = 0;
-    if (!__atomic_compare_exchange_n(&p->busy, &was, 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return 0;
+    if (!CX_PROBED(LOCKS, __atomic_compare_exchange_n(&p->busy, &was, 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))) return 0;
     if (__atomic_load_n(&lib_runs, __ATOMIC_ACQUIRE) > __atomic_load_n(&lib_stopped, __ATOMIC_SEQ_CST)) return 1;
     par_give(p);
     return 0;

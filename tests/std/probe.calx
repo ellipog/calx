@@ -1,0 +1,181 @@
+// std.probe counts what a thread's calls into the runtime take, give back, lock, wait for and ask the
+// system for, and nothing for work on memory that's there already.
+import std.crypto.{random_bytes}
+import std.env.{os}
+import std.fs.{copy, current_dir, exists, is_file, list, make_dir, make_link, metadata, read, read_link, read_text, real_path, remove_dir, remove_dir_all, remove_file, rename, temp_dir, write_text}
+import std.memory.{Global}
+import std.net.{Net}
+import std.panic.{isolate}
+import std.pool.{Pool}
+import std.probe.{Counts}
+import std.thread.{Task, sleep}
+
+fn mix(out: mut [f32; 64], from: List<f32>) {
+    for i in 0..out.len() {
+        out[i] += from[i] * 0.5
+    }
+}
+
+fn planted(xs: mut List<i32>, now: bool) {
+    if now {
+        xs.push(1)
+    }
+}
+
+struct Work {
+    n: usize
+    done: Sender<u64>
+}
+
+impl Task for Work {
+    fn run(own self) {
+        let before = unsafe { Counts.now() }
+        for i in 0..self.n { one(i) }
+        self.done.send(unsafe { Counts.now() }.since(before).allocations)
+    }
+}
+
+// A list of its own for each call. One made in the loop would give its memory to the next pass.
+@noinline
+fn one(i: usize) {
+    var text = List<usize>()
+    text.push(i)
+}
+
+@noinline
+fn room(n: usize) {
+    var bytes = List<u8>()
+    bytes.reserve(n)
+}
+
+// `step` does what it should, and has the system do it.
+fn asks<F: Fn() -> bool>(name: String, step: F) {
+    let before = unsafe { Counts.now() }
+    let did = step()
+    assert(did and unsafe { Counts.now() }.since(before).system >= 1, name)
+}
+
+fn main() {
+    let ones: [f32; 64] = [1.0; 64]
+    let from = ones.to_list()
+    var out: [f32; 64] = [0.0; 64]
+    var before = unsafe { Counts.now() }
+    for _ in 0..100 {
+        mix(mut out, from)
+    }
+    println("{unsafe { Counts.now() }.since(before).is_quiet()} {out[63]}")    // out: true 50.0
+
+    // Memory, wherever it's asked for: each list's one block, with its bytes, and each given back.
+    before = unsafe { Counts.now() }
+    for i in 0usize..10 { room(1000 + i) }
+    var did = unsafe { Counts.now() }.since(before)
+    println("{did.allocations} {did.bytes} {did.frees}")    // out: 10 10045 10
+
+    var xs: List<i32> = []
+    before = unsafe { Counts.now() }
+    planted(mut xs, false)
+    println("{unsafe { Counts.now() }.since(before).is_quiet()}")    // out: true
+    planted(mut xs, true)
+    did = unsafe { Counts.now() }.since(before)
+    println("{did.allocations} {did.frees} {did.is_quiet()}")    // out: 1 0 false
+
+    // A lock, and a wait.
+    before = unsafe { Counts.now() }
+    unsafe { Global<i32>.put(3) }
+    let got = unsafe { Global<i32>.take() }
+    did = unsafe { Counts.now() }.since(before)
+    println("{got} {did.locks >= 2} {did.waits}")    // out: some(3) true 0
+    before = unsafe { Counts.now() }
+    unsafe { sleep(1) }
+    println("{unsafe { Counts.now() }.since(before).waits >= 1}")    // out: true
+
+    // A queue's wait whose time runs out.
+    var never = Receiver<i32>()
+    let keeps = never.sender()
+    before = unsafe { Counts.now() }
+    let came = unsafe { never.wait_for(50000000) }
+    println("{came} {unsafe { Counts.now() }.since(before).waits >= 1}")    // out: none true
+    _ = keeps
+
+    // The system's random numbers.
+    before = unsafe { Counts.now() }
+    let chance = random_bytes(16)
+    println("{chance.len()} {unsafe { Counts.now() }.since(before).system >= 1}")    // out: 16 true
+
+    // Files.
+    let dir = temp_dir()!
+    before = unsafe { Counts.now() }
+    write_text("{dir}/a", "text")!
+    println("{unsafe { Counts.now() }.since(before).system >= 2}")    // out: true
+    println("{read("{dir}/a")!.len()}")    // out: 4
+    // What the runtime allocates for itself on the way, as Windows' form of a path is, is counted with its
+    // bytes, and given back.
+    let path = "{dir}/a"
+    before = unsafe { Counts.now() }
+    let there = exists(path) and is_file(path) and metadata(path)!.size == 4
+    did = unsafe { Counts.now() }.since(before)
+    println("{there} {did.bytes >= did.allocations * u64(path.len())} {did.frees == did.allocations}")    // out: true true true
+    asks("read_text", || read_text("{dir}/a")! == some("text"))
+    asks("metadata", || metadata("{dir}/a")!.size == 4)
+    asks("exists", || exists("{dir}/a"))
+    asks("make_dir", || { make_dir("{dir}/b")!; true })
+    asks("copy", || { copy("{dir}/a", "{dir}/b/c")!; true })
+    asks("rename", || { rename("{dir}/b/c", "{dir}/b/d")!; true })
+    asks("list", || list("{dir}/b")! == ["d"])
+    asks("remove_file", || { remove_file("{dir}/b/d")!; true })
+    asks("remove_dir", || { remove_dir("{dir}/b")!; true })
+    var made = String()
+    before = unsafe { Counts.now() }
+    made = temp_dir()!
+    println("{unsafe { Counts.now() }.since(before).system >= 1}")    // out: true
+    remove_dir(made.copy())!
+    asks("current_dir", || current_dir()! != "")
+    asks("real_path", || real_path("{dir}/a")! != "")
+    // The runtime's own blocks on the way are all given back.
+    before = unsafe { Counts.now() }
+    println("{real_path("{dir}/a")!.ends_with("a")}")    // out: true
+    did = unsafe { Counts.now() }.since(before)
+    println("{did.allocations >= did.frees}")    // out: true
+    asks("read_link", || { if let _ = read_link("{dir}/a")! { false } else { true } })
+    // Windows doesn't let every user make one.
+    if os() != "windows" {
+        asks("make_link", || { make_link("a", "{dir}/l")!; true })
+        asks("read_link of a link", || { if let _ = read_link("{dir}/l")! { true } else { false } })
+    }
+    asks("remove_dir_all", || { remove_dir_all(dir)!; true })
+
+    // A setting of a socket.
+    let net = Net.new()!
+    let socket = net.bind_udp("127.0.0.1", 0)!
+    asks("set_broadcast", || { socket.set_broadcast(true)!; true })
+
+    // A pool's memory, which it asks for by the line, is counted as it's taken and as it's given back.
+    before = unsafe { Counts.now() }
+    let pool = Pool.new(2)
+    did = unsafe { Counts.now() }.since(before)
+    println("{did.is_quiet()} {did.allocations > 0}")    // out: false true
+    before = unsafe { Counts.now() }
+    pool.close()
+    println("{unsafe { Counts.now() }.since(before).frees >= 1}")    // out: true
+
+    // What another thread does is its own.
+    var results = Receiver<u64>()
+    before = unsafe { Counts.now() }
+    let t = unsafe { Thread.spawn(Work { n: 500, done: results.sender() }) }
+    let theirs = results.wait() ?? 0
+    did = unsafe { Counts.now() }.since(before)
+    t.join()
+    println("{theirs} {did.allocations < 100} {did.waits + did.locks > 0} {did.system > 0}")    // out: 500 true true true
+
+    // A panic that's caught leaves the counts going.
+    before = unsafe { Counts.now() }
+    match isolate(|| {
+        var ys = [1].to_list()
+        planted(mut ys, true)
+        assert(ys.is_empty(), "no")
+        ys.len()
+    }) {
+        ok(n) => println("{n}"),
+        err(e) => println("{e.message} {unsafe { Counts.now() }.since(before).allocations >= 1}"),    // out: assertion failed: no true
+    }
+}

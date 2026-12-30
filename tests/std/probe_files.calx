@@ -1,0 +1,293 @@
+// Every function outside the runtime that it calls, on any system, is counted by calx_probe.h or is in
+// `UNCOUNTED` here, and each file that calls one that's counted includes that header: without, a thread
+// could wait there and std.probe say that it didn't.
+// mode: once
+import std.fs.{read_text, walk}
+
+// These don't have the header: what a crash prints as the program ends, what a program that uses std.probe
+// can't have, std.schedule's, which holds calx_thread.c and does for itself what that would, and SQLite and
+// libopus, which docs/std/probe.md says aren't counted, as the C in folders here isn't.
+const LEFT_OUT: [str; 5] = ["calx_trace.c", "calx_wasm.c", "calx_sched.c", "calx_sqlite.c", "calx_opus.c"]
+
+// Those that aren't counted, by kind. docs/std/probe.md tells of each kind of call to the system here.
+const UNCOUNTED: [str; 12] = [
+    // C's words, macros that call nothing, and a macro's parts.
+    #"
+    aligned bool comment defined ext_vector_type offsetof sizeof target vectorize visibility void volatile
+    BOOL BOOLEAN CPU_COUNT CPU_SET CPU_ZERO E EV_SET ElfW FAILED FD_ISSET FD_SET FD_ZERO HCERTSTORE HRESULT_FROM_WIN32
+    HasOverlappedIoCompleted INTS LONG MAKEWORD PCCERT_CONTEXT ProcThreadAttributeValue SIGNBIT SUCCEEDED S_ISCHR S_ISDIR
+    S_ISLNK S_ISREG S_ISSOCK T V VOID WEXITSTATUS WIFEXITED WIFSIGNALED WTERMSIG _Alignof _Pragma _Static_assert _WSAIORW
+    _WSAIOW
+    "#,
+    // The runtime's own, through a name for a pointer or a macro, and the allocator's under its other names.
+    #"
+    at body children close_sock copy d done end f hook init interleave order par_sink probed_alloc probed_free probed_realloc
+    probed_realloc_keep ret service signals text wake sched_global sched_got sched_mine sched_object sched_queue
+    sched_run_now sched_sent sched_spawn sched_spawns sched_step sched_took sched_wait_ended sched_yields
+    "#,
+    // In CX_PROBED where they're called, as they're pointers.
+    "accept_ex connect_ex make transmit_file",
+    // Pointers to what takes no time: OpenSSL's facts of a connection, and Windows' of the process.
+    "cipher cipher_id co_free ending machines name set_info shutting_down version",
+    // Memory, text and numbers.
+    #"
+    atoi clearerr feof htonl memchr memcmp memcpy memmove memset ntohs qsort snprintf sscanf strchr strcmp strcpy strcspn
+    strerror strlen strncmp strpbrk strrchr strstr strtoul strtoull swprintf wcschr wcscmp wcscpy wcslen wcsncmp wcsrchr
+    _fileno _wcsicmp CompareStringOrdinal FormatMessageW LocalFree MultiByteToWideChar SecureZeroMemory
+    WideCharToMultiByte freeaddrinfo freeifaddrs dispatch_data_apply dispatch_data_create CFArrayAppendValue
+    CFArrayCreateMutable CFDataCreate CFDataGetBytePtr CFDataGetLength CFRelease
+    "#,
+    // Jumps, stacks, and the program's end.
+    #"
+    _longjmp _setjmp longjmp setjmp siglongjmp sigsetjmp backtrace RtlCaptureContext RtlCaptureStackBackTrace
+    RtlLookupFunctionEntry RtlVirtualUnwind _resetstkoflw _Exit _exit abort atexit exit pause _tlv_atexit
+    ExitProcess FreeLibraryAndExitThread pthread_cleanup_pop pthread_cleanup_push
+    "#,
+    // The clock.
+    #"
+    clock_gettime mach_timebase_info _mkgmtime64 GetSystemTimeAsFileTime GetSystemTimePreciseAsFileTime GetTickCount64
+    QueryPerformanceCounter QueryPerformanceFrequency dispatch_time
+    "#,
+    // What the system says of the process, a thread, the machine, or a library that's open.
+    #"
+    _NSGetExecutablePath confstr dirfd getauxval getenv geteuid getpgrp getpid getrlimit getuid host_page_size mach_host_self
+    mach_port_deallocate mach_task_self proc_pid_rusage sched_getaffinity sysconf task_info thread_info unsetenv
+    pthread_get_stackaddr_np pthread_get_stacksize_np pthread_getattr_np pthread_mach_thread_np pthread_main_np
+    pthread_self pthread_threadid_np dl_iterate_phdr dladdr dlerror dlsym FreeEnvironmentStringsW GetActiveProcessorCount
+    GetCommandLineW GetCurrentProcess GetCurrentProcessId GetCurrentThread GetCurrentThreadId GetCurrentThreadStackLimits
+    GetEnvironmentStringsW GetEnvironmentVariableA GetEnvironmentVariableW GetExitCodeProcess GetFullPathNameW
+    GetLargePageMinimum GetLastError GetModuleFileNameW GetModuleHandleExW GetModuleHandleW GetProcAddress
+    GetProcessAffinityMask GetProcessTimes GetStdHandle GetSystemDirectoryW GetSystemInfo GetSystemTimes GetThreadTimes
+    GetTokenInformation GlobalMemoryStatusEx IsProcessorFeaturePresent K32GetProcessMemoryInfo OpenProcessToken
+    ProcessIdToSessionId QueryThreadCycleTime SetEnvironmentVariableW SetLastError SetStdHandle VerSetConditionMask
+    VerifyVersionInfoW WSAGetLastError
+    "#,
+    // Setting up locks, threads and signal handlers.
+    #"
+    pthread_attr_destroy pthread_attr_getstack pthread_attr_init pthread_attr_setdetachstate pthread_attr_setguardsize
+    pthread_attr_setstacksize pthread_cond_destroy pthread_cond_init pthread_condattr_destroy pthread_condattr_init
+    pthread_condattr_setclock pthread_detach pthread_key_create pthread_key_delete pthread_mutex_destroy
+    pthread_mutex_init pthread_setname_np pthread_setspecific pthread_sigmask sigaction sigaddset sigaltstack sigemptyset
+    sigfillset sigismember signal sigpending sigtimedwait AddVectoredExceptionHandler FlsAlloc FlsFree FlsSetValue
+    InitializeConditionVariable InitializeSRWLock RemoveVectoredExceptionHandler SetConsoleCtrlHandler
+    SetThreadStackGuarantee SetUnhandledExceptionFilter _set_abort_behavior _setmode dispatch_get_global_queue
+    dispatch_queue_create dispatch_release dispatch_semaphore_create
+    "#,
+    // Letting a lock go, and waking a thread.
+    #"
+    funlockfile pthread_cond_broadcast pthread_cond_signal pthread_kill pthread_mutex_unlock os_sync_wake_by_address_all
+    dispatch_after dispatch_semaphore_signal PostQueuedCompletionStatus ReleaseMutex ReleaseSRWLockExclusive
+    ReleaseSRWLockShared ResetEvent SetEvent WakeAllConditionVariable WakeByAddressAll WakeConditionVariable
+    "#,
+    // What a program is started with, and who may use what, put together in memory before the call that counts.
+    #"
+    posix_spawn_file_actions_addchdir_np posix_spawn_file_actions_adddup2 posix_spawn_file_actions_addinherit_np
+    posix_spawn_file_actions_addopen posix_spawn_file_actions_destroy posix_spawn_file_actions_init
+    posix_spawnattr_destroy posix_spawnattr_init posix_spawnattr_setflags posix_spawnattr_setpgroup
+    posix_spawnattr_setsigdefault posix_spawnattr_setsigmask DeleteProcThreadAttributeList
+    InitializeProcThreadAttributeList UpdateProcThreadAttribute AddAccessAllowedAce AddAccessAllowedAceEx AddAce
+    ConvertSidToStringSidW ConvertStringSecurityDescriptorToSecurityDescriptorW CopySid CreateWellKnownSid
+    DeriveAppContainerSidFromAppContainerName EqualSid FreeSid GetAce GetAclInformation GetLengthSid
+    GetSecurityDescriptorControl GetSecurityDescriptorDacl GetSidSubAuthority InitializeAcl InitializeSecurityDescriptor
+    InitializeSid InterlockedCompareExchange InterlockedExchange SetEntriesInAclW SetSecurityDescriptorControl
+    SetSecurityDescriptorDacl
+    "#,
+    // What a connection of Apple's is made with, and says of itself.
+    #"
+    SecCertificateCopyData SecCertificateCreateWithData SecPolicyCreateSSL SecTrustSetAnchorCertificates
+    SecTrustSetAnchorCertificatesOnly SecTrustSetNetworkFetchAllowed SecTrustSetPolicies
+    nw_connection_copy_protocol_metadata nw_connection_create nw_connection_set_queue
+    nw_connection_set_state_changed_handler nw_endpoint_create_host nw_error_get_error_code nw_error_get_error_domain
+    nw_parameters_create_secure_tcp nw_parameters_set_prefer_no_proxy nw_protocol_copy_tls_definition nw_release nw_retain
+    nw_tls_copy_sec_protocol_metadata nw_tls_copy_sec_protocol_options sec_certificate_copy_ref
+    sec_protocol_metadata_access_peer_certificate_chain sec_protocol_metadata_get_negotiated_tls_ciphersuite
+    sec_protocol_metadata_get_negotiated_tls_protocol_version sec_protocol_options_set_verify_block sec_release
+    sec_trust_copy_ref
+    "#,
+]
+
+fn text_of(path: String) -> String {
+    return read_text(path.copy())! ?? panic("no {path}")
+}
+
+fn is_word(c: u8) -> bool {
+    return (c >= b'a' and c <= b'z') or (c >= b'A' and c <= b'Z') or (c >= b'0' and c <= b'9') or c == b'_'
+}
+
+// C without its comments, and with a `"` for each string and character.
+fn bare(text: String) -> List<u8> {
+    let from = text.to_bytes()
+    let n = from.len()
+    var out: List<u8> = []
+    var i = 0usize
+    while i < n {
+        let c = from[i]
+        let next = if i + 1 < n { from[i + 1] } else { b' ' }
+        if c == b'/' and next == b'*' {
+            i += 2
+            while i + 1 < n and not (from[i] == b'*' and from[i + 1] == b'/') {
+                if from[i] == b'\n' {
+                    out.push(b'\n')
+                }
+                i += 1
+            }
+            i += 2
+            out.push(b' ')
+        } else if c == b'/' and next == b'/' {
+            while i < n and from[i] != b'\n' {
+                i += 1
+            }
+        } else if c == b'"' or c == b'\'' {
+            i += 1
+            while i < n and from[i] != c and from[i] != b'\n' {
+                i += if from[i] == b'\\' { 2 } else { 1 }
+            }
+            i += 1
+            out.push(b'"')
+        } else {
+            out.push(c)
+            i += 1
+        }
+    }
+    return out
+}
+
+// What comes after the `)` of the `(` at `at`.
+fn after(text: List<u8>, at: usize) -> u8 {
+    var depth = 0
+    for i in at..text.len() {
+        if text[i] == b'(' {
+            depth += 1
+        } else if text[i] == b')' {
+            depth -= 1
+        } else if depth == 0 and text[i] != b' ' and text[i] != b'\n' {
+            return text[i]
+        }
+    }
+    return b' '
+}
+
+struct Names {
+    defined: Set<String>
+    // Each name that's called, with the files that call it.
+    called: Map<String, Set<String>>
+}
+
+// Adds what `text` defines, as functions and macros, and what it calls: a name with a `(` right after it
+// that isn't a member.
+fn scan(names: mut Names, file: String, text: List<u8>) {
+    var start = 0usize
+    var depth = 0
+    var i = 0usize
+    while i < text.len() {
+        let c = text[i]
+        if c == b'\n' {
+            start = i + 1
+        } else if c == b'{' {
+            depth += 1
+        } else if c == b'}' {
+            // One at a line's start ends a function, whatever the braces in its `#if`s come to.
+            depth = if i == start { 0 } else { depth - 1 }
+        }
+        if not is_word(c) {
+            i += 1
+            continue
+        }
+        let from = i
+        while i < text.len() and is_word(text[i]) {
+            i += 1
+        }
+        if i >= text.len() or text[i] != b'(' {
+            continue
+        }
+        let name = String.from_utf8(text[from..i])!
+        let line = String.from_utf8(text[start..from]) ?? String()
+        if line.trim() == "#define" {
+            names.defined.insert(name)
+        } else if depth == 0 and not line.starts_with("#") and not line.starts_with(" ") {
+            if after(text, i) == b'{' {
+                names.defined.insert(name)
+            }
+        } else if not line.ends_with(".") and not line.ends_with("->") {
+            if not names.called.contains(name) {
+                names.called.insert(name.copy(), Set<String>())
+            }
+            names.called[name].insert(file.copy())
+        }
+    }
+}
+
+// Whether `name` is the runtime's by how it's spelled, or the compiler's: its atomics, and its functions for
+// one instruction, which for ARM are named as `vaddq_u8` is.
+fn is_own(name: String) -> bool {
+    return name.starts_with("cx_") or name.starts_with("CX_") or name.starts_with("_mm") or name.starts_with("__") or (name.starts_with("v") and name.contains("_"))
+}
+
+// The calls in `names` that are neither counted, by name in `counted`, nor in UNCOUNTED, and those that are
+// counted in a file without the header, one of `without`.
+fn missing(names: Names, counted: Set<String>, without: Set<String>) -> List<String> {
+    var known = Set<String>()
+    for kind in UNCOUNTED {
+        for line in kind.split("\n") {
+            for word in line.split(" ") {
+                known.insert(word.copy())
+            }
+        }
+    }
+    var out: List<String> = []
+    for (name, files) in names.called {
+        if counted.contains(name) {
+            for file in files {
+                if without.contains(file) {
+                    out.push("{file} calls {name} without calx_probe.h")
+                }
+            }
+        } else if not is_own(name) and not names.defined.contains(name) and not known.contains(name) {
+            out.push("{name} is neither in calx_probe.h nor in UNCOUNTED")
+        }
+    }
+    out.sort()
+    return out
+}
+
+fn main() {
+    var counted = Set<String>()
+    // calx_probe.h's macros.
+    for line in text_of("runtime/calx_probe.h").split("\n") {
+        if line.starts_with("#define ") and line.contains("(") {
+            counted.insert(line[8..line.find("(")!].copy())
+        }
+    }
+    println("{counted.len() > 200} {counted.contains("WaitOnAddress")} {counted.contains("ppoll")}")    // out: true true true
+
+    var names = Names { defined: Set<String>(), called: Map<String, Set<String>>() }
+    var without = Set<String>()
+    var files = 0
+    for f in walk("runtime")! {
+        let path = f.path.replace("\\", "/")
+        let file = path[path.find_last("/")! + 1..].copy()
+        if not path.starts_with("runtime/calx_") or file == "calx_probe.h" or LEFT_OUT.any(|l| l == file) {
+            continue
+        }
+        if not file.ends_with(".c") and not file.ends_with(".h") {
+            continue
+        }
+        let text = text_of(path)
+        files += 1
+        if file.ends_with(".c") and not text.contains("#include \"calx_probe.h\"") {
+            without.insert(file.copy())
+        }
+        scan(mut names, file, bare(text))
+    }
+    println("{files > 40} {missing(names, counted, without)}")    // out: true []
+
+    // And it would see one of each.
+    var new = Names { defined: Set<String>(), called: Map<String, Set<String>>() }
+    without.insert(String("calx_new.c"))
+    scan(mut new, String("calx_new.c"), bare(String("int own(void) \{\n    /* fork() */ own(), x.fork(), pthread_self();\n    return new_call(1) + poll(0, 0, 1);\n\}\n")))
+    for line in missing(new, counted, without) {
+        println(line)
+    }
+    // out: calx_new.c calls poll without calx_probe.h
+    // out: new_call is neither in calx_probe.h nor in UNCOUNTED
+}
