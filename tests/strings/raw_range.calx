@@ -1,0 +1,21 @@
+// mode: once
+// file: main.calx
+import std.env.{script, variable}
+import std.path.{parent_dir}
+import std.process.{Command}
+
+fn errors(input: String) -> String {
+    let calx = variable("CALX") ?? String("calx")
+    let cmd = Command.new(calx).dir(parent_dir(script()!)!).args(["check", "--json", "--stdin", "example.calx"])
+    let out = cmd.input_text(input.copy()).output()!
+    assert(out.status.code == some(1))
+    assert(out.text().contains("unclosed raw string"))
+    return out.text()
+}
+
+fn main() {
+    // An editor's highlighted range ends before the line break, with either convention.
+    let source = "fn main() \{\n    let x = #\"abc\n    xyz\"#\n    println(x)\n\}\n"
+    assert(errors(source) == errors(source.replace("\n", "\r\n")))
+    println("ok")    // out: ok
+}

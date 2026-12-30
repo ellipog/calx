@@ -931,7 +931,7 @@ private:
                         if (here.starts_with('=') || here.starts_with("//") || here.starts_with("#\"")) return 0;
                         if (interpolates_at(p)) {
                             pos_ = p + hashes + 1;
-                            if (!skip_interpolation()) return 0;
+                            if (!skip_interpolation() || pos_ > limit) return 0;
                             p = pos_;
                         } else {
                             p++;
@@ -973,8 +973,10 @@ private:
         if (!found) {
             pos_ = start + hashes + 1;
             while (pos_ < end_ && src_[pos_] != '\n') pos_++;
-            diags_.error(span(start, pos_), block ? "unclosed raw string: it ends at `\"" + std::string(hashes, '#') + "`"
-                                                  : "unclosed raw string; one that spans lines starts its text on the line after `#\"`");
+            auto end = pos_;
+            if (end < end_ && src_[end - 1] == '\r') end--;
+            diags_.error(span(start, end), block ? "unclosed raw string: it ends at `\"" + std::string(hashes, '#') + "`"
+                                                 : "unclosed raw string; one that spans lines starts its text on the line after `#\"`");
             if (recovery) pos_ = recovery;
             push(Tok::string_lit, start, pos_);
             return;
