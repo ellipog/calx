@@ -22,6 +22,7 @@ Installing Calx, then learning it by building one small program, `stash`, which 
 5. [The stash](guide/stash.md): a sorted map, parameters that own or change what they're given, `try`, the whole program, and modules
 6. [Packages](guide/packages.md): code from another folder or git repository, with `calx.toml`, path and git dependencies, `calx.lock`, builds that work offline, and the C and C++ a package compiles
 7. [Coming from Python](guide/from-python.md): the Python a script reaches for next to the Calx that does the same, from text, lists and files to JSON, CSV, the web and dates, and where Calx differs on purpose
+8. [Between two threads](guide/queues.md): a queue with a fixed amount of room between a thread that can't wait and one that may be slow, what goes when it's full, pictures that stay where they are, and ending both without losing anything
 
 ### Reference
 
@@ -163,7 +164,9 @@ The `std` modules, one page each ([modules](reference/modules.md#the-standard-li
 88. [std.ring](std/ring.md): a ring one thread puts items in and another takes them from, with no lock, allocation or wait on either side, for threads that can't be late
 89. [std.bounded](std/bounded.md): a list and a deque with room for a fixed number of items, which give back the one past it instead of growing
 90. [std.buffers](std/buffers.md): a pool of aligned buffers that go to other threads and to devices, and come back when the last of them is done
-91. [std.probe](std/probe.md): what a part of a program makes its thread do, counted as it runs: memory taken and given back, locks, waits and calls to the system, to test a function held to a contract
+91. [std.stage](std/stage.md): a queue with room for a fixed number of items between two steps, with a policy for when the second falls behind
+92. [std.workers](std/workers.md): a group of threads that ends before whoever made it goes on, with stopping, draining in order, and panics reported
+93. [std.probe](std/probe.md): what a part of a program makes its thread do, counted as it runs: memory taken and given back, locks, waits and calls to the system, to test a function held to a contract
 
 ### Java compatibility
 

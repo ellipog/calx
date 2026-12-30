@@ -1,0 +1,151 @@
+// A thread that waits for a second is asleep for all of it, whatever it waits on: it asks the system
+// to wait once, or once more if it's woken for nothing, and uses next to no processor time. Two that
+// look instead of sleeping, one all the time and one every millisecond, show that the counts here would
+// tell.
+
+import std.probe.{Counts}
+import std.ring.{Consumer, ring}
+import std.stage.{Input, Output, Policy, stage}
+import std.sync.{Event, FOREVER, Lock, Stop, WaitSet, wait_word, wake_all}
+import std.thread.{Task, sleep}
+import std.time.{ThreadClock}
+
+const MINUTE: u64 = 60000000000
+
+enum What {
+    OnEvent(Event),
+    OnEventFor(Event),
+    OnSet(Event),
+    OnStop(Stop),
+    OnWord(usize),
+    OnLock(Lock),
+    OnStage(Output<i32>),
+    OnRoom(Input<i32>),
+    OnRing(Consumer<i32>),
+    Polls(Stop),
+    Spins(Stop),
+}
+
+struct Waiter {
+    what: What
+    name: str
+    ready: Sender<bool>
+    said: Sender<(str, u64, u64)>
+}
+
+impl Task for Waiter {
+    fn run(own self) {
+        let Waiter { what, name, ready, said } = self
+        var tells = ready
+        var says = said
+        unsafe {
+            // The first reading measures the clock itself.
+            _ = ThreadClock.now()
+            tells.send(true)
+            let before = Counts.now()
+            let from = ThreadClock.now()
+            match what {
+                What.OnEvent(e) => _ = e.wait(),
+                What.OnEventFor(e) => _ = e.wait(MINUTE),
+                What.OnSet(e) => _ = WaitSet.new([Event.manual(), Event.auto(), e]).wait(),
+                What.OnStop(s) => _ = s.wait(),
+                What.OnWord(at) => {
+                    let word = at.to_ptr<u32>()
+                    while word.atomic_load_acquire() == 0 {
+                        _ = wait_word(word, 0)
+                    }
+                },
+                What.OnLock(l) => l.take().give(),
+                What.OnStage(o) => _ = o.take(),
+                What.OnRoom(i) => _ = i.send_within(2, FOREVER),
+                What.OnRing(c) => {
+                    var end = c
+                    _ = end.wait()
+                },
+                What.Polls(s) => {
+                    while not s.wait(0) {
+                        sleep(1000000)
+                    }
+                },
+                What.Spins(s) => {
+                    while not s.is_told() {
+                    }
+                },
+            }
+            let ran = ThreadClock.now().nanos_since(from)
+            says.send((name, ran, Counts.now().since(before).waits))
+        }
+    }
+}
+
+fn main() {
+    let event = Event.manual()
+    let stop = Stop.new()
+    let word = unsafe { Box(0u32).into_ptr().addr() }
+    let lock = Lock.new("held")
+    let held = unsafe { lock.take() }
+    let (to, taker) = stage<i32>(1, Policy.Refuse)
+    let (sender, from) = stage<i32>(1, Policy.Refuse)
+    _ = sender.send(1)
+    let (producer, consumer) = ring<i32>(1)
+    var push = producer
+
+    var ready = Receiver<bool>()
+    var said = Receiver<(str, u64, u64)>()
+    var threads: List<Thread> = []
+    var all: List<(str, What)> = [
+        ("an event", What.OnEvent(event.share())),
+        ("an event, for a minute", What.OnEventFor(event.share())),
+        ("several events", What.OnSet(event.share())),
+        ("a stop", What.OnStop(stop.share())),
+        ("a word", What.OnWord(word)),
+        ("a lock", What.OnLock(lock.share())),
+        ("a stage", What.OnStage(taker)),
+        ("room in a stage", What.OnRoom(sender)),
+        ("a ring", What.OnRing(consumer)),
+        ("polls", What.Polls(stop.share())),
+        ("spins", What.Spins(stop.share())),
+    ]
+    while let (name, what) = all.pop() {
+        threads.push(unsafe { Thread.spawn(Waiter { what: what, name: name, ready: ready.sender(), said: said.sender() }) })
+    }
+    for _ in 0..threads.len() {
+        _ = ready.wait()
+    }
+    unsafe {
+        sleep(1000000000)
+        event.set()
+        stop.finish()
+        word.to_ptr<u32>().atomic_store_release(1)
+        wake_all(word.to_ptr<u32>())
+        held.give()
+        _ = to.send(1)
+        _ = from.take()
+        _ = push.try_push(1)
+        push.wake()
+    }
+    while let t = threads.pop() {
+        t.join()
+    }
+    var asleep: List<str> = []
+    var polls = false
+    var spins = false
+    while let (name, ran, waits) = said.next() {
+        match name {
+            "polls" => polls = waits > 20,
+            "spins" => spins = ran > 50000000,
+            _ => {
+                if ran < 10000000 and waits >= 1 and waits <= 3 {
+                    asleep.push(name)
+                } else {
+                    println("{name}: it ran for {ran} ns, and waited {waits} times")
+                }
+            },
+        }
+    }
+    asleep.sort()
+    println("asleep: {asleep.join(", ")}")
+    // out: asleep: a lock, a ring, a stage, a stop, a word, an event, an event, for a minute, room in a stage, several events
+    println("noticed: {polls} {spins}")    // out: noticed: true true
+    _ = unsafe { word.to_ptr<u32>().to_box() }
+}

@@ -124,6 +124,7 @@ A `Lock` is had by one thread at a time. There's nothing in it, since threads sh
 | --- | --- |
 | `Lock.new(name: str)`, `l.share()` | A lock that's free, which a debug build's messages call `name`, and another end of the same one |
 | `l.take() -> Held` | Waits until no thread has it, and takes it. Needs `unsafe` |
+| `l.take_brief() -> Held` | The same, for a lock that's only ever held for a few steps that can't panic. It differs [in a library](#in-a-library) alone. Needs `unsafe` |
 | `l.try_take() -> Held?` | Takes it if no thread has it. Needs `unsafe` |
 | `h.give()` | Gives it back. So does the end of the `Held`'s scope |
 | `check_globals()` | Has a debug build check the order [`Global`](memory.md)s are taken in too, from here on: one is a lock from `take` to `put` |
@@ -134,7 +135,7 @@ Two threads that each have a lock and wait for the other's wait for ever, and th
 `disk` is taken here with `files` held since main.calx:20:17, but `files` was taken at main.calx:12:17 with `disk` held since main.calx:11:17: each could wait for the other for ever
 ```
 
-A longer way round, through three locks or more, is found as well. A release build checks only that a thread doesn't take a lock it has already, which panics in both.
+A longer way round, through three locks or more, is found as well, and so is a thread that waits for a worker of a [group](workers.md) with a lock that the worker takes. A release build checks only that a thread doesn't take a lock it has already, which panics in both.
 
 `try_take` never waits, so it's never against the order. A `Held` can't go to another thread.
 
@@ -153,7 +154,7 @@ A longer way round, through three locks or more, is found as well. A release bui
 
 A thread of a [static or shared library](../reference/embedding.md) that waits in any of these is woken when the host calls `calx_shutdown`. Its wait gives what it gives when the time is up, and so does every one after it, at once, so a loop that waits looks at `stopping` of `std.thread` too, or gets out when a wait without a limit gives `false`.
 
-A thread that waits for a `Lock` goes on waiting, since the thread that has it gives it back as it ends. A thread that panics doesn't, so once one of the library's threads has panicked, before the library stopped or after, `take` panics rather than wait, and that ends the thread.
+A thread that waits for a `Lock` goes on waiting, since the thread that has it gives it back as it ends. A thread that panics doesn't, so once one of the library's threads has panicked, before the library stopped or after, `take` panics rather than wait, and that ends the thread. `take_brief` waits all the same, since no thread panics with a lock that's only taken with it.
 
 WebAssembly modules have no threads, so `std.sync` isn't there.
 

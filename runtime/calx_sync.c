@@ -702,15 +702,16 @@ cx_u64 cx_sync_lock_node(cx_usize at) { return ((const struct cx_sync_lock*)(uin
 
 /* Takes the lock, or with `wait` 0 only if it's free. Gives 1 if it has it, 0 if it hasn't, 2 if this
  * thread has it already, which would wait for itself, and 3 if a thread of the static library has panicked
- * while another has it, which may be the one that panicked and never gives it back. */
-cx_u32 cx_sync_lock_take(cx_usize at, cx_bool wait) {
+ * while another has it, which may be the one that panicked and never gives it back. With `wait` 2 no
+ * thread panics with this lock, so it's waited for all the same. */
+cx_u32 cx_sync_lock_take(cx_usize at, cx_u32 wait) {
     struct cx_sync_lock* l = (struct cx_sync_lock*)(uintptr_t)at;
     wait_check();
     if (__atomic_load_n(&l->owner, __ATOMIC_RELAXED) == cx_sync_here()) return 2;
     /* It's free by the time a check lets a thread that waits for it have it. */
     SCHED(if (l->run || cx_sched_run_now()) {
         run_check(l->run);
-        if (!cx_sched_lock_take(&l->word, l->id, wait)) return 0;
+        if (!cx_sched_lock_take(&l->word, l->id, wait != 0)) return 0;
     })
     cx_u32 was = 0;
     if (!CX_PROBED(LOCKS, __atomic_compare_exchange_n(&l->word, &was, 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))) {
@@ -720,7 +721,7 @@ cx_u32 cx_sync_lock_take(cx_usize at, cx_bool wait) {
         for (;;) {
             SLEEPER_LOOKS(me);
             if (!__atomic_exchange_n(&l->word, 2, __ATOMIC_ACQUIRE)) break;
-            if ((left = PANICKED())) break;
+            if (wait == 1 && (left = PANICKED())) break;
             word_sleep(&l->word, 2, FOREVER);
         }
         SLEEPER_LEAVES(me);
