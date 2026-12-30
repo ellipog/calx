@@ -1,0 +1,177 @@
+// The memory orders in the C that std.ring, std.buffers, std.stage and std.sync become: the ones the docs
+// of the ring and the pool give, and for the others, ones that what their docs say is done by when rests
+// on. A run can't show that one is missing on a processor that keeps more of them than it's asked to.
+//
+// In a ring a position is stored with release and the other end's is loaded with acquire, the counters
+// are relaxed, and `wake` and `wait` each have a sequentially consistent fence between what they change
+// and what they look at. In a pool each look at a buffer's word, at the number signalled and at what
+// `lose` says acquires, and each change of them releases. What's relaxed there is a counter, or a number
+// that only this thread changes, or that the word's own order covers, or `signal`'s first look at the one
+// it raises. A lock is taken with acquire and given back with release, and a word is waited for with
+// acquire.
+// mode: once
+// file: main.calx
+import std.env.{script, variable}
+import std.fs.{list, read_text}
+import std.path.{join, parent_dir}
+import std.process.{Command}
+import std.regex.{Regex}
+
+const RING: [str; 9] = ["Producer_i32__has_room", "Producer_i32__publish", "Producer_i32__count", "Consumer_i32__has", "Consumer_i32__leave", "End__wake", "End__has_ended", "End__drop", "Consumer_i32__wait"]
+const OTHERS: [str; 27] = [
+    "std_buffers__changed", "std_buffers__is_lost", "std_buffers__is_over", "std_buffers__word_for", "std_buffers__say_done", "std_buffers__say_lost",
+    "std_buffers__let_go", "BufferPool__take", "BufferPool__release", "BufferPool__map", "BufferPool__unmap", "BufferPool__submit", "BufferPool__withdraw",
+    "BufferPool__is_done", "BufferPool__end", "BufferPool__free", "BufferPool__begin_wait", "BufferPool__end_wait", "Link__borrow", "Borrowed__drop",
+    "Core__is_gone", "Core__is_over", "Core__leave", "Core__drop", "Stop__told", "Stop__say", "Stop__drop",
+]
+
+// The atomic operations of the C function whose name ends in `name`, in order.
+fn orders(all: List<String>, name: str) -> String {
+    var start = Regex.new("(?m)^\\w[^\\n;=]*{name}\\([^\\n;]*\\\{$")!
+    var one = Regex.new(#"(?s)__atomic_(\w+?)(?:_n)?\(.*?__ATOMIC_(\w+)"#)!
+    for text in all {
+        let from = start.find(text) else continue
+        let body = text[from.end..]
+        let end = body.find("\n\}") else continue
+        var said: List<String> = []
+        for c in one.captures_all(body[..end]) {
+            said.push("{c.get(1) ?? ""} {c.get(2) ?? ""}")
+        }
+        return said.join(", ")
+    }
+    return String("no such function")
+}
+
+fn main() {
+    let dir = parent_dir(script()!)!
+    var rest: List<String> = []
+    for mode in ["--debug", "--release"] {
+        let out = join(dir.copy(), "out{mode}")
+        var words: List<String> = ["emit-c", "uses.calx", "-o", out.copy()]
+        if mode == "--release" {
+            words.push("--release")
+        }
+        let done = Command.new(variable("CALX") ?? String("calx")).args(words).dir(dir.copy()).output()!
+        if not done.status.success() {
+            println(done.error_text())
+            continue
+        }
+        var all: List<String> = []
+        for name in list(out.copy())! {
+            all.push(read_text(join(out.copy(), name))! ?? String())
+        }
+        for name in RING {
+            println("{name}: {orders(all, name)}")
+        }
+        var others: List<String> = []
+        for name in OTHERS {
+            others.push("{name}: {orders(all, name)}")
+        }
+        if mode == "--debug" {
+            rest = others
+        } else {
+            println("the others are the same: {others == rest}")
+        }
+    }
+    // out: Producer_i32__has_room: load ACQUIRE
+    // out: Producer_i32__publish: store RELEASE
+    // out: Producer_i32__count: store RELAXED
+    // out: Consumer_i32__has: load ACQUIRE
+    // out: Consumer_i32__leave: store RELEASE
+    // out: End__wake: thread_fence SEQ_CST, load RELAXED, exchange ACQ_REL
+    // out: End__has_ended: load ACQUIRE
+    // out: End__drop: fetch_or ACQ_REL, fetch_sub ACQ_REL
+    // out: Consumer_i32__wait: store RELAXED, thread_fence SEQ_CST, store RELAXED, store RELAXED
+    // out: Producer_i32__has_room: load ACQUIRE
+    // out: Producer_i32__publish: store RELEASE
+    // out: Producer_i32__count: store RELAXED
+    // out: Consumer_i32__has: load ACQUIRE
+    // out: Consumer_i32__leave: store RELEASE
+    // out: End__wake: thread_fence SEQ_CST, load RELAXED, exchange ACQ_REL
+    // out: End__has_ended: load ACQUIRE
+    // out: End__drop: fetch_or ACQ_REL, fetch_sub ACQ_REL
+    // out: Consumer_i32__wait: store RELAXED, thread_fence SEQ_CST, store RELAXED, store RELAXED
+
+    // out: the others are the same: true
+    for line in rest {
+        println(line)
+    }
+    // out: std_buffers__changed: fetch_add ACQ_REL, thread_fence SEQ_CST, load RELAXED
+    // out: std_buffers__is_lost: load ACQUIRE
+    // out: std_buffers__is_over: load ACQUIRE, load RELAXED
+    // out: std_buffers__word_for: load ACQUIRE
+    // out: std_buffers__say_done: load ACQUIRE, load RELAXED, compare_exchange ACQ_REL
+    // out: std_buffers__say_lost: fetch_or ACQ_REL
+    // out: std_buffers__let_go: fetch_sub ACQ_REL, load ACQUIRE
+    // out: BufferPool__take: load RELAXED, store RELEASE
+    // out: BufferPool__release: compare_exchange ACQ_REL
+    // out: BufferPool__map: compare_exchange ACQ_REL
+    // out: BufferPool__unmap: fetch_and ACQ_REL
+    // out: BufferPool__submit: load RELAXED, store RELAXED, compare_exchange ACQ_REL, store RELAXED, store RELEASE
+    // out: BufferPool__withdraw: fetch_and ACQ_REL
+    // out: BufferPool__is_done: load ACQUIRE
+    // out: BufferPool__end: load ACQUIRE, fetch_or ACQ_REL
+    // out: BufferPool__free: load ACQUIRE, store RELEASE
+    // out: BufferPool__begin_wait: fetch_add ACQ_REL, thread_fence SEQ_CST, load ACQUIRE
+    // out: BufferPool__end_wait: fetch_sub ACQ_REL
+    // out: Link__borrow: load ACQUIRE, compare_exchange ACQ_REL
+    // out: Borrowed__drop: fetch_sub ACQ_REL
+    // out: Core__is_gone: load ACQUIRE
+    // out: Core__is_over: load ACQUIRE
+    // out: Core__leave: store RELEASE, store RELEASE
+    // out: Core__drop: fetch_sub ACQ_REL, fetch_sub ACQ_REL
+    // out: Stop__told: load ACQUIRE
+    // out: Stop__say: fetch_or ACQ_REL
+    // out: Stop__drop: fetch_sub ACQ_REL
+
+    // std.sync's are the runtime's own C.
+    let home = variable("CALX_HOME") ?? String(".")
+    let runtime: List<String> = [read_text(join(home, "runtime/calx_sync.c"))! ?? String()]
+    for name in ["cx_sync_wait", "cx_sync_lock_take", "cx_sync_lock_give"] {
+        println("{name}: {orders(runtime, name)}")
+    }
+    // out: cx_sync_wait: load ACQUIRE
+    // out: cx_sync_lock_take: load RELAXED, compare_exchange ACQUIRE, exchange ACQUIRE, store RELAXED
+    // out: cx_sync_lock_give: store RELAXED, exchange RELEASE
+}
+
+// file: uses.calx
+import std.buffers.{BufferPool}
+import std.ring.{ring}
+import std.stage.{Policy, stage}
+import std.sync.{Stop}
+
+fn main() {
+    let (p, c) = ring<i32>(2)
+    var to = p
+    var from = c
+    var out: List<i32> = []
+    out.reserve(4)
+    _ = to.try_push(1)
+    _ = to.push_or_drop(2)
+    _ = to.try_push_all(out, 0, 0)
+    to.wake()
+    _ = from.try_pop()
+    _ = from.try_pop_all(mut out, 1)
+    _ = from.skip(1)
+    println("{unsafe { from.wait(0) }}")
+
+    let (i, o) = stage<i32>(1, Policy.Refuse)
+    _ = i.send(1)
+    _ = unsafe { o.take(0) }
+    let stop = Stop.new()
+    stop.finish()
+
+    var pool = BufferPool.new(1, 16)
+    let link = pool.link()
+    let id = pool.take()!
+    let m = pool.map(id)!
+    pool.unmap(m)!
+    link.borrow(id)!.give_back()
+    _ = pool.submit(id)!
+    unsafe { pool.withdraw(id)! }
+    link.signal(pool.submit(id)!)!
+    println("{unsafe { pool.wait_done(1, 0) }}")
+    pool.release(id)!
+    link.lose()
+}

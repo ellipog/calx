@@ -1,0 +1,226 @@
+// std.sync's waits, locks and events in a check: std.ring's sleeping consumer, std.stage and a group
+// of std.workers themselves, not models of them, in every order their steps can go in, and what a
+// check says of a wake that comes too soon.
+import std.panic.{isolate}
+import std.ring.{Producer, ring}
+import std.schedule.{Report, every_schedule, explore, point}
+import std.stage.{Input, Policy, stage}
+import std.sync.{Event, Lock, Stop, wait_word, wake_one}
+import std.thread.{Task}
+import std.workers.{Ending, Group, Work}
+
+// Puts in as many as it's told to, and wakes the other end after each. It keeps its end until the
+// other has the last one, since ending wakes it too, which would hide a wake that's lost.
+struct Fills {
+    to: Producer<i32>,
+    most: i32,
+    has_all: Event,
+}
+
+impl Task for Fills {
+    fn run(own self) {
+        var to = self.to
+        for n in 1..=self.most {
+            assert(to.try_push(n) == none)
+            to.wake()
+        }
+        _ = unsafe { self.has_all.wait() }
+    }
+}
+
+fn sleeps(most: i32) {
+    let (to, consumer) = ring<i32>(2)
+    var from = consumer
+    let has_all = Event.manual()
+    let t = unsafe { Thread.spawn(Fills { to: to, most: most, has_all: has_all.share() }) }
+    for n in 1..=most {
+        assert(unsafe { from.wait() } and from.try_pop() == some(n))
+    }
+    has_all.set()
+    assert(not unsafe { from.wait() } and from.is_finished())
+    t.join()
+}
+
+struct Sends {
+    to: Input<i32>,
+    first: i32,
+}
+
+impl Task for Sends {
+    fn run(own self) {
+        for n in self.first..self.first + 2 {
+            match unsafe { self.to.send_within(n, 5) } {
+                Kept => {},
+                Refused(_) => {},
+                Dropped(_) => {},
+                Closed(_) => {},
+            }
+        }
+    }
+}
+
+// Every item that's kept is taken, in the order it was sent.
+fn staged() {
+    let (to, from) = stage<i32>(1, Policy.Refuse)
+    let t = unsafe { Thread.spawn(Sends { to: to, first: 1 }) }
+    var got: List<i32> = []
+    loop {
+        match unsafe { from.take() } {
+            Item(n, missed) => {
+                assert(missed == 0)
+                got.push(n)
+            },
+            Ended(missed) => {
+                assert(missed == 0)
+                break
+            },
+            TimedOut => panic("it has no time limit"),
+        }
+    }
+    t.join()
+    let c = from.counts()
+    assert(u64(got.len()) == c.kept and c.taken == c.kept and got[0] == 1, "{got}")
+}
+
+// A lock keeps what's under it whole: `look` and then `change` by one thread, with no other between.
+struct Changes {
+    lock: Lock,
+    file: *i32,
+    locks: bool,
+}
+
+unsafe impl Send for Changes {}
+
+impl Task for Changes {
+    fn run(own self) {
+        unsafe {
+            let held = if self.locks { some(self.lock.take()) } else { none }
+            let was = self.file.read()
+            point()
+            self.file.write(was + 1)
+            if let h = held {
+                h.give()
+            }
+        }
+    }
+}
+
+fn changes(locks: bool) {
+    unsafe {
+        let file = Box(0).into_ptr()
+        let lock = Lock.new("the file")
+        let a = Thread.spawn(Changes { lock: lock.share(), file: file, locks: locks })
+        let b = Thread.spawn(Changes { lock: lock.share(), file: file, locks: locks })
+        a.join()
+        b.join()
+        let n = file.to_box().value
+        assert(n == 2, "one of two changes was lost")
+    }
+}
+
+// Waits until it's told to stop.
+struct Waits {
+    n: i32,
+}
+
+impl Work for Waits {
+    fn run(own self, stop: Stop) {
+        assert(unsafe { stop.wait() })
+        assert(self.n == 1)
+    }
+}
+
+fn grouped() {
+    var g = Group.new()
+    unsafe {
+        for name in ["one", "two"] {
+            _ = g.start(String(name), Waits { n: 1 })!
+        }
+        let r = g.finish(Ending.Drain)
+        assert(r.panics() == 0)
+    }
+}
+
+// Wrong: it says it's done before it wakes the other, but the other may look just before that, and
+// sleep just after the wake.
+struct Says {
+    word: *u32,
+}
+
+unsafe impl Send for Says {}
+
+impl Task for Says {
+    fn run(own self) {
+        unsafe {
+            wake_one(self.word)
+            self.word.atomic_store_release(1)
+        }
+    }
+}
+
+fn too_soon() {
+    unsafe {
+        let word = Box(0u32).into_ptr()
+        let t = Thread.spawn(Says { word: word })
+        while word.atomic_load_acquire() == 0 {
+            _ = wait_word(word, 0)
+        }
+        t.join()
+        _ = word.to_box()
+    }
+}
+
+fn say(name: str, r: Report) {
+    let how = match r.outcome {
+        Failed { why, .. } => "Failed: {why}",
+        _ => "{r.outcome}",
+    }
+    println("{name}: {how}, {r.runs} runs, {r.threads} threads")
+}
+
+fn main() {
+    say("one item", explore(|| sleeps(1)))
+    // out: one item: Verified, 197 runs, 2 threads
+    say("two items", explore(|| sleeps(2)))
+    // out: two items: Verified, 5378 runs, 2 threads
+    say("a stage", explore(|| staged()))
+    // out: a stage: Verified, 233 runs, 2 threads
+    say("with the lock", explore(|| changes(true)))
+    // out: with the lock: Verified, 2 runs, 3 threads
+    say("without it", explore(|| changes(false)))
+    // out: without it: Failed: assertion failed: one of two changes was lost, 2 runs, 3 threads
+    say("a group", explore(|| grouped()))
+    // out: a group: Verified, 5 runs, 3 threads
+    match isolate(|| every_schedule(|| too_soon())) {
+        ok => println("too soon: fine"),
+        err(p) => println("too soon: {p.message}"),
+    }
+    // out: the body fails in this order, found after 2 orders:
+    // out:     1. main starts
+    // out:     2. main loads atomic 1
+    // out:     3. main goes to sleep on word 1
+    // out:     4. thread 1 starts
+    // out:     5. thread 1 wakes the one that sleeps on word 1
+    // out:     6. main wakes up from word 1
+    // out:     7. main loads atomic 1
+    // out:     8. main goes to sleep on word 1
+    // out:     9. thread 1 stores atomic 1
+    // out:     main waits for another to wake it on word 1
+    // out:   threads wait for something that never comes
+    // out: too soon: it fails in some order
+
+    // What was made outside a check is in the system, and stays as it's left.
+    let e = Event.manual()
+    let l = Lock.new("outside")
+    say("an event of outside", explore(|| e.set()))
+    // out: an event of outside: Failed: an event or a lock made outside what std.schedule runs can't be used inside it, since it would stay as one run left it for the next, 1 runs, 1 threads
+    say("a lock of outside", explore(|| unsafe { l.take() }.give()))
+    // out: a lock of outside: Failed: an event or a lock made outside what std.schedule runs can't be used inside it, since it would stay as one run left it for the next, 1 runs, 1 threads
+    say("one the system sets", explore(|| unsafe {
+        _ = Event.given(1).wait(0)
+    }))
+    // out: one the system sets: Failed: std.schedule can't choose when an event that the system sets is set, so the body of a check can't wait for one, 1 runs, 1 threads
+    e.set()
+    println("{unsafe { e.wait(0) }} {unsafe { l.try_take() } != none}")
+    // out: true true
+}

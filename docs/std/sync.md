@@ -134,7 +134,7 @@ Two threads that each have a lock and wait for the other's wait for ever, and th
 `disk` is taken here with `files` held since main.calx:20:17, but `files` was taken at main.calx:12:17 with `disk` held since main.calx:11:17: each could wait for the other for ever
 ```
 
-A longer way round, through three locks or more, is found as well. A release build checks only that a thread doesn't take a lock it has already, which panics in both.
+A longer way round, through three locks or more, is found as well, and so is a thread that waits for a worker of a [group](workers.md) with a lock that the worker takes. A release build checks only that a thread doesn't take a lock it has already, which panics in both.
 
 `try_take` never waits, so it's never against the order. A `Held` can't go to another thread.
 

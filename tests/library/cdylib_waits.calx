@@ -1,0 +1,190 @@
+// A library's threads that wait in a stage, for a signal, in a ring, for a pool's buffer or for the
+// workers of a group all end once its host has called `calx_shutdown`, with and without a limit to
+// the wait: none sleeps on, or goes round and round on a wait that doesn't sleep any more. Then the
+// library starts again, and it's the same.
+// mode: once
+// file: main.calx
+import std.c.{CLibrary}
+import std.env.{os, script, variable}
+import std.io.{flush}
+import std.path.{join, parent_dir}
+import std.process.{Command}
+import std.thread.{sleep}
+
+const NAMES: [str; 9] = ["take", "take for a minute", "send_within", "send_within for a minute", "signal.wait", "ring", "take_within", "wait_done", "finish"]
+
+// Which of the waits have ended, once all have or five seconds are over, and how.
+unsafe fn ended(board: *u8) -> String {
+    unsafe {
+        let words = board.cast<u32>()
+        var tries = 0
+        while tries < 5000 {
+            var all = true
+            for i in 0..NAMES.len() {
+                all = all and words.add(i + 1).atomic_load_acquire() != 0
+            }
+            if all {
+                break
+            }
+            sleep(1000000)
+            tries += 1
+        }
+        var said: List<String> = []
+        for i in 0..NAMES.len() {
+            match words.add(i + 1).atomic_load_acquire() {
+                0 => said.push("{NAMES[i]} goes on"),
+                1 => {},
+                _ => said.push("{NAMES[i]} gave something else"),
+            }
+        }
+        return if said.is_empty() { String("all ended") } else { said.join(", ") }
+    }
+}
+
+fn main() {
+    let calx = variable("CALX") ?? String("calx")
+    let dir = parent_dir(script()!)!
+    let file = match os() {
+        "windows" => String("core.dll"),
+        "macos" => String("libcore.dylib"),
+        _ => String("libcore.so"),
+    }
+    for mode in ["debug", "release"] {
+        var words: List<String> = ["build", "--cdylib", "core.calx", "-o", "{mode}/{file}"]
+        if mode == "release" {
+            words.push("--release")
+        }
+        let built = Command.new(calx.copy()).args(words).dir(dir.copy()).output()!
+        if not built.status.success() {
+            println("{built.text()}{built.error_text()}")
+            continue
+        }
+        let lib = unsafe { CLibrary.open(join(dir.copy(), "{mode}/{file}"))! }
+        let init = unsafe { lib.symbol("calx_init").to_fn<extern "C" fn()>() }
+        let shutdown = unsafe { lib.symbol("calx_shutdown").to_fn<extern "C" fn() -> i32>() }
+        let start = unsafe { lib.symbol("core_start").to_fn<extern "C" fn() -> *u8>() }
+        for _ in 0..2 {
+            unsafe {
+                init()
+                let board = start()
+                _ = shutdown()
+                println("{mode}: {ended(board)}")
+                flush()
+            }
+        }
+    }
+    // out: debug: all ended
+    // out: debug: all ended
+    // out: release: all ended
+    // out: release: all ended
+}
+
+// file: core.calx
+import std.buffers.{BufferPool}
+import std.ring.{ring}
+import std.signal
+import std.stage.{Policy, Sent, Took, stage}
+import std.sync.{FOREVER, Stop}
+import std.thread.{Task, sleep}
+import std.workers.{Ending, Group, Work}
+
+const MINUTE: u64 = 60000000000
+
+// The board the threads write on, which outlives the library's run: how many are about to wait, and then
+// what each wait gave: 1 for what it gives as the library stops, and 2 for anything else.
+extern "C" {
+    fn malloc(n: usize) -> *u8
+}
+
+struct Waiter {
+    board: usize
+    which: usize
+}
+
+// Goes on until it's told to end now, however long that takes.
+struct Stubborn {}
+
+impl Work for Stubborn {
+    fn run(own self, stop: Stop) {
+        while not stop.is_cancelled() {
+            unsafe {
+                sleep(1000000)
+            }
+        }
+    }
+}
+
+// Waits for what never comes, since this thread has the other end itself.
+unsafe fn waits(which: usize) -> bool {
+    unsafe {
+        let ns = if which % 2 == 0 { FOREVER } else { MINUTE }
+        match which {
+            0 | 1 => {
+                let (to, from) = stage<i32>(1, Policy.Refuse)
+                let got = from.take(ns)
+                to.close()
+                return match got {
+                    Took.Ended(_) => true,
+                    _ => false,
+                }
+            },
+            2 | 3 => {
+                let (to, from) = stage<i32>(1, Policy.Refuse)
+                _ = to.send(1)
+                let sent = to.send_within(2, ns)
+                from.close()
+                return match sent {
+                    Sent.Refused(_) => true,
+                    _ => false,
+                }
+            },
+            4 => return signal.wait(60000) == none,
+            5 => {
+                let (_to, from) = ring<i32>(1)
+                var c = from
+                return not c.wait()
+            },
+            6 => {
+                var pool = BufferPool.new(1, 16)
+                let only = pool.take()!
+                let other = pool.take_within(MINUTE)
+                pool.release(only)!
+                return other == none
+            },
+            7 => return not BufferPool.new(1, 16).wait_done(1),
+            _ => {
+                var g = Group.new()
+                _ = g.start(String("stubborn"), Stubborn {})!
+                return g.finish(Ending.DrainWithin(MINUTE)).panics() == 0
+            },
+        }
+    }
+}
+
+impl Task for Waiter {
+    fn run(own self) {
+        unsafe {
+            let words = self.board.to_ptr<u32>()
+            _ = words.atomic_fetch_add_acq_rel(1)
+            let right = waits(self.which)
+            words.add(self.which + 1).atomic_store_release(if right { 1 } else { 2 })
+        }
+    }
+}
+
+@export_c
+fn core_start() -> *u8 {
+    unsafe {
+        let board = malloc(40).cast<u32>()
+        board.zero(10)
+        for which in 0usize..9 {
+            _ = Thread.spawn(Waiter { board: board.addr(), which: which })
+        }
+        while board.atomic_load_acquire() < 9 {
+            sleep(1000000)
+        }
+        // Most are asleep by now; one that isn't has to find out all the same.
+        sleep(20000000)
+        return board.cast<u8>()
+    }
+}
