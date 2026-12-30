@@ -6439,13 +6439,19 @@ private:
             return;
         }
         // Nothing a call passes for it owns memory: a literal's `String` points at the program's
-        // text, and an empty list, `[]`, has nothing to point at (CLX-108).
+        // text, an empty list points at nothing, and `none` has no payload (CLX-108).
         const Type* inner = t->kind == TypeKind::optional ? t->elem : t;
         bool empty_list = t->kind == TypeKind::list && v->kind == ExprKind::array_lit && v->parts->elems.size() == 0 && !v->parts->repeat;
         if (!empty_list && !is_copy(inner) && inner != T.string) {
-            error(v->span, a_type(t) + " parameter can't have a default; give it a `Copy` type, a `String`, an optional of one, or a "
-                                       "list whose default is `[]`");
-            return;
+            if (t->kind != TypeKind::optional) {
+                error(v->span, a_type(t) + " parameter can't have a default; give it a `Copy` type, a `String`, an optional of one, or a "
+                                           "list whose default is `[]`");
+                return;
+            }
+            if (v->kind != ExprKind::none_lit) {
+                error(v->span, a_type(t) + " parameter can only have `none` as its default");
+                return;
+            }
         }
         std::vector<Local*> saved_visible;
         std::vector<std::size_t> saved_marks;
