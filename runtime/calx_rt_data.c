@@ -575,6 +575,13 @@ static inline find_m find_mask_neon(find_v v) {
 #define FIND_AT(m) ((cx_usize)(__builtin_ctzll(m) >> 2))
 #define FIND_ALL 0x8888888888888888ull
 #endif
+#if defined(FIND_STEP)
+static inline find_v find_pair(const cx_u8* p, cx_usize k1, cx_usize k2, cx_u8 c1, cx_u8 c2) {
+    find_v a = *(const find_v*)(p + k1);
+    find_v b = *(const find_v*)(p + k2);
+    return (a == (char)c1) & (b == (char)c2);
+}
+#endif
 cx_usize cx_bytes_find_rare(const cx_u8* hay, cx_usize len, const cx_u8* needle, cx_usize n, cx_usize k) {
     if (n == 0) return 0;
     if (n > len) return CX_NOT_FOUND;
@@ -589,10 +596,23 @@ cx_usize cx_bytes_find_rare(const cx_u8* hay, cx_usize len, const cx_u8* needle,
 #if defined(FIND_STEP)
     /* Each step's loads end at p + k + FIND_STEP - 1, which is inside the text while the starts it
      * tests, up to p + FIND_STEP - 1, are no later than `last`. */
+    /* On a long search with no candidate in the first step, reject four steps with one mask.
+     * A nonzero mask says only that a candidate exists. Resume in order at that block, since a
+     * low lane of a later step may come after a high lane of an earlier one. */
+    if (last >= 5 * FIND_STEP - 1 && !FIND_MASK(find_pair(hay, k1, k2, c1, c2))) {
+        p = FIND_STEP;
+        while (p <= last && last - p >= 4 * FIND_STEP - 1) {
+            const cx_u8* q = hay + p;
+            find_v a = find_pair(q, k1, k2, c1, c2);
+            find_v b = find_pair(q + FIND_STEP, k1, k2, c1, c2);
+            find_v c = find_pair(q + 2 * FIND_STEP, k1, k2, c1, c2);
+            find_v d = find_pair(q + 3 * FIND_STEP, k1, k2, c1, c2);
+            if (FIND_MASK((a | b) | (c | d))) break;
+            p += 4 * FIND_STEP;
+        }
+    }
     while (p <= last && last - p >= FIND_STEP - 1) {
-        find_v a = *(const find_v*)(hay + p + k1);
-        find_v b = *(const find_v*)(hay + p + k2);
-        find_m m = FIND_MASK((a == (char)c1) & (b == (char)c2));
+        find_m m = FIND_MASK(find_pair(hay + p, k1, k2, c1, c2));
         while (m) {
             cx_usize j = p + FIND_AT(m);
             if (bytes_same(hay + j, needle, n)) return j;
