@@ -25,9 +25,11 @@ unsafe fn gave(board: *u8) -> u32 {
     }
 }
 
-// Hears of the library's panics, and says nothing.
+// Counts the library's panics.
 @export_c
-fn quiet(_: *u8, _: *const u8) {}
+fn heard(count: *u8, _: *const u8) {
+    _ = unsafe { count.cast<u32>().atomic_fetch_add_acq_rel(1) }
+}
 
 fn main() {
     let calx = variable("CALX") ?? String("calx")
@@ -69,9 +71,21 @@ fn main() {
             println("{mode}: {gave(second)}")
             _ = shutdown()
             init()
-            lib.symbol("calx_on_panic").to_fn<extern "C" fn(extern "C" fn(*u8, *const u8), *u8)>()(quiet, 0usize.to_ptr<u8>())
-            println("{mode}: {lib.symbol("core_lock").to_fn<extern "C" fn() -> i32>()()} {shutdown()}")
+            var panics: List<u32> = [0]
+            let count = panics.as_mut_ptr()
+            lib.symbol("calx_on_panic").to_fn<extern "C" fn(extern "C" fn(*u8, *const u8), *u8)>()(heard, count.cast<u8>())
+            println("{mode}: {lib.symbol("core_lock").to_fn<extern "C" fn() -> i32>()()} {shutdown()} {count.atomic_load_acquire()}")
+            // Here the thread with the lock panics once the library has stopped, and maybe started again.
             init()
+            lib.symbol("core_late").to_fn<extern "C" fn()>()()
+            let status = shutdown()
+            init()
+            var tries = 0
+            while count.atomic_load_acquire() < 4 and tries < 10000 {
+                sleep(1000000)
+                tries += 1
+            }
+            println("{mode}: {status} {count.atomic_load_acquire()}")
             lib.symbol("core_globals").to_fn<extern "C" fn(i32)>()(1)
             _ = shutdown()
             init()
@@ -81,11 +95,13 @@ fn main() {
     }
     // out: debug: 31
     // out: debug: 3100
-    // out: debug: 2 101
+    // out: debug: 2 101 2
+    // out: debug: 0 4
     // out: debug: 0
     // out: release: 31
     // out: release: 3100
-    // out: release: 2 101
+    // out: release: 2 101 2
+    // out: release: 0 4
     // out: release: 0
 }
 
@@ -182,6 +198,38 @@ impl Task for Fails {
             panic("it ends with the lock")
         }
         h.give()
+    }
+}
+
+// Panics with the lock once the library's end has ended its wait.
+struct FailsLate {
+    lock: Lock
+    has: Event
+    never: Event
+}
+
+impl Task for FailsLate {
+    fn run(own self) {
+        let h = unsafe { self.lock.take() }
+        self.has.set()
+        if not unsafe { self.never.wait() } {
+            unsafe { sleep(50000000) }
+            panic("it ends with the lock")
+        }
+        h.give()
+    }
+}
+
+/// Starts a thread that panics with a lock once the library has stopped, and one that waits for it.
+@export_c
+fn core_late() {
+    let lock = Lock.new("device")
+    let has = Event.manual()
+    unsafe {
+        _ = Thread.spawn(FailsLate { lock: lock.share(), has: has.share(), never: Event.manual() })
+        _ = has.wait()
+        _ = Thread.spawn(Waits { lock: lock.share() })
+        sleep(20000000)
     }
 }
 

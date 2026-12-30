@@ -153,7 +153,7 @@ A longer way round, through three locks or more, is found as well. A release bui
 
 A thread of a [static or shared library](../reference/embedding.md) that waits in any of these is woken when the host calls `calx_shutdown`. Its wait gives what it gives when the time is up, and so does every one after it, at once, so a loop that waits looks at `stopping` of `std.thread` too, or gets out when a wait without a limit gives `false`.
 
-A thread that waits for a `Lock` goes on waiting, since the thread that has it gives it back as it ends. A thread that panics doesn't, so once a panic has stopped the library, `take` panics rather than wait, and that ends the thread.
+A thread that waits for a `Lock` goes on waiting, since the thread that has it gives it back as it ends. A thread that panics doesn't, so once one of the library's threads has panicked, before the library stopped or after, `take` panics rather than wait, and that ends the thread.
 
 WebAssembly modules have no threads, so `std.sync` isn't there.
 

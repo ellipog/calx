@@ -65,7 +65,7 @@ CX_COLD void cx_panic_text(const char* at, const char* message);
  * that sleep here once it has. */
 int cx_staticlib_told(void);
 extern void (*cx_staticlib_wake_sync)(void);
-/* In calx_rt_par.c: whether it was a panic that stopped it. */
+/* In calx_rt_par.c: whether a thread of it has panicked. */
 int cx_staticlib_panicked(void);
 #define TOLD() cx_staticlib_told()
 #define PANICKED() cx_staticlib_panicked()
@@ -699,7 +699,7 @@ void cx_sync_lock_drop(cx_usize at) {
 cx_u64 cx_sync_lock_node(cx_usize at) { return ((const struct cx_sync_lock*)(uintptr_t)at)->node; }
 
 /* Takes the lock, or with `wait` 0 only if it's free. Gives 1 if it has it, 0 if it hasn't, 2 if this
- * thread has it already, which would wait for itself, and 3 if a panic has stopped the static library
+ * thread has it already, which would wait for itself, and 3 if a thread of the static library has panicked
  * while another has it, which may be the one that panicked and never gives it back. */
 cx_u32 cx_sync_lock_take(cx_usize at, cx_bool wait) {
     struct cx_sync_lock* l = (struct cx_sync_lock*)(uintptr_t)at;

@@ -340,8 +340,8 @@ impl Lock {
 
     /// Waits until no thread has the lock, and takes it, until the `Held` this gives ends. Panics if
     /// this thread has it already, since it would wait for itself, and, in a debug build, if taking
-    /// it goes against the order it was taken in before. In a static library that a panic has stopped it
-    /// panics rather than wait, since the thread that has the lock may be the one that panicked.
+    /// it goes against the order it was taken in before. In a static library a thread of which has
+    /// panicked, it panics rather than wait, since that thread may be the one that has the lock.
     @track_caller
     pub unsafe fn take(self) -> Held {
         unsafe {
@@ -352,7 +352,7 @@ impl Lock {
             }
             match cx_sync_lock_take(self.at, true) {
                 2 => panic("this thread has the lock already, so it would wait for itself for ever"),
-                3 => panic("the library has stopped with a panic, so the lock may never be given back"),
+                3 => panic("a thread of the library has panicked, so the lock may never be given back"),
                 _ => {},
             }
             if checked {
