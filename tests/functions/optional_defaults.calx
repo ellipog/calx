@@ -19,7 +19,27 @@ fn present(items: own List<String>? = none) -> bool {
     return items != none
 }
 
+@handle
+struct Ticket {
+    id: i32
+}
+
+impl Ticket {
+    fn drop(mut self) {
+        println("drop {self.id}")
+    }
+}
+
+fn consume(ticket: own Ticket? = none) {
+    println("{ticket != none}")
+}
+
 fn main() {
+    // Only an explicitly supplied handle has a drop to run.
+    consume()                               // out: false
+    consume(none)                           // out: false
+    consume(some(Ticket { id: 7 }))          // out: true
+    // out: drop 7
     let slot = Slot { index: 3 }
     println(slot.describe())                                   // out: 3 none false
     println(slot.describe(none))                               // out: 3 none false
