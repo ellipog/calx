@@ -1,0 +1,122 @@
+// Raw blocks and standard LZ4 frames. The Java stream has its own tests.
+import std.bytes.{from_hex, hex}
+import std.lz4.{compress_block, compress_block_into, compress_frame, compress_frame_into, decompress_block, decompress_block_into, decompress_frame, decompress_frame_into}
+
+fn check_block(bytes: List<u8>, limit: usize) -> String {
+    var out = "abcd".to_bytes()
+    return match decompress_block_into(bytes, 0, bytes.len(), limit, mut out) {
+        ok(n) => "{n} {hex(out)}",
+        err(e) => if out == "abcd".to_bytes() { "{e}" } else { "changed output" },
+    }
+}
+
+fn check_frame(bytes: List<u8>, limit: usize) -> String {
+    var out = "abcd".to_bytes()
+    return match decompress_frame_into(bytes, 0, bytes.len(), limit, mut out) {
+        ok(n) => "{n} {hex(out)}",
+        err(e) => if out == "abcd".to_bytes() { "{e}" } else { "changed output" },
+    }
+}
+
+fn main() {
+    let text = "hello hello hello hello hello hello".to_bytes()
+    let raw = from_hex("6f68656c6c6f200600055068656c6c6f")!
+    println(hex(compress_block([])))    // out: 00
+    println(check_block([0], 0))    // out: 0 61626364
+    println("{decompress_block(raw, text.len())! == text}")    // out: true
+    println(check_block(raw, text.len() - 1))    // out: longer than the limit when decompressed
+    println(check_block([], 100))    // out: the data ends early
+    println(check_block([0xf0, 255], 1000))    // out: the data ends early
+    println(check_block([0x1f, 65, 1, 0, 255], 1000))    // out: the data ends early
+    println(check_block([0x10, 65, 0, 0, 0x50, 1, 2, 3, 4, 5], 100))    // out: corrupt data
+    // An output prefix cannot supply history. The final match needs twelve bytes
+    // from its start to the end and it must leave at least five literal bytes.
+    println(check_block([3, 4, 0, 0x50, 1, 2, 3, 4, 5], 100))    // out: corrupt data
+    println(check_block([0x12, 65, 1, 0, 0x50, 1, 2, 3, 4, 5], 100))    // out: corrupt data
+    println(check_block([0x14, 65, 1, 0, 0x40, 1, 2, 3, 4], 100))    // out: corrupt data
+    println(check_block([0x13, 65, 1, 0, 0x50, 1, 2, 3, 4, 5], 13))    // out: 13 6162636441414141414141410102030405
+
+    println(hex(compress_frame([])))    // out: 04224d186c7000000000000000000300000000055dcc02
+    println(hex(compress_frame("abc".to_bytes())))    // out: 04224d186c700300000000000000200300008061626300000000ff53d132
+    println(check_frame(compress_frame([]), 0))    // out: 0 61626364
+    println(check_frame(from_hex("04224d186040820000008000000000")!, 0))    // out: 0 61626364
+    println(check_frame(from_hex("04224d1860408201000180")!, 100))    // out: corrupt data
+    // A complete but invalid compressed block differs from a cut-off frame.
+    println(check_frame(from_hex("04224d1860408201000000f000000000")!, 16))    // out: corrupt data
+    println(check_block([0xf0], 16))    // out: the data ends early
+    // The declared 64 KiB maximum applies to decoded bytes too.
+    var edge = from_hex("04224d186040820b0100001f610100")!
+    for _ in 0..256 { edge.push(255) }
+    let ext = edge.len()
+    edge.extend(from_hex("e750010203040500000000")!)
+    let exact = decompress_frame(edge, 65537)!
+    println("{exact.len()} {exact[65530]} {exact[65535]}")    // out: 65536 97 5
+    edge[ext] = 0xe8
+    println(check_frame(edge, 65537))    // out: corrupt data
+
+    // Block checksum, content size and content checksum.
+    let checked = from_hex("04224d185c402300000000000000f8100000006f68656c6c6f200600055068656c6c6f7220b52800000000bd9cd674")!
+    println("{decompress_frame(checked, text.len())! == text}")    // out: true
+    for i in [14usize, 35, 43] {
+        var bad = checked.copy()
+        bad[i] = bad[i] ^ 1
+        println(check_frame(bad, 100))
+        // out: checksum mismatch
+        // out: checksum mismatch
+        // out: checksum mismatch
+    }
+    var truncated = true
+    for end in 0usize..checked.len() {
+        if check_frame(checked[0..end].copy(), 100) != "the data ends early" { truncated = false }
+    }
+    println("{truncated}")    // out: true
+    // Bad sizes with valid header checksums.
+    println(check_frame(from_hex("04224d1868400200000000000000a00300008061626300000000")!, 10))    // out: corrupt data
+    println(check_frame(from_hex("04224d1868400400000000000000cd0300008061626300000000")!, 10))    // out: corrupt data
+    println(check_frame(from_hex("04224d186840ffffffffffffffffa70300008061626300000000")!, 10))    // out: longer than the limit when decompressed
+    // Invalid flags, reserved BD bits, block size, external dictionary and version.
+    for h in ["04224d1842404a00000000", "04224d184041cb00000000", "04224d1840306600000000", "04224d1841409800000000", "04224d188040ec00000000"] {
+        println(check_frame(from_hex(h)!, 100))
+        // out: corrupt data
+        // out: corrupt data
+        // out: corrupt data
+        // out: corrupt data
+        // out: corrupt data
+    }
+
+    // Stored 'abcd', then a match four bytes back in a linked block.
+    let linked = from_hex("04224d184040c004000080616263640900000003040050313233343500000000")!
+    println(String.from_utf8(decompress_frame(linked, 16)!)!)    // out: abcdabcdabc12345
+    println(check_frame(linked, 15))    // out: longer than the limit when decompressed
+    println(check_frame(from_hex("04224d1860408204000080616263640900000003040050313233343500000000")!, 16))    // out: corrupt data
+    var frames = compress_frame("abcd".to_bytes())
+    frames.extend(from_hex("5f2a4d1803000000616263")!)
+    let boundary = frames.len()
+    frames.extend(linked)
+    println(String.from_utf8(decompress_frame(frames, 20)!)!)    // out: abcdabcdabcdabc12345
+    println(check_frame(frames, 19))    // out: longer than the limit when decompressed
+    frames.truncate(boundary)
+    frames.extend(from_hex("04224d184040c00900000003040050313233343500000000")!)
+    println(check_frame(frames, 20))    // out: corrupt data
+    println(check_frame(from_hex("502a4d18ffffffff")!, 0))    // out: the data ends early
+
+    // One raw block can exceed 64 KiB. The frame breaks after 4 MiB.
+    let large: List<u8> = [97u8; 4194307]
+    var wire: List<u8> = [1]
+    compress_block_into(large, 1, large.len() - 1, mut wire)
+    let mid = wire.len()
+    compress_frame_into(large, 1, large.len() - 1, mut wire)
+    wire.push(2)
+    var plain: List<u8> = [42]
+    let n = decompress_block_into(wire, 1, mid, large.len(), mut plain)!
+    let m = decompress_frame_into(wire, mid, wire.len() - 1, large.len(), mut plain)!
+    println("{n} {m} {wire[0]} {plain[0]} {plain.len()}")    // out: 4194305 4194305 1 42 8388611
+    println("{plain[1..1 + n] == large[1..1 + n]} {plain[1 + n..] == large[1..1 + m]}")    // out: true true
+
+    // A match at the same low sixteen bits is not necessarily the same match.
+    var varied = List<u8>()
+    for i in 0usize..200000 {
+        varied.push(u8.wrap(i * 29 + i / 371))
+    }
+    println("{decompress_block(compress_block(varied), varied.len())! == varied}")    // out: true
+}

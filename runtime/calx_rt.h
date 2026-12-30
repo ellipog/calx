@@ -2783,6 +2783,11 @@ CX_FN(cx_u32, cx_oh_trim_size, (const cx_ohead* h));
 CX_FN(cx_u64*, cx_plugin_set_interrupt_position, (cx_u64* position));
 CX_FN(cx_u64*, cx_plugin_set_interrupt_timing, (cx_u64* timing));
 
+/* Raw LZ4 blocks and frame payloads. The compressor needs n + n/255 + 32 bytes.
+ * The decoder reads at most history bytes before dst and writes at most room. */
+CX_FN(cx_usize, cx_lz4_compress_block, (const cx_u8* src, cx_usize n, cx_u8* out));
+CX_FN(cx_i64, cx_lz4_decode_block, (const cx_u8* in, cx_usize n, cx_u8* dst, cx_usize room, cx_usize history));
+
 /* Bounds checks. */
 CX_INLINE cx_usize cx_index(cx_usize i, cx_usize length, const char* at) {
     if (__builtin_expect(i >= length, 0)) cx_panic_index(i, length, at);
