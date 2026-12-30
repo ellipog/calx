@@ -1,4 +1,5 @@
 #include "moves.h"
+#include "incr.h"
 #include "jobs.h"
 
 #include <algorithm>
@@ -45,9 +46,190 @@ Local* place_root(const Expr* e) {
     }
 }
 
+// A list or a `String` that a loop would keep from one pass to the next (`Local::kept_in`), and the
+// function or closure the loop is in.
+struct Kept {
+    Item* fn;
+    Local* local;
+};
+
+// Whether anything can tell that a list or a `String` that starts empty has memory: by asking how
+// much room it has, or for a pointer to it, which is null when it has none. That's the code that
+// names it, or a function it's given to, however far down. One given to code that isn't known counts
+// as asked.
+//
+// Each function's body is gone over once, for everything that's named in it, so many loops in one
+// function don't go over it many times.
+class Rooms {
+public:
+    Rooms(const Names& names, const Sources& sources) : names_(names), sources_(sources) {}
+
+    bool asked(const Item* fn, const Local* l) {
+        const Item* in = fn;
+        while (in->closure_in) in = in->closure_in;
+        home_ = !in->origin && sources_.file(in->module->file).text.size() <= kLargeModuleBytes ? in->module : nullptr;
+        std::unordered_map<const Local*, bool>& known = known_[home_];
+        std::vector<Given> todo{{fn, l}};
+        std::unordered_set<const Local*> seen{l};
+        for (std::size_t i = 0; i < todo.size(); i++) {
+            auto [f, name] = todo[i];
+            if (auto it = known.find(name); it != known.end()) {
+                if (it->second) return known[l] = true;
+                continue;
+            }
+            const Body& body = uses(f);
+            auto at = body.find(name);
+            if (at == body.end()) continue;
+            const Uses& u = at->second;
+            // The standard library's functions use a pointer along with the length.
+            bool yes = u.room || u.unknown || (u.pointer && !(f->module && is_std(f->module)));
+            for (const Given& g : u.given) {
+                if (g.fn && tells_nothing(g.fn)) continue;
+                if (g.fn && !can_tell(g.fn)) yes = true;
+                else if (seen.insert(g.local).second) todo.push_back({g.fn ? g.fn : f, g.local});
+            }
+            if (yes) return known[name] = known[l] = true;
+        }
+        for (const Local* s : seen) known.emplace(s, false);
+        return false;
+    }
+
+private:
+    // Another name for the list: a parameter of `fn`, or, where that's null, a name a pattern binds
+    // in the same function.
+    struct Given {
+        const Item* fn;
+        const Local* local;
+    };
+
+    // What a function does with something it names.
+    struct Uses {
+        bool room = false;     // asks how much room it has
+        bool pointer = false;  // asks for a pointer to what it holds
+        bool unknown = false;  // gives it to code that isn't known
+        std::vector<Given> given;
+    };
+    using Body = std::unordered_map<const Local*, Uses>;
+
+    const Body& uses(const Item* f) {
+        auto [it, first] = bodies_.try_emplace(f);
+        if (first) {
+            body_ = &it->second;
+            walk(f->body);
+        }
+        return it->second;
+    }
+
+    // The list or text that `e` names, or null.
+    static const Local* named_by(const Expr* e) {
+        if (!e || !is_local_name(e) || !e->local || !e->local->type) return nullptr;
+        TypeKind k = e->local->type->kind;
+        return k == TypeKind::list || k == TypeKind::string || k == TypeKind::str ? e->local : nullptr;
+    }
+
+    // What `f` does with what it's given counts as known only where a change to its body also makes
+    // the C of the function with the loop again, as an incremental build has it: a generic function's
+    // body is a part of what its module shows, and `home_` is made again whole. It's null for an
+    // instance, whose C isn't its own module's, and in a module so large that only the functions that
+    // changed are made again. It never asks whether the module is one that didn't change
+    // (`Module::is_stub`), as the C would then depend on what was built before.
+    bool can_tell(const Item* f) const {
+        if (!f || !f->body || f->body_skipped || f->isolate || f->is_extern || !f->module) return false;
+        return f->origin || f->module == home_;
+    }
+
+    // A function of the standard library that isn't generic. A build after a change doesn't check
+    // those again, so what they do can't be looked up. They use a list's room and its pointer to
+    // fill it and to read it, and none gives a different result for it. One that does, as
+    // `Consumer.try_pop_all` of `std.ring`, has to be generic.
+    bool tells_nothing(const Item* f) const { return !f->origin && f->module && is_std(f->module) && f->module != home_; }
+
+    bool is_std(const Module* m) const {
+        return m->builtin || (!m->name.parts.empty() && names_.text(m->name.parts[0]) == "std");
+    }
+
+    void walk(Block* b) {
+        if (b) each_child(b, [&](Expr* x) { walk(x); }, [&](Block* c) { walk(c); });
+    }
+
+    void walk(Expr* e) {
+        if (const Local* l = named_by(e); l && e->parts->to_dyn) (*body_)[l].unknown = true;
+        if (e->kind == ExprKind::call) call(e);
+        // A closure names what's around it as the code there does.
+        if (e->kind == ExprKind::closure && e->item && e->item->body) walk(e->item->body);
+        // A name for all of what's matched is another name for it.
+        if (e->kind == ExprKind::match) {
+            if (const Local* l = named_by(e->parts->scrutinee)) {
+                for (const MatchArm& a : e->parts->arms) named(a.pattern, (*body_)[l]);
+            }
+        }
+        each_child(e, [&](Expr* x) { walk(x); }, [&](Block* b) { walk(b); });
+    }
+
+    static void named(const Pattern* p, Uses& u) {
+        if (p->kind == PatternKind::or_) {
+            for (const Pattern* x : p->elems) named(x, u);
+        }
+        if (p->kind == PatternKind::binding && p->local) u.given.push_back({nullptr, p->local});
+    }
+
+    void call(const Expr* e) {
+        const Local* self = e->callee && e->callee->kind == ExprKind::field ? named_by(e->callee->lhs) : nullptr;
+        switch (e->call) {
+            case CallKind::builtin_method:
+                if (!self) return;
+                if (e->bmethod == BMethod::capacity) (*body_)[self].room = true;
+                if (e->bmethod == BMethod::as_ptr || e->bmethod == BMethod::as_mut_ptr) (*body_)[self].pointer = true;
+                return;
+            case CallKind::builtin:
+                if (e->builtin != Builtin::addr_of) return;
+                for (const Arg& a : e->args) {
+                    if (const Local* l = named_by(a.value)) (*body_)[l].room = true;
+                }
+                return;
+            case CallKind::fn:
+            case CallKind::method: {
+                for (std::size_t i = 0; i < e->ordered_args.size(); i++) {
+                    const Local* l = named_by(e->ordered_args[i]);
+                    if (!l) continue;
+                    Uses& u = (*body_)[l];
+                    if (!e->item || i >= e->item->params.size() || !e->item->params[i].local) u.unknown = true;
+                    else u.given.push_back({e->item, e->item->params[i].local});
+                }
+                auto placed = [&](const Local* l) {
+                    return std::any_of(e->ordered_args.begin(), e->ordered_args.end(), [&](const Expr* x) { return named_by(x) == l; });
+                };
+                if (self && !placed(self)) (*body_)[self].unknown = true;
+                for (const Arg& a : e->args) {
+                    if (const Local* l = named_by(a.value); l && !placed(l)) (*body_)[l].unknown = true;
+                }
+                return;
+            }
+            // Which function runs isn't known.
+            case CallKind::value:
+            case CallKind::dyn:
+                if (self) (*body_)[self].unknown = true;
+                for (const Arg& a : e->args) {
+                    if (const Local* l = named_by(a.value)) (*body_)[l].unknown = true;
+                }
+                return;
+            default: return;
+        }
+    }
+
+    const Names& names_;
+    const Sources& sources_;
+    const Module* home_ = nullptr;
+    std::unordered_map<const Module*, std::unordered_map<const Local*, bool>> known_;  // by `home_`
+    std::unordered_map<const Item*, Body> bodies_;
+    Body* body_ = nullptr;  // of the function being gone over
+};
+
 class Pass {
 public:
-    Pass(MoveContext ctx, bool report) : ctx_(ctx), report_(report) {}
+    // `kept` is given each list and `String` that a loop keeps, unless something asks for its room
+    // (`Rooms`). Without it, none are kept.
+    Pass(MoveContext ctx, bool report, std::vector<Kept>* kept) : ctx_(ctx), report_(report), kept_(kept) {}
 
     void run(Item* f) {
         closure_ = f->is_closure;
@@ -542,6 +724,7 @@ private:
     // --- functions and blocks --------------------------------------------------------------------
 
     void body(Item* f) {
+        self_ = f;
         st_ = State{};
         scopes_.clear();
         loops_.clear();
@@ -624,6 +807,7 @@ private:
             case StmtKind::expr: expr(s->value, Use::view); break;
             case StmtKind::return_:
             case StmtKind::fail:
+                if (scan_ && calls_itself(s->value)) turns_.insert(loop_scan_.begin(), loop_scan_.end());
                 if (s->value) leave_with(s->value, 0);
                 s->drops = drops_from(0);
                 st_ = dead_state();
@@ -676,9 +860,17 @@ private:
                 declare(s->local);
                 if (scan_) {
                     given(s->local, s->value);
+                    if (s->is_var && !loop_scan_.empty() && starts_empty(s->value)) {
+                        starts_[loop_scan_.back()].push_back(s->local);
+                    }
                 } else {
                     keep_parts(s->value, p, s->local);
                     split_first(s->value, s->local);
+                    if (list_literal(s->value)) {
+                        // Nothing moves or changes it, so its elements needn't outlive its scope.
+                        s->value->stays = !s->local->is_var && !touched(s->local);
+                        s->local->stack_parts = s->value->stays ? s->value : nullptr;
+                    }
                     var_views(s->local);
                 }
                 // An arena list holds its arena until its scope ends (D114).
@@ -1149,12 +1341,72 @@ private:
         return breaks;
     }
 
+    // --- a list or a `String` made on each pass of a loop -----------------------------------------
+    //
+    // `var line = String()` in a loop's body, filled and dropped on each pass, would allocate and
+    // free on each. Its memory waits in a hidden local of the loop's instead, for the next pass to
+    // start with: a pass still starts with it empty, and leaving the loop, any way, frees it. One
+    // that moves away takes its memory along, so there'd be nothing to keep.
+
+    // A new, empty list or `String`: `List<T>()`, `String()` or `[]`.
+    static bool starts_empty(const Expr* e) {
+        const Type* t = e->type;
+        if (!t || (t->kind != TypeKind::string && t->kind != TypeKind::list)) return false;
+        if (t->boxed || t->shared || t->arena_list) return false;
+        return (e->kind == ExprKind::call && e->call == CallKind::construct && e->args.empty()) ||
+               (e->kind == ExprKind::array_lit && e->parts->elems.empty() && !e->parts->repeat);
+    }
+
+    // Whether the program can't tell that `l` starts with memory, as it can by asking how much room
+    // it has (`Rooms`). A closure's own pass sees what it does with it.
+    bool can_keep(const Local* l) const { return !moved_any_.count(l) && !l->captured && !l->shows_room; }
+
+    // Whether `e`, what a `return` gives back, is a call of the function it's in. A release build
+    // makes that a jump where nothing is left to free after it, so a loop with one keeps nothing.
+    bool calls_itself(const Expr* e) const {
+        if (e && e->kind == ExprKind::try_) e = e->lhs;
+        return e && e->kind == ExprKind::call && e->item && e->item == self_;
+    }
+
+    // At the start of the real walk of the loop `at`: declares what holds its lists' memory, in the
+    // scope around it.
+    Slice<Local*> keep_from_passes(const void* at) {
+        std::vector<Local*> out;
+        if (auto it = starts_.find(at); kept_ && it != starts_.end() && !turns_.count(at)) {
+            for (Local* l : it->second) {
+                if (!can_keep(l)) continue;
+                if (!l->kept_in) {
+                    l->kept_in = ctx_.arena.make<Local>();
+                    l->kept_in->type = l->type;
+                    l->kept_in->span = l->span;
+                    l->kept_in->owns = true;
+                }
+                declare(l->kept_in);
+                out.push_back(l->kept_in);
+                kept_->push_back({self_, l});
+            }
+        }
+        return ctx_.arena.copy(out);
+    }
+
+    // The scan of a loop's body.
+    template <class F>
+    void scan_loop(const void* at, F body) {
+        loop_scan_.push_back(at);
+        body();
+        loop_scan_.pop_back();
+    }
+
     void while_loop(Stmt* s) {
         if (scan_) {
-            condition(s->cond);
-            block(s->body, Use::view);
+            scan_loop(s, [&] {
+                condition(s->cond);
+                block(s->body, Use::view);
+            });
             return;
         }
+        scopes_.emplace_back();
+        s->keeps = keep_from_passes(s);
         State exit;
         State breaks = walk_loop(s->loop_id, scopes_.size(), [&] {
             condition(s->cond);
@@ -1163,6 +1415,7 @@ private:
             return st_;
         }, nullptr);
         st_ = join(exit, breaks);
+        end_scope();
     }
 
     // `for x in it` over an `Iterator` (CLX-101): each pass's `next` changes `it`, or the variable
@@ -1193,8 +1446,9 @@ private:
             return st_;
         };
         if (scan_) {
-            iteration();
+            scan_loop(s, iteration);
         } else {
+            s->keeps = keep_from_passes(s);
             State head;
             State breaks = walk_loop(s->loop_id, scopes_.size(), iteration, &head);
             st_ = join(head, breaks);
@@ -1229,6 +1483,11 @@ private:
                 if (!s->hidden) s->hidden = make_hidden(it);
                 hidden = s->hidden;
                 if (!scan_) declare(hidden);
+                if (list_literal(it) && !s->is_parallel) {
+                    // The loop only looks at its elements.
+                    it->stays = true;
+                    hidden->stack_parts = it;
+                }
             }
         }
         // The separator of `s.split(sep)` is worked out after `s`, before the loop.
@@ -1279,8 +1538,10 @@ private:
             return st_;
         };
         if (scan_) {
-            iteration();
+            scan_loop(s, iteration);
         } else {
+            // The passes of a `parallel for` run at once, so they share nothing.
+            if (!s->is_parallel) s->keeps = keep_from_passes(s);
             State head;
             State breaks = walk_loop(s->loop_id, scopes_.size(), iteration, &head);
             st_ = join(head, breaks);
@@ -1295,13 +1556,16 @@ private:
 
     void loop_expr(Expr* e) {
         if (scan_) {
-            block(e->block, Use::view);
+            scan_loop(e, [&] { block(e->block, Use::view); });
             return;
         }
+        scopes_.emplace_back();
+        e->block->keeps = keep_from_passes(e);
         st_ = walk_loop(e->parts->loop_id, scopes_.size(), [&] {
             block(e->block, Use::view);
             return st_;
         }, nullptr);
+        end_scope();
     }
 
     // --- expressions ---------------------------------------------------------------------------------
@@ -1316,9 +1580,17 @@ private:
         return u;
     }
 
+    // Whether `e` is a list literal that isn't a `Box`, a `Shared` or an arena's list.
+    static bool list_literal(const Expr* e) {
+        const Type* t = e->type;
+        return e->kind == ExprKind::array_lit && !e->parts->repeat && !e->parts->elems.empty() && t && t->kind == TypeKind::list &&
+               !t->boxed && !t->shared && !t->arena_list;
+    }
+
     void rvalue(Expr* e, Use u) {
         if (!scan_ && u == Use::view && !copyable(e->type)) {
             e->temp = true;
+            e->stays = list_literal(e);
             // A part of text that's only looked at, as an argument a function reads (CLX-293).
             if (e->type->kind == TypeKind::string) temp_part(e);
         }
@@ -1999,6 +2271,13 @@ private:
     // any other way, which `split_first` needs whole (CLX-309).
     std::unordered_map<const Local*, std::uint32_t> indexed_;
     std::unordered_set<const Local*> whole_;
+    // From the scan: the lists and `String`s each loop's passes start empty, and the loops around
+    // what's being scanned.
+    Item* self_ = nullptr;
+    std::unordered_map<const void*, std::vector<Local*>> starts_;
+    std::unordered_set<const void*> turns_;  // the loops that `return` a call of the function itself
+    std::vector<const void*> loop_scan_;
+    std::vector<Kept>* kept_ = nullptr;
     // From the scan: the values each `var` String is given, and the locals changed in place, read
     // by a closure or taken apart; then the vars that may hold a view (CLX-310).
     std::unordered_map<const Local*, std::vector<Expr*>> var_values_;
@@ -2017,22 +2296,41 @@ private:
 
 }  // namespace
 
+// Goes over the functions with something in `kept` that something can tell the memory of again, so
+// that each pass of its loop starts with none.
+void give_up_kept(MoveContext ctx, const std::vector<Kept>& kept, const Sources& sources) {
+    if (kept.empty() || ctx.diags.error_count() != 0) return;
+    Rooms rooms(ctx.names, sources);
+    std::vector<Item*> again;
+    std::unordered_set<const Item*> listed;
+    for (const Kept& k : kept) {
+        if (k.local->shows_room || !rooms.asked(k.fn, k.local)) continue;
+        k.local->shows_room = true;
+        k.local->kept_in = nullptr;
+        if (listed.insert(k.fn).second) again.push_back(k.fn);
+    }
+    std::vector<Kept> same;
+    for (Item* f : again) Pass(ctx, false, &same).run(f);
+}
+
 void check_moves(MoveContext ctx, Item* fn, bool report) {
-    if (!fn->body) return;
-    Pass(ctx, report).run(fn);
+    if (fn->body) Pass(ctx, report, nullptr).run(fn);
 }
 
 void check_moves_all(MoveContext ctx, const std::vector<std::pair<Item*, bool>>& fns, const Sources& sources) {
     if (fns.empty()) return;
     unsigned nthreads = fns.size() >= 64 ? std::min<unsigned>(static_cast<unsigned>(fns.size() / 16), job_count()) : 1;
     if (nthreads <= 1) {
+        std::vector<Kept> kept;
         for (auto [fn, report] : fns) {
-            if (fn->body) Pass(ctx, report).run(fn);
+            if (fn->body) Pass(ctx, report, &kept).run(fn);
         }
+        give_up_kept(ctx, kept, sources);
         return;
     }
     struct WorkerOut {
         Arena arena;
+        std::vector<Kept> kept;
         std::vector<std::pair<std::size_t, std::unique_ptr<Diagnostics>>> diags;
     };
     std::vector<std::unique_ptr<WorkerOut>> outs(nthreads);
@@ -2049,7 +2347,7 @@ void check_moves_all(MoveContext ctx, const std::vector<std::pair<Item*, bool>>&
                 Item* fn = fns[i].first;
                 if (!fn->body) continue;
                 auto local_diags = std::make_unique<Diagnostics>(sources);
-                Pass({ctx.names, wo.arena, *local_diags}, fns[i].second).run(fn);
+                Pass({ctx.names, wo.arena, *local_diags}, fns[i].second, &wo.kept).run(fn);
                 if (!local_diags->all().empty()) wo.diags.emplace_back(i, std::move(local_diags));
             }
         });
@@ -2064,6 +2362,9 @@ void check_moves_all(MoveContext ctx, const std::vector<std::pair<Item*, bool>>&
         std::sort(all_diags.begin(), all_diags.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
         for (auto& [idx, d] : all_diags) ctx.diags.adopt(std::move(*d));
     }
+    std::vector<Kept> kept;
+    for (auto& wo : outs) kept.insert(kept.end(), wo->kept.begin(), wo->kept.end());
+    give_up_kept(ctx, kept, sources);
 }
 
 }  // namespace calx

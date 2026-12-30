@@ -709,6 +709,18 @@ CX_INLINE cx_str cx_sv(cx_String s) {
     cx_str v = {s.ptr, s.len};
     return v;
 }
+/* The end of a pass of a loop whose body makes a list or a `String` that starts empty: its memory,
+ * room for `*cap` elements of `size` bytes, waits for the next pass to start with. Past
+ * CX_KEEP_BYTES it's freed as before, so a loop never holds on to much. */
+#define CX_KEEP_BYTES 16384
+CX_INLINE void* cx_keep(void* ptr, cx_usize* cap, cx_usize size) {
+    if (__builtin_expect(*cap * size > CX_KEEP_BYTES, 0)) {
+        cx_free(ptr, *cap * size);
+        *cap = 0;
+        return 0;
+    }
+    return ptr;
+}
 /* -1, 0 or 1, as `a` comes before, is the same as, or comes after `b`, byte by byte. For UTF-8
  * that's the order of the code points. */
 CX_INLINE int cx_str_cmp(cx_str a, cx_str b) {
@@ -757,6 +769,16 @@ CX_INLINE cx_String cx_str_view(cx_str s) {
 }
 CX_INLINE void cx_drop_String(cx_String* s) {
     if ((cx_isize)s->cap > 0) cx_free(s->ptr, s->cap);
+}
+/* The end of a pass of a loop for a `String` it starts empty, as `cx_keep` is for a list. One that's
+ * a literal's or a view by then leaves nothing. */
+CX_INLINE void cx_keep_String(cx_String* kept, cx_String* s) {
+    if (s->cap - 1 < CX_KEEP_BYTES) {
+        kept->ptr = s->ptr;
+        kept->cap = s->cap;
+    } else {
+        cx_drop_String(s);
+    }
 }
 CX_FN(cx_String, cx_copy_String, (const cx_String* s));
 /* Inline fast path for `String.copy()`: literals and interned strings (`cap == 0`) copy in 1 cycle

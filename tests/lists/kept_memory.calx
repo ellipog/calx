@@ -1,0 +1,388 @@
+// A list or a `String` that each pass of a loop starts empty takes its memory once: what a pass
+// filled waits for the next, and leaving the loop frees it, whichever way that is. The runtime
+// counts what's taken and given back, so what's still held at the end shows as well.
+import std.build_info.{build_info}
+import std.probe
+import std.ring.{ring}
+
+struct Item {
+    name: String
+    at: i32
+}
+
+struct Seen {
+    taken: u64
+    given: u64
+}
+
+// What `f` takes and gives back.
+fn seen<F: Fn()>(f: F) -> Seen {
+    let before = unsafe { probe.Counts.now() }
+    f()
+    let n = unsafe { probe.Counts.now() }.since(before)
+    return Seen { taken: n.allocations, given: n.frees }
+}
+
+fn total(xs: List<i32>) -> i32 {
+    var s = 0
+    for x in xs { s += x }
+    return s
+}
+
+fn fill(xs: mut List<i32>, n: i32) {
+    for i in 0..n { xs.push(i) }
+}
+
+fn numbers(passes: i32) -> i32 {
+    var all = 0
+    for i in 0..passes {
+        var xs = List<i32>()
+        for k in 0..10 { xs.push(i * k) }
+        all += total(xs)
+    }
+    return all
+}
+
+fn texts(passes: i32) -> usize {
+    var all: usize = 0
+    var i = 0
+    while i < passes {
+        i += 1
+        var s = String()
+        for k in 0..12 { s.push_str("{k}") }
+        if i % 3 == 0 { continue }
+        all += s.len()
+    }
+    return all
+}
+
+// The names are freed on each pass, and only the list's own memory stays.
+fn items(passes: i32) -> i32 {
+    var all = 0
+    for i in 0..passes {
+        var xs: List<Item> = []
+        xs.push(Item { name: "{i} is here", at: i })
+        xs.push(Item { name: String("two"), at: 1 })
+        for x in xs { all += x.at }
+    }
+    return all
+}
+
+// Each way out, with memory waiting and with a list in use.
+fn leave(way: i32) -> i32 ! str {
+    var n = 0
+    loop {
+        n += 1
+        if way == 0 and n == 3 { return n }
+        if way == 1 and n == 3 { fail "early" }
+        if way == 2 and n == 3 { break }
+        var xs = List<i32>()
+        fill(mut xs, n)
+        if way == 3 and n == 3 { return total(xs) }
+        if way == 4 and n == 3 { fail "late" }
+        if way == 5 and n == 3 { break }
+        if way == 6 and n == 3 { try no() }
+        if n == 4 { return -1 }
+    }
+    return n * 10
+}
+
+fn no() ! str {
+    fail "no"
+}
+
+fn left(way: i32) -> String {
+    match leave(way) {
+        ok(x) => return "{x}",
+        err(e) => return String(e),
+    }
+}
+
+// Out of two loops at once, and on to the next pass of the outer one.
+fn nested(n: i32) -> i32 {
+    var all = 0
+    for a in 0..n {
+        var row = List<i32>()
+        for b in 0..n {
+            var cell = String()
+            cell.push_str("{a}{b}")
+            if a == 2 and b == 1 { return all }
+            row.push(i32.wrap(cell.len()))
+        }
+        all += total(row)
+    }
+    return all
+}
+
+// A list that moves away takes its memory along, so each pass has its own.
+fn moved(n: i32) -> List<List<i32>> {
+    var out: List<List<i32>> = []
+    out.reserve(8)
+    for i in 0..n {
+        var xs = List<i32>()
+        xs.push(i)
+        if i % 2 == 0 { out.push(xs) }
+    }
+    return out
+}
+
+// One that's given another value frees what it had, and what it was given waits instead.
+fn assigned(n: i32) -> usize {
+    var all: usize = 0
+    for i in 0..n {
+        var s = String()
+        s.push_str("a{i}")
+        s = "b{i}{i}"
+        all += s.len()
+        if i % 2 == 0 { s = "a literal" }
+    }
+    return all
+}
+
+// More than 16 KiB doesn't wait: it's freed at the end of each pass.
+fn large(n: i32) -> usize {
+    var all: usize = 0
+    for _ in 0..n {
+        var xs = List<u64>()
+        xs.reserve(4000)
+        xs.push(1)
+        all += xs.len()
+    }
+    return all
+}
+
+// The room a list has shows in `capacity`, so one that's asked for it starts each pass with none.
+fn asked(n: i32) -> usize {
+    var all: usize = 0
+    for i in 0..n {
+        var xs = List<i32>()
+        all += xs.capacity()
+        fill(mut xs, i)
+    }
+    return all
+}
+
+// So does one that's given room here, for a function to fill.
+fn to_the_brim(xs: mut List<i32>) {
+    for i in xs.len()..xs.capacity() { xs.push(i32.wrap(i)) }
+}
+
+fn given_room(n: i32) -> List<usize> {
+    var lens: List<usize> = []
+    for i in 0..n {
+        var xs = List<i32>()
+        xs.reserve(usize.wrap(n - i) * 8)
+        to_the_brim(mut xs)
+        lens.push(xs.len())
+    }
+    return lens
+}
+
+interface Looks {
+    fn look(self, xs: List<i32>) -> usize
+}
+
+struct Room {}
+
+struct Length {}
+
+impl Looks for Room {
+    fn look(self, xs: List<i32>) -> usize {
+        return xs.capacity()
+    }
+}
+
+impl Looks for Length {
+    fn look(self, xs: List<i32>) -> usize {
+        return xs.len()
+    }
+}
+
+fn room(xs: List<i32>) -> usize {
+    return xs.capacity()
+}
+
+// Each calls the other until one asks.
+fn down(xs: List<i32>, n: i32) -> usize {
+    return if n > 0 { and_down(xs, n - 1) } else { room(xs) }
+}
+
+fn and_down(xs: List<i32>, n: i32) -> usize {
+    return if n > 0 { down(xs, n - 1) } else { 0 }
+}
+
+fn in_closure(xs: List<i32>) -> usize {
+    var n: usize = 0
+    change(|| { n = xs.capacity() })
+    return n
+}
+
+fn change(f: FnMut()) {
+    f()
+}
+
+fn looked<L: Looks>(l: L, xs: List<i32>) -> usize {
+    return l.look(xs)
+}
+
+fn any_looked(l: dyn Looks, xs: List<i32>) -> usize {
+    return l.look(xs)
+}
+
+fn by_value(f: fn(List<i32>) -> usize, xs: List<i32>) -> usize {
+    return f(xs)
+}
+
+// The first room it asks for is what a new list takes.
+fn first_room(xs: mut List<i32>) -> usize {
+    xs.push(1)
+    return xs.capacity()
+}
+
+// It may be a function the list is given to that asks, however far down, or one of any that a
+// `dyn` or a function value stands for. Every pass has the same answers.
+fn asked_further(n: i32) -> List<List<usize>> {
+    var all: List<List<usize>> = []
+    for i in 0..n {
+        var a = List<i32>()
+        var b = List<i32>()
+        var c = List<i32>()
+        var d = List<i32>()
+        var e = List<i32>()
+        var f = List<i32>()
+        all.push([
+            down(a, 2), in_closure(b), looked(Room {}, c), any_looked(Room {}, d), by_value(room, e), first_room(mut f),
+        ])
+        for x in 0..i * 20 {
+            a.push(x)
+            b.push(x)
+            c.push(x)
+            d.push(x)
+            e.push(x)
+            f.push(x)
+        }
+    }
+    return all
+}
+
+// A ring gives a list no more than it has room for.
+fn from_ring(passes: i32) -> List<usize> {
+    let (producer, consumer) = ring<i32>(16)
+    var p = producer
+    var c = consumer
+    for i in 0..12 { _ = p.try_push(i) }
+    var took: List<usize> = []
+    for i in 0..passes {
+        var some_of = List<i32>()
+        took.push(c.try_pop_all(mut some_of, 4))
+        some_of.push(i)
+    }
+    return took
+}
+
+// One given to functions that don't ask still takes its memory once, given room or not.
+fn not_asked(n: i32) -> usize {
+    var all: usize = 0
+    for i in 0..n {
+        var xs = List<i32>()
+        xs.reserve(40)
+        fill(mut xs, i)
+        all += looked(Length {}, xs)
+    }
+    return all
+}
+
+// Room taken again is there from the pass before.
+fn reserved(n: i32) -> i32 {
+    var all = 0
+    for i in 0..n {
+        var xs = List<i32>()
+        xs.reserve(100)
+        for k in 0..100 { xs.push(i + k) }
+        all += total(xs)
+    }
+    return all
+}
+
+// The passes of a `parallel for` run at once, and each thread's inner loops have their own.
+fn at_once(n: usize) -> i64 {
+    var sums: List<i64> = []
+    for _ in 0..n { sums.push(0) }
+    parallel for s in mut sums {
+        var few = List<i32>()
+        fill(mut few, 3)
+        s += i64(total(few))
+        for i in 0..50 {
+            var xs = List<i32>()
+            fill(mut xs, i)
+            s += i64(total(xs))
+        }
+    }
+    return sums.sum()
+}
+
+// A function that calls itself with a list in use, and with memory waiting.
+fn deep(n: i32) -> i32 {
+    var all = 0
+    for i in 0..3 {
+        if n > 0 and i == 2 { all += deep(n - 1) }
+        var xs = List<i32>()
+        fill(mut xs, i)
+        if n > 0 and i == 1 { all += deep(n - 1) }
+        all += total(xs) + i32.wrap(xs.len())
+    }
+    return all
+}
+
+// As the last thing it does, which a release build makes a jump, so nothing may wait in the loop
+// around it: this many calls would go over the end of the stack.
+fn last(n: i32, had: usize) -> usize? {
+    for i in 0..4 {
+        if n > 0 and i == 1 { return last(n - 1, had + 1) }
+        var s = String()
+        s.push_str("{i}")
+        if s.len() > 1 { return none }
+    }
+    return some(had)
+}
+
+fn main() {
+    println("{numbers(100)} {texts(100)} {items(100)}")    // out: 222750 938 5050
+    // The first pass takes room for 4, 8 and then 16, and the rest find it.
+    let n = seen(|| { _ = numbers(100) })
+    println("{n.taken} {n.given}")    // out: 3 1
+    let t = seen(|| { _ = texts(100) })
+    println("{t.taken < 5} {t.given}")    // out: true 1
+    let i = seen(|| { _ = items(100) })
+    println("{i.taken} {i.given}")    // out: 101 101
+    // One of each is the text `left` gives.
+    for way in 0..7 {
+        let w = seen(|| { _ = left(way) })
+        println("{left(way)} {w.taken} {w.given}")
+        // out: 3 2 2
+        // out: early 2 2
+        // out: 30 2 2
+        // out: 3 2 2
+        // out: late 2 2
+        // out: 30 2 2
+        // out: no 2 2
+    }
+    let two = seen(|| { _ = nested(4) })
+    println("{nested(4)} {nested(2)} {two.taken} {two.given}")    // out: 16 8 4 4
+    println("{moved(5)}")                                         // out: [[0], [2], [4]]
+    let m = seen(|| { _ = moved(5) })
+    println("{m.taken} {m.given}")    // out: 6 6
+    println("{assigned(5)} {large(3)} {asked(6)} {given_room(3)} {reserved(3)}")
+    // out: 15 3 0 [24, 16, 8] 15150
+    println("{asked_further(4)}")
+    // out: [[0, 0, 0, 0, 0, 4], [0, 0, 0, 0, 0, 4], [0, 0, 0, 0, 0, 4], [0, 0, 0, 0, 0, 4]]
+    println("{from_ring(3)}")    // out: [0, 0, 0]
+    let o = seen(|| { _ = not_asked(30) })
+    println("{not_asked(30)} {o.taken} {o.given}")    // out: 435 1 1
+    let l = seen(|| { _ = large(3) })
+    let r = seen(|| { _ = reserved(30) })
+    println("{l.taken} {l.given} {r.taken} {r.given}")    // out: 3 3 1 1
+    println("{at_once(20)}")                              // out: 392060
+    let calls = if build_info().release { 1000000 } else { 1000 }
+    println("{deep(6)} {last(calls, 0) == some(usize.wrap(calls))}")    // out: 508 true
+}

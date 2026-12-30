@@ -1,0 +1,194 @@
+// A list whose last element, or only one, comes from a call that fails, or leaves in another way, frees
+// everything: the elements before it, and no block of memory is made for a list there won't be. Debug
+// builds count what's never freed, so before this was right they ended with status 102.
+@handle
+struct Mark {
+    id: i32
+}
+
+impl Mark {
+    fn drop(mut self) {
+        println("- {self.id}")
+    }
+}
+
+struct Two {
+    a: Mark
+    names: List<Mark>
+}
+
+fn risk(id: i32, bad: bool) -> Mark ! String {
+    if bad {
+        fail "bad {id}"
+    }
+    return Mark { id: id }
+}
+
+fn only(bad: bool) -> usize ! String {
+    let xs: List<Mark> = [try risk(2, bad)]
+    return xs.len()
+}
+
+fn last(bad: bool) -> usize ! String {
+    let xs: List<Mark> = [Mark { id: 3 }, Mark { id: 4 }, try risk(5, bad)]
+    return xs.len()
+}
+
+fn copies(bad: bool) -> i32 ! String {
+    let xs: List<i32> = [1, 2, (try risk(9, bad)).id]
+    return xs.sum()
+}
+
+fn first(bad: bool) -> usize ! String {
+    let xs: List<i32> = [(try risk(10, bad)).id, 1, 2]
+    return xs.len()
+}
+
+fn nested(bad: bool) -> usize ! String {
+    let xs: List<List<Mark>> = [[Mark { id: 13 }], [Mark { id: 14 }, try risk(15, bad)]]
+    return xs.len()
+}
+
+fn field(bad: bool) -> usize ! String {
+    let t = Two { a: Mark { id: 16 }, names: [Mark { id: 17 }, try risk(18, bad)] }
+    return t.names.len()
+}
+
+fn call(bad: bool) -> usize ! String {
+    return count([Mark { id: 21 }], [try risk(22, bad)])
+}
+
+fn count(xs: own List<Mark>, ys: own List<Mark>) -> usize {
+    return xs.len() + ys.len()
+}
+
+fn deque(bad: bool) -> usize ! String {
+    var d = Deque<List<Mark>>()
+    d.push_last([Mark { id: 25 }])
+    d.push_last([try risk(26, bad)])
+    return d.len()
+}
+
+fn leaves(bad: bool) -> usize ! String {
+    for i in 0..3 {
+        let xs: List<Mark> = [if i == 1 { break } else { Mark { id: 27 } }]
+        println("{xs.len()}")
+    }
+    let ys: List<Mark> = [match bad { true => fail "arm", false => Mark { id: 28 } }]
+    return ys.len()
+}
+
+fn main() {
+    for bad in [false, true] {
+        println("only")
+        match only(bad) {
+            ok(x) => println("{x}"),
+            err(e) => println(e),
+        }
+        println("last")
+        match last(bad) {
+            ok(x) => println("{x}"),
+            err(e) => println(e),
+        }
+        println("copies")
+        match copies(bad) {
+            ok(x) => println("{x}"),
+            err(e) => println(e),
+        }
+        println("first")
+        match first(bad) {
+            ok(x) => println("{x}"),
+            err(e) => println(e),
+        }
+        println("nested")
+        match nested(bad) {
+            ok(x) => println("{x}"),
+            err(e) => println(e),
+        }
+        println("field")
+        match field(bad) {
+            ok(x) => println("{x}"),
+            err(e) => println(e),
+        }
+        println("call")
+        match call(bad) {
+            ok(x) => println("{x}"),
+            err(e) => println(e),
+        }
+        println("deque")
+        match deque(bad) {
+            ok(x) => println("{x}"),
+            err(e) => println(e),
+        }
+        println("leaves")
+        match leaves(bad) {
+            ok(x) => println("{x}"),
+            err(e) => println(e),
+        }
+    }
+    // out: only
+    // out: - 2
+    // out: 1
+    // out: last
+    // out: - 3
+    // out: - 4
+    // out: - 5
+    // out: 3
+    // out: copies
+    // out: - 9
+    // out: 12
+    // out: first
+    // out: - 10
+    // out: 3
+    // out: nested
+    // out: - 13
+    // out: - 14
+    // out: - 15
+    // out: 2
+    // out: field
+    // out: - 16
+    // out: - 17
+    // out: - 18
+    // out: 2
+    // out: call
+    // out: - 22
+    // out: - 21
+    // out: 2
+    // out: deque
+    // out: - 25
+    // out: - 26
+    // out: 2
+    // out: leaves
+    // out: 1
+    // out: - 27
+    // out: - 28
+    // out: 1
+    // out: only
+    // out: bad 2
+    // out: last
+    // out: - 4
+    // out: - 3
+    // out: bad 5
+    // out: copies
+    // out: bad 9
+    // out: first
+    // out: bad 10
+    // out: nested
+    // out: - 14
+    // out: - 13
+    // out: bad 15
+    // out: field
+    // out: - 17
+    // out: - 16
+    // out: bad 18
+    // out: call
+    // out: - 21
+    // out: bad 22
+    // out: deque
+    // out: - 25
+    // out: bad 26
+    // out: leaves
+    // out: 1
+    // out: - 27
+    // out: arm
+}
