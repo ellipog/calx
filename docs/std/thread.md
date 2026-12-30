@@ -94,7 +94,7 @@ fn main() {
 
 A `parallel for` on a thread that `Thread.spawn` started runs on that thread alone, so services don't compete with the program's own loops for the pool. It gives the same result anyway. `set_workers` panics on such a thread. To run its loops on threads, give it a [`Pool`](pool.md#pools-of-its-own) of its own, and run them with `parallel(pool) for`.
 
-`sleep` is for a thread that does something every so often, such as redrawing a status line each second. The system may run the thread late, and Windows rounds up to its timer's milliseconds, so it can wait longer than asked, never less. How long it waited depends on the clock, so it takes `unsafe`, as reading the clock does.
+`sleep` is for a thread that does something every so often, such as redrawing a status line each second. It can wait longer than asked, never less. Windows uses a high-resolution timer when available and falls back to whole milliseconds otherwise. The system may still run the thread late. How long it waited depends on the clock, so it takes `unsafe`, as reading the clock does.
 
 ## Queues
 

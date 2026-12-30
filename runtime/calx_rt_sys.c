@@ -926,15 +926,40 @@ cx_u32 cx_process_processors(void) {
 
 /* --- std.thread: sleeping ------------------------------------------------------------------ */
 
-/* Waits `ns` nanoseconds, or a little more: Windows rounds up to its timer's milliseconds. */
+#if defined(_WIN32) && !defined(CREATE_WAITABLE_TIMER_HIGH_RESOLUTION)
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+
+/* Wait at least `ns` nanoseconds. */
 void cx_thread_sleep(cx_u64 ns) {
 #ifdef _WIN32
-    cx_u64 ms = ns / 1000000 + (ns % 1000000 != 0);
-    while (ms) {
-        DWORD now = ms > 0xFFFFFFF0u ? 0xFFFFFFF0u : (DWORD)ms;
-        Sleep(now);
-        ms -= now;
+    if (!ns) return;
+    /* Private to this wait, including on host threads that outlive a library. Windows before
+     * 10 1803 rejects the high-resolution flag. Fall back to Sleep on any timer failure. */
+    HANDLE timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                         TIMER_MODIFY_STATE | SYNCHRONIZE);
+    for (;;) {
+        cx_u64 start = cx_clock_ns();
+        if (timer) {
+            /* Negative for a relative interval. Round up in 100 ns units without overflowing. */
+            LARGE_INTEGER due;
+            due.QuadPart = -(LONGLONG)(ns / 100 + (ns % 100 != 0));
+            if (!SetWaitableTimer(timer, &due, 0, NULL, NULL, FALSE) ||
+                WaitForSingleObject(timer, INFINITE) != WAIT_OBJECT_0) {
+                CloseHandle(timer);
+                timer = NULL;
+            }
+        }
+        if (!timer) {
+            cx_u64 ms = ns / 1000000 + (ns % 1000000 != 0);
+            Sleep(ms > 0xFFFFFFF0u ? 0xFFFFFFF0u : (DWORD)ms);
+        }
+        /* A coarse clock tick can wake Sleep early. Only wait again for the remainder. */
+        cx_u64 elapsed = cx_clock_ns() - start;
+        if (elapsed >= ns) break;
+        ns -= elapsed;
     }
+    if (timer) CloseHandle(timer);
 #else
     struct timespec left = { (time_t)(ns / 1000000000u), (long)(ns % 1000000000u) };
     while (nanosleep(&left, &left) != 0 && errno == EINTR) {
