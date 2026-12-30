@@ -261,7 +261,7 @@ impl<T: Send> Input<T> {
                 other => return other,
             }
             let gone = unsafe { cx_clock_ns() } - from
-            let cancelled = if let s = self.stop { s.is_cancelled() } else { false }
+            let cancelled = if let s = self.stop { unsafe { s.is_cancelled() } } else { false }
             if cancelled or stopped or (ns != FOREVER and gone >= ns) {
                 break
             }

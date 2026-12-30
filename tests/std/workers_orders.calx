@@ -44,7 +44,7 @@ impl Work for Takes {
                 _ => break,
             }
         }
-        assert(got == 2 or stop.is_cancelled())
+        assert(got == 2 or unsafe { stop.is_cancelled() })
     }
 }
 

@@ -138,7 +138,7 @@ impl Work for Reader {
     fn run(own self, stop: Stop) {
         var from = self.from
         var bytes: List<u8> = []
-        while not stop.is_cancelled() and unsafe { from.wait() } {
+        while not unsafe { stop.is_cancelled() } and unsafe { from.wait() } {
             while let id = from.try_pop() {
                 bytes.clear()
                 self.link.borrow(id)!.read(0, 2, mut bytes)!

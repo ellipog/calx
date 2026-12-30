@@ -20,7 +20,7 @@ struct Job {
 impl Work for Job {
     fn run(own self, stop: Stop) {
         var done = self.done
-        if not stop.is_told() {
+        if not unsafe { stop.is_told() } {
             done.send(self.n)
         }
     }
@@ -33,7 +33,7 @@ struct Shares {
 
 impl Work for Shares {
     fn run(own self, stop: Stop) {
-        assert(not stop.is_cancelled())
+        assert(not unsafe { stop.is_cancelled() })
         unsafe { self.lock.take() }.give()
     }
 }

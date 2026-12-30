@@ -23,7 +23,7 @@ impl Work for Slow {
             sleep(3000000)
         }
         var said = self.said
-        said.send("{self.name} {if stop.is_cancelled() { "cancelled" } else { "finished" }}")
+        said.send("{self.name} {if unsafe { stop.is_cancelled() } { "cancelled" } else { "finished" }}")
     }
 }
 
@@ -33,7 +33,7 @@ struct Failing {
 
 impl Work for Failing {
     fn run(own self, stop: Stop) {
-        if not stop.is_told() {
+        if not unsafe { stop.is_told() } {
             let xs: List<i32> = [1, 2]
             println("{xs[usize.wrap(self.n)]}")
         }
@@ -48,7 +48,7 @@ struct Stubborn {
 impl Work for Stubborn {
     fn run(own self, stop: Stop) {
         self.started.set()
-        while not stop.is_cancelled() {
+        while not unsafe { stop.is_cancelled() } {
             _ = unsafe { stop.cancel_event().wait() }
         }
     }
@@ -171,7 +171,7 @@ impl Task for Behind {
         var to = self.heard
         // A drain first requests a normal finish. Only cancellation signals that
         // the group has joined the worker and accounted for what it left behind.
-        to.send(unsafe { self.stop.cancel_event().wait(20000000000) } and self.stop.is_cancelled())
+        to.send(unsafe { self.stop.cancel_event().wait(20000000000) } and unsafe { self.stop.is_cancelled() })
     }
 }
 

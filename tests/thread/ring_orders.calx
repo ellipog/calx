@@ -25,9 +25,10 @@ const OTHERS: [str; 27] = [
     "Core__is_gone", "Core__is_over", "Core__leave", "Core__drop", "Stop__told", "Stop__say", "Stop__drop",
 ]
 
-// The atomic operations of the C function whose name ends in `name`, in order.
+// The atomic operations, in order, of the C function whose name ends in `name`, or in that and the hash a
+// generic one's name has.
 fn orders(all: List<String>, name: str) -> String {
-    var start = Regex.new("(?m)^\\w[^\\n;=]*{name}\\([^\\n;]*\\\{$")!
+    var start = Regex.new("(?m)^\\w[^\\n;=]*{name}(?:_[0-9a-f]\{16\})?\\([^\\n;]*\\\{$")!
     var one = Regex.new(#"(?s)__atomic_(\w+?)(?:_n)?\(.*?__ATOMIC_(\w+)"#)!
     for text in all {
         let from = start.find(text) else continue
@@ -107,7 +108,7 @@ fn main() {
     // out: BufferPool__release: compare_exchange ACQ_REL
     // out: BufferPool__map: compare_exchange ACQ_REL
     // out: BufferPool__unmap: fetch_and ACQ_REL
-    // out: BufferPool__submit: load RELAXED, store RELAXED, compare_exchange ACQ_REL, store RELAXED, store RELEASE
+    // out: BufferPool__submit: compare_exchange ACQ_REL, load RELAXED, store RELAXED, compare_exchange ACQ_REL, store RELAXED, store RELEASE
     // out: BufferPool__withdraw: fetch_and ACQ_REL
     // out: BufferPool__is_done: load ACQUIRE
     // out: BufferPool__end: load ACQUIRE, fetch_or ACQ_REL

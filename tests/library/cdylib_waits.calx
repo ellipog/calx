@@ -106,7 +106,7 @@ struct Stubborn {}
 
 impl Work for Stubborn {
     fn run(own self, stop: Stop) {
-        while not stop.is_cancelled() {
+        while not unsafe { stop.is_cancelled() } {
             unsafe {
                 sleep(1000000)
             }
