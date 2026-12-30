@@ -59,11 +59,11 @@ A program that uses the module gets a runtime built to count, so it's for tests 
 Counting nothing doesn't show that nothing happened. These aren't counted:
 
 - **The program's own C**, the C in [packages](../guide/packages.md#c-and-c-in-a-package), and SQLite and libopus. An `extern` function that allocates or waits counts nothing.
-- **Quick questions to the system**: the clock, what it says of the process or a thread, and setting up locks and signal handlers.
+- **Quick questions to the system**: the clock, what it says of the process, a thread, the machine or a function in an open library, and setting up locks, threads and signal handlers.
 - **Waking another thread.** Only the waiting is counted.
 - **A debug build's allocator.** It takes memory from the C library's `malloc`, whose locks and calls to the system aren't seen. `--release` has Calx's own allocator, whose are, so measure `locks` and `system` there.
 - **What the system does by itself**: memory put on disk or touched for the first time, and a thread stopped so that another can run.
-- **What the system's libraries do inside a call** that is counted, or in one that isn't thought to take long, such as reading a clock.
+- **What the system's libraries do inside a call** that is counted, or in one that isn't thought to take long, such as reading a clock. A request through libcurl counts as waiting, but not what libcurl allocates, locks and sends for it.
 - **Other threads.** Each has its own counts, so take them on the thread that does the work. A thread that waits for the measured one isn't seen either.
 - **Loops in Calx** that spin on an [atomic](../reference/unsafe.md#pointers). Only the runtime's own turns are counted.
 - **Ways not taken.** Only what ran is counted. A full buffer, an error or a first use needs a test of its own.

@@ -2592,7 +2592,7 @@ static int plug_call(const host_table* host, const char* name, void (*run)(void*
     }
     if (taken) {
         cap_free(c);
-        host->raise();
+        (host->raise)();
         return 0;
     }
     /* The program didn't take it after all, so the library hears of it, as it would unbound. */
@@ -3377,7 +3377,7 @@ static void par_take(par_pool* p) {
     par_here(p);
     for (unsigned spins = 0;; spins++) {
         cx_u32 was = 0;
-        if (__atomic_compare_exchange_n(&p->busy, &was, 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
+        if (CX_PROBED(LOCKS, __atomic_compare_exchange_n(&p->busy, &was, 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))) return;
         if (spins < 4096) {
             par_pause();
             continue;
@@ -3401,7 +3401,7 @@ static void par_give(par_pool* p) {
 static int par_take_main(par_pool* p) {
     par_here(p);
     cx_u32 was = 0;
-    if (!__atomic_compare_exchange_n(&p->busy, &was, 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return 0;
+    if (!CX_PROBED(LOCKS, __atomic_compare_exchange_n(&p->busy, &was, 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))) return 0;
     if (__atomic_load_n(&lib_runs, __ATOMIC_ACQUIRE) > __atomic_load_n(&lib_stopped, __ATOMIC_SEQ_CST)) return 1;
     par_give(p);
     return 0;

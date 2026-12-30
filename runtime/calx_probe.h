@@ -1,15 +1,18 @@
 /* What std.probe counts. The runtime of a program that uses it is built with CX_PROBE, and then counts, on
  * each thread, what the program allocates and frees, and each call to the system here that can make a
  * thread wait. Each file of the runtime includes this after the system's headers, so a call in it to one of
- * these is the macro's, which counts and then calls it. Built without CX_PROBE, there's nothing here.
+ * these is the macro's, which counts and then calls it. Built without CX_PROBE, nothing is counted.
  *
- * A new call to the system goes here too, unless docs/std/probe.md says its kind isn't counted: the clock,
- * what the system says of the process or a thread, setting up signal handlers and locks, and waking a
- * thread. Nothing here looks at the program's own C, at C packages, at SQLite or at libopus. */
+ * A new call to the system goes here too, unless docs/std/probe.md says its kind isn't counted: then it goes
+ * in the list in tests/std/probe_files.calx, which fails for one that's in neither. No macro sees a call
+ * through a pointer, as to a library that's opened by name, or a lock that's taken in a way of its own: those
+ * are in CX_PROBED where they're made. Nothing here looks at the program's own C, at C packages, at SQLite or
+ * at libopus. */
 #ifndef CALX_PROBE_H
 #define CALX_PROBE_H
 #ifndef CX_PROBE
-#define CX_PROBE_LOCK() ((void)0)
+#define CX_PROBED(what, ...) (__VA_ARGS__)
+#define CX_PROBE_COUNT(what) ((void)0)
 #else
 
 #include <stdlib.h>
@@ -43,6 +46,7 @@
 #include <copyfile.h>
 #include <dispatch/dispatch.h>
 #include <sys/event.h>
+#include <sys/mount.h>
 #include <sys/sysctl.h>
 #include <sys/uio.h>
 #else
@@ -65,6 +69,7 @@ enum {
 };
 extern _Thread_local cx_u64 cx_probe_counts[CX_PROBE_COUNTS];
 #define CX_PROBED(what, ...) (cx_probe_counts[CX_PROBE_##what]++, __VA_ARGS__)
+#define CX_PROBE_COUNT(what) ((void)cx_probe_counts[CX_PROBE_##what]++)
 
 #ifdef CX_PROBE_ALLOCATOR
 /* The functions the program calls are at the end of calx_alloc.c, which count and call these. What the
@@ -94,7 +99,17 @@ static inline void cx_probe_free(void* p) {
 #define calloc(n, size) cx_probe_calloc(n, size)
 #define realloc(p, n) cx_probe_realloc(p, n)
 #define free(p) cx_probe_free(p)
-#ifndef _WIN32
+#ifdef _WIN32
+static inline void* cx_probe_aligned_malloc(size_t n, size_t to) { return cx_probe_took(_aligned_malloc(n, to), n); }
+static inline void cx_probe_aligned_free(void* p) {
+    cx_probe_counts[CX_PROBE_FREES] += p != 0;
+    _aligned_free(p);
+}
+#define _aligned_malloc(n, to) cx_probe_aligned_malloc(n, to)
+#define _aligned_free(p) cx_probe_aligned_free(p)
+#else
+static inline void* cx_probe_aligned_alloc(size_t to, size_t n) { return cx_probe_took(aligned_alloc(to, n), n); }
+#define aligned_alloc(to, n) cx_probe_aligned_alloc(to, n)
 /* It allocates what it gives when it's given nowhere to put it, which its caller frees. */
 static inline char* cx_probe_realpath(const char* path, char* to) {
     char* r = realpath(path, to);
@@ -109,9 +124,8 @@ static inline char* cx_probe_realpath(const char* path, char* to) {
 #endif
 #endif
 
-/* The runtime's own spin locks, the allocator's among them, are taken with an exchange that acquires. One
- * that's taken another way says so with this. */
-#define CX_PROBE_LOCK() ((void)CX_PROBED(LOCKS, 0))
+/* The runtime's own spin locks are taken with an exchange that acquires. One that's taken another way is in
+ * CX_PROBED. */
 #define __atomic_exchange_n(p, v, order) (cx_probe_counts[CX_PROBE_LOCKS] += (order) == __ATOMIC_ACQUIRE, __atomic_exchange_n(p, v, order))
 
 /* A turn of a loop that waits for another thread is a wait too. */
@@ -139,6 +153,19 @@ static inline void cx_probe_pause(void) { CX_SPIN_PAUSE(); }
 #define sendto(...) CX_PROBED(SYSTEM, sendto(__VA_ARGS__))
 #define recvfrom(...) CX_PROBED(SYSTEM, recvfrom(__VA_ARGS__))
 #define getaddrinfo(...) CX_PROBED(SYSTEM, getaddrinfo(__VA_ARGS__))
+#define fprintf(...) CX_PROBED(SYSTEM, fprintf(__VA_ARGS__))
+/* It can read the time zone's file. */
+#ifdef _WIN32
+#define localtime_s(...) CX_PROBED(SYSTEM, localtime_s(__VA_ARGS__))
+#else
+#define localtime_r(...) CX_PROBED(SYSTEM, localtime_r(__VA_ARGS__))
+#endif
+#define getpeername(...) CX_PROBED(SYSTEM, getpeername(__VA_ARGS__))
+#define getsockname(...) CX_PROBED(SYSTEM, getsockname(__VA_ARGS__))
+#define getsockopt(...) CX_PROBED(SYSTEM, getsockopt(__VA_ARGS__))
+#define if_nametoindex(...) CX_PROBED(SYSTEM, if_nametoindex(__VA_ARGS__))
+#define raise(...) CX_PROBED(SYSTEM, raise(__VA_ARGS__))
+#define setsockopt(...) CX_PROBED(SYSTEM, setsockopt(__VA_ARGS__))
 #define select(...) CX_PROBED(WAITS, select(__VA_ARGS__))
 
 #ifdef _WIN32
@@ -235,11 +262,66 @@ static inline void cx_probe_pause(void) { CX_SPIN_PAUSE(); }
 #define TerminateJobObject(...) CX_PROBED(SYSTEM, TerminateJobObject(__VA_ARGS__))
 #define FreeLibrary(l) CX_PROBED(SYSTEM, FreeLibrary(l))
 #define BCryptGenRandom(...) CX_PROBED(SYSTEM, BCryptGenRandom(__VA_ARGS__))
+#define AssignProcessToJobObject(...) CX_PROBED(SYSTEM, AssignProcessToJobObject(__VA_ARGS__))
+#define AttachConsole(...) CX_PROBED(SYSTEM, AttachConsole(__VA_ARGS__))
+#define CancelIoEx(...) CX_PROBED(SYSTEM, CancelIoEx(__VA_ARGS__))
+#define CreateAppContainerProfile(...) CX_PROBED(SYSTEM, CreateAppContainerProfile(__VA_ARGS__))
+#define CreateEventW(...) CX_PROBED(SYSTEM, CreateEventW(__VA_ARGS__))
+#define CreateIoCompletionPort(...) CX_PROBED(SYSTEM, CreateIoCompletionPort(__VA_ARGS__))
+#define CreateJobObjectW(...) CX_PROBED(SYSTEM, CreateJobObjectW(__VA_ARGS__))
+#define CreateMutexW(...) CX_PROBED(SYSTEM, CreateMutexW(__VA_ARGS__))
+#define DeleteAppContainerProfile(...) CX_PROBED(SYSTEM, DeleteAppContainerProfile(__VA_ARGS__))
+#define DuplicateHandle(...) CX_PROBED(SYSTEM, DuplicateHandle(__VA_ARGS__))
+#define FreeConsole(...) CX_PROBED(SYSTEM, FreeConsole(__VA_ARGS__))
+#define GenerateConsoleCtrlEvent(...) CX_PROBED(SYSTEM, GenerateConsoleCtrlEvent(__VA_ARGS__))
+#define GetAppContainerFolderPath(...) CX_PROBED(SYSTEM, GetAppContainerFolderPath(__VA_ARGS__))
+#define GetConsoleProcessList(...) CX_PROBED(SYSTEM, GetConsoleProcessList(__VA_ARGS__))
+#define GetKernelObjectSecurity(...) CX_PROBED(SYSTEM, GetKernelObjectSecurity(__VA_ARGS__))
+#define GetProfilesDirectoryW(...) CX_PROBED(SYSTEM, GetProfilesDirectoryW(__VA_ARGS__))
+#define GetThreadContext(...) CX_PROBED(SYSTEM, GetThreadContext(__VA_ARGS__))
+#define GetUserProfileDirectoryW(...) CX_PROBED(SYSTEM, GetUserProfileDirectoryW(__VA_ARGS__))
+#define QueryInformationJobObject(...) CX_PROBED(SYSTEM, QueryInformationJobObject(__VA_ARGS__))
+#define RegDeleteKeyValueW(...) CX_PROBED(SYSTEM, RegDeleteKeyValueW(__VA_ARGS__))
+#define RegSetKeyValueW(...) CX_PROBED(SYSTEM, RegSetKeyValueW(__VA_ARGS__))
+#define RegisterServiceCtrlHandlerExW(...) CX_PROBED(SYSTEM, RegisterServiceCtrlHandlerExW(__VA_ARGS__))
+#define RegisterWaitForSingleObject(...) CX_PROBED(SYSTEM, RegisterWaitForSingleObject(__VA_ARGS__))
+#define ResumeThread(...) CX_PROBED(SYSTEM, ResumeThread(__VA_ARGS__))
+#define SetConsoleOutputCP(...) CX_PROBED(SYSTEM, SetConsoleOutputCP(__VA_ARGS__))
+#define SetInformationJobObject(...) CX_PROBED(SYSTEM, SetInformationJobObject(__VA_ARGS__))
+#define SetKernelObjectSecurity(...) CX_PROBED(SYSTEM, SetKernelObjectSecurity(__VA_ARGS__))
+#define SetProcessAffinityMask(...) CX_PROBED(SYSTEM, SetProcessAffinityMask(__VA_ARGS__))
+#define SetServiceStatus(...) CX_PROBED(SYSTEM, SetServiceStatus(__VA_ARGS__))
+#define SuspendThread(...) CX_PROBED(SYSTEM, SuspendThread(__VA_ARGS__))
+#define VirtualQuery(...) CX_PROBED(SYSTEM, VirtualQuery(__VA_ARGS__))
+#define WSACloseEvent(...) CX_PROBED(SYSTEM, WSACloseEvent(__VA_ARGS__))
+#define WSACreateEvent(...) CX_PROBED(SYSTEM, WSACreateEvent(__VA_ARGS__))
+#define WSAEnumNetworkEvents(...) CX_PROBED(SYSTEM, WSAEnumNetworkEvents(__VA_ARGS__))
+#define WSAEventSelect(...) CX_PROBED(SYSTEM, WSAEventSelect(__VA_ARGS__))
+#define WSAStartup(...) CX_PROBED(SYSTEM, WSAStartup(__VA_ARGS__))
+#define WinHttpAddRequestHeaders(...) CX_PROBED(SYSTEM, WinHttpAddRequestHeaders(__VA_ARGS__))
+#define WinHttpCloseHandle(...) CX_PROBED(SYSTEM, WinHttpCloseHandle(__VA_ARGS__))
+#define WinHttpConnect(...) CX_PROBED(SYSTEM, WinHttpConnect(__VA_ARGS__))
+#define WinHttpOpen(...) CX_PROBED(SYSTEM, WinHttpOpen(__VA_ARGS__))
+#define WinHttpOpenRequest(...) CX_PROBED(SYSTEM, WinHttpOpenRequest(__VA_ARGS__))
+#define WinHttpQueryDataAvailable(...) CX_PROBED(SYSTEM, WinHttpQueryDataAvailable(__VA_ARGS__))
+#define WinHttpQueryHeaders(...) CX_PROBED(SYSTEM, WinHttpQueryHeaders(__VA_ARGS__))
+#define WinHttpQueryOption(...) CX_PROBED(SYSTEM, WinHttpQueryOption(__VA_ARGS__))
+#define WinHttpReadData(...) CX_PROBED(SYSTEM, WinHttpReadData(__VA_ARGS__))
+#define WinHttpReceiveResponse(...) CX_PROBED(SYSTEM, WinHttpReceiveResponse(__VA_ARGS__))
+#define WinHttpSendRequest(...) CX_PROBED(SYSTEM, WinHttpSendRequest(__VA_ARGS__))
+#define WinHttpSetOption(...) CX_PROBED(SYSTEM, WinHttpSetOption(__VA_ARGS__))
+#define WinHttpSetStatusCallback(...) CX_PROBED(SYSTEM, WinHttpSetStatusCallback(__VA_ARGS__))
+#define WinHttpSetTimeouts(...) CX_PROBED(SYSTEM, WinHttpSetTimeouts(__VA_ARGS__))
+#define WinHttpWriteData(...) CX_PROBED(SYSTEM, WinHttpWriteData(__VA_ARGS__))
+#define ioctlsocket(...) CX_PROBED(SYSTEM, ioctlsocket(__VA_ARGS__))
+#define StartServiceCtrlDispatcherW(...) CX_PROBED(WAITS, StartServiceCtrlDispatcherW(__VA_ARGS__))
+#define WSAGetOverlappedResult(s, o, n, wait, f) (cx_probe_counts[(wait) ? CX_PROBE_WAITS : CX_PROBE_SYSTEM]++, WSAGetOverlappedResult(s, o, n, wait, f))
 
 #else
 
 #define pthread_mutex_lock(l) CX_PROBED(LOCKS, pthread_mutex_lock(l))
 #define pthread_mutex_trylock(l) CX_PROBED(LOCKS, pthread_mutex_trylock(l))
+#define ftrylockfile(f) CX_PROBED(LOCKS, ftrylockfile(f))
 #define pthread_once(...) CX_PROBED(LOCKS, pthread_once(__VA_ARGS__))
 
 #define pthread_cond_wait(...) CX_PROBED(WAITS, pthread_cond_wait(__VA_ARGS__))
@@ -256,6 +338,18 @@ static inline void cx_probe_pause(void) { CX_SPIN_PAUSE(); }
 #define arc4random_buf(...) CX_PROBED(SYSTEM, arc4random_buf(__VA_ARGS__))
 #define sysctl(...) CX_PROBED(SYSTEM, sysctl(__VA_ARGS__))
 #define dispatch_semaphore_wait(...) CX_PROBED(WAITS, dispatch_semaphore_wait(__VA_ARGS__))
+#define SecTrustEvaluateWithError(...) CX_PROBED(SYSTEM, SecTrustEvaluateWithError(__VA_ARGS__))
+#define host_statistics(...) CX_PROBED(SYSTEM, host_statistics(__VA_ARGS__))
+#define host_statistics64(...) CX_PROBED(SYSTEM, host_statistics64(__VA_ARGS__))
+#define kqueue(...) CX_PROBED(SYSTEM, kqueue(__VA_ARGS__))
+#define nw_connection_cancel(...) CX_PROBED(SYSTEM, nw_connection_cancel(__VA_ARGS__))
+#define nw_connection_receive(...) CX_PROBED(SYSTEM, nw_connection_receive(__VA_ARGS__))
+#define nw_connection_send(...) CX_PROBED(SYSTEM, nw_connection_send(__VA_ARGS__))
+#define nw_connection_start(...) CX_PROBED(SYSTEM, nw_connection_start(__VA_ARGS__))
+#define proc_pidfdinfo(...) CX_PROBED(SYSTEM, proc_pidfdinfo(__VA_ARGS__))
+#define statfs(...) CX_PROBED(SYSTEM, statfs(__VA_ARGS__))
+#define sysctlbyname(...) CX_PROBED(SYSTEM, sysctlbyname(__VA_ARGS__))
+#define dispatch_sync(...) CX_PROBED(WAITS, dispatch_sync(__VA_ARGS__))
 #define pthread_cond_timedwait_relative_np(...) CX_PROBED(WAITS, pthread_cond_timedwait_relative_np(__VA_ARGS__))
 #define kevent(...) CX_PROBED(WAITS, kevent(__VA_ARGS__))
 #define __ulock_wait(...) CX_PROBED(WAITS, __ulock_wait(__VA_ARGS__))
@@ -275,6 +369,9 @@ static inline void cx_probe_pause(void) { CX_SPIN_PAUSE(); }
 #define epoll_create1(...) CX_PROBED(SYSTEM, epoll_create1(__VA_ARGS__))
 #define eventfd(...) CX_PROBED(SYSTEM, eventfd(__VA_ARGS__))
 #define pipe2(...) CX_PROBED(SYSTEM, pipe2(__VA_ARGS__))
+#define clone(...) CX_PROBED(SYSTEM, clone(__VA_ARGS__))
+#define prctl(...) CX_PROBED(SYSTEM, prctl(__VA_ARGS__))
+#define sched_setaffinity(...) CX_PROBED(SYSTEM, sched_setaffinity(__VA_ARGS__))
 #endif
 
 #define mmap(...) CX_PROBED(SYSTEM, mmap(__VA_ARGS__))
@@ -332,6 +429,12 @@ static inline void cx_probe_pause(void) { CX_SPIN_PAUSE(); }
 #define fork() CX_PROBED(SYSTEM, fork())
 #define posix_spawn(...) CX_PROBED(SYSTEM, posix_spawn(__VA_ARGS__))
 #define pthread_create(...) CX_PROBED(SYSTEM, pthread_create(__VA_ARGS__))
+#define dup(...) CX_PROBED(SYSTEM, dup(__VA_ARGS__))
+#define dup2(...) CX_PROBED(SYSTEM, dup2(__VA_ARGS__))
+#define execve(...) CX_PROBED(SYSTEM, execve(__VA_ARGS__))
+#define isatty(...) CX_PROBED(SYSTEM, isatty(__VA_ARGS__))
+#define killpg(...) CX_PROBED(SYSTEM, killpg(__VA_ARGS__))
+#define setsid(...) CX_PROBED(SYSTEM, setsid(__VA_ARGS__))
 
 #endif
 

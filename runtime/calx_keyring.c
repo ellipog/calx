@@ -102,12 +102,14 @@ cx_i32 cx_keyring_error_code(void) { return res_code; }
 /* Runs `init` once, before anything that needs it. */
 static void once(cx_u32* state, void (*init)(void)) {
     if (__atomic_load_n(state, __ATOMIC_ACQUIRE) == 2) return;
+    CX_PROBE_COUNT(LOCKS);
     cx_u32 idle = 0;
     if (__atomic_compare_exchange_n(state, &idle, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
         init();
         __atomic_store_n(state, 2, __ATOMIC_RELEASE);
     } else {
         while (__atomic_load_n(state, __ATOMIC_ACQUIRE) != 2) {
+            CX_PROBE_COUNT(WAITS);
         }
     }
 }
@@ -215,7 +217,7 @@ static void win_names_free(names* t) {
 /* The credential under `target` if its user name is `user`, or NULL with why in the last error. */
 static PCREDENTIALW win_read(const wchar_t* target, const wchar_t* user) {
     PCREDENTIALW c = NULL;
-    if (!(cred.read)(target, CRED_TYPE_GENERIC, 0, &c)) return NULL;
+    if (!CX_PROBED(SYSTEM, (cred.read)(target, CRED_TYPE_GENERIC, 0, &c))) return NULL;
     if (wcscmp(c->UserName ? c->UserName : L"", user) != 0) {
         (cred.free)(c);
         SetLastError(ERROR_NOT_FOUND);
@@ -275,7 +277,7 @@ cx_i32 cx_keyring_set(const cx_u8* service, cx_usize service_len, const cx_u8* a
         c.CredentialBlob = blob_len ? blob : NULL;
         /* For this user on this computer, not roamed to others in a domain. */
         c.Persist = CRED_PERSIST_LOCAL_MACHINE;
-        r = (cred.write)(&c, 0) ? K_OK : win_error(GetLastError());
+        r = CX_PROBED(SYSTEM, (cred.write)(&c, 0)) ? K_OK : win_error(GetLastError());
     }
     if (w) {
         wipe(w, (size_t)units * 2);
@@ -351,7 +353,7 @@ cx_i32 cx_keyring_delete(const cx_u8* service, cx_usize service_len, const cx_u8
         }
         wipe(c->CredentialBlob, c->CredentialBlobSize);
         (cred.free)(c);
-        if (cred.del(targets[i], CRED_TYPE_GENERIC, 0)) {
+        if (CX_PROBED(SYSTEM, cred.del(targets[i], CRED_TYPE_GENERIC, 0))) {
             found = 1;
         } else if (GetLastError() != ERROR_NOT_FOUND) {
             r = win_error(GetLastError());
@@ -551,15 +553,15 @@ cx_i32 cx_keyring_set(const cx_u8* service, cx_usize service_len, const cx_u8* a
         if (accessible) sec.dict_set(change, sec.accessible, accessible);
         OSStatus s;
         if (secret_len == 0) {
-            s = sec.item_delete(q);
+            s = CX_PROBED(SYSTEM, sec.item_delete(q));
             if (s == errSecSuccess) s = errSecItemNotFound;
         } else {
-            s = sec.item_update(q, change);
+            s = CX_PROBED(SYSTEM, sec.item_update(q, change));
         }
         if (s == errSecItemNotFound) {
             sec.dict_set(q, sec.data, data);
             if (accessible) sec.dict_set(q, sec.accessible, accessible);
-            s = sec.item_add(q, NULL);
+            s = CX_PROBED(SYSTEM, sec.item_add(q, NULL));
         }
         r = s == errSecSuccess ? K_OK : mac_error(s);
     }
@@ -578,7 +580,7 @@ cx_i32 cx_keyring_get(const cx_u8* service, cx_usize service_len, const cx_u8* a
     sec.dict_set(q, sec.return_data, sec.yes);
     sec.dict_set(q, sec.limit, sec.limit_one);
     CFTypeRef data = NULL;
-    OSStatus s = sec.item_copy(q, &data);
+    OSStatus s = CX_PROBED(SYSTEM, sec.item_copy(q, &data));
     sec.release(q);
     if (s == errSecItemNotFound) return fail(K_NOT_FOUND, 0, "");
     if (s != errSecSuccess) return mac_error(s);
@@ -596,7 +598,7 @@ cx_i32 cx_keyring_delete(const cx_u8* service, cx_usize service_len, const cx_u8
     void* q;
     int r = mac_start(&q, service, service_len, account, account_len, group, group_len, access);
     if (r) return r;
-    OSStatus s = sec.item_delete(q);
+    OSStatus s = CX_PROBED(SYSTEM, sec.item_delete(q));
     sec.release(q);
     if (s == errSecItemNotFound) return fail(K_NOT_FOUND, 0, "");
     return s == errSecSuccess ? K_OK : mac_error(s);
@@ -834,7 +836,7 @@ cx_i32 cx_keyring_set(const cx_u8* service, cx_usize service_len, const cx_u8* a
         watch w;
         watch_start(&w);
         GError* e = NULL;
-        int ok = ss.store(&schema, NULL, label, value, w.cancellable, &e, "service", s, "username", a, NULL);
+        int ok = CX_PROBED(SYSTEM, ss.store(&schema, NULL, label, value, w.cancellable, &e, "service", s, "username", a, NULL));
         watch_stop(&w);
         r = ok ? K_OK : e ? ss_error(e, &w) : fail(K_OS, 0, "the Secret Service failed");
     }
@@ -858,7 +860,7 @@ cx_i32 cx_keyring_get(const cx_u8* service, cx_usize service_len, const cx_u8* a
     watch w;
     watch_start(&w);
     GError* e = NULL;
-    void* value = ss.lookup(&schema, w.cancellable, &e, "service", s, "username", a, NULL);
+    void* value = CX_PROBED(SYSTEM, ss.lookup(&schema, w.cancellable, &e, "service", s, "username", a, NULL));
     watch_stop(&w);
     free(s);
     free(a);
@@ -887,7 +889,7 @@ cx_i32 cx_keyring_delete(const cx_u8* service, cx_usize service_len, const cx_u8
     watch w;
     watch_start(&w);
     GError* e = NULL;
-    int removed = ss.clear(&schema, w.cancellable, &e, "service", s, "username", a, NULL);
+    int removed = CX_PROBED(SYSTEM, ss.clear(&schema, w.cancellable, &e, "service", s, "username", a, NULL));
     watch_stop(&w);
     free(s);
     free(a);

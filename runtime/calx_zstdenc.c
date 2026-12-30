@@ -4089,8 +4089,8 @@ static cx_usize digest_total, digest_count;
 static char digest_busy;
 
 static void digest_lock(void) {
-    while (__atomic_test_and_set(&digest_busy, __ATOMIC_ACQUIRE))
-        while (__atomic_load_n(&digest_busy, __ATOMIC_RELAXED)) {}
+    while (CX_PROBED(LOCKS, __atomic_test_and_set(&digest_busy, __ATOMIC_ACQUIRE)))
+        while (__atomic_load_n(&digest_busy, __ATOMIC_RELAXED)) CX_PROBE_COUNT(WAITS);
 }
 
 static void digest_unlock(void) { __atomic_clear(&digest_busy, __ATOMIC_RELEASE); }

@@ -342,7 +342,7 @@ static net* net_enter(cx_u64 h) {
     net* n = (net*)(uintptr_t)h;
     if (__atomic_load_n(&n->freed, __ATOMIC_ACQUIRE)) cx_panic_text("std.net", "the `Net` was freed");
     int idle = 0;
-    if (!__atomic_compare_exchange_n(&n->busy, &idle, 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+    if (!CX_PROBED(LOCKS, __atomic_compare_exchange_n(&n->busy, &idle, 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))) {
         cx_panic_text("std.net", "two threads used one `Net` at once: a `Net` is one thread's at a time, so each "
                                  "thread that polls needs its own, and other threads wake it with a `Waker`");
     }
@@ -1051,7 +1051,7 @@ static void post_file(net* n, net_slot* s) {
     op_reset(&s->sop, s, OP_FILE);
     s->sop.ov.Offset = (DWORD)s->file_at;
     s->sop.ov.OffsetHigh = (DWORD)(s->file_at >> 32);
-    if (!transmit_file(s->s, s->file, want, 0, &s->sop.ov, NULL, 0) && WSAGetLastError() != WSA_IO_PENDING) {
+    if (!CX_PROBED(SYSTEM, transmit_file(s->s, s->file, want, 0, &s->sop.ov, NULL, 0)) && WSAGetLastError() != WSA_IO_PENDING) {
         lost(n, s);
         return;
     }
@@ -1140,7 +1140,7 @@ static void post_accept(net* n, net_slot* l) {
     op_reset(&l->cop, l, OP_ACCEPT);
     DWORD got;
     int size = sizeof(SOCKADDR_STORAGE) + 16;
-    if (!accept_ex(l->s, l->accept_s, l->abuf, 0, size, size, &got, &l->cop.ov) && WSAGetLastError() != ERROR_IO_PENDING) {
+    if (!CX_PROBED(SYSTEM, accept_ex(l->s, l->accept_s, l->abuf, 0, size, size, &got, &l->cop.ov)) && WSAGetLastError() != ERROR_IO_PENDING) {
         closesocket(l->accept_s);
         l->accept_s = INVALID_SOCKET;
         return;
@@ -1493,7 +1493,7 @@ static cx_u32 net_connect(net* n, const cx_u8* host, cx_usize len, cx_u16 port) 
     c->s = s;
     c->state = CONN_CONNECTING;
     op_reset(&c->cop, c, OP_CONNECT);
-    if (!connect_ex(s, a->ai_addr, (int)a->ai_addrlen, NULL, 0, NULL, &c->cop.ov) && WSAGetLastError() != ERROR_IO_PENDING) {
+    if (!CX_PROBED(SYSTEM, connect_ex(s, a->ai_addr, (int)a->ai_addrlen, NULL, 0, NULL, &c->cop.ov)) && WSAGetLastError() != ERROR_IO_PENDING) {
         freeaddrinfo(a);
         lost(n, c);
         return slot_id(c);

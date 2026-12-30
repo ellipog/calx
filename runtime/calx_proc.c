@@ -1749,7 +1749,7 @@ static DWORD setup_elevated(int undo) {
     info.lpFile = exe;
     info.lpParameters = undo ? SETUP_ARG L" undo" : SETUP_ARG L" do";
     info.nShow = SW_HIDE;
-    if (!run(&info)) return GetLastError();
+    if (!CX_PROBED(SYSTEM, run(&info))) return GetLastError();
     DWORD code = ERROR_GEN_FAILURE;
     if (info.hProcess) {
         WaitForSingleObject(info.hProcess, INFINITE);
@@ -1879,7 +1879,7 @@ static HANDLE pipe_link(PSID container) {
     ustr n = {(USHORT)(wcslen(at) * 2), (USHORT)(wcslen(at) * 2 + 2), at};
     oattrs oa = {sizeof oa, NULL, &n, 0x40 /* OBJ_CASE_INSENSITIVE */, sd, NULL};
     HANDLE link = NULL;
-    LONG st = make(&link, 0xF0001 /* SYMBOLIC_LINK_ALL_ACCESS */, &oa, &t);
+    LONG st = CX_PROBED(SYSTEM, make(&link, 0xF0001 /* SYMBOLIC_LINK_ALL_ACCESS */, &oa, &t));
     LocalFree(sd);
     w_free(&target);
     return st < 0 ? NULL : link;

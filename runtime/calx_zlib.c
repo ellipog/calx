@@ -90,12 +90,14 @@ static inline void store64(cx_u8* p, cx_u64 v) { memcpy(p, &v, 8); }
 /* Runs `init` once, for tables that every thread then only reads. */
 static void once(cx_u32* state, void (*init)(void)) {
     if (__atomic_load_n(state, __ATOMIC_ACQUIRE) == 2) return;
+    CX_PROBE_COUNT(LOCKS);
     cx_u32 idle = 0;
     if (__atomic_compare_exchange_n(state, &idle, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
         init();
         __atomic_store_n(state, 2, __ATOMIC_RELEASE);
     } else {
         while (__atomic_load_n(state, __ATOMIC_ACQUIRE) != 2) {
+            CX_PROBE_COUNT(WAITS);
         }
     }
 }

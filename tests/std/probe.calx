@@ -4,7 +4,9 @@ import std.crypto.{random_bytes}
 import std.env.{os}
 import std.fs.{copy, current_dir, exists, is_file, list, make_dir, make_link, metadata, read, read_link, read_text, real_path, remove_dir, remove_dir_all, remove_file, rename, temp_dir, write_text}
 import std.memory.{Global}
+import std.net.{Net}
 import std.panic.{isolate}
+import std.pool.{Pool}
 import std.probe.{Counts}
 import std.thread.{Task, sleep}
 
@@ -141,6 +143,20 @@ fn main() {
         asks("read_link of a link", || { if let _ = read_link("{dir}/l")! { true } else { false } })
     }
     asks("remove_dir_all", || { remove_dir_all(dir)!; true })
+
+    // A setting of a socket.
+    let net = Net.new()!
+    let socket = net.bind_udp("127.0.0.1", 0)!
+    asks("set_broadcast", || { socket.set_broadcast(true)!; true })
+
+    // A pool's memory, which it asks for by the line, is counted as it's taken and as it's given back.
+    before = unsafe { Counts.now() }
+    let pool = Pool.new(2)
+    did = unsafe { Counts.now() }.since(before)
+    println("{did.is_quiet()} {did.allocations > 0}")    // out: false true
+    before = unsafe { Counts.now() }
+    pool.close()
+    println("{unsafe { Counts.now() }.since(before).frees >= 1}")    // out: true
 
     // What another thread does is its own.
     var results = Receiver<u64>()
