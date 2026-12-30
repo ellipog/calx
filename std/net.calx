@@ -640,8 +640,8 @@ pub struct LocalPeer {
     /// another's, so don't decide by it whom to trust.
     pub process: u32
     /// Whether that end was opened as the same user as this program. `false` also when the system
-    /// can't say for certain, as for a socket at a path on Windows. It says nothing of what the other
-    /// program may do: it can be confined, or have more rights than this one.
+    /// can't say for certain, as on Windows for a socket at a path, or in a confined client. It says
+    /// nothing of what the other program may do: it can be confined, or have more rights than this one.
     pub is_same_user: bool
 }
 
