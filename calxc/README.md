@@ -57,7 +57,7 @@ Source (.calx)
 ./build/calxc/calxc.exe verify tests/basics/hello.calx
 ```
 
-The verifier builds the input separately with each compiler and compares standard output byte for byte and the exit status. Two source rejections count as agreement. A missing tool or file, a failed link, and a program that exits with status 1 are distinct from source rejections. Use `CALX_LEGACY` to select the reference compiler. Each program runs in the caller's working directory with the same executable path. Use test programs that are safe to run twice.
+The verifier builds the input separately with each compiler and compares standard output byte for byte and the exit status. Two source rejections count as agreement. A missing tool or file, a failed link, and a program that exits with status 1 are distinct from source rejections. Use `--release` for release builds of both programs. Use `CALX_LEGACY` to select the reference compiler. Each program runs in the caller's working directory with the same executable path. Use test programs that are safe to run twice.
 
 The shared runtime uses ordinary threads. `std.schedule` needs instrumentation from the C++ compiler. Build scheduled tests with `calx`.
 

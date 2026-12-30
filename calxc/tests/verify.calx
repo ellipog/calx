@@ -8,6 +8,8 @@ import std.process.{Command, current_exe, exit}
 fn main() {
     var words = args()
     if words.len() > 0 {
+        // Check that verify forwarded the mode before comparing the two build_info results.
+        if words.contains("mode.calx") and not words.contains("--release") { exit(2) }
         // Stand in for the reference compiler, swapping the two inputs to force both disagreements.
         for i in 0usize..words.len() {
             if words[i] == "reject.calx" {
@@ -34,6 +36,10 @@ fn main() {
     println("{unsupported.status.code ?? -1} {unsupported.error_text().contains("std.schedule needs scheduler instrumentation")}")    // out: 1 true
     let raw = calxc.copy().args(["build", "sched_call.calx"]).output()!
     println("{raw.status.code ?? -1} {raw.error_text().contains("std.schedule needs scheduler instrumentation")}")    // out: 1 true
+    let alias = calxc.copy().args(["build", "-O0", "alias.calx"]).output()!
+    println("{alias.status.code ?? -1} {alias.error_text().contains("std.schedule needs scheduler instrumentation")}")    // out: 1 true
+    let release = calxc.copy().args(["verify", "--release", "mode.calx"]).env("CALX_LEGACY", current_exe()).output()!
+    println("{release.status.success()} {release.text().contains("1 passed, 0 failed")}")    // out: true true
     let cmd = calxc.args(["verify", "reject.calx", "one.calx"])
     let same = cmd.copy().env("CALX_LEGACY", variable("CALX")!).output()!
     println("{same.status.success()} {same.text().contains("2 passed, 0 failed")}")    // out: true true
@@ -77,4 +83,19 @@ fn main() {
 extern "C" fn cx_sched_choose(n: u32) -> u32
 fn main() {
     println("{unsafe { cx_sched_choose(2) }}")
+}
+
+// file: alias.calx
+extern "C" fn cx_sched_choose(n: u32) -> u32
+fn optimize_module(n: u32) -> u32 {
+    return unsafe { cx_sched_choose(n) }
+}
+fn main() {
+    println("{optimize_module(2)}")
+}
+
+// file: mode.calx
+import std.build_info.{build_info}
+fn main() {
+    println("{build_info().release}")
 }
