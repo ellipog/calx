@@ -1,0 +1,52 @@
+// Count all rows, including empty rows, with the same permissive rules as both readers.
+import std.csv.{Reader, count_rows, parse}
+import std.probe.{Counts}
+
+fn check(text: String, delimiter: rune) {
+    let n = count_rows(text, delimiter)
+    assert(n == parse(text, delimiter).len(), text)
+    var reader = Reader.new(text.copy(), delimiter)
+    var row = List<String>()
+    var seen: usize = 0
+    while reader.read(mut row) {
+        seen += 1
+    }
+    assert(n == seen, text)
+}
+
+// Every short combination, including quotes in the wrong place, with two delimiter choices.
+fn cases(text: mut String, left: usize) {
+    check(text, ',')
+    check(text, ';')
+    if left == 0 {
+        return
+    }
+    let n = text.len()
+    for c in ['x', ',', ';', '"', '\r', '\n'] {
+        text.push(c)
+        cases(mut text, left - 1)
+        text.truncate(n)
+    }
+}
+
+fn main() {
+    assert(count_rows("") == 0)
+    assert(count_rows("\r\n\r\n\n\r") == 4)
+    assert(count_rows("a,\r\n\n,,") == 3)
+    assert(count_rows("a\"b\r\nc\nd") == 3)
+    assert(count_rows("\"x\"\"y\nz\"tail\"u\rv") == 2)
+    assert(count_rows("a;\"b\nc\"\n") == 2)
+    assert(count_rows("a;\"b\nc\"\n", ';') == 1)
+    assert(count_rows("0;\"\u{e9}\n\u{1f600}\"\r1;\"no\r\nend", ';') == 2)
+    var text = String()
+    cases(mut text, 5)
+
+    let long = "0123456789abcdef".repeat(16)
+    let table = "{long},\"{long}\r\n\"\"x\",z\r\n\n".repeat(100)
+    let before = unsafe { Counts.now() }
+    let n = count_rows(table)
+    let did = unsafe { Counts.now() }.since(before)
+    assert(n == 200 and did.allocations == 0)
+    check(table, ',')
+    println("ok")    // out: ok
+}

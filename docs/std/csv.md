@@ -1,6 +1,6 @@
 ---
 title: std.csv
-description: CSV read as Python's csv.reader and DictReader read it, quirks included, and written as csv.writer writes it - parse, parse_records, Reader, format, format_row.
+description: CSV read as Python's csv.reader and DictReader read it, quirks included, and written as csv.writer writes it - parse, count_rows, parse_records, Reader, format, format_row.
 ---
 
 # `std.csv`
@@ -35,6 +35,7 @@ fn main() {
 | Function | Gives |
 | --- | --- |
 | `parse(text, delimiter = ',') -> List<List<String>>` | The rows, each a list of its fields. Python's `list(csv.reader(f))`, or `csv.reader(f, delimiter=...)` |
+| `count_rows(text, delimiter = ',') -> usize` | How many rows parse would return, including empty rows, without allocating rows or fields |
 | `parse_records(text, delimiter = ',') -> List<LinkedMap<String, String>>` | The rows after the first, each a map from the first row's names to its fields, in the header's order. Python's `list(csv.DictReader(f))` |
 | `Reader.new(text, delimiter = ',')` | A reader that goes a row at a time, below |
 | `reader.read(mut row) -> bool` | Reads the next row into `row`, replacing what it held, and gives `true`. At the end it empties `row` and gives `false` |
@@ -91,9 +92,10 @@ A row ends at `\n`, at `\r\n` or at a lone `\r`, wherever the file came from. So
 | `"ab` | `ab` | A quote that's never closed takes the rest of the text |
 
 ```calx
-import std.csv.{parse}
+import std.csv.{count_rows, parse}
 
 fn main() {
+    println("{count_rows("a;\"b\nc\"\r\n\r\n", ';')}")    // out: 2
     println("{parse("a,b\r\n\nc,\n")}")       // out: [[a, b], [], [c, ]]
     let odd = #""ab"c,a"b"#
     println("{parse(odd)}")                   // out: [[abc, a"b]]

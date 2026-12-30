@@ -55,6 +55,48 @@ pub fn parse(text: String, delimiter: rune = ',') -> List<List<String>> {
     return rows
 }
 
+/// The number of rows in `text`, including empty rows, as `parse(text, delimiter).len()` gives
+/// it, without allocating rows or fields. Line breaks in a quoted field stay in that field.
+@track_caller
+pub fn count_rows(text: String, delimiter: rune = ',') -> usize {
+    let d = delimiter_byte(delimiter)
+    let n = text.len()
+    var rows: usize = 0
+    var at: usize = 0
+    while at < n {
+        let start = at
+        rows += 1
+        while at < n {
+            // Skip whole stretches of fields. Only a quote at the start of a field opens one.
+            let p = unsafe { cx_bytes_find3(text.as_ptr(), n, at, b'"', b'\r', b'\n') }
+            if p == n {
+                return rows
+            }
+            if text.byte_at(p) != b'"' {
+                at = after_break(text, p)
+                break
+            }
+            at = p + 1
+            if p != start and text.byte_at(p - 1) != d {
+                continue
+            }
+            // A doubled quote stays inside. A field that never closes takes the rest of the text.
+            loop {
+                let q = unsafe { cx_bytes_find3(text.as_ptr(), n, at, b'"', b'"', b'"') }
+                if q == n {
+                    return rows
+                }
+                at = q + 1
+                if at == n or text.byte_at(at) != b'"' {
+                    break
+                }
+                at += 1
+            }
+        }
+    }
+    return rows
+}
+
 /// The rows of CSV text whose first row names the fields, each a map from those names to its
 /// fields, in the header's order, as Python's `csv.DictReader` reads them. Empty rows are passed
 /// over. A row shorter than the header has no entry for the names it has no field for, where
