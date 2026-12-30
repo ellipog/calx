@@ -22727,6 +22727,7 @@ fn emit_function(a: mut Asm, f: IrFn, cur_fn_idx: i64, jts: List<List<i32>>, com
                 FsExists => { load_val(mut a, f, fa, RCX, ins.a); call_rt(mut a, RT_FS_EXISTS); store_val(mut a, fa, ins.id, RAX) },
                 OsSleep => { load_val(mut a, f, fa, RCX, ins.a); call_rt(mut a, RT_OS_SLEEP) },
                 OsCurrentExe => {
+                    // A nonzero immediate selects the launch name as the caller spelled it.
                     if ins.imm == 1 {
                         mov_ri64(mut a, RCX, 1)
                         call_rt(mut a, RT_OS_ARGS)
