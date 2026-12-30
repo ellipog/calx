@@ -11844,12 +11844,29 @@ $dropall    m->len = 0;
 
     // What `unsafe` code reads or writes at the pointer `at`. C lets clang take two pointers to
     // different types for different places, and `cast` makes such a pair, so a release build says
-    // this one may be any place. A byte may already.
+    // this one may be any place. A byte may already. Clang forgets that for a struct as a whole, whose
+    // fields it then takes to be of their own types, so one is copied as bytes.
     std::string any_ptr(const std::string& at, const Type* t) {
         if (!opt_.release || (t->kind == TypeKind::int_ && approx_bytes(t) == 1)) return at;
         return "CX_ANY(" + ctype(t) + ", " + at + ")";
     }
-    std::string any_at(const std::string& at, const Type* t) { return "(*(" + any_ptr(at, t) + "))"; }
+    bool by_bytes(const Type* t) const {
+        switch (t->kind) {
+            case TypeKind::bool_: case TypeKind::int_: case TypeKind::char_: case TypeKind::rune:
+            case TypeKind::float_: case TypeKind::simd: case TypeKind::pointer: case TypeKind::unit: return false;
+            default: return opt_.release;
+        }
+    }
+    std::string read_any(const std::string& at, const Type* t) {
+        if (!by_bytes(t)) return "(*(" + any_ptr(at, t) + "))";
+        std::string v = tmp();
+        return "({ " + ctype(t) + " " + v + "; __builtin_memcpy(&" + v + ", " + at + ", sizeof " + v + "); " + v + "; })";
+    }
+    // `v` is a variable that holds what's written.
+    std::string write_any(const std::string& at, const Type* t, const std::string& v) {
+        if (!by_bytes(t)) return "*(" + any_ptr(at, t) + ") = " + v;
+        return "__builtin_memcpy(" + at + ", &" + v + ", sizeof " + v + ")";
+    }
 
     // The methods of `String` and `List`, and `x.copy()`. Each finds the value it's called on,
     // then works out its arguments in order.
@@ -11969,21 +11986,21 @@ $dropall    m->len = 0;
         if (t->kind == TypeKind::pointer) {
             std::string pt = ctype(t);
             switch (e->bmethod) {
-                case BMethod::ptr_read: return any_at(expr(recv), t->elem);
+                case BMethod::ptr_read: return read_any(expr(recv), t->elem);
                 case BMethod::ptr_write: {
                     std::string v = tmp();
                     return InOrder() << "({ " << pt << " " << p << " = " << expr(recv) << "; " << ctype(t->elem) << " " << v << " = " << arg(0, t->elem) <<
-                           "; " << any_at(p, t->elem) << " = " << v << "; })";
+                           "; " << write_any(p, t->elem, v) << "; })";
                 }
                 case BMethod::ptr_read_at: {
                     std::string i = tmp();
                     return InOrder() << "({ " << pt << " " << p << " = " << expr(recv) << "; cx_usize " << i << " = " << arg(0, e->args[0].value->type) <<
-                           "; " << any_at(p + " + " + i, t->elem) << "; })";
+                           "; " << read_any(p + " + " + i, t->elem) << "; })";
                 }
                 case BMethod::ptr_write_at: {
                     std::string i = tmp(), v = tmp();
                     return InOrder() << "({ " << pt << " " << p << " = " << expr(recv) << "; cx_usize " << i << " = " << arg(0, e->args[0].value->type) <<
-                           "; " << ctype(t->elem) << " " << v << " = " << arg(1, t->elem) << "; " << any_at(p + " + " + i, t->elem) << " = " << v << "; })";
+                           "; " << ctype(t->elem) << " " << v << " = " << arg(1, t->elem) << "; " << write_any(p + " + " + i, t->elem, v) << "; })";
                 }
                 case BMethod::ptr_add: {
                     std::string n = tmp();

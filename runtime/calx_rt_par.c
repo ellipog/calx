@@ -1603,6 +1603,9 @@ static void lib_lock_take(void) {
 
 static void lib_lock_give(void) { __atomic_store_n(&lib_lock, 0, __ATOMIC_RELEASE); }
 
+/* The last run that a panic stopped. What its threads had hold of then may never be given back. */
+static cx_u32 lib_panicked_run;
+
 void lib_forget_panic(void) {
     lib_lock_take();
     __atomic_store_n(&lib_has_first, 0, __ATOMIC_RELEASE);
@@ -1639,6 +1642,7 @@ static void lib_deliver(panic_capture* c, const char* function, int fatal) {
         lib_first.context = lib_first_context;
         __atomic_store_n(&lib_has_first, 1, __ATOMIC_RELEASE);
         __atomic_store_n(&lib_ever_panicked, 1, __ATOMIC_RELEASE);
+        __atomic_store_n(&lib_panicked_run, runs, __ATOMIC_SEQ_CST);
         __atomic_store_n(&rt_state, 3, __ATOMIC_RELEASE);
         first = 1;
     }
@@ -2963,6 +2967,9 @@ int cx_staticlib_told(void) {
     cx_u32 run = lib_my_run ? lib_my_run : __atomic_load_n(&lib_runs, __ATOMIC_ACQUIRE);
     return run <= __atomic_load_n(&lib_stopped, __ATOMIC_SEQ_CST);
 }
+
+/* For calx_sync.c: whether a panic stopped the run this thread works for, or a later one. */
+int cx_staticlib_panicked(void) { return cx_staticlib_run_now() <= __atomic_load_n(&lib_panicked_run, __ATOMIC_SEQ_CST); }
 #endif
 
 /* After a panic in `p`'s top job, whose open word was `w`, on its owner, once the chunks before

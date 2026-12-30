@@ -572,6 +572,13 @@ static void g_wait(cx_global* g) { pthread_cond_wait(&g->back, &g->lock); }
 static void g_wake(cx_global* g) { pthread_cond_broadcast(&g->back); }
 #endif
 
+#ifdef CX_DEBUG
+static void g_order(const cx_global* g, const char* at, int step) {
+    void (*order)(const void*, const char*, const char*, int) = __atomic_load_n(&cx_global_order, __ATOMIC_ACQUIRE);
+    if (order) order(g, g->key, at, step);
+}
+#endif
+
 /* In calx_rt.c, which calls it as the program, a test or a static library's run ends. */
 extern void (*cx_globals_end)(void);
 
@@ -602,6 +609,7 @@ static int globals_drop(const void* binary) {
         }
         g->state = G_EMPTY;
         g->lent_to = 0;
+        G_ORDER(g, "", 2);
         if (g->waiting) g_wake(g);
         g_unlock(g);
         if (dead) {
@@ -755,13 +763,6 @@ cx_global* cx_global_cell(const void* binary, const char* key, cx_usize size, vo
     return g;
 }
 
-#ifdef CX_DEBUG
-static void g_order(const cx_global* g, const char* at, int step) {
-    void (*order)(const void*, const char*, const char*, int) = __atomic_load_n(&cx_global_order, __ATOMIC_ACQUIRE);
-    if (order) order(g, g->key, at, step);
-}
-#endif
-
 cx_bool cx_global_take(cx_global* g, void* out, const char* at) {
     g_check(at);
     SCHED(g = sched_global(g); if (sched_mine()) (void)sched_step(ST_TAKE, g->id, g, 0, at);)
@@ -774,9 +775,9 @@ cx_bool cx_global_take(cx_global* g, void* out, const char* at) {
             memcpy(out, g->value, g->size);
             g->state = G_LENT;
             g->lent_to = &g_me;
+            G_ORDER(g, at, 1);
             g_unlock(g);
             SCHED(sched_got(1);)
-            G_ORDER(g, at, 1);
             return 1;
         }
         if (g->state == G_EMPTY || g->lent_to == &g_me) break;
@@ -791,8 +792,8 @@ cx_bool cx_global_take(cx_global* g, void* out, const char* at) {
 cx_bool cx_global_put(cx_global* g, void* value, void* old, const char* at) {
     g_check(at);
     SCHED(g = sched_global(g); if (sched_mine()) (void)sched_step(ST_PUT, g->id, g, 0, at);)
-    G_ORDER(g, at, 2);
     g_lock(g);
+    G_ORDER(g, at, 2);
     /* Under the cell's lock, so the value either goes in before the library's end empties the
      * cell, or is the caller's to drop. */
     if (G_TOLD()) {

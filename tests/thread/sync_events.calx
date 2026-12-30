@@ -24,7 +24,7 @@ impl Task for Echo {
             n += 1
             self.answer.set()
         }
-        self.out.send("answered {n}, cancelled {self.stop.is_cancelled()}")
+        self.out.send("answered {n}, cancelled {unsafe { self.stop.is_cancelled() }}")
     }
 }
 
@@ -158,11 +158,11 @@ fn main() {
     println("{unsafe { open.wait(0) }}")    // out: false
 
     // A cancel after a finish is heard, and asking twice changes nothing.
-    println("{stop.is_told()} {stop.is_cancelled()}")    // out: true false
+    println("{unsafe { stop.is_told() }} {unsafe { stop.is_cancelled() }}")    // out: true false
     let other = stop.share()
     other.cancel()
     stop.finish()
-    println("{stop.is_told()} {stop.is_cancelled()} {unsafe { stop.wait(0) }}")    // out: true true true
+    println("{unsafe { stop.is_told() }} {unsafe { stop.is_cancelled() }} {unsafe { stop.wait(0) }}")    // out: true true true
     let quiet = Stop.new()
-    println("{quiet.is_told()} {unsafe { quiet.wait(1000000) }}")    // out: false false
+    println("{unsafe { quiet.is_told() }} {unsafe { quiet.wait(1000000) }}")    // out: false false
 }

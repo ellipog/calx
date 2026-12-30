@@ -65,9 +65,13 @@ CX_COLD void cx_panic_text(const char* at, const char* message);
  * that sleep here once it has. */
 int cx_staticlib_told(void);
 extern void (*cx_staticlib_wake_sync)(void);
+/* In calx_rt_par.c: whether it was a panic that stopped it. */
+int cx_staticlib_panicked(void);
 #define TOLD() cx_staticlib_told()
+#define PANICKED() cx_staticlib_panicked()
 #else
 #define TOLD() 0
+#define PANICKED() 0
 #endif
 
 #ifdef CX_SCHED
@@ -255,6 +259,18 @@ static void object_set(event* e) {
     }
 #endif
 }
+
+#ifndef _WIN32
+/* Whether it's set, though `poll` may not say so yet: a pipe's byte comes just after. */
+static int object_is_set(const event* e) {
+#ifdef __linux__
+    (void)e;
+    return 0;
+#else
+    return e->kind != GIVEN && __atomic_load_n(&e->set, __ATOMIC_ACQUIRE);
+#endif
+}
+#endif
 
 /* Takes the event's being set away, and gives whether it was. */
 static int object_take(event* e) {
@@ -495,6 +511,9 @@ cx_i32 cx_sync_wait(cx_u32* word, cx_u32 seen, cx_u64 ns) {
             got = STOPPED;
             break;
         }
+        /* A wake that isn't for the word's having changed is the caller's to look into. It counts though
+         * the time has run out since, as whoever woke this thread has woken no other. */
+        if (slept) break;
         cx_u64 left = FOREVER;
         if (end != FOREVER) {
             cx_u64 now = cx_clock_ns();
@@ -504,9 +523,6 @@ cx_i32 cx_sync_wait(cx_u32* word, cx_u32 seen, cx_u64 ns) {
             }
             left = end - now;
         }
-        /* A wake that isn't for the word's having changed is the caller's to look into, once it
-         * has slept. */
-        if (slept) break;
         slept = !word_sleep(word, seen, left);
     }
     SLEEPER_LEAVES(me);
@@ -609,19 +625,17 @@ cx_i32 cx_sync_wait_any(const cx_usize* events, cx_usize n, cx_u64 ns) {
         (void)t;
 #endif
         got = TIME_UP;
-        if (ready > 0) {
-            for (cx_usize i = 0; i < n && got == TIME_UP; i++) {
-                if (!objects[i].revents) continue;
-                if (objects[i].revents & POLLNVAL) {
-                    got = NOT_ONE;
-                    continue;
-                }
-                /* Another thread may have taken it first. */
-                event* e = (event*)(uintptr_t)events[i];
-                if (e->kind != AUTO || object_take(e)) got = (int)i;
+        for (cx_usize i = 0; i < n && got == TIME_UP; i++) {
+            event* e = (event*)(uintptr_t)events[i];
+            int on = ready > 0 ? objects[i].revents : 0;
+            if (on & POLLNVAL) {
+                got = NOT_ONE;
+                continue;
             }
-            if (got != TIME_UP) break;
+            /* Another thread may have taken it first. */
+            if ((on || object_is_set(e)) && (e->kind != AUTO || object_take(e))) got = (int)i;
         }
+        if (got != TIME_UP) break;
 #endif
         if (left == 0) {
             got = TIME_UP;
@@ -684,8 +698,9 @@ void cx_sync_lock_drop(cx_usize at) {
 
 cx_u64 cx_sync_lock_node(cx_usize at) { return ((const struct cx_sync_lock*)(uintptr_t)at)->node; }
 
-/* Takes the lock, or with `wait` 0 only if it's free. Gives 1 if it has it, 0 if it hasn't, and 2
- * if this thread has it already, which would wait for itself. */
+/* Takes the lock, or with `wait` 0 only if it's free. Gives 1 if it has it, 0 if it hasn't, 2 if this
+ * thread has it already, which would wait for itself, and 3 if a panic has stopped the static library
+ * while another has it, which may be the one that panicked and never gives it back. */
 cx_u32 cx_sync_lock_take(cx_usize at, cx_bool wait) {
     struct cx_sync_lock* l = (struct cx_sync_lock*)(uintptr_t)at;
     wait_check();
@@ -698,7 +713,16 @@ cx_u32 cx_sync_lock_take(cx_usize at, cx_bool wait) {
     cx_u32 was = 0;
     if (!CX_PROBED(LOCKS, __atomic_compare_exchange_n(&l->word, &was, 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))) {
         if (!wait) return 0;
-        while (__atomic_exchange_n(&l->word, 2, __ATOMIC_ACQUIRE)) word_sleep(&l->word, 2, FOREVER);
+        int left = 0;
+        SLEEPER(me, &l->word);
+        for (;;) {
+            SLEEPER_LOOKS(me);
+            if (!__atomic_exchange_n(&l->word, 2, __ATOMIC_ACQUIRE)) break;
+            if ((left = PANICKED())) break;
+            word_sleep(&l->word, 2, FOREVER);
+        }
+        SLEEPER_LEAVES(me);
+        if (left) return 3;
     }
     __atomic_store_n(&l->owner, cx_sync_here(), __ATOMIC_RELAXED);
     return 1;
@@ -770,6 +794,16 @@ typedef struct {
 } held_node;
 static _Thread_local held_node held[HELD_MOST];
 static _Thread_local cx_u32 held_len;
+#ifdef CX_SCHED
+static _Thread_local cx_u32 held_run; /* the run of a check's that's of, or 0 */
+#endif
+/* A check's threads go on to its next run, and one that was stopped with a lock hasn't got it any more. */
+static void held_here(void) {
+    SCHED(if (held_run != cx_sched_run_now()) {
+        held_run = cx_sched_run_now();
+        held_len = 0;
+    })
+}
 static _Thread_local char why[2048];
 
 /* Room for one more in a list of the check's own, which isn't counted as a leak of the program's. */
@@ -884,13 +918,20 @@ cx_bool cx_sync_order_checked(void) {
 #endif
 }
 
+#ifdef CX_DEBUG
+/* With own held. */
+static cx_u64 order_add(const cx_u8* name, cx_usize len, int task, const void* cell) {
+    nodes = (order_node*)order_room(nodes, nodes_len, &nodes_cap, sizeof *nodes);
+    nodes[nodes_len++] = (order_node){.id = ++node_last, .task = task, .name = order_text(name, len), .cell = cell};
+    return node_last;
+}
+#endif
+
 /* A number for a lock or a worker in the check. 0 in a release build. */
 cx_u64 cx_sync_order_node(const cx_u8* name, cx_usize len, cx_bool task) {
 #ifdef CX_DEBUG
     own_take();
-    nodes = (order_node*)order_room(nodes, nodes_len, &nodes_cap, sizeof *nodes);
-    cx_u64 id = ++node_last;
-    nodes[nodes_len++] = (order_node){.id = id, .task = task, .name = order_text(name, len)};
+    cx_u64 id = order_add(name, len, task, 0);
     own_give();
     return id;
 #else
@@ -942,6 +983,7 @@ void cx_sync_order_forget(cx_u64 node) {
  * or 0. A pair that's new is kept. */
 cx_usize cx_sync_order_before(cx_u64 node, const cx_u8* at, cx_usize len) {
 #ifdef CX_DEBUG
+    held_here();
     if (!held_len) return 0;
     cx_usize n = 0;
     own_take();
@@ -1005,6 +1047,7 @@ const cx_u8* cx_sync_order_why(void) {
 /* Once this thread has `node`, and once it has given it back. */
 void cx_sync_order_held(cx_u64 node, const cx_u8* at, cx_usize len) {
 #ifdef CX_DEBUG
+    held_here();
     if (held_len == HELD_MOST) return;
     own_take();
     const char* p = order_place(at, len);
@@ -1019,6 +1062,7 @@ void cx_sync_order_held(cx_u64 node, const cx_u8* at, cx_usize len) {
 
 void cx_sync_order_given(cx_u64 node) {
 #ifdef CX_DEBUG
+    held_here();
     for (cx_u32 i = held_len; i-- > 0;) {
         if (held[i].id != node) continue;
         memmove(&held[i], &held[i + 1], (held_len - i - 1) * sizeof held[0]);
@@ -1052,30 +1096,21 @@ static void global_order(const void* cell, const char* name, const char* at, int
     for (cx_usize i = 0; i < nodes_len && !id; i++) {
         if (nodes[i].cell == cell) id = nodes[i].id;
     }
-    own_give();
-    if (!id) {
+    /* Whichever thread took it hasn't got it any more. */
+    if (id && step == 2) order_find(id)->turn++;
+    if (!id && step != 2) {
         /* The cell's key is the type's name in C, `std_memory__Global_World` for a `Global<World>`. */
         static const char prefix[] = "std_memory__Global_";
         char text[256];
         if (!strncmp(name, prefix, sizeof prefix - 1)) snprintf(text, sizeof text, "Global<%s>", name + sizeof prefix - 1);
         else snprintf(text, sizeof text, "%s", name);
         plain_name(text);
-        id = cx_sync_order_node((const cx_u8*)text, strlen(text), 0);
-        own_take();
-        for (cx_usize i = 0; i < nodes_len; i++) {
-            if (nodes[i].id == id) nodes[i].cell = cell;
-        }
-        own_give();
+        id = order_add((const cx_u8*)text, strlen(text), 0, cell);
     }
+    own_give();
     if (step == 0 && cx_sync_order_before(id, (const cx_u8*)at, strlen(at))) cx_panic_text(at, why);
     if (step == 1) cx_sync_order_held(id, (const cx_u8*)at, strlen(at));
-    if (step == 2) {
-        cx_sync_order_given(id);
-        /* Whichever thread took it hasn't got it any more. */
-        own_take();
-        order_find(id)->turn++;
-        own_give();
-    }
+    if (step == 2 && id) cx_sync_order_given(id);
 }
 #endif
 

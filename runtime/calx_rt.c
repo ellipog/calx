@@ -1437,7 +1437,8 @@ int init_lock;
 
 #ifdef CX_DEBUG
 /* Set by calx_sync.c in a program that asks for its `Global`s to be taken in one order, and called by
- * calx_thread.c: before one is taken, 0, once it has been, 1, and as it's put back, 2. */
+ * calx_thread.c: before one is taken, 0, and with its cell's lock, once it has been, 1, and as it's put back
+ * or the program's end empties it, 2. */
 void (*cx_global_order)(const void* cell, const char* name, const char* at, int step);
 #endif
 

@@ -7,6 +7,10 @@ struct Pair {
     b: i32
 }
 
+struct One {
+    a: i32
+}
+
 @noinline
 unsafe fn numbers(p: *i32, q: *f32) -> i32 {
     unsafe {
@@ -62,6 +66,28 @@ unsafe fn whole(p: *Pair, q: *f32) -> Pair {
     }
 }
 
+// Clang forgets that a struct of one field may be at any place, unless it's copied as bytes.
+@noinline
+unsafe fn one_field(xs: mut List<f32>, p: *One, v: One) -> f32 {
+    xs[0] = 2.0
+    unsafe { p.write(v) }
+    return xs[0]
+}
+
+@noinline
+unsafe fn one_field_at(xs: mut List<f32>, p: *One, from: List<One>) -> f32 {
+    xs[1] = 2.0
+    unsafe { p.write_at(1, from[0]) }
+    return xs[1]
+}
+
+@noinline
+unsafe fn one_field_over(xs: mut List<f32>, p: *One, from: *One) -> f32 {
+    xs[0] = 2.0
+    unsafe { p.write(from.read()) }
+    return xs[0]
+}
+
 @noinline
 unsafe fn atomics(xs: mut List<f64>, p: *u64) -> f64 {
     xs[0] = 1.0
@@ -91,6 +117,12 @@ fn main() {
         println("{a_struct(mut pairs, q)} {pairs[0].b}")    // out: 1073741824 8
         let one = whole(q.cast<Pair>(), q)
         println("{one.a} {one.b}")    // out: 1073741824 2
+        var small: List<f32> = [7.0, 7.0]
+        var ones: List<One> = [One { a: 1065353216 }]    // 1.0's bits
+        let at = small.as_mut_ptr().cast<One>()
+        println("{one_field(mut small, at, ones[0])}")    // out: 1.0
+        println("{one_field_at(mut small, at, ones)}")    // out: 1.0
+        println("{one_field_over(mut small, at, ones.as_mut_ptr())}")    // out: 1.0
         var floats: List<f64> = [7.0]
         let bits = floats.as_mut_ptr().cast<u64>()
         println("{atomics(mut floats, bits)}")    // out: 2.0

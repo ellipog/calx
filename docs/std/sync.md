@@ -72,7 +72,7 @@ A `Stop` tells the threads that hold an end of it to stop. It can't be taken bac
 | `Stop.new()`, `s.share()` | A new one, and another end of the same one |
 | `s.finish()` | Asks the threads to finish what they've taken on, and then end |
 | `s.cancel()` | Asks them to end now. It counts after `finish` too |
-| `s.is_told()`, `s.is_cancelled()` | Whether it says either, and whether it says to end now. Each is one load, so a loop can ask on every turn |
+| `s.is_told()`, `s.is_cancelled()` | Whether it says either, and whether it says to end now. Each is one load, so a loop can ask on every turn. Both are `unsafe`, since the answer depends on timing |
 | `s.wait(ns) -> bool` | Waits until it says something. A thread that does something every so often waits here instead of sleeping, so it ends at once. Needs `unsafe` |
 | `s.event() -> Event`, `s.cancel_event() -> Event` | The events that are set once it says something, and once it says to end now, for a `WaitSet` |
 
@@ -151,7 +151,9 @@ A longer way round, through three locks or more, is found as well. A release bui
 
 ## In a library
 
-A thread of a [static or shared library](../reference/embedding.md) that waits in any of these is woken when the host calls `calx_shutdown`. Its wait gives what it gives when the time is up, and so does every one after it, at once, so a loop that waits looks at `stopping` of `std.thread` too, or gets out when a wait without a limit gives `false`. A thread that waits for a `Lock` goes on waiting, since the thread that has it gives it back as it ends.
+A thread of a [static or shared library](../reference/embedding.md) that waits in any of these is woken when the host calls `calx_shutdown`. Its wait gives what it gives when the time is up, and so does every one after it, at once, so a loop that waits looks at `stopping` of `std.thread` too, or gets out when a wait without a limit gives `false`.
+
+A thread that waits for a `Lock` goes on waiting, since the thread that has it gives it back as it ends. A thread that panics doesn't, so once a panic has stopped the library, `take` panics rather than wait, and that ends the thread.
 
 WebAssembly modules have no threads, so `std.sync` isn't there.
 
