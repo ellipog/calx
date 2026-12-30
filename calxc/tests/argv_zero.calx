@@ -1,0 +1,39 @@
+// Run with CALXC naming the native compiler and the C++ compiler running tests/run.calx.
+// mode: once
+// file: main.calx
+import std.env.{os, script, variable}
+import std.fs.{remove_dir_all, rename, temp_dir}
+import std.path.{join, parent_dir}
+import std.process.{Command}
+
+fn main() {
+    let dir = temp_dir()!
+    let ext = if os() == "windows" { ".exe" } else { "" }
+    let exe = join(dir, "sample{ext}")
+    let native = Command.new(variable("CALXC") ?? String("calxc")).dir(parent_dir(script()!)!)
+    let built = native.args(["build", "--release", "sample.calx", "-o", exe.copy()]).output()!
+    assert(built.status.success())
+    // Rename after building so the test only depends on argument handling.
+    for stem in ["año", "雪", "tools 🛠"] {
+        let name = join(dir, "{stem}{ext}")
+        rename(exe, name)!
+        let out = Command.new(name.copy()).args(["", "two words", "say \"hi\"", "雪\\"]).read()!
+        println("{out == "{name}\n{stem}\n[]\n[two words]\n[say \"hi\"]\n[雪\\]"}")
+        // out: true
+        // out: true
+        // out: true
+        rename(name, exe)!
+    }
+    remove_dir_all(dir)!
+}
+
+// file: sample.calx
+import std.env.{args, program, started_as}
+
+fn main() {
+    println(started_as())
+    println(program())
+    for arg in args() {
+        println("[{arg}]")
+    }
+}

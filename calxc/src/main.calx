@@ -2,7 +2,7 @@
 // Keeps the legacy C++ compiler (`build/compiler/calx`) as an optional side-by-side differential oracle.
 
 import std.c.{CLibrary}
-import std.env.{arch, args, os, started_as, variable}
+import std.env.{arch, args, os, variable}
 import std.fs.{is_dir, is_file, make_dir_all, read, read_text, remove_dir_all, remove_file, temp_dir, write}
 import std.path
 import std.process.{Command, exit}
@@ -21,7 +21,7 @@ import pe.{PeExport, emit_coff_import_lib, emit_coff_staticlib, emit_pe64, emit_
 import elf.{ElfExport, emit_elf64, emit_elf64_dyn, emit_elf64_so, emit_elf64_staticlib}
 import crt.{NO_SOURCE, find_system_lib, libc_has, linux_runtime, needed_libs, needs_large_runtime, runtime_dir, windows_runtime, windows_runtime_path}
 import cheader.{CExportSig, emit_c_header_full}
-import sealed.{open_seal, seal_on, seal_takes_c, seal_trusts_dir, this_exe}
+import sealed.{open_seal, real_exe, seal_on, seal_takes_c, seal_trusts_dir, this_exe}
 import wasm.{emit_wasm32}
 import cache.{CacheKeyInput, cache_dir, cache_dir_raw, cache_enabled, complete_artifact_cache_hit, current_fs_timestamp, default_compiler_sig, ensure_cache_obj_dir, fast_stat_size_mtime, fast_write_bytes_mut, hash_bytes_64_mut, hash_deps_parallel_for_store, hash_file_64, hash_str_64, hex64, incr_check_plan, incr_save_state, probe_artifact_manifest, store_artifact_cache_ex, store_artifact_cache_v2, store_cached_pdb, store_cdll_cache_ex, try_artifact_cache_run_path, try_cached_pdb_restore_probe, try_cdll_cache_ex, verify_manifest_deps_fast, win_long_path}
 
@@ -4175,7 +4175,7 @@ fn run_child_program(exe_path: String, run_args: List<String>, script_abs: Strin
     ensure_calx_rt_dll_env_fast()
     var env_k: List<String> = []
     var env_v: List<String> = []
-    let self_raw = started_as()
+    let self_raw = this_exe()
     let self_abs = if not self_raw.is_empty() { make_abs_norm_path(self_raw) } else { String() }
     if not self_abs.is_empty() {
         env_k.push(String("CALX"))
@@ -5139,7 +5139,7 @@ fn resolve_calx_rt_dll_abs() -> String {
         let cand2 = path.join(up, String(".calx\\bin\\calx_rt.dll"))
         if is_file(win_long_path(cand2.copy())) { return cand2.replace("/", "\\") }
     }
-    // Walk up parent dirs of started_as() looking for trusted Calx repo root (`calxc\src\main.calx`)
+    // Walk up parent dirs of the compiler looking for trusted Calx repo root (`calxc\src\main.calx`)
     var probe = path.parent_dir(self_exe) ?? String()
     for _ in 0..6 {
         if probe.is_empty() { break }
@@ -8725,7 +8725,7 @@ fn cmd_uninstall(u_args: List<String>) -> i32 {
             yes = true
         }
     }
-    let exe = started_as()
+    let exe = real_exe()
     let bin_dir = path.parent_dir(exe.copy()) ?? String()
     let home = path.parent_dir(bin_dir.copy()) ?? String()
     let is_installed = path_basename(bin_dir) == "bin" and not home.is_empty() and safe_is_dir(path.join(home.copy(), String("runtime"))) and safe_is_dir(path.join(home.copy(), String("std")))

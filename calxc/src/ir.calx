@@ -142,7 +142,7 @@ pub enum IrOp {
     FsIsDir          // a = path_str -> bool
     FsExists         // a = path_str -> bool
     OsSleep          // a = ms(i64) -> void
-    OsCurrentExe     // -> Str
+    OsCurrentExe     // -> Str (imm=1 for the launch name, argv[0])
     DlOpen           // a = path_str -> Ptr
     DlSym            // a = lib_ptr, b = name_str -> Ptr
     DlClose          // a = lib_ptr -> void
