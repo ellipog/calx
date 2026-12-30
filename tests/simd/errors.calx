@@ -11,6 +11,11 @@ fn main() {
     _ = f32x4.shuffle(a, b, 0, 1, 2, 8)    // error: `shuffle` lane index 8 is out of range (0 to 7)
     _ = a.bitcast<f32x8>()    // error: `bitcast` needs a SIMD type of the same byte size (16 bytes), not an `f32x8`
     _ = a.select(a, b)    // error: `select` is called on an integer mask vector, not an `f32x4`
+    let v = i32x8.zero()
+    _ = v.permute()    // error: `permute` takes one argument
+    _ = v.permute(u32x8.zero())    // error: expected `i32x8`, found `u32x8`
+    _ = i32x4.zero().permute(v)    // error: `i32x4` has no method `permute`
+    _ = v.permute(i32x8.shuffle(v, v, 0))    // error: `shuffle` on `i32x8` takes two vectors and 8 constant lane indices
     let u = u32x4.zero()
     _ = -u    // error: an unsigned `u32x4` can't be negated
     let buf: [f32; 4] = [0.0f32; 4]

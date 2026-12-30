@@ -18873,6 +18873,8 @@ fn lower_simd_method(lo: mut Lowerer, recv: i32, simd_tag: String, mname: String
     }
     if mname == "permute" and args.len() == 1 {
         let idx_vec = lower_expr(mut lo, args[0])
+        // As in the C backend, only the low bits select a lane.
+        let mask = emit_cint(mut lo, IrType.I64, lanes - 1)
         let out = lo_emit(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.ListNew, IrType.List, -1, -1, -1, lanes, 0, 0.0, __calxc_empty_i32_list())
         let islot = lo_emit(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.Alloca, IrType.Ptr, -1, -1, -1, 8, 0, 0.0, __calxc_empty_i32_list())
         lo_emit_v(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.Store, islot, z, -1, 0, 0, __calxc_empty_i32_list())
@@ -18885,8 +18887,9 @@ fn lower_simd_method(lo: mut Lowerer, recv: i32, simd_tag: String, mname: String
         let lt = lo_emit(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.CmpLt, IrType.Bool, iv, lc, -1, 0, 0, 0.0, __calxc_empty_i32_list())
         lo_emit_v(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.CondBr, lt, -1, -1, i64(bb), i64(eb), __calxc_empty_i32_list())
         lo.cur_blk = bb
-        let si = lo_emit(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.ListGetUnchecked, IrType.I64, idx_vec, iv, -1, 0, 0, 0.0, __calxc_empty_i32_list())
-        let el = lo_emit(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.ListGetUnchecked, lane_ty, recv, si, -1, 0, 0, 0.0, __calxc_empty_i32_list())
+        let idx = lo_emit(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.ListGet, IrType.I64, idx_vec, iv, -1, 0, 0, 0.0, __calxc_empty_i32_list())
+        let si = lo_emit(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.And, IrType.I64, idx, mask, -1, 0, 0, 0.0, __calxc_empty_i32_list())
+        let el = lo_emit(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.ListGet, lane_ty, recv, si, -1, 0, 0, 0.0, __calxc_empty_i32_list())
         lo_emit_v(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.ListPush, out, el, -1, 0, 0, __calxc_empty_i32_list())
         let ni = lo_emit(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.Add, IrType.I64, iv, one, -1, 0, 0, 0.0, __calxc_empty_i32_list())
         lo_emit_v(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.Store, islot, ni, -1, 0, 0, __calxc_empty_i32_list())
@@ -19041,7 +19044,7 @@ fn lower_simd_method(lo: mut Lowerer, recv: i32, simd_tag: String, mname: String
         let is_signed = simd_is_signed(rname.copy())
         let is_mm = mname == "min" or mname == "max" or mname == "fast_min" or mname == "fast_max"
         let is_ieee_mm = is_flt and (mname == "min" or mname == "max")
-        let mask_rname = if is_flt { if rname.starts_with("f32") { "i32x{lanes}" } else { "i64x{lanes}" } } else { rname.copy() }
+        let mask_rname = "i{bw * 8}x{lanes}"
         let mtrue = simd_mask_true(mut lo, mask_rname.copy())
         let islot = lo_emit(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.Alloca, IrType.Ptr, -1, -1, -1, 8, 0, 0.0, __calxc_empty_i32_list())
         lo_emit_v(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.Store, islot, z, -1, 0, 0, __calxc_empty_i32_list())
