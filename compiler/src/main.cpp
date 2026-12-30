@@ -2815,7 +2815,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "front end: %.1f ms, emit: %.1f ms, clang: %.1f ms, link: %.1f ms%s\n", front_ms, emit_ms,
                      b.compile_ms, b.link_ms, b.reused ? " (reused the cached program)" : "");
     }
-    if (!record.empty()) {
+    if (!record.empty() && !b.stale_profile) {
         made.exe = b.exe;
         made.checkout = b.checkout;
         save_record(record, made, started);
