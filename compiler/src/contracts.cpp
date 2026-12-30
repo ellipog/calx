@@ -91,10 +91,6 @@ constexpr std::uint16_t kRealtime = ct_no_alloc | ct_no_blocking | ct_bounded;
 bool covers(std::uint16_t said, std::uint16_t contract) {
     return (said & contract) || ((said & ct_realtime) && (contract & kRealtime));
 }
-// The same for what's assumed of a C function, where the three are all there is to say.
-bool assumed(std::uint16_t said, std::uint16_t contract) {
-    return covers(said, contract) || (contract == ct_realtime && (said & kRealtime) == kRealtime);
-}
 
 // ---------------------------------------------------------------------------------------------
 // The emitter's C.
@@ -522,7 +518,8 @@ class Facts {
 public:
     explicit Facts(bool wasm32) : wasm32_(wasm32) {}
 
-    std::vector<Fact> of(const Item* f) {
+    std::vector<Fact> of(const Item* f, bool in_std) {
+        in_std_ = in_std;
         out_.clear();
         pointed_.clear();
         if (f->body) {
@@ -558,8 +555,18 @@ public:
     }
 
 private:
+    // Whether `e` is a function value that any function could be in.
+    static bool any_function(const Expr* e) {
+        const Type* t = e->type;
+        if (t && t->kind == TypeKind::optional) t = t->elem;
+        if (!t || t->kind != TypeKind::fn_) return false;
+        if (e->kind == ExprKind::call && e->call == CallKind::some && !e->args.empty()) return any_function(e->args[0].value);
+        return e->kind != ExprKind::none_lit && e->kind != ExprKind::closure && !(e->kind == ExprKind::name && e->ref == Ref::fn);
+    }
+
     std::vector<Fact> out_;
     bool wasm32_;
+    bool in_std_ = false;  // where the table of the runtime's functions says what's done with one
     std::unordered_set<const Local*> pointed_;
 
     void expr(Expr* e) {
@@ -567,6 +574,13 @@ private:
         if (e->kind == ExprKind::loop) loop(e->span, nullptr, e->block);
         if (e->kind == ExprKind::slice && e->type && e->type->kind == TypeKind::list) {
             out_.push_back({bits("c"), e->span, "this copies part of a list"});
+        }
+        if (!in_std_ && e->kind == ExprKind::call && e->item && e->item->is_extern) {
+            for (const auto& a : e->args) {
+                if (a.value && any_function(a.value)) {
+                    out_.push_back({bits("X"), a.value->span, "a C function can call this function value, so what it does isn't known"});
+                }
+            }
         }
         each_child(e, [&](Expr* c) { expr(c); }, [&](Block* b) { block(b); });
     }
@@ -908,7 +922,9 @@ public:
                 nodes_[n].lowered = &f;
                 nodes_[n].std_ = is_std(f.item);
                 if (x.name == f.item->c_name) {
-                    nodes_[n].facts = Facts(options.wasm32).of(f.item);
+                    nodes_[n].facts = Facts(options.wasm32).of(f.item, nodes_[n].std_);
+                    // By the name it has as a C function's value too.
+                    if (f.item->export_c) by_name_.emplace("cx_xc_" + std::string(f.item->export_name), n);
                     if (auto s = f.spots.find("(copy)"); s != f.spots.end()) {
                         for (const Lowered::Spot& at : s->second) {
                             nodes_[n].facts.push_back({bits("c"), at.local ? at.local->span : at.expr->span,
@@ -1233,16 +1249,20 @@ private:
 // ---------------------------------------------------------------------------------------------
 // Checking.
 
-// The function whose contracts hold for `f`: its own, or the one's in the interface it implements.
-const Item* said_for(const Item* f, const Names& names) {
-    const Item* written = f->origin ? f->origin : f;
-    if (written->contracts) return written;
+// The contracts that hold for `f`: its own, and those it has in the interface it implements.
+struct Said {
+    std::uint16_t own = 0;
+    std::uint16_t all = 0;
+};
+Said said_for(const Item* f, const Names& names) {
+    Said said;
+    said.own = said.all = (f->origin ? f->origin : f)->contracts;
     for (const Item* i = f->interface_item; i; i = i->origin) {
         for (const Item* m : i->members) {
-            if (m->kind == ItemKind::fn && names.text(m->name) == names.text(f->name) && m->contracts) return m;
+            if (m->kind == ItemKind::fn && names.text(m->name) == names.text(f->name)) said.all |= m->contracts;
         }
     }
-    return nullptr;
+    return said;
 }
 
 // What a call comes to without going through a function the program wrote.
@@ -1295,8 +1315,7 @@ public:
             // One with the same contract is checked on its own.
             const Item* f = graph_.nodes()[node].item;
             if (!steps.empty() && f && !f->is_closure) {
-                const Item* said = said_for(f, names_);
-                if (said && covers(said->contracts, contract_)) return;
+                if (covers(said_for(f, names_).all, contract_)) return;
             }
             steps.push_back({node, to_text, from, key, std::move(way)});
         };
@@ -1337,7 +1356,7 @@ public:
         if (n.item && n.item->is_extern) {
             // A C function: what's assumed of it, and nothing else, is known.
             std::uint16_t a = n.item->assumes;
-            Bits b = assumed(a, contract_) ? 0 : bits("X");
+            Bits b = covers(a, contract_) ? 0 : bits("X");
             if (a & (ct_copies | ct_copies_on_device | ct_reads_back | ct_transfers)) {
                 if (contract_ == ct_no_hidden_copies) b = 0;
                 if (a & ct_copies) b |= bits("c");
@@ -1357,10 +1376,11 @@ public:
 
 private:
     // What this contract refuses of a function that comes back to itself. One that looks at an atomic
-    // may be trying again until it works, as a loop would.
+    // may be trying again until it works, as a loop would. A drop or a copy goes through what a value
+    // has, and only a function it calls on the way can try again.
     Bits comes_back(const Node& n) const {
         if (no_ & bits("Q")) return bits("Q");
-        return n.tries ? no_ & bits("A") : 0;
+        return n.tries && n.lowered ? no_ & bits("A") : 0;
     }
 
     const Graph& graph_;
@@ -1448,7 +1468,7 @@ std::vector<std::string> c_calls(std::string_view c) {
 void check_contracts(const Program& program, const Sources& sources, const Names& names, const EmitOptions& options, Diagnostics& diags) {
     std::vector<Item*> roots;
     for (Item* f : program.fns) {
-        if (!f->is_closure && f->body && said_for(f, names)) roots.push_back(f);
+        if (!f->is_closure && f->body && said_for(f, names).all) roots.push_back(f);
     }
     if (roots.empty()) return;
     Graph graph(program, sources, names, options, roots);
@@ -1458,8 +1478,8 @@ void check_contracts(const Program& program, const Sources& sources, const Names
     for (int bit = 0; bit < kContracts; bit++) {
         auto contract = static_cast<std::uint16_t>(1u << bit);
         for (const Item* root : roots) {
-            const Item* said = said_for(root, names);
-            if (!(said->contracts & contract)) continue;
+            Said said = said_for(root, names);
+            if (!(said.all & contract)) continue;
             std::size_t at = graph.find(root);
             if (at == SIZE_MAX) continue;
             Check check(graph, names, contract);
@@ -1481,7 +1501,7 @@ void check_contracts(const Program& program, const Sources& sources, const Names
                     if (spots.empty()) spots.push_back({});
                 }
                 const Word& w = kWords[f.what];
-                std::string ends = ", and " + graph.quoted(root) + " is `@" + std::string(kNames[bit]) + "`" + (said == (root->origin ? root->origin : root) ? "" : " in its interface");
+                std::string ends = ", and " + graph.quoted(root) + " is `@" + std::string(kNames[bit]) + "`" + (said.own & contract ? "" : " in its interface");
                 // Who does it, when that's not the program: a function of std's, a drop, a C function.
                 const Node* last = f.fact ? nullptr : &graph.nodes()[f.way.nodes.back()];
                 const Node* first = f.fact ? nullptr : &graph.nodes()[f.way.nodes.front()];
@@ -1515,8 +1535,7 @@ void check_contracts(const Program& program, const Sources& sources, const Names
                     const Item* c_fn = last && last->item && last->item->is_extern ? last->item : nullptr;
                     if (w.letter == 'X' && c_fn) {
                         what = "nothing says that the C function " + graph.quoted(c_fn) + (first->item == c_fn ? "" : ", which this comes to,") +
-                               (contract == ct_no_hidden_copies ? " copies nothing" : contract == ct_realtime ? " is `no_alloc`, `no_blocking` and `bounded`"
-                                                                                                              : " is `" + std::string(kNames[bit]) + "`");
+                               (contract == ct_no_hidden_copies ? " copies nothing" : " is `" + std::string(kNames[bit]) + "`");
                     } else if (w.letter == 'X' && last && last->name == "a function value") {
                         what = "this calls a function value, so what it does isn't known";
                     } else if (w.letter == 'X' && last && starts(last->name, "a function of a `dyn`")) {
@@ -1524,7 +1543,7 @@ void check_contracts(const Program& program, const Sources& sources, const Names
                     } else if (round) {
                         what = first->item == n.item ? graph.quoted(n.item) + " calls itself here"
                                                      : graph.quoted(first->item) + " can come back to " + graph.quoted(n.item);
-                        if (w.letter == 'A') what += ", which tries again until it works, with no bound on how often";
+                        if (w.letter == 'A') what += ", which may be trying an atomic again until it works, with no bound on how often";
                     } else if (f.fact) {
                         what = f.fact->what;
                     } else {
@@ -1555,8 +1574,7 @@ void check_contracts(const Program& program, const Sources& sources, const Names
                         diags.note(call, graph.quoted(who) + " calls " + graph.quoted(graph.nodes()[to.node].item) + " here" + through + more);
                     }
                     if (w.letter == 'X' && c_fn) {
-                        std::string say = contract == ct_realtime ? "no_alloc, no_blocking, bounded" : std::string(kNames[bit]);
-                        diags.note(c_fn->name_span, "if that's true of it, say so and why on its declaration: `@assume(" + say + ", reason: \"...\")`");
+                        diags.note(c_fn->name_span, "if that's true of it, say so and why on its declaration: `@assume(" + std::string(kNames[bit]) + ", reason: \"...\")`");
                     } else if (!w.instead.empty()) {
                         diags.note(span, "instead, " + std::string(w.instead));
                     }
@@ -1638,7 +1656,7 @@ std::string list_contracts(const Program& program, const Sources& sources, const
                 const Node& n = graph.nodes()[at];
                 Bits d = n.does;
                 if (to_text && (starts(n.name, "cx_print_") || starts(n.name, "cx_format_"))) d &= ~bits("tw");
-                if (n.loops) d |= bits(n.tries ? "QA" : "Q");
+                if (n.loops) d |= bits(n.tries && n.lowered ? "QA" : "Q");
                 for (const Fact& x : n.facts) d |= x.does;
                 if (n.item && n.item->is_extern) {
                     auto& list = n.item->assumes ? assumed : unknown;
@@ -1669,9 +1687,9 @@ std::string list_contracts(const Program& program, const Sources& sources, const
             }
         }
         std::vector<std::string> checked;
-        const Item* said = made[f].empty() ? nullptr : said_for(made[f][0], names);
-        for (int b = 0; said && b < kContracts; b++) {
-            if (said->contracts & (1u << b)) checked.push_back(std::string(kNames[b]));
+        std::uint16_t said = made[f].empty() ? 0 : said_for(made[f][0], names).all;
+        for (int b = 0; b < kContracts; b++) {
+            if (said & (1u << b)) checked.push_back(std::string(kNames[b]));
         }
         auto says = [&](const Item* c) {
             std::vector<std::string> s;

@@ -63,13 +63,13 @@ The error's notes name each call on the way, `turn` calling `note` here, and som
 | `@no_blocking` | wait: for a lock, another thread, a queue, a file, the network, the terminal, another program, or the system's random numbers. Starting a thread counts, and so do allocating and giving memory back, as the allocator has locks |
 | `@bounded` | go round a loop with no [bound that shows](#loops), wait in a busy loop, or call itself, directly or through others. Waiting for the allocator's lock is for `@no_blocking` to refuse |
 | `@no_hidden_copies` | copy a value that owns memory, or an array or struct over 64 bytes, where no `.copy()` in the function itself shows it. Nor can it copy on a device, read back from one or hand a resource over, which C functions [say of themselves](#c-functions) |
-| `@no_panic` | panic: an index that's checked, a division, `!`, `assert`, and allocating, which panics when there's no memory. A stack that's full and a [plugin](../std/plugin.md)'s budget that runs out can stop any function, and aren't counted |
+| `@no_panic` | panic: an index that's checked, a division, `!`, `assert`, and allocating, which panics when there's no memory. A stack that's full and a [plugin](../std/plugin.md)'s budget that runs out can stop any function, and aren't counted, nor is a host that stops its plugin |
 | `@realtime` | do any of what `@no_alloc`, `@no_blocking` and `@bounded` say, or read the environment, use what the whole program shares, such as a [`Global`](../std/memory.md#global), or read back from a device |
 
-`@realtime` refuses more than `@no_alloc`, `@no_blocking` and `@bounded` do together, so what it calls is checked for the rest even when it has all three. A function can have several: `@realtime` allows panics and copies that take no memory, so add `@no_panic` or `@no_hidden_copies` to refuse those too. They're checked wherever the function is called from, and also when nothing calls it. On a function of an [interface](interfaces.md), a contract is on every type's version of it.
+`@realtime` refuses more than `@no_alloc`, `@no_blocking` and `@bounded` do together, so what it calls is checked for the rest even when it has all three, and a C function has to be [said](#c-functions) to be `realtime`. A function can have several: `@realtime` allows panics and copies that take no memory, so add `@no_panic` or `@no_hidden_copies` to refuse those too. They're checked wherever the function is called from, and also when nothing calls it. On a function of an [interface](interfaces.md), a contract is on every type's version of it, on top of any it has of its own.
 
 - **Reading a clock is allowed** in all of them, since it's quick and waits for nothing. The one exception is [`ThreadClock`](../std/time.md), whose first use can spin while it measures the processor's rate, so `@no_blocking`, `@bounded` and `@realtime` refuse it.
-- **Atomics are allowed**, but a loop that tries again until one works has no bound, whether the atomic is in the loop or in a function it calls. In an unbounded loop the compiler treats a load or the result of an atomic update as a possible retry, including through closures, interface methods and iterators. A store or an update whose result is explicitly discarded with `_ =` can just record progress. Use a fixed number of attempts when checking a result. A function that calls itself in place of the loop counts the same.
+- **Atomics are allowed**, but a loop that tries again until one works has no bound, whether the atomic is in the loop or in a function it calls. In an unbounded loop the compiler treats a load or the result of an atomic update as a possible retry, including through closures, interface methods and iterators. A store or an update whose result is explicitly discarded with `_ =` can just record progress. Use a fixed number of attempts when checking a result. A function that calls itself counts the same when it, or what it calls, looks at an atomic, even if it only goes through a tree: look at the atomic before or after instead.
 - **Waking another thread is allowed**: setting an [`Event`](../std/sync.md), `wake_one`, or a ring's `wake`. It calls the system, which takes a moment, and waits for nothing. That's how a function that can't wait tells a thread that can.
 - **A panic is allowed**, except by `@no_panic`. The compiler leaves out the work of making the message inside `panic(...)`, unless a `try` can leave the function first. Making a message in an earlier statement still counts, even in a helper that returns `never`.
 - **A name in a pattern counts as a copy** when it takes a value over 64 bytes out of one that stays, as `if let m = held` does, and so does an element that `get`, `last`, `find` or `extend` copies. What a call has just made is moved.
@@ -84,7 +84,7 @@ A contract holds only if everything the function reaches is known. So these are 
 - **A function value**, such as a field of type `fn(i32)`, since any function could be in it. One that's only ever a function named in the same place is known. Take a closure with a [generic](closures.md) parameter instead, which is checked for each closure it gets.
 - **A `dyn`** can be any type in the program that has the interface, so all of them count. In a library made with `calx build --lib`, the program that opens it may have more, so a `dyn` isn't known there.
 - **A function found in a [`Library`](libraries.md)** while the program runs.
-- **A C function**, unless its declaration says what it does, or the runtime uses it too, such as `memcpy`.
+- **A C function**, unless its declaration says what it does. The compiler knows `memcpy`, `memmove`, `memset`, `memcmp` and `strlen` without one.
 
 ### C functions
 
@@ -112,6 +112,8 @@ It takes the contracts' names, and these, for what a function does that its call
 | `copies_on_device` | has a device, such as a graphics card, copy |
 | `reads_back` | reads from a device, which can wait for it |
 | `transfers` | gives a resource to another device, queue or program |
+
+A function given to a C function counts as called by it. One that C gets another way, such as in a struct, is for the reason to cover.
 
 On an `extern "C"` block it's for each function in it, which then can't have one of its own. The reason is required and can't be blank. Only a declaration can have it: an [attribute](attributes.md) can't write it, and a build with `--safe-only`, or a plugin that isn't trusted, refuses it. No other attribute makes anything known, whatever it's called. A module that imports a library's attribute by the name of a contract gets the library's, which checks nothing.
 
@@ -142,7 +144,7 @@ fn main() {
 }
 ```
 
-Some functions of the standard library have such a loop too, and are refused: `below`, `range`, `index` and `normal` of a [`Random`](../std/random.md) draw again in rare cases, with no limit on how often.
+Some functions of the standard library have such a loop too, and are refused. A [`Random`](../std/random.md) draws again in rare cases, with no limit on how often, in `below`, `range`, `index`, `normal`, and `shuffle`, `pick` and `sample`, which use them.
 
 A bound isn't a small one. `for x in xs` ends after `xs.len()` turns, however many that is.
 

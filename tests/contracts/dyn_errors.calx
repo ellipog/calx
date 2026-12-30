@@ -20,7 +20,26 @@ pub fn all(from: mut Box<dyn Source>) -> i32 {
     return from.value.next()
 }
 
+// A contract of its own comes on top of its interface's.
+interface Voice {
+    @realtime
+    fn fill(self, xs: mut List<i32>)
+}
+
+struct Loud {
+    n: i32
+}
+
+impl Voice for Loud {
+    @no_hidden_copies
+    fn fill(self, xs: mut List<i32>) {
+        xs.push(self.n)    // error: this can allocate memory, and `Loud.fill` is `@realtime` in its interface
+    }
+}
+
 fn main() {
+    var loud: List<i32> = []
+    Loud { n: 1 }.fill(mut loud)
     var w: Box<dyn Source> = Box(Words { all: [] })
     println("{all(mut w)}")
 }

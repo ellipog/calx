@@ -5,6 +5,7 @@ import std.fs
 import std.memory.{Global}
 import std.net.{resolve}
 import std.process.{Command}
+import std.sync.{Stop}
 import std.thread.{Task, sleep}
 import std.zlib.{crc32}
 
@@ -143,8 +144,19 @@ pub unsafe fn looks_at(p: *u32) {
 @no_blocking
 pub unsafe fn comes_back(p: *u32) {
     if unsafe { p.atomic_exchange_acq_rel(1) } == 1 {
-        unsafe { comes_back(p) }    // error: `comes_back` calls itself here, which tries again until it works, with no bound on how often, and `comes_back` is `@no_blocking`
+        unsafe { comes_back(p) }    // error: `comes_back` calls itself here, which may be trying an atomic again until it works, with no bound on how often, and `comes_back` is `@no_blocking`
     }
+}
+
+// A drop goes as deep as the value does, and tries nothing again.
+pub struct Held {
+    kids: List<Held>
+    stop: Stop
+}
+
+@no_blocking
+pub fn ends(h: own Held) -> usize {    // error: dropping `h`, a `Held`, can give memory back, which can wait for the allocator's lock, and `ends` is `@no_blocking`
+    return h.kids.len()
 }
 
 // Calling itself is nothing to wait for on its own.

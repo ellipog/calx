@@ -16,7 +16,36 @@ pub fn through(x: i32) -> i32 {
 
 @realtime
 pub fn now(x: i32) -> i32 {
-    return unsafe { abs(x) }    // error: nothing says that the C function `abs` is `no_alloc`, `no_blocking` and `bounded`, and `now` is `@realtime`
+    return unsafe { abs(x) }    // error: nothing says that the C function `abs` is `realtime`, and `now` is `@realtime`
+}
+
+// The three that `@realtime` covers don't say that it leaves the environment alone.
+@assume(no_alloc, no_blocking, bounded, reason: "C11 7.22.4.6: it looks a name up")
+extern "C" fn getenv(name: *u8) -> *u8
+
+@realtime
+pub unsafe fn reads(name: *u8) -> bool {
+    return unsafe { getenv(name).is_null() }    // error: nothing says that the C function `getenv` is `realtime`, and `reads` is `@realtime`
+}
+
+// A function that C is given can be called by it.
+@assume(realtime, reason: "it only calls what it's given")
+extern "C" fn each(f: extern "C" fn(i32) -> i32) -> i32
+
+@export_c
+pub fn shows(x: i32) -> i32 {
+    println("{x}")    // error: this can use the terminal, and `gives` is `@realtime`
+    return x
+}
+
+@realtime
+pub fn gives() -> i32 {
+    return unsafe { each(shows) }
+}
+
+@realtime
+pub fn gives_any(f: extern "C" fn(i32) -> i32) -> i32 {
+    return unsafe { each(f) }    // error: a C function can call this function value, so what it does isn't known, and `gives_any` is `@realtime`
 }
 
 @no_alloc

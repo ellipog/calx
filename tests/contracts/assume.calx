@@ -5,7 +5,7 @@ extern "C" {
     fn llabs(x: i64) -> i64
 }
 
-@assume(no_alloc, no_blocking, bounded, reason: "the three that `realtime` stands for")
+@assume(no_alloc, no_blocking, bounded, reason: "C11 7.22.6: it only does arithmetic")
 @link_name("abs")
 extern "C" fn magnitude(x: i32) -> i32
 
@@ -16,9 +16,25 @@ fn distance(from: i32, to: i32) -> i32 {
     return unsafe { abs(from - to) }
 }
 
-@realtime
+@no_alloc
+@no_blocking
+@bounded
 fn twice(x: i32) -> i32 {
     return unsafe { i32.wrap(llabs(i64(x))) + magnitude(x) }
+}
+
+@export_c
+pub fn doubled(x: i32) -> i32 {
+    return x * 2
+}
+
+// A function that C is given counts as called.
+@assume(realtime, reason: "it's made up, and only calls what it's given")
+extern "C" fn each(f: extern "C" fn(i32) -> i32) -> i32
+
+@realtime
+pub fn gives() -> i32 {
+    return unsafe { each(doubled) }
 }
 
 fn main() {
