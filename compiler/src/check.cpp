@@ -1675,6 +1675,26 @@ private:
         if (const Item* it = private_part(t)) error(at, q(text(it->name)) + " isn't `pub`, so " + why);
     }
 
+    // An import and the declaration it clashes with can come from two different attributes.
+    // The error already points back to the import's attribute. Point the note back to the other.
+    void import_conflict(Span at, const Item* own, bool suggest_alias) {
+        std::string msg = q(text(own->name)) + " is already the name of a " + item_kind(own) +
+                          " here; Calx doesn't allow shadowing";
+        if (suggest_alias && !in_generated(at)) msg += ", but `as` can rename the import";
+        error(at, std::move(msg));
+
+        Span defined = own->name_span;
+        std::string where = "it's defined here";
+        while (in_generated(defined)) {
+            const SourceFile& f = ctx_.sources.file(defined.file);
+            if (f.generated_at.begin == f.generated_at.end) break;  // a cached stub has no attribute span
+            defined = f.generated_at;
+            where = q(text(own->name)) + " is defined " + f.generated_by;
+        }
+        while (in_generated(at)) at = ctx_.sources.file(at.file).generated_at;
+        if (at.file != defined.file || at.begin != defined.begin) note(defined, std::move(where));
+    }
+
     // `import a.b` brings the module in as `b`, or what `as` names it, whose `pub` items are then
     // `b.X` (CLX-138).
     void import_module(Scope* here, Item* it) {
@@ -1693,9 +1713,7 @@ private:
             return;
         }
         if (auto own = here->items.find(local); own != here->items.end()) {
-            error(local_span, q(text(local)) + " is already the name of a " + item_kind(own->second) +
-                                  " here; Calx doesn't allow shadowing, but `as` can rename the import");
-            note(own->second->name_span, "it's defined here");
+            import_conflict(local_span, own->second, true);
             return;
         }
         if (auto prev = here->imports.find(local); prev != here->imports.end()) {
@@ -1762,9 +1780,7 @@ private:
                     continue;
                 }
                 if (auto own = here->items.find(local); own != here->items.end()) {
-                    error(local_span, q(text(local)) + " is already the name of a " + item_kind(own->second) +
-                                          " here; Calx doesn't allow shadowing" +
-                                          (n.alias ? "" : std::string(", but `as` can rename the import")));
+                    import_conflict(local_span, own->second, !n.alias);
                     continue;
                 }
                 if (auto prev = here->imports.find(local); prev != here->imports.end()) {

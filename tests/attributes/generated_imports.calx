@@ -1,0 +1,87 @@
+// An attribute generates a name already used by another attribute's import. Both the text
+// diagnostic and the editor's related location point at the attributes in the user's file.
+// mode: once
+// file: main.calx
+import std.env.{script, variable}
+import std.json.{parse}
+import std.path.{parent_dir}
+import std.process.{Command}
+
+fn check(source: String, editor: bool = false, valid: bool = false) -> String {
+    let calx = variable("CALX") ?? String("calx")
+    var cmd = Command.new(calx).dir(parent_dir(script()!)!).args(["check", "--stdin", "sample.calx"])
+    if editor { cmd = cmd.args(["--json"]) }
+    let output = cmd.input_text(source.copy()).output()!
+    if output.status.success() != valid {
+        panic("{output.status} {output.error_text()} {output.text()}")
+    }
+    return if editor { output.text() } else { output.error_text() }
+}
+
+fn conflict(source: String, defined: i64, imported: i64) {
+    let text = check(source)
+    let origin = "in the code `@event` generated for `Refill`"
+    let note = "`Fired` is defined in the code `@on` generated for `fired`"
+    assert(text.contains("`Fired` is already the name of a struct here"))
+    assert(not text.contains("`as` can rename the import"))
+    assert(text.contains("sample.calx:{imported}:1: note: {origin}"))
+    assert(text.contains("sample.calx:{defined}:1: note: {note}"))
+
+    let d = parse(check(source, editor: true))!
+    assert(d.get("file")!.as_str()!.ends_with("sample.calx"))
+    assert(d.pointer("/range/start/line")!.as_i64()! == imported - 1)
+    assert(d.get("message")!.as_str()!.contains(origin))
+    assert(d.get("notes")!.len() == 2)
+    assert(d.pointer("/notes/1/file")!.as_str()!.ends_with("sample.calx"))
+    assert(d.pointer("/notes/1/range/start/line")!.as_i64()! == defined - 1)
+    assert(d.pointer("/notes/1/message")!.as_str()! == note)
+}
+
+fn main() {
+    let start = "import gen.\{on, event\}\n"
+    let handler = "@on\npub fn fired() \{\}\n"
+    let event = "@event\npub struct Refill \{\}\n"
+    let end = "fn main() \{\}\n"
+    conflict("{start}{handler}{event}{end}", 2, 4)
+    conflict("{start}{event}{handler}{end}", 4, 2)
+    _ = check("{start}{handler.replace("fired", "moved")}{event}{end}", valid: true)
+
+    let both = "import gen.\{both\}\n@both\npub fn fired() \{\}\n{end}"
+    let d = parse(check(both, editor: true))!
+    assert(d.get("notes")!.len() == 1)
+
+    let local = "pub struct Fired \{\}\n"
+    let text = check("import kit.\{Fired\}\n{local}{end}")
+    assert(text.contains("`as` can rename the import"))
+    assert(text.contains("sample.calx:2:12: note: it's defined here"))
+    _ = check("import kit.\{Fired as Other\}\n{local}fn main() \{ _ = Other<i32> \{ value: 1 \} \}", valid: true)
+}
+
+// file: kit.calx
+pub struct Fired<T> {
+    pub value: T
+}
+
+// file: gen.calx
+import std.meta.{FnDecl, StructDecl, Generated}
+
+@attribute
+pub fn on(decl: FnDecl) -> Generated {
+    var g = Generated.new()
+    g.add("pub struct {decl.name[..1].to_upper_root()}{decl.name[1..]} \{\}")
+    return g
+}
+
+@attribute
+pub fn event(_decl: StructDecl) -> Generated {
+    var g = Generated.new()
+    g.add("import kit.\{Fired\}")
+    return g
+}
+
+@attribute
+pub fn both(_decl: FnDecl) -> Generated {
+    var g = Generated.new()
+    g.add("import kit.\{Fired\}\npub struct Fired \{\}")
+    return g
+}
