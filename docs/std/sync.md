@@ -137,6 +137,8 @@ Two threads that each have a lock and wait for the other's wait for ever, and th
 
 A longer way round, through three locks or more, is found as well, and so is a thread that waits for a worker of a [group](workers.md) with a lock that the worker takes. A release build checks only that a thread doesn't take a lock it has already, which panics in both.
 
+[`calx analyze`](../reference/command.md#finding-what-costs-time) finds many of these without running the program.
+
 `try_take` never waits, so it's never against the order. A `Held` can't go to another thread.
 
 ## What is done by when

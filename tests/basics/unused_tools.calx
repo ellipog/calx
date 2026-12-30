@@ -61,6 +61,7 @@ fn main() {
     write_text(join(dir.copy(), "uses.calx"), USES)!
     for mode in ["debug", "release"] {
         let first = c(dir, "plain.calx", mode, "", "")
+        _ = calx(dir, ["analyze", "plain.calx"]).output()!
         var same = first.len() > 1000 and first == c(dir, "plain.calx", mode, "", "")
         for (name, value) in [("CALX_PGO", "generate"), ("CALX_PROFILE", "1"), ("CALX_LTO", "0")] {
             same = same and first == c(dir, "plain.calx", mode, name, value)
