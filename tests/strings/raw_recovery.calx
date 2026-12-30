@@ -1,0 +1,54 @@
+// Recover a broken raw string as one token. Keep the syntax error after it.
+fn main() {
+    let items = #"{items:[    // error: unclosed raw string
+        {slot:0b,id:"stick"},
+        {slot:50b,id:"stick"}
+    ]}"#
+    println(items)
+    let one = 1
+    assert(one == 1)
+    let = 1    // error: expected a pattern
+
+    // A shorter mark is text and the quote before an interpolation is not the end.
+    let text = ##"first    // error: unclosed raw string
+        holds "# and "##{one}
+    last"##; let = 2    // error: expected a pattern
+    println(text)
+
+    // The second string is a separate argument after the inner call.
+    assert(String(#"{items:[    // error: unclosed raw string
+        {id:"book"}
+    ]}"#).len() > 0, "missing item")
+    let = 3    // error: expected a pattern
+}
+
+fn missing() {
+    let unfinished = #"no end    // error: unclosed raw string
+    println("# example")
+    let other = #"later"#
+    println(other)
+    let = 4    // error: expected a pattern
+}
+
+fn separate() {
+    let unfinished = #"no end    // error: unclosed raw string
+    println("# note")    // A stray " in a comment must not change recovery.
+    let = 5    // error: expected a pattern
+}
+
+fn argument() {
+    let triple = (#"unfinished    // error: unclosed raw string
+        , "#) ordinary", "more")
+    let = 6    // error: expected a pattern
+    let pair = (#"unfinished    // error: unclosed raw string
+        ,
+        "#) ordinary")
+    let = 7    // error: expected a pattern
+}
+
+fn comment() {
+    let items = #"{items:[    // error: unclosed raw string
+        {id:"book"}
+    ]}"# // try "foo"
+    let = 8    // error: expected a pattern
+}

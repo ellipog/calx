@@ -893,6 +893,59 @@ private:
         if (after < end_ && src_[after] == '\r') after++;
         bool block = after < end_ && src_[after] == '\n';
         std::uint32_t first = block ? after + 1 : pos_;
+        // An inline raw string that crosses a newline is always an error. Only
+        // recover through a likely closing mark, never another string or comment.
+        auto recover = [&](std::uint32_t newline) -> std::uint32_t {
+            auto line = start;
+            while (line > 0 && src_[line - 1] != '\n') line--;
+            auto code = line;
+            while (code < start && (src_[code] == ' ' || src_[code] == '\t')) code++;
+            auto indent = src_.substr(line, code - line);
+            for (auto p = newline + 1; p < end_;) {
+                auto begin = p;
+                auto rest = src_.substr(p, end_ - p);
+                auto text = rest.substr(0, rest.find('\n'));
+                auto first_byte = text.find_first_not_of(" \t\r");
+                auto limit = p + static_cast<std::uint32_t>(text.size());
+                if (first_byte != std::string_view::npos) {
+                    // A leading comma can introduce the next argument, even on another line.
+                    if (!text.starts_with(indent) || text[first_byte] == ',') return 0;
+                    while (p < limit) {
+                        if (closes_at(p)) {
+                            auto next = p + hashes + 1;
+                            auto tail = src_.substr(next, limit - next);
+                            if (!tail.empty() && (tail.front() == '#' || is_ident_char(tail.front()))) return 0;
+                            // Another quote could end an ordinary string, as in println("# text").
+                            // After closing brackets, allow a quoted comment or a second
+                            // argument of the surrounding call.
+                            if (tail.find('"') != std::string_view::npos) {
+                                auto prefix = text.substr(0, p - begin);
+                                if (prefix.find_first_not_of(" \t)]}") != std::string_view::npos) return 0;
+                                auto suffix = tail.substr(tail.find_first_not_of(" \t"));
+                                if (!suffix.starts_with("//") &&
+                                    (brackets_.empty() || brackets_.back() != '(' || !tail.starts_with(')'))) return 0;
+                            }
+                            return next;
+                        }
+                        auto here = src_.substr(p, limit - p);
+                        if (here.starts_with('=') || here.starts_with("//") || here.starts_with("#\"")) return 0;
+                        if (interpolates_at(p)) {
+                            pos_ = p + hashes + 1;
+                            if (!skip_interpolation()) return 0;
+                            p = pos_;
+                        } else {
+                            p++;
+                        }
+                    }
+                    // Don't skip an entire statement at the original indentation.
+                    if (first_byte == indent.size()) return 0;
+                }
+                if (limit == end_) break;
+                p = limit + 1;
+            }
+            return 0;
+        };
+        std::uint32_t recovery = 0;
         // Find the end first: a block's closing line says how much indentation its lines lose.
         std::uint32_t close = 0;
         bool found = false;
@@ -905,7 +958,10 @@ private:
                 found = true;
                 break;
             }
-            if (!block && src_[p] == '\n') break;
+            if (!block && src_[p] == '\n') {
+                recovery = recover(p);
+                break;
+            }
             if (interpolates_at(p)) {
                 pos_ = p + hashes + 1;
                 if (!skip_interpolation()) break;
@@ -919,6 +975,7 @@ private:
             while (pos_ < end_ && src_[pos_] != '\n') pos_++;
             diags_.error(span(start, pos_), block ? "unclosed raw string: it ends at `\"" + std::string(hashes, '#') + "`"
                                                   : "unclosed raw string; one that spans lines starts its text on the line after `#\"`");
+            if (recovery) pos_ = recovery;
             push(Tok::string_lit, start, pos_);
             return;
         }
