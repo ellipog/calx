@@ -981,13 +981,25 @@ static void os_thread_end(void* p) {
     free(p);
 }
 
+/* Keep the thread off the list while pthreads sets up and takes down the cleanup handler.
+ * On Armv7 the outermost frame returns to musl, which has no frame chain. Keep a caller
+ * in the runtime for a look that catches the first or last instructions around run. */
+#if defined(__arm__)
+__attribute__((noinline))
+#endif
+static void* os_thread_run(os_start* s) {
+    thread_join_list(&s->rec);
+    void* r = s->run(s->arg);
+    thread_leave_list();
+    return r;
+}
+
 static void* os_thread_main(void* p) {
     os_start* s = (os_start*)p;
     void* r;
     overflow_thread_begin();
-    thread_join_list(&s->rec);
     pthread_cleanup_push(os_thread_end, s);
-    r = s->run(s->arg);
+    r = os_thread_run(s);
     pthread_cleanup_pop(1);
     return r;
 }
