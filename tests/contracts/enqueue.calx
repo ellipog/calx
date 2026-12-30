@@ -97,7 +97,7 @@ fn main() {
     // out: a lock: let t = unsafe { Global<Total>.take() } else return: `std.memory.Global<Total>.take` can use what the whole program shares, and `Window.put` is `@realtime`
     // out: a callback: (self.config.told)(p.id): this calls a function value, so what it does isn't known, and `Window.put` is `@realtime`
     // out: a readback: unsafe { replay_read_back(p.size) }: this can read back from a device, and `Window.put` is `@realtime`
-    // out: a C function: unsafe { replay_note(p.size) }: nothing says that the C function `replay_note` is `no_alloc`, `no_blocking` and `bounded`, and `Window.put` is `@realtime`
+    // out: a C function: unsafe { replay_note(p.size) }: nothing says that the C function `replay_note` is `realtime`, and `Window.put` is `@realtime`
     // out: a loop: while self.has_key() {: this loop has no bound that shows, and `Window.put` is `@realtime`
     remove_dir_all(dir)!
 }

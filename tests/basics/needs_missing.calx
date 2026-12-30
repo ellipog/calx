@@ -1,28 +1,27 @@
 // A test that runs a program Calx doesn't need, on a computer without it: tests/run.calx skips it and
-// says so, and the rest runs as ever. Here it's the .NET host of examples/replay, with every folder that
-// has a `dotnet` taken out of PATH.
+// says so, and the rest runs as ever.
 // mode: once
-import std.env.{os, variable}
-import std.fs.{is_file}
-import std.path.{join}
+import std.env.{variable}
+import std.fs.{remove_dir_all, temp_dir, write_text}
 import std.process.{Command}
 
 fn main() {
-    let separator = if os() == "windows" { ";" } else { ":" }
-    var folders = List<String>()
-    for folder in (variable("PATH") ?? String()).split(separator) {
-        if not is_file(join(folder.copy(), "dotnet")) and not is_file(join(folder.copy(), "dotnet.exe")) {
-            folders.push(folder.copy())
-        }
-    }
-    let words: List<String> = ["run", "tests/run.calx", "--", "tests/library/replay_window_dotnet.calx", "tests/integers/bits.calx"]
-    let o = Command.new(variable("CALX") ?? String("calx")).args(words).env("PATH", folders.join(separator)).output()!
+    let dir = temp_dir()!
+    // Apart from what it says, or this test would need it too.
+    let mark = "//"
+    write_text("{dir}/host.calx", "{mark} needs: calx-no-such-program\nfn main() \{\n    println(\"ran\")\n\}\n")!
+    let words: List<String> = ["run", "tests/run.calx", "--", "{dir}/host.calx", "tests/integers/bits.calx"]
+    let o = Command.new(variable("CALX") ?? String("calx")).args(words).output()!
     for line in o.text().lines() {
-        if line.starts_with("skipped") or line.contains(" passed, ") {
+        if line.starts_with("skipped") {
+            println("{line.contains("host.calx: it runs `calx-no-such-program`, which isn't installed")}")
+        }
+        if line.contains(" passed, ") {
             println(line.split(" (")[0])
         }
     }
-    // out: skipped tests/library/replay_window_dotnet.calx: it runs `dotnet`, which isn't installed
+    // out: true
     // out: 1 passed, 0 failed, 1 skipped
     println("{o.status.success()}")    // out: true
+    remove_dir_all(dir)!
 }
