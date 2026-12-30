@@ -89,6 +89,9 @@ The `std` modules, one page each ([modules](reference/modules.md#the-standard-li
 13. [std.zlib](std/zlib.md): zlib, gzip and raw deflate, as Java's `Deflater`, `Inflater` and GZIP streams write and read them
 14. [std.http](std/http.md): HTTP and HTTPS requests with any method on the system's own client, each on a thread of its own, `fetch`, which waits for one, for scripts, `multipart/form-data` forms for uploads, and responses read as they come, a part or a line at a time
 15. [std.lz4](std/lz4.md): LZ4 block streams, as lz4-java's `LZ4BlockOutputStream` and `LZ4BlockInputStream` write and read them
+15. [std.cbor](std/cbor.md): reads and writes CBOR values and sequences with bounds on size and nesting
+15. [std.msgpack](std/msgpack.md): reads and writes MessagePack values, including timestamps, with per-message limits
+15. [std.snappy](std/snappy.md): compresses raw blocks and checksummed streams and limits the size of decoded output
 16. [std.thread](std/thread.md): threads for services, which only `unsafe` code starts, the typed queues they talk through, and sleeping
 17. [std.meta](std/meta.md): declarations as data, and the code an attribute gives back
 18. [std.fs](std/fs.md): files and directories, read and written whole or in parts in place, copied, walked and found by globs, with atomic renames, locks, the current folder, absolute and real paths, temporary directories, and the room on a disk
@@ -171,9 +174,6 @@ The `std` modules, one page each ([modules](reference/modules.md#the-standard-li
 95. [std.layout](std/layout.md): tables of structs laid out as rows, columns or blocks, with the fields a loop seldom reads kept apart, and cells that keep each thread's writes off the others' cache lines
 96. [std.blocks](std/blocks.md): parallel sums, fills and collected lists whose result never depends on the number of threads, and a grain that keeps small jobs where they're called
 97. [std.observe](std/observe.md): counters for what only a running program can say, its slowest turns, how full its queues got, how evenly threads shared work and how much was copied, as text or JSON
-98. [std.cbor](std/cbor.md) reads and writes CBOR values and sequences with bounds on size and nesting
-99. [std.msgpack](std/msgpack.md) reads and writes MessagePack values, including timestamps, with per-message limits
-100. [std.snappy](std/snappy.md) compresses raw blocks and checksummed streams and limits the size of decoded output
 
 ### Java compatibility
 
