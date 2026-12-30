@@ -5499,6 +5499,9 @@ $dropall    m->len = 0;
         cont_suffix_loop_ = 0;
         cont_suffix_.clear();
         placed_.clear();
+        on_stack_.clear();
+        stack_left_ = kStackListsBytes;
+        makes_pointers_.reset();
         for (std::size_t i = 1; i < f->params.size(); i++) {
             std::string n = param_name(f, i);
             if (n != local_name(f->params[i].local)) aliases_.emplace(f->params[i].local, std::move(n));
@@ -6235,8 +6238,9 @@ $dropall    m->len = 0;
     // the name or the temporary that holds the list, or, when they're all constants, in a table
     // that's part of the program. So nothing is allocated, and dropping one drops its elements.
 
-    // As large as such a buffer gets, so it doesn't matter to how deep a function can call itself.
-    static constexpr std::size_t kStackListBytes = 256;
+    // As large as all of a function's buffers get together, so many literals don't take the stack
+    // that a function needs to call itself deep.
+    static constexpr std::size_t kStackListsBytes = 256;
 
     // Whether each element of the list literal `e` is a constant that `const_list_elem` writes.
     static bool plain_constants(const Expr* e) {
@@ -6249,9 +6253,23 @@ $dropall    m->len = 0;
         });
     }
 
-    static bool on_stack(const Expr* e) {
-        return e->stays && (e->parts->elems.size() * std::max<std::size_t>(approx_bytes(e->type->elem), 1) <= kStackListBytes || plain_constants(e));
+    // Whether the elements of the list literal `e` are on the stack or in a table. The first ones a
+    // function has get its room on the stack, and each keeps the answer it got.
+    bool on_stack(const Expr* e) {
+        if (!e->stays) return false;
+        auto [it, first] = on_stack_.try_emplace(e, false);
+        if (!first) return it->second;
+        if (plain_constants(e)) return it->second = true;
+        std::size_t n = e->parts->elems.size() * std::max<std::size_t>(approx_bytes(e->type->elem), 1);
+        n = (n + 7) / 8 * 8;  // as `aligned` places it
+        if (n > stack_left_) return false;
+        stack_left_ -= n;
+        return it->second = true;
     }
+
+    // What aligns such an array of `el` as memory from `cx_alloc` is, for unsafe code that reads a
+    // list of bytes as something larger.
+    static std::string aligned(const std::string& el) { return "_Alignas(8) _Alignas(" + el + ") "; }
 
     // What drops the elements of the list `at`, and leaves its memory; or nothing when they're `Copy`.
     std::string drop_elements(const Type* t, const std::string& at) {
@@ -8703,6 +8721,35 @@ $dropall    m->len = 0;
         return is_place(s) && !s->temp && !s->str_view && place_root_local(s) && !place_has_effects(s);
     }
 
+    // Whether the function, one around it or a closure in it makes a pointer that something can be
+    // changed through. Which list one points into isn't followed: it may have been made from a view
+    // of the list, or before the list moved to where it is.
+    bool makes_pointers() {
+        if (!makes_pointers_) {
+            const Item* f = fn_;
+            while (f && f->closure_in) f = f->closure_in;
+            makes_pointers_ = !f || (f->body && makes_pointer(f->body));
+        }
+        return *makes_pointers_;
+    }
+
+    static bool makes_pointer(Block* b) {
+        bool found = false;
+        each_child(b, [&](Expr* x) { found = found || makes_pointer(x); }, [&](Block* c) { found = found || makes_pointer(c); });
+        return found;
+    }
+
+    static bool makes_pointer(Expr* e) {
+        if (e->kind == ExprKind::call) {
+            if (e->call == CallKind::builtin_method && (e->bmethod == BMethod::as_mut_ptr || e->bmethod == BMethod::addr_to_ptr)) return true;
+            if (e->call == CallKind::builtin && e->builtin == Builtin::addr_of && !e->args.empty() && e->args[0].is_mut) return true;
+        }
+        if (e->kind == ExprKind::closure && e->item && e->item->body && makes_pointer(e->item->body)) return true;
+        bool found = false;
+        each_child(e, [&](Expr* x) { found = found || makes_pointer(x); }, [&](Block* c) { found = found || makes_pointer(c); });
+        return found;
+    }
+
     // `xs[a..b]` of a constant array, or of a list or an array in a variable, or in a field or an
     // element of one, whose elements are `Copy`, with ends that change nothing.
     bool slice_of_place(const Expr* e) const {
@@ -8721,13 +8768,15 @@ $dropall    m->len = 0;
     // Whether operand `i` is `s.to_bytes()` or `xs[a..b]` for a list that's only looked at, as in
     // `sha256(s.to_bytes())` and `sum(xs[2..8])`, and the text or the list stays as it is until the
     // call is over: then what's passed is a view of the bytes or the elements where they are, not a
-    // copy. No other operand may change the text or the list, take it, or run code that could.
-    bool views_part(const std::vector<Operand>& ops, std::size_t i) const {
+    // copy. No other operand may change the text or the list, take it, or run code that could. A part
+    // of a list is a copy in a function that makes pointers, as one may point into the list.
+    bool views_part(const std::vector<Operand>& ops, std::size_t i) {
         const Operand& o = ops[i];
         if (o.pass != Pass::address || o.e->parts->to_dyn || o.want != o.e->type) return false;
         bool slice = slice_of_place(o.e);
         if (!slice && !bytes_of_place(o.e)) return false;
         const Local* whole = place_root_local(slice ? o.e->lhs : o.e->callee->lhs);  // null for a constant
+        if (slice && whole && makes_pointers()) return false;
         for (std::size_t j = 0; j < ops.size(); j++) {
             const Operand& p = ops[j];
             if (j == i || (p.pass == Pass::address && (bytes_of_place(p.e) || slice_of_place(p.e)))) continue;
@@ -9039,14 +9088,16 @@ $dropall    m->len = 0;
                 if (o.e->kind == ExprKind::slice) {
                     SliceRange r = slice_range(o.e);
                     std::string t = tmp();
-                    decls += r.decls + "const " + ctype(o.want) + " " + t + " = { .ptr = (" + ctype(o.want->elem) + "*)(" + r.src +
-                             "), .len = " + r.end + " - " + r.lo + ", .cap = " + r.end + " - " + r.lo + " }; ";
+                    // An empty one has no memory, as a copy hasn't.
+                    decls += r.decls + "const " + ctype(o.want) + " " + t + " = { .ptr = (" + ctype(o.want->elem) + "*)(" + r.end +
+                             " == " + r.lo + " ? 0 : " + r.src + "), .len = " + r.end + " - " + r.lo + ", .cap = " + r.end + " - " +
+                             r.lo + " }; ";
                     out.push_back("&" + t);
                     continue;
                 }
                 std::string s = tmp(), t = tmp();
-                decls += "cx_str " + s + " = " + text_view(o.e->callee->lhs) + "; const " + ctype(o.want) + " " + t + " = { .ptr = (cx_u8*)" +
-                         s + ".ptr, .len = " + s + ".len }; ";
+                decls += "cx_str " + s + " = " + text_view(o.e->callee->lhs) + "; const " + ctype(o.want) + " " + t + " = { .ptr = (cx_u8*)(" +
+                         s + ".len ? " + s + ".ptr : 0), .len = " + s + ".len }; ";
                 out.push_back("&" + t);
                 continue;
             }
@@ -11380,8 +11431,8 @@ $dropall    m->len = 0;
                 items += (k == 0 ? "" : k % 8 == 0 ? ",\n" : ", ") + cv;
             }
             if (uses_) uses_->add_type(t->elem);
-            return "({ static const " + el + " " + arr + "[" + n + "] = { " + items + " }; (" + l + "){ (" + el + "*)" + arr + ", " + n +
-                   ", " + n + " }; })";
+            return "({ static " + aligned(el) + "const " + el + " " + arr + "[" + n + "] = { " + items + " }; (" + l + "){ (" + el + "*)" +
+                   arr + ", " + n + ", " + n + " }; })";
         }
         // Large constant list literals (`N >= 16`): emit a `static const` table + memcpy instead
         // of thousands of sequential stores in one basic block, avoiding quadratic ISel/DSE/MISched.
@@ -11420,7 +11471,7 @@ $dropall    m->len = 0;
             v = sequence(ops, first, true);
         }
         std::string s = "({ " + first;
-        if (stays) frames_.back().buffers.push_back(el + " " + p + "[" + n + "];");
+        if (stays) frames_.back().buffers.push_back(aligned(el) + el + " " + p + "[" + n + "];");
         else s += el + "* " + p + " = (" + el + "*)cx_alloc(" + n + " * sizeof(" + el + ")); ";
         for (std::size_t k = 0; k < e->parts->elems.size(); k++) {
             s += p + "[" + std::to_string(k) + "] = " + (v.empty() ? value(e->parts->elems[k], t->elem) : v[k]) + "; ";
@@ -12819,6 +12870,9 @@ $dropall    m->len = 0;
     };
     std::vector<Copy> copies_;  // the function's copied `mut` views, copied around each outer loop
     bool copying_ = false;      // emitting a loop that works on the copies, which are written back as it ends
+    std::unordered_map<const Expr*, bool> on_stack_;  // the function's list literals (see `on_stack`)
+    std::size_t stack_left_ = 0;                      // the room they have left on its stack
+    std::optional<bool> makes_pointers_;              // see `makes_pointers`, once it's asked
     int loop_depth_ = 0;        // the loops around what's being emitted
     std::unordered_map<std::uint32_t, std::string>& abs_paths_;
     std::unordered_map<const Item*, FnOut>& fns_;

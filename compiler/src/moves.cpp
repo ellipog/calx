@@ -53,8 +53,13 @@ struct Kept {
     Local* local;
 };
 
-// Whether anything asks how much room a list has: the code that names it, or a function it's given
-// to, however far down. Nothing in the language tells how much a `String` has.
+// Whether anything can tell that a list or a `String` that starts empty has memory: by asking how
+// much room it has, or for a pointer to it, which is null when it has none. That's the code that
+// names it, or a function it's given to, however far down. One given to code that isn't known counts
+// as asked.
+//
+// Each function's body is gone over once, for everything that's named in it, so many loops in one
+// function don't go over it many times.
 class Rooms {
 public:
     Rooms(const Names& names, const Sources& sources) : names_(names), sources_(sources) {}
@@ -72,91 +77,142 @@ public:
                 if (it->second) return known[l] = true;
                 continue;
             }
-            name_ = name;
-            asked_ = false;
-            given_.clear();
-            walk(f->body);
-            for (const Given& g : given_) {
-                if (seen.insert(g.local).second) todo.push_back({g.fn ? g.fn : f, g.local});
+            const Body& body = uses(f);
+            auto at = body.find(name);
+            if (at == body.end()) continue;
+            const Uses& u = at->second;
+            // The standard library's functions use a pointer along with the length.
+            bool yes = u.room || u.unknown || (u.pointer && !(f->module && is_std(f->module)));
+            for (const Given& g : u.given) {
+                if (g.fn && tells_nothing(g.fn)) continue;
+                if (g.fn && !can_tell(g.fn)) yes = true;
+                else if (seen.insert(g.local).second) todo.push_back({g.fn ? g.fn : f, g.local});
             }
-            if (asked_) return known[name] = known[l] = true;
+            if (yes) return known[name] = known[l] = true;
         }
         for (const Local* s : seen) known.emplace(s, false);
         return false;
     }
 
 private:
-    // Another name for the list: a parameter of `fn`, or a name a pattern binds in the same function.
+    // Another name for the list: a parameter of `fn`, or, where that's null, a name a pattern binds
+    // in the same function.
     struct Given {
         const Item* fn;
         const Local* local;
     };
 
-    bool is_it(const Expr* e) const { return e && is_local_name(e) && e->local == name_; }
+    // What a function does with something it names.
+    struct Uses {
+        bool room = false;     // asks how much room it has
+        bool pointer = false;  // asks for a pointer to what it holds
+        bool unknown = false;  // gives it to code that isn't known
+        std::vector<Given> given;
+    };
+    using Body = std::unordered_map<const Local*, Uses>;
+
+    const Body& uses(const Item* f) {
+        auto [it, first] = bodies_.try_emplace(f);
+        if (first) {
+            body_ = &it->second;
+            walk(f->body);
+        }
+        return it->second;
+    }
+
+    // The list or text that `e` names, or null.
+    static const Local* named_by(const Expr* e) {
+        if (!e || !is_local_name(e) || !e->local || !e->local->type) return nullptr;
+        TypeKind k = e->local->type->kind;
+        return k == TypeKind::list || k == TypeKind::string || k == TypeKind::str ? e->local : nullptr;
+    }
 
     // What `f` does with what it's given counts as known only where a change to its body also makes
     // the C of the function with the loop again, as an incremental build has it: a generic function's
     // body is a part of what its module shows, and `home_` is made again whole. It's null for an
     // instance, whose C isn't its own module's, and in a module so large that only the functions that
-    // changed are made again. The standard library's functions don't change.
+    // changed are made again. It never asks whether the module is one that didn't change
+    // (`Module::is_stub`), as the C would then depend on what was built before.
     bool can_tell(const Item* f) const {
-        if (!f || !f->body || f->body_skipped || f->isolate || f->is_extern || !f->module || f->module->is_stub) return false;
-        return f->origin || is_std(f->module) || f->module == home_;
+        if (!f || !f->body || f->body_skipped || f->isolate || f->is_extern || !f->module) return false;
+        return f->origin || f->module == home_;
     }
+
+    // A function of the standard library that isn't generic. A build after a change doesn't check
+    // those again, so what they do can't be looked up. They use a list's room and its pointer to
+    // fill it and to read it, and none gives a different result for it. One that does, as
+    // `Consumer.try_pop_all` of `std.ring`, has to be generic.
+    bool tells_nothing(const Item* f) const { return !f->origin && f->module && is_std(f->module) && f->module != home_; }
 
     bool is_std(const Module* m) const {
         return m->builtin || (!m->name.parts.empty() && names_.text(m->name.parts[0]) == "std");
     }
 
     void walk(Block* b) {
-        if (b && !asked_) each_child(b, [&](Expr* x) { walk(x); }, [&](Block* c) { walk(c); });
+        if (b) each_child(b, [&](Expr* x) { walk(x); }, [&](Block* c) { walk(c); });
     }
 
     void walk(Expr* e) {
-        if (asked_) return;
-        if (is_it(e) && e->parts->to_dyn) asked_ = true;
+        if (const Local* l = named_by(e); l && e->parts->to_dyn) (*body_)[l].unknown = true;
         if (e->kind == ExprKind::call) call(e);
+        // A closure names what's around it as the code there does.
+        if (e->kind == ExprKind::closure && e->item && e->item->body) walk(e->item->body);
         // A name for all of what's matched is another name for it.
-        if (e->kind == ExprKind::match && is_it(e->parts->scrutinee)) {
-            for (const MatchArm& a : e->parts->arms) named(a.pattern);
+        if (e->kind == ExprKind::match) {
+            if (const Local* l = named_by(e->parts->scrutinee)) {
+                for (const MatchArm& a : e->parts->arms) named(a.pattern, (*body_)[l]);
+            }
         }
         each_child(e, [&](Expr* x) { walk(x); }, [&](Block* b) { walk(b); });
     }
 
-    void named(const Pattern* p) {
+    static void named(const Pattern* p, Uses& u) {
         if (p->kind == PatternKind::or_) {
-            for (const Pattern* x : p->elems) named(x);
+            for (const Pattern* x : p->elems) named(x, u);
         }
-        if (p->kind == PatternKind::binding && p->local) given_.push_back({nullptr, p->local});
+        if (p->kind == PatternKind::binding && p->local) u.given.push_back({nullptr, p->local});
     }
 
     void call(const Expr* e) {
-        bool method = e->callee && (e->callee->kind == ExprKind::field) && is_it(e->callee->lhs);
-        bool passed = false;
-        for (const Arg& a : e->args) passed = passed || is_it(a.value);
-        if (!method && !passed) return;
+        const Local* self = e->callee && e->callee->kind == ExprKind::field ? named_by(e->callee->lhs) : nullptr;
         switch (e->call) {
             case CallKind::builtin_method:
-                if (method && e->bmethod == BMethod::capacity) asked_ = true;
+                if (!self) return;
+                if (e->bmethod == BMethod::capacity) (*body_)[self].room = true;
+                if (e->bmethod == BMethod::as_ptr || e->bmethod == BMethod::as_mut_ptr) (*body_)[self].pointer = true;
                 return;
             case CallKind::builtin:
-                if (e->builtin == Builtin::addr_of) asked_ = true;
+                if (e->builtin != Builtin::addr_of) return;
+                for (const Arg& a : e->args) {
+                    if (const Local* l = named_by(a.value)) (*body_)[l].room = true;
+                }
                 return;
             case CallKind::fn:
             case CallKind::method: {
-                bool found = false;
                 for (std::size_t i = 0; i < e->ordered_args.size(); i++) {
-                    if (!is_it(e->ordered_args[i])) continue;
-                    found = true;
-                    if (!can_tell(e->item) || i >= e->item->params.size() || !e->item->params[i].local) asked_ = true;
-                    else given_.push_back({e->item, e->item->params[i].local});
+                    const Local* l = named_by(e->ordered_args[i]);
+                    if (!l) continue;
+                    Uses& u = (*body_)[l];
+                    if (!e->item || i >= e->item->params.size() || !e->item->params[i].local) u.unknown = true;
+                    else u.given.push_back({e->item, e->item->params[i].local});
                 }
-                if (!found) asked_ = true;
+                auto placed = [&](const Local* l) {
+                    return std::any_of(e->ordered_args.begin(), e->ordered_args.end(), [&](const Expr* x) { return named_by(x) == l; });
+                };
+                if (self && !placed(self)) (*body_)[self].unknown = true;
+                for (const Arg& a : e->args) {
+                    if (const Local* l = named_by(a.value); l && !placed(l)) (*body_)[l].unknown = true;
+                }
                 return;
             }
             // Which function runs isn't known.
             case CallKind::value:
-            case CallKind::dyn: asked_ = true; return;
+            case CallKind::dyn:
+                if (self) (*body_)[self].unknown = true;
+                for (const Arg& a : e->args) {
+                    if (const Local* l = named_by(a.value)) (*body_)[l].unknown = true;
+                }
+                return;
             default: return;
         }
     }
@@ -165,9 +221,8 @@ private:
     const Sources& sources_;
     const Module* home_ = nullptr;
     std::unordered_map<const Module*, std::unordered_map<const Local*, bool>> known_;  // by `home_`
-    const Local* name_ = nullptr;
-    bool asked_ = false;
-    std::vector<Given> given_;
+    std::unordered_map<const Item*, Body> bodies_;
+    Body* body_ = nullptr;  // of the function being gone over
 };
 
 class Pass {
@@ -2241,17 +2296,18 @@ private:
 
 }  // namespace
 
-// Goes over the functions with a list in `kept` that something asks the room of again, so that each
-// pass of its loop starts with none.
+// Goes over the functions with something in `kept` that something can tell the memory of again, so
+// that each pass of its loop starts with none.
 void give_up_kept(MoveContext ctx, const std::vector<Kept>& kept, const Sources& sources) {
     if (kept.empty() || ctx.diags.error_count() != 0) return;
     Rooms rooms(ctx.names, sources);
     std::vector<Item*> again;
+    std::unordered_set<const Item*> listed;
     for (const Kept& k : kept) {
-        if (k.local->type->kind != TypeKind::list || k.local->shows_room || !rooms.asked(k.fn, k.local)) continue;
+        if (k.local->shows_room || !rooms.asked(k.fn, k.local)) continue;
         k.local->shows_room = true;
         k.local->kept_in = nullptr;
-        if (std::find(again.begin(), again.end(), k.fn) == again.end()) again.push_back(k.fn);
+        if (listed.insert(k.fn).second) again.push_back(k.fn);
     }
     std::vector<Kept> same;
     for (Item* f : again) Pass(ctx, false, &same).run(f);

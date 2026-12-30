@@ -5,19 +5,25 @@ description: What the compiler does so that code allocates and copies less, the 
 
 # Fewer allocations and copies: what was done and what it costs
 
-Three things the compiler does so that ordinary code asks for less memory and copies less, and one that keeps clang from getting raw pointers wrong. The counts are of what the C has and of what a program does, so they don't depend on how fast a computer is.
+Four things the compiler does so that ordinary code asks for less memory and copies less, and one, from before them, that keeps clang from getting raw pointers wrong. The counts are of what the C has and of what a program does, so they don't depend on how fast a computer is.
 
-To measure the three one by one, a copy of the compiler was given an environment variable that switches off any of them: literals that stay, memory kept between turns, and values made where they go. That variable isn't in Calx, where all three are always on.
+To measure three of them one by one, a copy of the compiler was given an environment variable that switches off any of them: literals that stay, memory kept between turns, and values made where they go. That variable isn't in Calx, where all are always on.
 
-They're done only where the ownership pass can show that a program does the same without them: everything is dropped when it was, and a panic leaves the same things behind. The [tests](#the-tests) hold each to that.
+They're done only where the compiler can show that safe code does the same without them, and everything is dropped when it was. The [tests](#the-tests) hold each to that. `unsafe` code can look closer, so the pointers it takes are counted too, as below. A panic that [`isolate`](../std/panic.md) catches leaves what was allocated, as before, and that now includes the memory waiting for the next turn of each loop it was in, up to 16 KiB for each list or `String`.
 
 ## A list literal that stays
 
-`let xs = [a, b, a + b]` makes a list. When it isn't changed, moved, given away or borrowed for longer than it's there, its elements are in the function's own frame, and nothing is allocated. One over 256 bytes is allocated as before, as a frame has a limit, unless it holds only constants, which are in the program itself.
+`let xs = [a, b, a + b]` makes a list. When it isn't changed, moved, given away or borrowed for longer than it's there, its elements are in the function's own frame, and nothing is allocated. What's over 256 bytes is allocated as before, unless it holds only constants, which are in the program itself. That's for all of a function's literals together, in the order they're written, and the rest are allocated. So a call takes up to 256 bytes more of the stack than before, and a small function that calls itself can go less deep.
 
 ## Memory kept between turns
 
 A list or a `String` made in a loop, filled and dropped each turn keeps its memory for the next turn's, up to 16 KiB. What it held is dropped at the end of the turn as always. The memory is given back when the loop ends, whichever way it does. The body of a `parallel for` keeps none, since its turns are on several threads.
+
+A new list has a capacity of 0 and gives a null pointer. So the memory isn't kept where the `capacity` or the pointer is asked for, in the loop or in a function the list or text is given to, or where the compiler can't tell what a function does with it.
+
+## Slices and bytes that are only looked at
+
+`f(xs[a..b])` and `f(s.to_bytes())`, where `f` only looks at the list, are given the elements where they are, with no copy, when nothing in the call can change them. In a function that makes a pointer with `as_mut_ptr`, `addr_of(mut ...)` or `to_ptr`, `f(xs[a..b])` is a copy, as `f` could write through the pointer. A pointer from elsewhere isn't seen: `unsafe` code doesn't write through one to a list that a function is looking at, whether it was given all of it or a part ([pointers to places](../reference/unsafe.md#pointers-to-places)).
 
 ## Values made where they go
 
@@ -36,7 +42,7 @@ The same four functions, called once each, counted by [`std.probe`](../std/probe
 
 ## What they cost
 
-These measurements came from the development compiler before the runtime was split into separate files. They cover 604 single-file programs in `tests`, `examples` and `tools` in release mode. Each row disables the listed changes and leaves the others on.
+These measurements came from the development compiler before the runtime was split into separate files, and before a function's literals had a limit together. They cover 604 single-file programs in `tests`, `examples` and `tools` in release mode. Each row disables the listed changes and leaves the others on.
 
 | Switched off | Bytes of C | Calls that allocate | Programs whose C changes |
 | --- | --- | --- | --- |
@@ -87,5 +93,9 @@ So every read and write through a raw pointer says that it may be of anything. S
 ## The tests
 
 - [literals_that_stay.calx](../../tests/lists/literals_that_stay.calx) and [kept_memory.calx](../../tests/lists/kept_memory.calx) count allocations and drops, on every way out of a loop.
+- [literal_frames.calx](../../tests/lists/literal_frames.calx) measures the stack a function with many literals takes.
+- [slice_views.calx](../../tests/lists/slice_views.calx) tells views of a list from copies.
+- [memory_seen.calx](../../tests/lists/memory_seen.calx) has `unsafe` code look at all of these through pointers.
+- [memory_rebuilt.calx](../../tests/lists/memory_rebuilt.calx) checks that an incremental build keeps the same memory as a whole one.
 - [made_in_place.calx](../../tests/ownership/made_in_place.calx) reads clang's code for the copies, and [random_places.calx](../../tests/ownership/random_places.calx) writes blocks, `if`s and `match`es at random and checks which value comes out, and when the others are dropped, in debug and in release.
 - [one_address_two_types.calx](../../tests/unsafe/one_address_two_types.calx) reads one address as two types.
