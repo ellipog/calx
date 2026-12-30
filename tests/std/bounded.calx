@@ -1,0 +1,81 @@
+// std.bounded refuses the item past what it was made for, gives it back whole, and allocates
+// nothing after it's made, whatever is done to it.
+
+import std.bounded.{BoundedDeque, BoundedList}
+
+extern "C" {
+    // How many blocks of the runtime's allocator are in use.
+    fn cx_alloc_live() -> usize
+}
+
+fn main() {
+    var xs = BoundedList<i32>.new(3)
+    println("{xs.push(1)} {xs.push(2)} {xs.push(3)} {xs.is_full()}")    // out: none none none true
+    println("{xs.push(4)} {xs.push(5)}")    // out: some(4) some(5)
+    println("{xs.len()} of {xs.capacity()}: {xs[0]} {xs[1]} {xs[2]}")    // out: 3 of 3: 1 2 3
+    println("{xs.remove(0)} {xs.push(6)} {xs.swap_remove(0)} {xs[0]}")    // out: 1 none 2 6
+    xs[1] = 7
+    xs[1] += 1
+    println("{xs[1]} {xs.pop()} {xs.pop()} {xs.pop()} {xs.is_empty()}")    // out: 8 some(8) some(6) none true
+    xs.clear()
+
+    // An item that owns memory comes back whole.
+    var names = BoundedList<String>.new(1)
+    println("{names.push(String("first"))} {names.push(String("second"))}")    // out: none some(second)
+    names.each(|name| println(name))    // out: first
+
+    var d = BoundedDeque<i32>.new(3)
+    println("{d.push_last(2)} {d.push_first(1)} {d.push_last(3)}")    // out: none none none
+    println("{d.push_last(4)} {d.push_first(0)}")    // out: some(4) some(0)
+    println("{d.push_over(4)} {d[0]} {d[1]} {d[2]}")    // out: some(1) 2 3 4
+    println("{d.pop_first()} {d.pop_last()} {d.len()} of {d.capacity()}")    // out: some(2) some(4) 1 of 3
+    d.each(|x| println("{x}"))    // out: 3
+    println("{d.push_over(9)} {d.is_full()}")    // out: none false
+
+    // Room for nothing.
+    var none_at_all = BoundedList<i32>.new(0)
+    var nor_here = BoundedDeque<i32>.new(0)
+    println("{none_at_all.push(1)} {nor_here.push_last(2)} {nor_here.push_over(3)}")    // out: some(1) some(2) some(3)
+
+    // Two are the same when their items are, wherever those are in the memory. A copy has the same
+    // room, and owns its own items.
+    var a = BoundedDeque<String>.new(3)
+    var b = BoundedDeque<String>.new(5)
+    _ = a.push_last(String("x"))
+    _ = a.push_last(String("y"))
+    _ = b.push_first(String("y"))
+    _ = b.push_first(String("x"))
+    var seen = Set<BoundedDeque<String>>()
+    seen.insert(b.copy())
+    println("{a} {a == b} {seen.contains(a)}")    // out: [x, y] true true
+    var c = a.copy()
+    println("{c.push_first(String("w"))} {c.push_first(String("v"))} {c} {a} {a == c}")    // out: none some(v) [w, x, y] [x, y] false
+    c.clear()
+    println("{c} {c.capacity()} {seen.contains(c)}")    // out: [] 3 false
+    println("{c.push_last(String("z"))} {c.pop_first()} {a.pop_last()}")    // out: none some(z) some(y)
+    var e = BoundedList<String>.new(2)
+    _ = e.push(String("one"))
+    var f = e.copy()
+    println("{e == f} {f.push(String("two"))} {f} {e} {e == f}")    // out: true none [one, two] [one] false
+    println("{f.remove(0)} {f}")    // out: one [two]
+    println("{f.swap_remove(0)} {f} {f.capacity()}")    // out: two [] 2
+
+    // Nothing allocates or frees from here on, however long it goes on.
+    var list = BoundedList<u64>.new(5)
+    var deque = BoundedDeque<u64>.new(5)
+    let live = unsafe { cx_alloc_live() }
+    var most = 0usize
+    var refused = 0
+    for i in 0u64..100000 {
+        if list.push(i) != none {
+            refused += 1
+            _ = list.swap_remove(usize.wrap(i % 5))
+        }
+        _ = if i % 3 == 0 { deque.push_first(i) } else { deque.push_over(i) }
+        if i % 7 == 0 {
+            _ = deque.pop_last()
+        }
+        most = most.max(unsafe { cx_alloc_live() } - live)
+    }
+    println("{refused > 40000} {list.len() <= 5} {deque.len() <= 5} {most}")    // out: true true true 0
+}

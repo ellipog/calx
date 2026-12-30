@@ -1,0 +1,268 @@
+// std.ring against a `Deque` that does the same, at every capacity from 1: full and empty are told
+// apart, positions start again every two capacities, and batches go round the end. Then its memory:
+// each end's position and counters are on a line of its own. Then what happens when it's full, by each choice, with
+// a counter for each; and a producer that nobody takes from, which never waits.
+
+import std.ring
+import std.ring.{Consumer, Counts, Producer}
+
+extern "C" {
+    fn cx_alloc_live() -> usize
+}
+
+struct Random {
+    state: u64
+}
+
+impl Random {
+    fn below(mut self, n: usize) -> usize {
+        self.state = self.state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        return usize.wrap(self.state >> 33) % n
+    }
+}
+
+// Does `steps` things to a ring and to a deque that holds the same, and says what differed first.
+fn compare(capacity: usize, steps: usize, r: mut Random) -> String {
+    var (p, c) = ring.ring<u64>(capacity)
+    var model = Deque<u64>()
+    var next: u64 = 0
+    var put: u64 = 0
+    var refused: u64 = 0
+    var dropped: u64 = 0
+    var skipped: u64 = 0
+    var out: List<u64> = []
+    out.reserve(3 * capacity + 1)
+    for step in 0..steps {
+        match r.below(8) {
+            0 | 1 => {
+                let given = p.try_push(next)
+                if (given == none) != (model.len() < capacity) {
+                    return "step {step}: a push of {next} with {model.len()} in gave {given}"
+                }
+                if let g = given {
+                    refused += 1
+                    if g != next {
+                        return "step {step}: another item came back"
+                    }
+                } else {
+                    model.push_last(next)
+                    put += 1
+                }
+                next += 1
+            },
+            2 => {
+                let kept = p.push_or_drop(next)
+                if kept != (model.len() < capacity) {
+                    return "step {step}: push_or_drop gave {kept}"
+                }
+                if kept {
+                    model.push_last(next)
+                    put += 1
+                } else {
+                    dropped += 1
+                }
+                next += 1
+            },
+            3 => {
+                let n = r.below(capacity + 2)
+                var some_items: List<u64> = [99]
+                for k in 0..n {
+                    some_items.push(next + u64(k))
+                }
+                let went = p.try_push_all(some_items, 1, n)
+                if went != n.min(capacity - model.len()) {
+                    return "step {step}: {went} of {n} went in with {model.len()} there"
+                }
+                for k in 0..went {
+                    model.push_last(next + u64(k))
+                }
+                put += u64(went)
+                refused += u64(n - went)
+                next += u64(n)
+            },
+            4 | 5 => {
+                let got = c.try_pop()
+                let expected = model.pop_first()
+                if got != expected {
+                    return "step {step}: a pop gave {got}, not {expected}"
+                }
+            },
+            6 => {
+                out.clear()
+                let had = out.capacity()
+                let most = r.below(capacity + 2)
+                let n = c.try_pop_all(mut out, most)
+                if n != most.min(model.len()) or out.len() != n or out.capacity() != had {
+                    return "step {step}: a batch of {most} gave {n} of {model.len()}"
+                }
+                for x in out {
+                    let expected = model.pop_first()
+                    if some(x) != expected {
+                        return "step {step}: a batch gave {x}, not {expected}"
+                    }
+                }
+            },
+            _ => {
+                let n = r.below(3)
+                let gone = if r.below(2) == 0 { c.skip(n) } else { c.keep_newest(capacity - n.min(capacity)) }
+                skipped += u64(gone)
+                for _ in 0..gone {
+                    _ = model.pop_first()
+                }
+            },
+        }
+        if c.len() != model.len() or p.room() != capacity - model.len() {
+            return "step {step}: {c.len()} in and room for {p.room()}, not {model.len()}"
+        }
+    }
+    let n = p.counts()
+    if n.pushed != put or n.refused != refused or n.dropped != dropped or n.skipped != skipped {
+        return "the counts are {n.pushed} {n.refused} {n.dropped} {n.skipped}, not {put} {refused} {dropped} {skipped}"
+    }
+    return String("same")
+}
+
+fn show(n: Counts) -> String {
+    return "pushed {n.pushed} refused {n.refused} dropped {n.dropped} skipped {n.skipped}"
+}
+
+// The ring's memory, whose address is the first thing in each end.
+unsafe fn memory_of(p: Producer<u64>) -> usize {
+    return unsafe { addr_of(p).cast<usize>().read() }
+}
+
+// The three lines before the items, as 8 bytes each.
+unsafe fn counters(at: usize) -> List<u64> {
+    var all: List<u64> = []
+    for i in 0usize..48 {
+        all.push(unsafe { at.to_ptr<u64>().add(i).atomic_load_acquire() })
+    }
+    return all
+}
+
+// How many of them changed on that line, and on the others.
+fn changed(before: List<u64>, now: List<u64>, line: usize) -> (usize, usize) {
+    var on = 0usize
+    var off = 0usize
+    for i in 0..now.len() {
+        if now[i] != before[i] {
+            if i / 16 == line {
+                on += 1
+            } else {
+                off += 1
+            }
+        }
+    }
+    return (on, off)
+}
+
+struct Wide {
+    a: u64
+    b: [u32; 5]
+}
+
+fn main() {
+    var r = Random { state: 7 }
+    var wrong = 0
+    for capacity in 1usize..=40 {
+        let said = compare(capacity, 4000, mut r)
+        if said != "same" {
+            wrong += 1
+            println("capacity {capacity}: {said}")
+        }
+    }
+    println("{wrong} capacities went wrong")    // out: 0 capacities went wrong
+
+    // Full and empty at the smallest capacity, twice round.
+    var (one, two) = ring.ring<i32>(1)
+    for i in 0..5 {
+        println("{two.try_pop()} {one.try_push(i)} {one.try_push(100)} {two.try_pop()}")
+    }
+    // out: none none some(100) some(0)
+    // out: none none some(100) some(1)
+    // out: none none some(100) some(2)
+    // out: none none some(100) some(3)
+    // out: none none some(100) some(4)
+
+    // What each end writes is on lines of 128 bytes that the other never writes, from a start on such a
+    // line, also in a debug build, whose allocator gives blocks at 32. The third line has what says that
+    // an end sleeps or is gone, which neither changes here. The items come after it.
+    var lines = true
+    for capacity in [1usize, 3, 8, 100] {
+        var (p, c) = ring.ring<u64>(capacity)
+        let items: List<u64> = [7; 200]
+        var out: List<u64> = []
+        out.reserve(capacity)
+        unsafe {
+            let at = memory_of(p)
+            lines = lines and at % 128 == 0
+            for _ in 0..3 {
+                let empty = counters(at)
+                _ = p.try_push_all(items, 0, capacity - 1)
+                _ = p.try_push(5)
+                _ = p.try_push(6)
+                _ = p.push_or_drop(7)
+                _ = p.try_push_all(items, 0, 2)
+                p.wake()
+                let full = counters(at)
+                // Its position, and what it pushed, was refused and dropped.
+                lines = lines and changed(empty, full, 1) == (4, 0)
+                _ = c.skip(1)
+                _ = c.try_pop()
+                _ = c.try_pop_all(mut out, 1)
+                _ = c.keep_newest(0)
+                out.clear()
+                // Its position, and what it skipped.
+                lines = lines and changed(full, counters(at), 0) == (2, 0)
+            }
+        }
+    }
+    println("on lines of their own: {lines}")    // out: on lines of their own: true
+
+    // When it's full: give back, drop the newest, or drop the oldest.
+    var (p, c) = ring.ring<i32>(3)
+    for i in 1..=4 {
+        if let back = p.try_push(i) {
+            println("{back} came back")    // out: 4 came back
+        }
+    }
+    println("{p.push_or_drop(5)}")    // out: false
+    println("{c.keep_newest(1)} dropped, then {c.try_pop()} {c.try_pop()}")    // out: 2 dropped, then some(3) none
+    println("{p.push_or_drop(6)} {c.try_pop()}")    // out: true some(6)
+    println(show(p.counts()))    // out: pushed 4 refused 1 dropped 1 skipped 2
+    println(show(c.counts()))    // out: pushed 4 refused 1 dropped 1 skipped 2
+
+    // Nobody takes anything: the producer goes on all the same, and allocates nothing.
+    let (left, idle) = ring.ring<Wide>(4)
+    var alone = left
+    let live = unsafe { cx_alloc_live() }
+    var in_there = 0
+    for i in 0u64..200000 {
+        if alone.try_push(Wide { a: i, b: [1, 2, 3, 4, 5] }) == none {
+            in_there += 1
+        }
+        alone.wake()
+    }
+    println("{in_there} in, {alone.counts().refused} refused, {unsafe { cx_alloc_live() } - live} allocated")
+    // out: 4 in, 199996 refused, 0 allocated
+
+    // Ends that go in either order, with items left.
+    println("{alone.is_abandoned()} {idle.counts().pushed}")    // out: false 4
+    drop_first(p, c)
+    let (x, y) = ring.ring<i32>(2)
+    drop_second(x, y)
+}
+
+fn drop_first(p: own Producer<i32>, c: own Consumer<i32>) {
+    var left = c
+    var going = p
+    _ = going.try_push(11)
+    going.close()
+    println("{left.is_finished()} {left.try_pop()} {left.is_finished()}")    // out: false some(11) true
+}
+
+fn drop_second(p: own Producer<i32>, c: own Consumer<i32>) {
+    var left = p
+    c.close()
+    println("{left.is_abandoned()} {left.try_push(1)} {left.try_push(2)} {left.try_push(3)}")    // out: true none none some(3)
+}
