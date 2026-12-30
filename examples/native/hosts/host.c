@@ -262,41 +262,69 @@ static void from_inside(void) {
     counted(&c);
 }
 
-typedef struct { int calls; event never; } busy;
-
 static void on_busy(uint8_t* context, const jobs_result* r) {
-    busy* b = (busy*)(void*)context;
-    (void)r;
-    b->calls++;
-    event_wait(&b->never, 1);
+    volatile int turns = 0;
+    *(unsigned long long*)(void*)context = r->job;
+    while (turns < 10000) turns++;
     give("and another", NULL);
 }
 
 /* Each callback gives the next job, so there's always more to do. A call that waits for the callback gets
  * its turn at once all the same, and not only when the library's thread happens to lose. */
 static void not_kept_waiting(void) {
-    int round, late = 0;
-    for (round = 0; round < 10; round++) {
-        busy b;
-        int before;
-        b.calls = 0;
-        event_new(&b.never);
+    int round;
+    unsigned long long late = 0;
+    event never;
+    event_new(&never);
+    for (round = 0; round < 20; round++) {
+        unsigned long long last = 0, now = 0;
         jobs_start(1);
-        jobs_watch(on_busy, (uint8_t*)&b);
+        jobs_watch(on_busy, (uint8_t*)&last);
         give("first", NULL);
         give("second", NULL);
-        event_wait(&b.never, 10);
+        /* Until the library's thread is well under way. */
+        event_wait(&never, 2);
+        /* Jobs are numbered in order, so what was called for one after this came while it waited. */
+        give("third", &now);
         jobs_unwatch();
-        before = b.calls;
-        jobs_watch(on_busy, (uint8_t*)&b);
-        give("third", NULL);
-        event_wait(&b.never, 10);
-        /* About ten callbacks fit in the 10 ms before this. */
-        jobs_unwatch();
-        late += b.calls - before;
+        if (last > now) late += last - now;
         jobs_end(0, NULL);
     }
     say("kept waiting", late > 1000);
+}
+
+#define ASKERS 16
+
+typedef struct { watcher w; event stop; } crowd;
+
+THREAD(asker) {
+    crowd* c = (crowd*)given;
+    int i;
+    while (!event_wait(&c->stop, 0)) {
+        for (i = 0; i < 100; i++) jobs_watch(on_job, (uint8_t*)&c->w);
+    }
+    return 0;
+}
+
+/* Threads that change the callback without a pause don't keep the library's thread from its work. */
+static void not_held_up(void) {
+    crowd c;
+    jobs_counts counts;
+    thread t[ASKERS];
+    int i;
+    watcher_new(&c.w);
+    event_new(&c.stop);
+    jobs_start(1);
+    jobs_watch(on_job, (uint8_t*)&c.w);
+    for (i = 0; i < ASKERS; i++) t[i] = thread_start(asker, &c);
+    for (i = 0; i < 200; i++) {
+        while (give("among many", NULL) == 3) thread_yield();
+    }
+    say("end among many", jobs_end(1, &counts));
+    event_set(&c.stop);
+    for (i = 0; i < ASKERS; i++) thread_join(t[i]);
+    say("calls", c.w.calls);
+    counted(&counts);
 }
 
 THREAD(let_go) {
@@ -398,6 +426,7 @@ int main(void) {
     not_called_after();
     from_inside();
     not_kept_waiting();
+    not_held_up();
     end_with_work_left();
     many_threads();
     kept_nothing();

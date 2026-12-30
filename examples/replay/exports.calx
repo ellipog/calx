@@ -49,7 +49,8 @@ struct HostConfig {
     /// The most saves that can be open at once, up to 16.
     saves: u32
     /// The most packets, up to 16,777,216, and the most bytes in all of them, up to 1 TB. A window takes
-    /// this much memory at once, and if the computer doesn't have it the library ends with 12.
+    /// this much memory at once. If the system doesn't give it the library ends with 12, and one that gives
+    /// more than it has may end the program.
     packets: u64
     bytes: u64
     /// How long to keep, and the longest silence or stutter that isn't a gap, in ticks of

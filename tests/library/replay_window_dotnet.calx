@@ -14,8 +14,8 @@ fn run(exe: String, args: List<String>) -> String {
     // The first time in a new home it would also make a certificate, in the real one.
     let kept = join(parent_dir(script()!)!, "dotnet")
     make_dir_all(kept.copy())!
-    var c = Command.new(exe).args(args).env("DOTNET_CLI_TELEMETRY_OPTOUT", "1").env("DOTNET_CLI_HOME", kept.copy()).env("DOTNET_GENERATE_ASPNET_CERTIFICATE", "false").env("DOTNET_NOLOGO", "1")
-    for name in ["TMP", "TEMP", "TMPDIR"] {
+    var c = Command.new(exe).args(args).env("DOTNET_CLI_TELEMETRY_OPTOUT", "1").env("DOTNET_GENERATE_ASPNET_CERTIFICATE", "false").env("DOTNET_NOLOGO", "1")
+    for name in ["DOTNET_CLI_HOME", "XDG_DATA_HOME", "TMP", "TEMP", "TMPDIR"] {
         c = c.env(name, kept.copy())
     }
     match c.output() {

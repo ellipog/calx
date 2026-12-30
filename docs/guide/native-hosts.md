@@ -147,7 +147,7 @@ A library with a thread of its own tells the host about things by calling a func
 
 It keeps the callback in a `Global` of its own, which its thread has out for as long as the call takes. Another thread's `take` waits for the call to end, and the callback's own `take` finds nothing, which is how the library knows it's being called from inside. While the callback runs, its thread holds nothing else, so the callback can give it more work.
 
-`Global` doesn't say who's next, so a thread that puts a value back and takes it again at once can keep the others waiting for a long time. So whoever wants the callback's `Global` counts itself first, and the library's thread makes no call until that count is 0.
+`Global` doesn't say who's next, so a thread that puts a value back and takes it again at once can keep the others waiting for a long time. So whoever wants the callback's `Global` counts itself first. Before each job, the library's thread waits once for as many calls as there are by then, which is a wait that ends also when new ones keep coming.
 
 What the library can't see is the host's own locks. If the callback takes a lock, and the host holds it while it calls `jobs_unwatch`, `jobs_watch` or `jobs_end`, each waits for the other for good.
 
@@ -223,10 +223,10 @@ internal sealed class CounterHandle : SafeHandle
 
 - **Structs** are `[StructLayout(LayoutKind.Sequential)]`, with the header's fields in the header's order. A `bool` in one is a `byte`.
 - **Where the library is** should be the program's to say: `NativeLibrary.SetDllImportResolver`, with a full path.
-- **Handles** go in a `SafeHandle`, whose `ReleaseHandle` gives the number back once, whichever of `Dispose` and the garbage collector comes first. Declare the calls with the handle's type, as `counter_add` is: then another thread's `Dispose` waits until the call is over. With a plain `ulong` the counter could be given back in the middle of one. A `SafeHandle` is as large as a pointer, so a 64-bit number only fits in a 64-bit process.
+- **Handles** go in a `SafeHandle`, whose `ReleaseHandle` gives the number back once, whichever of `Dispose` and the garbage collector comes first. Declare the calls with the handle's type, as `counter_add` is: then a counter that another thread disposes of is given back once the call is over. `Dispose` itself doesn't wait for that. With a plain `ulong` the counter could be given back in the middle of one. A `SafeHandle` is as large as a pointer, so a 64-bit number only fits in a 64-bit process.
 - **Callbacks** are best a static method marked `[UnmanagedCallersOnly]`, whose address nothing moves or collects. A delegate works too, if the program keeps it in a field for as long as the library may call it: the library knows only its address, and the collector doesn't know the library does.
 - **Exceptions** mustn't leave a callback. Catch them inside it.
-- **At the end**, stop the library's own work (`jobs_end`), dispose of every handle, and then call `calx_shutdown`. A handle that was forgotten is given back by the garbage collector, at any time. If that's after `calx_shutdown`, it ends the process, like any other call that late. A program that can't be sure of its handles is better off without `calx_shutdown`.
+- **At the end**, stop the library's own work (`jobs_end`), wait for the threads that call the library, dispose of every handle, and then call `calx_shutdown`. A handle that was forgotten is given back by the garbage collector, at any time. If that's after `calx_shutdown`, it ends the process, like any other call that late. A program that can't be sure of its handles is better off without `calx_shutdown`.
 
 [`examples/replay`'s `Host.cs`](../../examples/replay/hosts/dotnet/Host.cs) has a handle that one thread gives back while others use it, and [`examples/native`'s](../../examples/native/hosts/dotnet/Host.cs) is called back, with collections forced while callbacks run. A program published with `PublishAot` can use the same declarations.
 

@@ -11,8 +11,11 @@
 /// - Every job that was taken is told of once: as done, or as cancelled. If nobody watches, it's counted.
 /// - Once `jobs_watch` or `jobs_unwatch` has returned, what was called before isn't called again, and
 ///   isn't running, so what its context points to can be freed. They wait for a call that's running, and
-///   go before the next one. Only status 0 says so: after any other the callback may still be running, or
-///   be called again. Don't hold a lock that the callback takes while calling them or `jobs_end`.
+///   get their turn soon after it, however many jobs wait. Only status 0 says so: after any other the
+///   callback may still be running, or be called again. Don't hold a lock that the callback takes while
+///   calling them or `jobs_end`.
+/// - `calx_init` after a panic starts the library anew, and it knows nothing of a callback from before
+///   that's still running. A program has to wait for that one itself.
 /// - A callback may call the library: to give it another job, or cancel one. What would wait for that
 ///   same callback to end, which is `jobs_watch`, `jobs_unwatch` and `jobs_end`, gives 5 at once.
 /// - The library copies the bytes it's given, keeps no pointer but the context, and gives out none.
@@ -24,7 +27,7 @@
 /// | 2 | No job has this number, or it has ended |
 /// | 3 | There's no room for another job until one ends |
 /// | 4 | The library isn't started, or is ending |
-/// | 5 | Not from inside the callback |
+/// | 5 | Not from inside the callback, or the library broke or was shut down during the call |
 /// | 6 | The job was cancelled |
 /// | 7 | The program was built for another version of the library |
 /// | 12 | Something went wrong inside the library, which does nothing until `calx_init` |
@@ -96,8 +99,8 @@ struct Totals {
 /// it: a callback has the watcher, and may be waiting for this.
 struct State {
     jobs: Jobs?
-    /// How many calls want the watcher's cell. The library's thread makes no call until they've had it, or
-    /// it could take the cell back each time before they wake up.
+    /// How many calls want the watcher's cell. Before each job the library's thread lets as many go first
+    /// as there are then, or it could take the cell back each time before they wake up.
     asking: u32 = 0
 }
 
@@ -107,9 +110,10 @@ struct Jobs {
     ending: bool
     totals: Totals
     wake: Sender<bool>
-    /// Rung for the library's thread when nobody asks for the watcher any more, if it's `held` up by that.
+    /// How many calls the library's thread still waits for, and what's rung for it after the last. It waits
+    /// once for each job, so calls that never stop coming can't keep it from its work.
+    held: u32
     go: Sender<bool>
-    held: bool
     thread: Thread?
 }
 
@@ -141,23 +145,21 @@ impl Task for Work {
     fn run(own self) {
         // Rung once for each job, and once more to end.
         while let _ = self.bell.wait() {
-            var job: Job? = none
-            var held = true
-            while held {
-                var state = unsafe { Global<State>.take() } else return
-                held = state.asking > 0
-                if let jobs = mut state.jobs {
-                    if held {
-                        jobs.held = true
-                    } else {
-                        job = jobs.waiting.pop_first()
-                    }
-                }
-                unsafe { Global.put(state) }
-                if held {
-                    _ = self.go.wait()
-                }
+            var before = unsafe { Global<State>.take() } else return
+            let asking = before.asking
+            if let jobs = mut before.jobs {
+                jobs.held = asking
             }
+            unsafe { Global.put(before) }
+            if asking > 0 {
+                _ = self.go.wait()
+            }
+            var state = unsafe { Global<State>.take() } else return
+            var job: Job? = none
+            if let jobs = mut state.jobs {
+                job = jobs.waiting.pop_first()
+            }
+            unsafe { Global.put(state) }
             let j = job else return
             var ended = Ended { job: j.number, status: i32(Status.Cancelled), size: u32.wrap(j.bytes.len()), sum: 0 }
             if not j.cancelled {
@@ -206,14 +208,14 @@ fn ask() -> bool {
     return started
 }
 
-/// Lets the library's thread go on, if nobody else asks.
+/// Lets the library's thread go on, if it waits for nobody else.
 fn asked() {
     var state = unsafe { Global<State>.take() } else return
     state.asking -= 1
-    if state.asking == 0 {
-        if let jobs = mut state.jobs {
-            if jobs.held {
-                jobs.held = false
+    if let jobs = mut state.jobs {
+        if jobs.held > 0 {
+            jobs.held -= 1
+            if jobs.held == 0 {
                 jobs.go.send(true)
             }
         }
@@ -247,7 +249,7 @@ fn jobs_start(version: u32) -> i32 {
             Global.put(Watcher { back: 0usize.to_fn<extern "C" fn(*u8, *const Ended)>(), context: null_ptr(), watching: false })
             let thread = Thread.spawn(Work { bell: bell, go: gate })
             state.jobs = some(Jobs {
-                waiting: Deque(), next: 1, ending: false, totals: Totals {}, wake: wake, go: go, held: false, thread: some(thread),
+                waiting: Deque(), next: 1, ending: false, totals: Totals {}, wake: wake, held: 0, go: go, thread: some(thread),
             })
         }
     }
