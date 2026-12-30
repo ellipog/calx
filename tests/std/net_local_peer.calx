@@ -1,0 +1,122 @@
+// std.net: who's at the other end of a local connection, from both ends, by a name and by a path, in
+// this program and in another; and a connection that isn't local, or isn't open.
+import std.env.{args, os}
+import std.fs.{remove_dir, remove_file, temp_dir}
+import std.net.{Conn, Event, LocalPeer, Net, NetError}
+import std.process.{Command, current_exe}
+import std.uuid.{Uuid}
+
+/// Connects, and gives both ends once they're open.
+fn ends(net: Net, client: Conn) -> (Conn, Conn) {
+    var server: Conn? = none
+    var is_open = false
+    var events = List<Event>()
+    while server == none or not is_open {
+        net.poll(2000, mut events)
+        for e in events {
+            match e {
+                Accepted(c) => server = some(c),
+                Connected(c) => is_open = c == client,
+                Closed(c) => assert(c != client),
+                _ => {}
+            }
+        }
+    }
+    return (server!, client)
+}
+
+fn main() {
+    let a = args()
+    if a.len() > 0 {
+        // The other program: says who it's talking to, and waits to be let go.
+        let net = Net.new()!
+        let c = net.connect_local(a[0])!
+        var events = List<Event>()
+        while not events.contains(Event.Connected(c)) {
+            net.poll(5000, mut events)
+            assert(not events.is_empty())
+        }
+        let p = net.local_peer(c)!
+        net.write(c, "{p.process} {p.is_same_user}".to_bytes())
+        loop {
+            net.poll(5000, mut events)
+            if events.is_empty() or events.contains(Event.Closed(c)) {
+                return
+            }
+        }
+    }
+    let net = Net.new()!
+    let name = "calx-peer-{Uuid.random().simple()}"
+    net.listen_local(name)!
+    let (server, client) = ends(net, net.connect_local(name)!)
+    for c in [server, client] {
+        let p = net.local_peer(c)!
+        println("{p.process > 0} {p.is_same_user}")
+    }
+    // out: true true
+    // out: true true
+
+    // Both ends are this program's.
+    let mine = net.local_peer(server)!.process
+    assert(net.local_peer(client)!.process == mine)
+
+    // A Unix socket at a path.
+    let dir = temp_dir()!
+    net.listen_local("{dir}/s")!
+    let (far, near) = ends(net, net.connect_local("{dir}/s")!)
+    println("{net.local_peer(far)!.is_same_user} {net.local_peer(near)!.is_same_user}")    // out: true true
+
+    // Another program.
+    var child = Command.new(current_exe()).arg(name.copy()).spawn()!
+    var events = List<Event>()
+    var said = String()
+    var peer: LocalPeer? = none
+    while said.is_empty() {
+        net.poll(5000, mut events)
+        assert(not events.is_empty())
+        for e in events {
+            if let Received(c) = e {
+                var bytes = List<u8>()
+                _ = net.read(c, mut bytes)
+                said = String.from_utf8(bytes)!
+                peer = some(net.local_peer(c)!)
+                net.close(c)
+            }
+        }
+    }
+    println("{said == "{mine} true"} {peer!.process == child.id()} {peer!.is_same_user} {mine != child.id()}")    // out: true true true true
+    _ = child.wait()
+
+    // One over TCP, and one that's gone.
+    let port = net.listen("127.0.0.1", 0)!
+    let (tcp, _) = ends(net, net.connect("127.0.0.1", port)!)
+    for c in [tcp, gone(net, server, client)] {
+        match net.local_peer(c) {
+            ok(_) => println("a peer"),
+            err(e) => println("{e == NetError.BadAddress}"),
+        }
+    }
+    // out: true
+    // out: true
+
+    // A pipe of one of Windows' own services, which runs as another user. Nothing is sent to it.
+    if os() == "windows" {
+        let p = net.local_peer(net.connect_local("wkssvc")!)!
+        println("{p.process > 0} {p.is_same_user}")
+    } else {
+        println("true false")
+    }
+    // out: true false
+    remove_file("{dir}/s")!
+    remove_dir(dir)!
+}
+
+/// Closes a connection from its other end, and gives it once that's known.
+fn gone(net: Net, c: Conn, other: Conn) -> Conn {
+    net.close(other)
+    var events = List<Event>()
+    while not events.contains(Event.Closed(c)) {
+        net.poll(2000, mut events)
+    }
+    return c
+}

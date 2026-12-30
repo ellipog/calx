@@ -3156,6 +3156,104 @@ cx_u32 cx_net_peer(cx_u64 h, cx_u32 id, cx_u8* out) {
     return family;
 }
 
+/* Who's at the other end of a local connection: 1 if it's this program's user, 0 if it's another,
+ * and -1, with the error, if it isn't a local connection or the system won't say. The process that
+ * opened that end goes in `process`, or 0 where it isn't known. */
+#ifdef _WIN32
+static int user_of(HANDLE process, BYTE* out, DWORD size) {
+    HANDLE tok;
+    DWORD got = 0;
+    if (!OpenProcessToken(process, TOKEN_QUERY, &tok)) return 0;
+    BOOL ok = GetTokenInformation(tok, TokenUser, out, size, &got);
+    CloseHandle(tok);
+    return ok != 0;
+}
+
+static cx_i32 local_peer_os(net_slot* s, cx_u32* process) {
+    ULONG id = 0;
+    if (s->pipe) {
+        DWORD flags = 0;
+        HANDLE h = (HANDLE)s->s;
+        if (!GetNamedPipeInfo(h, &flags, NULL, NULL, NULL) ||
+            !((flags & PIPE_SERVER_END) ? GetNamedPipeClientProcessId(h, &id) : GetNamedPipeServerProcessId(h, &id))) {
+            net_fail(ERR_OTHER, (cx_i32)GetLastError());
+            return -1;
+        }
+    } else {
+        DWORD got = 0;
+        if (WSAIoctl(s->s, SIO_AF_UNIX_GETPEERPID, NULL, 0, &id, sizeof id, &got, NULL, NULL) != 0) {
+            net_fail(ERR_OTHER, WSAGetLastError());
+            return -1;
+        }
+    }
+    *process = (cx_u32)id;
+    /* The process is held from here on, so its number can't become another's. If the other end is
+     * still open after that, it hadn't become one before. */
+    HANDLE p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, id);
+    if (!p) {
+        /* This user's own processes can be asked about, so one that can't is another's, or gone. */
+        DWORD e = GetLastError();
+        if (e == ERROR_ACCESS_DENIED) return 0;
+        net_fail(ERR_OTHER, (cx_i32)e);
+        return -1;
+    }
+    BYTE theirs[SECURITY_MAX_SID_SIZE + sizeof(TOKEN_USER)], mine[SECURITY_MAX_SID_SIZE + sizeof(TOKEN_USER)];
+    cx_i32 same = user_of(GetCurrentProcess(), mine, sizeof mine) && user_of(p, theirs, sizeof theirs) &&
+                  EqualSid(((TOKEN_USER*)mine)->User.Sid, ((TOKEN_USER*)theirs)->User.Sid);
+    CloseHandle(p);
+    if (s->pipe && !PeekNamedPipe((HANDLE)s->s, NULL, 0, NULL, NULL, NULL)) {
+        net_fail(ERR_OTHER, (cx_i32)GetLastError());
+        return -1;
+    }
+    return same;
+}
+#else
+static cx_i32 local_peer_os(net_slot* s, cx_u32* process) {
+#ifdef __APPLE__
+    uid_t uid;
+    gid_t gid;
+    if (getpeereid(s->fd, &uid, &gid) != 0) {
+        fail_os();
+        return -1;
+    }
+    pid_t pid = 0;
+    socklen_t len = sizeof pid;
+    if (getsockopt(s->fd, SOL_LOCAL, LOCAL_PEERPID, &pid, &len) == 0) *process = (cx_u32)pid;
+    return uid == geteuid();
+#else
+    struct ucred who;
+    socklen_t len = sizeof who;
+    if (getsockopt(s->fd, SOL_SOCKET, SO_PEERCRED, &who, &len) != 0) {
+        fail_os();
+        return -1;
+    }
+    *process = (cx_u32)who.pid;
+    return who.uid == geteuid();
+#endif
+}
+#endif
+
+static int is_local(const net_slot* s) {
+#ifdef _WIN32
+    return s->pipe || s->family == AF_UNIX;
+#else
+    struct sockaddr_storage at;
+    socklen_t len = sizeof at;
+    return getsockname(s->fd, (struct sockaddr*)&at, &len) == 0 && at.ss_family == AF_UNIX;
+#endif
+}
+
+cx_i32 cx_net_local_peer(cx_u64 h, cx_u32 id, cx_u32* process) {
+    net* n = net_enter(h);
+    net_slot* s = conn_of(n, id);
+    cx_i32 r = -1;
+    *process = 0;
+    if (!s || s->state != CONN_OPEN || !is_local(s)) net_fail(ERR_ADDRESS, 0);
+    else r = local_peer_os(s, process);
+    net_leave(n);
+    return r;
+}
+
 cx_i32 cx_net_listen(cx_u64 h, const cx_u8* host, cx_usize len, cx_u16 port) {
     net* n = net_enter(h);
     cx_i32 bound = net_listen(n, host, len, port, NULL);
