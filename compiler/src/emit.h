@@ -2,6 +2,7 @@
 #pragma once
 
 #include <cstddef>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -72,6 +73,41 @@ struct CFile {
 // The C files for a checked program, one per module that has functions, the main module last.
 std::vector<CFile> emit_c(const Program& program, const Sources& sources, const Names& names, const EmitOptions& options,
                           IncrementalEmit* incr = nullptr);
+
+// What a function, a constant or a type uses, straight from what its C names, so nothing it calls is
+// left out: not a `drop`, nor the `cmp` of a type it sorts, nor what a table of a `dyn` holds. A type
+// comes with all of its own but its `Display`, which only what prints one uses. Each is worked out when
+// it's first asked for.
+struct Reached {
+    std::vector<const Item*> fns;      // it calls these, or makes values of them
+    std::vector<const Item*> consts;
+    std::vector<const Type*> types;
+    std::vector<const Type*> shown;    // the types it prints with a function of their own
+    std::vector<const Type*> compared; // the types it compares, orders or hashes with one, a table's keys among them
+};
+class Reach {
+public:
+    Reach(const Program& program, const Sources& sources, const Names& names, const EmitOptions& options);
+    ~Reach();
+    const Reached& fn(const Item* f);
+    const Reached& constant(const Item* c);
+    const Reached& type(const Type* t);
+    const Reached& shown(const Type* t);  // what printing a `t` uses
+
+    // The function at each place of the table of each type that's made a `dyn` anywhere in the program.
+    struct Table {
+        const Type* dyn;
+        std::vector<Item*> fns;
+    };
+    const std::vector<Table>& tables();
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+    std::unordered_map<const void*, std::unique_ptr<Reached>> known_;
+    std::unordered_map<const Type*, std::unique_ptr<Reached>> known_shown_;
+    std::unique_ptr<std::vector<Table>> tables_;  // null until they're asked for
+};
 
 // CLX-334, CLX-390, CLX-620: the C header of a static library, C-ABI shared library, or plugin
 // named `name`, declaring `calx_init`, `calx_shutdown`, panic hooks, (for plugins)

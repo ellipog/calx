@@ -31,6 +31,7 @@ calx serve                     # serve this folder's files at http://127.0.0.1:8
 calx lsp                       # answer an editor: errors, completion and the rest
 calx emit-c hello.calx         # print the C it compiles to
 calx expand hello.calx         # print the code its attributes generate
+calx effects hello.calx        # say what each function depends on, such as the clock or files
 calx version                   # print the version, the commit and the date
 calx update                    # install the newest release
 calx doctor                    # check that programs build and run, and say how to fix what doesn't
@@ -71,7 +72,7 @@ Before it checks a program, each command runs the [attributes](attributes.md) th
 | `--timings` | Print how long the front end, the C emitter, clang and the linker took, or that nothing had changed, so none of them ran ([fast builds](#fast-builds)) |
 | `--verbose` | Print the clang and linker commands |
 | `--no-line` | Leave `#line` directives out of the C |
-| `--json` | Print errors as JSON lines on standard output, [for editors](#errors-for-editors) |
+| `--json` | Print errors as JSON lines on standard output, [for editors](#errors-for-editors). `calx effects` gives its results that way too |
 | `--stdin` | Read the file's text from standard input, with the path naming it |
 
 ## Starting a program
@@ -224,6 +225,21 @@ the same: 9 events, and the same panic, `assertion failed: turn 3 went wrong`
 A log that a test wrote knows its name, so `calx replay failed.log tests.calx` runs that test, and a name after the file runs another, which then plays the log. It takes the whole name. Nothing is written over the log that's played. `--release` builds the program optimized, and arguments after `--` go to it. `--json` prints the answer as a line of JSON.
 
 It exits with 0 if everything was the same, the panic and where it was with it, 1 if something differs, as when two logs were given and their `about` does, 2 if it was asked wrong or can't read a file, and 3 if it can't tell: the log is damaged or of another version, or the program doesn't build or never asked for it. Ctrl+C stops the program too. In a terminal, a signal sent to `calx replay` alone ends `calx test` but can leave the test it runs going.
+
+## What a function depends on
+
+`calx effects` lists what each function of a file can depend on besides its arguments, and the calls that lead there:
+
+```text
+$ calx effects tool.calx
+tick  files: size > std.fs.read_text
+size  files: std.fs.read_text
+main  files: tick > size > std.fs.read_text
+```
+
+With `--json` each is an object, `{"schema":1,"function":"tick","line":4,"known":true,"effects":[{"effect":"files","through":"size > std.fs.read_text"}]}`. `known` is false for a generic function that nothing in the program uses.
+
+[`@deterministic`](attributes.md#effects) makes such a line an error for a function that should have none.
 
 ## Running code from the command line
 

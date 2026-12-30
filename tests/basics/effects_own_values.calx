@@ -1,0 +1,52 @@
+// A value made here can have the same type as the caller's argument.
+import std.time.{Timestamp}
+
+interface Source {
+    fn get(self) -> i64
+}
+
+enum Clock {
+    Real
+    Fixed(i64)
+}
+
+impl Source for Clock {
+    fn get(self) -> i64 {
+        return match self {
+            Clock.Real => unsafe { Timestamp.now() }.unix_ms,
+            Clock.Fixed(n) => n,
+        }
+    }
+}
+
+impl Source for i64 {
+    fn get(self) -> i64 {
+        return unsafe { Timestamp.now() }.unix_ms + self
+    }
+}
+
+const MINE: i64 = 7
+
+fn stamp() -> i64 {
+    return Clock.Real.get()
+}
+
+@effects("given")
+fn helper<C: Source>(c: C) -> i64 {    // error: `helper` is `@effects("given")`, but it can read the clock or wait
+    return c.get() + stamp()
+}
+
+@effects("given")
+fn constant<C: Source>(c: C) -> i64 {    // error: `constant` is `@effects("given")`, but it can read the clock or wait
+    return c.get() + MINE.get()
+}
+
+@effects("given")
+fn number<C: Source>(c: C) -> i64 {    // error: `number` is `@effects("given")`, but it can read the clock or wait
+    let mine: i64 = 5
+    return c.get() + mine.get()
+}
+
+fn main() {
+    println("{helper(Clock.Fixed(1))} {constant(1i64)} {number(1i64)}")
+}

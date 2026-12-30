@@ -26,6 +26,7 @@
 #endif
 
 #include "check.h"
+#include "effects.h"
 #include "emit.h"
 #include "eval_fast.h"
 #include "expand.h"
@@ -116,7 +117,8 @@ const std::vector<HelpGroup>& help_groups() {
           {"lsp", "", "tell an editor about a file as it's written: errors, completion, definitions (docs/reference/editors.md)"},
           {"serve", "[FOLDER]", "serve a folder's files over HTTP on this machine (`--port N`, `--bind ADDRESS`)"},
           {"emit-c", "FILE", "print the C a program compiles to (`-o` names a file)"},
-          {"expand", "FILE", "print the code a program's attributes generate"}}},
+          {"expand", "FILE", "print the code a program's attributes generate"},
+          {"effects", "FILE", "say what each of a file's functions depends on: the clock, chance, files and so on"}}},
         {"calx itself",
          {{"update", "", "install the newest release (`--check`, `--nightly`, `--stable`, `--to V`, `--rollback`)"},
           {"doctor", "", "check that Calx can build and run programs, and say how to fix what's wrong"},
@@ -221,6 +223,7 @@ int usage(bool asked = false) {
         "            calx eval \"1 << 20\", or calx eval \"let x = 3; x * x\"\n"
         "  emit-c    print the C a program compiles to (-o names a file)\n"
         "  expand    print the code a program's attributes generate\n"
+        "  effects   say what each of a file's functions depends on: the clock, chance, files and so on\n"
         "  fmt       format .calx files in place, or those under a folder (--check changes nothing,\n"
         "            --stdin formats standard input to standard output)\n"
         "  serve     serve a folder's files over HTTP on this machine, as python -m http.server\n"
@@ -480,7 +483,7 @@ void set_test_environment(const Options& opt, const std::string& mark) {
 
 CheckOptions check_options_for(const Options& opt, const PackageSet* packages) {
     CheckOptions co;
-    co.need_main = opt.command != "check" && opt.command != "test";
+    co.need_main = opt.command != "check" && opt.command != "test" && opt.command != "effects";
     co.library = opt.library;
     co.c_library = opt.is_clib();
     co.c_library_kind = opt.plugin ? "plugin" : opt.cdylib ? "shared library" : "static library";
@@ -585,7 +588,7 @@ int target_option(int argc, char** argv, int& i, Options& opt) {
 }
 
 bool is_command(const std::string& c) {
-    return c == "check" || c == "build" || c == "run" || c == "test" || c == "eval" || c == "emit-c" || c == "expand";
+    return c == "check" || c == "build" || c == "run" || c == "test" || c == "eval" || c == "emit-c" || c == "expand" || c == "effects";
 }
 
 // `calx [options] file.calx args...` is `calx run [options] file.calx -- args...`, as `python
@@ -1272,6 +1275,8 @@ struct Front {
             CheckOptions co = check_options_for(opt, &loader->packages());
             check_program(CheckContext{sources, names, arena, diags, types}, modules, program, co,
                           capture_incr ? &incr_check : nullptr);
+            // `calx effects` lists what a function depends on, whether it may or not.
+            if (!diags.has_errors() && opt.command != "effects") check_effects(program, sources, names, emit_options_for(opt), diags);
         }
         double check_ms = ms(t2);
         if (detail) {
@@ -2143,17 +2148,18 @@ int main(int argc, char** argv) {
                              "binds it; build the library with `--plugin` to count its ticks against a host's std.plugin budget\n");
         return 2;
     }
-    if (opt.staticlib && opt.command != "build" && opt.command != "check" && opt.command != "emit-c") {
+    const bool only_builds = opt.command == "build" || opt.command == "check" || opt.command == "emit-c" || opt.command == "effects";
+    if (opt.staticlib && !only_builds) {
         std::fprintf(stderr, "calx: a static library doesn't run by itself; build it with `calx build --staticlib`, and link it "
                              "into a program\n");
         return 2;
     }
-    if (opt.cdylib && opt.command != "build" && opt.command != "check" && opt.command != "emit-c") {
+    if (opt.cdylib && !only_builds) {
         std::fprintf(stderr, "calx: a shared library doesn't run by itself; build it with `calx build --cdylib`, and load or link it "
                              "from a program\n");
         return 2;
     }
-    if (opt.plugin && opt.command != "build" && opt.command != "check" && opt.command != "emit-c") {
+    if (opt.plugin && !only_builds) {
         std::fprintf(stderr, "calx: a plugin doesn't run by itself; build it with `calx build --plugin`, and load it from a host\n");
         return 2;
     }
@@ -2170,9 +2176,9 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "calx: --trust-package is for `--sealed` builds; every package is trusted without it\n");
         return 2;
     }
-    if (opt.sealing.on && opt.command != "build" && opt.command != "check" && opt.command != "emit-c" && opt.command != "expand") {
+    if (opt.sealing.on && !only_builds && opt.command != "expand") {
         std::fprintf(stderr, "calx: --sealed is about what a build does, and `calx %s` runs the program too; use it with `build`, `check`, "
-                             "`emit-c` or `expand`\n", opt.command.c_str());
+                             "`emit-c`, `effects` or `expand`\n", opt.command.c_str());
         return 2;
     }
     if (opt.allow_unsafe && !opt.plugin) {
@@ -2181,7 +2187,7 @@ int main(int argc, char** argv) {
     }
     // CLX-409: what's built for another system runs there, not here, so it's built, or checked.
     // With CALX_RUNNER, `calx run` starts it with that, such as an emulator (CLX-936).
-    if (opt.target != kHost && !(opt.command == "run" && !runner_of(opt).empty()) && opt.command != "build" && opt.command != "check" && opt.command != "emit-c") {
+    if (opt.target != kHost && !(opt.command == "run" && !runner_of(opt).empty()) && !only_builds) {
         std::fprintf(stderr, "calx: a program built for %s doesn't run on this %s; build it with `calx build --target %s`%s\n",
                      target_name(opt.target).c_str(), target_label(kHost).c_str(), target_name(opt.target).c_str(),
                      opt.target.os == Os::ios ? ", or `--staticlib` for an app to link" : "");
@@ -2309,19 +2315,21 @@ int main(int argc, char** argv) {
                                       inc_modules, front->program, co, &front->incr_check);
                     }
                     double chk_ms = ms(ti2);
-                    bool sig_flipped = opt.command != "check" && !front->diags.has_errors() &&
+                    bool needs_full = opt.command != "check" && !front->diags.has_errors() &&
                                        ((!front->program.c_exports.empty()) != incr_manifest.had_c_exports ||
                                         exports_sig_hash(front->program) != incr_manifest.exports_sig_hash);
+                    // What a function may depend on is found in the whole program.
+                    if (!front->diags.has_errors() && says_effects(inc_modules)) needs_full = true;
                     // The C is made here, as only that finds a call to a function a cached object has
                     // `static`, which takes a full build to link.
-                    bool emits = opt.command != "check" && !front->diags.has_errors() && !sig_flipped;
+                    bool emits = opt.command != "check" && !front->diags.has_errors() && !needs_full;
                     if (emits) {
                         auto ti3 = std::chrono::steady_clock::now();
                         files = emit_c(front->program, front->sources, front->names, emit_options_for(opt), &incr_emit);
                         emit_ms = ms(ti3);
                     }
-                    if (sig_flipped || !incr_emit.out_needs_full.empty()) {
-                        if (detail && !sig_flipped) {
+                    if (needs_full || !incr_emit.out_needs_full.empty()) {
+                        if (detail && !needs_full) {
                             std::fprintf(stderr, "  [incr] fallback: a cached object has its own %s\n", incr_emit.out_needs_full.c_str());
                         }
                         front = std::make_unique<Front>();
@@ -2405,6 +2413,11 @@ int main(int argc, char** argv) {
             std::printf("%s// %s, in %s\n%s", i ? "\n" : "", shown[i].what.c_str(), shown[i].path.c_str(),
                         shown[i].code.c_str());
         }
+        return 0;
+    }
+    if (opt.command == "effects") {
+        std::string list = list_effects(program, sources, names, emit_options_for(opt), opt.json);
+        std::fwrite(list.data(), 1, list.size(), stdout);
         return 0;
     }
     double front_ms = ms(t0) - emit_ms;

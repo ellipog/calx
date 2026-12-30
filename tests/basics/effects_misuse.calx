@@ -1,0 +1,28 @@
+// What `@deterministic` and `@effects(...)` can't be given, and what they can't be put on.
+@effects("clocks")    // error: `@effects` takes the names of what the function may depend on: `"clock"`, `"random"`, `"files"`,
+fn no_such() {}
+
+@effects    // error: `@effects` takes what the function may depend on, such as `@effects("clock")`; for nothing at all, it's `@deterministic`
+fn nothing() {}
+
+@deterministic("clock")    // error: `@deterministic` takes no arguments
+fn argument() {}
+
+@deterministic
+@effects("clock")    // error: what `both` may depend on is already said
+fn both() {}
+
+@deterministic    // error: `@deterministic` is for a function, or for a block of C functions
+struct NotOne {}
+
+@effects("given")    // error: a C function's effects are its own, so `"given"` isn't for one
+extern "C" fn labs(a: i32) -> i32
+
+fn main() {
+    no_such()
+    nothing()
+    argument()
+    both()
+    _ = NotOne {}
+    _ = unsafe { labs(1) }
+}
