@@ -171,6 +171,8 @@ fn kernel32_imports() -> List<String> {
         String("WideCharToMultiByte"),     // 46
         String("SetThreadStackGuarantee"), // 47
         String("AddVectoredExceptionHandler"), // 48
+        String("CreateWaitableTimerExW"),  // 49
+        String("SetWaitableTimer"),        // 50
     ]
 }
 

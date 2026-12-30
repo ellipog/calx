@@ -12,7 +12,7 @@ import std.process.{Command}
 import cache.{atomic_rename_replace, c_str_nul, cache_dir_raw, fast_stat_size_mtime, hash_str_64, hex64}
 
 extern "C" {
-    fn cx_thread_sleep(ns: i64)
+    fn cx_thread_sleep(ns: u64)
     fn cx_fs_absolute(path: *const u8, len: usize) -> i32
     fn cx_fs_result_len() -> usize
     fn cx_fs_result_copy(to: *u8)
