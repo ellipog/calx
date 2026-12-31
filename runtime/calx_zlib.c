@@ -839,10 +839,10 @@ static inline cx_u8* step_out(cx_u8* op, entry e, cx_u64 v) {
 }
 
 /* Inflates while there's this much input and room, so no check is needed until the next turn: 0
- * when there's less, 1 at the end of the block, and -1 for what zlib rejects. `far` is whether
+ * when there's less, 1 at the end of the block, and -1 for what zlib rejects. `deep` is whether
  * there's FAR_IN of output already. `e` is always the entry of the next bits, looked up before
  * the last one's output is written. */
-static inline __attribute__((always_inline)) int fast(fast_state* s, const cx_u8* ilast, cx_u8* olast, const cx_u8* ostart, const entry* lt, const entry* dt, cx_u32 root, cx_bool far) {
+static inline __attribute__((always_inline)) int fast(fast_state* s, const cx_u8* ilast, cx_u8* olast, const cx_u8* ostart, const entry* lt, const entry* dt, cx_u32 root, cx_bool deep) {
     const cx_u8* ip = s->ip;
     cx_u8* op = s->op;
     cx_u64 bits = s->bits, have = s->have, v;
@@ -851,7 +851,7 @@ static inline __attribute__((always_inline)) int fast(fast_state* s, const cx_u8
     FILL();
     entry e = lt[bits & mask];
     do {
-        if (far) {
+        if (deep) {
             if (e & F_STEP) {
                 entry f = e;
                 v = bits;
@@ -920,7 +920,7 @@ static inline __attribute__((always_inline)) int fast(fast_state* s, const cx_u8
         }
         cx_u32 dist = VALUE(d, bits);
         TAKE(d);
-        if (!far && dist > (cx_usize)(op - ostart)) {
+        if (!deep && dist > (cx_usize)(op - ostart)) {
             end = -1;
             break;
         }
@@ -938,7 +938,7 @@ static __attribute__((noinline)) int fast_near(fast_state* s, const cx_u8* ilast
     return fast(s, ilast, olast, ostart, lt, dt, root, 0);
 }
 
-static __attribute__((noinline)) int fast_far(fast_state* s, const cx_u8* ilast, cx_u8* olast, const cx_u8* ostart, const entry* lt, const entry* dt, cx_u32 root) {
+static __attribute__((noinline)) int fast_deep(fast_state* s, const cx_u8* ilast, cx_u8* olast, const cx_u8* ostart, const entry* lt, const entry* dt, cx_u32 root) {
     return fast(s, ilast, olast, ostart, lt, dt, root, 1);
 }
 
@@ -1095,10 +1095,10 @@ cx_i32 cx_inflate(cx_u8* ctx, const cx_u8* in, cx_usize n, cx_u8* out, cx_usize 
                         cx_u8* olast = oend - FAST_OUT;
                         int end = 0;
                         if ((cx_usize)(op - ostart) < FAR_IN) {
-                            cx_u8* near = (cx_usize)(olast - ostart) < FAR_IN ? olast : (cx_u8*)ostart + FAR_IN;
-                            end = fast_near(&s, ilast, near, ostart, lt, dt, root);
+                            cx_u8* turn = (cx_usize)(olast - ostart) < FAR_IN ? olast : (cx_u8*)ostart + FAR_IN;
+                            end = fast_near(&s, ilast, turn, ostart, lt, dt, root);
                         }
-                        if (!end && s.ip <= ilast && s.op <= olast) end = fast_far(&s, ilast, olast, ostart, lt, dt, root);
+                        if (!end && s.ip <= ilast && s.op <= olast) end = fast_deep(&s, ilast, olast, ostart, lt, dt, root);
                         at = (cx_usize)(s.ip - in), op = s.op, bits = s.bits, nbits = (cx_u32)s.have;
                         if (end < 0) FAIL(-1);
                         if (end) goto block_end;
