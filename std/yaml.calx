@@ -236,24 +236,29 @@ const FOLDED: u8 = 4
 // optional.
 struct Tok {
     kind: u8
+    // A scalar's style.
+    style: u8
     // Where it starts, in bytes, for errors.
     at: usize
     // A scalar's value, an anchor's or an alias's name, a tag's suffix or a directive's name.
     text: String?
+    // What only a tag or a directive has. Few tokens are one, and all of them get moved.
+    more: Box<TokMore>?
+}
+
+struct TokMore {
     // A tag's handle, `!` or `!!` or `!name!`, or none for `!<...>` and `!` alone; a TAG
     // directive's handle.
-    handle: String?
+    handle: String? = none
     // A TAG directive's prefix.
-    prefix: String?
-    // A scalar's style.
-    style: u8
+    prefix: String? = none
     // A YAML directive's version.
-    major: u64
-    minor: u64
+    major: u64 = 0
+    minor: u64 = 0
 }
 
 fn tok(kind: u8, at: usize) -> Tok {
-    return Tok { kind: kind, at: at, text: none, handle: none, prefix: none, style: PLAIN, major: 0, minor: 0 }
+    return Tok { kind: kind, style: PLAIN, at: at, text: none, more: none }
 }
 
 // A token that could be a key, if a `:` comes after it on its line.
@@ -287,6 +292,8 @@ struct Scan {
     head: usize
     // How many tokens were read.
     taken: usize
+    // The tokens numbered below this are known to be what they are: no `:` can make one a key.
+    ready: usize
     // The block indents, the current one and those it's inside.
     indent: i64
     indents: List<i64>
@@ -307,6 +314,7 @@ fn new_scan() -> Scan {
         toks: [],
         head: 0,
         taken: 0,
+        ready: 0,
         indent: -1,
         indents: [],
         allow_simple: true,
@@ -418,6 +426,13 @@ fn skip_line(t: String, s: mut Scan) {
     fwd(t, mut s, n)
 }
 
+// Moves past `n` bytes that are all ASCII, without a line break.
+fn fwd_ascii(s: mut Scan, n: usize) {
+    s.pos += n
+    s.idx += n
+    s.col += i64.wrap(n)
+}
+
 // Moves past one ASCII byte.
 fn fwd1(s: mut Scan) {
     s.pos += 1
@@ -524,7 +539,18 @@ fn check_printable(t: String) ! YamlError {
     var i: usize = 0
     while i < n {
         let b = t.byte_at(i)
-        if b < 0x80 {
+        if b >= 32 and b < 127 {
+            // Most text is this, so it's looked at 32 bytes at a time.
+            i += 1
+            while i + 32 <= n {
+                let v = unsafe { u8x32.load(t.as_ptr().add(i)) }
+                // A byte from 0x80 up is less than 32 as a signed one.
+                if (v.bitcast<i8x32>().lt(i8x32.splat(32)) | v.eq(u8x32.splat(127))).any() {
+                    break
+                }
+                i += 32
+            }
+        } else if b < 0x80 {
             if (b < 32 and b != 9 and b != 10 and b != 13) or b == 127 {
                 fail error_at(t, i, "a control character, {u32(b)}, which YAML doesn't allow in its text")
             }
@@ -869,16 +895,17 @@ fn scan_directive(t: String, s: mut Scan) -> Tok ! YamlError {
     let name = t[s.pos..s.pos + len].copy()
     fwd(t, mut s, len)
     var d = tok(T_DIRECTIVE, start)
+    var more = TokMore {}
     if name == "YAML" {
         while ch(t, s.pos) == 32 {
             fwd1(mut s)
         }
-        d.major = try directive_number(t, mut s)
+        more.major = try directive_number(t, mut s)
         if ch(t, s.pos) != b'.' {
             fail error_at(t, s.pos, "{found(t, s.pos)} in the YAML directive, where a digit or `.` should be")
         }
         fwd1(mut s)
-        d.minor = try directive_number(t, mut s)
+        more.minor = try directive_number(t, mut s)
         if not is_sz(t, s.pos) {
             fail error_at(t, s.pos, "{found(t, s.pos)} after the YAML directive's version")
         }
@@ -897,12 +924,13 @@ fn scan_directive(t: String, s: mut Scan) -> Tok ! YamlError {
         if not is_sz(t, s.pos) {
             fail error_at(t, s.pos, "{found(t, s.pos)} after the TAG directive's prefix")
         }
-        d.handle = some(handle)
-        d.prefix = some(prefix)
+        more.handle = some(handle)
+        more.prefix = some(prefix)
     } else {
         skip_line(t, mut s)
     }
     d.text = some(name)
+    d.more = some(Box(more))
     while ch(t, s.pos) == 32 {
         fwd1(mut s)
     }
@@ -972,9 +1000,9 @@ fn scan_tag(t: String, s: mut Scan) -> Tok ! YamlError {
             k += 1
         }
         if use_handle {
-            g.handle = some(try scan_tag_handle(t, mut s))
+            g.more = some(Box(TokMore { handle: some(try scan_tag_handle(t, mut s)) }))
         } else {
-            g.handle = some(String("!"))
+            g.more = some(Box(TokMore { handle: some(String("!")) }))
             fwd1(mut s)
         }
         g.text = some(try scan_tag_uri(t, mut s))
@@ -1181,6 +1209,31 @@ fn scan_flow_scalar(t: String, s: mut Scan, style: u8) -> Tok ! YamlError {
     let start = s.pos
     let quote = t.byte_at(s.pos)
     fwd1(mut s)
+    // Most are on one line and mean what they say, so they're copied whole.
+    let n = t.len()
+    var end = s.pos
+    var all: u8 = 0
+    while end < n {
+        let c = t.byte_at(end)
+        if c == quote or c == b'\\' or c < 32 or (c >= 0xC2 and is_wide_break(t, end)) {
+            break
+        }
+        all = all | c
+        end += 1
+    }
+    if end < n and t.byte_at(end) == quote and (double or ch(t, end + 1) != quote) {
+        var whole = tok(T_SCALAR, start)
+        whole.text = some(t[s.pos..end].copy())
+        whole.style = style
+        let len = end - s.pos
+        if all < 0x80 {
+            fwd_ascii(mut s, len)
+        } else {
+            fwd(t, mut s, len)
+        }
+        fwd1(mut s)
+        return whole
+    }
     var out = String()
     try flow_non_spaces(t, mut s, double, mut out)
     while ch(t, s.pos) != quote or s.pos >= t.len() {
@@ -1345,6 +1398,10 @@ fn flow_breaks(t: String, s: mut Scan, out: mut String) ! YamlError {
 fn scan_plain(t: String, s: mut Scan) -> Tok ! YamlError {
     let start = s.pos
     let indent = s.indent + 1
+    // While the scalar is on one line, it's the text from `start` to `end`. After a line break, it's
+    // `out`, and `spaces` goes before the next part.
+    var end = start
+    var folded = false
     var out = String()
     var spaces = String()
     loop {
@@ -1352,10 +1409,11 @@ fn scan_plain(t: String, s: mut Scan) -> Tok ! YamlError {
             break
         }
         var len: usize = 0
+        var all: u8 = 0
         loop {
             let at = s.pos + len
             let c = ch(t, at)
-            if is_bz(t, at) {
+            if (c <= 32 or c >= 0xC2) and is_bz(t, at) {
                 break
             }
             if c == b':' {
@@ -1367,65 +1425,67 @@ fn scan_plain(t: String, s: mut Scan) -> Tok ! YamlError {
             if s.flow > 0 and (c == b',' or c == b'?' or c == b'[' or c == b']' or c == b'{' or c == b'}') {
                 break
             }
+            all = all | c
             len += 1
         }
         if len == 0 {
             break
         }
         s.allow_simple = false
-        out.push_str(spaces)
-        out.push_str(t[s.pos..s.pos + len])
-        fwd(t, mut s, len)
-        spaces.clear()
-        let more = plain_spaces(t, mut s, mut spaces)
-        if not more or ch(t, s.pos) == b'#' or (s.flow == 0 and s.col < indent) {
-            break
+        if folded {
+            out.push_str(spaces)
+            out.push_str(t[s.pos..s.pos + len])
+            spaces.clear()
         }
-    }
-    var p = tok(T_SCALAR, start)
-    p.text = some(out)
-    return p
-}
-
-// The blanks after a part of a plain scalar, folded as YAML folds them, into `out`, and whether
-// there were any. A line that starts a document ends the scalar.
-fn plain_spaces(t: String, s: mut Scan, out: mut String) -> bool {
-    var len: usize = 0
-    while ch(t, s.pos + len) == 32 {
-        len += 1
-    }
-    let ws = s.pos
-    fwd(t, mut s, len)
-    if is_break(t, s.pos) {
+        if all < 0x80 {
+            fwd_ascii(mut s, len)
+        } else {
+            fwd(t, mut s, len)
+        }
+        end = s.pos
+        // The blanks after the part, folded as YAML folds them.
+        while ch(t, s.pos) == 32 {
+            fwd1(mut s)
+        }
+        if not is_break(t, s.pos) {
+            if s.pos == end {
+                break
+            }
+            if folded {
+                spaces.push_str(t[end..s.pos])
+            }
+            continue
+        }
         let b = line_break(t, mut s)
         s.allow_simple = true
-        if document_marker(t, s.pos) {
-            return false
-        }
+        // A line that starts a document ends the scalar.
+        var marker = document_marker(t, s.pos)
         var breaks = String()
-        while ch(t, s.pos) == 32 or is_break(t, s.pos) {
+        while not marker and (ch(t, s.pos) == 32 or is_break(t, s.pos)) {
             if ch(t, s.pos) == 32 {
                 fwd1(mut s)
             } else {
                 push_break(mut breaks, line_break(t, mut s))
-                if document_marker(t, s.pos) {
-                    return false
-                }
+                marker = document_marker(t, s.pos)
             }
         }
-        if b != BREAK_LF {
-            push_break(mut out, b)
-        } else if breaks.is_empty() {
-            out.push(' ')
+        if marker or ch(t, s.pos) == b'#' or (s.flow == 0 and s.col < indent) {
+            break
         }
-        out.push_str(breaks)
-        return true
+        if not folded {
+            out.push_str(t[start..end])
+            folded = true
+        }
+        if b != BREAK_LF {
+            push_break(mut spaces, b)
+        } else if breaks.is_empty() {
+            spaces.push(' ')
+        }
+        spaces.push_str(breaks)
     }
-    if len > 0 {
-        out.push_str(t[ws..ws + len])
-        return true
-    }
-    return false
+    var p = tok(T_SCALAR, start)
+    p.text = some(if folded { out } else { t[start..end].copy() })
+    return p
 }
 
 // Whether `---` or `...` and a blank are at `at`.
@@ -1465,6 +1525,9 @@ struct Parser {
 
 // The next token's kind, scanning as far as it takes to know it.
 fn peek(t: String, p: mut Parser) -> u8 ! YamlError {
+    if p.s.taken < p.s.ready {
+        return p.s.toks[p.s.head].kind
+    }
     if p.s.head == p.s.toks.len() and p.s.head > 0 {
         p.s.toks.clear()
         p.s.head = 0
@@ -1472,6 +1535,10 @@ fn peek(t: String, p: mut Parser) -> u8 ! YamlError {
     while try need_more(t, mut p.s) {
         try fetch_more(t, mut p.s)
     }
+    // Reading tokens changes nothing that could make one of the rest a key: only scanning does.
+    let made = p.s.taken + (p.s.toks.len() - p.s.head)
+    let key = next_key(p.s)
+    p.s.ready = if key < made { key } else { made }
     return p.s.toks[p.s.head].kind
 }
 
@@ -1647,17 +1714,21 @@ fn directives(t: String, p: mut Parser) ! YamlError {
         let i = try take(t, mut p)
         let at = p.s.toks[i].at
         let name = p.s.toks[i].text.take() ?? String()
+        var more = TokMore {}
+        if let boxed = p.s.toks[i].more.take() {
+            more = boxed.value.copy()
+        }
         if name == "YAML" {
             if version {
                 fail error_at(t, at, "a second YAML directive for the same document")
             }
-            if p.s.toks[i].major != 1 {
-                fail error_at(t, at, "YAML {p.s.toks[i].major}.{p.s.toks[i].minor}, where PyYAML reads version 1")
+            if more.major != 1 {
+                fail error_at(t, at, "YAML {more.major}.{more.minor}, where PyYAML reads version 1")
             }
             version = true
         } else if name == "TAG" {
-            let handle = p.s.toks[i].handle.take() ?? String()
-            let prefix = p.s.toks[i].prefix.take() ?? String()
+            let handle = more.handle.take() ?? String()
+            let prefix = more.prefix.take() ?? String()
             if p.handles.contains(handle) {
                 fail error_at(t, at, "a second TAG directive for `{handle}`")
             }
@@ -1710,6 +1781,11 @@ fn node(t: String, p: mut Parser, block: bool, indentless: bool) -> Got ! YamlEr
     }
     if p.depth >= MAX_DEPTH {
         fail error_at(t, start, "collections nested more than {MAX_DEPTH} deep")
+    }
+    if kind == T_SCALAR {
+        let i = try take(t, mut p)
+        let text = p.s.toks[i].text.take() ?? String()
+        return try scalar(t, text, p.s.toks[i].style == PLAIN, none, start)
     }
     var anchor = String()
     var anchored = false
@@ -1806,7 +1882,11 @@ fn tag_name(t: String, p: mut Parser) -> String ! YamlError {
     let i = try take(t, mut p)
     let at = p.s.toks[i].at
     let suffix = p.s.toks[i].text.take() ?? String()
-    match p.s.toks[i].handle.take() {
+    var handle: String? = none
+    if let boxed = p.s.toks[i].more.take() {
+        handle = boxed.value.handle.copy()
+    }
+    match handle {
         some(h) => {
             if not p.handles.contains(h) {
                 fail error_at(t, at, "the tag handle `{h}`, which no TAG directive names")
@@ -1862,15 +1942,15 @@ fn indentless_seq(t: String, p: mut Parser) -> List<Yaml> ! YamlError {
 
 // A mapping's keys and values as they're read, merges kept apart, made into a mapping at the end.
 struct MapBuild {
+    // What `<<` merges, and where each was.
     merges: List<Yaml>
     merge_at: List<usize>
-    keys: List<Yaml>
-    values: List<Yaml>
-    key_at: List<usize>
+    // The mapping's own keys.
+    own_keys: LinkedMap<Yaml, Yaml>
 }
 
 fn new_build() -> MapBuild {
-    return MapBuild { merges: [], merge_at: [], keys: [], values: [], key_at: [] }
+    return MapBuild { merges: [], merge_at: [], own_keys: LinkedMap<Yaml, Yaml>() }
 }
 
 fn add_pair(t: String, b: mut MapBuild, key: own Got, key_at: usize, value: own Got, value_at: usize) ! YamlError {
@@ -1885,15 +1965,16 @@ fn add_pair(t: String, b: mut MapBuild, key: own Got, key_at: usize, value: own 
         Yaml.Map(_) => fail error_at(t, key_at, "a mapping as a key, which Python can't hash and PyYAML refuses"),
         _ => {},
     }
-    b.keys.push(key.value)
-    b.values.push(v)
-    b.key_at.push(key_at)
+    put(mut b.own_keys, key.value, v)
 }
 
 // The mapping, as PyYAML builds it: what `<<` merges first, each mapping of a list of them in
 // turn from the last, then the mapping's own keys, with a later value for a key replacing an
 // earlier one where the earlier one was.
 fn finish_map(t: String, b: own MapBuild) -> LinkedMap<Yaml, Yaml> ! YamlError {
+    if b.merges.is_empty() {
+        return b.own_keys
+    }
     var m = LinkedMap<Yaml, Yaml>()
     for j in 0..b.merges.len() {
         match b.merges[j] {
@@ -1919,13 +2000,8 @@ fn finish_map(t: String, b: own MapBuild) -> LinkedMap<Yaml, Yaml> ! YamlError {
             _ => fail error_at(t, b.merge_at[j], "a value for `<<`, which merges a mapping or a list of them, that's neither"),
         }
     }
-    var keys = b.keys
-    var values = b.values
-    keys.reverse()
-    values.reverse()
-    loop {
-        let k = keys.pop() else break
-        let v = values.pop() else break
+    var own_keys = b.own_keys
+    while let (k, v) = own_keys.pop_first() {
         put(mut m, k, v)
     }
     return m
@@ -1935,7 +2011,12 @@ fn finish_map(t: String, b: own MapBuild) -> LinkedMap<Yaml, Yaml> ! YamlError {
 // key, and `0`, `0.0`, `-0.0` and `false` another, so a value for one replaces the value of
 // another that's in already, which keeps its place and its kind.
 fn put(m: mut LinkedMap<Yaml, Yaml>, k: own Yaml, v: own Yaml) {
-    if not m.contains(k) {
+    // Text is the same key as nothing but itself.
+    let text = match k {
+        Yaml.Str(_) => true,
+        _ => false,
+    }
+    if not text and not m.contains(k) {
         var twins: List<Yaml> = []
         match k {
             Yaml.Bool(b) => {
