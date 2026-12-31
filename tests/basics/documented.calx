@@ -42,13 +42,14 @@ fn is_word(b: u8) -> bool {
     return b == b'_' or (b >= b'a' and b <= b'z') or (b >= b'A' and b <= b'Z') or (b >= b'0' and b <= b'9')
 }
 
-/// Whether `name` is in `page` as a word.
-fn says(page: String, name: String) -> bool {
+/// Whether `name` is in `page` as a word. For a module, not as the start of another's name.
+fn says(page: String, name: String, whole: bool) -> bool {
     var from: usize = 0
     while let at = page[from..].find(name) {
         let start = from + at
         let end = start + name.len()
-        if (start == 0 or not is_word(page.byte_at(start - 1))) and (end == page.len() or not is_word(page.byte_at(end))) {
+        let longer = whole and end + 1 < page.len() and page.byte_at(end) == b'.' and is_word(page.byte_at(end + 1))
+        if (start == 0 or not is_word(page.byte_at(start - 1))) and (end == page.len() or not is_word(page.byte_at(end))) and not longer {
             return true
         }
         from = end
@@ -108,7 +109,7 @@ fn main() {
     for m in modules {
         let name = m[..m.len() - ".calx".len()].replace("/", ".")
         let inside = INSIDE.any(|x| x == name)
-        if says(all, name) == inside {
+        if says(all, name, true) == inside {
             println("{name} is {if inside { "said to be inside, and in the docs" } else { "in no page" }}")
         }
     }
@@ -122,7 +123,7 @@ fn main() {
         for line in text("std/{m}.calx").lines() {
             if let name = public(line) {
                 let inside = WRITTEN.any(|w| w.0 == m and w.1 == name)
-                if says(page, name) == inside {
+                if says(page, name, false) == inside {
                     println("{path} {if inside { "has" } else { "doesn't have" }} `{name}`")
                 }
             }

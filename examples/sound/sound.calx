@@ -8,6 +8,8 @@
 /// - One other thread calls the rest.
 /// - The program does the writing. The library calls `write` with samples to write, and `sound_written`
 ///   tells it that all of a save is on the disk. Until then the samples stay where they are.
+/// - A mistake in the library stops it: each call does nothing from then on and gives 0, or 9 where that's
+///   said. `calx_panicked` tells that from a real 0.
 import past.{Piece}
 import recorder.{Disk, Recorder, Source, recorder}
 
@@ -24,14 +26,14 @@ impl Disk for HostDisk {
 }
 
 /// Makes a recorder of the last `size` samples, with room for `blocks` blocks of 64 between the two
-/// threads. 0, or 1 if a number or a pointer can't be right.
+/// threads. 0, 1 if a number or a pointer can't be right, or 9 if there isn't memory for it.
 @export_c(on_panic: 9)
 fn sound_open(
     size: u32, blocks: u32, write: extern "C" fn(*u8, u32, u64, *const f32, u64), context: *u8, source: **u8,
     sound: **u8,
 ) -> i32 {
     unsafe {
-        if size < 64 or blocks == 0 or source.is_null() or sound.is_null() {
+        if size < 64 or blocks == 0 or write.addr() == 0 or source.is_null() or sound.is_null() {
             return 1
         }
         let (s, r) = recorder(usize(size), usize(blocks), HostDisk { call: write, context: context })
@@ -42,6 +44,9 @@ fn sound_open(
 }
 
 /// Takes `n` samples from the device, the first of them number `at`. It doesn't wait, lock or allocate.
+///
+/// The first call can have any number, and they only go up from there: what comes with a lower one is
+/// left out. If the device starts over, add what it had come to, or make a new recorder.
 @export_c
 @realtime
 fn sound_data(source: *u8, at: u64, samples: *const f32, n: u64) {
@@ -64,7 +69,8 @@ fn sound_turn(sound: *u8) {
 
 /// Starts to save what's kept, and gives the save's number, or 0 if there's nothing to save or too many
 /// saves are under way. The number of its first sample goes to `first`. It calls `write` before it
-/// returns, once, or twice for samples that go over the end of the memory.
+/// returns, once, or twice for samples that go over the end of the memory. `write` calls nothing of the
+/// library, so a program that writes at once calls `sound_written` when this has returned.
 @export_c
 fn sound_save(sound: *u8, first: *u64) -> u32 {
     unsafe {
@@ -76,7 +82,7 @@ fn sound_save(sound: *u8, first: *u64) -> u32 {
     }
 }
 
-/// All of a save is written. 0, or 1 if it wasn't under way.
+/// All of a save is written. 0, 1 if it wasn't under way, or 9 after a mistake in the library.
 @export_c(on_panic: 9)
 fn sound_written(sound: *u8, save: u32) -> i32 {
     unsafe {
@@ -87,7 +93,8 @@ fn sound_written(sound: *u8, save: u32) -> i32 {
     }
 }
 
-/// How many samples were dropped on the way, and are silence.
+/// How many samples were dropped on the way, and are silence. They count once a later one has been kept, so
+/// this doesn't have those after the last one yet.
 @export_c
 fn sound_missed(sound: *u8) -> u64 {
     unsafe {

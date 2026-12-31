@@ -66,14 +66,16 @@ fn a_save_goes_over_the_end() {
     let (s, r) = recorder(256, 8, LateDisk {})
     var source = s
     var rec = r
-    hear(mut source, 0, 200)
+    // This device doesn't count from 0.
+    hear(mut source, 1000, 200)
     rec.turn()
-    hear(mut source, 200, 100)
+    hear(mut source, 1200, 100)
     assert(rec.save() == some(1))
+    assert(rec.first() == 1044 and rec.missed() == 0)
     assert(rec.disk.writes.len() == 2)
     let (save, file) = rec.disk.end_oldest()!
     _ = rec.written(save)
-    assert(file == tones(44, 256))
+    assert(file == tones(1044, 256))
 }
 
 @test
@@ -85,6 +87,10 @@ fn what_is_held_keeps_its_place() {
     assert(p.let_go(1) and not p.let_go(1))
     p.add(5, [6.0])
     assert(p.missed == 1)
+    // A number that has been is left out.
+    p.add(3, [9.0])
+    let (kept, _) = p.pieces(3)
+    assert(p.hold(2) == some(2) and unsafe { kept.at.read_at(0) } == 4.0)
 }
 
 @test

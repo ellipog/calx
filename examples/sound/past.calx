@@ -27,7 +27,8 @@ pub struct Past {
     pub from: u64 = 0
     to: u64 = 0
     holds: BoundedList<Hold>
-    /// How many samples are silence, since the real ones never came, or came while there was no place.
+    /// How many samples are silence, since the real ones never came, or came while there was no place. They
+    /// count once one that comes after them has a place.
     pub missed: u64 = 0
 }
 
@@ -50,9 +51,14 @@ impl Past {
         return true
     }
 
-    /// Adds `new`, whose first sample is number `at`. Samples that were left out before it are silence,
-    /// so each one keeps its place in time. It's left out itself if there's no room.
+    /// Adds `new`, whose first sample is number `at`. The first ones to come can have any number. Samples
+    /// that were left out before it are silence, so each one keeps its place in time. It's left out itself
+    /// if there's no room, or if its number isn't after the last one's.
     pub fn add(mut self, at: u64, new: List<f32>) {
+        if self.from == self.to {
+            self.from = at
+            self.to = at
+        }
         let to = at + u64(new.len())
         if at < self.to or new.len() > self.samples.len() or not self.has_room(to) {
             return

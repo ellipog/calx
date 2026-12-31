@@ -3,7 +3,9 @@
 // is said to be exact against a tolerance of 0, and the comparison itself is tried at its limit and one
 // past it. The files under tolerance/ are from ffmpeg 8: voice.bin is three runs of 640 samples of
 // opus/voice.opus, from 0, 35680 and 71360, by its float libopus, picture.bin is a JPEG that Pillow wrote
-// at quality 85 with a quarter of the color, and pixels.bin is that by ffmpeg's own decoder.
+// at quality 85 with a quarter of the color, and pixels.bin is that by ffmpeg's own decoder, with
+// `-vf scale=sws_flags=bilinear+full_chroma_int+accurate_rnd,format=rgb24`. Its usual way to RGB is a faster
+// one that's off by up to 70.
 import std.image.{Image}
 import std.math
 import std.opus.{OggOpus, packet_samples}

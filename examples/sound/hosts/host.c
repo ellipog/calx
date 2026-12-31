@@ -67,11 +67,13 @@ int main(void) {
     play(6000);
     uint64_t first;
     uint32_t save = sound_save(sound, &first);
+    if (save == 0) return 3;
     /* It takes the disk as long as another 2,000 samples do. */
     play(2000);
     bad |= end_writes(save, first);
     play(960);
     save = sound_save(sound, &first);
+    if (save == 0) return 3;
     bad |= end_writes(save, first);
     printf("%d samples left out\n", (int)sound_missed(sound));
     sound_close(source, sound);

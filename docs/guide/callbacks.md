@@ -31,7 +31,7 @@ It cuts the samples into blocks and puts them in a [ring](../std/ring.md), whose
 
 [`@realtime`](../reference/contracts.md) holds the function to that. The compiler goes through all it calls, and all that calls, and refuses the program if any of it can allocate or free memory, take a lock, wait, or go round a loop whose end doesn't show. `sound_data`, which the device's thread calls from outside, has it too, so nothing on the way in is left out.
 
-The samples have numbers, as the device counts them. That's what makes dropping some harmless: the next block says where it belongs, the gap is filled with silence as long as what's missing, and what comes after stays in time with everything else. `sound_missed` says how much there was.
+The samples have numbers, as the device counts them. The first can have any number, and they only go up. That's what makes dropping some harmless: the next block says where it belongs, the gap is filled with silence as long as what's missing, and what comes after stays in time with everything else. `sound_missed` says how much there was, up to the last block that was kept.
 
 The program has the device and the disk, so it does the calling and the writing:
 
@@ -158,6 +158,7 @@ ok    nothing_is_lost_between_the_threads
 
 - **That the callback is fast enough.** No contract gives a time. The system can stop any thread, for as long as it likes. Measure it, on the computer it's for.
 - **What the program around it does.** If the device's thread runs other code too, that's not checked.
+- **What the system does to call it.** When the library was opened with `dlopen` on Linux, a thread's first call made one allocation, and later ones none. Linked to the program from the start, there was none.
 - **What a driver or a real disk does.** The made-up ones do what the tests say. They're there to be late and to fail on purpose, which real ones rarely do while someone looks.
 
 [Between two threads](queues.md) has more on what to do when a queue is full, and [A library for C and .NET](native-hosts.md) on the functions a program calls.
