@@ -60,7 +60,7 @@ Whichever it is, a file is written as `NAME.part`, read back, synced to the disk
 
 ## Damaged files
 
-`mend` decodes the whole file. If something's wrong it writes a new file with everything up to the last keyframe before the damage, without encoding it again, and checks that all of that decodes and is what the damaged file starts with. It says how many pictures were saved, and what went wrong. The new file starts at 0, whenever the damaged one did, and that one is never changed. A timecode, or another stream that isn't pictures, sound or subtitles, isn't in the new one.
+`mend` decodes the whole file. If something's wrong it writes a new file with everything up to the last keyframe before the damage, without encoding it again, and checks that all of that decodes and is what the damaged file starts with. If sound from before that keyframe is stored after the damage, the new file ends one keyframe earlier. It says how many pictures were saved, and what went wrong. The new file starts at 0, whenever the damaged one did, and that one is never changed. A timecode, or another stream that isn't pictures, sound or subtitles, isn't in the new one.
 
 FFmpeg passes over what it can't read and goes on after it, so `check` goes through the file's own structure too. In Matroska every element has to be a known one that fits in what it's in, and every block has to have given a packet. In MP4 the same goes for the outermost boxes. In one that's in pieces it also goes for each piece's index, and packets have to fill the piece.
 
