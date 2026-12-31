@@ -44,6 +44,7 @@
 #include <iphlpapi.h>
 #include <windows.h>
 #include <sddl.h>
+#include <aclapi.h>
 #include <userenv.h>
 #include <wchar.h>
 #pragma comment(lib, "ws2_32.lib")
@@ -1512,8 +1513,9 @@ static cx_u32 net_connect(net* n, const cx_u8* host, cx_usize len, cx_u16 port) 
  * for this program, and the pipe's integrity label is low, an AppContainer's. */
 
 /* What a client asks for and an allowed confinement may have: reading, writing and their
- * attributes, without FILE_CREATE_PIPE_INSTANCE, which GENERIC_WRITE would bring. */
-#define PIPE_CLIENT (FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | SYNCHRONIZE)
+ * attributes, without FILE_CREATE_PIPE_INSTANCE, which GENERIC_WRITE would bring. READ_CONTROL is for
+ * asking who owns the pipe (local_peer_os). */
+#define PIPE_CLIENT (FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | SYNCHRONIZE | READ_CONTROL)
 
 /* The pipe NAME by the path that's \\.\pipe\NAME everywhere: in a confined program, \\.\pipe\ is
  * its container's own pipes (CLX-484), and the device's root is the same for every program. With
@@ -1540,7 +1542,8 @@ static void w_cat(wchar_t** b, size_t* len, size_t* cap, const wchar_t* s) {
 }
 
 /* The pipe's security: this user and the system, and each confinement in `allow`, names one to a
- * line. NULL, having said why, if it can't be made. */
+ * line. The owner is this user, by which a client knows whose it is: left out, it would be the
+ * administrators for an elevated program. NULL, having said why, if it can't be made. */
 static PSECURITY_DESCRIPTOR pipe_security(const char* allow) {
     HANDLE tok;
     BYTE ub[SECURITY_MAX_SID_SIZE + sizeof(TOKEN_USER)];
@@ -1552,6 +1555,8 @@ static PSECURITY_DESCRIPTOR pipe_security(const char* allow) {
     if (!got || !ConvertSidToStringSidW(((TOKEN_USER*)ub)->User.Sid, &user)) return NULL;
     wchar_t* sddl = NULL;
     size_t len = 0, cap = 0;
+    w_cat(&sddl, &len, &cap, L"O:");
+    w_cat(&sddl, &len, &cap, user);
     w_cat(&sddl, &len, &cap, L"D:P(A;;GA;;;SY)(A;;GA;;;");
     w_cat(&sddl, &len, &cap, user);
     w_cat(&sddl, &len, &cap, L")");
@@ -1733,14 +1738,18 @@ static cx_u32 connect_local_os(net* n, const char* name) {
     wchar_t* path = pipe_path(name);
     wchar_t* dot = pipe_path_as(name, 1);
     HANDLE h = INVALID_HANDLE_VALUE;
-    DWORD e = 0;
+    DWORD e = 0, access = PIPE_CLIENT;
     /* Every instance may be busy for a moment, between one client and the next instance. A
      * confined program's WaitNamedPipe looks in its own pipes, and doesn't wait. */
     for (int tries = 0; tries < 50; tries++) {
-        h = CreateFileW(path, PIPE_CLIENT, 0, NULL, OPEN_EXISTING, FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
-                        NULL);
+        h = CreateFileW(path, access, 0, NULL, OPEN_EXISTING, FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, NULL);
         if (h != INVALID_HANDLE_VALUE) break;
         e = GetLastError();
+        if (e == ERROR_ACCESS_DENIED && (access & READ_CONTROL)) {
+            /* A pipe that lets this program read and write it, but not see whose it is. */
+            access &= ~(DWORD)READ_CONTROL;
+            continue;
+        }
         if (e != ERROR_PIPE_BUSY) break;
         if (!WaitNamedPipeW(dot, 100)) Sleep(20);
     }
@@ -3154,6 +3163,127 @@ cx_u32 cx_net_peer(cx_u64 h, cx_u32 id, cx_u8* out) {
     cx_u32 family = peer(conn_of(n, id), out);
     net_leave(n);
     return family;
+}
+
+/* Who's at the other end of a local connection: 1 if it's this program's user, 0 if it's another or
+ * that isn't certain, and -1, with the error, if it isn't an open local connection. The process that
+ * opened that end goes in `process`, or 0 where it isn't known. Programs decide by this whom to
+ * trust, so whatever can't be found out is a 0. */
+#ifdef _WIN32
+static int user_of(HANDLE process, BYTE* out, DWORD size) {
+    HANDLE tok;
+    DWORD got = 0;
+    if (!OpenProcessToken(process, TOKEN_QUERY, &tok)) return 0;
+    BOOL ok = GetTokenInformation(tok, TokenUser, out, size, &got);
+    CloseHandle(tok);
+    return ok != 0;
+}
+
+/* Whether `user` owns the pipe `h` is a client of. */
+static int pipe_is_of(HANDLE h, PSID user) {
+    PSID owner = NULL;
+    PSECURITY_DESCRIPTOR sd = NULL;
+    if (GetSecurityInfo(h, SE_KERNEL_OBJECT, OWNER_SECURITY_INFORMATION, &owner, NULL, NULL, NULL, &sd) != ERROR_SUCCESS) return 0;
+    int is = owner && EqualSid(owner, user);
+    LocalFree(sd);
+    return is;
+}
+
+static cx_i32 local_peer_os(net_slot* s, cx_u32* process) {
+    ULONG id = 0;
+    if (!s->pipe) {
+        /* The system gives a number and nothing more. If that process has ended, and another program
+         * still holds its end, the number can be anyone's by now. */
+        DWORD got = 0;
+        if (WSAIoctl(s->s, SIO_AF_UNIX_GETPEERPID, NULL, 0, &id, sizeof id, &got, NULL, NULL) == 0) *process = (cx_u32)id;
+        return 0;
+    }
+    HANDLE h = (HANDLE)s->s;
+    DWORD flags = 0;
+    if (!GetNamedPipeInfo(h, &flags, NULL, NULL, NULL)) return 0;
+    int listener = (flags & PIPE_SERVER_END) != 0;
+    if (!(listener ? GetNamedPipeClientProcessId(h, &id) : GetNamedPipeServerProcessId(h, &id))) return 0;
+    *process = (cx_u32)id;
+    BYTE theirs[SECURITY_MAX_SID_SIZE + sizeof(TOKEN_USER)], mine[SECURITY_MAX_SID_SIZE + sizeof(TOKEN_USER)];
+    if (!user_of(GetCurrentProcess(), mine, sizeof mine)) return 0;
+    PSID me = ((TOKEN_USER*)mine)->User.Sid;
+    /* A pipe's number can be anyone's too, so it isn't enough by itself. Here only this user and the
+     * system could connect (pipe_security). A client asks who owns the pipe, which takes the right to
+     * restore files, as administrators have, to set to another user. The process counts as well, since
+     * an owner can let others make instances of a pipe. */
+    if (!listener && !pipe_is_of(h, me)) return 0;
+    HANDLE p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, id);
+    if (!p) return 0;
+    cx_i32 same = user_of(p, theirs, sizeof theirs) && EqualSid(me, ((TOKEN_USER*)theirs)->User.Sid);
+    CloseHandle(p);
+    return same;
+}
+#else
+#ifndef __APPLE__
+/* Whether `uid`, as the kernel gave it, is one user's. In a user namespace, as some containers are,
+ * every user the namespace has no number for is given as the overflow uid, root too. That's 65534
+ * unless the machine says otherwise, and a program can itself be that user there. */
+static int is_one_user(uid_t uid) {
+    unsigned long overflow = 65534, first, outside, count;
+    FILE* f = fopen("/proc/sys/kernel/overflowuid", "re");
+    if (f) {
+        if (fscanf(f, "%lu", &overflow) != 1) overflow = uid;
+        fclose(f);
+    }
+    if (uid != overflow) return 1;
+    /* With a number for every user, it's an ordinary one. */
+    f = fopen("/proc/self/uid_map", "re");
+    if (!f) return 0;
+    int all = fscanf(f, "%lu %lu %lu", &first, &outside, &count) == 3 && first == 0 && outside == 0 && count == 4294967295ul;
+    fclose(f);
+    return all;
+}
+#endif
+
+static cx_i32 local_peer_os(net_slot* s, cx_u32* process) {
+#ifdef __APPLE__
+    uid_t uid;
+    gid_t gid;
+    if (getpeereid(s->fd, &uid, &gid) != 0) {
+        fail_os();
+        return -1;
+    }
+    pid_t pid = 0;
+    socklen_t len = sizeof pid;
+    if (getsockopt(s->fd, SOL_LOCAL, LOCAL_PEERPID, &pid, &len) == 0) *process = (cx_u32)pid;
+    return uid == geteuid();
+#else
+    struct ucred who;
+    socklen_t len = sizeof who;
+    if (getsockopt(s->fd, SOL_SOCKET, SO_PEERCRED, &who, &len) != 0) {
+        fail_os();
+        return -1;
+    }
+    *process = (cx_u32)who.pid;
+    return who.uid == geteuid() && is_one_user(who.uid);
+#endif
+}
+#endif
+
+static int is_local(const net_slot* s) {
+#ifdef _WIN32
+    return s->pipe || s->family == AF_UNIX;
+#else
+    struct sockaddr_storage at;
+    socklen_t len = sizeof at;
+    return getsockname(s->fd, (struct sockaddr*)&at, &len) == 0 && at.ss_family == AF_UNIX;
+#endif
+}
+
+cx_i32 cx_net_local_peer(cx_u64 h, cx_u32 id, cx_u32* process) {
+    net* n = net_enter(h);
+    net_slot* s = conn_of(n, id);
+    cx_i32 r = -1;
+    *process = 0;
+    if (!s || s->state != CONN_OPEN || !is_local(s)) net_fail(ERR_ADDRESS, 0);
+    else r = local_peer_os(s, process);
+    net_leave(n);
+    return r;
 }
 
 cx_i32 cx_net_listen(cx_u64 h, const cx_u8* host, cx_usize len, cx_u16 port) {

@@ -161,6 +161,7 @@ static inline void cx_probe_pause(void) { CX_SPIN_PAUSE(); }
 #define localtime_r(...) CX_PROBED(SYSTEM, localtime_r(__VA_ARGS__))
 #endif
 #define getpeername(...) CX_PROBED(SYSTEM, getpeername(__VA_ARGS__))
+#define getpeereid(...) CX_PROBED(SYSTEM, getpeereid(__VA_ARGS__))
 #define getsockname(...) CX_PROBED(SYSTEM, getsockname(__VA_ARGS__))
 #define getsockopt(...) CX_PROBED(SYSTEM, getsockopt(__VA_ARGS__))
 #define if_nametoindex(...) CX_PROBED(SYSTEM, if_nametoindex(__VA_ARGS__))
@@ -219,6 +220,10 @@ static inline void cx_probe_pause(void) { CX_SPIN_PAUSE(); }
 #define _read(...) CX_PROBED(SYSTEM, _read(__VA_ARGS__))
 #define _wfopen(...) CX_PROBED(SYSTEM, _wfopen(__VA_ARGS__))
 #define PeekNamedPipe(...) CX_PROBED(SYSTEM, PeekNamedPipe(__VA_ARGS__))
+#define GetNamedPipeInfo(...) CX_PROBED(SYSTEM, GetNamedPipeInfo(__VA_ARGS__))
+#define GetNamedPipeClientProcessId(...) CX_PROBED(SYSTEM, GetNamedPipeClientProcessId(__VA_ARGS__))
+#define GetNamedPipeServerProcessId(...) CX_PROBED(SYSTEM, GetNamedPipeServerProcessId(__VA_ARGS__))
+#define GetSecurityInfo(...) CX_PROBED(SYSTEM, GetSecurityInfo(__VA_ARGS__))
 #define CreateNamedPipeW(...) CX_PROBED(SYSTEM, CreateNamedPipeW(__VA_ARGS__))
 #define ConnectNamedPipe(...) CX_PROBED(SYSTEM, ConnectNamedPipe(__VA_ARGS__))
 #define GetConsoleMode(...) CX_PROBED(SYSTEM, GetConsoleMode(__VA_ARGS__))

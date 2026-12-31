@@ -1,0 +1,69 @@
+// std.net: `local_peer` for a pipe on Windows that this process made and the administrators own. The process
+// is this user's and the owner isn't, so it's `false`: a process's number alone could be another's by now.
+// Only an elevated program can make such a pipe, and any can make one that it owns itself.
+import std.c.{CLibrary}
+import std.env.{os}
+import std.net.{Event, Net}
+import std.text.utf16.{encode}
+import std.uuid.{Uuid}
+
+@repr(c)
+struct Attributes {
+    size: u32
+    reserved: u32
+    security: *u8
+    inherit: i32
+    reserved2: i32
+}
+
+fn wide(s: String) -> List<u16> {
+    var out = List<u16>()
+    encode(s, mut out)
+    out.push(0)
+    return out
+}
+
+// Makes a pipe with this security, and says whom a client of it is told of. 1307 is Windows' answer to an
+// owner this program may not name.
+fn told(security: str) -> String {
+    let name = "calx-owner-{Uuid.random().simple()}"
+    unsafe {
+        let advapi = CLibrary.open("advapi32.dll")!
+        let kernel = CLibrary.open("kernel32.dll")!
+        let parse_at = advapi.symbol("ConvertStringSecurityDescriptorToSecurityDescriptorW")
+        let parse = parse_at.to_fn<extern "C" fn(*const u16, u32, *u64, *u32) -> i32>()
+        let make_at = kernel.symbol("CreateNamedPipeW")
+        let make = make_at.to_fn<extern "C" fn(*const u16, u32, u32, u32, u32, u32, u32, *Attributes) -> i64>()
+        let last_error = kernel.symbol("GetLastError").to_fn<extern "C" fn() -> u32>()
+        let close = kernel.symbol("CloseHandle").to_fn<extern "C" fn(i64) -> i32>()
+        let text = wide(String(security))
+        var parsed: List<u64> = [0]
+        if parse(text.as_ptr(), 1, parsed.as_mut_ptr(), null_ptr()) == 0 {
+            return "no security: {last_error()}"
+        }
+        var a = Attributes { size: 24, reserved: 0, security: usize.wrap(parsed[0]).to_ptr<u8>(), inherit: 0, reserved2: 0 }
+        let path = wide("\\\\.\\pipe\\{name}")
+        let pipe = make(path.as_ptr(), 3, 0, 1, 4096, 4096, 0, addr_of(mut a))
+        if pipe == -1 {
+            let e = last_error()
+            return if e == 1307 { String("not elevated") } else { "no pipe: {e}" }
+        }
+        let net = Net.new()!
+        let c = net.connect_local(name)!
+        var events = List<Event>()
+        net.poll(2000, mut events)
+        let p = net.local_peer(c)!
+        net.close(c)
+        _ = close(pipe)
+        return "{p.process > 0} {p.is_same_user}"
+    }
+}
+
+fn main() {
+    if os() != "windows" {
+        println("true")
+        return
+    }
+    let said = told("O:BAD:P(A;;GA;;;WD)")
+    println("{if said == "true false" or said == "not elevated" { String("true") } else { said }}")    // out: true
+}

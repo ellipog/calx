@@ -62,6 +62,7 @@ fn main() {
 | `net.connect(host: String, port: u16) -> Conn ! NetError` | Starts opening a connection. A poll reports `Connected` once it's open, or `Closed` if it couldn't be |
 | `net.listen_local(name: String, allow: List<String> = []) ! NetError` | Listens on the [local socket](#local-sockets) `name`, which the confinements in `allow` may connect to too |
 | `net.connect_local(name: String) -> Conn ! NetError` | Opens a connection to the local socket `name`. A poll reports `Connected`; `Refused` if nothing listens there |
+| `net.local_peer(conn: Conn) -> LocalPeer ! NetError` | The program [at the other end](#who-is-at-the-other-end) of a local connection: `process`, its number, and `is_same_user`. `BadAddress` for a connection that isn't local or isn't open |
 | `net.poll(timeout_ms: i64, events: mut List<Event>)` | Waits up to `timeout_ms` milliseconds for something to happen, or forever if it's negative, and replaces what's in `events` with what happened. It returns as soon as there's an event, so `events` is empty only once the time is up: the runtime's own work, such as finishing a send or a close, doesn't end the wait |
 | `net.pump()` | Takes in what has arrived without waiting, as much of it as a poll does, so `read` finds it, as `poll` would, and keeps the events for the next `poll`, which then returns them without waiting. Code in the middle of a loop can read a connection without a poll that would take the loop's events |
 | `net.read(conn: Conn, buf: mut List<u8>) -> usize` | Moves every byte that has arrived on the connection onto the end of `buf`, and returns how many there were |
@@ -299,7 +300,16 @@ let docker = net.connect_local("/var/run/docker.sock")!
 - **A path**, a name with a `/` in it, or on Windows a `\` or `:`, is a Unix socket at that path, such as Docker's and Podman's, at most 107 bytes. Windows has these from Windows 10 1803 (CLX-382). The file's permissions decide who may connect, and `allow` doesn't apply.
 - **Who may connect** to a name: this user's programs. On Windows a confined program may only if its confinement is in `allow`: the pipe's ACL lets that AppContainer read and write it, but not make instances of it, so it can't pose as the listener. On Linux and macOS any of this user's programs may, confined or not, since neither Landlock nor the macOS sandbox can tell one confinement from another there, so a server that serves several confinements checks who's asking itself, such as with a token each is given.
 - **One listener a name:** a second fails with `AddressInUse`. A Unix socket's file that a program that has ended left behind is taken over.
-- **A connection's `peer`** is `none`.
+- **A connection's `peer`** is `none`. `local_peer` says who's at the other end instead.
+
+### Who is at the other end
+
+`local_peer` gives the process that opened the other end of a local connection, and whether it did so as this program's user, both from the system. Another user's program can take a listener's name before the one that's meant to have it, on every system. So a client of a program that runs as the same user asks at `Connected`, before it sends anything it wouldn't tell everyone, and closes the connection if `is_same_user` is `false`. A server asks at `Accepted`, since once the other program has gone the answer is `BadAddress`.
+
+- **`false` isn't always wrong.** Docker's socket is root's. It's also `false` whenever the system can't say for certain: on Windows for every socket at a path, for a client that's confined, for a pipe that doesn't let its clients see who owns it, and for one that an elevated program made, if it isn't Calx or the client isn't elevated too; and in a Linux container for a user the container has no number for.
+- **The same user isn't the same rights.** The other program can be confined, or on Windows be elevated when this one isn't.
+- **Who opened it isn't always who answers.** On Linux a client is told who called `listen`, and as which user, also when that program then changed its user or handed the socket to another, as systemd does. On macOS `process` is the one that last used that end. Both ends of a `pair` are the user's that made it, and on Linux name the program that did.
+- **`process` is for logs.** Once a process has ended, its number can be another's.
 
 ## UDP
 
