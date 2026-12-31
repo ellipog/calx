@@ -834,7 +834,7 @@ cx_usize cx_bytes_find3(const cx_u8* hay, cx_usize len, cx_usize from, cx_u8 a, 
 
 #if defined(FIND_STEP)
 /* A bit per byte on x86 and the high bit of each nibble on NEON, matching FIND_MASK. */
-enum { CSV_STRIDE = sizeof(find_m) == 8 ? 4 : 1, CSV_STEP = 64 / CSV_STRIDE };
+enum { CSV_STRIDE = sizeof(find_m) == 8 ? 4 : 1, CSV_STEP = 64 / CSV_STRIDE, CSV_PLAIN = 2048 };
 
 static inline __attribute__((always_inline)) cx_u64 csv_mask(const cx_u8* p, cx_u8 c) {
     cx_u64 mask = 0;
@@ -852,6 +852,22 @@ cx_usize cx_csv_count_rows(const cx_u8* data, cx_usize len, cx_u8 d) {
     cx_usize at = 0;
 #if defined(FIND_STEP)
     const cx_u64 first = (cx_u64)1 << (CSV_STRIDE - 1);
+    /* Until a quote comes, a row ends at each line break: counted alone, in bytes that add up. */
+    for (; len - at >= CSV_PLAIN; at += CSV_PLAIN) {
+        const cx_u8* p = data + at;
+        find_v rows = {0}, other = {0};
+        for (unsigned i = 0; i < CSV_PLAIN; i += FIND_STEP) {
+            find_v v;
+            __builtin_memcpy(&v, p + i, FIND_STEP);
+            rows -= v == '\n';
+            other |= (v == '"') | (v == '\r');
+        }
+        if (FIND_MASK(other)) break;
+        cx_u8 each[FIND_STEP];
+        __builtin_memcpy(each, &rows, FIND_STEP);
+        for (unsigned i = 0; i < FIND_STEP; i++) s.rows += each[i];
+        s.can_quote = p[CSV_PLAIN - 1] == '\n' || p[CSV_PLAIN - 1] == d;
+    }
     for (; len - at >= CSV_STEP; at += CSV_STEP) {
         const cx_u8* p = data + at;
         cx_u64 q = csv_mask(p, '"'), cr = csv_mask(p, '\r'), lf = csv_mask(p, '\n');
