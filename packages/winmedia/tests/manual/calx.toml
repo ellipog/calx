@@ -1,0 +1,17 @@
+[package]
+name = "manual_capture"
+version = "0.1.0"
+description = "Operator-assisted capture checks on dedicated Windows test equipment"
+
+[dependencies]
+winmedia = { path = "../.." }
+media = { path = "../../../media" }
+
+[c.windows]
+sources = ["window.c"]
+define = [
+    "WIN32_LEAN_AND_MEAN",
+    "NOMINMAX",
+    "_WIN32_WINNT=0x0A00",
+    "WINVER=0x0A00",
+]

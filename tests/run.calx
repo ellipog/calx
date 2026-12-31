@@ -57,6 +57,10 @@
 // - `// needs: PROGRAM` marks a test that runs PROGRAM, a tool Calx doesn't need, such as `rustc`
 //   for a Rust host of a static library. Where neither `PROGRAM --version` nor `PROGRAM -version`,
 //   which is how ffmpeg says it, runs, it's skipped, saying so.
+// - `// hardware: NAME` marks a test that uses a device of the machine it runs on, such as `nvidia`
+//   for the encoder of one of its graphics cards. It runs only where CALX_HARDWARE, a list with commas
+//   between, has that name, so that an ordinary run leaves devices alone. Elsewhere it's skipped,
+//   saying so.
 // - `// simulator: TEXT` marks a test that runs something on the iOS simulator, which takes a Mac
 //   with Xcode. It finds the simulator in CALX_SIMULATOR, the UDID `xcrun simctl` takes, of one
 //   that this started for the run, or found running. Elsewhere, or without one, such a test is skipped,
@@ -173,7 +177,7 @@ fn can_fuse(t: Test) -> bool {
     if not t.stdin.is_empty() or not t.args.is_empty() or not t.libs.is_empty() or not t.flags.is_empty() {
         return false
     }
-    if t.firewall != none or not t.needs.is_empty() or t.simulator != none or t.status != 0 or not t.kind.is_empty() or t.once {
+    if t.firewall != none or not t.needs.is_empty() or t.hardware != none or t.simulator != none or t.status != 0 or not t.kind.is_empty() or t.once {
         return false
     }
     let blocked = [
@@ -215,21 +219,33 @@ fn rewrite_for_fusion(source: String) -> String {
 
 // Runs `cmds` up to `at_once` in parallel, launching highest-weight commands first (LPT) so slow
 // multi-build tests start immediately at t=0 and fast tests backfill the tail.
-fn output_all_lpt(cmds: List<Command>, weights: List<u32>, at_once: usize) -> List<Output> ! Error {
+fn output_all_lpt(cmds: List<Command>, weights: List<u32>, devices: List<usize>, at_once: usize) -> List<Output> ! Error {
     let n = cmds.len()
     if n <= 1 {
         return try output_all(cmds, at_once)
     }
     var order: List<usize> = []
     for i in 0..n {
-        order.push(i)
+        if not devices.contains(i) {
+            order.push(i)
+        }
     }
     order.sort_by(|a, b| weights[b].cmp(weights[a]))
     var sorted: List<Command> = []
     for idx in order {
         sorted.push(cmds[idx].copy())
     }
-    let sorted_outs = try output_all(sorted, at_once)
+    var sorted_outs = try output_all(sorted, at_once)
+    // Media Foundation and a vendor encoder can claim the same GPU session.
+    // Keep device runs separate, including when a built program is repeated.
+    if not devices.is_empty() {
+        var serial: List<Command> = []
+        for idx in devices {
+            serial.push(cmds[idx].copy())
+            order.push(idx)
+        }
+        sorted_outs.extend(try output_all(serial, 1))
+    }
     var inv: List<usize> = [0usize; n]
     for pos in 0..n {
         inv[order[pos]] = pos
@@ -369,7 +385,7 @@ struct Patterns {
 
 fn patterns() -> Patterns {
     return Patterns {
-        expect: Regex.new("//\\s*(out|error|panic|trace|stderr|stdin|args|status|lib|plugin|kind|flags|firewall|needs|simulator|mode):(.*)$")!,
+        expect: Regex.new("//\\s*(out|error|panic|trace|stderr|stdin|args|status|lib|plugin|kind|flags|firewall|needs|hardware|simulator|mode):(.*)$")!,
         file: Regex.new("^// file: (\\S+)\\s*$")!,
         diag: Regex.new("^(.*?):(\\d+):(\\d+): error: (.*)$")!,
         panic_line: Regex.new("^panic at (.*?):(\\d+):(\\d+): (.*)$")!,
@@ -400,6 +416,7 @@ struct Test {
     flags: List<String>           // options it's built with, such as `--fuel`
     firewall: String?             // why it listens on every address
     needs: List<String>           // programs it runs that Calx doesn't need, such as `rustc`
+    hardware: String?             // the device it uses, which has to be asked for
     simulator: String?            // what it runs on the iOS simulator
     once: bool                    // driver/CLI test: run once instead of once per build mode
     emulated: bool                // run by CALX_RUNNER, which may be much slower than this system
@@ -409,7 +426,7 @@ struct Test {
 fn parse_test(name: own String, source: String, file_path: own String?, p: mut Patterns) -> Test {
     var t = Test {
         name: name, source: source.copy(), file_path: file_path, out: [], errors: [], panics: none, trace: [], stderr: [],
-        stdin: [], args: [], status: 0, libs: [], lib_plugin: [], kind: String(), flags: [], firewall: none, needs: [], simulator: none, once: false, emulated: false, files: [],
+        stdin: [], args: [], status: 0, libs: [], lib_plugin: [], kind: String(), flags: [], firewall: none, needs: [], hardware: none, simulator: none, once: false, emulated: false, files: [],
     }
     let lines = source.lines()
     var starts: List<(usize, String)> = []
@@ -468,6 +485,8 @@ fn parse_test(name: own String, source: String, file_path: own String?, p: mut P
                 t.firewall = some(text.trim())
             } else if kind == "needs" {
                 t.needs.push(text.trim())
+            } else if kind == "hardware" {
+                t.hardware = some(text.trim())
             } else if kind == "trace" {
                 t.trace.push(text.trim())
             } else if kind == "error" {
@@ -691,6 +710,20 @@ fn main() {
         }
     }
     tests.retain(|t| t.firewall == none or not asks)
+    // Devices are used only by a run that names them.
+    var devices = List<String>()
+    for name in (env.variable("CALX_HARDWARE") ?? String()).split(",") {
+        devices.push(name.trim())
+    }
+    for t in tests {
+        if let device = t.hardware {
+            if not devices.contains(device) {
+                println("skipped {t.name}: it uses `{device}` hardware, which CALX_HARDWARE doesn't name")
+                skipped += 1
+            }
+        }
+    }
+    tests.retain(|t| t.hardware == none or devices.any(|d| t.hardware == some(d.copy())))
     // Tools a test runs that Calx doesn't need, such as a Rust host's `rustc`, each looked for once.
     var missing: List<String> = []
     var found: List<String> = []
@@ -757,6 +790,7 @@ fn main() {
     var lib_cmds: List<Command> = []
     var cmds: List<Command> = []
     var cmd_weights: List<u32> = []
+    var device_cmds: List<usize> = []
     // The runs on the iOS simulator, one at a time once the rest are done: a build cache lets them
     // all start at once, and with the simulator that busy, http_ios's connections sat idle past
     // their limit and closed.
@@ -905,6 +939,9 @@ fn main() {
                     var run = calx_cmd(calx.copy(), root.copy(), words).env("CALX", calx.copy()).input_text(input).timeout(limit(t) * 1000)
                     if limit_child_jobs and not t.name.ends_with("lto_jobs.calx") {
                         run = run.env("CALX_JOBS", if heavy { "2" } else { "1" })
+                    }
+                    if t.hardware != none and t.simulator == none {
+                        device_cmds.push(cmds.len())
                     }
                     if t.simulator != none {
                         job.sim = true
@@ -1133,6 +1170,9 @@ fn main() {
                     let cmd = Command.new(job.prog.copy()).args(pargs.copy()).dir(root.copy()).env("CALX", calx.copy())
                     let run = cmd.env("CALX_SCRIPT", if windows { script.replace("/", "\\") } else { script }).input_text(job.stdin_text.copy()).timeout(ms)
                     let ix = cmds.len()
+                    if tests[job.test].hardware != none {
+                        device_cmds.push(ix)
+                    }
                     if windows {
                         let temp = rtmp.replace("/", "\\")
                         cmds.push(run.env("TMP", temp.copy()).env("TEMP", temp))
@@ -1153,7 +1193,7 @@ fn main() {
 
     // Round two: every program, fused batch and fallback check in LPT order, then the simulator's
     // runs one at a time.
-    let outs = output_all_lpt(cmds, cmd_weights, at_once)!
+    let outs = output_all_lpt(cmds, cmd_weights, device_cmds, at_once)!
     let sim_outs = if sim_cmds.is_empty() { List<Output>() } else { output_all(sim_cmds, 1)! }
 
     // Inspect fused batches; any batch that failed to build/run or had a test mismatch falls back

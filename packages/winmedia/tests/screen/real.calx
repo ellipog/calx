@@ -1,0 +1,172 @@
+// Windows' own capture of a window this makes, shows for some seconds and closes again. It runs only
+// when it's asked for by name, by a test that CALX_HARDWARE has to allow:
+//
+//     calx run packages/winmedia/tests/screen/real.calx -- --wgc
+//     calx run packages/winmedia/tests/screen/real.calx -- --dup
+//
+// `--wgc` captures the window and nothing else. `--dup` captures a display, so the window covers all
+// of it first, and nothing else that's on it is seen. No picture is kept.
+module real
+
+import std.env.{args}
+import winmedia.{Open, WinError, open_now}
+import winmedia.capture.{Capture, Counts, End, Settings, Source}
+import winmedia.d3d11.{Device, Pixels}
+import winmedia.pattern.{cell, parts, pixel}
+import winmedia.screen.{Duplication, Graphics, Screen, screen_of, screens}
+
+extern "C" {
+    fn window_unscaled()
+    fn window_pump()
+    fn window_new(x: i32, y: i32, width: i32, height: i32) -> u64
+    fn window_draw(window: u64, rects: *const i32, n: usize)
+    fn window_size(window: u64, width: i32, height: i32)
+    fn window_hide_from_capture(window: u64, on: u32) -> u32
+    fn window_close(window: u64)
+}
+
+fn draw(window: u64, width: i32, height: i32, number: u32) {
+    var rects: List<i32> = []
+    var n: usize = 0
+    for p in parts(width, height, number) {
+        let c = pixel([p], p.at.left, p.at.top)
+        for side in [p.at.left, p.at.top, p.at.right, p.at.bottom, i32(c[0]) << 16 | i32(c[1]) << 8 | i32(c[2])] {
+            rects.push(side)
+        }
+        n += 1
+    }
+    unsafe { window_draw(window, rects.as_ptr(), n) }
+}
+
+// Whether a picture shows frame `number`, looking at the middle of each bar and of each cell. An HDR
+// display's light is worked out and back, so a level may be off by a little.
+fn shows(p: Pixels, number: u32) -> bool {
+    let width = i32.wrap(p.width)
+    let height = i32.wrap(p.height)
+    let want = parts(width, height, number)
+    var at: List<(i32, i32)> = []
+    for i in 0..16 {
+        at.push(cell(width, height, i))
+    }
+    for i in 0..8 {
+        at.push((width * (i * 2 + 1) / 16, height / 8))
+    }
+    for (x, y) in at {
+        let got = p.bgra(usize.wrap(x), usize.wrap(y))
+        let right = pixel(want, x, y)
+        for i in 0usize..3 {
+            if (i32(got[i]) - i32(right[i])).abs() > 4 {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+// What was said on the way to a picture.
+struct Heard {
+    resized: bool = false
+    protected: bool = false
+    end: End? = none
+}
+
+// Waits for a picture of frame `number`, or the end, for ten seconds.
+fn until<S: Source>(c: mut Capture<S>, number: u32, heard: mut Heard) -> bool ! WinError {
+    for _ in 0..200 {
+        unsafe { window_pump() }
+        match c.next(50) {
+            Picture(p) => {
+                let device = c.device() else {
+                    continue
+                }
+                if shows(try device.read_back(p.texture), number) {
+                    return true
+                }
+            },
+            Changed(change) => match change {
+                Resized(_, _) => heard.resized = true,
+                Protected(on) => heard.protected = on,
+                _ => println("changed: {change}"),
+            },
+            Ended(end) => {
+                heard.end = some(end)
+                return false
+            },
+            Quiet => {},
+            Full => {},
+        }
+    }
+    return false
+}
+
+fn check_counts(c: Counts) {
+    assert(c.pictures > 0 and c.taken == c.given_back, "{c}")
+}
+
+fn window_captured() ! WinError {
+    let window = unsafe { window_new(80, 80, 640, 360) }
+    assert(window != 0, "no window")
+    draw(window, 640, 360, 0x1234)
+    let on = try screen_of(window)
+    var heard = Heard()
+    var c = try Capture<Graphics>.start(try Graphics.window(window), try Device.on(on.adapter), Settings { cursor: false })
+    assert(try until(mut c, 0x1234, mut heard), "the first picture never came: {heard}")
+    draw(window, 640, 360, 0x4321)
+    assert(try until(mut c, 0x4321, mut heard), "the second picture never came: {heard}")
+    unsafe { window_size(window, 800, 450) }
+    draw(window, 800, 450, 0x5555)
+    assert(try until(mut c, 0x5555, mut heard), "no picture after it was resized: {heard}")
+    assert(heard.resized and c.size() == (800, 450), "{heard}, {c.size()}")
+    // A window that asks not to be captured is left out, and that's said.
+    assert(unsafe { window_hide_from_capture(window, 1) } != 0, "could not exclude the test window")
+    draw(window, 800, 450, 0x6666)
+    assert(not try until(mut c, 0x6666, mut heard), "it was captured all the same")
+    assert(heard.protected and heard.end == none, "missing protection notification: {heard}")
+    assert(unsafe { window_hide_from_capture(window, 0) } != 0, "could not restore the test window")
+    draw(window, 800, 450, 0x7777)
+    assert(try until(mut c, 0x7777, mut heard), "no picture once it could be captured again: {heard}")
+    assert(not heard.protected, "protection status did not clear: {heard}")
+    unsafe { window_close(window) }
+    assert(not try until(mut c, 0x7777, mut heard) and heard.end == some(End.Closed), "its end wasn't told: {heard}")
+    check_counts(c.counts())
+    _ = c.stop()
+}
+
+// The first display that's there, all of it covered.
+fn display_captured() ! WinError {
+    let all = try screens()
+    let s: Screen = all[0]
+    let width = i32.wrap(s.width)
+    let height = i32.wrap(s.height)
+    let window = unsafe { window_new(s.left, s.top, width, height) }
+    assert(window != 0, "no window")
+    draw(window, width, height, 0x1234)
+    var heard = Heard()
+    var c = try Capture<Duplication>.start(try Duplication.screen(s.output), try Device.on(s.adapter), Settings { cursor: false })
+    assert(try until(mut c, 0x1234, mut heard), "the first picture never came: {heard}")
+    assert(c.size() == (s.width / 2 * 2, s.height / 2 * 2))
+    draw(window, width, height, 0x4321)
+    assert(try until(mut c, 0x4321, mut heard), "the second picture never came: {heard}")
+    let counts = c.counts()
+    // Stopped before the window goes, and with it what covers the rest.
+    _ = c.stop()
+    unsafe { window_close(window) }
+    check_counts(counts)
+}
+
+fn main() {
+    let which = args()
+    if which == ["--wgc"] {
+        unsafe { window_unscaled() }
+        window_captured()!
+    } else if which == ["--dup"] {
+        unsafe { window_unscaled() }
+        display_captured()!
+    } else {
+        println("nothing was captured: say `--wgc` or `--dup`")
+        return
+    }
+    let open = unsafe { open_now() }
+    assert(open == Open { handles: 0, refs: 0, apartments: 0, devices: 0, stranded: 0 }, "still open: {open}")
+    println("captured")
+}
