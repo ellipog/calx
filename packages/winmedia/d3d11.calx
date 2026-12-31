@@ -224,7 +224,8 @@ impl Device {
         try check(unsafe { wm11_device_status(self.d) }, "using the GPU")
     }
 
-    /// Removes a `losable` device, as unplugging the GPU does. Fails with `UNSUPPORTED` for others.
+    /// Removes a `losable` device, as unplugging the GPU does. Fails with `UNSUPPORTED` for others. Let
+    /// what it was asked to draw finish first, as for `d3d12.Device.lose`.
     pub fn lose(self) ! WinError {
         try check(unsafe { wm11_device_lose(self.d) }, "removing the device")
     }

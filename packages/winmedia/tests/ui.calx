@@ -8,6 +8,9 @@ import tests.real.showing.{shows}
 import ui.{Desktop, DesktopLog, Held, KEY_TAKEN, NO_ICON, NoticeKind, Picture, Pretend}
 import winmedia.{ACCESS_DENIED, Event, INVALID_ARGUMENT, Open, WinError, WRONG_THREAD, open_now}
 
+@link("kernel32", os: "windows")
+extern "C" fn GetCurrentProcessId() -> u32
+
 @link("user32", os: "windows")
 extern "C" {
     fn FindWindowExA(parent: i64, after: usize, class: *const u8, title: *const u8) -> usize
@@ -62,8 +65,9 @@ fn a_window_lives_and_goes() ! WinError {
     assert_nothing_open()
     // The system's kind is hidden too, and can't be told made-up things.
     {
-        let d = try Desktop.new("winmedia test window")
-        let bytes = "winmedia test window\0".to_bytes()
+        let name = "winmedia test window {unsafe { GetCurrentProcessId() }}"
+        let d = try Desktop.new(name)
+        let bytes = "{name}\0".to_bytes()
         let window = unsafe { FindWindowExA(0, 0, null_ptr(), bytes.as_ptr()) }
         assert(window != 0, "it's a top-level window, which hears the taskbar and the end of the session")
         assert(unsafe { IsWindowVisible(window) } == 0)
@@ -258,6 +262,10 @@ fn a_taskbar_that_refuses_the_icon() ! WinError {
     assert_log(log, ["icon 1 added \"a\" 0x87 message 0x8001", "icon 1 speaks version 4, refused", "icon 1 deleted"])
     // It's asked ten times more, and only then is it lost.
     log.refuse(0, 1000, 50)
+    try d.pretend(try_again())
+    assert_happened(d, [])
+    // Another tip starts that over, and it's still told in the end.
+    assert(not (try d.show_icon(Picture.Program, "a")))
     for _ in 0..9 {
         try d.pretend(try_again())
     }
@@ -456,8 +464,10 @@ fn everything_is_taken_away_in_order() ! WinError {
 @test
 fn a_full_ring_says_so_and_keeps_the_end() ! WinError {
     let log = try DesktopLog.new()
-    let d = try Desktop.simulated("full window", log)
-    let bytes = "full window\0".to_bytes()
+    // Another process may run this test at the same moment.
+    let name = "full window {unsafe { GetCurrentProcessId() }}"
+    let d = try Desktop.simulated(name, log)
+    let bytes = "{name}\0".to_bytes()
     let window = unsafe { FindWindowExA(-3, 0, null_ptr(), bytes.as_ptr()) }
     assert(window != 0)
     // Sent, not posted: they reach the window with nobody taking anything out.

@@ -54,7 +54,8 @@ pub enum Happened {
     NoticeChosen
     /// The notice went away without that.
     NoticeGone
-    /// The taskbar started again and didn't take the icon back in 20 seconds, as this code says.
+    /// The taskbar started again and didn't take the icon back, however often it was asked, as this code
+    /// says.
     IconLost(u32)
     /// The program was asked to end, as an installer or `taskkill` does. It ends only if it wants to.
     Close
@@ -223,7 +224,7 @@ impl Desktop {
     }
 
     /// How many things that happened were lost, as over 64 of them waited to be taken out. `Close`
-    /// and `Ending` never are.
+    /// and `Ending` never are, but for one more of a kind that's waiting already.
     pub fn lost(self) -> i64 {
         return unsafe { wm_ui_lost(self.p) }
     }
@@ -232,7 +233,8 @@ impl Desktop {
     /// 127 UTF-16 units. If the taskbar starts again the icon is put back.
     ///
     /// Gives false when there's no taskbar yet, as while the user is signing in, or it's too busy. The
-    /// icon comes with it, or when it's asked again in the next 20 seconds, while the program waits.
+    /// icon comes with it, or when it's asked again, which `wait` does ten times, two seconds apart. A
+    /// taskbar that doesn't answer holds up each try, and this call, for some seconds.
     pub fn show_icon(self, picture: Picture, tip: String) -> bool ! WinError {
         let text = tip.to_bytes()
         var hr: i32 = 0

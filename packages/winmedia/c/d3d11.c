@@ -616,9 +616,15 @@ int32_t wm11_fence_handle(Fence11* f, uintptr_t* out) {
 
 uint64_t wm11_fence_done(Fence11* f) { return ID3D11Fence_GetCompletedValue(f->fence); }
 
+/* Whether the fence's device is still there, and the one that made it, which may be another's. */
+int32_t wm11_fence_status(Fence11* f) {
+    HRESULT hr = wm11_device_status(f->dev);
+    return SUCCEEDED(hr) && wm11_fence_done(f) == UINT64_MAX ? DXGI_ERROR_DEVICE_REMOVED : hr;
+}
+
 /* Has the GPU set the fence to `value` once it's done with everything before this. */
 int32_t wm11_signal(Fence11* f, uint64_t value) {
-    HRESULT hr = wm11_device_status(f->dev);
+    HRESULT hr = wm11_fence_status(f);
     if (FAILED(hr)) return hr;
     hr = ID3D11DeviceContext4_Signal(f->dev->ctx4, f->fence, value);
     /* The signal is queued with the rest, and would wait there for more. */
@@ -632,12 +638,6 @@ int32_t wm11_wait(Fence11* f, uint64_t value) {
     if (FAILED(hr)) return hr;
     hr = ID3D11DeviceContext4_Wait(f->dev->ctx4, f->fence, value);
     return FAILED(hr) ? hr : wm11_device_status(f->dev);
-}
-
-/* Whether the fence's device is still there, and the one that made it, which may be another's. */
-int32_t wm11_fence_status(Fence11* f) {
-    HRESULT hr = wm11_device_status(f->dev);
-    return SUCCEEDED(hr) && wm11_fence_done(f) == UINT64_MAX ? DXGI_ERROR_DEVICE_REMOVED : hr;
 }
 
 /* Sets the event once the fence is at `value`. */

@@ -240,10 +240,12 @@ static HRESULT add_icon(Ui* ui) {
  * it's asked again. */
 static HRESULT want_icon(Ui* ui, int tells) {
     HRESULT hr = add_icon(ui);
+    /* Another picture or tip while it's asked again doesn't make the loss go untold. */
+    ui->tells = FAILED(hr) && (tells || ui->tells);
     if (SUCCEEDED(hr)) return hr;
     ui->retries = UI_RETRIES;
-    ui->tells = tells;
-    SetTimer(ui->window, UI_RETRY, UI_RETRY_MS, NULL);
+    /* With a log it's only asked again by a message of the test's. */
+    if (!ui->log) SetTimer(ui->window, UI_RETRY, UI_RETRY_MS, NULL);
     return hr;
 }
 
@@ -253,13 +255,14 @@ static void ask_again(Ui* ui) {
     if (FAILED(hr) && --ui->retries > 0) return;
     KillTimer(ui->window, UI_RETRY);
     if (FAILED(hr) && ui->tells) note(ui, UI_ICON_LOST, hr, 0);
+    ui->tells = 0;
 }
 
 /* A taskbar that was too busy to say so may have it after all. */
 static HRESULT take_icon_away(Ui* ui) {
     HRESULT hr = S_OK;
     if (ui->wanted && !shell_notify(ui, NIM_DELETE, &ui->icon) && ui->there) hr = wm_last();
-    ui->wanted = ui->there = 0;
+    ui->wanted = ui->there = ui->tells = 0;
     return hr;
 }
 

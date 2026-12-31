@@ -301,7 +301,7 @@ int32_t wm12_fence_status(Fence12* x) {
 /* A fence that went back would end a wait for a value it hasn't been at yet, or never end one. */
 static HRESULT goes_up(Fence12* x, uint64_t value) {
     uint64_t done = ID3D12Fence_GetCompletedValue(x->f);
-    if (done == UINT64_MAX) return wm12_device_status(x->dev);
+    if (done == UINT64_MAX) return wm12_fence_status(x);
     return value <= x->last || value <= done || value == UINT64_MAX ? E_INVALIDARG : S_OK;
 }
 

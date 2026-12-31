@@ -709,6 +709,10 @@ fn lose_one() -> i32 ! WinError {
             assert(e.is_device_lost(), "{e}")
             said += 1
         }
+        if let err(e) = f.signal(5) {
+            assert(e.is_device_lost(), "{e}")
+            said += 1
+        }
     }
     if let err(e) = d.alive() {
         assert(e.is_device_lost(), "{e}")
@@ -741,7 +745,7 @@ fn lose_one() -> i32 ! WinError {
 fn a_lost_device_says_so_and_is_remade() ! WinError {
     for _ in 0..2 {
         // Every call that uses the GPU says why, and none crashes or gives old pixels.
-        assert((try lose_one()) == 8)
+        assert((try lose_one()) == 10)
         assert_nothing_open()
     }
     {
