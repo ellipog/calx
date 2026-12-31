@@ -134,6 +134,8 @@ fn main() {
 }
 ```
 
+Copying a struct also shares a sender inside another field, including a `Sender<T>?` that holds a sender. A [plugin call](plugin.md#what-it-refuses) can only share senders for queues made in its own heap.
+
 `wait_for` is for a service that keeps something only while it's busy, such as a table it works from or a cache, and lets go of it after a while with nothing to do. After a `none`, `wait` tells the two kinds apart: it gives `none` at once if every `Sender` is gone, and waits for the next message if not.
 
 ```calx
