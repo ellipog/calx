@@ -458,6 +458,50 @@ fn unsaved_attribute(dir: String) {
     println("{out.text().trim()}{out.error_text()}")
 }
 
+// What a function says it doesn't do, broken a call away in another file, and mended.
+const MIXER: str = #"
+    pub fn gather(xs: mut List<f32>, x: f32) {
+        xs.push(x)
+    }
+"#
+
+const VOICE: str = #"
+    import mixer.{gather}
+    import std.time.{Timestamp}
+
+    @no_alloc
+    pub fn mix(xs: mut List<f32>) {
+        gather(mut xs, 0.5)
+    }
+
+    @deterministic
+    pub fn stamp() -> i64 {
+        return unsafe { Timestamp.now() }.unix_ms
+    }
+"#
+
+fn promises(dir: String) {
+    write_text("{dir}/mixer.calx", MIXER)!
+    var s = Session.new(dir)
+    let clock = VOICE.replace("@deterministic", "@effects(\"clock\")")
+    for (file, text) in [("voice.calx", String(VOICE)), ("clock.calx", clock.copy()), ("kept.calx", clock.replace("@no_alloc", "@no_blocking"))] {
+        s.open(file, text)
+        s.ask("hover", file, text, "pub fn mi")
+    }
+    for m in s.run()[1..] {
+        if text_at(m, "/method") != "textDocument/publishDiagnostics" {
+            continue
+        }
+        println("{file_of(text_at(m, "/params/uri"))}:")
+        for d in elements(get(m, "/params/diagnostics")) {
+            println("  {span(get(d, "/range"))} {text_at(d, "/message")}")
+            for r in elements(get(d, "/relatedInformation")) {
+                println("    {file_of(text_at(r, "/location/uri"))} {span(get(r, "/location/range"))} {text_at(r, "/message")}")
+            }
+        }
+    }
+}
+
 fn main() {
     let dir = temp_dir()!
     write_text("{dir}/shapes.calx", SHAPES)!
@@ -538,5 +582,21 @@ fn main() {
     // out: --
     // out: ```calx / pub fn greet(self) -> i32 / ```
     // out: 2
+    println("--")
+    promises(dir)
+    // out: --
+    // out: voice.calx:
+    // out:   10:12-10:17 `stamp` is `@deterministic`, but it can read the clock or wait
+    // out:     voice.calx 11:25-11:40 `stamp` uses `std.time.Timestamp.now` here
+    // out: clock.calx:
+    // out:   1:12-1:26 mixer.calx:2:9: this can allocate memory, and `mix` is `@no_alloc`
+    // out:     mixer.calx 2:9-2:19 this can allocate memory, and `mix` is `@no_alloc`
+    // out:     clock.calx 6:9-6:28 `mix` calls `gather` here
+    // out:     mixer.calx 2:9-2:19 instead, make room for it before, or write into a buffer that's passed in
+    // out: kept.calx:
+    // out:   1:12-1:26 mixer.calx:2:9: this can allocate memory, which can wait for the allocator's lock, and `mix` is `@no_blocking`
+    // out:     mixer.calx 2:9-2:19 this can allocate memory, which can wait for the allocator's lock, and `mix` is `@no_blocking`
+    // out:     kept.calx 6:9-6:28 `mix` calls `gather` here
+    // out:     mixer.calx 2:9-2:19 instead, make room for it before, or write into a buffer that's passed in
     remove_dir_all(dir)!
 }

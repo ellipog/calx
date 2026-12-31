@@ -1,0 +1,277 @@
+// CLX-922: std.zstd, std.xz, std.bz2 and std.image.jpeg on wasm32 make the same bytes as natively and read them back:
+// whole, a piece at a time, with a dictionary, and broken ones, which fail with the same words.
+// mode: once
+// needs: wasm-ld
+// needs: node
+// file: main.calx
+import std.env.{script, variable}
+import std.path.{parent_dir}
+import std.process.{Command}
+import work.{CASES, case_name, outcome}
+
+fn run(exe: String, args: List<String>, dir: String) -> String {
+    match Command.new(exe).args(args).dir(dir).output() {
+        ok(o) => {
+            let text = "{o.text()}{o.error_text()}".trim_end()
+            return if o.status.success() { text } else { "{text} [{o.status}]" }
+        },
+        err(e) => return "can't run {exe}: {e}",
+    }
+}
+
+fn main() {
+    let calx = variable("CALX") ?? String("calx")
+    let dir = parent_dir(script()!)!
+    var native: List<String> = []
+    for i in 0..CASES {
+        native.push("{outcome(i)}")
+    }
+    for mode in ["debug", "release"] {
+        var words: List<String> = ["build", "--target", "wasm32"]
+        if mode == "release" {
+            words.push("--release")
+        }
+        let out = "out/{mode}/packing.wasm"
+        words.push("module.calx")
+        words.push("-o")
+        words.push(out.copy())
+        let built = run(calx.copy(), words, dir.copy())
+        if not built.is_empty() {
+            println("build {mode} failed: {built}")
+            continue
+        }
+        let said = run(String("node"), [String("runner.js"), out, "{CASES}"], dir.copy())
+        let there = said.lines()
+        var same = 0
+        for i in 0..CASES {
+            let at = usize.wrap(i)
+            let got = if at < there.len() { there[at].copy() } else { String("nothing") }
+            if got == native[at] {
+                same += 1
+            } else {
+                println("{mode}, {case_name(i)}: {got} on wasm32, {native[at]} natively")
+            }
+        }
+        println("{mode}: {same} of {CASES} the same")
+    }
+    // A case that didn't pack and read back right gives 0.
+    println("natively right: {native.all(|n| n != "0")}")
+    // out: debug: 22 of 22 the same
+    // out: release: 22 of 22 the same
+    // out: natively right: true
+}
+
+// file: module.calx
+import work.{outcome}
+
+/// The outcome of a case in two halves, as JavaScript has no whole number that long without BigInt.
+@export_c
+fn half(case: i32, high: i32) -> u32 {
+    let all = outcome(case)
+    return u32.wrap(if high != 0 { all >> 32 } else { all })
+}
+
+// file: work.calx
+import std.bz2
+import std.image.jpeg
+import std.io.{ByteReader}
+import std.xz
+import std.zstd
+
+pub const CASES: i32 = 22
+
+const NAMES: [str; 22] = [
+    "zstd at level -5", "zstd at level 1", "zstd at level 3", "zstd at level 9", "zstd at level 19", "zstd with a checksum",
+    "zstd of nothing", "zstd of 3 MiB in jobs", "a zstd stream in pieces", "a zstd Writer and Reader", "a trained dictionary", "a raw dictionary",
+    "a zstd frame cut short", "a zstd frame with a bit flipped", "zstd past the limit", "a zstd frame without its dictionary",
+    "xz", "xz in pieces", "a broken xz", "bz2", "a broken bz2", "a JPEG",
+]
+
+pub fn case_name(i: i32) -> str {
+    return NAMES[usize.wrap(i)]
+}
+
+/// Lines of words that come again, with numbers that don't, the same on every platform.
+fn text(size: usize) -> List<u8> {
+    let words = ["stone", "wool", "the", "lantern", "of", "copper", "grate", "beside", "a", "river", "under", "moss"]
+    var out: List<u8> = []
+    var state: u32 = 2463534242
+    while out.len() < size {
+        state ^= state << 13
+        state ^= state >> 17
+        state ^= state << 5
+        out.extend(words[usize(state % 12)].to_bytes())
+        if state % 7 == 0 {
+            out.extend(" {state}\n".to_bytes())
+        } else {
+            out.push(b' ')
+        }
+    }
+    out.truncate(size)
+    return out
+}
+
+// What was packed, as a number that two platforms can compare, or 0 if it isn't what it was once it's unpacked.
+fn packed(was: List<u8>, made: List<u8>, back: List<u8>) -> u64 {
+    return if back == was { zstd.xxh64(made, u64(made.len())) } else { 0 }
+}
+
+fn words_of(said: String) -> u64 {
+    return zstd.xxh64(said.to_bytes(), 1)
+}
+
+fn whole(size: usize, level: i32, checksum: bool) -> u64 {
+    let was = text(size)
+    let made = zstd.compress(was, level: level, checksum: checksum)
+    let ok(back) = zstd.decompress(made) else return 0
+    return packed(was, made, back)
+}
+
+fn in_pieces() -> u64 {
+    let was = text(400000)
+    var c = zstd.Compressor.new(level: 5)
+    var made: List<u8> = []
+    var at: usize = 0
+    var step: usize = 1
+    while at < was.len() {
+        let to = (at + step).min(was.len())
+        made.extend(c.add(was[at..to].copy()))
+        at = to
+        step = step * 3 % 40009 + 1
+    }
+    made.extend(c.finish())
+    var d = zstd.Decompressor.new()
+    var back: List<u8> = []
+    at = 0
+    while at < made.len() {
+        let to = (at + 777).min(made.len())
+        let ok(some_of_it) = d.add(made[at..to].copy()) else return 0
+        back.extend(some_of_it)
+        at = to
+    }
+    let ok(rest) = d.finish() else return 0
+    back.extend(rest)
+    return packed(was, made, back)
+}
+
+fn samples() -> List<List<u8>> {
+    let all = text(200000)
+    var out: List<List<u8>> = []
+    for i in 0usize..200 {
+        out.push(all[i * 1000..(i + 1) * 1000].copy())
+    }
+    return out
+}
+
+fn with_dictionary(trained: bool) -> u64 {
+    let made_of = if trained { zstd.train_dict(samples(), 8192)! } else { zstd.Dictionary.raw(text(5000))! }
+    let was = text(3000)
+    let made = made_of.compress(was, level: 6)
+    let ok(back) = made_of.decompress(made) else return 0
+    return packed(was, made, back) ^ u64(made_of.id())
+}
+
+fn failing(made: List<u8>) -> u64 {
+    return if let err(e) = zstd.decompress(made) { words_of("{e}") } else { 0 }
+}
+
+fn flipped(bytes: List<u8>, at: usize) -> List<u8> {
+    var out = bytes.copy()
+    out[at] = out[at] ^ 0x10
+    return out
+}
+
+fn a_picture() -> u64 {
+    var pixels: List<u8> = []
+    for y in 0..61 {
+        for x in 0..83 {
+            pixels.push(u8.wrap(x * 3))
+            pixels.push(u8.wrap(y * 4))
+            pixels.push(u8.wrap((x * y) >> 3))
+        }
+    }
+    let made = jpeg.encode(83, 61, 3, pixels, quality: 82)
+    let ok(back) = jpeg.decode(made) else return 0
+    return zstd.xxh64(made, zstd.xxh64(back.pixels))
+}
+
+/// A number for what a case came to, or 0 if it went wrong.
+pub fn outcome(i: i32) -> u64 {
+    let small = text(70000)
+    return match i {
+        0 => whole(300000, -5, false),
+        1 => whole(300000, 1, false),
+        2 => whole(300000, 3, false),
+        3 => whole(300000, 9, false),
+        4 => whole(150000, 19, false),
+        5 => whole(300000, 3, true),
+        6 => whole(0, 3, true),
+        7 => whole(3 << 20, 1, false), // longer than four windows, so it's cut into jobs
+        8 => in_pieces(),
+        9 => written_and_read(),
+        10 => with_dictionary(true),
+        11 => with_dictionary(false),
+        12 => {
+            var made = zstd.compress(small)
+            made.truncate(made.len() - 9)
+            failing(made)
+        },
+        13 => failing(flipped(zstd.compress(small, checksum: true), 300)),
+        14 => if let err(e) = zstd.decompress(zstd.compress(small), limit: 1000) { words_of("{e}") } else { 0 },
+        15 => {
+            let ok(d) = zstd.train_dict(samples(), 8192) else return 0
+            failing(d.compress(small))
+        },
+        16 => {
+            let made = xz.compress(small)
+            let ok(back) = xz.decompress(made) else return 0
+            packed(small, made, back)
+        },
+        17 => {
+            var c = xz.Compressor.new(preset: 2)
+            var made = c.add(small[..30000].copy())
+            made.extend(c.add(small[30000..].copy()))
+            made.extend(c.finish())
+            let ok(back) = xz.decompress(made) else return 0
+            packed(small, made, back)
+        },
+        18 => if let err(e) = xz.decompress(flipped(xz.compress(small), 400)) { words_of("{e}") } else { 0 },
+        19 => {
+            let made = bz2.compress(small)
+            let ok(back) = bz2.decompress(made) else return 0
+            packed(small, made, back)
+        },
+        20 => if let err(e) = bz2.decompress(flipped(bz2.compress(small), 400)) { words_of("{e}") } else { 0 },
+        _ => a_picture(),
+    }
+}
+
+fn written_and_read() -> u64 {
+    let was = text(250000)
+    var w = zstd.Writer.new(List<u8>(), 4, false)
+    var at: usize = 0
+    while at < was.len() {
+        let to = (at + 30011).min(was.len())
+        if let err(_) = w.write(was[at..to]) {
+            return 0
+        }
+        at = to
+    }
+    let ok(made) = w.finish() else return 0
+    var r = zstd.Reader.new(ByteReader.new(made.copy()))
+    var back: List<u8> = []
+    while r.read(mut back, 10007)! > 0 {}
+    return packed(was, made, back)
+}
+
+// file: runner.js
+const fs = require("node:fs");
+const module_ = new WebAssembly.Module(fs.readFileSync(process.argv[2]));
+const imports = {};
+for (const {module, name} of WebAssembly.Module.imports(module_)) {
+    (imports[module] ??= {})[name] = () => { throw new Error(name); };
+}
+const e = new WebAssembly.Instance(module_, imports).exports;
+for (let i = 0; i < Number(process.argv[3]); i++) {
+    console.log(String((BigInt(e.half(i, 1) >>> 0) << 32n) | BigInt(e.half(i, 0) >>> 0)));
+}

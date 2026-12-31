@@ -13,7 +13,9 @@
  * Nothing is written past where the text ends, so blocks decode side by side in one buffer. */
 #include "calx_rt.h"
 
+#ifndef __wasm__
 #include <string.h>
+#endif
 
 /* --- the decoder's state --------------------------------------------------------------------- */
 

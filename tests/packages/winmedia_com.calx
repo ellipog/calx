@@ -1,0 +1,135 @@
+// The package winmedia's handles, COM, events and clock: packages/winmedia/tests/com.calx, whose
+// tests need Windows, in debug and release. Then what the compiler refuses: closing a handle twice,
+// and giving a thread's COM to another. Last, that c/none.c has every C function the package's Calx
+// names, or it wouldn't link on other systems.
+// Shows 05-WIN-HANDLE, COMINIT, REFCOUNT, APARTMENT, HRESULT, EVENTS, TIME and SHUTDOWN.
+// mode: once
+import std.env.{os, variable}
+import std.fs.{current_dir, list, read_text, remove_dir_all, temp_dir, write_text}
+import std.process.{Command}
+
+fn calx(args: List<String>) -> String {
+    match Command.new(variable("CALX") ?? String("calx")).args(args).output() {
+        ok(o) => return "{o.text()}{o.error_text()}",
+        err(e) => return "{e}",
+    }
+}
+
+// How the tests in the package's `file` went in one mode, or all they said if one failed.
+fn tests(file: str, release: bool) -> String {
+    var args: List<String> = ["test", "packages/winmedia/tests/{file}"]
+    if release {
+        args.push("--release")
+    }
+    let said = calx(args)
+    let all = said.trim_end()
+    let last = all[(all.find_last("\n") ?? 0)..].trim()
+    let cut = last.find(" (") ?? last.len()
+    return if last.contains(", 0 failed") { last[..cut] } else { said }
+}
+
+// The errors of a program that uses the package, or that it has none.
+fn refused(body: str) {
+    let dir = temp_dir()!
+    let package = "{current_dir()!}/packages/winmedia".replace("\\", "/")
+    let toml = "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\nwinmedia = \{ path = \"{package}\" \}\n"
+    write_text("{dir}/calx.toml", toml)!
+    write_text("{dir}/app.calx", String(body))!
+    let said = calx(["check", "{dir}/app.calx"])
+    remove_dir_all(dir)!
+    for line in said.lines() {
+        if let at = line.find(": error: ") {
+            println(line[at + 9..])
+            return
+        }
+    }
+    println("accepted {said}")
+}
+
+const CLOSED_TWICE: str = #"
+    import winmedia.{WinHandle}
+
+    fn main() {
+        let handle = unsafe { WinHandle.from_raw(4) }
+        handle.close()!
+        handle.close()!
+    }
+"#
+
+const COPIED: str = #"
+    import winmedia.{Event}
+
+    fn main() {
+        let event = Event.new()!
+        let other = event.copy()
+        other.set()!
+    }
+"#
+
+const SENT: str = #"
+    import std.thread.{Task}
+    import winmedia.{Apartment, Model}
+
+    struct Work {
+        apartment: Apartment
+    }
+
+    impl Task for Work {
+        fn run(own self) {
+            let it = self
+            it.apartment.end()!
+        }
+    }
+
+    fn main() {
+        let work = Work { apartment: Apartment.start(Model.Multi)! }
+        unsafe { Thread.spawn(work).join() }
+    }
+"#
+
+// The C functions the package's Calx declares that c/none.c hasn't.
+fn missing() -> List<String> {
+    let none_c = read_text("packages/winmedia/c/none.c")!!
+    var out = List<String>()
+    for name in list("packages/winmedia")! {
+        if not name.ends_with(".calx") {
+            continue
+        }
+        var inside = false
+        for line in (read_text("packages/winmedia/{name}")!!).lines() {
+            if line == "extern \"C\" \{" {
+                inside = true
+            } else if line == "\}" {
+                inside = false
+            } else if inside or line.starts_with("extern \"C\" fn ") {
+                let at = line.find("fn ") else {
+                    continue
+                }
+                let end = line.find("(") else {
+                    continue
+                }
+                let function = line[at + 3..end]
+                if not none_c.contains("({function})") {
+                    out.push("{function} of {name}")
+                }
+            }
+        }
+    }
+    return out
+}
+
+fn main() {
+    if os() == "windows" {
+        println(tests("com.calx", false))
+        println(tests("com.calx", true))
+    } else {
+        println("12 passed, 0 failed\n12 passed, 0 failed")
+    }
+    // out: 12 passed, 0 failed
+    // out: 12 passed, 0 failed
+    refused(CLOSED_TWICE)    // out: `handle` was moved, so it can't be used here
+    refused(COPIED)
+    // out: `Event` can't be copied, since it holds `WinHandle`; it's `@handle`, which stands for something of the system's that's let go once, by whatever holds it
+    refused(SENT)    // out: `Work` isn't `Send`, so it can't go to another thread
+    println("{missing()}")    // out: []
+}

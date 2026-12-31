@@ -1,0 +1,125 @@
+/// Pictures in the computer's own memory, and made-up ones to test with.
+///
+/// Rows follow each other with nothing between them. `Bgra8` has 4 bytes for each pixel. `Nv12` has a
+/// byte of brightness for each, then a pair for the colour of every 2 by 2 pixels, and `P010` is the
+/// same with 2 bytes for each of those, little endian, the 10 bits at the top.
+import encoder.{Format}
+
+pub struct Picture {
+    pub width: u32
+    pub height: u32
+    pub format: Format
+    pub data: List<u8>
+}
+
+/// How many bytes a picture has. The width and height of `Nv12` and `P010` are even.
+pub fn size_of_picture(width: u32, height: u32, format: Format) -> usize {
+    let pixels = usize(width) * usize(height)
+    return match format {
+        Bgra8 => pixels * 4,
+        Nv12 => pixels + pixels / 2,
+        P010 => pixels * 3,
+    }
+}
+
+impl Picture {
+    pub fn is_valid(self) -> bool {
+        let even = self.width % 2 == 0 and self.height % 2 == 0
+        return self.width > 0 and self.height > 0 and (even or self.format == Format.Bgra8) and
+            self.data.len() == size_of_picture(self.width, self.height, self.format)
+    }
+
+    /// A number to know its content by.
+    pub fn mark(self) -> u32 {
+        return mark(self.data)
+    }
+}
+
+/// A number to know bytes by: FNV-1a's, of 32 bits. It finds damage, not somebody's changes.
+pub fn mark(bytes: List<u8>) -> u32 {
+    return mark_more(2166136261, bytes)
+}
+
+/// Goes on with `mark` where `so_far` left off.
+pub fn mark_more(so_far: u32, bytes: List<u8>) -> u32 {
+    var h = so_far
+    for b in bytes {
+        h = (h ^ u32(b)).wrapping_mul(16777619)
+    }
+    return h
+}
+
+/// Frame `n` of a made-up scene, always the same for the same numbers: a slope that moves, a square
+/// that goes across it, and `n` itself as 32 blocks along the top, so that no two frames are alike.
+pub fn scene(n: u64, width: u32, height: u32) -> Picture {
+    let (w, h) = (usize(width), usize(height))
+    var data = List<u8>()
+    data.reserve(w * h * 4)
+    let side = (h / 4).max(1)
+    let left = usize.wrap(n * 3) % w
+    let block = (w / 32).max(1)
+    for y in 0..h {
+        for x in 0..w {
+            let inside = (x + w - left) % w < side and y >= h / 2 and y < h / 2 + side
+            let is_bit = y < (h / 16).max(1) and x / block < 32
+            let bit = (n >> (x / block % 32)) & 1 == 1
+            var v = (x / 4 + y / 4 + usize.wrap(n / 8)) % 200
+            if is_bit {
+                v = if bit { 255 } else { 0 }
+            } else if inside {
+                v = 250
+            }
+            data.push(u8.wrap(v))
+            data.push(u8.wrap(v / 2))
+            data.push(if inside { 200 } else { 20 })
+            data.push(255)
+        }
+    }
+    return Picture { width: width, height: height, format: Format.Bgra8, data: data }
+}
+
+/// The picture in another format, with whole numbers alone, so it's the same everywhere. Brightness is
+/// BT.709's in the limited range, and colour is the average of 2 by 2 pixels. `none` for what isn't
+/// converted here, which is all but `Bgra8` to the others.
+pub fn converted(from: Picture, to: Format) -> Picture? {
+    if from.format == to {
+        return some(from.copy())
+    }
+    if not from.is_valid() or from.format != Format.Bgra8 or from.width % 2 != 0 or from.height % 2 != 0 {
+        return none
+    }
+    let (w, h) = (usize(from.width), usize(from.height))
+    var data = List<u8>()
+    data.reserve(size_of_picture(from.width, from.height, to))
+    for i in 0..w * h {
+        let (b, g, r) = (i32(from.data[i * 4]), i32(from.data[i * 4 + 1]), i32(from.data[i * 4 + 2]))
+        // Of 65536: 0.2126, 0.7152 and 0.0722 of 219/255.
+        sample(mut data, 16 * 256 + (11966 * r + 40254 * g + 4064 * b + 128) / 256, to)
+    }
+    for y in 0..h / 2 {
+        for x in 0..w / 2 {
+            var (b, g, r) = (0i32, 0i32, 0i32)
+            for (dx, dy) in [(0usize, 0usize), (1, 0), (0, 1), (1, 1)] {
+                let i = ((y * 2 + dy) * w + x * 2 + dx) * 4
+                b += i32(from.data[i])
+                g += i32(from.data[i + 1])
+                r += i32(from.data[i + 2])
+            }
+            sample(mut data, 128 * 256 + (28784 * b - 22189 * g - 6595 * r) / 4 / 256, to)
+            sample(mut data, 128 * 256 + (28784 * r - 26145 * g - 2639 * b) / 4 / 256, to)
+        }
+    }
+    return some(Picture { width: from.width, height: from.height, format: to, data: data })
+}
+
+/// Adds a sample, which is given in 256ths of the 8-bit range.
+fn sample(data: mut List<u8>, value: i32, to: Format) {
+    let v = value.max(0).min(65535)
+    if to == Format.P010 {
+        let ten = v & 0xffc0
+        data.push(u8.wrap(ten))
+        data.push(u8.wrap(ten >> 8))
+    } else {
+        data.push(u8.wrap(v >> 8))
+    }
+}

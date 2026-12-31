@@ -47,6 +47,25 @@ Their memory is made once, by `new`, and nothing after that allocates. So they'r
 | `len()`, `is_empty()`, `is_full()`, `capacity()`, `clear()` | On both |
 | `a == b`, `"{a}"`, `a.copy()` | By their items, in order, whatever each has room for. A copy has room for as many |
 
+A function under [`@no_alloc` or `@realtime`](../reference/contracts.md) can add to them, which it can't to a list or a deque, since those grow when they're full:
+
+```calx
+import std.bounded.{BoundedDeque}
+
+@realtime
+fn note_level(recent: mut BoundedDeque<f32>, level: f32) {
+    _ = recent.push_over(level)
+}
+
+fn main() {
+    var recent = BoundedDeque<f32>.new(2)
+    note_level(mut recent, 0.25)
+    note_level(mut recent, 0.5)
+    note_level(mut recent, 0.75)
+    println("{recent}")    // out: [0.5, 0.75]
+}
+```
+
 `T` can be any type. An item that comes back is whole, so nothing is lost unless the caller drops it, as `_ = xs.push(x)` does. Freeing an item that owns memory frees that memory, so code that must not allocate or free holds types that own none.
 
 Each item has a slot, which also says whether there's one in it. For a small type that takes some memory: an `i32` has 8 bytes here and 4 in a list.

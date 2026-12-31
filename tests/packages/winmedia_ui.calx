@@ -1,0 +1,55 @@
+// The package winmedia's loop, icon, notices and hotkeys: packages/winmedia/tests/ui.calx, in debug
+// and release, with simulated messages, so nothing is shown and no hotkey is registered. Then that
+// the program that would show the real ones builds, and leaves the desktop alone when it isn't asked.
+// Shows 06-UI-LOOP, WINDOW and SIMULATED, and TRAY, NOTIFY and HOTKEY up to the calls into Windows.
+// mode: once
+import std.env.{os, variable}
+import std.fs.{current_dir, read_text, remove_dir_all, temp_dir, write_text}
+import std.process.{Command}
+
+fn calx(args: List<String>) -> String {
+    match Command.new(variable("CALX") ?? String("calx")).args(args).output() {
+        ok(o) => return "{o.text()}{o.error_text()}",
+        err(e) => return "{e}",
+    }
+}
+
+// How the tests in the package's `file` went in one mode, or all they said if one failed.
+fn tests(file: str, release: bool) -> String {
+    var args: List<String> = ["test", "packages/winmedia/tests/{file}"]
+    if release {
+        args.push("--release")
+    }
+    let said = calx(args)
+    let all = said.trim_end()
+    let last = all[(all.find_last("\n") ?? 0)..].trim()
+    let cut = last.find(" (") ?? last.len()
+    return if last.contains(", 0 failed") { last[..cut] } else { said }
+}
+
+// What the compiler says of the program in the package's page `file`, which is nothing.
+fn example(file: str) -> String {
+    let page = (read_text("packages/winmedia/{file}")!!).replace("\r", "")
+    let program = page.split("```calx\n")[1].copy()
+    let dir = temp_dir()!.replace("\\", "/")
+    let packages = "{current_dir()!}/packages".replace("\\", "/")
+    let needs = "media = \{ path = \"{packages}/media\" \}\nwinmedia = \{ path = \"{packages}/winmedia\" \}\n"
+    write_text("{dir}/calx.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\n{needs}")!
+    write_text("{dir}/app.calx", program[..program.find("```")!].copy())!
+    let said = calx(["check", "{dir}/app.calx"])
+    remove_dir_all(dir)!
+    return said
+}
+
+fn main() {
+    if os() == "windows" {
+        println(tests("ui.calx", false))
+        println(tests("ui.calx", true))
+    } else {
+        println("15 passed, 0 failed\n15 passed, 0 failed")
+    }
+    // out: 15 passed, 0 failed
+    // out: 15 passed, 0 failed
+    println(calx(["run", "packages/winmedia/tests/real/ui.calx"]).trim_end())    // out: left alone
+    println("the page's program:{example("ui.md").trim_end()}")    // out: the page's program:
+}

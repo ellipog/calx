@@ -88,6 +88,7 @@ Most take `at`, where the stretch starts in the list that's written, `from`, whe
 
 ## Notes
 
+- **[`calx analyze`](../reference/command.md#finding-what-costs-time)** says which of a program's own loops didn't become vector code, and why.
 - **They check once.** A stretch that isn't all in its list panics before anything is changed, and the panic is at the call's line.
 - **They don't allocate**, but for `overlap_ids`, which makes room in `out` for every box the first time. A list that's used again takes nothing more.
 - **Two lists never overlap**, since a `mut` view is the only way to what it's of. For two stretches of one list there's `mix_within_i16`.

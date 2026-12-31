@@ -1,0 +1,141 @@
+// `calx test --affected` with code that an attribute writes, a module that has another name, a function
+// that's gone with its test, and something else set for the compiler. What a program says of its own build
+// changes with no change to its code, and logging doesn't matter to a test.
+// mode: once
+import std.env.{variable}
+import std.fs.{remove_dir_all, temp_dir, write_text}
+import std.process.{Command}
+
+fn calx(dir: String, args: List<str>, jobs: String? = none) {
+    var cmd = Command.new(variable("CALX") ?? String("calx")).dir(dir.copy()).env("CALX_CACHE", "{dir}/cache").arg("test").arg("t.calx").arg("--affected")
+    if let n = jobs {
+        cmd = cmd.env("CALX_JOBS", n.copy())
+    }
+    for a in args {
+        cmd = cmd.arg(a)
+    }
+    println("$ calx test t.calx --affected{args.map(|a| " {a}").join("")}")
+    let o = cmd.output()!
+    for line in "{o.error_text()}{o.text()}".lines() {
+        // How long it took.
+        println(if line.contains("passed, ") { line[0..line.find(" (") ?? line.len()] } else { line[0..line.len()] })
+    }
+}
+
+const LIB: str = #"
+module lib
+pub fn one(a: i32) -> i32 { return a + 10 }
+pub fn two(a: i32) -> i32 { return a * 2 }
+"#
+
+const TESTS: str = #"
+import lib.{one, two}
+@test
+fn adds() { assert(one(1) == 11) }
+@test
+fn doubles() { assert(two(2) == 4) }
+"#
+
+const MADE: str = #"
+module made
+import std.meta.{Generated, StructDecl}
+@attribute
+pub fn total(decl: StructDecl) -> Generated {
+    var g = Generated.new()
+    g.add("impl {decl.name} \{ fn total(self) -> i32 \{ return {decl.fields.map(|f| "self.{f.name}").join(" + ")} \} \}")
+    return g
+}
+"#
+
+const LATER: str = #"
+import made.{total}
+import other.{one}
+@total
+struct P { a: i32, b: i32 }
+@test
+fn adds() { assert(one(1) == 11) }
+@test
+fn made() { assert(P { a: 1, b: 2 }.total() == 3) }
+"#
+
+const BUILT: str = #"
+import std.build.{build_id}
+import std.build_info.{build_info}
+import std.log
+import std.log.{info}
+
+@test
+fn built() { assert(build_info().built_ms > 0) }
+@test
+fn named() { assert(build_id() == build_id()) }
+@test
+fn logs() { info("logging is nobody's answer") }
+@test
+fn logs_where() { assert(match log.config() { ok => true, err(_) => false }) }
+"#
+
+fn main() {
+    let dir = temp_dir()!
+    write_text("{dir}/lib.calx", LIB)!
+    write_text("{dir}/t.calx", TESTS)!
+    calx(dir, [])
+    // out: $ calx test t.calx --affected
+    // out: ok    adds
+    // out: ok    doubles
+    // out: 2 passed, 0 failed
+    write_text("{dir}/made.calx", MADE)!
+    write_text("{dir}/other.calx", LIB.replace("module lib", "module other").replace("pub fn two(a: i32) -> i32 \{ return a * 2 \}\n", ""))!
+    write_text("{dir}/t.calx", LATER)!
+    calx(dir, ["--explain"])
+    // out: $ calx test t.calx --affected --explain
+    // out: run   adds: `adds` changed, and 1 more
+    // out: run   made: it hasn't run before
+    // out: ok    adds
+    // out: ok    made
+    // out: 2 passed, 0 failed
+    calx(dir, ["--explain"])
+    // out: $ calx test t.calx --affected --explain
+    // out: skip  adds: it passed with all it uses as it is now
+    // out: skip  made: it passed with all it uses as it is now
+    // out: 0 passed, 0 failed, 2 unchanged
+    write_text("{dir}/made.calx", MADE.replace("\" + \"", "\" + 0 + \""))!
+    calx(dir, ["--explain"])
+    // out: $ calx test t.calx --affected --explain
+    // out: skip  adds: it passed with all it uses as it is now
+    // out: run   made: `P.total` changed
+    // out: ok    made
+    // out: 1 passed, 0 failed, 1 unchanged
+    calx(dir, ["--explain"], some("7"))
+    // out: $ calx test t.calx --affected --explain
+    // out: run   adds: the compiler, the runtime or how the tests run has changed
+    // out: run   made: the compiler, the runtime or how the tests run has changed
+    // out: ok    adds
+    // out: ok    made
+    // out: 2 passed, 0 failed
+    write_text("{dir}/t.calx", TESTS)!
+    calx(dir, ["--explain"])
+    // out: $ calx test t.calx --affected --explain
+    // out: skip  adds: it passed with all it uses as it is now
+    // out: run   doubles: it hasn't run before
+    // out: ok    doubles
+    // out: 1 passed, 0 failed, 1 unchanged
+    write_text("{dir}/t.calx", BUILT)!
+    calx(dir, [])
+    // out: $ calx test t.calx --affected
+    // out: ok    built
+    // out: ok    named
+    // out: ok    logs
+    // out: ok    logs_where
+    // out: 4 passed, 0 failed
+    calx(dir, ["--explain"])
+    // out: $ calx test t.calx --affected --explain
+    // out: run   built: it always runs, as it can read the environment (`std.build_info.build_info`)
+    // out: run   named: it always runs, as it can read the environment (`std.build.build_id`)
+    // out: skip  logs: it passed with all it uses as it is now
+    // out: run   logs_where: it always runs, as it can use files (`std.log.config`)
+    // out: ok    built
+    // out: ok    named
+    // out: ok    logs_where
+    // out: 3 passed, 0 failed, 1 unchanged
+    remove_dir_all(dir)!
+}

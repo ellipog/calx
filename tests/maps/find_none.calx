@@ -1,0 +1,22 @@
+// A method named `find` that returns an optional still compares directly with `none`.
+struct Lookup {
+    id: i32
+}
+
+impl Lookup {
+    fn find(self, key: i32) -> i32? {
+        if key == self.id { return some(key) }
+        return none
+    }
+}
+
+fn main() {
+    let lookup = Lookup { id: 1 }
+    assert(lookup.find(1) != none)
+    assert(none == lookup.find(2))
+
+    var fields = JavaHashMap<String, String>()
+    fields.insert(String("result"), String("ok"))
+    assert(fields.contains("result"))
+    assert(not fields.contains("missing"))
+}

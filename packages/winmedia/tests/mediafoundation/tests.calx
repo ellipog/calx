@@ -1,0 +1,241 @@
+// The Media Foundation encoder against a made-up mfplat.dll (fake.c), on the software adapter. No GPU
+// and no Media Foundation is needed. tests/packages/winmedia_encoding.calx runs these, on Windows.
+module tests
+
+import media.encoder.{Codec, EncodeError, Format, Frame, Preset, Settings}
+import winmedia.{Clock, Open, open_now}
+import winmedia.d3d11
+import winmedia.d3d11.{Device, Texture}
+import winmedia.encoding.{HardwareEncoder}
+import winmedia.mf
+
+extern "C" {
+    fn fake_driver(ms: u32, end: u32)
+    fn fake_fails(n: i32)
+    fn fake_objects() -> i32
+    fn fake_running() -> i32
+    fn fake_said(out: *u8, room: usize) -> usize
+}
+
+// How long the end of a stream takes to be told of, after its last packet.
+const NOW: u32 = 0
+const LATER: u32 = 100
+const PITCH: u32 = SIDE
+const BYTES: usize = 64 * 96
+
+fn format() -> d3d11.Format {
+    return d3d11.Format.Nv12
+}
+
+fn assert_nothing_open() {
+    assert(unsafe { fake_objects() } == 0 and unsafe { fake_running() } == 0)
+    let open = unsafe { open_now() }
+    assert(open == Open { handles: 0, refs: 0, apartments: 0, devices: 0, stranded: 0 }, "still open: {open}")
+}
+
+impl Bench {
+    fn on(device: Device) -> Bench {
+        var e = mf.encoder(device)
+        // Any library of Windows' does: the made-up one's functions aren't looked for in it.
+        e.with_library("kernel32.dll")
+        _ = e.open(Settings {
+            codec: Codec.H264, width: SIDE, height: SIDE, format: Format.Nv12, rate_num: 60, bitrate: 1000000, preset: Preset.Balanced,
+            keyframe_every: 60,
+        })!
+        return Bench { image: device.texture(SIDE, SIDE, format())!, e: e }
+    }
+}
+
+const SIDE: u32 = 64
+const SECOND: u64 = 1000000000
+
+// What it says when it's used wrongly.
+fn assert_no_complaint(doing: str) {
+    var bytes = List<u8>()
+    bytes.reserve(8192)
+    unsafe {
+        let n = fake_said(bytes.as_mut_ptr(), 8192)
+        bytes.set_len(n)
+    }
+    let said = String.from_utf8(bytes) ?? String("?")
+    assert(said.is_empty(), "{doing}: {said}")
+}
+
+struct Bench {
+    image: Texture
+    e: HardwareEncoder
+}
+
+impl Bench {
+    fn new() -> Bench {
+        return Bench.on(Device.software()!)
+    }
+
+    // Gives it frame `n`, a picture whose bytes are all `n`.
+    fn submit(mut self, n: u8) ! EncodeError {
+        let bytes: List<u8> = [n; BYTES]
+        self.image.write(bytes, PITCH)!
+        try self.e.submit(self.image, Frame { id: u64(n), pts: i64(n), duration: 1 })
+    }
+
+    // Why it doesn't take frame `n`, or `none` if it does.
+    fn refusal(mut self, n: u8) -> EncodeError? {
+        return match self.submit(n) {
+            ok => none,
+            err(e) => some(e),
+        }
+    }
+
+    // The next packets are of these frames, each with its own picture in it. Only the first is a keyframe,
+    // if `starts`, and it has its parameter sets.
+    fn assert_gives(mut self, frames: List<u8>, starts: bool) {
+        for i in 0..frames.len() {
+            let n = frames[i]
+            match self.e.take(10 * SECOND) {
+                ok(some(p)) => {
+                    assert(p.id == u64(n) and p.data[p.data.len() - 1] == n, "frame {p.id} shows {p.data}, and not {n}")
+                    let key = starts and i == 0
+                    assert(p.key == key and (p.data[3] == 0x67) == key, "frame {n}: {p}")
+                }
+                ok(none) => panic("nothing came for frame {n}"),
+                err(e) => panic("frame {n}: {e.text()}"),
+            }
+        }
+        assert(self.e.waiting() == 0 and self.e.take(0)! == none)
+    }
+}
+
+fn assert_lost(got: EncodeError?) {
+    match got {
+        some(Lost(_)) => {}
+        other => panic("not lost: {other}"),
+    }
+}
+
+@test
+fn each_frame_comes_out_as_it_was_given() {
+    {
+        unsafe { fake_driver(5, NOW) }
+        var b = Bench.new()
+        // It has room for fewer than the encoder, which keeps the rest.
+        for n in 1u8..=8 {
+            b.submit(n)!
+        }
+        assert(b.refusal(9) == some(EncodeError.Busy))
+        b.assert_gives([1, 2, 3, 4, 5, 6, 7, 8], true)
+        for n in 9u8..14 {
+            b.submit(n)!
+        }
+        b.assert_gives([9, 10, 11, 12, 13], false)
+        b.e.close()
+        assert_no_complaint("giving it frames")
+    }
+    assert_nothing_open()
+}
+
+@test
+fn a_stream_starts_after_the_last_one_ended() {
+    {
+        unsafe { fake_driver(5, LATER) }
+        var b = Bench.new()
+        var n: u8 = 0
+        // A short one ends while the driver still has room, which isn't for the next one's frames.
+        for count in [4u8, 1, 2, 1, 4] {
+            var frames = List<u8>()
+            for _ in 0..count {
+                n += 1
+                b.submit(n)!
+                frames.push(n)
+            }
+            b.e.flush()!
+            b.assert_gives(frames, true)
+        }
+        b.e.close()
+        assert_no_complaint("one stream after another")
+    }
+    assert_nothing_open()
+}
+
+@test
+fn after_a_failure_it_starts_again() {
+    {
+        unsafe { fake_driver(1, NOW) }
+        var b = Bench.new()
+        b.submit(1)!
+        unsafe { fake_fails(1) }
+        match b.refusal(2) {
+            some(Failed(_, _)) => {}
+            other => panic("{other}"),
+        }
+        assert(b.e.waiting() == 1)
+        assert_lost(b.refusal(2))
+        assert(b.e.reset()! == 1)
+        b.submit(1)!
+        b.submit(2)!
+        b.assert_gives([1, 2], true)
+        b.e.close()
+        assert_no_complaint("starting again")
+    }
+    assert_nothing_open()
+}
+
+@test
+fn closing_with_frames_inside_leaves_nothing() {
+    {
+        unsafe { fake_driver(20, LATER) }
+        for ends in [false, true] {
+            var b = Bench.new()
+            b.submit(1)!
+            b.submit(2)!
+            if ends {
+                b.e.flush()!
+            }
+            assert(b.e.reset()! == 2)
+            b.submit(3)!
+            b.e.close()
+            assert_no_complaint("closing")
+        }
+        // With one that waits for the end of the stream before it.
+        var b = Bench.new()
+        b.submit(1)!
+        b.e.flush()!
+        b.assert_gives([1], true)
+        b.submit(2)!
+        b.e.close()
+        assert_no_complaint("closing between two streams")
+    }
+    assert_nothing_open()
+}
+
+// Nothing waits for a GPU that's gone. The device is really removed here.
+@test
+fn a_lost_device_holds_up_nothing() {
+    {
+        unsafe { fake_driver(20, LATER) }
+        let device = Device.losable()!
+        var b = Bench.on(device)
+        b.submit(1)!
+        b.submit(2)!
+        // `lose` wants what the device draws to be finished, and this waits for the copies of both.
+        _ = device.read_back(b.image)!
+        device.lose()!
+        let clock = Clock.system()!
+        let start = unsafe { Clock.now() }
+        let took: EncodeError? = match b.e.take(SECOND / 10) {
+            ok(_) => none,
+            err(e) => some(e),
+        }
+        assert_lost(took)
+        let other = Device.software()!
+        b.e.move_to(other)
+        assert(b.e.reset()! == 2)
+        let ms = clock.nanos(unsafe { Clock.now() } - start) / 1000000
+        assert(ms < 1500, "noticing it and starting on another took {ms} ms")
+        b.image = other.texture(SIDE, SIDE, format())!
+        b.submit(3)!
+        b.assert_gives([3], true)
+        b.e.close()
+        assert_no_complaint("a lost device")
+    }
+    assert_nothing_open()
+}

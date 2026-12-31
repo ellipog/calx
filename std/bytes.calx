@@ -78,14 +78,16 @@ unsafe fn digits64(p: *const u8, url: bool) -> u8x32 {
     return (v + i8x32.splat(65) + lower + digit + next_to_last + last).bitcast<u8x32>()
 }
 
-fn encode64(bytes: List<u8>, url: bool) -> String {
-    var s: List<u8> = []
-    s.reserve((bytes.len() + 2) / 3 * 4)
+fn encode64(s: mut List<u8>, bytes: List<u8>, url: bool) {
+    // The vector stores below rely on this many additional bytes fitting.
+    let padded = bytes.len().checked_add(2) else panic("base64 output too large")
+    let room = (padded / 3).checked_mul(4) else panic("base64 output too large")
+    s.reserve(room)
     var i: usize = 0
     unsafe {
         let from = bytes.as_ptr()
         let to = s.as_mut_ptr()
-        var o: usize = 0
+        var o = s.len()
         while i + 28 <= bytes.len() {
             digits64(from.add(i), url).store(to.add(o))
             i += 24
@@ -119,7 +121,6 @@ fn encode64(bytes: List<u8>, url: bool) -> String {
             }
         }
     }
-    return String.from_utf8(s)!
 }
 
 /// The bits that 32 base64 digits stand for, six in each byte, or `none` when one isn't a digit.
@@ -212,7 +213,14 @@ fn decode64(text: String, url: bool) -> List<u8>? {
 /// The bytes in base64, with `+`, `/` and `=` padding, as MIME, PEM and data URLs write them
 /// (RFC 4648).
 pub fn base64(bytes: List<u8>) -> String {
-    return encode64(bytes, false)
+    var out: List<u8> = []
+    put_base64(mut out, bytes)
+    return String.from_utf8(out)!
+}
+
+/// Appends one padded base64 encoding to `out`, leaving any earlier bytes intact.
+pub fn put_base64(out: mut List<u8>, bytes: List<u8>) {
+    encode64(mut out, bytes, false)
 }
 
 /// The bytes that base64 text stands for, with or without its `=` padding, or `none` when it has
@@ -224,7 +232,14 @@ pub fn from_base64(text: String) -> List<u8>? {
 /// The bytes in URL-safe base64, with `-` and `_` and no padding, as JSON Web Tokens and URLs
 /// write them (RFC 4648, section 5).
 pub fn base64_url(bytes: List<u8>) -> String {
-    return encode64(bytes, true)
+    var out: List<u8> = []
+    put_base64_url(mut out, bytes)
+    return String.from_utf8(out)!
+}
+
+/// Appends one URL-safe base64 encoding to `out`, without padding.
+pub fn put_base64_url(out: mut List<u8>, bytes: List<u8>) {
+    encode64(mut out, bytes, true)
 }
 
 /// The bytes that URL-safe base64 text stands for, with or without padding, or `none`.

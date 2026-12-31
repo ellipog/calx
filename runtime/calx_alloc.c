@@ -930,8 +930,17 @@ static int alloc_hugepages = 0;
 static cx_usize alloc_cache_max = CACHE_MAX;
 static cx_u64 alloc_purge_ms = PURGE_MS;
 
-static const cx_u32 kept[CLASSES];
-static cx_u32 kept_lim[CLASSES];
+/* How many free blocks of each size a thread keeps before it shares them: 64 KiB of them, and
+ * at least 16. With 256 KiB, Calcite's 31 chunk workers peaked at 1,204 MB generating a world,
+ * and at 1,132 MB with 64 KiB, as fast; less than 64 KiB saved little more (CLX-120). */
+#define KEPT_DEFAULTS \
+    4096, 2730, 2048, 1365, 1024, 819, 682, 585, 512, 409, 341, 292, 256, 204, 170, \
+    146,  128,  102,  85,   73,  64,  51,  42,  36,  32,  25,  21,  18,  16, \
+    16,   16,   16,   16,   16,  16,  16,  16,  16,  16,  16,  16
+static const cx_u32 kept[] = {KEPT_DEFAULTS};
+static cx_u32 kept_lim[] = {KEPT_DEFAULTS};
+#undef KEPT_DEFAULTS
+_Static_assert(sizeof(kept) / sizeof(*kept) == CLASSES, "one free list limit per size class");
 
 static void alloc_cfg_init(void) {
     int state = __atomic_load_n(&alloc_cfg_ready, __ATOMIC_ACQUIRE);
@@ -1238,20 +1247,6 @@ typedef struct {
 
 static _Thread_local heap tls;
 static shared_list shared[CLASSES];
-
-/* How many free blocks of each size a thread keeps before it shares them: 64 KiB of them, and
- * at least 16. With 256 KiB, Calcite's 31 chunk workers peaked at 1,204 MB generating a world,
- * and at 1,132 MB with 64 KiB, as fast; less than 64 KiB saved little more (CLX-120). */
-static const cx_u32 kept[CLASSES] = {
-    4096, 2730, 2048, 1365, 1024, 819, 682, 585, 512, 409, 341, 292, 256, 204, 170,
-    146,  128,  102,  85,   73,  64,  51,  42,  36,  32,  25,  21,  18,  16,
-    16,   16,   16,   16,   16,  16,  16,  16,  16,  16,  16,  16,
-};
-static cx_u32 kept_lim[CLASSES] = {
-    4096, 2048, 1365, 1024, 819, 682, 585, 512, 409, 341, 292, 256, 204, 170,
-    146,  128,  102,  85,   73,  64,  51,  42,  36,  32,  25,  21,  18,  16,
-    16,   16,   16,   16,   16,  16,  16,  16,  16,  16,  16,  16,
-};
 
 static __attribute__((noinline, cold)) void share(heap* h, unsigned c) {
     shared_list* s = &shared[c];
@@ -2732,7 +2727,8 @@ cx_usize cx_alloc_trim(void) {
  * trims wait with its lists taken out and walked where `n` is 1, and lets them go on where it's 0.
  * 3: whether one waits. 4: how many passes its trims made. 5: the `n`th of its trims' scratch
  * allocations from now fails. 6: whether CALX_ALLOC_LOW_MEM is on, as freeing a small block reads
- * it. A build on malloc gives 0 for all. */
+ * it. 7: the configured free list limit for blocks of n bytes, or 0 before configuration.
+ * A build on malloc gives 0 for all. */
 cx_usize cx_alloc_trim_test(int what, cx_usize n) {
     switch (what) {
     case 0: return 1;
@@ -2746,6 +2742,9 @@ cx_usize cx_alloc_trim_test(int what, cx_usize n) {
     case 4: return (cx_usize)__atomic_load_n(&watch_passes, __ATOMIC_ACQUIRE);
     case 5: __atomic_store_n(&watch_fail_in, (int)n, __ATOMIC_RELEASE); return 1;
     case 6: return (cx_usize)__atomic_load_n(&alloc_low_mem, __ATOMIC_RELAXED);
+    case 7:
+        if (!n || n > SMALL_MAX || __atomic_load_n(&alloc_cfg_ready, __ATOMIC_ACQUIRE) != 2) return 0;
+        return kept_lim[small_class(n)];
     default: return 0;
     }
 }

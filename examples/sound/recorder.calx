@@ -1,0 +1,100 @@
+/// The two ends of a recorder: `Source`, which the device's thread has, and `Recorder`, which another
+/// thread has, with all that can take its time.
+import std.ring.{Consumer, Producer, ring}
+
+import frames.{until_next}
+import past.{Past, Piece}
+
+/// How many samples go through the ring at once.
+const BLOCK: usize = 64
+
+/// Up to 64 samples, on their way from the callback to the recorder.
+struct Block {
+    at: u64
+    n: usize
+    samples: [f32; 64]
+}
+
+pub struct Source {
+    to: Producer<Block>
+}
+
+impl Source {
+    /// Takes `n` samples, the first of them number `at`. The device calls it, and can't wait, so what the
+    /// ring has no room for is dropped.
+    @realtime
+    pub unsafe fn take(mut self, at: u64, samples: *const f32, n: usize) {
+        var i: usize = 0
+        for _ in 0..n {
+            if i == n {
+                break
+            }
+            var b = Block { at: at + u64(i), n: until_next(at + u64(i), n - i, BLOCK), samples: [0.0; 64] }
+            for k in 0..b.n {
+                b.samples[k] = unsafe { samples.read_at(i + k) }
+            }
+            i += b.n
+            _ = self.to.push_or_drop(b)
+        }
+    }
+}
+
+/// What writes a save. A write is only started: its samples are read later, where they are, so they stay
+/// as they are until `Recorder.written` is called with the save's number.
+pub interface Disk {
+    /// Writes `samples` to the file of save `save`, from its sample number `at` on.
+    fn write(mut self, save: u32, at: u64, samples: Piece)
+}
+
+pub struct Recorder<D: Disk> {
+    from: Consumer<Block>
+    past: Past
+    pub disk: D
+    saves: u32 = 0
+}
+
+/// Makes a recorder that keeps the last `size` samples, and has room for `blocks` blocks between its two
+/// ends.
+pub fn recorder<D: Disk>(size: usize, blocks: usize, disk: own D) -> (Source, Recorder<D>) {
+    let (to, from) = ring<Block>(blocks)
+    return (Source { to: to }, Recorder { from: from, past: Past.new(size), disk: disk })
+}
+
+impl<D: Disk> Recorder<D> {
+    /// Puts what has come with the samples that are kept.
+    pub fn turn(mut self) {
+        while let b = self.from.try_pop() {
+            self.past.add(b.at, b.samples[..b.n])
+        }
+    }
+
+    /// Starts to save all that's kept, and gives the save's number. `none` with nothing to save, or too
+    /// many saves under way.
+    pub fn save(mut self) -> u32? {
+        self.turn()
+        let save = self.saves + 1
+        let from = self.past.hold(save) else return none
+        self.saves = save
+        let (first, rest) = self.past.pieces(from)
+        self.disk.write(save, 0, first)
+        if rest.n > 0 {
+            self.disk.write(save, u64(first.n), rest)
+        }
+        return some(save)
+    }
+
+    /// The disk is done with a save. Whether it was under way.
+    pub fn written(mut self, save: u32) -> bool {
+        return self.past.let_go(save)
+    }
+
+    /// The number of the oldest sample that's kept, which a save made now starts with.
+    pub fn first(self) -> u64 {
+        return self.past.from
+    }
+
+    /// How many samples are silence, as they were dropped on the way.
+    pub fn missed(self) -> u64 {
+        return self.past.missed
+    }
+}

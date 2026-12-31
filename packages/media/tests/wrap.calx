@@ -1,0 +1,110 @@
+// 06-CTL-WRAPSAVE: a save that's opened at any place of the ring, the exact end of it included, and
+// one that's still being read while the ring goes round. The same on a disk, where a segment ends in
+// place of the ring.
+module tests.wrap
+
+import replay.packet.{Config, KEY, Opened, Packet, Replay, Status}
+import replay.reference.{Reference}
+import replay.trace.{payload}
+import replay.window.{Window}
+import std.fs.{Kind}
+
+import fake.files.{FakeFiles}
+import store.{DiskConfig, DiskWindow}
+import time.{TICKS}
+
+const FRAME: i64 = TICKS / 60
+const SIZE: u32 = 64
+
+/// Frames of one size, so the ring ends exactly between two of them when it has room for whole ones.
+fn frame(n: u64) -> Packet {
+    let at = i64.wrap(n) * FRAME
+    return Packet { id: n, pts: at, dts: at, duration: FRAME, size: SIZE, track: 0, flags: if n % 4 == 0 { KEY } else { 0 }, reserved: 0 }
+}
+
+/// Reads a save to its end, with every byte compared, and gives its frames' numbers.
+fn read<R: Replay>(from: mut R, o: Opened) -> List<u64> {
+    var bytes = List<u8>()
+    var frames = List<u64>()
+    while let ok(p) = from.next(o.save, mut bytes) {
+        assert(p == frame(p.id) and bytes == payload(p))
+        frames.push(p.id)
+    }
+    assert(from.close(o.save) == Status.Ok and frames[0] % 4 == 0 and u32.wrap(frames.len()) == o.selection.packets)
+    return frames
+}
+
+/// Pushes 100 frames. A save is opened after each and read at once, and every fifth one is opened
+/// again and read only after `later` more frames, when it has to give the same. With `same`, all of
+/// it is as the plain window has it, which nothing is refused in.
+fn go<R: Replay>(from: mut R, c: Config, later: u64, same: bool) -> (i32, i32) {
+    var plain = Reference.new(c, 2)
+    var (saves, refused) = (0, 0)
+    var held: (Opened, List<u64>, u64)? = none
+    for n in 0..100u64 {
+        let p = frame(n)
+        let answer = from.push(p, payload(p))
+        refused += if answer == Status.Ok { 0 } else { 1 }
+        let o = from.open(TICKS)!
+        let frames = read(mut from, o)
+        assert(answer != Status.Ok or frames[frames.len() - 1] == n)
+        saves += 1
+        if same {
+            assert(plain.push(p, payload(p)) == answer)
+            let q = plain.open(TICKS)!
+            assert(o.selection == q.selection and read(mut plain, q) == frames)
+        }
+        var due = false
+        if let (old, had, at) = held {
+            if n == at + later {
+                assert(read(mut from, old) == had)
+                saves += 1
+                due = true
+            }
+        } else if n % 5 == 0 and later > 0 {
+            held = some((from.open(TICKS)!, frames, n))
+        }
+        if due {
+            held = none
+        }
+    }
+    return (saves, refused)
+}
+
+fn main() {
+    // Room for exactly whole frames, for a byte less and for a byte more, and for a number of packets
+    // that's reached first.
+    var saves = 0
+    for frames in 8..14usize {
+        for (more, less) in [(0usize, 0usize), (0, 1), (1, 0)] {
+            for packets in [100usize, 9] {
+                let c = Config { packets: packets, bytes: frames * usize(SIZE) + more - less, keep: 60 * FRAME, tolerance: 0, tracks: 1 }
+                var w = Window.new(c, 2)
+                saves += go(mut w, c, 0, true).0
+            }
+        }
+    }
+    println("{saves} saves")    // out: 3600 saves
+
+    // While a save holds the ring, what doesn't fit is refused, and what it holds stays as it was.
+    for later in 1..13u64 {
+        let c = Config { packets: 100, bytes: 12 * usize(SIZE), keep: 60 * FRAME, tolerance: 0, tracks: 1 }
+        var w = Window.new(c, 2)
+        saves = go(mut w, c, later, false).0
+        assert(saves > 100)
+    }
+    println("{saves}")    // out: 106
+
+    // On a disk, with segments that end exactly at a frame, a byte before and a byte after.
+    for size in [430usize, 431, 432, 433, 434, 435, 540, 648] {
+        for later in [0u64, 1, 4, 9] {
+            let c = Config { packets: 100, bytes: 6000, keep: 20 * FRAME, tolerance: 0, tracks: 1 }
+            var f = FakeFiles.new(1 << 20, 1)
+            f.put("d", Kind.Dir, [])
+            var w = DiskWindow.new(f, "d", 1, DiskConfig { window: c, segment: size, buffer: size / 2 })
+            let (n, refused) = go(mut w, c, later, true)
+            assert(n >= 100 and refused == 0 and w.usage().removed > 5)
+        }
+    }
+    println("done")    // out: done
+}

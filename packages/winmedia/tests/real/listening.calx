@@ -1,0 +1,132 @@
+// Listens for a while and says how it went, by a status to end a program with: 0 if sound came, each
+// packet after the one before, 1 if something failed, and 3 if there was no device or nothing was
+// heard, which shows neither. sound.calx does it with a real device, and ../wasapi with made-up ones.
+module tests.real.listening
+
+import media.audio_input.{Heard, Listener, SoundInput, SoundOpened}
+import media.audio_track.{TrackOptions}
+import media.time.{TICKS}
+import wasapi.{Wasapi}
+
+// What an input gave, kept as it goes by to the listener.
+struct Watched {
+    inner: Wasapi
+    // Why it can't be opened, if the last try failed for more than there being no device.
+    broken: String = ""
+    // Frames of the latest packet eligible to count once the track has placed it.
+    offered: usize = 0
+    // Where the next packet can start, and the first that started before that.
+    from: u64 = 0
+    back: String = ""
+}
+
+impl SoundInput for Watched {
+    fn open(mut self) -> SoundOpened ! String {
+        self.from = 0
+        self.broken = ""
+        match self.inner.open() {
+            ok(o) => return o,
+            err(e) => {
+                // No device, or Windows' sound service is off.
+                if not e.contains("ERROR_NOT_FOUND") and not e.contains("AUDCLNT_E_SERVICE_NOT_RUNNING") {
+                    self.broken = e.copy()
+                }
+                fail e
+            },
+        }
+    }
+
+    fn next(mut self, samples: mut List<f32>, wait: i64) -> Heard ! String {
+        let heard = try self.inner.next(mut samples, wait)
+        if let Packet(p) = heard {
+            if p.position < self.from and self.back.is_empty() {
+                self.back = "a packet starts at frame {p.position}, before {self.from}"
+            }
+            self.from = p.position + u64(p.frames)
+            self.offered = if p.silent { 0 } else { p.frames }
+        }
+        return heard
+    }
+
+    fn close(mut self) {
+        self.inner.close()
+    }
+
+    fn now(self) -> i64 {
+        return self.inner.now()
+    }
+}
+
+// Listen for two non-silent packets that made it through the track.
+fn hears(sound: mut Listener<Watched>, long: i64) -> bool ! String {
+    let start = sound.input.now()
+    var out: List<f32> = [0.0; 960]
+    var frames: i64 = 0
+    var packets: u64 = 0
+    var second: i64? = none
+    while sound.input.now() < start + long {
+        match try sound.step(long / 100) {
+            Opened(o) => println("opened at {o.rate} Hz with {o.channels} channels"),
+            Closed => println("another device, or none"),
+            Missing(_) => {},
+            Sound(p) => {
+                if p.dropped < sound.input.offered {
+                    packets += 1
+                    if packets == 2 {
+                        second = some(p.at)
+                    }
+                }
+                if p.broken or p.dropped > 0 or p.skipped > 0 {
+                    println("frame {p.at}: {p.filled} filled, {p.dropped} dropped, {p.skipped} skipped")
+                }
+            },
+            _ => {},
+        }
+        loop {
+            let b = sound.pull(mut out, 0, 480)
+            if b.frames == 0 {
+                break
+            }
+            frames = b.at + i64.wrap(u64(b.frames))
+        }
+    }
+    sound.close()
+    println("{frames} frames, {sound.counts()}, the clock off by {sound.clock_off()} in a billion")
+    if not sound.input.broken.is_empty() {
+        fail sound.input.broken.copy()
+    }
+    if not sound.input.back.is_empty() {
+        fail sound.input.back.copy()
+    }
+    // `filled` counts silence inserted for gaps. A continuous stream can have none.
+    let at = second else return false
+    return frames > at
+}
+
+/// Listens to `input` for `long` ticks, says what came of it, and gives the status to end with. What a
+/// made-up device heard up to `before` ticks ago counts too.
+pub fn listens(input: own Wasapi, long: i64, before: i64 = 0) -> u8 {
+    let options = TrackOptions { most: 480, start: input.now() - before, late: TICKS / 5 + before }
+    let heard = match Listener<Watched>.new(Watched { inner: input }, options) {
+        ok(made) => {
+            var sound = made
+            match hears(mut sound, long) {
+                ok(heard) => heard,
+                err(e) => {
+                    println("it failed: {e}")
+                    return 1
+                },
+            }
+        },
+        err(e) => {
+            println("it failed: {e}")
+            return 1
+        },
+    }
+    if not heard {
+        println("nothing was heard")
+        return 3
+    }
+    println("heard")
+    return 0
+}

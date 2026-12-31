@@ -1,0 +1,91 @@
+// What was once wrong in the replay window of examples/replay, put back in a copy of it: each time, the
+// trace that's kept for it finds that again. Then a few other slips, which made-up traces find.
+// mode: once
+// file: main.calx
+import std.env.{script, variable}
+import std.fs.{current_dir, list, make_dir, read_text, write_text}
+import std.path.{join, parent_dir}
+import std.process.{Command}
+
+struct Slip {
+    name: str
+    file: str
+    from: str
+    to: str
+}
+
+// Runs compare.calx with `words` on a copy of the example in which each of `slips` is made, and gives
+// its first line, or how it ended.
+fn with(folder: String, slips: List<Slip>, words: List<String>) -> String {
+    make_dir(folder.copy())!
+    for name in list("examples/replay")! {
+        if not name.ends_with(".calx") or name == "exports.calx" {
+            continue
+        }
+        var text = read_text("examples/replay/{name}")! ?? String()
+        for s in slips {
+            if s.file == name {
+                assert(text.contains(s.from), "{name} has no `{s.from}`")
+                text = text.replace(s.from, s.to)
+            }
+        }
+        write_text(join(folder.copy(), name), text)!
+    }
+    var all: List<String> = ["run", join(folder.copy(), "compare.calx"), "--"]
+    all.extend(words)
+    let o = Command.new(variable("CALX") ?? String("calx")).args(all).dir(folder).output()!
+    return if o.status.success() { "not found" } else if o.status.code == some(1) { "found" } else { "{o.status}: {o.error_text()}" }
+}
+
+fn main() {
+    let dir = parent_dir(script()!)!
+    let here = join(current_dir()!, "examples/replay/traces")
+    let window = "window.calx"
+    let reference = "reference.calx"
+
+    // As it was before: a save of nothing but a keyframe shown later ended before it started.
+    let early: List<Slip> = [
+        Slip { name: "", file: window, from: "end = self.follow(self.slot(key).packet.end())", to: "" },
+        Slip { name: "", file: reference, from: "end = self.follow(self.kept[i].packet.end())", to: "" },
+    ]
+    println("early keyframe: {with(join(dir.copy(), "a"), early, ["check", join(here.copy(), "early_keyframe.trace")])}")    // out: early keyframe: found
+
+    // Asked for more than is kept, the plain version gave more if another save still held older packets.
+    let kept: List<Slip> = [Slip { name: "", file: reference, from: "let wanted = length.min(self.config.keep)", to: "let wanted = length" }]
+    println("longer than kept: {with(join(dir.copy(), "b"), kept, ["check", join(here.copy(), "longer_than_kept.trace")])}")    // out: longer than kept: found
+
+    // And said it started later than it had to.
+    let there: List<Slip> = [
+        Slip { name: "", file: window, from: "start.max(end - length)", to: "start.max(end - length.min(self.config.keep))" },
+        Slip { name: "", file: reference, from: "start.max(end - length)", to: "start.max(end - length.min(self.config.keep))" },
+    ]
+    println("longer, and there: {with(join(dir.copy(), "c"), there, ["check", join(here.copy(), "longer_and_there.trace")])}")    // out: longer, and there: found
+
+    // A frame that couldn't be right was dropped, and the ones made from it were kept as if it were there.
+    // Neither version knew, so it takes the judge to find it.
+    let refused: List<Slip> = [
+        Slip { name: "", file: window, from: "self.done.refused += 1", to: "self.done.refused += 1; if p.is_video() \{ return Status.BadPacket \}" },
+        Slip { name: "", file: reference, from: "self.done.refused += 1", to: "self.done.refused += 1; if p.is_video() \{ return Status.BadPacket \}" },
+    ]
+    println("refused frame: {with(join(dir.copy(), "d"), refused, ["check", join(here, "refused_frame.trace")])}")    // out: refused frame: found
+
+    let slips = [
+        Slip { name: "a save's packets are let go", file: window, from: "if seq >= pin \{", to: "if seq > pin \{" },
+        Slip { name: "bytes that wrap are cut short", file: window, from: "to.copy_from(from.add(first), size - first)", to: "" },
+        Slip { name: "a frame is decoded without its keyframe", file: window, from: "self.lead = if self.wants_key \{ p.pts \} else \{ -FURTHEST \}", to: "self.lead = -FURTHEST" },
+        Slip { name: "a handle outlives its save", file: window, from: "generation: self.saves[i].generation + 1", to: "generation: self.saves[i].generation" },
+        Slip { name: "a gap isn't told", file: window, from: "self.part.gaps += 1", to: "" },
+        Slip { name: "a refused frame isn't missed", file: window, from: "self.done.refused += 1", to: "self.done.refused += 1; if p.is_video() \{ return Status.BadPacket \}" },
+    ]
+    var n = 0
+    for s in slips {
+        n += 1
+        println("{s.name}: {with(join(dir.copy(), "slip{n}"), [s], ["1", "300", "200"])}")
+    }
+    // out: a save's packets are let go: found
+    // out: bytes that wrap are cut short: found
+    // out: a frame is decoded without its keyframe: found
+    // out: a handle outlives its save: found
+    // out: a gap isn't told: found
+    // out: a refused frame isn't missed: found
+}

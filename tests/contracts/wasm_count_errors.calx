@@ -1,0 +1,11 @@
+// kind: wasm32
+@bounded
+pub fn wraps() -> usize {
+    var i: usize = 0
+    while i <= 4294967295 {    // error: this loop has no bound that shows, and `wraps` is `@bounded`
+        i += 1
+    }
+    return i
+}
+
+fn main() {}

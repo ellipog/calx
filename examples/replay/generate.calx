@@ -1,0 +1,210 @@
+/// Makes traces: streams as encoders write them, with what goes wrong around them.
+///
+/// A stretch of video is a list of frames in the order they're shown, cut into groups. A group's last
+/// frame is decoded first, then those between it and the one before by halves, as encoders do, so a
+/// frame may be decoded long before it's shown. Audio goes in between by when it's decoded.
+import std.random.{Random}
+
+import packet.{Config, KEY, Packet, TICKS, TRACKS}
+import trace.{Op, Trace}
+
+/// Frame lengths at 60 a second and at NTSC's 59.94, and the length of 1024 samples at 48 kHz.
+const SIXTY: i64 = TICKS / 60
+const NTSC: i64 = TICKS / 60000 * 1001
+const BLOCK: i64 = TICKS / 48000 * 1024
+
+/// What a trace is made with.
+pub struct Shape {
+    /// About how many packets.
+    pub length: usize = 200
+    /// How often a packet is spoiled, lost, or followed by a cut.
+    pub spoiled: f64 = 0.01
+    pub lost: f64 = 0.01
+    pub cut: f64 = 0.01
+    /// How often something is done to a save after a packet.
+    pub busy: f64 = 0.2
+}
+
+/// Puts the frames after `first` up to `last` in the order they're decoded.
+fn halves(out: mut List<usize>, first: usize, last: usize) {
+    if last - first < 2 {
+        return
+    }
+    let middle = (first + last) / 2
+    out.push(middle)
+    halves(mut out, first, middle)
+    halves(mut out, middle, last)
+}
+
+/// A stretch of video from `start`, in the order it's decoded.
+fn video(r: mut Random, start: i64, frames: usize) -> List<Packet> {
+    let usual = if r.coin() { SIXTY } else { NTSC }
+    let uneven = r.chance(0.3)
+    var shown = List<Packet>()
+    var at = start
+    for _ in 0..frames {
+        // A game that misses a frame shows the one before for longer.
+        let duration = if uneven { usual * r.range(1, 5) } else { usual }
+        shown.push(Packet { id: 0, pts: at, dts: 0, duration: duration, size: 1, track: 0, flags: 0, reserved: 0 })
+        at += duration
+        if r.chance(0.01) {
+            at += usual * r.range(1, 40)
+        }
+    }
+
+    let sizes: [usize; 7] = [1, 1, 2, 4, 8, 16, 24]
+    let group = sizes[r.index(7)]
+    let keys = r.index(12) + 1
+    var order: List<usize> = [0]
+    shown[0].flags = KEY
+    var last: usize = 0
+    var groups: usize = 0
+    while last + 1 < frames {
+        let next = (last + group).min(frames - 1)
+        groups += 1
+        if groups % keys == 0 {
+            shown[next].flags = KEY
+        }
+        order.push(next)
+        halves(mut order, last, next)
+        last = next
+    }
+
+    // Times to decode go up as the ones to show do, by just enough less to be no later than them.
+    var delay: i64 = 0
+    for i in 0..frames {
+        delay = delay.max(shown[i].pts - shown[order[i]].pts)
+    }
+    if r.chance(0.2) {
+        delay += usual
+    }
+    var out = List<Packet>()
+    for i in 0..frames {
+        var p = shown[order[i]]
+        p.dts = shown[i].pts - delay
+        out.push(p)
+    }
+    return out
+}
+
+/// Audio from `start` to `end`, with silences left out now and then.
+fn audio(r: mut Random, track: u8, start: i64, end: i64) -> List<Packet> {
+    var out = List<Packet>()
+    // Some of it starts and ends just when frames do, or a tick away, where being off by one shows.
+    let exact = r.chance(0.3)
+    let block = if exact { SIXTY } else { BLOCK }
+    let first = if exact { r.range(-2, 3) * block + r.range(-1, 2) } else { r.range(-2 * block, 2 * block) }
+    var at = start + first
+    let quiet = r.float() * 0.05
+    while at < end {
+        out.push(Packet { id: 0, pts: at, dts: at, duration: block, size: 1, track: track, flags: KEY, reserved: 0 })
+        at += block
+        if r.chance(quiet) {
+            at += if exact { r.range(1, 30) * block } else { r.range(1, 30 * block) }
+        }
+    }
+    return out
+}
+
+fn spoil(r: mut Random, p: mut Packet) {
+    match r.index(10) {
+        0 => p.track = u8.wrap(r.range(1, 256)),
+        1 => p.flags ^= u8.wrap(1 << r.index(8)),
+        2 => p.duration = r.range(-1, 1),
+        3 => p.size = 0,
+        4 => p.dts = p.pts + r.range(1, 100),
+        5 => p.pts -= r.range(1, 40 * SIXTY),
+        6 => p.pts += r.range(1, 40 * SIXTY),
+        7 => p.dts -= r.range(1, 40 * SIXTY),
+        8 => p.duration *= r.range(2, 40),
+        _ => p.pts = if r.coin() { i64.MIN } else { i64.MAX },
+    }
+}
+
+/// Something done to a save.
+fn use_save(r: mut Random, keep: i64) -> Op {
+    if r.chance(0.1) {
+        return Op.Open(match r.index(12) {
+            0 => r.range(-1, 1),
+            1 => i64.MAX,
+            2 => r.range(1, SIXTY),
+            3 => keep * 3,
+            _ => r.range(1, keep + 1),
+        })
+    }
+    // Mostly one of the last few.
+    let n = if r.chance(0.02) { r.index(100) } else { r.index(3) }
+    return if r.chance(0.04) { Op.Close(n) } else { Op.Read(n) }
+}
+
+/// The trace of a seed, always the same one.
+pub fn generate(seed: u64, shape: Shape) -> Trace {
+    var r = Random.new(seed)
+    let tracks = r.index(TRACKS) + 1
+    let largest = r.range(1, 200)
+    let most: [i64; 3] = [8, 40, 300]
+    let room = most[r.index(3)]
+    let packets = r.range(1, room)
+    // Bytes run out before places do about half the time.
+    let bytes = largest.max(packets * largest * r.range(10, 100) / 100)
+    let keep = r.range(1, 200) * SIXTY
+    let config = Config {
+        packets: usize.wrap(packets), bytes: usize.wrap(bytes), keep: keep, tolerance: r.range(0, 3) * SIXTY / 2, tracks: tracks,
+    }
+    var ops = List<Op>()
+    var id: u64 = 0
+    var start: i64 = 0
+    while usize.wrap(id) < shape.length {
+        let frames = r.index(100) + 1
+        let pictures = video(mut r, start, frames)
+        var end = start
+        for p in pictures {
+            end = end.max(p.end())
+        }
+        var queues: List<List<Packet>> = [pictures.copy()]
+        for t in 1..tracks {
+            queues.push(audio(mut r, u8.wrap(t), start, end))
+        }
+        var at: List<usize> = [0; tracks]
+        var cut = false
+        while not cut {
+            // The one decoded first, or now and then the next of another track.
+            var best: usize? = none
+            for t in 0..tracks {
+                if at[t] < queues[t].len() {
+                    let b = best else {
+                        best = some(t)
+                        continue
+                    }
+                    if queues[t][at[t]].dts < queues[b][at[b]].dts or r.chance(0.05) {
+                        best = some(t)
+                    }
+                }
+            }
+            let t = best else break
+            var p = queues[t][at[t]]
+            at[t] += 1
+            p.id = id
+            id += 1
+            p.size = u32.wrap(r.range(1, largest + 1))
+            if r.chance(shape.spoiled) {
+                spoil(mut r, mut p)
+            }
+            if not r.chance(shape.lost) {
+                ops.push(Op.Push(p))
+            }
+            while r.chance(shape.busy) {
+                ops.push(use_save(mut r, keep))
+            }
+            cut = r.chance(shape.cut)
+        }
+        ops.push(Op.Cut)
+        // A device that starts again counts from anywhere, and an encoder from 0.
+        start = if r.coin() { 0 } else { r.range(-(1 << 40), 1 << 40) }
+    }
+    ops.push(Op.Stop)
+    for _ in 0..40 {
+        ops.push(use_save(mut r, keep))
+    }
+    return Trace { config: config, saves: r.index(4), ops: ops }
+}

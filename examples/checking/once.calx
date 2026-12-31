@@ -1,0 +1,267 @@
+// Adds amounts on another computer, each exactly once, over a network that loses, repeats and reorders
+// what it carries. docs/guide/finding-mistakes.md goes through how it's checked: by hand, with made-up
+// packets, in every order that packets can come in, and on a network in memory with a clock of its own.
+//
+//     calx test once.calx
+//     calx test --affected --explain once.calx
+module once
+
+import std.bytes.{i64_le, put_i64_le, put_u32_le, u32_le}
+import std.check.{arbitrary, property}
+import std.model.{Machine, verify}
+import std.random.{Random}
+import std.sim.{SimNet, Weather}
+
+/// What goes over the network.
+@arbitrary
+enum Packet {
+    /// The addition `number`, counted from 0.
+    Add(u32, i64)
+    /// Word that it's made.
+    Made(u32)
+}
+
+fn write(p: Packet) -> List<u8> {
+    var out = List<u8>()
+    match p {
+        Add(number, amount) => {
+            out.push(1)
+            put_u32_le(mut out, number)
+            put_i64_le(mut out, amount)
+        },
+        Made(number) => {
+            out.push(2)
+            put_u32_le(mut out, number)
+        },
+    }
+    return out
+}
+
+/// The packet, or `none` if it isn't one.
+fn read(b: List<u8>) -> Packet? {
+    if b.len() == 13 and b[0] == 1 {
+        return some(Packet.Add(u32_le(b, 1), i64_le(b, 5)))
+    }
+    if b.len() == 5 and b[0] == 2 {
+        return some(Packet.Made(u32_le(b, 1)))
+    }
+    return none
+}
+
+/// The side that adds.
+struct Adder {
+    total: i64 = 0
+    /// How many are made.
+    made: u32 = 0
+}
+
+impl Adder {
+    /// Makes an addition that comes for the first time, and gives the answer. One that's made already is
+    /// answered again, since it may be the answer that was lost. One ahead of its turn is passed over.
+    fn take(mut self, p: Packet) -> Packet? {
+        if let Packet.Add(number, amount) = p {
+            if number > self.made {
+                return none
+            }
+            if number == self.made {
+                self.total += amount
+                self.made += 1
+            }
+            return some(Packet.Made(number))
+        }
+        return none
+    }
+}
+
+/// The side that asks, for one addition at a time.
+struct Asker {
+    amounts: List<i64>
+    /// How many it knows are made.
+    known: u32 = 0
+}
+
+impl Asker {
+    /// What to send, and to send again until its answer comes, or `none` when all are made.
+    fn ask(self) -> Packet? {
+        let i = usize(self.known)
+        return if i < self.amounts.len() { some(Packet.Add(self.known, self.amounts[i])) } else { none }
+    }
+
+    fn take(mut self, p: Packet) {
+        if p == Packet.Made(self.known) {
+            self.known += 1
+        }
+    }
+}
+
+// Written by hand.
+
+@test
+fn a_repeated_packet_is_added_once() {
+    var adder = Adder {}
+    for _ in 0..2 {
+        assert(adder.take(Packet.Add(0, 5)) == some(Packet.Made(0)))
+    }
+    assert(adder.total == 5)
+}
+
+@test
+fn one_ahead_of_its_turn_isnt_made() {
+    var adder = Adder {}
+    assert(adder.take(Packet.Add(1, 5)) == none)
+    assert(adder.total == 0)
+}
+
+@test
+fn other_bytes_are_no_packet() {
+    let good = [write(Packet.Add(1, 5)), write(Packet.Made(1))]
+    for b in good {
+        var kind = b.copy()
+        kind[0] = 3
+        assert(read(kind) == none)
+        var other = b.copy()
+        other.push(0)
+        assert(read(other) == none)
+        _ = other.pop()
+        _ = other.pop()
+        assert(read(other) == none)
+    }
+}
+
+// With made-up packets.
+
+@property
+fn a_packet_reads_back(p: Packet) -> bool {
+    return read(write(p)) == some(p)
+}
+
+// In every order. `there` and `back` are what's on its way, two each at most.
+
+struct Exchange {
+    asker: Asker
+    adder: Adder = Adder {}
+    there: List<Packet> = []
+    back: List<Packet> = []
+}
+
+enum Event {
+    Ask
+    /// The packet at this place comes, and the network keeps one to bring again if it's `true`.
+    Comes(usize, bool)
+    Answered(usize, bool)
+    Lost(usize)
+    AnswerLost(usize)
+}
+
+impl Machine for Exchange {
+    type Step = Event
+
+    fn steps(self) -> List<Event> {
+        var out = List<Event>()
+        if self.there.len() < 2 and self.asker.ask() != none {
+            out.push(Event.Ask)
+        }
+        for i in 0..self.there.len() {
+            if self.back.len() < 2 {
+                out.push(Event.Comes(i, false))
+                out.push(Event.Comes(i, true))
+            }
+            out.push(Event.Lost(i))
+        }
+        for i in 0..self.back.len() {
+            out.push(Event.Answered(i, false))
+            out.push(Event.Answered(i, true))
+            out.push(Event.AnswerLost(i))
+        }
+        return out
+    }
+
+    fn take(mut self, step: Event) {
+        match step {
+            Ask => self.there.push(self.asker.ask()!),
+            Comes(i, again) => {
+                let p = self.there[i]
+                if not again {
+                    _ = self.there.remove(i)
+                }
+                if let answer = self.adder.take(p) {
+                    self.back.push(answer)
+                }
+            },
+            Answered(i, again) => {
+                let p = self.back[i]
+                if not again {
+                    _ = self.back.remove(i)
+                }
+                self.asker.take(p)
+            },
+            Lost(i) => _ = self.there.remove(i),
+            AnswerLost(i) => _ = self.back.remove(i),
+        }
+    }
+
+    fn holds(self) {
+        // The amounts are 1 and 10, so the total says which were made, and how often.
+        let t = self.adder.total
+        assert(t == 0 or t == 1 or t == 11, "the total is {t}")
+        assert(self.asker.ask() != none or t == 11, "the asker is done, and the total is {t}")
+    }
+
+    // The additions can still all be made, whatever happened so far.
+    fn owes(self) -> bool {
+        return self.asker.ask() != none
+    }
+
+    fn finished(self) -> bool {
+        return self.asker.ask() == none
+    }
+}
+
+@test
+fn each_is_made_once() {
+    verify(Exchange { asker: Asker { amounts: [1, 10] } })
+}
+
+// On a network in memory, where a second takes no time.
+
+const ASKER: u32 = 1
+const ADDER: u32 = 2
+const MS: u64 = 1000000
+
+/// The total and how long it took, in milliseconds, with the weather and the luck of `seed`.
+fn exchange(amounts: List<i64>, seed: u64) -> (i64, u64) {
+    var net = SimNet { luck: Random.new(seed), weather: Weather { least: 5 * MS, most: 200 * MS, lost_one_in: 4, twice_one_in: 4 } }
+    var asker = Asker { amounts: amounts.copy() }
+    var adder = Adder {}
+    var next = 0u64
+    while let ask = asker.ask() {
+        if net.now >= next {
+            net.send(ASKER, ADDER, write(ask))
+            next = net.now + 100 * MS
+        }
+        let due = (net.next_due() ?? next).min(next)
+        net.advance_to(due)
+        while let came = net.receive(ADDER) {
+            if let answer = adder.take(read(came.bytes)!) {
+                net.send(ADDER, ASKER, write(answer))
+            }
+        }
+        while let came = net.receive(ASKER) {
+            asker.take(read(came.bytes)!)
+        }
+    }
+    return (adder.total, net.now / MS)
+}
+
+@test
+fn the_total_is_right_in_any_weather() {
+    for seed in 0..500u64 {
+        let (total, _) = exchange([1, 10, 100, 1000, 10000], seed)
+        assert(total == 11111, "with seed {seed} the total is {total}")
+    }
+}
+
+fn main() {
+    let (total, ms) = exchange([1, 10, 100, 1000, 10000], 7)
+    println("{total} after {ms} ms, and again: {exchange([1, 10, 100, 1000, 10000], 7)}")
+}

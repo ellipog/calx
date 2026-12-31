@@ -1,0 +1,12 @@
+// Validate a delimiter even on empty input.
+import std.csv.{Visitor, visit}
+struct Ignore {}
+impl Visitor for Ignore {
+    fn field(mut self, column: usize, value: String) {}
+    fn end_row(mut self, width: usize, line: usize) {}
+}
+
+fn main() {
+    var skip = Ignore {}
+    visit("", mut skip, '"')    // panic: a CSV delimiter is an ASCII character other than a quote or a line break, not "
+}

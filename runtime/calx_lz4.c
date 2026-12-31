@@ -131,16 +131,17 @@ static inline cx_u8* put_sequence(cx_u8* op, const cx_u8* lit, const cx_u8* end,
 
 /* The low 16 bits name a position within the last 64 KiB. For larger blocks
  * a stale entry may name a different position, so always compare the bytes.
+ * `big` is whether a block can be larger, a constant, so the Java blocks don't check.
  * As before, distance zero isn't a match. */
-static inline const cx_u8* candidate(const cx_u8* src, const cx_u8* ip, cx_u16* slot) {
+static inline const cx_u8* candidate(const cx_u8* src, const cx_u8* ip, cx_u16* slot, int big) {
     cx_usize at = (cx_usize)(ip - src);
     cx_u16 old = *slot;
     *slot = (cx_u16)at;
-    return at < BLOCK ? src + old : ip - (cx_u16)(at - old);
+    return !big || at < BLOCK ? src + old : ip - (cx_u16)(at - old);
 }
 
 /* The output has room for the worst case, n + n/255 + 16, and 16 more. */
-static cx_usize compress_block(const cx_u8* src, cx_usize n, cx_u8* dst, cx_u16* table) {
+static inline __attribute__((always_inline)) cx_usize compress_block(const cx_u8* src, cx_usize n, cx_u8* dst, cx_u16* table, int big) {
     cx_u8* op = dst;
     const cx_u8* anchor = src;
     const cx_u8* end = src + n;
@@ -157,7 +158,7 @@ static cx_usize compress_block(const cx_u8* src, cx_usize n, cx_u8* dst, cx_u16*
                 if (ip > mf_limit) goto last;
                 cx_u32 seq = load32(ip);
                 cx_u32 h = hash4(seq);
-                ref = candidate(src, ip, &table[h]);
+                ref = candidate(src, ip, &table[h], big);
                 if (ref < ip && load32(ref) == seq) break;
                 cx_usize step = tries++ >> 6;
                 if (step > (cx_usize)(mf_limit - ip)) goto last;
@@ -174,7 +175,7 @@ static cx_usize compress_block(const cx_u8* src, cx_usize n, cx_u8* dst, cx_u16*
                 /* A match right after a match goes out with no literals. */
                 cx_u32 seq = load32(ip);
                 cx_u32 h = hash4(seq);
-                ref = candidate(src, ip, &table[h]);
+                ref = candidate(src, ip, &table[h], big);
                 if (!(ref < ip && load32(ref) == seq)) break;
             }
             ip++;
@@ -205,7 +206,7 @@ cx_usize cx_lz4_compress(const cx_u8* in, cx_usize n, cx_u8* out) {
     cx_u8* op = out;
     for (cx_usize at = 0; at < n;) {
         cx_usize k = n - at < BLOCK ? n - at : BLOCK;
-        cx_usize c = compress_block(in + at, k, op + HEADER, table);
+        cx_usize c = compress_block(in + at, k, op + HEADER, table, 0);
         int method = 0x20;
         if (c >= k) {
             memcpy(op + HEADER, in + at, k);
@@ -353,7 +354,7 @@ cx_usize cx_lz4_compress_block(const cx_u8* src, cx_usize n, cx_u8* out) {
         return 1;
     }
     cx_u16 table[1 << HASH_LOG];
-    return compress_block(src, n, out, table);
+    return n > BLOCK ? compress_block(src, n, out, table, 1) : compress_block(src, n, out, table, 0);
 }
 
 /* Read a literal or match length, checking the sum on 32-bit targets too. */

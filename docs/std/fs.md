@@ -45,6 +45,7 @@ fn main() {
 | `set_mode(path: String, mode: u32) ! FsError` | Sets the permission bits of what's at the path, following links, as `chmod` does: `0o755` for a program anyone may run, `0o644` for a file only its owner may change. On Windows only the owner's write bit, `0o200`, counts: without it the file is read-only |
 | `rename(from: String, to: String) ! FsError` | Moves what's at `from` to `to`, replacing a file there. Atomic on one volume |
 | `rename_synced(from: String, to: String) ! FsError` | Moves what's at `from` to `to` as `rename` does, and returns once the system says the move is on the disk. If it fails after the move, the move may not be on the disk yet |
+| `rename_new(from: String, to: String) ! FsError` | Moves the file at `from` to `to` as `rename_synced` does, but only if nothing is there, in one step: anything already there is `Exists`, and stays |
 | `remove_file(path: String) ! FsError` | Removes a file, or a link but not what it leads to |
 | `make_dir(path: String) ! FsError` | Makes a directory. `Exists` if something's there |
 | `make_dir_all(path: String) ! FsError` | Makes a directory and each one missing on the way to it. Fine if it's there already |
@@ -336,6 +337,12 @@ fn main() {
 
 To keep a file whole through a power cut, write the new bytes with `write_parts` and its `sync`, then `rename_synced` them over it. Each returns once the system says what it did is on the disk, so after a power cut there's the old file or the new one, whole, and once `rename_synced` has returned, the new one. That costs a wait for the disk, which `write` and `rename` don't, so it's for files that must survive one, such as a world's saves, not for every file.
 
+`rename` and `rename_synced` replace what's at the new name. `rename_new` doesn't: if anything has the name, it fails with `Exists` and moves nothing, so a recording or an export can't take the place of one the user has. Looking first with `exists` isn't enough, since another program can make the file between the look and the move.
+
+A file system without such a move, as NFS on Linux, gives the file its new name beside the old one and then removes the old. An error of the disk or the network can leave both, and over a network that error can be `Exists`. Nothing else should write to the old name meanwhile, as a file that's put there between the two is removed. It can't move a directory that way, and one that can't give a file two names either fails.
+
+Windows doesn't count the file itself as being there: moving a file to the name it has succeeds, and one that differs only in upper and lower case changes to that. On Linux the first is `Exists`.
+
 ### A file for a secret
 
 Every other way `std.fs` makes a file gives it the permission bits `0o666` less the umask, usually `0o644`, so anyone on the machine may read it, follows a link at the path, and takes a file that's already there. For a token or a key that's wrong three ways: another user can open the file before `set_mode` narrows it and keep reading it after, and someone who can write the folder can put a link there that sends the secret somewhere else, between a check with `kind` and the write.
@@ -369,8 +376,8 @@ On Windows only the owner's write bit, `0o200`, counts, as with `set_mode`: with
 
 | Platform | Source |
 | --- | --- |
-| Windows | `CreateFileW`, `ReadFile` and `WriteFile`; `CreateFileW` with `CREATE_NEW` and `FILE_FLAG_OPEN_REPARSE_POINT` for `create_new`; `LockFileEx`; `MoveFileExW` with `MOVEFILE_REPLACE_EXISTING`, and `MOVEFILE_WRITE_THROUGH` to sync; `CopyFileW`; `FindFirstFileExW`; `GetFinalPathNameByHandleW`, without the `\\?\` it puts first; `GetFullPathNameW`; `GetCurrentDirectoryW` and `SetCurrentDirectoryW`; `GetTempPathW`; `GetDiskFreeSpaceExW`, on the folder a file is in |
-| Linux | `open`, `read` and `write`; `open` with `O_CREAT`, `O_EXCL` and `O_NOFOLLOW`, then `fchmod`, for `create_new`; `fcntl` with `F_OFD_SETLK`; `rename`, then `fsync` on the folder it moved into and the one it moved from, to sync, where a file system that can't sync a folder offers nothing more; `copy_file_range`, or reads and writes where a file system can't, then `fchmod` and `futimens`; `opendir`; `realpath`; `getcwd` and `chdir`; `mkdtemp` in `TMPDIR` or `/tmp`; `statvfs`, or on macOS `statfs` |
+| Windows | `CreateFileW`, `ReadFile` and `WriteFile`; `CreateFileW` with `CREATE_NEW` and `FILE_FLAG_OPEN_REPARSE_POINT` for `create_new`; `LockFileEx`; `MoveFileExW` with `MOVEFILE_REPLACE_EXISTING`, and `MOVEFILE_WRITE_THROUGH` to sync, and without the first for `rename_new`; `CopyFileW`; `FindFirstFileExW`; `GetFinalPathNameByHandleW`, without the `\\?\` it puts first; `GetFullPathNameW`; `GetCurrentDirectoryW` and `SetCurrentDirectoryW`; `GetTempPathW`; `GetDiskFreeSpaceExW`, on the folder a file is in |
+| Linux | `open`, `read` and `write`; `open` with `O_CREAT`, `O_EXCL` and `O_NOFOLLOW`, then `fchmod`, for `create_new`; `fcntl` with `F_OFD_SETLK`; `rename`, then `fsync` on the folder it moved into and the one it moved from, to sync, where a file system that can't sync a folder offers nothing more; `renameat2` with `RENAME_NOREPLACE`, or on macOS `renamex_np` with `RENAME_EXCL`, for `rename_new`, or `linkat` and `unlink` where a file system can't; `copy_file_range`, or reads and writes where a file system can't, then `fchmod` and `futimens`; `opendir`; `realpath`; `getcwd` and `chdir`; `mkdtemp` in `TMPDIR` or `/tmp`; `statvfs`, or on macOS `statfs` |
 
 `read` asks for the file's size and reads it whole in one call, so the list never grows, and a second call sees the end. A file can still grow as it's read, and `read` keeps going until the end.
 

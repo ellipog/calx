@@ -1,0 +1,196 @@
+/// What's checked of the recorder: `calx test examples/sound/checks.calx`.
+import std.check.{arbitrary, property}
+import std.schedule.{every_schedule}
+import std.thread.{Task}
+
+import past.{Past, Piece}
+import recorder.{Disk, Recorder, Source, recorder}
+
+/// Sample number `n` of the device these tests have, never 0, which is silence.
+fn tone(n: u64) -> f32 {
+    return f32.nearest(n % 1000 + 1)
+}
+
+fn tones(from: u64, n: u64) -> List<f32> {
+    var out: List<f32> = []
+    for k in 0..n {
+        out.push(tone(from + k))
+    }
+    return out
+}
+
+/// A write that was started: its save, its place in the file, and what's to be written, where it is.
+struct Write {
+    save: u32
+    at: u64
+    samples: Piece
+}
+
+/// A disk that ends a write when it's told to, and reads what it writes only then.
+struct LateDisk {
+    writes: List<Write> = []
+}
+
+impl Disk for LateDisk {
+    fn write(mut self, save: u32, at: u64, samples: Piece) {
+        self.writes.push(Write { save: save, at: at, samples: samples })
+    }
+}
+
+impl LateDisk {
+    /// Ends the writes of the oldest save, and gives its number and its file.
+    fn end_oldest(mut self) -> (u32, List<f32>)? {
+        if self.writes.is_empty() {
+            return none
+        }
+        let save = self.writes[0].save
+        var file: List<f32> = []
+        while not self.writes.is_empty() and self.writes[0].save == save {
+            let w = self.writes.remove(0)
+            assert(w.at == u64(file.len()), "a write leaves out part of the file")
+            for i in 0..w.samples.n {
+                file.push(unsafe { w.samples.at.read_at(i) })
+            }
+        }
+        return some((save, file))
+    }
+}
+
+fn hear(s: mut Source, from: u64, n: u64) {
+    let samples = tones(from, n)
+    unsafe { s.take(from, samples.as_ptr(), samples.len()) }
+}
+
+@test
+fn a_save_goes_over_the_end() {
+    let (s, r) = recorder(256, 8, LateDisk {})
+    var source = s
+    var rec = r
+    // This device doesn't count from 0.
+    hear(mut source, 1000, 200)
+    rec.turn()
+    hear(mut source, 1200, 100)
+    assert(rec.save() == some(1))
+    assert(rec.first() == 1044 and rec.missed() == 0)
+    assert(rec.disk.writes.len() == 2)
+    let (save, file) = rec.disk.end_oldest()!
+    _ = rec.written(save)
+    assert(file == tones(1044, 256))
+}
+
+@test
+fn what_is_held_keeps_its_place() {
+    var p = Past.new(4)
+    p.add(0, [1.0, 2.0, 3.0, 4.0])
+    assert(p.hold(1) == some(0))
+    p.add(4, [5.0])
+    assert(p.let_go(1) and not p.let_go(1))
+    p.add(5, [6.0])
+    assert(p.missed == 1)
+    // A number that has been is left out.
+    p.add(3, [9.0])
+    let (kept, _) = p.pieces(3)
+    assert(p.hold(2) == some(2) and unsafe { kept.at.read_at(0) } == 4.0)
+}
+
+@test
+fn what_goes_over_the_end_is_two_pieces() {
+    var p = Past.new(4)
+    // Numbers end at 2^64, and nothing goes over that.
+    p.add(u64.MAX - 1, [8.0, 9.0])
+    assert(p.hold(1) == none)
+    p.add(0, [1.0, 2.0, 3.0, 4.0])
+    p.add(4, [5.0])
+    let from = p.hold(1)!
+    let (first, rest) = p.pieces(from)
+    assert(from == 1 and first.n == 3 and rest.n == 1)
+}
+
+/// What can happen to a recorder.
+@arbitrary
+enum Step {
+    /// The device calls with so many samples.
+    Comes(u8),
+    /// So many samples of the device's never come.
+    Lost(u8),
+    /// Someone asks for a save.
+    Save,
+    /// The disk is done with the oldest save.
+    Written,
+}
+
+/// Every save has the right sample in each place, or silence for one that was lost, or that came while a
+/// save was under way.
+@property
+fn saves_are_whole(steps: List<Step>) -> bool {
+    let (s, r) = recorder(256, 8, LateDisk {})
+    var source = s
+    var rec = r
+    // The device's next sample, and whether each one before it has to be there.
+    var next: u64 = 0
+    var sure: List<bool> = []
+    // Where each save that's under way starts.
+    var starts: List<u64> = []
+    for step in steps {
+        match step {
+            Step.Comes(n) => {
+                hear(mut source, next, u64(n))
+                rec.turn()
+                for _ in 0..n {
+                    sure.push(starts.is_empty())
+                }
+                next += u64(n)
+            },
+            Step.Lost(n) => {
+                for _ in 0..n {
+                    sure.push(false)
+                }
+                next += u64(n)
+            },
+            Step.Save => {
+                if rec.save() != none {
+                    starts.push(rec.first())
+                }
+            },
+            Step.Written => {
+                let (save, file) = rec.disk.end_oldest() else continue
+                _ = rec.written(save)
+                let from = starts.remove(0)
+                for (k, x) in file.enumerate() {
+                    let n = from + u64(k)
+                    if x != tone(n) and (x != 0.0 or sure[usize.wrap(n)]) {
+                        return false
+                    }
+                }
+            },
+        }
+    }
+    return true
+}
+
+struct Device {
+    source: Source
+}
+
+impl Task for Device {
+    fn run(own self) {
+        var d = self
+        hear(mut d.source, 0, 64)
+        hear(mut d.source, 64, 64)
+    }
+}
+
+/// The callback and the other thread, in every order their steps can have.
+@test
+fn nothing_is_lost_between_the_threads() {
+    every_schedule(|| {
+        let (s, r) = recorder(256, 2, LateDisk {})
+        var rec: Recorder<LateDisk> = r
+        let device = unsafe { Thread.spawn(Device { source: s }) }
+        rec.turn()
+        device.join()
+        assert(rec.save() == some(1))
+        let (_, file) = rec.disk.end_oldest()!
+        assert(file == tones(0, 128), "{file.len()} samples")
+    })
+}

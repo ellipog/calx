@@ -1,0 +1,79 @@
+# What happens to a recording, one thing after another, in numbers small enough to follow. Frames
+# last 10. `story.answers` has what comes back, a line for each line here that does something.
+#
+# Room for 8 packets of 60 bytes in all. 60 ticks are kept, silence up to 5 isn't a gap, there's
+# video and one track of audio, and one save at a time.
+window 8 60 60 5 2 1
+
+# There's nothing to save yet, and nothing to decode the first frame with.
+open 50
+push 1 0 0 10 4 0 0
+
+# A keyframe, the last frame of its group, which is decoded early, and the two between them.
+push 2 20 0 10 12 0 1
+push 3 20 20 20 5 1 1
+push 4 50 10 10 6 0 0
+
+# Only the keyframe can be shown for now, as 30 and 40 are still to come.
+open 50
+push 5 30 20 10 3 0 0
+push 6 40 30 10 3 0 0
+read 0
+read 0
+read 0
+close 0
+
+# Now all four can. Audio is there up to 40, so 20 of it are missing.
+open 50
+close 0
+
+# A late packet, one of no track there is, and one for all the bytes there are and one more.
+push 7 25 25 10 4 1 1
+push 8 60 60 10 4 1 1
+push 9 60 60 10 4 2 1
+push 10 60 40 10 61 0 0
+
+# A save is open when the ring is full. What it still needs stays, so an audio packet finds no room,
+# nor does a keyframe, and the frame after that can't be decoded without it.
+open 30
+push 11 60 40 10 12 0 1
+push 12 70 70 20 10 1 1
+push 13 70 50 10 12 0 1
+push 14 80 60 10 2 0 0
+read 0
+
+# Reading lets the oldest packet go, which makes room for the next keyframe. Its bytes go over the
+# end of theirs and on from the start.
+read 0
+read 0
+push 15 90 70 10 12 0 1
+read 0
+read 0
+read 0
+read 0
+close 0
+
+# The keyframe that went was the first, so there's only what starts at the second. It ends at 70,
+# where the lost one would have been.
+open 40
+read 0
+close 0
+
+# The device is lost, and the new one counts from 0 again. Nothing plays across that.
+cut
+open 20
+close 0
+push 16 0 0 10 5 0 0
+push 17 0 0 10 5 0 1
+push 18 10 10 10 5 0 0
+open 50
+stop
+
+# It has stopped, but the save that's open can be read to its end.
+push 19 20 20 10 5 0 0
+open 50
+read 0
+read 0
+read 0
+close 0
+close 0

@@ -1,0 +1,84 @@
+// What a caught panic says of its callers and its thread is as much from outside as `context()` is, and
+// the rest of it isn't.
+import std.panic.{Panic, isolate, pop_context, push_context}
+
+fn boom(n: i64) -> i64 {
+    assert(n > 100, "too small")
+    return n
+}
+
+fn show_all(p: Panic) -> String {
+    return "{p}"
+}
+
+@deterministic
+fn message(n: i64) -> String {
+    return match isolate(|| boom(n)) {
+        ok(v) => "{v}",
+        err(p) => p.message.copy(),
+    }
+}
+
+@deterministic
+fn by_pattern(n: i64) -> String {
+    return match isolate(|| boom(n)) {
+        ok(v) => "{v}",
+        err(Panic { message: said, thread: _, .. }) => said,
+    }
+}
+
+@deterministic
+fn context_of(n: i64) -> usize {    // error: `context_of` is `@deterministic`, but it can use what the whole program shares
+    return match isolate(|| boom(n)) {
+        ok(_) => 0,
+        err(p) => p.context.len(),
+    }
+}
+
+@deterministic
+fn thread_of(n: i64) -> String {    // error: `thread_of` is `@deterministic`, but it can use what the whole program shares
+    return match isolate(|| boom(n)) {
+        ok(_) => String(),
+        err(Panic { thread, .. }) => thread,
+    }
+}
+
+@deterministic
+fn trace_of(n: i64) -> usize {    // error: `trace_of` is `@deterministic`, but it can use what the whole program shares
+    return match isolate(|| boom(n)) {
+        ok(_) => 0,
+        err(p) => p.trace.len(),
+    }
+}
+
+@deterministic
+fn shown(n: i64) -> String {    // error: `shown` is `@deterministic`, but it can use what the whole program shares
+    return match isolate(|| boom(n)) {
+        ok(_) => String(),
+        err(p) => show_all(p),
+    }
+}
+
+@deterministic
+fn same(n: i64, other: Panic) -> bool {    // error: `same` is `@deterministic`, but it can use what the whole program shares
+    return match isolate(|| boom(n)) {
+        ok(_) => false,
+        err(p) => p == other,
+    }
+}
+
+// A field that's given another value isn't read.
+@deterministic
+fn stripped(p: own Panic) -> Panic {
+    var q = p
+    q.context = []
+    return q
+}
+
+fn main() {
+    push_context("here")
+    let made = Panic { message: "a", location: "b", trace: "", thread: "main", context: [] }
+    println("{same(1, made)} {stripped(made).message}")
+    println("{message(1)} {by_pattern(1)} {context_of(1)} {thread_of(1)} {trace_of(1)} {shown(1)}")
+    pop_context()
+}

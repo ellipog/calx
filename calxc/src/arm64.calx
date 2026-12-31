@@ -932,6 +932,27 @@ fn a64_syscall(a: mut Arm64Asm, linux_nr: i64, darwin_nr: i64) {
     }
 }
 
+// Linux AArch64 takes a timespec, in seconds and nanoseconds. X0 holds the duration.
+// Linux writes the remaining time to the second argument on interruption.
+fn a64_sleep_linux(a: mut Arm64Asm) {
+    a64_mov_imm64(mut a, X1, 1000000000)
+    a64_udiv(mut a, X2, X0, X1)
+    a64_msub(mut a, X3, X2, X1, X0)
+    a64_sub_sp_imm(mut a, SP, SP, 16)
+    a64_str64_uoff(mut a, X2, SP, 0)
+    a64_str64_uoff(mut a, X3, SP, 8)
+    let retry = new_label(mut a)
+    bind_label(mut a, retry)
+    a64_mov_rr(mut a, X0, SP)
+    a64_mov_rr(mut a, X1, SP)
+    a64_mov_imm64(mut a, X8, 101) // nanosleep
+    a64_svc(mut a, 0)
+    a64_mov_imm64(mut a, X9, -4) // -EINTR
+    a64_cmp_rr(mut a, X0, X9)
+    a64_b_cond(mut a, COND_EQ, retry)
+    a64_add_sp_imm(mut a, SP, SP, 16)
+}
+
 // Helper: emit element load from [base + idx * stride] according to elem_code
 // elem_code: 0=8B, 1=u8, -1=i8, 2=u16, -2=i16, 4=u32, -4=i32, 5=f32(widened to f64 bits)
 fn a64_emit_elem_load(a: mut Arm64Asm, dst: i32, base: i32, idx: i32, ec: i64) {
@@ -4017,7 +4038,13 @@ fn emit_arm64_function(a: mut Arm64Asm, f: IrFn, fns: List<IrFn>, jts: List<List
                     a64_lea_data(mut a, X9, DATA_EMPTY_STR)
                     store_slot_gpr(mut a, fr, ins.id, X9)
                 },
-                OsSleep | DlClose | ThreadJoin | CryptoRandom => {},
+                OsSleep => {
+                    if not is_darwin_os(a.os) {
+                        load_slot_gpr(mut a, fr, X0, ins.a)
+                        a64_sleep_linux(mut a)
+                    }
+                },
+                DlClose | ThreadJoin | CryptoRandom => {},
 
                 Assert => {
                     if ins.imm2 == 1 {

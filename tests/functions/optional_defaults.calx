@@ -1,0 +1,54 @@
+// The payload can own memory. An absent value never owns any.
+import std.probe.{Counts}
+
+enum Tag {
+    Text(String)
+}
+
+struct Slot {
+    index: i32
+}
+
+impl Slot {
+    fn describe(self, items: List<u8>? = none, tag: Tag? = none) -> String {
+        return "{self.index} {items} {tag != none}"
+    }
+}
+
+fn present(items: own List<String>? = none) -> bool {
+    return items != none
+}
+
+@handle
+struct Ticket {
+    id: i32
+}
+
+impl Ticket {
+    fn drop(mut self) {
+        println("drop {self.id}")
+    }
+}
+
+fn consume(ticket: own Ticket? = none) {
+    println("{ticket != none}")
+}
+
+fn main() {
+    // Only an explicitly supplied handle has a drop to run.
+    consume()                               // out: false
+    consume(none)                           // out: false
+    consume(some(Ticket { id: 7 }))          // out: true
+    // out: drop 7
+    let slot = Slot { index: 3 }
+    println(slot.describe())                                   // out: 3 none false
+    println(slot.describe(none))                               // out: 3 none false
+    println(slot.describe(items: some([])))                    // out: 3 some([]) false
+    println(slot.describe(some([7, 255])))                     // out: 3 some([7, 255]) false
+    println(slot.describe(tag: some(Tag.Text("a"))))           // out: 3 none true
+    let before = unsafe { Counts.now() }
+    let missing = present()
+    assert(unsafe { Counts.now() }.since(before).allocations == 0)
+    println("{missing} {present(none)} {present(some([]))}")   // out: false false true
+    println("{present(items: some([String("x")]))}")           // out: true
+}

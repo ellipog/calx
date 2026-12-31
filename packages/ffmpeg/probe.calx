@@ -1,0 +1,258 @@
+/// What's in a file: its streams, their sizes and times, and each packet.
+///
+/// Every time is a whole number of its stream's own units, as the file has it, with the unit beside it.
+import media.time.{rescale, Round}
+import std.json
+import std.json.{Json}
+import std.fs.{is_file}
+import tools.{MediaError, part_url, Tools}
+
+/// The length of one unit of a stream's times, in seconds, as a fraction: 1/90000.
+pub struct Base {
+    pub num: i64
+    pub den: i64
+}
+
+impl Base {
+    /// So many units in microseconds. `none` when that's more than an `i64` holds.
+    pub fn micros(self, units: i64, how: Round) -> i64? {
+        let num = self.num.checked_mul(1000000) else return none
+        return rescale(units, num, self.den, how)
+    }
+}
+
+pub enum Kind {
+    Video
+    Audio
+    Subtitles
+    /// A timecode, an attached file, or anything else that isn't played.
+    Other
+}
+
+pub struct Tag {
+    pub name: String
+    pub value: String
+}
+
+pub struct Stream {
+    pub index: u32
+    pub kind: Kind
+    /// FFmpeg's name for the codec, such as `h264`, `aac` or `pcm_s16le`.
+    pub codec: String
+    pub base: Base
+    /// When it starts, and how long it lasts, by what the file says of itself, or `none` where it doesn't.
+    /// In MP4 in pieces and Matroska that's 0 for sound that starts later, and `packets` says when it does.
+    pub start: i64?
+    pub duration: i64?
+    /// How many packets there are, where the file says.
+    pub packets: u64?
+    /// For video.
+    pub width: u32
+    pub height: u32
+    pub pixels: String
+    pub profile: String
+    pub level: i64
+    /// The most frames that are out of order.
+    pub b_frames: u32
+    /// For sound.
+    pub rate: u32
+    pub channels: u32
+    pub format: String
+    /// A hash of what a decoder needs before the first packet, or nothing where there's no such thing.
+    pub setup: String
+    pub tags: List<Tag>
+}
+
+impl Stream {
+    /// What the track is called: MP4 keeps that as its handler's name, and others as a title.
+    pub fn title(self) -> String? {
+        let named = self.tag("title") ?? self.tag("handler_name") ?? String()
+        return if named.is_empty() or named == "VideoHandler" or named == "SoundHandler" { none } else { some(named) }
+    }
+
+    pub fn tag(self, name: String) -> String? {
+        return tag_in(self.tags, name)
+    }
+}
+
+fn tag_in(tags: List<Tag>, name: String) -> String? {
+    for t in tags {
+        if t.name.to_lower_root() == name.to_lower_root() {
+            return some(t.value.copy())
+        }
+    }
+    return none
+}
+
+pub struct Info {
+    /// The kind of file, by FFmpeg's names for it: `mov,mp4,m4a,3gp,3g2,mj2` or `matroska,webm`.
+    pub format: String
+    /// When its first packet is shown, in microseconds, where it says. What a program that plays or copies
+    /// it counts from.
+    pub start: i64?
+    /// Its length in microseconds, where it says. MP4 counts from `start`, and Matroska from 0.
+    pub micros: i64?
+    pub size: u64
+    pub streams: List<Stream>
+    pub tags: List<Tag>
+}
+
+impl Info {
+    pub fn tag(self, name: String) -> String? {
+        return tag_in(self.tags, name)
+    }
+
+    /// Those of one kind, in order.
+    pub fn of(self, kind: Kind) -> List<Stream> {
+        return self.streams.filter(|s| s.kind == kind)
+    }
+}
+
+/// One packet as it's in the file.
+pub struct Packed {
+    pub stream: u32
+    pub pts: i64?
+    pub dts: i64?
+    pub duration: i64
+    pub key: bool
+    pub size: u64
+    /// Where the packet starts in the file, when the demuxer knows.
+    pub pos: u64? = none
+    /// A hash of its bytes, if they were asked for.
+    pub hash: String
+}
+
+/// One picture as it's decoded, in the order they're shown.
+pub struct Shown {
+    pub pts: i64?
+    pub key: bool
+    /// `I`, `P` or `B`.
+    pub kind: String
+}
+
+fn text_of(j: Json, name: String) -> String {
+    return match j.get(name) {
+        some(v) => v.as_str() ?? String(),
+        none => String(),
+    }
+}
+
+// A number, which ffprobe writes as one in some places and as text in others.
+fn number_of(j: Json, name: String) -> i64? {
+    let v = j.get(name) else return none
+    if let n = v.as_i64() {
+        return some(n)
+    }
+    let s = v.as_str() else return none
+    return i64.parse(s)
+}
+
+// A number that can't be below 0, or 0 where it isn't there.
+fn count_of(j: Json, name: String) -> u64 {
+    return u64.wrap((number_of(j, name) ?? 0).max(0))
+}
+
+fn small(j: Json, name: String) -> u32 {
+    return u32.wrap(count_of(j, name).min(u64(u32.MAX)))
+}
+
+fn list_of(j: Json, name: String) -> List<Json> {
+    return match j.get(name) {
+        some(Array(xs)) => xs,
+        _ => [],
+    }
+}
+
+fn tags_of(j: Json) -> List<Tag> {
+    var out = List<Tag>()
+    if let t = j.get("tags") {
+        for name in t.keys() {
+            out.push(Tag { name: name.copy(), value: text_of(t, name) })
+        }
+    }
+    return out
+}
+
+// "12.345678" seconds as microseconds, without going through a float.
+fn micros(s: String) -> i64? {
+    let (whole, part) = s.split_once(".") ?? (s.copy(), String())
+    let digits = part.pad_end(6, '0')
+    let a = i64.parse(whole) else return none
+    let b = i64.parse(digits[..6]) else return none
+    return some(a * 1000000 + (if whole.starts_with("-") { 0 - b } else { b }))
+}
+
+fn stream_of(j: Json) -> Stream {
+    let kind = match text_of(j, "codec_type") {
+        "video" => Kind.Video,
+        "audio" => Kind.Audio,
+        "subtitle" => Kind.Subtitles,
+        _ => Kind.Other,
+    }
+    let (num, den) = text_of(j, "time_base").split_once("/") ?? (String("1"), String("1"))
+    return Stream {
+        index: small(j, "index"), kind: kind, codec: text_of(j, "codec_name"),
+        base: Base { num: i64.parse(num) ?? 1, den: i64.parse(den) ?? 1 },
+        start: number_of(j, "start_pts"), duration: number_of(j, "duration_ts"),
+        packets: if j.get("nb_frames") == none { none } else { some(count_of(j, "nb_frames")) },
+        width: small(j, "width"), height: small(j, "height"), pixels: text_of(j, "pix_fmt"),
+        profile: text_of(j, "profile"), level: number_of(j, "level") ?? 0, b_frames: small(j, "has_b_frames"),
+        rate: small(j, "sample_rate"), channels: small(j, "channels"), format: text_of(j, "sample_fmt"),
+        setup: text_of(j, "extradata_hash"), tags: tags_of(j),
+    }
+}
+
+// What ffprobe says about the file at `at`, as JSON. A file it can't read is `Damaged`, and one that
+// isn't there isn't.
+fn asked(tools: Tools, at: String, until: u64?, what: List<String>) -> Json ! MediaError {
+    if not is_file(at) {
+        fail MediaError.BadInput("there's no file at {at}")
+    }
+    var args: List<String> = ["-of", "json"]
+    args.extend(what)
+    args.extend(["-i", part_url(at, until)])
+    let o = match tools.ask(args) {
+        ok(o) => o,
+        err(Failed(why)) => fail MediaError.Damaged(why),
+        err(e) => fail e,
+    }
+    return match json.parse(o.text()) {
+        ok(j) => j,
+        err(e) => fail MediaError.Failed("ffprobe's answer isn't JSON: {e}"),
+    }
+}
+
+/// What the file at `at` says of itself. Fails with `Damaged` when it isn't a file FFmpeg can read. With
+/// `until` it's read as if it ended at that byte.
+pub fn probe(tools: Tools, at: String, until: u64? = none) -> Info ! MediaError {
+    let j = try asked(tools, at, until, ["-show_format", "-show_streams", "-show_data_hash", "sha256"])
+    let f = j.get("format") else fail MediaError.Damaged("it has no format")
+    return Info {
+        format: text_of(f, "format_name"), start: micros(text_of(f, "start_time")), micros: micros(text_of(f, "duration")),
+        size: count_of(f, "size"),
+        streams: list_of(j, "streams").map(|s| stream_of(s)), tags: tags_of(f),
+    }
+}
+
+/// Every packet of the file, in the order they're in it. With `hashes`, each has one of its bytes, by
+/// which the same packet is known in another file. With `until` it's read as if it ended at that byte.
+pub fn packets(tools: Tools, at: String, hashes: bool, until: u64? = none) -> List<Packed> ! MediaError {
+    var what: List<String> = ["-show_packets", "-show_entries", "packet=stream_index,pts,dts,duration,flags,size,pos{if hashes { ",data_hash" } else { "" }}"]
+    if hashes {
+        what.extend(["-show_data_hash", "sha256"])
+    }
+    let j = try asked(tools, at, until, what)
+    return list_of(j, "packets").map(|p| Packed {
+        stream: small(p, "stream_index"), pts: number_of(p, "pts"), dts: number_of(p, "dts"),
+        duration: number_of(p, "duration") ?? 0, key: text_of(p, "flags").contains("K"),
+        size: count_of(p, "size"), pos: u64.parse(text_of(p, "pos")), hash: text_of(p, "data_hash"),
+    })
+}
+
+/// Every picture of the first video stream as it comes out of the decoder.
+pub fn frames(tools: Tools, at: String) -> List<Shown> ! MediaError {
+    let j = try asked(tools, at, none, ["-select_streams", "v:0", "-show_frames", "-show_entries", "frame=pts,key_frame,pict_type"])
+    return list_of(j, "frames").map(|f| Shown {
+        pts: number_of(f, "pts"), key: number_of(f, "key_frame") == some(1), kind: text_of(f, "pict_type"),
+    })
+}

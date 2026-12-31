@@ -1,0 +1,300 @@
+// The recorder and those who control it, over a network that loses, doubles and reorders: a controller
+// that leaves, one that comes back, one from before a restart, and three that ask for everything at once.
+module tests.commands
+
+import media.control.{Answer, Client, Command, Limits, Refusal, Server}
+import media.fake.files.{FakeFiles}
+import media.fake.net.{FakeNet}
+import media.picture.{converted, scene}
+import media.time.{TICKS}
+import replay.window.{Window}
+import std.random.{Random}
+
+import clip.{play}
+import pipeline.{CANCEL, number_body, PAUSE, Pipeline, Plan, RESUME, SAVE, save_body, START, STATUS, STOP}
+import rig.{config, disk, encoder, MS, plan, recorder, settings}
+
+const SECOND: u64 = 1000 * MS
+
+/// A recorder with its server at end 0 of a network, and its clients at the others.
+struct World {
+    p: Pipeline<Window, FakeFiles>
+    server: Server
+    net: FakeNet
+    clients: List<Client>
+    now: u64 = 0
+    /// Commands that reached the recorder, as client and number.
+    did: List<(u64, u64)> = []
+    /// What each client has heard.
+    heard: List<(u64, u64, Answer)> = []
+}
+
+fn world(seed: u64, session: u64, files: own FakeFiles, how: own Plan) -> World {
+    var clients = List<Client>()
+    for i in 1..4u64 {
+        clients.push(Client.new(i, 300))
+    }
+    return World {
+        p: Pipeline.new(how, encoder(), Window.new(config(), 2), files), server: Server.new(session, Limits { size: 300, answers: 500 }),
+        net: FakeNet.new(seed, MS, 20 * MS, false), clients: clients,
+    }
+}
+
+impl World {
+    /// One turn of 4 ms for everything there is.
+    fn turn(mut self) {
+        self.now += 4 * MS
+        self.net.advance(4 * MS)
+        while let a = self.net.take(0) {
+            match self.server.receive(a.bytes, self.now) {
+                Do(c) => {
+                    if let m = self.server.expired(c, self.now) {
+                        _ = self.net.send(0, a.from, m)
+                        continue
+                    }
+                    let what = (c.client, c.number)
+                    assert(not self.did.contains(what), "{what} was done twice")
+                    self.did.push(what)
+                    if let back = self.p.ask(c, self.now) {
+                        _ = self.net.send(0, a.from, self.server.finish(back, Answer.Refused(Refusal.Busy))!)
+                    }
+                }
+                Send(m) => _ = self.net.send(0, a.from, m),
+                Wait => {}
+            }
+        }
+        self.p.turn(self.now)
+        for r in self.p.take_replies() {
+            // Exactly one reply comes for each command.
+            let m = self.server.finish(r.command, r.answer) else panic("{r.command.number} ended twice")
+            _ = self.net.send(0, u32.wrap(r.command.client), m)
+        }
+        for i in 0..self.clients.len() {
+            let end = u32.wrap(i) + 1
+            if self.now % (40 * MS) == 0 {
+                for m in self.clients[i].again() {
+                    _ = self.net.send(end, 0, m)
+                }
+            }
+            while let a = self.net.take(end) {
+                for e in self.clients[i].receive(a.bytes) {
+                    match e {
+                        Answered(n, answer) => self.heard.push((u64(end), n, answer.copy())),
+                        Late(n, answer) => self.heard.push((u64(end), n, answer.copy())),
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    fn run(mut self, ms: u64) {
+        for _ in 0..ms / 4 {
+            self.turn()
+        }
+    }
+
+    fn ask(mut self, client: u64, kind: u32, body: List<u8>) -> u64 {
+        let (n, m) = self.clients[usize.wrap(client) - 1].request(kind, body, self.now, 60 * SECOND)!
+        _ = self.net.send(u32.wrap(client), 0, m)
+        return n
+    }
+
+    fn greet(mut self) {
+        for i in 0..self.clients.len() {
+            _ = self.net.send(u32.wrap(i) + 1, 0, self.clients[i].hello(self.now, 60 * SECOND).1)
+        }
+        self.run(400)
+    }
+
+    /// The answers a client has heard to a request.
+    fn answers(self, client: u64, n: u64) -> List<String> {
+        var out = List<String>()
+        for (c, number, a) in self.heard {
+            if c == client and number == n {
+                out.push(match a {
+                    Done(b) => "done {String.from_utf8(b.copy()) ?? "?"}",
+                    Failed(b) => "failed {String.from_utf8(b.copy()) ?? "?"}",
+                    Refused(r) => "refused {r}",
+                })
+            }
+        }
+        return out
+    }
+}
+
+fn length(ms: i64) -> i64 {
+    return ms * (TICKS / 1000)
+}
+
+/// Plays a clip, holds its pictures against what was made up, and gives how many there are.
+fn pictures(files: mut FakeFiles, path: String) -> usize {
+    let c = play(mut files, path)!
+    for s in c.shown {
+        assert(s.picture == converted(scene(s.id, 64, 32), settings().format)!)
+    }
+    return c.shown.len()
+}
+
+fn leaving() {
+    // 06-STAGE-CTRLLOSS and 06-CTL-EXIT: the controller is gone right after it has asked for a clip.
+    // Frames go on, the clip is written, and nobody hears of it.
+    var p = plan(70)
+    p.notices = 4
+    p.block = 3000
+    var w = world(1, 70, disk(), p)
+    w.greet()
+    _ = w.ask(1, START, [])
+    w.run(3000)
+    let n = w.ask(1, SAVE, save_body(length(2000), "alone"))
+    w.run(40)
+    println("{w.p.is_saving()} {w.answers(1, n)}")    // out: true []
+    w.net.cut(1, 0)
+    let before = w.p.tally.frames
+    w.run(5000)
+    println("{w.p.state()} {w.p.tally.frames - before} {w.p.files.names("clips")} {w.answers(1, n)}")    // out: Running 300 [alone] []
+
+    // 06-CTL-RECONNECT: it's back, asks again and hears what became of it. There's still one clip.
+    w.net.join(1, 0)
+    w.run(200)
+    println("{w.answers(1, n)} {w.p.files.names("clips")} {pictures(mut w.p.files, "clips/alone")}")    // out: [done clips/alone] [alone] 148
+
+    // Notices that nobody took: the newest are kept, up to the room there is.
+    for _ in 0..5 {
+        _ = w.ask(1, PAUSE, [])
+        w.run(100)
+        _ = w.ask(1, RESUME, [])
+        w.run(100)
+    }
+    var kept = 0
+    while w.p.take_notice() != none {
+        kept += 1
+    }
+    println("{kept} {w.p.tally.unheard}")    // out: 4 9
+
+    // 06-STAGE-RESTART and 06-CTL-STALE: another recorder is there now, and doesn't take the old one's
+    // numbers for its own.
+    let old = w.ask(1, SAVE, save_body(length(1000), "old"))
+    w.run(100)
+    var next = world(2, 71, w.p.files.copy(), plan(71))
+    next.clients = w.clients.copy()
+    let stale = next.ask(1, CANCEL, number_body(old))
+    next.run(100)
+    println("{next.answers(1, stale)} {next.did.len()} {next.clients[0].session()}")    // out: [refused Restarted(71)] 0 71
+    _ = next.ask(1, START, [])
+    next.run(1500)
+    let fresh = next.ask(1, SAVE, save_body(length(500), "fresh"))
+    next.run(200)
+    println("{next.answers(1, fresh)} {next.p.files.names("clips")}")    // out: [done clips/fresh] [alone, fresh, old]
+}
+
+fn together() {
+    // 06-STAGE-CONCURRENT: three clients at once. Each command is done once at most and has one outcome,
+    // and that's what happened: a clip is there and plays if and only if its save says so.
+    var totals = [0; 6]
+    for seed in 0..12u64 {
+        var random = Random.new(seed)
+        var p = plan(seed + 100)
+        p.block = 300 + usize.wrap(random.below(3000))
+        p.saves = 2
+        var w = world(seed, seed + 100, disk(), p)
+        w.net.set_faults(100, 100)
+        w.greet()
+        _ = w.ask(1, START, [])
+        w.run(1000)
+        // A save's client, number and clip.
+        var saves = List<(u64, u64, String)>()
+        var asked = List<(u64, u64)>()
+        // A cancel's client and number, and whether the save was that client's own.
+        var cancels = List<(u64, u64, bool)>()
+        for step in 0..1500 {
+            w.turn()
+            if random.below(12) != 0 {
+                continue
+            }
+            let c = random.below(3) + 1
+            let kind = random.below(20)
+            var n: u64 = 0
+            if kind < 10 {
+                // Now and then two want the same name.
+                let name = if random.below(4) == 0 { "shared{random.below(3)}" } else { "c{c} {step}" }
+                n = w.ask(c, SAVE, save_body(length(100 + i64.wrap(random.below(3000))), name))
+                saves.push((c, n, name))
+            } else if kind < 15 and not saves.is_empty() {
+                let (_, number, _) = saves[saves.len() - 1 - usize.wrap(random.below(u64(saves.len()).min(3)))]
+                // Another client's save isn't theirs to cancel, unless they have one of that number too.
+                n = w.ask(c, CANCEL, number_body(number))
+                cancels.push((c, n, saves.any(|s| s.0 == c and s.1 == number)))
+            } else {
+                n = w.ask(c, [PAUSE, RESUME, RESUME, STATUS, STOP][usize.wrap(kind.max(15) - 15)], [])
+                if kind == 19 {
+                    asked.push((c, n))
+                    n = w.ask(c, START, [])
+                }
+            }
+            asked.push((c, n))
+        }
+        w.net.set_faults(0, 0)
+        w.run(6000)
+        for (c, n) in asked {
+            assert(w.answers(c, n).len() == 1, "{c} {n}: {w.answers(c, n)}")
+        }
+        var (clips, cancelled) = (0usize, 0)
+        for (c, n, name) in saves {
+            let said = w.answers(c, n).join(" and ")
+            if said.starts_with("done ") {
+                assert(said == "done clips/{name}" and pictures(mut w.p.files, "clips/{name}") > 0)
+                clips += 1
+                totals[0] += 1
+            } else if said == "failed it was cancelled" {
+                totals[1] += 1
+                cancelled += 1
+            } else if said == "refused Busy" {
+                totals[2] += 1
+            } else {
+                assert(said == "failed Taken" or said == "failed Nothing", said)
+                totals[3] += 1
+            }
+        }
+        for (c, n, is_own) in cancels {
+            let said = w.answers(c, n).join(" and ")
+            assert(said == "failed no such save" or (said == "done " and is_own), said)
+            cancelled -= if said == "done " { 1 } else { 0 }
+            totals[4] += if is_own { 0 } else { 1 }
+        }
+        assert(cancelled == 0)
+        assert(w.p.files.names("clips").len() == clips and w.p.files.names("state").is_empty())
+        // Neither of the store's two places for a save is still taken.
+        assert(not w.p.is_saving())
+        for _ in 0..2 {
+            _ = w.p.store.open(TICKS)!
+        }
+        totals[5] += i32.wrap(w.server.counts().repeated)
+    }
+    println("{totals}")    // out: [521, 18, 62, 146, 196, 2451]
+}
+
+/// Whoever asks how it is, at any moment between two turns, takes no time from the encoder.
+fn asking() {
+    for early in 0..5u64 {
+        var p = recorder(plan(1))
+        _ = p.start(0)
+        for n in 1..1000u64 {
+            let now = n * 4 * MS
+            if early > 0 {
+                let c = Command { client: 1, number: n, kind: STATUS, body: [], until: u64.MAX }
+                assert(p.ask(c, now - 4 * MS + early * MS) == none and p.take_replies().len() == 1)
+            }
+            p.turn(now)
+            while p.take_notice() != none {
+            }
+        }
+        assert(p.tally.dropped == 0 and p.tally.video > 230, "{early}: {p.tally.dropped} dropped, {p.tally.video} retained")
+    }
+}
+
+fn main() {
+    asking()
+    leaving()
+    together()
+}

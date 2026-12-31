@@ -1,0 +1,748 @@
+/// Direct3D 11: devices, textures that stay on the GPU, sharing them between devices, and the
+/// passes that make a captured surface into what an encoder takes.
+///
+/// Its rules, which aren't Direct3D 12's (`winmedia.d3d12`):
+/// - A device is used from any thread, by one value of `Device` for each, from `share`. Its calls
+///   run in the order they're made, and a texture needs no states or barriers.
+/// - Between two devices nothing is in order by itself. A keyed texture is used only while the
+///   device holds its mutex, which is checked; one shared with `Sharing.Fenced` needs a `Fence`,
+///   which isn't.
+/// - What the CPU reads is a `Reader`, a texture of its own, which is mapped once at a time.
+module d3d11
+
+import pattern.{Rect, parts}
+import winmedia.{Event, WinError, WinHandle, check}
+
+@repr(c)
+struct Facts {
+    luid: i64
+    memory: u64
+    vendor: u32
+    device: u32
+    software: u32
+    reserved: u32
+}
+
+// The constants of `compose`, as c/shaders.hlsl lays them out.
+@repr(c)
+struct Pass {
+    crop_x: f32
+    crop_y: f32
+    scale_x: f32
+    scale_y: f32
+    origin_x: f32
+    origin_y: f32
+    surface_x: f32
+    surface_y: f32
+    rotation: u32
+    hdr: u32
+    gain: f32
+    knee: f32
+    cursor_x: i32
+    cursor_y: i32
+    cursor_width: i32
+    cursor_height: i32
+    scaled: u32
+    unused: [u32; 3]
+}
+
+extern "C" {
+    fn wm11_adapter(at: u32, out: *Facts, name: *u8, room: usize, len: *usize) -> i32
+    fn wm11_device_new(kind: i32, luid: i64, out: **u8) -> i32
+    fn wm11_device_share(d: *u8) -> i32
+    fn wm11_device_drop(d: *u8) -> i32
+    fn wm11_device_status(d: *u8) -> i32
+    fn wm11_device_lose(d: *u8) -> i32
+    fn wm11_device_luid(d: *u8) -> i64
+    fn wm11_device_raw(d: *u8) -> usize
+    fn wm11_moves(d: *u8, kind: u32) -> i64
+    fn wm11_flush(d: *u8) -> i32
+    fn wm11_texture_new(d: *u8, width: u32, height: u32, format: u32, kind: u32, encoder: u32, out: **u8) -> i32
+    fn wm11_texture_open(d: *u8, handle: usize, out: **u8) -> i32
+    fn wm11_texture_drop(t: *u8) -> i32
+    fn wm11_texture_facts(t: *u8, out: *u32)
+    fn wm11_texture_raw(t: *u8) -> usize
+    fn wm11_texture_again(t: *u8) -> i32
+    fn wm11_texture_handle(t: *u8, out: *usize) -> i32
+    fn wm11_acquire(t: *u8, key: u64, ms: u32) -> i32
+    fn wm11_release(t: *u8, key: u64) -> i32
+    fn wm11_copy(from: *u8, into: *u8) -> i32
+    fn wm11_copy_corner(from: *u8, into: *u8, width: u32, height: u32) -> i32
+    fn wm11_write(t: *u8, bytes: *const u8, n: usize, pitch: u32) -> i32
+    fn wm11_fill(t: *u8, plane: u32, colour: *const f32, rects: *const i32, n: u32) -> i32
+    fn wm11_map(t: *u8, wait: u32) -> i32
+    fn wm11_unmap(t: *u8) -> i32
+    fn wm11_rows(t: *u8, row: u32, out: *u8, n: usize) -> i32
+    fn wm11_compose(from: *u8, cursor: *u8, into: *u8, look: *const Pass, at: *const i32) -> i32
+    fn wm11_to_nv12(from: *u8, into: *u8, matrix: *const f32) -> i32
+    fn wm11_fence_new(d: *u8, from: u64, out: **u8) -> i32
+    fn wm11_fence_open(d: *u8, handle: usize, out: **u8) -> i32
+    fn wm11_fence_drop(f: *u8) -> i32
+    fn wm11_fence_handle(f: *u8, out: *usize) -> i32
+    fn wm11_fence_done(f: *u8) -> u64
+    fn wm11_fence_status(f: *u8) -> i32
+    fn wm11_signal(f: *u8, value: u64) -> i32
+    fn wm11_wait(f: *u8, value: u64) -> i32
+    fn wm11_fence_event(f: *u8, value: u64, event: usize) -> i32
+}
+
+const FOREVER: u32 = 0xffffffff
+
+/// A GPU, or the system's software one.
+pub struct Adapter {
+    pub name: String
+    /// The number Windows knows it by until it's started again.
+    pub luid: i64
+    /// Who made it: 0x10de for NVIDIA, 0x1002 for AMD, 0x8086 for Intel.
+    pub vendor: u32
+    pub device: u32
+    /// Its own memory, in bytes.
+    pub memory: u64
+    pub software: bool
+}
+
+/// The adapters, the one the first display is on first.
+pub fn adapters() -> List<Adapter> ! WinError {
+    var out: List<Adapter> = []
+    loop {
+        var facts = Facts { luid: 0, memory: 0, vendor: 0, device: 0, software: 0, reserved: 0 }
+        var name = List<u8>()
+        name.reserve(512)
+        let hr = unsafe {
+            var n: usize = 0
+            let hr = wm11_adapter(u32.wrap(out.len()), addr_of(mut facts), name.as_mut_ptr(), 512, addr_of(mut n))
+            name.set_len(n)
+            hr
+        }
+        // DXGI_ERROR_NOT_FOUND, past the last.
+        if u32.wrap(hr) == 0x887a0002 {
+            return out
+        }
+        try check(hr, "listing the adapters")
+        out.push(Adapter {
+            name: String.from_utf8(name) ?? String(""),
+            luid: facts.luid,
+            vendor: facts.vendor,
+            device: facts.device,
+            memory: facts.memory,
+            software: facts.software != 0,
+        })
+    }
+}
+
+/// How a texture's pixels are laid out.
+pub enum Format: u32 {
+    /// Four half floats, red first: scRGB, linear, with 1.0 at 80 nits. What an HDR desktop is in.
+    Rgba16f = 10
+    /// Blue, green, red and alpha, a byte each, as sRGB. What an SDR desktop is in.
+    Bgra8 = 87
+    /// A plane of luma, then one of chroma at half the size both ways. What encoders take.
+    Nv12 = 103
+}
+
+/// Who else may use a texture.
+pub enum Sharing {
+    /// Only the device it was made on.
+    Alone
+    /// Another device too, one at a time: whoever holds the mutex.
+    Keyed
+    /// Another device too, Direct3D 12's included, in an order a `Fence` gives.
+    Fenced
+}
+
+/// How many times pixels were moved, and which way. A driver may copy more on its own, which
+/// nothing here can see.
+pub struct Moves {
+    /// From the CPU to the GPU.
+    pub up: i64
+    /// From the GPU to the CPU.
+    pub down: i64
+    /// From one of the GPU's textures to another as they are.
+    pub across: i64
+    /// Passes of a shader, each of which reads one of the GPU's textures and writes another.
+    pub drawn: i64
+}
+
+/// A Direct3D 11 device and its context.
+///
+/// A device lasts until every value of it, and everything made on it, is gone.
+@handle
+pub struct Device {
+    d: *u8
+}
+
+// The device is Direct3D's own to share, its context takes one call at a time, and what's counted
+// here is counted atomically.
+unsafe impl Send for Device {}
+
+impl Device {
+    fn open(kind: i32, luid: i64) -> Device ! WinError {
+        var d = unsafe { Device { d: null_ptr() } }
+        try check(unsafe { wm11_device_new(kind, luid, addr_of(mut d.d)) }, "making a Direct3D 11 device")
+        return d
+    }
+
+    /// The first adapter's device, which is the first display's.
+    pub fn first() -> Device ! WinError {
+        return try Device.open(2, 0)
+    }
+
+    /// A device on the adapter `luid`, from `adapters`.
+    pub fn on(luid: i64) -> Device ! WinError {
+        return try Device.open(1, luid)
+    }
+
+    /// A device whose GPU is the CPU, which every Windows has. It's for tests: it draws what a GPU
+    /// draws, slowly.
+    pub fn software() -> Device ! WinError {
+        return try Device.open(0, 0)
+    }
+
+    /// A software device that `lose` can remove, for testing what a program does then. It stands on
+    /// a Direct3D 12 device, of which an adapter has one: after a loss, another can be made only
+    /// once everything of the lost one is dropped.
+    pub fn losable() -> Device ! WinError {
+        return try Device.open(3, 0)
+    }
+
+    /// The same device, for another thread to use.
+    pub fn share(self) -> Device {
+        unsafe {
+            _ = wm11_device_share(self.d)
+            return Device { d: self.d }
+        }
+    }
+
+    /// The adapter it's on, as its `luid`.
+    pub fn adapter(self) -> i64 {
+        return unsafe { wm11_device_luid(self.d) }
+    }
+
+    /// Fails if the GPU went away. Everything made on the device is then gone with it: drop it all,
+    /// and make a new one. Each call that uses the GPU says so too.
+    pub fn alive(self) ! WinError {
+        try check(unsafe { wm11_device_status(self.d) }, "using the GPU")
+    }
+
+    /// Removes a `losable` device, as unplugging the GPU does. Fails with `UNSUPPORTED` for others. Let
+    /// what it was asked to draw finish first, as for `d3d12.Device.lose`.
+    pub fn lose(self) ! WinError {
+        try check(unsafe { wm11_device_lose(self.d) }, "removing the device")
+    }
+
+    /// The pixels moved on this device so far.
+    pub fn moves(self) -> Moves {
+        return unsafe {
+            Moves {
+                up: wm11_moves(self.d, 0),
+                down: wm11_moves(self.d, 1),
+                across: wm11_moves(self.d, 2),
+                drawn: wm11_moves(self.d, 3),
+            }
+        }
+    }
+
+    /// Gives the GPU what's been asked of it so far, rather than waiting for more.
+    pub fn flush(self) ! WinError {
+        try check(unsafe { wm11_flush(self.d) }, "handing the GPU its work")
+    }
+
+    /// The `ID3D11Device`, for a C function that takes one. It's good while this value lives.
+    pub unsafe fn raw(self) -> usize {
+        return unsafe { wm11_device_raw(self.d) }
+    }
+
+    /// The device's record in C, a `Dev11*`, for the package's own files.
+    pub unsafe fn record(self) -> usize {
+        return unsafe { self.d.addr() }
+    }
+
+    /// A texture on the GPU, whose pixels are anything until it's drawn to. `encoder` says one of
+    /// the system's encoders is to read it, which takes a format the adapter's encoder knows. Neither side can be
+    /// over 16,384, and NV12's have to be even.
+    pub fn texture(self, width: u32, height: u32, format: Format, sharing: Sharing = Sharing.Alone, encoder: bool = false) -> Texture ! WinError {
+        let kind = match sharing {
+            Alone => 0u32,
+            Keyed => 1,
+            Fenced => 2,
+        }
+        return try self.make(width, height, u32(format), kind, encoder, "making a texture")
+    }
+
+    fn make(self, width: u32, height: u32, format: u32, kind: u32, encoder: bool, doing: str) -> Texture ! WinError {
+        unsafe {
+            var t = Texture { t: null_ptr() }
+            try check(wm11_texture_new(self.d, width, height, format, kind, if encoder { 1 } else { 0 }, addr_of(mut t.t)), doing)
+            return t
+        }
+    }
+
+    /// The texture another device on the same adapter shared as `handle`.
+    pub fn open_texture(self, handle: WinHandle) -> Texture ! WinError {
+        unsafe {
+            var t = Texture { t: null_ptr() }
+            try check(wm11_texture_open(self.d, handle.raw(), addr_of(mut t.t)), "opening a shared texture")
+            return t
+        }
+    }
+
+    /// A texture the CPU can read, for copies of ones like `like`.
+    pub fn reader(self, like: Texture) -> Reader ! WinError {
+        let t = try self.make(like.width(), like.height(), like.format_number(), 3, false, "making a texture to read")
+        return Reader { t: t }
+    }
+
+    /// Reads a whole texture back to the CPU: a copy across the bus, counted in `moves().down`, and
+    /// a wait until the GPU is done with everything before it. A recording never needs it.
+    pub fn read_back(self, from: Texture) -> Pixels ! WinError {
+        let reader = try self.reader(from)
+        try reader.copy_from(from)
+        try reader.map()
+        let pixels = try reader.pixels()
+        try reader.unmap()
+        return pixels
+    }
+
+    /// A fence at `from`, for telling when the GPU is done, on this device or on others.
+    pub fn fence(self, from: u64 = 0) -> Fence ! WinError {
+        unsafe {
+            var f = Fence { f: null_ptr() }
+            try check(wm11_fence_new(self.d, from, addr_of(mut f.f)), "making a fence")
+            return f
+        }
+    }
+
+    /// The fence another device shared as `handle`.
+    pub fn open_fence(self, handle: WinHandle) -> Fence ! WinError {
+        unsafe {
+            var f = Fence { f: null_ptr() }
+            try check(wm11_fence_open(self.d, handle.raw(), addr_of(mut f.f)), "opening a shared fence")
+            return f
+        }
+    }
+
+    fn drop(mut self) {
+        unsafe {
+            if not self.d.is_null() {
+                _ = wm11_device_drop(self.d)
+            }
+        }
+    }
+}
+
+/// The turns a display's picture is rotated by, as Windows' settings name them. A surface that's
+/// taken from the display itself lies unturned.
+pub enum Rotation: u32 {
+    None = 0
+    Quarter = 1
+    Half = 2
+    ThreeQuarters = 3
+}
+
+/// How the light of a scRGB surface is made into SDR's.
+///
+/// Each of red, green and blue is divided by SDR's white, and negative ones are 0. What's up to
+/// `knee` stays as it is, and what's over it is rolled off towards 1: `knee + (1 - knee) * t /
+/// (1 + t)`, where `t = (x - knee) / (1 - knee)`. Then it's coded as sRGB.
+pub struct Hdr {
+    /// How many nits SDR's white has on this display, which its setting for SDR content says.
+    pub white: f32
+    /// From 0 to 1. At 1 all of SDR stays as it is, and what's brighter is cut off.
+    pub knee: f32 = 0.8
+}
+
+/// How `compose` turns a surface into a picture.
+pub struct Look {
+    /// The size of what's in the surface, as it lies there, or 0 for all of it.
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub rotation: Rotation = Rotation.None
+    /// For a surface that's scRGB. An SDR one is taken as it is.
+    pub hdr: Hdr? = none
+    /// The part of the upright picture that's shown, or `none` for all of it.
+    pub crop: Rect? = none
+    /// Where it goes in the output, which is black around it, or `none` to fill the output. At
+    /// another size than the part shown it's scaled.
+    pub place: Rect? = none
+}
+
+/// Which red, green and blue luma and chroma are made of, and the numbers they use.
+pub enum Colours {
+    /// HD's, with luma from 16 to 235. What players expect of a video that doesn't say.
+    Bt709
+    /// HD's, with luma from 0 to 255, which the video has to say.
+    Bt709Full
+    /// Standard definition's, with luma from 16 to 235.
+    Bt601
+}
+
+impl Colours {
+    // Each row gives luma, blue's chroma or red's chroma of red, green and blue from 0 to 1, and
+    // what's added, all from 0 to 1.
+    fn matrix(self) -> [f32; 12] {
+        let r = if self == Colours.Bt601 { 0.299 } else { 0.2126 }
+        let b = if self == Colours.Bt601 { 0.114 } else { 0.0722 }
+        let g = 1.0 - r - b
+        let full = self == Colours.Bt709Full
+        let y = if full { 1.0 } else { 219.0 / 255.0 }
+        let c = if full { 1.0 } else { 224.0 / 255.0 }
+        let base = if full { 0.0 } else { 16.0 / 255.0 }
+        let zero = 128.0 / 255.0
+        let u = c / (2.0 * (1.0 - b))
+        let v = c / (2.0 * (1.0 - r))
+        let rows = [y * r, y * g, y * b, base, 0.0 - u * r, 0.0 - u * g, u * (1.0 - b), zero, v * (1.0 - r), 0.0 - v * g, 0.0 - v * b, zero]
+        var out: [f32; 12] = [0.0; 12]
+        for i in 0usize..12 {
+            out[i] = f32.nearest(rows[i])
+        }
+        return out
+    }
+}
+
+/// A texture on the GPU.
+@handle
+pub struct Texture {
+    t: *u8
+}
+
+unsafe impl Send for Texture {}
+
+impl Texture {
+    fn fact(self, at: usize) -> u32 {
+        var facts: [u32; 4] = [0; 4]
+        unsafe { wm11_texture_facts(self.t, addr_of(mut facts[0])) }
+        return facts[at]
+    }
+
+    pub fn width(self) -> u32 {
+        return self.fact(0)
+    }
+
+    pub fn height(self) -> u32 {
+        return self.fact(1)
+    }
+
+    fn format_number(self) -> u32 {
+        return self.fact(2)
+    }
+
+    /// Its format, or `none` for one a source gave that isn't among `Format`'s.
+    pub fn format(self) -> Format? {
+        return Format.try_from(self.fact(2))
+    }
+
+    /// The `ID3D11Texture2D`, for a C function that takes one. It's good while this value lives.
+    pub unsafe fn raw(self) -> usize {
+        return unsafe { wm11_texture_raw(self.t) }
+    }
+
+    /// The texture whose record in C this is, a `Tex11*` that nothing else will drop.
+    pub unsafe fn from_record(record: *u8) -> Texture {
+        return unsafe { Texture { t: record } }
+    }
+
+    /// The texture's record in C, a `Tex11*`, for the package's own files.
+    pub unsafe fn record(self) -> usize {
+        return unsafe { self.t.addr() }
+    }
+
+    /// Another value of the same texture, for another thread.
+    pub fn share(self) -> Texture {
+        unsafe {
+            _ = wm11_texture_again(self.t)
+            return Texture { t: self.t }
+        }
+    }
+
+    /// A handle another device opens this texture with. Fails for one made with `Sharing.Alone`.
+    pub fn handle(self) -> WinHandle ! WinError {
+        unsafe {
+            var h: usize = 0
+            try check(wm11_texture_handle(self.t, addr_of(mut h)), "sharing a texture")
+            return WinHandle.adopted(h)
+        }
+    }
+
+    /// Waits until the mutex of a keyed texture is free with `key`, and holds it. The key is the
+    /// one its last holder released it with, 0 at first, so two devices take turns by giving each
+    /// other's.
+    pub fn acquire(self, key: u64) ! WinError {
+        try check(unsafe { wm11_acquire(self.t, key, FOREVER) }, "waiting for a shared texture")
+    }
+
+    /// As `acquire`, for at most `ms` milliseconds, and says whether it's held.
+    pub unsafe fn acquire_for(self, key: u64, ms: u32) -> bool ! WinError {
+        let hr = unsafe { wm11_acquire(self.t, key, ms) }
+        // DXGI_ERROR_WAIT_TIMEOUT.
+        if u32.wrap(hr) == 0x887a0027 {
+            return false
+        }
+        try check(hr, "waiting for a shared texture")
+        return true
+    }
+
+    /// Lets the mutex go, for whoever waits for `key`.
+    pub fn release(self, key: u64) ! WinError {
+        try check(unsafe { wm11_release(self.t, key) }, "letting a shared texture go")
+    }
+
+    /// Copies all of `from`, which is of the same device, size and format. Counted in
+    /// `moves().across`.
+    pub fn copy_from(self, from: Texture) ! WinError {
+        try check(unsafe { wm11_copy(from.t, self.t) }, "copying a texture")
+    }
+
+    /// Copies the first `width` by `height` pixels of `from`, of the same device and format, which
+    /// can be larger than what it holds. In NV12 both have to be even.
+    pub fn copy_corner(self, from: Texture, width: u32, height: u32) ! WinError {
+        try check(unsafe { wm11_copy_corner(from.t, self.t, width, height) }, "copying part of a texture")
+    }
+
+    /// Fills it from memory, where each row starts `pitch` bytes after the one before, so at least as
+    /// many as a row has. `bytes` are `pitch` for each row, and in NV12 half as many rows again for the
+    /// colours. With fewer it fails with `INVALID_ARGUMENT`. It's only for the kinds in `Format`.
+    /// Counted in `moves().up`.
+    pub fn write(self, bytes: List<u8>, pitch: u32) ! WinError {
+        try check(unsafe { wm11_write(self.t, bytes.as_ptr(), bytes.len(), pitch) }, "filling a texture")
+    }
+
+    /// Fills `at`, or everything for `none`, with one colour, given as red, green, blue and alpha.
+    /// Isn't for NV12.
+    pub fn fill(self, colour: [f32; 4], at: Rect?) ! WinError {
+        let all: [i32; 4] = [0; 4]
+        let rect = match at {
+            some(r) => [r.left, r.top, r.right, r.bottom],
+            none => all,
+        }
+        let n: u32 = if at == none { 0 } else { 1 }
+        try check(unsafe { wm11_fill(self.t, 0, addr_of(colour[0]), addr_of(rect[0]), n) }, "filling a texture")
+    }
+
+    /// Draws frame `number` of the test picture (`winmedia.pattern`).
+    pub fn draw_pattern(self, number: u32) ! WinError {
+        for p in parts(i32.wrap(self.width()), i32.wrap(self.height()), number) {
+            try self.fill([p.red, p.green, p.blue, 1.0], some(p.at))
+        }
+    }
+
+    /// Draws a surface as the system gave it upright into this BGRA texture, with `cursor` over it
+    /// if there's one. At the size it has, a pixel of an SDR surface comes out as it was; at
+    /// another, each is the mean of four points between its neighbours. Counted in `moves().drawn`.
+    pub fn compose(self, from: Texture, look: Look, cursor: Cursor?) ! WinError {
+        let surface_width = if look.width == 0 { from.width() } else { look.width }
+        let surface_height = if look.height == 0 { from.height() } else { look.height }
+        let turned = look.rotation == Rotation.Quarter or look.rotation == Rotation.ThreeQuarters
+        let width = i32.wrap(if turned { surface_height } else { surface_width })
+        let height = i32.wrap(if turned { surface_width } else { surface_height })
+        let crop = look.crop ?? Rect.new(0, 0, width, height)
+        let place = look.place ?? Rect.new(0, 0, i32.wrap(self.width()), i32.wrap(self.height()))
+        if crop.width() <= 0 or crop.height() <= 0 or crop.left < 0 or crop.top < 0 or crop.right > width or crop.bottom > height or place.width() <= 0 or place.height() <= 0 or surface_width > from.width() or surface_height > from.height() {
+            fail WinError.new("drawing a surface that isn't there", 0x80070057)
+        }
+        var pass = Pass {
+            crop_x: f32.nearest(crop.left),
+            crop_y: f32.nearest(crop.top),
+            scale_x: f32.nearest(crop.width()) / f32.nearest(place.width()),
+            scale_y: f32.nearest(crop.height()) / f32.nearest(place.height()),
+            origin_x: f32.nearest(place.left),
+            origin_y: f32.nearest(place.top),
+            surface_x: f32.nearest(surface_width),
+            surface_y: f32.nearest(surface_height),
+            rotation: u32(look.rotation),
+            hdr: 0,
+            gain: 1.0,
+            knee: 1.0,
+            cursor_x: 0,
+            cursor_y: 0,
+            cursor_width: 0,
+            cursor_height: 0,
+            scaled: if crop.width() == place.width() and crop.height() == place.height() { 0 } else { 1 },
+            unused: [0; 3],
+        }
+        if let light = look.hdr {
+            pass.hdr = 1
+            pass.gain = 80.0 / light.white
+            pass.knee = light.knee
+        }
+        let at = [place.left, place.top, place.right, place.bottom]
+        unsafe {
+            var over: *u8 = null_ptr()
+            if let c = cursor {
+                over = c.image.t
+                pass.cursor_x = c.x
+                pass.cursor_y = c.y
+                pass.cursor_width = i32.wrap(c.image.width())
+                pass.cursor_height = i32.wrap(c.image.height() / 2)
+            }
+            try check(wm11_compose(from.t, over, self.t, addr_of(pass), addr_of(at[0])), "drawing a surface")
+        }
+    }
+
+    /// Makes this NV12 texture from a BGRA one of the same size, with a shader. A chroma sample is
+    /// a quarter, a half and a quarter of three columns over two rows, which puts it where H.264
+    /// has it unless a video says otherwise. Counted in `moves().drawn`.
+    pub fn convert(self, from: Texture, colours: Colours = Colours.Bt709) ! WinError {
+        let matrix = colours.matrix()
+        try check(unsafe { wm11_to_nv12(from.t, self.t, addr_of(matrix[0])) }, "converting a picture to NV12")
+    }
+
+    fn drop(mut self) {
+        unsafe {
+            if not self.t.is_null() {
+                _ = wm11_texture_drop(self.t)
+            }
+        }
+    }
+}
+
+/// A mouse cursor to draw over a picture: its image, and where its corner is on the upright
+/// picture. The image is twice the cursor's height. Its upper half is blended over the picture by
+/// its alpha, and the lower half's colour is then xored with the result, which is how Windows
+/// shows a cursor that inverts what's under it.
+pub struct Cursor {
+    pub image: Texture
+    pub x: i32
+    pub y: i32
+}
+
+/// A texture the CPU reads. It's filled by a copy and mapped, then read, then unmapped, in that
+/// order: anything else fails with `INVALID_CALL`.
+pub struct Reader {
+    t: Texture
+}
+
+impl Reader {
+    /// Has the GPU copy `from` here, when it gets to it. Counted in `moves().down`. Fails while
+    /// it's mapped.
+    pub fn copy_from(self, from: Texture) ! WinError {
+        try check(unsafe { wm11_copy(from.t, self.t.t) }, "copying a texture to read")
+    }
+
+    /// Waits for the GPU to be done with the copy, and opens the pixels to the CPU.
+    pub fn map(self) ! WinError {
+        try check(unsafe { wm11_map(self.t.t, 1) }, "mapping a texture")
+    }
+
+    /// As `map`, if the GPU is done, and `false` at once if it isn't.
+    pub unsafe fn map_now(self) -> bool ! WinError {
+        let hr = unsafe { wm11_map(self.t.t, 0) }
+        // DXGI_ERROR_WAS_STILL_DRAWING.
+        if u32.wrap(hr) == 0x887a000a {
+            return false
+        }
+        try check(hr, "mapping a texture")
+        return true
+    }
+
+    /// The pixels, copied out of the mapped texture.
+    pub fn pixels(self) -> Pixels ! WinError {
+        let format = self.t.format() ?? Format.Bgra8
+        let width = usize(self.t.width())
+        let height = usize(self.t.height())
+        let row = match format {
+            Rgba16f => width * 8,
+            Bgra8 => width * 4,
+            Nv12 => width,
+        }
+        let rows = if format == Format.Nv12 { height * 3 / 2 } else { height }
+        var bytes = List<u8>()
+        bytes.reserve(row * rows)
+        unsafe {
+            try check(wm11_rows(self.t.t, u32.wrap(row), bytes.as_mut_ptr(), row * rows), "reading a mapped texture")
+            bytes.set_len(row * rows)
+        }
+        return Pixels { width: width, height: height, format: format, row: row, bytes: bytes }
+    }
+
+    /// Gives the pixels back to the GPU.
+    pub fn unmap(self) ! WinError {
+        try check(unsafe { wm11_unmap(self.t.t) }, "unmapping a texture")
+    }
+}
+
+/// A picture the CPU has.
+pub struct Pixels {
+    pub width: usize
+    pub height: usize
+    pub format: Format
+    /// The bytes of a row, with nothing between one and the next. NV12's chroma follows its luma.
+    pub row: usize
+    pub bytes: List<u8>
+}
+
+impl Pixels {
+    /// A pixel of a BGRA picture: blue, green, red and alpha.
+    pub fn bgra(self, x: usize, y: usize) -> [u8; 4] {
+        let at = y * self.row + x * 4
+        return [self.bytes[at], self.bytes[at + 1], self.bytes[at + 2], self.bytes[at + 3]]
+    }
+
+    /// The luma of a pixel of an NV12 picture.
+    pub fn luma(self, x: usize, y: usize) -> u8 {
+        return self.bytes[y * self.row + x]
+    }
+
+    /// The chroma of a pixel of an NV12 picture, blue's then red's, which it has with three others.
+    pub fn chroma(self, x: usize, y: usize) -> (u8, u8) {
+        let at = (self.height + y / 2) * self.row + x / 2 * 2
+        return (self.bytes[at], self.bytes[at + 1])
+    }
+}
+
+/// A number that only goes up, set by the GPU as it gets there, and waited for by the CPU or by
+/// another device's GPU.
+@handle
+pub struct Fence {
+    f: *u8
+}
+
+unsafe impl Send for Fence {}
+
+impl Fence {
+    /// Has the GPU set it to `value` once it's done with everything this device was asked before.
+    pub fn signal(self, value: u64) ! WinError {
+        try check(unsafe { wm11_signal(self.f, value) }, "signaling a fence")
+    }
+
+    /// Has the GPU wait until it's at `value` before it does anything asked of this device after
+    /// this. The CPU goes on.
+    pub fn gpu_wait(self, value: u64) ! WinError {
+        try check(unsafe { wm11_wait(self.f, value) }, "having the GPU wait for a fence")
+    }
+
+    /// Where it is now. A lost device's is at `u64.MAX`.
+    pub fn reached(self) -> u64 {
+        return unsafe { wm11_fence_done(self.f) }
+    }
+
+    /// Sets `event` once it's at `value`, or at once if it is already.
+    pub fn tell(self, value: u64, event: Event) ! WinError {
+        try check(unsafe { wm11_fence_event(self.f, value, event.raw()) }, "waiting for a fence")
+    }
+
+    /// Waits until it's at `value`. Fails if the device is lost, or the one that made it, which ends the
+    /// wait too.
+    pub fn wait(self, value: u64) ! WinError {
+        let event = try Event.new()
+        try self.tell(value, event)
+        try event.wait()
+        try check(unsafe { wm11_fence_status(self.f) }, "waiting for a fence")
+    }
+
+    /// A handle another device, or Direct3D 12, opens it with.
+    pub fn handle(self) -> WinHandle ! WinError {
+        unsafe {
+            var h: usize = 0
+            try check(wm11_fence_handle(self.f, addr_of(mut h)), "sharing a fence")
+            return WinHandle.adopted(h)
+        }
+    }
+
+    fn drop(mut self) {
+        unsafe {
+            if not self.f.is_null() {
+                _ = wm11_fence_drop(self.f)
+            }
+        }
+    }
+}

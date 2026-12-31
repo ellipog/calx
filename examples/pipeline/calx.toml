@@ -1,0 +1,8 @@
+[package]
+name = "pipeline"
+version = "0.1.0"
+description = "A recorder of made-up frames: every stage from capture to a saved clip, with no device at all"
+
+[dependencies]
+media = { path = "../../packages/media" }
+replay = { path = "../replay" }

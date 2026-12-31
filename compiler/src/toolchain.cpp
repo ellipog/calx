@@ -14,6 +14,7 @@
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <optional>
 #include <sstream>
 #include <thread>
 #include <unordered_map>
@@ -225,6 +226,10 @@ HANDLE open_for(const std::string& path, bool write) {
                        nullptr);
 }
 
+#ifndef PROC_THREAD_ATTRIBUTE_JOB_LIST
+#define PROC_THREAD_ATTRIBUTE_JOB_LIST ProcThreadAttributeValue(13, FALSE, TRUE, FALSE)
+#endif
+
 // Why this thread's last start failed, for why_not_started.
 thread_local DWORD start_error = 0;
 
@@ -235,7 +240,8 @@ HANDLE start(const std::vector<std::string>& argv, Redirect r = {}, HANDLE job =
         if (i) cmd += L' ';
         cmd += quote_arg(widen(i == 0 && !name.empty() ? name : argv[i]));
     }
-    STARTUPINFOW si{};
+    STARTUPINFOEXW ex{};
+    STARTUPINFOW& si = ex.StartupInfo;
     si.cb = sizeof si;
     HANDLE files[3] = {INVALID_HANDLE_VALUE, INVALID_HANDLE_VALUE, INVALID_HANDLE_VALUE};
     auto close_all = [&] {
@@ -281,13 +287,37 @@ HANDLE start(const std::vector<std::string>& argv, Redirect r = {}, HANDLE job =
         }
         vars += L'\0';
     }
-    DWORD flags = (job ? CREATE_SUSPENDED : 0) | (vars.empty() ? 0 : CREATE_UNICODE_ENVIRONMENT);
-    BOOL ok = CreateProcessW(app.c_str(), cmd.data(), nullptr, nullptr, TRUE, flags, vars.empty() ? nullptr : vars.data(), nullptr,
-                             &si, &pi);
-    start_error = ok ? 0 : GetLastError();
+    DWORD flags = vars.empty() ? 0 : CREATE_UNICODE_ENVIRONMENT;
+    auto create = [&](DWORD more) {
+        std::wstring line = cmd;  // CreateProcessW may write in it
+        BOOL made = CreateProcessW(app.c_str(), line.data(), nullptr, nullptr, TRUE, flags | more, vars.empty() ? nullptr : vars.data(),
+                                   nullptr, &si, &pi);
+        start_error = made ? 0 : GetLastError();
+        return made;
+    };
+    // It starts in the job. Put there after, suspended until then, it would stay suspended for good
+    // if this process were killed in between.
+    BOOL ok = FALSE;
+    bool in_job = false;
+    SIZE_T size = 0;
+    if (job) InitializeProcThreadAttributeList(nullptr, 1, 0, &size);
+    std::vector<char> room(size);
+    auto attrs = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(room.data());
+    if (size && InitializeProcThreadAttributeList(attrs, 1, 0, &size)) {
+        if (UpdateProcThreadAttribute(attrs, 0, PROC_THREAD_ATTRIBUTE_JOB_LIST, &job, sizeof job, nullptr, nullptr)) {
+            ex.lpAttributeList = attrs;
+            si.cb = sizeof ex;
+            ok = in_job = create(EXTENDED_STARTUPINFO_PRESENT);
+            si.cb = sizeof si;
+        }
+        DeleteProcThreadAttributeList(attrs);
+    }
+    // The job may not take it, as when this process is in one that can't hold another.
+    bool refused = start_error == ERROR_ACCESS_DENIED || start_error == ERROR_INVALID_PARAMETER || start_error == ERROR_NOT_SUPPORTED;
+    if (!ok && (!job || !ex.lpAttributeList || refused)) ok = create(job ? CREATE_SUSPENDED : 0);
     close_all();
     if (!ok) return nullptr;
-    if (job) {
+    if (job && !in_job) {
         AssignProcessToJobObject(job, pi.hProcess);   // if it can't, it runs outside one
         ResumeThread(pi.hThread);
     }
@@ -350,7 +380,7 @@ struct Redirect {
 };
 
 // Starts a program, with its streams where `r` says.
-pid_t start(const std::vector<std::string>& argv, Redirect r = {}, const std::string& name = "") {
+pid_t start(const std::vector<std::string>& argv, Redirect r = {}, const std::string& name = "", bool group = false) {
     std::vector<char*> args;
     for (const std::string& a : argv) args.push_back(const_cast<char*>(a.c_str()));
     if (!name.empty()) args[0] = const_cast<char*>(name.c_str());
@@ -374,7 +404,15 @@ pid_t start(const std::vector<std::string>& argv, Redirect r = {}, const std::st
         vars.push_back(nullptr);
     }
     pid_t pid;
-    int rc = posix_spawnp(&pid, argv[0].c_str(), &actions, nullptr, args.data(), vars.empty() ? environ : vars.data());
+    posix_spawnattr_t attr;
+    int rc = group ? posix_spawnattr_init(&attr) : 0;
+    bool initialized = group && !rc;
+    if (initialized) {
+        rc = posix_spawnattr_setpgroup(&attr, 0);
+        if (!rc) rc = posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP);
+    }
+    if (!rc) rc = posix_spawnp(&pid, argv[0].c_str(), &actions, group ? &attr : nullptr, args.data(), vars.empty() ? environ : vars.data());
+    if (initialized) posix_spawnattr_destroy(&attr);
     posix_spawn_file_actions_destroy(&actions);
     return rc == 0 ? pid : -1;
 }
@@ -878,6 +916,14 @@ int run_process(const std::vector<std::string>& argv, const std::string& name, R
     return finish(h);
 }
 
+std::string exit_text(int status) {
+    if (status == kNotStarted) return "it couldn't start";
+    if (status > 0) return "exit status " + std::to_string(status);
+    char hex[32];
+    std::snprintf(hex, sizeof hex, "exit status 0x%08X", static_cast<unsigned>(status));
+    return hex;
+}
+
 std::string why_not_started() {
 #ifdef _WIN32
     // ERROR_VIRUS_INFECTED and ERROR_VIRUS_DELETED: an antivirus stopped it as it started. A
@@ -981,6 +1027,123 @@ int run_to_file(const std::vector<std::string>& argv, const std::string& output)
     if (h < 0) return -1;
 #endif
     return finish(h);
+}
+
+#ifndef _WIN32
+namespace {
+std::atomic<int> interrupted{0};
+static_assert(std::atomic<int>::is_always_lock_free);
+constexpr int stop_signals[] = {SIGINT, SIGTERM, SIGHUP};
+struct sigaction previous[3];
+}
+
+void begin_timed_tests() {
+    interrupted = 0;
+    struct sigaction action {};
+    action.sa_handler = [](int sig) { interrupted.store(sig); };
+    action.sa_flags = SA_RESTART;
+    sigemptyset(&action.sa_mask);
+    for (int i = 0; i < 3; ++i) {
+        if (sigaction(stop_signals[i], nullptr, &previous[i]) == 0 && previous[i].sa_handler == SIG_DFL)
+            sigaction(stop_signals[i], &action, nullptr);
+    }
+}
+
+bool timed_tests_interrupted() { return interrupted.load() != 0; }
+
+void end_timed_tests() {
+    for (int i = 0; i < 3; ++i) {
+        if (previous[i].sa_handler == SIG_DFL) sigaction(stop_signals[i], &previous[i], nullptr);
+    }
+    if (int sig = interrupted.load()) {
+        raise(sig);
+        std::_Exit(128 + sig);
+    }
+}
+#endif
+
+#ifdef _WIN32
+static const std::string nothing = "NUL";
+#else
+static const std::string nothing = "/dev/null";
+#endif
+
+int run_test_to_file(const std::vector<std::string>& argv, const std::string& output, unsigned seconds, bool& late, bool no_input) {
+    Redirect r;
+    r.output = &output;
+    if (no_input) r.input = &nothing;
+#ifndef _WIN32
+    // In a group of its own, one that read the terminal would be stopped until its time was up.
+    if (seconds && isatty(0)) r.input = &nothing;
+#endif
+    late = false;
+#ifdef _WIN32
+    HANDLE job = kill_on_close_job();
+    HANDLE h = start(argv, r, job);
+    if (!h) {
+        if (job) CloseHandle(job);
+        return -1;
+    }
+    if (seconds && WaitForSingleObject(h, seconds * 1000) == WAIT_TIMEOUT) {
+        late = true;
+        if (job) TerminateJobObject(job, 124);
+        else TerminateProcess(h, 124);
+    }
+    int status = finish(h);
+    if (job) let_go(job);
+    return late ? 124 : status;
+#else
+    if (seconds && timed_tests_interrupted()) return -1;
+    pid_t pid = start(argv, r, "", seconds != 0);
+    if (pid < 0) return -1;
+    if (!seconds) return finish(pid);
+    auto until = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
+    for (;;) {
+        // Looked at without taking its status, which `finish` does.
+        siginfo_t info{};
+        int rc = waitid(P_PID, static_cast<id_t>(pid), &info, WEXITED | WNOHANG | WNOWAIT);
+        if (rc == 0 && info.si_pid == pid) return finish(pid);
+        if (rc != 0 && errno != EINTR) return finish(pid);
+        if (timed_tests_interrupted() || std::chrono::steady_clock::now() >= until) {
+            late = true;
+            // The leader hasn't been reaped, so its group number can't have been reused.
+            kill(-pid, SIGKILL);
+            finish(pid);
+            return 124;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+#endif
+}
+
+int run_tests_to_file(const std::vector<std::string>& argv, const std::string& output) {
+#ifdef _WIN32
+    bool late = false;
+    return run_test_to_file(argv, output, 0, late, true);
+#else
+    if (timed_tests_interrupted()) return -1;
+    Redirect r;
+    r.input = &nothing;
+    r.output = &output;
+    pid_t pid = start(argv, r);
+    if (pid < 0) return -1;
+    std::optional<std::chrono::steady_clock::time_point> until;
+    for (;;) {
+        siginfo_t info{};
+        int rc = waitid(P_PID, static_cast<id_t>(pid), &info, WEXITED | WNOHANG | WNOWAIT);
+        if (rc == 0 && info.si_pid == pid) return finish(pid);
+        if (rc != 0 && errno != EINTR) return finish(pid);
+        if (int sig = interrupted.load(); sig && !until) {
+            kill(pid, sig);
+            until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        }
+        if (until && std::chrono::steady_clock::now() >= *until) {
+            kill(pid, SIGKILL);
+            return finish(pid);
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+#endif
 }
 
 int run_redirected(const std::vector<std::string>& argv, const std::string& input, const std::string& output,
@@ -1220,7 +1383,7 @@ struct DagJob {
     std::function<bool(int)> on_done;  // called with exit status; return false to mark failure
 };
 
-int run_parallel_dag(const std::vector<DagJob>& jobs) {
+int run_parallel_dag(const std::vector<DagJob>& jobs, const std::vector<std::string>& logs = {}) {
 #ifdef _WIN32
     using Proc = HANDLE;
 #else
@@ -1266,7 +1429,9 @@ int run_parallel_dag(const std::vector<DagJob>& jobs) {
             if (idx == SIZE_MAX) break;
             int slot = slots.take(running.empty());
             if (slot == -1) break;
-            auto h = start(jobs[idx].cmd);
+            Redirect redirect;
+            if (!logs.empty()) redirect.output = &logs[idx];
+            auto h = start(jobs[idx].cmd, redirect);
 #ifdef _WIN32
             if (!h) {
 #else
@@ -2168,6 +2333,35 @@ Trimmed trim(const fs::path& dir, std::size_t keep, std::uintmax_t budget) {
 
 Trimmed trim_cache(const std::string& dir, std::size_t keep, std::uintmax_t budget) { return trim(dir, keep, budget); }
 
+void trim_test_files(const std::string& cache) {
+    fs::path records = fs::path(cache) / "affected", mark = records / ".trimmed";
+    std::error_code ec;
+    auto now = fs::file_time_type::clock::now();
+    auto last = fs::last_write_time(mark, ec);
+    if (!ec && now - last < std::chrono::seconds(30)) return;
+    if (ec) write_file_atomic(mark.string(), "");
+    else fs::last_write_time(mark, now, ec);
+    // One that a run was killed in the middle of writing never got its name.
+    auto older = [&](const fs::directory_entry& e, auto age) {
+        std::error_code tec;
+        auto t = e.last_write_time(tec);
+        return !tec && now - t > age;
+    };
+    std::vector<fs::path> gone;
+    for (const fs::directory_entry& e : fs::directory_iterator(records, ec)) {
+        if (e.path().filename().string().find(".tmp") != std::string::npos && older(e, kCacheGrace)) gone.push_back(e.path());
+    }
+    // A folder's time is that of the last test that began or ended in it.
+    for (const fs::directory_entry& e : fs::directory_iterator(fs::path(cache) / "tests", ec)) {
+        if (older(e, std::chrono::hours(48))) gone.push_back(e.path());
+    }
+    for (const fs::path& p : gone) fs::remove_all(p, ec);
+    std::string mb = env("CALX_CACHE_MB");
+    unsigned long long megabytes = mb.empty() ? 0 : std::strtoull(mb.c_str(), nullptr, 10);
+    if (megabytes > 0) trim(records, static_cast<std::size_t>(-1), static_cast<std::uintmax_t>(megabytes) << 20);
+    else trim(records, 2048, std::uintmax_t{256} << 20);
+}
+
 std::string compiler_hash(const Toolchain& tc) {
     fs::path exe = self_exe();
     std::error_code ec;
@@ -2285,6 +2479,14 @@ std::vector<std::string> library_files(Target t, const Linking& linking) {
         }
     }
     return out;
+}
+
+std::vector<std::string> linked_libraries(const Linking& linking) {
+    std::vector<std::string> all = linking.libraries;
+    for (const char* lib : {"c", "m", "pthread", "dl", "rt", "stdc++", "c++", "c++abi", "gcc", "gcc_s", "gcc_eh", "unwind"}) {
+        if (std::find(all.begin(), all.end(), lib) == all.end()) all.push_back(lib);
+    }
+    return all;
 }
 
 void add_library_folders(const std::vector<std::string>& folders) {
@@ -2667,6 +2869,150 @@ std::string checkout_of(const std::string& main_file) {
     return commit + "\t" + branch + "\t" + (changed ? "1" : "0");
 }
 
+namespace {
+
+// The file of clang's profile runtime a program made with `-fprofile-generate` links, if this
+// toolchain is without it, or "".
+std::string missing_profile_runtime(const Toolchain& tc, const std::vector<std::string>& flags) {
+    std::string log = (fs::path(tc.cache) / ("profile" + unique_stamp() + ".txt")).string();
+    std::vector<std::string> cmd = {tc.clang, "-###"};
+    for (const std::string& f : flags) {
+        if (f.rfind("-flto", 0) != 0) cmd.push_back(f);
+    }
+    cmd.insert(cmd.end(), {"-x", "c", "-", "-o", "unused"});
+    std::string said, missing;
+    if (run_to_file(cmd, log) == 0) read_file(log, said);
+    std::error_code ec;
+    fs::remove(log, ec);
+    // The linker's command, each argument in quotes, with a backslash before one in it.
+    for (std::size_t i = 0; i < said.size(); i++) {
+        if (said[i] != '"') continue;
+        std::string arg;
+        for (i++; i < said.size() && said[i] != '"'; i++) {
+            if (said[i] == '\\' && i + 1 < said.size()) i++;
+            arg += said[i];
+        }
+        if (arg.find("clang_rt.profile") != std::string::npos && arg[0] != '-' && !file_exists(arg)) missing = arg;
+    }
+    return missing;
+}
+
+// Whether a file starts as a profile does that `llvm-profdata merge` made, which is what clang takes.
+bool is_profile(const std::string& path) {
+    std::string data;
+    return read_file(path, data) && data.compare(0, 8, "\xfflprofi\x81") == 0;
+}
+
+// How a program's functions stand against the profile it's built with.
+struct ProfileFit {
+    std::size_t functions = 0;  // in its C
+    std::size_t changed = 0;    // that have other branches than when the profile was made
+    bool foreign = false;       // the profile has nothing of its `main`
+    std::string unreadable;     // why clang can't use the profile, if it can't
+};
+
+// The runtime's functions, which each C file has its own copies of, aren't the program's.
+bool is_program_fn(std::string_view name) { return !name.empty() && name.substr(0, 3) != "cx_" && name != "main"; }
+
+// The C name of the program's `main`, which C's `main` calls, in the C file that has it, or "".
+std::string_view entry_of(std::string_view c) {
+    std::size_t at = c.find("\nint main(");
+    if (at == std::string_view::npos) return {};
+    std::size_t e = c.find("__main(", at);
+    if (e == std::string_view::npos) return {};
+    std::size_t b = e;
+    while (std::isalnum(static_cast<unsigned char>(c[b - 1])) || c[b - 1] == '_') b--;
+    return c.substr(b, e + 6 - b);
+}
+
+// What clang said as it compiled the unit `c` with `profile`, without what it said of the functions,
+// which goes in `fit`. A function the profile has nothing of doesn't make it out of date: the linker
+// leaves what nothing calls out of the program that counts, so a new profile is without those too.
+// The program's `main` is always there.
+std::string read_fit(const std::string& said, std::string_view c, const std::string& profile, ProfileFit& fit) {
+    std::string_view entry = entry_of(c);
+    const std::string cant = "error: Error in reading profile " + profile + ": ";
+    std::string rest;
+    std::size_t at = 0;
+    while (at < said.size()) {
+        std::size_t e = std::min(said.find('\n', at), said.size());
+        std::string_view l = std::string_view(said).substr(at, e - at);
+        at = e + 1;
+        auto name_after = [&](std::string_view what) -> std::string_view {
+            std::size_t b = l.find(what);
+            if (b == std::string_view::npos) return {};
+            b += what.size();
+            return l.substr(b, std::min(l.find(' ', b), l.size()) - b);
+        };
+        if (std::size_t b = l.find(cant); b != std::string_view::npos) {
+            fit.unreadable = std::string(l.substr(b + cant.size()));
+        } else if (l.find("[-Wbackend-plugin]") != std::string_view::npos) {
+            if (is_program_fn(name_after("(hash mismatch) "))) fit.changed++;
+            else if (!entry.empty() && name_after("no profile data available for function ") == entry) fit.foreign = true;
+        } else if (l.find(" generated.") == std::string_view::npos || l.find("warning") == std::string_view::npos) {
+            rest += std::string(l) + "\n";
+        }
+    }
+    return rest;
+}
+
+// How many functions of the program's a C file defines: each starts at the edge, with its `{` last, or
+// the label one that calls itself goes back to.
+std::size_t count_functions(std::string_view c) {
+    std::size_t n = 0, at = 0;
+    while (at < c.size()) {
+        std::size_t e = std::min(c.find('\n', at), c.size());
+        std::string_view l = c.substr(at, e - at);
+        at = e + 1;
+        constexpr std::string_view label = " cx_top:;";
+        if (l.size() > label.size() && l.substr(l.size() - label.size()) == label) l.remove_suffix(label.size());
+        if (l.size() < 4 || l.substr(l.size() - 3) != ") {" || !(std::isalpha(static_cast<unsigned char>(l[0])) || l[0] == '_')) continue;
+        while (l.substr(0, 14) == "__attribute__(") l = l.substr(std::min(l.find(")) ") + 3, l.size()));
+        std::size_t open = l.find('('), b = open;
+        while (b > 0 && (std::isalnum(static_cast<unsigned char>(l[b - 1])) || l[b - 1] == '_')) b--;
+        if (is_program_fn(l.substr(b, open - b))) n++;
+    }
+    return n;
+}
+
+}  // namespace
+
+// The flags are build_program's for a release build of a program on this system, whose reasons are
+// there.
+std::vector<std::string> object_command(const Toolchain& tc, const std::string& cpu, const std::string& c, const std::string& o) {
+    std::vector<std::string> cmd = {tc.clang, "-c", "-std=gnu17", "-fwrapv", "-ffp-contract=off", "-fno-math-errno",
+                                    "-fno-trapping-math", "-w", "-ffunction-sections", "-fdata-sections", "-fsigned-char",
+                                    "-gline-tables-only"};
+#ifdef _WIN32
+    if (tc.mingw) {
+        cmd.push_back(kMingwTarget);
+        cmd.push_back("-gcodeview");
+    }
+#else
+    cmd.push_back("-fstack-clash-protection");
+#ifdef __APPLE__
+    cmd.push_back("-fdebug-default-version=5");
+    cmd.push_back("-mmacosx-version-min=11.0");
+    if (!tc.sdk.empty()) {
+        cmd.push_back("-isysroot");
+        cmd.push_back(tc.sdk);
+    }
+#endif
+#endif
+    cmd.push_back("-O3");
+    std::string march = cpu.empty() ? std::string(release_cpu_flag(tc.target)) : cpu;
+    if (!march.empty()) cmd.push_back(march);
+    if (env("CALX_PROFILE") == "1") {
+        cmd.push_back("-fno-omit-frame-pointer");
+        cmd.push_back("-mno-omit-leaf-frame-pointer");
+    }
+    cmd.push_back("-I" + (fs::path(tc.home) / "runtime").string());
+    cmd.push_back(c);
+    cmd.push_back("-o");
+    cmd.push_back(o);
+    return cmd;
+}
+
 BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c_sources_in, BuildMode mode, BuildKind kind,
                           bool verbose, const std::string& cpu, const ProgramInfo& info, const Linking& linking,
                           const std::vector<PrebuiltUnit>& prebuilt, const std::string& soname,
@@ -2820,16 +3166,23 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
     std::string pgo_env = env("CALX_PGO");
     bool pgo = !wasm && mode == BuildMode::release && !pgo_env.empty();
     std::string pgo_key = pgo ? pgo_cache_key(pgo_env) : std::string();
+    bool pgo_use = pgo && pgo_env != "generate";
     if (pgo) {
-        if (pgo_env == "generate") flags.push_back("-fprofile-generate");
-        else flags.push_back("-fprofile-use=" + pgo_env);
+        if (pgo_use) {
+            flags.push_back("-fprofile-use=" + pgo_env);
+            // What clang says of a function whose branches changed since the profile was made, or that
+            // the profile has nothing of, is read rather than shown (read_fit).
+            flags.erase(std::remove(flags.begin(), flags.end(), "-w"), flags.end());
+            flags.insert(flags.end(), {"-Wno-everything", "-Wbackend-plugin", "-mllvm", "-pgo-warn-missing-function"});
+        } else {
+            flags.push_back("-fprofile-generate");
+        }
         // A static function's counts are kept under its file's name and its own. The C files have a
         // name of their own in every build, so the build that uses a profile would find none of
         // those functions in it. Here each file is `calx.c` in a folder of its own, and the folder
         // doesn't count. Static functions of one name are copies of one helper, such as the sort of
         // a `List<String>`, and their counts add up.
-        flags.push_back("-mllvm");
-        flags.push_back("-static-func-full-module-prefix=false");
+        flags.insert(flags.end(), {"-mllvm", "-static-func-full-module-prefix=false"});
     }
     if (library) {
         flags.push_back("-DCX_LIBRARY");
@@ -3216,13 +3569,13 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
     if (parts_ok && !wasm && has_part(rt_keyring)) parts_ok = part("calx_keyring.c");
     if (parts_ok && has_part(rt_lz4)) parts_ok = part("calx_lz4.c");
     if (parts_ok && !wasm && has_part(rt_log)) parts_ok = part("calx_log.c");
-    if (parts_ok && !wasm && has_part(rt_xz)) parts_ok = part("calx_xz.c");
-    if (parts_ok && !wasm && has_part(rt_xzenc)) parts_ok = part("calx_xzenc.c");
-    if (parts_ok && !wasm && has_part(rt_zstd)) parts_ok = part("calx_zstd.c");
-    if (parts_ok && !wasm && has_part(rt_zstdenc)) parts_ok = part("calx_zstdenc.c");
-    if (parts_ok && !wasm && has_part(rt_bz2)) parts_ok = part("calx_bz2.c");
-    if (parts_ok && !wasm && has_part(rt_bz2enc)) parts_ok = part("calx_bz2enc.c");
-    if (parts_ok && !wasm && has_part(rt_jpeg)) parts_ok = part("calx_jpeg.c");
+    if (parts_ok && has_part(rt_xz)) parts_ok = part("calx_xz.c");
+    if (parts_ok && has_part(rt_xzenc)) parts_ok = part("calx_xzenc.c");
+    if (parts_ok && has_part(rt_zstd)) parts_ok = part("calx_zstd.c");
+    if (parts_ok && has_part(rt_zstdenc)) parts_ok = part("calx_zstdenc.c");
+    if (parts_ok && has_part(rt_bz2)) parts_ok = part("calx_bz2.c");
+    if (parts_ok && has_part(rt_bz2enc)) parts_ok = part("calx_bz2enc.c");
+    if (parts_ok && has_part(rt_jpeg)) parts_ok = part("calx_jpeg.c");
     if (parts_ok && !wasm && has_part(rt_fs)) parts_ok = part("calx_fs.c");
     if (parts_ok && !wasm && has_part(rt_proc)) parts_ok = part("calx_proc.c");
     if (parts_ok && !wasm && has_part(rt_signal)) parts_ok = part("calx_signal.c");
@@ -3278,11 +3631,13 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
         }
         Vendored v{name, time, src, {}, {}};
         for (const std::string& f : flags) {
-            if (f != "-O0" && f != "-O3" && f != "-flto=thin" && f != "-DCX_DEBUG" && f != "-gline-tables-only") {
+            if (f != "-O0" && f != "-O3" && f != "-flto=thin" && f != "-DCX_DEBUG" && f != "-gline-tables-only" &&
+                !(pgo_use && (f == "-Wno-everything" || f == "-Wbackend-plugin"))) {
                 v.flags.push_back(f);
             }
         }
         v.flags.push_back("-O2");
+        if (pgo_use) v.flags.push_back("-w");  // in place of those two, as for packages' C below
         v.flags.insert(v.flags.end(), own.begin(), own.end());
         std::string text;
         for (const std::string& f : v.flags) text += f + " ";
@@ -3353,8 +3708,14 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
     // with '_', so clang keeps a name an asm label gives, as Calx's calls and `@export_c` functions
     // have, apart from the plain one the C has, and ThinLTO took the two for two functions, and
     // dropped the one it found no call to. A linker finds machine code's by their real names.
+    // Nothing is read of what clang says of these files and a profile, so they're compiled as they are
+    // without one, with `-w`. `-Wno-everything` would let through what clang takes for an error by
+    // default, such as a call of a function nothing declares.
+    auto for_profile = [&](const std::string& f) { return pgo_use && (f == "-Wno-everything" || f == "-Wbackend-plugin"); };
     std::vector<std::string> foreign_flags;
+    if (pgo_use) foreign_flags.push_back("-w");
     for (const std::string& f : flags) {
+        if (for_profile(f)) continue;
         if (apple(tc.target) && f.rfind("-flto=", 0) == 0) continue;
         if (f == "-std=gnu17" || f == "-fwrapv" || f == "-ffp-contract=off" || f == "-fno-math-errno" ||
             f == "-fsigned-char" || f.rfind("-DCX_", 0) == 0) {
@@ -3480,7 +3841,10 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
         for (const std::string& dir : linking.folders) link_flags.push_back("-L" + dir);
         for (const std::string& name : linking.libraries) link_flags.push_back("-l" + name);
         link_flags.insert(link_flags.end(), linking.link_options.begin(), linking.link_options.end());
-        for (const std::string& f : library_files(tc.target, linking)) {
+        Linking looked;
+        looked.libraries = linked_libraries(linking);
+        looked.folders = linking.folders;
+        for (const std::string& f : library_files(tc.target, looked)) {
             std::error_code ec;
             auto size = fs::file_size(long_path(f), ec);
             auto time = ec ? 0LL : static_cast<long long>(fs::last_write_time(long_path(f), ec).time_since_epoch().count());
@@ -3590,7 +3954,10 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
         if (linking.any() && apple(tc.target)) link_flags.push_back("-Wl,-rpath,@loader_path");
         else if (linking.any() && tc.target.os == Os::linux) link_flags.push_back("-Wl,-rpath,$ORIGIN");
         // A library built again links again: the files the linker could take are in the key.
-        for (const std::string& f : library_files(tc.target, linking)) {
+        Linking looked;
+        looked.libraries = linked_libraries(linking);
+        looked.folders = linking.folders;
+        for (const std::string& f : library_files(tc.target, looked)) {
             std::error_code ec;
             auto size = fs::file_size(long_path(f), ec);
             auto time = ec ? 0LL : static_cast<long long>(fs::last_write_time(long_path(f), ec).time_since_epoch().count());
@@ -3740,6 +4107,32 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
     const char* suffix = staticlib ? staticlib_suffix(tc.target) : (library || cdylib) ? library_suffix(tc.target) : exe_suffix(tc.target.os);
     r.exe = (fs::path(tc.cache) / "bin" / (exe_key + suffix)).string();
     bool cache_hit = file_exists(r.exe);
+    // How the program fits its profile is kept beside each object made with it, as a build that finds
+    // some of them made says the same as the one that made them.
+    auto say_fit = [&] {
+        if (!pgo_use) return;
+        ProfileFit all;
+        auto add = [&](const std::string& obj) {
+            std::string kept;
+            unsigned long long n = 0, changed = 0, foreign = 0;
+            if (!read_file(obj + ".fit", kept) || std::sscanf(kept.c_str(), "%llu %llu %llu", &n, &changed, &foreign) != 3) return;
+            touch(obj + ".fit");  // or the trim could take it before the program it's about
+            all.functions += n;
+            all.changed += changed;
+            all.foreign = all.foreign || foreign;
+        };
+        for (const std::string& obj : objs) add(obj);
+        for (const PrebuiltUnit& pu : prebuilt) add(pu.obj_path);
+        if (!all.changed && !all.foreign) return;
+        r.stale_profile = true;
+        if (all.foreign) {
+            std::fprintf(stderr, "calx: the profile %s doesn't fit the program: it has nothing of its `main`\n", pgo_env.c_str());
+            return;
+        }
+        std::fprintf(stderr, "calx: the profile %s is out of date: %zu of the program's %zu function%s changed since it was made; "
+                             "clang optimizes %s without it\n",
+                     pgo_env.c_str(), all.changed, all.functions, all.functions == 1 ? "" : "s", all.changed == 1 ? "that one" : "those");
+    };
 #ifdef _WIN32
     if (cache_hit && cdylib) cache_hit = file_exists(fs::path(r.exe).replace_extension(".lib").string());
 #endif
@@ -3749,12 +4142,30 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
         if (cdylib) touch(fs::path(r.exe).replace_extension(".lib").string());
 #endif
         if (detail) std::fprintf(stderr, "  [build] prep+hash: %.1f ms (exe hit)\n", ms_since(tb0));
+        say_fit();
         r.ok = true;
         r.reused = true;
         return r;
     }
     double prep_ms = ms_since(tb0);
     if (detail) std::fprintf(stderr, "  [build] prep+hash: %.1f ms (%zu c files)\n", prep_ms, c_sources.size());
+    if (std::error_code ec; pgo_use && fs::is_directory(pgo_env, ec)) {
+        std::fprintf(stderr, "calx: %s, which CALX_PGO names, is a folder: name the profile in it\n", pgo_env.c_str());
+        return r;
+    }
+    if (pgo_use && !file_exists(pgo_env)) {
+        std::fprintf(stderr, "calx: can't read the profile %s, which CALX_PGO names\n", pgo_env.c_str());
+        return r;
+    }
+    if (pgo && !pgo_use) {
+        std::string missing = missing_profile_runtime(tc, flags);
+        if (!missing.empty()) {
+            std::fprintf(stderr, "calx: CALX_PGO=generate needs clang's profile runtime, which this toolchain is without: %s; "
+                                 "name a clang that has it in CALX_CC\n",
+                         missing.c_str());
+            return r;
+        }
+    }
     if (before_compile) before_compile(r);
 
     auto t0 = std::chrono::steady_clock::now();
@@ -3783,6 +4194,7 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
             std::string pch_temp;
             std::string pch_final;
             std::string rm_c_path;
+            std::string obj;
         };
         std::vector<CompileJob> jobs;
         std::vector<std::pair<std::string, std::string>> renames;
@@ -3798,7 +4210,7 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
             cmd.push_back(src_path);
             cmd.push_back("-o");
             cmd.push_back(temp);
-            jobs.push_back({std::move(cmd), weight, pch_group, false, -1, {}, {}, rm_c});
+            jobs.push_back({std::move(cmd), weight, pch_group, false, -1, {}, {}, rm_c, obj});
             renames.push_back({temp, obj});
         };
         bool runtime_too = false;
@@ -3920,7 +4332,7 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
             pch_cmd.push_back("-o");
             pch_cmd.push_back(temp_pch);
             constexpr std::size_t kPchWeight = ~std::size_t{0} - 1;
-            jobs.push_back({std::move(pch_cmd), kPchWeight, -1, true, id, temp_pch, pch_path, {}});
+            jobs.push_back({std::move(pch_cmd), kPchWeight, -1, true, id, temp_pch, pch_path, {}, {}});
             return {{"-include-pch", pch_path}, id};
         };
         PchPlan pch_main = plan_pch(0, flavor_counts[0], flags, flag_text);
@@ -4041,7 +4453,14 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
                            ? "Compiling " + std::to_string(foreign_count) + (foreign_count == 1 ? " C file" : " C files")
                            : "Compiling " + std::to_string(n) + (n == 1 ? " module" : " modules"));
             auto tc0 = std::chrono::steady_clock::now();
-            int status = run_parallel_dag(dag_jobs);
+            std::vector<std::string> logs;
+            if (pgo_use) {
+                logs.reserve(jobs.size());
+                for (const CompileJob& job : jobs) {
+                    logs.push_back((job.is_pch ? job.pch_temp : job.obj) + "." + c_stamp + ".log");
+                }
+            }
+            int status = run_parallel_dag(dag_jobs, logs);
             double clang_only_ms = ms_since(tc0);
             if (detail) {
                 std::fprintf(stderr, "  [build] write_c: %.1f ms (%zu files), clang_parallel: %.1f ms (%zu jobs)\n",
@@ -4049,8 +4468,39 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
             }
             std::error_code ec;
             remove_c();
+            std::string unreadable, others;
+            for (std::size_t j = 0; j < logs.size(); j++) {
+                std::string said;
+                ProfileFit fit;
+                read_file(logs[j], said);
+                fs::remove(long_path(logs[j]), ec);
+                if (jobs[j].is_pch && status == 0) continue;
+                auto unit = std::find(objs.begin(), objs.end(), jobs[j].obj);
+                std::string_view c;
+                if (unit != objs.end()) c = c_sources[static_cast<std::size_t>(unit - objs.begin())];
+                others += read_fit(said, c, pgo_env, fit);
+                if (unreadable.empty()) unreadable = fit.unreadable;
+                if (status != 0 || unit == objs.end()) continue;
+                fit.functions = count_functions(c);
+                write_file_atomic(jobs[j].obj + ".fit", std::to_string(fit.functions) + " " + std::to_string(fit.changed) + " " +
+                                                            (fit.foreign ? "1\n" : "0\n"));
+            }
+            // Each clang says the same of a profile it can't use, so that's said once, below.
+            bool bad_profile = status != 0 && pgo_use && (!unreadable.empty() || !is_profile(pgo_env));
+            if (!bad_profile && !others.empty()) std::fputs(others.c_str(), stderr);
             if (status != 0) {
                 for (auto& [temp, obj] : renames) fs::remove(long_path(temp), ec);
+            }
+            if (bad_profile && is_profile(pgo_env)) {
+                std::fprintf(stderr, "calx: clang can't use the profile %s, which CALX_PGO names: %s\n", pgo_env.c_str(), unreadable.c_str());
+                return false;
+            }
+            if (bad_profile) {
+                std::fprintf(stderr, "calx: %s, which CALX_PGO names, isn't a profile clang can use; `llvm-profdata merge -o "
+                                     "app.profdata FILES` makes one of the .profraw files a program built with "
+                                     "CALX_PGO=generate leaves\n",
+                             pgo_env.c_str());
+                return false;
             }
             if (status != 0 && foreign_count > 0) {
                 std::fprintf(stderr, "calx: clang failed (status %d); what it said above is about the files a calx.toml lists "
@@ -4112,6 +4562,7 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
     if (!make_objects()) return r;
     if (link_prewarm.joinable()) link_prewarm.join();
     r.compile_ms = ms_since(t0);
+    say_fit();
 
     auto t1 = std::chrono::steady_clock::now();
     // Linked under a unique name, then renamed, so two builds of one program can't collide. On

@@ -93,6 +93,8 @@ pub const IAT_GET_CMD_LINE_W: i64 = 45
 pub const IAT_WIDE_TO_UTF8: i64 = 46
 pub const IAT_SET_STACK_GUAR: i64 = 47
 pub const IAT_ADD_VEH: i64 = 48
+const IAT_CREATE_TIMER: i64 = 49
+const IAT_SET_TIMER: i64 = 50
 
 // .data offsets
 const DATA_STDOUT: i64 = 0
@@ -114,6 +116,7 @@ const DATA_FREELISTS: i64 = 384 // 16 * 8 = 128 bytes (offsets 384..511, classes
 const DATA_RT_DLL: i64 = 512    // cached HMODULE for calx_rt.dll
 const DATA_PAR_DEPTH: i64 = 520 // active `parallel for` nesting depth
 const DATA_C_DLL: i64 = 528     // cached HMODULE for companion [c] sources DLL (-1 = not found)
+const DATA_TLS_RT_MISS: i64 = 536 // optional runtime absent on the first TLS lookup
 const DATA_SCRATCH_ACTIVE: i64 = 544
 const DATA_SCRATCH_HEAD: i64 = 552
 const DATA_SCRATCH_CUR: i64 = 560
@@ -9333,28 +9336,117 @@ fn emit_extended_runtime(a: mut Asm, rt_offs: mut List<i64>, rt_used: List<bool>
     }
 }
 
+// For positive ns, ceil(ns / unit) = (ns - 1) / unit + 1, even at u64.MAX.
+fn sleep_units(a: mut Asm, unit: i64) {
+    load64(mut a, RAX, RBP, -8)
+    sub_ri32(mut a, RAX, 1)
+    mov_ri64(mut a, RDX, 0)
+    mov_ri64(mut a, R8, unit)
+    div_r(mut a, R8)
+    add_ri32(mut a, RAX, 1)
+}
+
+fn emit_win_sleep(a: mut Asm) {
+    // Remaining ns, timer, start and due time occupy [rbp-32, rbp). Leave 48 bytes for calls.
+    let positive = new_label(mut a)
+    let again = new_label(mut a)
+    let failed = new_label(mut a)
+    let fallback = new_label(mut a)
+    let finite = new_label(mut a)
+    let elapsed = new_label(mut a)
+    let close = new_label(mut a)
+    let done = new_label(mut a)
+    test_rr(mut a, RCX, RCX)
+    jcc_label(mut a, 0x85, positive)
+    call_iat(mut a, IAT_SLEEP) // Keep Sleep(0) as a yield for calxc's worker loops.
+    jmp_label(mut a, done)
+    bind_label(mut a, positive)
+    store64(mut a, RBP, -8, RCX)
+    mov_ri64(mut a, RCX, 0)
+    mov_ri64(mut a, RDX, 0)
+    mov_ri64(mut a, R8, 2)        // CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+    mov_ri64(mut a, R9, 0x100002) // SYNCHRONIZE | TIMER_MODIFY_STATE
+    call_iat(mut a, IAT_CREATE_TIMER)
+    store64(mut a, RBP, -16, RAX)
+    bind_label(mut a, again)
+    call_rt(mut a, RT_TIME_NOW_NS)
+    store64(mut a, RBP, -24, RAX)
+    load64(mut a, RCX, RBP, -16)
+    test_rr(mut a, RCX, RCX)
+    jcc_label(mut a, 0x84, fallback)
+    sleep_units(mut a, 100)
+    neg_r(mut a, RAX) // negative for a relative wait
+    store64(mut a, RBP, -32, RAX)
+    lea_disp(mut a, RDX, RBP, -32)
+    mov_ri64(mut a, R8, 0)
+    mov_ri64(mut a, R9, 0)
+    store64_imm32(mut a, RSP, 32, 0)
+    store64_imm32(mut a, RSP, 40, 0)
+    call_iat(mut a, IAT_SET_TIMER)
+    emit2(mut a, 0x85, 0xC0) // test eax, eax
+    jcc_label(mut a, 0x84, failed)
+    load64(mut a, RCX, RBP, -16)
+    mov_ri64(mut a, RDX, -1)
+    call_iat(mut a, IAT_WAIT_SINGLE)
+    emit2(mut a, 0x85, 0xC0)
+    jcc_label(mut a, 0x84, elapsed)
+    bind_label(mut a, failed)
+    load64(mut a, RCX, RBP, -16)
+    call_iat(mut a, IAT_CLOSE_HANDLE)
+    store64_imm32(mut a, RBP, -16, 0)
+    bind_label(mut a, fallback)
+    sleep_units(mut a, 1000000)
+    mov_ri64(mut a, RCX, 4294967280) // A finite DWORD. Sleep(INFINITE) never returns.
+    cmp_rr(mut a, RAX, RCX)
+    jcc_label(mut a, 0x83, finite)
+    mov_rr(mut a, RCX, RAX)
+    bind_label(mut a, finite)
+    call_iat(mut a, IAT_SLEEP)
+    bind_label(mut a, elapsed)
+    call_rt(mut a, RT_TIME_NOW_NS)
+    load64(mut a, RDX, RBP, -24)
+    sub_rr(mut a, RAX, RDX)
+    load64(mut a, RCX, RBP, -8)
+    cmp_rr(mut a, RAX, RCX)
+    jcc_label(mut a, 0x83, close)
+    sub_rr(mut a, RCX, RAX)
+    store64(mut a, RBP, -8, RCX)
+    jmp_label(mut a, again)
+    bind_label(mut a, close)
+    load64(mut a, RCX, RBP, -16)
+    test_rr(mut a, RCX, RCX)
+    jcc_label(mut a, 0x84, done)
+    call_iat(mut a, IAT_CLOSE_HANDLE)
+    bind_label(mut a, done)
+    resolve_local_labels(mut a)
+}
+
 fn emit_os_ext_runtime(a: mut Asm, rt_offs: mut List<i64>, rt_used: List<bool>, use_cx_stacks: bool) {
     let is_win = match a.os { Windows => true, Linux => false }
 
-    // 57: RT_OS_SLEEP(rcx = ms)
+    // 57: RT_OS_SLEEP(rcx = ns)
     if rt_need(a, mut rt_offs, rt_used, RT_OS_SLEEP) {
-    push_r(mut a, RBP); mov_rr(mut a, RBP, RSP); sub_ri32(mut a, RSP, 48)
+    push_r(mut a, RBP); mov_rr(mut a, RBP, RSP); sub_ri32(mut a, RSP, if is_win { 80 } else { 32 })
     if is_win {
-        call_iat(mut a, IAT_SLEEP)
+        emit_win_sleep(mut a)
     } else {
         mov_rr(mut a, RAX, RCX)
-        mov_ri64(mut a, R8, 1000)
-        emit8(mut a, 0x48); emit8(mut a, 0x99) // cqo
-        idiv_r(mut a, R8)
-        imul_rri32(mut a, RDX, RDX, 1000000)
+        mov_ri64(mut a, R8, 1000000000)
+        mov_ri64(mut a, RDX, 0)
+        div_r(mut a, R8)
         store64(mut a, RBP, -16, RAX)
         store64(mut a, RBP, -8, RDX)
         store64(mut a, RBP, -24, RDI)
         store64(mut a, RBP, -32, RSI)
+        let retry = new_label(mut a)
+        bind_label(mut a, retry)
         lea_disp(mut a, RDI, RBP, -16)
-        mov_ri64(mut a, RSI, 0)
+        mov_rr(mut a, RSI, RDI) // nanosleep writes the remaining interval on EINTR.
         mov_ri64(mut a, RAX, 35)
         syscall_op(mut a)
+        cmp_ri32(mut a, RAX, -4)
+        jcc_label(mut a, 0x84, retry)
+        resolve_local_labels(mut a)
         load64(mut a, RSI, RBP, -32)
         load64(mut a, RDI, RBP, -24)
     }
@@ -22662,6 +22754,15 @@ fn emit_function(a: mut Asm, f: IrFn, cur_fn_idx: i64, jts: List<List<i32>>, com
                             load_data64(mut a, RAX, DATA_RT_DLL)
                             test_rr(mut a, RAX, RAX)
                             jcc_label(mut a, 0x85, l_have)
+                            // Standalone Windows programs can keep their panic state in OS TLS. If
+                            // the optional DLL was absent, don't search every path at every source
+                            // line. An actual handle always wins, and required lookups still run.
+                            let optional_tls = a.str_rt_missing < 0 and f.name == "__calx_iso_tls_get" and match a.os { Windows => true, Linux => false }
+                            if optional_tls {
+                                load_data64(mut a, R10, DATA_TLS_RT_MISS)
+                                test_rr(mut a, R10, R10)
+                                jcc_label(mut a, 0x85, l_have) // RAX still holds null.
+                            }
                             let srd = a.str_rt_dll
                             let shdr = lit_hdr_sz(a)
                             lea_str(mut a, RCX, srd)
@@ -22690,6 +22791,12 @@ fn emit_function(a: mut Asm, f: IrFn, cur_fn_idx: i64, jts: List<List<i32>>, com
                                 call_rt(mut a, RT_WRITE_LIT)
                                 mov_ri64(mut a, RCX, 127)
                                 call_iat(mut a, IAT_EXIT_PROCESS)
+                            } else if optional_tls {
+                                test_rr(mut a, RAX, RAX)
+                                jcc_label(mut a, 0x85, l_save)
+                                mov_ri64(mut a, R10, 1)
+                                store_data64(mut a, DATA_TLS_RT_MISS, R10)
+                                jmp_label(mut a, l_have)
                             }
                             bind_label(mut a, l_save)
                             store_data64(mut a, DATA_RT_DLL, RAX)
@@ -24371,7 +24478,7 @@ fn hash_bytes_sample(buf: List<u8>, pos: usize, n: usize) -> i64 {
     return h
 }
 
-fn sleep(_ms: i64) {}
+extern "C" fn cx_thread_sleep(ns: u64)
 
 fn pool_wait_ne(arr: mut List<i64>, idx: usize, old_v: i64) -> i64 {
     var spins: i32 = 0
@@ -24383,7 +24490,7 @@ fn pool_wait_ne(arr: mut List<i64>, idx: usize, old_v: i64) -> i64 {
             spins += 1
             if spins >= 64 {
                 spins = 0
-                sleep(0)
+                cx_thread_sleep(0)
             }
         }
     }
@@ -24399,7 +24506,7 @@ fn pool_wait_ge(arr: mut List<i64>, idx: usize, target: i64) {
             spins += 1
             if spins >= 64 {
                 spins = 0
-                sleep(0)
+                cx_thread_sleep(0)
             }
         }
     }

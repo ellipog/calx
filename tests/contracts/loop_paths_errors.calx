@@ -1,0 +1,78 @@
+// A second part of the condition must not undo the step or move its target.
+fn skip(i: mut u8) -> bool {
+    i &= 0xF0
+    return true
+}
+
+@realtime
+pub fn resets(n: u8) -> u8 {
+    var i: u8 = 0
+    while i < n and skip(mut i) {    // error: this loop has no bound that shows, and `resets` is `@realtime`
+        i += 1
+    }
+    return i
+}
+
+fn next_job(jobs: mut List<i32>) -> bool {
+    jobs.push(0)
+    return true
+}
+
+@bounded
+pub fn chases(jobs: mut List<i32>) -> usize {
+    var i: usize = 0
+    while next_job(mut jobs) and i < jobs.len() {    // error: this loop has no bound that shows, and `chases` is `@bounded`
+        i += 1
+    }
+    return i
+}
+
+// One branch can return to the condition without a step.
+@bounded
+pub fn stuck(n: u8) -> u8 {
+    var i: u8 = 0
+    while i < n {    // error: this loop has no bound that shows, and `stuck` is `@bounded`
+        if i == 3 {
+            continue
+        } else {
+            i += 1
+        }
+    }
+    return i
+}
+
+// The message is skipped on success, so this step cannot prove progress.
+@bounded
+pub fn lazy(n: u8) -> u8 {
+    var i: u8 = 0
+    while i < n {    // error: this loop has no bound that shows, and `lazy` is `@bounded`
+        assert(i < n, {
+            i += 1
+            "out of range"
+        })
+    }
+    return i
+}
+
+@no_alloc
+pub fn message(n: i32) -> i32 {
+    if n < 5 {
+        let m = "bad {n}"    // error: this can allocate memory, and `message` is `@no_alloc`
+        panic(m)
+    }
+    return n
+}
+
+// Two forward steps wrap back to the initial value.
+@bounded
+pub fn wrapped_step() -> u8 {
+    var i: u8 = 0
+    while i < 1 {    // error: this loop has no bound that shows, and `wrapped_step` is `@bounded`
+        i += 128
+        i += 128
+    }
+    return i
+}
+
+fn main() {
+}

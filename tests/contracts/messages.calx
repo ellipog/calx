@@ -1,0 +1,110 @@
+// A broken contract's error, all of it: at the expression that breaks it, the contract and the function
+// that has it, the calls that lead there in order, and what to do instead, and the same as JSON.
+// mode: once
+import std.env.{variable}
+import std.fs.{remove_dir_all, temp_dir, write_text}
+import std.json.{Json, parse}
+import std.process.{Command}
+
+fn check(dir: String, options: List<String>, text: String) -> (i32, String) {
+    write_text("{dir}/main.calx", text)!
+    let exe = variable("CALX") ?? String("calx")
+    var args: List<String> = ["check"]
+    for o in options {
+        args.push(o.copy())
+    }
+    args.push("main.calx")
+    let out = Command.new(exe).args(args).dir(dir.copy()).output()!
+    let said = if options.is_empty() { out.error_text() } else { out.text() }
+    return (out.status.code ?? -1, said.replace("\r\n", "\n"))
+}
+
+fn field(j: Json, path: String) -> Json {
+    return j.pointer(path) ?? Json.Null
+}
+
+fn main() {
+    let dir = temp_dir()!
+    let program = #"
+    fn keep(xs: mut List<i32>, x: i32) {
+        xs.push(x)
+    }
+
+    fn note(xs: mut List<i32>, x: i32) {
+        keep(mut xs, x)
+    }
+
+    @realtime
+    pub fn turn(xs: mut List<i32>) {
+        note(mut xs, 1)
+    }
+
+    fn main() {
+    }
+    "#
+    let (status, said) = check(dir.copy(), [], program)
+    println("{status}")    // out: 1
+    for line in said.lines() {
+        println(line)
+    }
+    // out: main.calx:2:5: error: this can allocate memory, and `turn` is `@realtime`
+    // out:       xs.push(x)
+    // out:       ^~~~~~~~~~
+    // out: main.calx:11:5: note: `turn` calls `note` here
+    // out:       note(mut xs, 1)
+    // out:       ^~~~~~~~~~~~~~~
+    // out: main.calx:6:5: note: `note` calls `keep` here
+    // out:       keep(mut xs, x)
+    // out:       ^~~~~~~~~~~~~~~
+    // out: main.calx:2:5: note: instead, make room for it before, or write into a buffer that's passed in
+    // out:       xs.push(x)
+    // out:       ^~~~~~~~~~
+    // out: 1 error
+
+    let (code, lines) = check(dir.copy(), ["--json"], program)
+    println("{code} {lines.lines().len()}")    // out: 1 1
+    let d = parse(lines.trim())!
+    println("{field(d, "/severity")} {field(d, "/file")} {field(d, "/range")}")
+    // out: "error" "main.calx" {"start":{"line":1,"character":4},"end":{"line":1,"character":14}}
+    println("{field(d, "/message")}")    // out: "this can allocate memory, and `turn` is `@realtime`"
+    if let Json.Array(notes) = field(d, "/notes") {
+        for n in notes {
+            println("{field(n, "/range/start/line")} {field(n, "/message")}")
+        }
+    }
+    // out: 10 "`turn` calls `note` here"
+    // out: 5 "`note` calls `keep` here"
+    // out: 1 "instead, make room for it before, or write into a buffer that's passed in"
+
+    // What nothing says of a C function, whose help is at its declaration.
+    let (_, foreign) = check(dir.copy(), [], "extern \"C\" fn abs(x: i32) -> i32\n\n@no_alloc\nfn size(x: i32) -> i32 \{\n    return unsafe \{ abs(x) \}\n\}\n\nfn main() \{\n    println(\"\{size(1)\}\")\n\}\n")
+    for line in foreign.lines() {
+        if line.starts_with("main.calx") {
+            println(line)
+        }
+    }
+    // out: main.calx:5:21: error: nothing says that the C function `abs` is `no_alloc`, and `size` is `@no_alloc`
+    // out: main.calx:1:15: note: if that's true of it, say so and why on its declaration: `@assume(no_alloc, reason: "...")`
+
+    // A long way there is cut in the middle.
+    var deep = String("fn f0(xs: mut List<i32>) \{\n    xs.push(1)\n\}\n")
+    for i in 1..20 {
+        deep.push_str("\nfn f{i}(xs: mut List<i32>) \{\n    f{i - 1}(mut xs)\n\}\n")
+    }
+    deep.push_str("\n@no_alloc\npub fn top(xs: mut List<i32>) \{\n    f19(mut xs)\n\}\n\nfn main() \{\n\}\n")
+    let (_, far) = check(dir.copy(), [], deep)
+    var seen = 0
+    for line in far.lines() {
+        if line.contains("note:") {
+            seen += 1
+            if seen == 1 or seen > 7 {
+                println(line)
+            }
+        }
+    }
+    // out: main.calx:83:5: note: `top` calls `f19` here
+    // out: main.calx:54:5: note: `f13` calls `f12` here
+    // out: main.calx:6:5: note: `f1` calls `f0` here (after 12 more calls)
+    // out: main.calx:2:5: note: instead, make room for it before, or write into a buffer that's passed in
+    remove_dir_all(dir)!
+}
