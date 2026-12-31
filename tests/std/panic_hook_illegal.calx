@@ -10,6 +10,7 @@ import std.thread.{Task}
 extern "C" {
     fn ill_run()
     fn ill_take()
+    fn ill_no_core()
 }
 
 struct Teller {}
@@ -35,7 +36,9 @@ fn main() {
             if a[0] == "taken" {
                 ill_take()
             }
-            if a[0] != "plain" {
+            if a[0] == "plain" {
+                ill_no_core()
+            } else {
                 on_panic(Teller {})
             }
             Thread.spawn(Runner {}).join()
@@ -76,6 +79,7 @@ sources = ["illegal.c"]
 #include <signal.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
 #include <unistd.h>
 
 /* Maps a page of code half a megabyte or so below the stack, and runs what's in it. If that's all taken,
@@ -116,7 +120,11 @@ static void own(int sig) {
 }
 
 void ill_take(void) { signal(SIGILL, own); }
+
+/* A release program's core has all the memory it reserved in it, which can take minutes to write. */
+void ill_no_core(void) { prctl(PR_SET_DUMPABLE, 0); }
 #else
 void ill_run(void) {}
 void ill_take(void) {}
+void ill_no_core(void) {}
 #endif
