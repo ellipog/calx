@@ -52,13 +52,15 @@ calx run --release bench/compare.calx -- --baseline OLD/bin/calx --candidate bui
 
 `OLD` is an installation, with `bin/`, `runtime/` and `std/` in it, since a compiler is timed with the runtime and std it goes with. The `calx` that runs it has to be a third one, such as the one you have installed: on Windows a program that's already running is given more of its file's pages, up to 3 MB of them. The runner stops when the two programs print different things, or the simulations end with different checksums.
 
-For medians `b` and `c`, where less is better, speedup is `b / c`, and how much less is `(b - c) / b * 100`. Beside it are the ends that 95 of 100 speedups fall between when the samples are drawn again from themselves; with 1 between them, or fewer than five rounds, the difference is called noise. The record keeps every sample.
+For medians `b` and `c`, where less is better, speedup is `b / c`, and how much less is `(b - c) / b * 100`. Beside it are the ends that 95 of 100 speedups fall between when the samples are drawn again from themselves; with 1 between them, or fewer than five rounds, the difference is called noise. The record keeps every sample. A build's memory is that of its largest process, on Linux and macOS most often a clang, and on Windows calx's own.
 
 [`verify.calx`](verify.calx) times the testing modules: an input of [`std.check`](../docs/std/check.md), a state of [`std.model`](../docs/std/model.md), an order of [`std.schedule`](../docs/std/schedule.md), and an event of [`std.replay`](../docs/std/replay.md) with the tape off, recording and playing. It also times how long the first three take to find something wrong and make it as small as it goes.
 
 ```sh
-calx run --release bench/verify.calx -- --out verify.json
+build/compiler/calx run --release bench/verify.calx -- --out verify.json
 ```
+
+Its times are of the std that comes with the `calx` that runs it, so run it with the build to measure.
 
 Neither has recorded results yet. How many allocations a program makes isn't measured, since the allocator doesn't count them.
 

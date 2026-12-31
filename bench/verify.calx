@@ -9,12 +9,11 @@
 // work is the same each round, and the counts of it are printed, so that two builds can be seen to
 // have done the same. It's nanoseconds for one, the median of the rounds, with the least and the
 // most. The record has every sample.
-import machine.{machine, now_utc, round_to}
+import machine.{check_out, machine, now_utc, round_to, write_out}
 import std.check.{Source, any, find}
 import std.cli.{cli}
-import std.fs
 import std.hint.{black_box}
-import std.json.{Json, pretty}
+import std.json.{Json}
 import std.model
 import std.model.{Machine}
 import std.replay.{Tape}
@@ -28,7 +27,7 @@ import std.time.{Instant}
 struct Args {
     /// How many times each is timed.
     rounds: u32 = 9
-    /// How much of the work to do, in hundredths. 1 only shows that it runs, and its times mean nothing.
+    /// How much of the work to do, 100 for all of it. 1 only shows that it runs, and its times mean nothing.
     scale: u32 = 100
     /// Where to write the record.
     out: String = ""
@@ -196,11 +195,12 @@ fn time<F: Fn() -> Did>(into: mut List<Timed>, name: str, unit: str, work: F) {
 
 fn main() {
     let args = Args.parse()
+    check_out(args.out.copy())
     let scale = u64(args.scale.max(1))
     let inputs = usize.wrap(2000 * scale)
     let events = 10000 * scale
-    // 2^places / places or so states, of which the scale picks how many places.
-    let places: u32 = if scale >= 100 { 20 } else { 10 }
+    // Two places more are nearly four times the states: 252 for 10, and 184,756 for 20.
+    let places: u32 = 10 + 2 * (args.scale / 20).min(5)
     var recorded = Tape.record([], 1 << 30)
     _ = play(mut recorded, events)
     let log = recorded.log()
@@ -216,9 +216,14 @@ fn main() {
             Did { n: u64(r.states), sum: u64(r.steps) }
         })
         time(mut all, "std.schedule", "order", || {
-            let r = schedule.explore(two_send)
-            assert(r.outcome == schedule.Outcome.Verified, "{r.outcome}")
-            Did { n: u64(r.runs), sum: u64(r.steps) }
+            var did = Did { n: 0, sum: 0 }
+            for _ in 0u64..scale {
+                let r = schedule.explore(two_send)
+                assert(r.outcome == schedule.Outcome.Verified, "{r.outcome}")
+                did.n += u64(r.runs)
+                did.sum += u64(r.steps)
+            }
+            did
         })
         // Each seed starts from other numbers, and all must end at the same two.
         time(mut all, "check, wrong", "failure", || {
@@ -233,9 +238,13 @@ fn main() {
             Did { n: 1, sum: u64(r.states) }
         })
         time(mut all, "schedule, wrong", "failure", || {
-            let r = schedule.explore(lost_update)
-            assert(match r.outcome { schedule.Outcome.Failed { why, at } => why.contains("lost") and not at.is_empty(), _ => false }, "{r.outcome}")
-            Did { n: 1, sum: u64(r.runs) }
+            var did = Did { n: scale, sum: 0 }
+            for _ in 0u64..scale {
+                let r = schedule.explore(lost_update)
+                assert(match r.outcome { schedule.Outcome.Failed { why, at } => why.contains("lost") and not at.is_empty(), _ => false }, "{r.outcome}")
+                did.sum += u64(r.runs)
+            }
+            did
         })
         time(mut all, "Tape.off", "event", || {
             var t = Tape.off()
@@ -265,7 +274,5 @@ fn main() {
         record.insert(String(t.name), Json.Object(m))
     }
     println("{f64.nearest(log.len()) / f64.nearest(events * 2):.2} bytes of log for each event")
-    if not args.out.is_empty() {
-        fs.write_text(args.out.copy(), "{pretty(Json.Object(record), 2)}\n")!
-    }
+    write_out(args.out, record)
 }

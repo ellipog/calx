@@ -17,7 +17,8 @@
 // builds; and changes one function of a module many times as long and builds. Then the last module is
 // edited and its tests run, all of them and with --affected, if both compilers have it. How many ran
 // is printed, since a time for fewer tests than an edit can matter to would say nothing. "Compiled" is
-// how many of the program's files of C clang had to do again, since the others were in the cache.
+// how many of the program's files of C clang had to do again, since the others were in the cache. It's
+// a count, so it has no speedup.
 //
 // For a median of the baseline's `b` and the candidate's `c`, where less is better:
 //
@@ -31,15 +32,19 @@
 // A program's allocations aren't counted, since the allocator keeps no count of them: the memory is
 // the most a program held at once. On Windows that's of its working set, which has the pages of the
 // program's own file in it too, and more of those while another process runs the same file. So neither
-// of the two can be the `calx` that runs this: it would hold up to 3 MB more than the other.
+// of the two can be the `calx` that runs this: it would hold up to 3 MB more than the other. A build's
+// memory is that of its largest process, on Linux and macOS most often a clang, and on Windows calx's
+// own, without the clangs it starts.
+//
+// A comparison that stops in the middle leaves its folder among the system's temporary ones.
 import dx.{module_text}
 import inputs.{make_input}
-import machine.{exe, machine, now_utc, output_of, repo_root, round_to}
+import machine.{check_out, exe, machine, now_utc, output_of, repo_root, round_to, write_out}
 import std.cli.{cli}
 import std.env.{variable}
 import std.fs
 import std.json
-import std.json.{Json, pretty}
+import std.json.{Json}
 import std.process
 import std.process.{Command, which}
 import std.random.{Random}
@@ -244,10 +249,10 @@ fn write_long(dir: String, modules: u32, tweak: u32) {
 fn ran(out: String) -> u32 {
     for line in out.lines() {
         if let at = line.find(" passed") {
-            return u32.parse(line[..at].trim()) ?? 0
+            return u32.parse(line[..at].trim()) ?? stop("can't read `{line}`")
         }
     }
-    return 0
+    return stop("calx test doesn't say how many tests passed: {out}")
 }
 
 fn built(s: Side, source: String, release: bool, dir: String) -> Once {
@@ -266,14 +271,19 @@ fn compiled(b: Once) -> f64 {
             let from = before.find_last("(") ?? stop("can't read `{line}`")
             return f64.parse(before[from + 1..]) ?? stop("can't read `{line}`")
         }
+        if line.contains("(exe hit)") {
+            return 0.0
+        }
     }
-    return 0.0
+    return stop("a build with --timings doesn't say how many files it compiled, which an older calx didn't: {b.err}")
 }
 
 fn edit_round(s: mut Side, dir: String, modules: u32, tweak: u32, affected: bool) {
     let whole = "{dir}/main.calx"
     let tests = "{dir}/tests.calx"
-    // What the round before left is as it would be built from nothing.
+    // What the round before left is as it would be built from nothing, but for the function it added,
+    // since taking that away would be more than an edit of a function's body.
+    write_module(dir, 0, tweak - 1)
     _ = built(s, whole, false, dir)
     _ = built(s, whole, true, dir)
     // A file changed in the last two seconds isn't one the compiler goes by without reading it again.
@@ -346,6 +356,14 @@ fn report(title: String, names: List<str>, b: Side, c: Side, ratios: mut LinkedM
     for i in 0..names.len() {
         let was = median(b.samples[i]) ?? 0.0
         let now = median(c.samples[i]) ?? 0.0
+        var m = LinkedMap<String, Json>()
+        m.insert("baseline", floats(b.samples[i]))
+        m.insert("candidate", floats(c.samples[i]))
+        if names[i].ends_with("compiled") {
+            println("  {names[i]:<22}{was:>12.0}{now:>12.0}")
+            measures.insert(String(names[i]), Json.Object(m))
+            continue
+        }
         let ratio = if now > 0.0 { was / now } else { 1.0 }
         let less = if was > 0.0 { (was - now) / was * 100.0 } else { 0.0 }
         let ends = interval(b.samples[i], c.samples[i])
@@ -361,9 +379,6 @@ fn report(title: String, names: List<str>, b: Side, c: Side, ratios: mut LinkedM
         var each: List<f64> = ratios.remove(names[i]) ?? []
         each.push(ratio)
         ratios.insert(names[i], each)
-        var m = LinkedMap<String, Json>()
-        m.insert("baseline", floats(b.samples[i]))
-        m.insert("candidate", floats(c.samples[i]))
         m.insert("speedup", Json.Float(round_to(ratio, 4)))
         m.insert("less_percent", Json.Float(round_to(less, 2)))
         if let (low, high) = ends {
@@ -377,9 +392,8 @@ fn report(title: String, names: List<str>, b: Side, c: Side, ratios: mut LinkedM
 
 fn main() {
     let args = Args.parse()
+    check_out(args.out.copy())
     let root = repo_root()
-    let folder = fs.temp_dir()!.replace("\\", "/")
-    fs.write_text("{folder}/empty.calx", "fn main() \{\}\n")!
     let rounds: u32 = if args.quick { 1 } else { args.rounds.max(1) }
     let only: List<String> = if args.only.is_empty() { [] } else { args.only.split(",").map(|s| s.copy()) }
     var known = programs()
@@ -408,6 +422,8 @@ fn main() {
         println("{name}: {version.lines()[0]}")
         record.insert(String(name), Json.Str(version))
     }
+    let folder = fs.temp_dir()!.replace("\\", "/")
+    fs.write_text("{folder}/empty.calx", "fn main() \{\}\n")!
     var all = LinkedMap<String, Json>()
     // For each measure, each program's baseline over candidate, for one number at the end.
     var ratios = LinkedMap<str, List<f64>>()
@@ -482,8 +498,6 @@ fn main() {
         println("\nThese are small inputs and one round, so the times mean nothing.")
     }
     record.insert("programs", Json.Object(all))
-    if not args.out.is_empty() {
-        fs.write_text(args.out.copy(), "{pretty(Json.Object(record), 2)}\n")!
-    }
     fs.remove_dir_all(folder)!
+    write_out(args.out, record)
 }
