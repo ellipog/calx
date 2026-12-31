@@ -1,0 +1,397 @@
+/// Commands over a local socket, between two programs of the same user on one machine.
+///
+/// `Host` is the end that does what it's told, `Remote` the one that tells it. Each belongs to one
+/// thread, which calls `poll`. The rules of the messages are in `media.control`, and what's added here
+/// is the connection:
+///
+/// - **Who may connect.** The system lets only this user's programs open the socket, or a confined one
+///   that's named. Both ends then ask it who's at the other, and close at once if that's another user:
+///   a name can be taken by someone else's program before the host has it.
+/// - **When it breaks**, the remote connects again by itself, up to ten times a second, and sends every
+///   request again whose time isn't over. The host does each once all the same.
+/// - **An answer** goes to the connection its client was last heard from on. If there's none now, the
+///   client gets it when it's back and asks again.
+/// - **What isn't a message** ends its connection.
+import std.net.{Conn, Event as Happening, LocalPeer, Net, NetError, Waker}
+import std.random.{Random}
+import std.time.{Instant}
+
+import control.{Answer, Client, Command, Event, HEAD, Limits, Pieces, Server, sender}
+
+/// The clock is only read for the time limits, as `std.net`'s polls do with theirs.
+fn clock() -> Instant {
+    return unsafe { Instant.now() }
+}
+
+/// Why there's no host.
+pub enum LinkError {
+    /// Another program listens under that name.
+    InUse
+    /// It can't be a name.
+    BadName
+    Net(NetError)
+}
+
+struct Peer {
+    conn: Conn
+    pieces: Pieces
+    /// The client it was last heard from, or 0.
+    client: u64 = 0
+}
+
+pub struct HostCounts {
+    pub accepted: u64 = 0
+    /// Connections that were closed for being another user's, one too many, or not making sense.
+    pub others: u64 = 0
+    pub crowded: u64 = 0
+    pub broken: u64 = 0
+}
+
+/// The end that does what it's told.
+pub struct Host {
+    net: Net
+    server: Server
+    most: usize
+    start: Instant
+    peers: List<Peer> = []
+    happened: List<Happening> = []
+    pub counts: HostCounts = HostCounts {}
+}
+
+impl Host {
+    /// Listens under `name`, as `std.net`'s `listen_local` takes it. `session` is a new random number
+    /// each time, and up to `most` programs may be connected at once.
+    pub fn open(name: String, session: u64, limits: Limits, most: usize = 8) -> Host ! LinkError {
+        let net = match Net.new() {
+            ok(n) => n,
+            err(e) => fail LinkError.Net(e),
+        }
+        match net.listen_local(name) {
+            ok => {}
+            err(NetError.AddressInUse) => fail LinkError.InUse,
+            err(NetError.BadAddress) => fail LinkError.BadName,
+            err(e) => fail LinkError.Net(e),
+        }
+        return Host { net: net, server: Server.new(session, limits), most: most, start: clock() }
+    }
+
+    fn now(self) -> u64 {
+        return clock().nanos_since(self.start)
+    }
+
+    /// The rules it follows, for its tickets and counts.
+    pub fn rules(self) -> Server {
+        return self.server.copy()
+    }
+
+    /// Wakes `poll` from another thread, such as one that has done a command.
+    pub fn waker(self) -> Waker ! NetError {
+        return try self.net.waker()
+    }
+
+    /// Waits up to so long for something to come, and gives the commands to do.
+    pub fn poll(mut self, timeout_ms: i64) -> List<Command> {
+        var commands = List<Command>()
+        self.net.poll(timeout_ms, mut self.happened)
+        let happened = self.happened.copy()
+        for e in happened {
+            match e {
+                Accepted(c) => self.accept(c),
+                Received(c) => self.received(c, mut commands),
+                Closed(c) => self.peers.retain(|p| p.conn != c),
+                _ => {}
+            }
+        }
+        return commands
+    }
+
+    fn accept(mut self, c: Conn) {
+        let who = match self.net.local_peer(c) {
+            ok(p) => some(p),
+            err(_) => none,
+        }
+        self.let_in(c, who)
+    }
+
+    /// Keeps a connection, or ends it. `who` is what the system says of the program at the other end,
+    /// and one it says nothing of is taken for another user's.
+    fn let_in(mut self, c: Conn, who: LocalPeer?) {
+        let is_ours = match who {
+            some(p) => p.is_same_user,
+            none => false,
+        }
+        if not is_ours or self.peers.len() >= self.most {
+            if is_ours {
+                self.counts.crowded += 1
+            } else {
+                self.counts.others += 1
+            }
+            self.net.abort(c)
+            return
+        }
+        self.counts.accepted += 1
+        self.peers.push(Peer { conn: c, pieces: Pieces.new(self.server.largest()) })
+    }
+
+    fn received(mut self, c: Conn, commands: mut List<Command>) {
+        let i = self.peers.position(|p| p.conn == c) else return
+        var bytes = List<u8>()
+        _ = self.net.read(c, mut bytes)
+        self.peers[i].pieces.add(bytes)
+        loop {
+            match self.peers[i].pieces.next() {
+                More => return,
+                Bad(start) => {
+                    // It's told why, if it can be, and then it's over.
+                    self.counts.broken += 1
+                    self.net.write(c, self.server.too_large(start))
+                    self.net.close(c, 1000)
+                    _ = self.peers.remove(i)
+                    return
+                }
+                Whole(m) => {
+                    self.peers[i].client = sender(m) ?? self.peers[i].client
+                    let now = self.now()
+                    match self.server.receive(m, now) {
+                        Do(command) => commands.push(command),
+                        Send(answer) => self.net.write(c, answer),
+                        Wait => {}
+                    }
+                }
+            }
+        }
+    }
+
+    /// Whether a command may still be started. If not, its client has been told so.
+    pub fn may_start(mut self, c: Command) -> bool {
+        let now = self.now()
+        let answer = self.server.expired(c, now) else return true
+        self.send(c.client, answer)
+        return false
+    }
+
+    /// Ends a command with its answer.
+    pub fn finish(mut self, c: Command, a: Answer) {
+        if let answer = self.server.finish(c, a) {
+            self.send(c.client, answer)
+        }
+    }
+
+    fn send(self, client: u64, answer: List<u8>) {
+        // The newest connection comes last.
+        var to: Conn? = none
+        for p in self.peers {
+            if p.client == client {
+                to = some(p.conn)
+            }
+        }
+        if let c = to {
+            self.net.write(c, answer)
+        }
+    }
+
+    /// Ends every connection, once what was written to them has gone, for which it waits up to so long.
+    /// The name stays this program's until it ends.
+    pub fn close(mut self, timeout_ms: i64 = 1000) {
+        for p in self.peers {
+            self.net.close(p.conn, timeout_ms)
+        }
+        self.peers.clear()
+        _ = self.net.drain(timeout_ms)
+    }
+}
+
+/// Whether a remote has its host.
+pub enum LinkState {
+    /// Nobody listens under the name, or the connection broke. It goes on trying.
+    Away
+    /// A program of another user has the name. Nothing was sent to it, and nothing is tried again.
+    OtherUser
+    Connected
+}
+
+/// How long it waits before it tries to connect again.
+const AGAIN: u64 = 100000000
+
+/// The end that tells the other what to do.
+pub struct Remote {
+    net: Net
+    name: String
+    client: Client
+    start: Instant
+    conn: Conn? = none
+    pieces: Pieces
+    state: LinkState = LinkState.Away
+    tried: u64? = none
+    happened: List<Happening> = []
+}
+
+impl Remote {
+    /// Starts to look for the host called `name`. `id` is a random number, another one each time, and
+    /// `size` the most bytes a request may carry.
+    pub fn new(name: String, id: u64, size: usize) -> Remote ! NetError {
+        return Remote {
+            net: try Net.new(), name: name.copy(), client: Client.new(id, size), start: clock(), pieces: Pieces.new(HEAD + size),
+        }
+    }
+
+    fn now(self) -> u64 {
+        return clock().nanos_since(self.start)
+    }
+
+    pub fn is(self) -> LinkState {
+        return self.state
+    }
+
+    /// The host's session, or 0 before it was heard from.
+    pub fn session(self) -> u64 {
+        return self.client.session()
+    }
+
+    fn write(self, message: List<u8>) {
+        if let c = self.conn {
+            if self.state == LinkState.Connected {
+                self.net.write(c, message)
+            }
+        }
+    }
+
+    /// Asks which session it is, which has to be answered before the first request.
+    pub fn hello(mut self, wait_ms: u64) -> u64 {
+        let now = self.now()
+        let (number, message) = self.client.hello(now, wait_ms * 1000000)
+        self.write(message)
+        return number
+    }
+
+    /// Sends a request, or keeps it until there's a connection, and gives its number. `none` when it's
+    /// too large.
+    pub fn request(mut self, kind: u32, body: List<u8>, wait_ms: u64) -> u64? {
+        let now = self.now()
+        let (number, message) = self.client.request(kind, body, now, wait_ms * 1000000) else return none
+        self.write(message)
+        return some(number)
+    }
+
+    fn connect(mut self) {
+        let now = self.now()
+        if self.state == LinkState.OtherUser {
+            return
+        }
+        if let t = self.tried {
+            if now - t < AGAIN {
+                return
+            }
+        }
+        self.tried = some(now)
+        let c = match self.net.connect_local(self.name) {
+            ok(c) => c,
+            err(_) => return,
+        }
+        self.conn = some(c)
+        self.pieces = Pieces.new(self.pieces.largest())
+    }
+
+    /// Waits up to so long for something to come, and gives what was learned from it. While there's no
+    /// connection it tries to make one.
+    pub fn poll(mut self, timeout_ms: i64) -> List<Event> {
+        var events = List<Event>()
+        if self.conn == none {
+            self.connect()
+        }
+        let wait = if self.conn == none and self.state != LinkState.OtherUser { timeout_ms.min(i64.wrap(AGAIN / 1000000)) } else { timeout_ms }
+        self.net.poll(wait, mut self.happened)
+        let happened = self.happened.copy()
+        for e in happened {
+            match e {
+                Connected(c) if some(c) == self.conn => self.opened(c),
+                Received(c) if some(c) == self.conn => self.received(c, mut events),
+                Closed(c) if some(c) == self.conn => {
+                    self.conn = none
+                    self.state = if self.state == LinkState.OtherUser { LinkState.OtherUser } else { LinkState.Away }
+                }
+                _ => {}
+            }
+        }
+        let now = self.now()
+        events.extend(self.client.expired(now))
+        return events
+    }
+
+    fn opened(mut self, c: Conn) {
+        // Nothing is said before it's sure who listens.
+        match self.net.local_peer(c) {
+            ok(p) if p.is_same_user => {
+                self.state = LinkState.Connected
+                for message in self.client.again() {
+                    self.net.write(c, message)
+                }
+            }
+            ok(_) => {
+                self.state = LinkState.OtherUser
+                self.net.abort(c)
+            }
+            err(_) => self.net.abort(c),
+        }
+    }
+
+    fn received(mut self, c: Conn, events: mut List<Event>) {
+        var bytes = List<u8>()
+        _ = self.net.read(c, mut bytes)
+        self.pieces.add(bytes)
+        loop {
+            match self.pieces.next() {
+                Whole(m) => events.extend(self.client.receive(m)),
+                More => return,
+                Bad(_) => {
+                    self.net.abort(c)
+                    return
+                }
+            }
+        }
+    }
+
+    /// Ends the connection. What it asked for is still done.
+    pub fn close(mut self) {
+        if let c = self.conn {
+            self.net.close(c, 1000)
+        }
+        self.conn = none
+        self.state = LinkState.Away
+        _ = self.net.drain(1000)
+    }
+}
+
+// Another user's program can't be had in a test, so what the system says of one is made up here. The
+// connections are real ones, of this program with itself.
+@test
+fn only_this_users_programs_are_let_in() ! NetError {
+    var r = Random.system()
+    let name = "calx-link-{r.next_u64()}"
+    var h = Host.open(name, 1, Limits {}, 2)!
+    let us = LocalPeer { process: 4, is_same_user: true }
+    let them = LocalPeer { process: 4, is_same_user: false }
+    let other = try Net.new()
+    for (who, is_kept) in [(some(them), false), (none, false), (some(us), true), (some(them), false), (some(us), true), (some(us), false)] {
+        let mine = try other.connect_local(name)
+        var theirs: Conn? = none
+        var ended = false
+        for i in 0..500 {
+            var events = List<Happening>()
+            h.net.poll(1, mut events)
+            for e in events {
+                if let Accepted(c) = e {
+                    theirs = some(c)
+                    h.let_in(c, who)
+                }
+            }
+            other.poll(1, mut events)
+            ended = ended or events.contains(Happening.Closed(mine))
+            if ended or (is_kept and theirs != none and i > 20) {
+                break
+            }
+        }
+        assert(theirs != none and ended != is_kept)
+    }
+    assert(h.peers.len() == 2 and h.counts.accepted == 2 and h.counts.others == 3 and h.counts.crowded == 1)
+}

@@ -1,0 +1,109 @@
+// What a frame goes through between capture and encoder, counted on the made-up device: it stays there,
+// the copy that frees a captured surface is counted, each direction has its own count, and the words for
+// it claim no more than was counted.
+module tests.copies
+
+import copies.{Copies, Known, Moved}
+import encoder.{Codec, EncodeError, Format, Frame, RateMode, Settings}
+import fake.gpu.{FramePool, Gpu, GpuError}
+import picture.{scene}
+import synthetic.{Decoder, Rules, SyntheticEncoder}
+
+const WIDTH: u32 = 64
+const HEIGHT: u32 = 32
+
+/// Takes frames from a pool of two surfaces, converts them and encodes them. The device needs 5 ms for
+/// a frame and one comes each millisecond, so the pool would run dry if a surface were kept until its
+/// packet is there.
+fn record(rules: own Rules, measured: bool) -> (Copies, Copies, String) ! EncodeError {
+    let s = Settings {
+        codec: Codec.Synthetic, width: WIDTH, height: HEIGHT, format: Format.Nv12, rate_num: 60, mode: RateMode.Quality, quality: 20, keyframe_every: 30,
+    }
+    var capture = if measured { Gpu.measured(1) } else { Gpu.new(1) }
+    var pool = FramePool.new(2)
+    var e = SyntheticEncoder.new(rules)
+    _ = try e.open(s)
+    var d = Decoder.new()
+    var shown = 0
+    var most: usize = 0
+    for n in 0..40u64 {
+        let frame = pool.acquire(capture, n, WIDTH, HEIGHT)!
+        most = most.max(pool.in_use())
+        let image = capture.convert(frame, Format.Nv12)!
+        pool.release(frame)
+        try e.submit(image, Frame { id: n, pts: i64.wrap(n), duration: 1 })
+        while let p = try e.take(1000000) {
+            _ = d.decode(p.data)!
+            shown += 1
+        }
+    }
+    try e.flush()
+    while e.waiting() > 0 {
+        if let p = try e.take(1000000) {
+            _ = d.decode(p.data)!
+            shown += 1
+        }
+    }
+    return (capture.copies(), e.copies(), "{shown} shown, {most} surface at a time")
+}
+
+fn main() {
+    let frame = u64(WIDTH * HEIGHT * 3 / 2)
+    // 05-GPU-STAY and 05-GPU-COPYCOUNT: 40 frames, and none read back. The conversion and the encoder's own
+    // copy, which lets the surface go before its packet is there, are both counted, with their bytes.
+    let (capture, encoder, how) = record(Rules { time: 5000000 }, false)!
+    println("{how}")    // out: 40 shown, 1 surface at a time
+    println("{capture.gpu_to_gpu == Moved { times: 40, bytes: 40 * frame }} {encoder.gpu_to_gpu == capture.gpu_to_gpu}")    // out: true true
+    println("{capture.avoided_readback()} {encoder.avoided_readback()} {encoder.zero_copy()}")    // out: true true No
+    var all = capture
+    all.join(encoder)
+    println(all.text())
+    // out: CPU to GPU 0 of 0 bytes, GPU to CPU 0 of 0 bytes, GPU to GPU 80 of 245760 bytes, inside the driver unknown: no readback to the CPU, not zero copy
+
+    // A software encoder reads each frame back, which is its own count and is said.
+    let (_, software, _) = record(Rules { hardware: false }, false)!
+    println("{software.gpu_to_cpu == Moved { times: 40, bytes: 40 * frame }} {software.gpu_to_gpu.times} {software.avoided_readback()}")
+    // out: true 0 false
+    println(software.text())
+    // out: CPU to GPU 0 of 0 bytes, GPU to CPU 40 of 122880 bytes, GPU to GPU 0 of 0 bytes, inside the driver unknown: read back to the CPU, not zero copy
+
+    // 05-GPU-DIRECTIONS: one of each and one more, each in its own place.
+    var gpu = Gpu.new(3)
+    let up = gpu.upload(scene(1, 16, 16))!
+    println("{gpu.copies().cpu_to_gpu} {gpu.copies().gpu_to_cpu} {gpu.copies().gpu_to_gpu}")
+    // out: Moved { times: 1, bytes: 1024 } Moved { times: 0, bytes: 0 } Moved { times: 0, bytes: 0 }
+    let twice = gpu.duplicate(up)!
+    let small = gpu.convert(twice, Format.Nv12)!
+    println("{gpu.read_back(small)!.data.len()} {gpu.read_back(twice)!.mark() == scene(1, 16, 16).mark()}")    // out: 384 true
+    println("{gpu.copies().cpu_to_gpu} {gpu.copies().gpu_to_cpu} {gpu.copies().gpu_to_gpu}")
+    // out: Moved { times: 1, bytes: 1024 } Moved { times: 2, bytes: 1408 } Moved { times: 2, bytes: 1408 }
+    // What fails isn't counted.
+    var other = Gpu.new(4)
+    if let err(e) = other.read_back(up) {
+        println("{e} {other.copies() == Copies {}}")    // out: OtherDevice(3) true
+    }
+    var pool = FramePool.new(1)
+    let held = pool.acquire(gpu, 0, 16, 16)!
+    if let err(GpuError.NoSurface) = pool.acquire(gpu, 1, 16, 16) {
+        println("no surface")    // out: no surface
+    }
+    pool.release(held)
+    println("{pool.acquire(gpu, 1, 16, 16)!.width} {pool.in_use()}")    // out: 16 1
+
+    // 05-GPU-WORDS: no copy counted isn't zero copy while nobody knows what the driver does.
+    var c = Copies {}
+    println("{c.avoided_readback()} {c.zero_copy()}")    // out: true Unknown
+    println(c.text())
+    // out: CPU to GPU 0 of 0 bytes, GPU to CPU 0 of 0 bytes, GPU to GPU 0 of 0 bytes, inside the driver unknown: no readback to the CPU, whether it's zero copy is unknown
+    c.inside_driver = some(Moved {})
+    println("{c.zero_copy()} {c.zero_copy() == Known.Yes}: {c.text()}")
+    // out: Yes true: CPU to GPU 0 of 0 bytes, GPU to CPU 0 of 0 bytes, GPU to GPU 0 of 0 bytes, inside the driver 0 of 0 bytes: no readback to the CPU, zero copy
+    // One part that doesn't know its driver makes the whole unknown, and one copy in it makes it no.
+    var known = c
+    known.join(Copies {})
+    println("{known.zero_copy()}")    // out: Unknown
+    c.inside_driver = some(Moved { times: 1, bytes: 9 })
+    println("{c.zero_copy()} {c.avoided_readback()}")    // out: No true
+    let (measured, _, _) = record(Rules { measured: true }, true)!
+    println("{measured.inside_driver} {measured.zero_copy()}")    // out: some(Moved { times: 0, bytes: 0 }) No
+}

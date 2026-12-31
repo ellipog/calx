@@ -1,0 +1,119 @@
+// 05-AUD-TRACKS: tracks recorded side by side, each from its own device, keep to themselves. What goes
+// wrong with one changes no bit of another, they line up frame by frame, and each has its own gain when
+// they're mixed.
+module tests.audio_tracks
+
+import audio.{Gain, Mixer}
+import audio_input.{Listener}
+import audio_synthetic.{Act, Synthetic, SyntheticDevice}
+import audio_track.{TrackCounts, TrackOptions}
+import time.{TICKS}
+
+const MS: i64 = TICKS / 1000
+
+fn options() -> TrackOptions {
+    return TrackOptions { most: 480, start: 0 }
+}
+
+// A device that does all it should.
+fn good() -> Synthetic {
+    return Synthetic.new([SyntheticDevice { ppb: 50000, acts: [Act.Play(300)] }], 0)
+}
+
+// One that loses frames, comes late, goes away and comes back as another.
+fn bad() -> Synthetic {
+    let acts: List<Act> = [
+        Act.Play(30), Act.Lose(700), Act.Shake(3 * MS), Act.Play(40), Act.Rest(300 * MS), Act.Delay(260 * MS),
+        Act.Play(20), Act.Untimed, Act.Play(5), Act.Unplug,
+    ]
+    return Synthetic.new([
+        SyntheticDevice { acts: acts },
+        SyntheticDevice { after: 200 * MS, rate: 44100, channels: 1, packet: 441, ppb: -400000, acts: [Act.Play(100)] },
+    ], 0)
+}
+
+// Records them in turn, a step of each, and gives the frames of each track and what was done to it.
+fn record(inputs: own List<Synthetic>) -> (List<List<f32>>, List<TrackCounts>) {
+    var all: List<Listener<Synthetic>> = []
+    var tracks: List<List<f32>> = []
+    var left = inputs
+    while left.len() > 0 {
+        all.push(Listener.new(left.remove(0), options())!)
+        tracks.push([])
+    }
+    var out: List<f32> = [0.0; 960]
+    for _ in 0..1200 {
+        for i in 0..all.len() {
+            _ = all[i].step(10 * MS)!
+            loop {
+                let b = all[i].pull(mut out, 0, 480)
+                if b.frames == 0 {
+                    break
+                }
+                for k in 0..b.frames * 2 {
+                    tracks[i].push(out[k])
+                }
+            }
+        }
+    }
+    return (tracks, all.map(|l| l.counts()))
+}
+
+fn same(a: List<f32>, b: List<f32>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i].to_bits() != b[i].to_bits() {
+            return false
+        }
+    }
+    return true
+}
+
+fn main() {
+    let (alone, _) = record([good()])
+    let (three, counts) = record([good(), bad(), good()])
+    println("{same(alone[0], three[0])} {same(alone[0], three[2])} {same(three[0], three[1])}")    // out: true true false
+    println("{counts[0].filled} {counts[0].broken}, {counts[1].filled > 0} {counts[1].broken > 0}")
+    // out: 421921 0, true true
+
+    // Each sample says when it was heard, 0.5 for a second, so where both tracks have sound they're
+    // within 5 ms of each other, although one's device changed and its times shook by 3 ms. That's but
+    // for the filter's 24 frames on each side of where a sound starts or ends, of which there are five.
+    // It's the first channel, as the second device has only that, and not where a second turns.
+    var far = 0
+    var both = 0
+    for i in 0usize..three[0].len().min(three[1].len()) / 2 {
+        let (x, y) = (three[0][i * 2], three[1][i * 2])
+        if x > 0.02 and x < 0.48 and y != 0.0 {
+            both += 1
+            far += if (x - y).abs() > 0.0025 { 1 } else { 0 }
+        }
+    }
+    println("{both > 50000} {far <= 5 * 48}")    // out: true true
+
+    // Mixed with a gain each: what one is turned to changes nothing of the other's part.
+    let n: usize = 960
+    let at: usize = 20000
+    var mixer = Mixer.new(n)
+    let a = three[0][at..at + n].copy()
+    let b = three[2][at + 77..at + 77 + n].copy()
+    var out: List<i32> = [0; n]
+    for (x, y) in [(1.0, 0.0), (0.0, 1.0), (0.5, 0.5), (1.0, 0.25)] {
+        mixer.start(n)
+        mixer.add(a, Gain.times(x))
+        mixer.add(b, Gain.times(y))
+        let over = mixer.finish(mut out)
+        var wrong = 0
+        for i in 0..n {
+            let whole = f64(a[i]) * x + f64(b[i]) * y
+            wrong += if (f64(out[i]) / 2147483648.0 - whole).abs() > 1.0e-7 { 1 } else { 0 }
+        }
+        println("{x} {y}: {wrong} {over}")
+    }
+    // out: 1.0 0.0: 0 0
+    // out: 0.0 1.0: 0 0
+    // out: 0.5 0.5: 0 0
+    // out: 1.0 0.25: 0 0
+}

@@ -1,0 +1,154 @@
+// The recorder with real files: another process of this program retains on the disk and is ended in the
+// middle of a save. The next one finds what's left, saves it to clips, and goes on in the same folder.
+module tests.on_disk
+
+import media.files.{Disk}
+import media.picture.{converted, scene}
+import media.save.{discard_session, recover, rescue, rescue_session, SaveId}
+import media.store.{claim, DiskConfig, DiskWindow, OWNER}
+import media.time.{TICKS}
+import std.env.{args}
+import std.fs.{exists, list, make_dir, remove_dir, remove_file, temp_dir}
+import std.io.{flush}
+import std.process.{Command, current_exe, Stdio}
+import std.thread.{sleep}
+
+import clip.{Clip, difference, Input, play, sequential}
+import machine.{State}
+import pipeline.{Pipeline, SOUND, sound_of}
+import rig.{config, encoder, plan, Rig, settings}
+
+type Made = Rig<DiskWindow<Disk>, Disk>
+
+/// A recorder that retains in `state` and saves to `clips`, both in `top`.
+fn recorder(top: String, session: u64) -> Made {
+    let state = "{top}/state"
+    var files = Disk.new()
+    claim(mut files, state)!
+    let store = DiskWindow.new(files, state, session, DiskConfig { window: config(), segment: 40000, buffer: 8000 })
+    var p = plan(session)
+    p.clips = "{top}/clips"
+    p.block = 3000
+    p.state = state
+    return Rig.new(Pipeline.new(p, encoder(), store, Disk.new()))
+}
+
+/// Records eight seconds, saves one clip, and is in the middle of another when it's ended.
+fn child(top: String) {
+    var r = recorder(top, 501)
+    assert(r.p.start(0))
+    r.run(8000)
+    let n = r.save(1000, "whole")
+    println(r.wait(n))
+    _ = r.save(4000, "half")
+    r.run(80)
+    println("{r.p.is_saving()} {r.begun[1].video} {r.begun[1].sound}")
+    flush()
+    // It's ended while it waits here.
+    unsafe { sleep(60000000000) }
+}
+
+/// Every picture and sound is what was made up, and none is missing between the first and the last.
+fn is_whole(c: Clip) -> bool {
+    let format = settings().format
+    var next = c.shown[0].id
+    for s in c.shown {
+        if s.id != next or s.pts != i64.wrap(s.id) * (TICKS / 60) or s.picture != converted(scene(s.id, 64, 32), format)! {
+            return false
+        }
+        next += 1
+    }
+    next = c.heard[0].id
+    for p in c.heard {
+        if p != sound_of(next) {
+            return false
+        }
+        next += 1
+    }
+    return true
+}
+
+fn everything(seconds: u64) -> List<Input> {
+    var out = List<Input>()
+    for n in 0..seconds * 60 {
+        out.push(Input.Video(n))
+    }
+    for n in 0..seconds * u64.wrap(TICKS / SOUND) {
+        out.push(Input.Sound(n))
+    }
+    return out
+}
+
+fn main() {
+    if args().len() == 2 {
+        child(args()[1])
+        return
+    }
+    let top = temp_dir()!
+    let (state, clips) = ("{top}/state", "{top}/clips")
+    make_dir(clips)!
+
+    // 06-E2E-RECOVER: it's ended from outside, with no chance to clean up.
+    let other = Command.new(current_exe()).args(["child", top.copy()]).ends_with_this().stdout(Stdio.Pipe).spawn()!
+    println("{other.read_line(30000) == some("done {clips}/whole")}")    // out: true
+    let last = other.read_line(30000)!.split(" ")
+    other.kill()
+    var gone = other
+    _ = gone.wait()
+    println("{last[0]} {list(clips)!.len()}")    // out: true 2
+
+    // What it left is reported, and nothing of it is gone yet.
+    var files = Disk.new()
+    let found = recover(mut files, state, 502)!
+    println("{found.finished} {found.strange} {found.failed} {found.unfinished.len()} {found.leftovers.len()}")    // out: [] [] [] 1 1
+    let u = found.unfinished[0].copy()
+    let l = found.leftovers[0]
+    println("{u.name} {u.id} {u.left != none} {l.session} {l.segments > 5} {l.left != none}")    // out: half SaveId { session: 501, id: 1 } true 501 true true
+
+    // The save that wasn't done becomes a clip of what there is of it, which is how the whole one starts.
+    let half = rescue(mut files, state, u, SaveId { session: 502, id: 1000 })!
+    let some_of_it = play(mut files, half.path)!
+    let whole = sequential(settings(), everything(9), u64.parse(last[1])!, u64.parse(last[2])!, config(), 4 * TICKS)!
+    let n = some_of_it.shown.len()
+    println("{half.rescued} {is_whole(some_of_it)} {some_of_it.start == whole.start} {some_of_it.shown[0].id == whole.shown[0].id} {n > 20 and n < whole.shown.len()}")
+    // out: true true true true true
+
+    // The recording itself has all but what hadn't been written yet.
+    let rest = rescue_session(mut files, state, l, SaveId { session: 502, id: 1001 }, clips, "rest", 3 * TICKS)!
+    let end = play(mut files, rest.path)!
+    println("{is_whole(end)} {end.duration() >= 3 * TICKS} {u64.parse(last[1])! - end.shown[end.shown.len() - 1].id < 30}")    // out: true true true
+    println("{discard_session(mut files, state, 501)! == l.segments} {list(state)!}")    // out: true [store.lock]
+
+    // 06-STAGE-RESTART: the next recorder goes on in the same folder, and leaves nothing when it ends.
+    var r = recorder(top, 502)
+    println("{r.p.start(0)}")    // out: true
+    r.run(4000)
+    let next = r.save(2000, "next")
+    println("{r.wait(next) == "done {clips}/next"}")    // out: true
+    let begun = r.begun[0]
+    let made = play(mut files, "{clips}/next")!
+    println("{difference(made, sequential(settings(), everything(5), begun.video, begun.sound, config(), 2 * TICKS)!)} {is_whole(made)}")    // out: none true
+    // An answer to a name that's taken, and to one that leads out of the folder.
+    let again = r.save(1000, "next")
+    println(r.wait(again))    // out: failed Taken
+    let out = r.save(1000, "../next")
+    println(r.wait(out))    // out: failed BadName
+    _ = r.p.stop(r.now)
+    r.run(500)
+    println("{r.p.state() == State.Stopped} {r.p.store.usage().errors}")    // out: true 0
+    r.p.store.remove_all()!
+    r.p.store.files.end()!
+    r.p.files.end()!
+    files.end()!
+    println("{list(state)!} {list(clips)!}")    // out: [store.lock] [half, next, rest, whole]
+
+    for name in ["whole", "half", "rest", "next"] {
+        remove_file("{clips}/{name}")!
+    }
+    if exists("{state}/{OWNER}") {
+        remove_file("{state}/{OWNER}")!
+    }
+    remove_dir(clips)!
+    remove_dir(state)!
+    remove_dir(top)!
+}

@@ -1,0 +1,78 @@
+// The made-up device of media.fake.device: jobs are done later, in any order, late, not at all or with
+// an error, and the device is lost, all when it's told to. Shows 03-SIM-DEVICE.
+module tests.device
+
+import fake.device.{DeviceError, FakeDevice, Finish}
+
+fn give(d: mut FakeDevice<String>, name: str) -> String {
+    return match d.start(String(name)) {
+        ok(n) => "{n}",
+        err(DeviceError.Full) => "full",
+        err(DeviceError.Lost) => "lost",
+    }
+}
+
+fn all(d: mut FakeDevice<String>) -> String {
+    var out = List<String>()
+    while let x = d.finished() {
+        out.push(if x.code == 0 { x.job } else { "{x.job}!{x.code}" })
+    }
+    return if out.is_empty() { "-" } else { out.join(" ") }
+}
+
+fn main() {
+    var d = FakeDevice<String>.new(3, 100, Finish.Forwards)
+    println("{give(mut d, "a")} {give(mut d, "b")} {give(mut d, "c")} {give(mut d, "d")}")    // out: 0 1 2 full
+    d.advance(99)
+    println("{all(mut d)} {d.wait_time()}")    // out: - some(1)
+    d.advance(1)
+    println("{all(mut d)} {d.wait_time()} {d.len()}")    // out: a b c none 0
+
+    // One is late, one is held until it's let go, one fails.
+    d.delay(3, 50)
+    d.hold(4)
+    d.fail_with(5, -7)
+    println("{give(mut d, "d")} {give(mut d, "e")} {give(mut d, "f")}")    // out: 3 4 5
+    d.advance(100)
+    println("{all(mut d)} {d.wait_time()}")    // out: f!-7 some(50)
+    d.advance(1000)
+    println("{all(mut d)} {d.wait_time()} {d.len()}")    // out: d none 1
+    d.release(4)
+    println(all(mut d))    // out: e
+
+    // Lost, by itself at a job and at once. What was inside is gone, and numbers go on.
+    d.lose_at(7)
+    println("{give(mut d, "g")} {give(mut d, "h")} {give(mut d, "i")} {d.lost()}")    // out: 6 lost lost true
+    d.advance(1000)
+    println("{all(mut d)} {d.restart()} {give(mut d, "j")}")    // out: - 0 7
+    d.lose()
+    println("{give(mut d, "k")} {d.restart()} {give(mut d, "l")} {d.restart()}")    // out: lost 0 8 1
+    let c = d.counts()
+    println("{c.started} {c.done} {c.failed} {c.refused} {c.lost}")    // out: 9 5 1 4 3
+
+    // Gone for longer: two restarts don't bring it back, and the third does.
+    var g = FakeDevice<String>.new(1, 0, Finish.Forwards)
+    g.stay_lost(2)
+    g.lose()
+    for _ in 0..3 {
+        _ = g.restart()
+        println("{g.lost()} {give(mut g, "m")}")
+    }
+    // out: true lost
+    // out: true lost
+    // out: false 0
+
+    // Those of one moment come out in the order asked for, and a mixed one is the same each time.
+    for order in [Finish.Backwards, Finish.Mixed(3), Finish.Mixed(3), Finish.Mixed(4)] {
+        var o = FakeDevice<String>.new(8, 5, order)
+        for name in ["a", "b", "c", "d", "e", "f"] {
+            _ = give(mut o, name)
+        }
+        o.advance(5)
+        println(all(mut o))
+    }
+    // out: f e d c b a
+    // out: c f e d b a
+    // out: c f e d b a
+    // out: e a c f b d
+}

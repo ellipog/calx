@@ -1,0 +1,40 @@
+// The package media's files, store and saves: its tests, in debug and release, on a made-up disk and in
+// a temporary folder, and the example of packages/media/README.md.
+// mode: once
+import std.env.{variable}
+import std.fs.{current_dir, read_text, remove_dir, remove_file, temp_dir, write_text}
+import std.process.{Command}
+
+fn calx(args: List<String>) -> String {
+    let o = Command.new(variable("CALX") ?? String("calx")).args(args).output()!
+    return "{o.text()}{o.error_text()}".trim_end()
+}
+
+fn main() {
+    let args: List<String> = [
+        "run", "tests/run.calx", "--", "-j", "2", "--modes", "debug,release", "packages/media/tests/record.calx", "packages/media/tests/store.calx", "packages/media/tests/save.calx", "packages/media/tests/recover.calx", "packages/media/tests/wrap.calx",
+    ]
+    let said = calx(args)
+    let last = said[(said.find_last("\n") ?? 0)..].trim()
+    println(if last.contains(", 0 failed") { last[..last.find(" (") ?? last.len()].copy() } else { said })
+    // out: 10 passed, 0 failed
+
+    // The page's example prints what it says.
+    let page = (read_text("packages/media/README.md")!!).replace("\r", "")
+    let after = page.split("```calx\n")[1].copy()
+    let example = after[..after.find("```")!].copy()
+    let dir = temp_dir()!
+    let root = current_dir()!.replace("\\", "/")
+    write_text(
+        "{dir}/calx.toml",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\nmedia = \{ path = \"{root}/packages/media\" \}\nreplay = \{ path = \"{root}/examples/replay\" \}\n",
+    )!
+    write_text("{dir}/app.calx", example)!
+    let got = calx(["run", "{dir}/app.calx"])
+    // Without its first slash, so that the runner doesn't take this line for one.
+    println(if example.contains("/ out: {got}\n") { String("the example is right") } else { got })
+    // out: the example is right
+    remove_file("{dir}/app.calx")!
+    remove_file("{dir}/calx.toml")!
+    remove_dir(dir)!
+}

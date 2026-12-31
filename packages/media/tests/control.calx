@@ -1,0 +1,325 @@
+// Commands: versions, numbers, sizes, repeats, time limits, late answers and restarts, first one at a
+// time and then all at once over a network that loses, doubles and reorders.
+module tests.control
+
+import std.random.{Random}
+
+import control.{Answer, Client, Command, Limits, Piece, Pieces, Server}
+import fake.net.{FakeNet}
+
+const MS: u64 = 1000000
+
+/// What a server says to a message, in words.
+fn say(s: mut Server, c: mut Client, data: List<u8>, now: u64) -> String {
+    return match s.receive(data, now) {
+        Do(x) => "do {x.number}",
+        Wait => "wait",
+        Send(m) => "{c.receive(m)}",
+    }
+}
+
+/// Has a client hear which session it is.
+fn greet(s: mut Server, c: mut Client) {
+    let (_, hello) = c.hello(0, MS)
+    match s.receive(hello, 0) {
+        Send(m) => assert(c.receive(m).len() > 0),
+        _ => panic("it wasn't answered"),
+    }
+}
+
+fn command(s: mut Server, data: List<u8>, now: u64) -> Command {
+    return match s.receive(data, now) {
+        Do(x) => x,
+        _ => panic("it wasn't to be done"),
+    }
+}
+
+// Even when the last retired ID fills the table, no command can run twice.
+fn retirement_limit() {
+    var server = Server.new(123, Limits { size: 100, running: 1, answers: 1, clients: 1 })
+    for id in 1u64..1026 {
+        var client = Client.new(id, 100)
+        greet(mut server, mut client)
+        let job = command(mut server, client.request(1, [], 0, MS)!.1, 0)
+        _ = server.finish(job, Answer.Done([]))
+    }
+    for id in [1026u64, 1u64, 1025u64] {
+        var c = Client.new(id, 100)
+        greet(mut server, mut c)
+        let data = c.request(1, [], 0, MS)!.1
+        let reply = say(mut server, mut c, data, 0)
+        if id == 1026 {
+            assert(reply == "[Answered(2, Refused(Busy))]", reply)
+        } else if id == 1 {
+            assert(reply == "[Answered(2, Refused(Forgotten))]", reply)
+        } else {
+            assert(reply == "[Answered(2, Done([]))]", reply)
+        }
+    }
+}
+
+fn main() {
+    retirement_limit()
+    let limits = Limits { size: 100, running: 3, answers: 4, clients: 2 }
+    var s = Server.new(1000, limits)
+    var c = Client.new(7, 100)
+
+    // 06-CMD-REQID: answers find their requests, in whichever order they come.
+    // A request that doesn't say for which session isn't done.
+    let (_, blind) = c.request(1, [1], 0, 50 * MS)!
+    println("{say(mut s, mut c, blind, 0)} {c.session()}")    // out: [Answered(1, Refused(Restarted(1000)))] 1000
+    c = Client.new(7, 100)
+    let (h, hello) = c.hello(0, MS)
+    println("{h} {say(mut s, mut c, hello, 0)} {c.session()}")    // out: 1 [Answered(1, Done([100, 0, 0, 0]))] 1000
+    let (a, first) = c.request(1, [1], 0, 50 * MS)!
+    let (b, second) = c.request(1, [2], 0, 50 * MS)!
+    let one = command(mut s, first, 0)
+    let two = command(mut s, second, 0)
+    println("{a} {b} {one.number} {two.number} {one.body} {two.kind}")    // out: 2 3 2 3 [1] 1
+    println("{c.receive(s.finish(two, Answer.Done([20]))!)}")    // out: [Answered(3, Done([20]))]
+    let slow = s.finish(one, Answer.Failed([10]))!
+    println("{c.receive(slow)} {c.waiting()} {c.session()}")    // out: [Answered(2, Failed([10]))] 0 1000
+    println("{c.receive(slow)} {s.finish(one, Answer.Done([])) == none}")    // out: [] true
+
+    // 06-CMD-IDEMP and 06-CTL-DUPLICATE: a repeat waits for the first, or gets its answer, and another
+    // request under its number is refused.
+    let (_, twice) = c.request(2, [3], 0, 50 * MS)!
+    let three = command(mut s, twice, 0)
+    println("{say(mut s, mut c, twice, 1)}")    // out: wait
+    _ = s.finish(three, Answer.Done([30]))
+    println("{say(mut s, mut c, twice, 2)} {s.counts().done} {s.counts().repeated}")    // out: [Answered(4, Done([30]))] 3 2
+    var twin = Client.new(7, 100)
+    greet(mut s, mut twin)
+    let (_, changed) = twin.request(9, [3], 0, 50 * MS)!
+    println("{say(mut s, mut twin, changed, 2)}")    // out: [Answered(2, Refused(Changed))]
+
+    // An answer that was thrown away isn't worked out again.
+    for i in 0..4u8 {
+        let x = command(mut s, c.request(3, [i], 0, 50 * MS)!.1, 0)
+        _ = s.finish(x, Answer.Done([]))
+    }
+    var old = Client.new(7, 100)
+    greet(mut s, mut old)
+    let again = old.request(1, [1], 0, 50 * MS)!.1
+    println("{say(mut s, mut old, again, 3)}")    // out: [Answered(2, Refused(Forgotten))]
+
+    // 06-CMD-VERSION and 06-CTL-MISMATCH: another version is refused with the ones there are, whatever
+    // the rest of the message is.
+    let (v, right) = c.request(1, [], 0, 50 * MS)!
+    var wrong = right.copy()
+    wrong[4] = 2
+    println("{v} {say(mut s, mut c, wrong, 3)}")    // out: 9 [Answered(9, Refused(Version(1, 1)))]
+    wrong.truncate(30)
+    println("{say(mut s, mut c, wrong, 3)}")    // out: []
+
+    // A damaged message does nothing, wherever the damage is.
+    let (_, good) = c.request(1, [5, 6, 7], 0, 50 * MS)!
+    var done = 0
+    for i in 0..good.len() {
+        var bad = good.copy()
+        bad[i] ^= 64
+        match s.receive(bad, 3) {
+            Send(_) => {}
+            _ => done += 1,
+        }
+    }
+    println("{done}")    // out: 0
+
+    // 06-CMD-SIZE: refused by the client before it's sent, by the server from its first bytes, and by the
+    // server as a whole.
+    println("{c.request(1, [0; 101], 0, MS) == none}")    // out: true
+    var eager = Client.new(8, 1000)
+    greet(mut s, mut eager)
+    let (_, large) = eager.request(1, [0; 101], 0, MS)!
+    var pieces = Pieces.new(s.largest())
+    pieces.add(large[..40])
+    println("{pieces.next() == Piece.More}")    // out: true
+    pieces.add(large[40..60])
+    match pieces.next() {
+        Bad(start) => println("{eager.receive(s.too_large(start))}"),
+        _ => println("it was read"),
+    }
+    // out: [Answered(2, Refused(TooLarge(100)))]
+    pieces.add(good)
+    println("{pieces.next() == Piece.More}")    // out: true
+    let (_, larger) = eager.request(1, [0; 101], 0, MS)!
+    println("{say(mut s, mut eager, larger, 3)}")    // out: [Answered(3, Refused(TooLarge(100)))]
+
+    // Messages come out whole however they're cut up.
+    var cut = Pieces.new(s.largest())
+    var whole = 0
+    var stream = good.copy()
+    stream.extend(right)
+    stream.extend(good)
+    for byte in stream {
+        cut.add([byte])
+        if let Whole(m) = cut.next() {
+            assert(m == good or m == right)
+            whole += 1
+        }
+    }
+    println("{whole}")    // out: 3
+
+    // 06-CMD-TIMEOUT and 06-CTL-LATEACK: the client gives up after its time, once. The answer that still
+    // comes says that the command was done.
+    var t = Client.new(9, 100)
+    greet(mut s, mut t)
+    let (_, asked) = t.request(1, [1], 100 * MS, 10 * MS)!
+    let doing = command(mut s, asked, 101 * MS)
+    println("{t.expired(109 * MS)} {t.expired(110 * MS)} {t.expired(111 * MS)}")    // out: [] [TimedOut(2)] []
+    println("{t.again().len()} {t.receive(s.finish(doing, Answer.Done([1]))!)}")    // out: 0 [Late(2, Done([1]))]
+    // One that waited too long at the server isn't started.
+    let (_, stale) = t.request(1, [2], 200 * MS, 10 * MS)!
+    let waited = command(mut s, stale, 201 * MS)
+    println("{s.expired(waited, 210 * MS) == none} {t.receive(s.expired(waited, 211 * MS)!)}")    // out: true [Answered(3, Refused(Expired))]
+
+    // Too many at once.
+    var held = List<Command>()
+    for i in 0..3u8 {
+        held.push(command(mut s, t.request(1, [i], 0, MS)!.1, 0))
+    }
+    let fourth = t.request(1, [9], 0, MS)!.1
+    println("{say(mut s, mut t, fourth, 0)}")    // out: [Answered(7, Refused(Busy))]
+
+    // 06-CTL-STALE: a request that knew the server from before its restart is refused, the client hears
+    // of the new one, and a ticket from before is told apart from one with the same number.
+    let ticket = s.ticket(5)
+    var next = Server.new(2000, limits)
+    let before = t.request(4, [], 0, MS)!.1
+    println("{say(mut next, mut t, before, 0)} {t.session()}")    // out: [NewSession(2000), Answered(8, Refused(Restarted(2000)))] 2000
+    println("{s.owns(ticket)} {next.owns(ticket)} {next.owns(next.ticket(5))}")    // out: true false true
+    let now = t.request(4, [], 0, MS)!.1
+    println("{say(mut next, mut t, now, 0)}")    // out: do 9
+    // What the old server still said comes after that, and comes twice. It's an answer, and leads the
+    // client back to nobody.
+    var gone = Server.new(1000, limits)
+    var u = Client.new(10, 100)
+    greet(mut gone, mut u)
+    let started = command(mut gone, u.request(1, [7], 0, MS)!.1, 0)
+    let refused = u.request(1, [8], 0, MS)!.1
+    println("{say(mut next, mut u, refused, 0)}")    // out: [NewSession(2000), Answered(3, Refused(Restarted(2000)))]
+    let last_word = gone.finish(started, Answer.Done([7]))!
+    println("{u.receive(last_word)} {u.receive(last_word)} {u.session()}")    // out: [Answered(2, Done([7]))] [] 2000
+    let taken = u.request(1, [9], 0, MS)!.1
+    println("{say(mut next, mut u, taken, 0)}")    // out: do 4
+
+    var totals = [0; 5]
+    for seed in 0..40u64 {
+        let r = storm(seed)
+        for i in 0..5usize {
+            totals[i] += r[i]
+        }
+    }
+    println("{totals}")    // out: [6362, 796, 849, 1560, 14471]
+}
+
+/// Three clients and a server that's restarted now and then, over a network that does everything a
+/// network can. Counts what was answered, late, given up, refused after a restart, and repeated.
+/// Panics if a command is ever done twice, by one server or by two, an answer isn't the one to its
+/// request, or a client goes back to a server from before.
+fn storm(seed: u64) -> [i32; 5] {
+    var random = Random.new(seed)
+    var net = FakeNet.new(seed, MS, 40 * MS, false)
+    net.set_faults(150, 150)
+    var session: u64 = 1
+    var s = Server.new(session, Limits { running: 8, answers: 8 })
+    var clients = List<Client>()
+    for i in 0..3u64 {
+        clients.push(Client.new(i + 1, 100))
+        // Sent again below until it's answered, as any other request is.
+        _ = clients[usize.wrap(i)].hello(0, 1000 * MS)
+    }
+    var working = List<(Command, u32, u64)>()
+    // What was done, by client and what it asked for, which is never the same twice.
+    var did = List<(u64, u8, u8)>()
+    var asked = List<(u64, u64, u8, u8)>()
+    // The session each client is at. Here they count up.
+    var at: [u64; 3] = [0; 3]
+    var out = [0; 5]
+    for step in 0..1500u64 {
+        let now = step * MS
+        net.advance(MS)
+        for i in 0..clients.len() {
+            let (end, name) = (u32.wrap(i) + 1, u64(i) + 1)
+            if step < 1200 and random.below(20) == 0 {
+                let (hi, lo) = (u8.wrap(step >> 8), u8.wrap(step))
+                let (number, message) = clients[i].request(1, [hi, lo], now, 100 * MS)!
+                asked.push((name, number, hi, lo))
+                _ = net.send(end, 0, message)
+            }
+            if step % 25 == 0 {
+                for message in clients[i].again() {
+                    _ = net.send(end, 0, message)
+                }
+            }
+            var events = clients[i].expired(now)
+            while let a = net.take(end) {
+                events.extend(clients[i].receive(a.bytes))
+            }
+            for e in events {
+                match e {
+                    Answered(number, answer) => {
+                        out[0] += 1
+                        out[3] += if check(answer, name, number, asked) { 0 } else { 1 }
+                    }
+                    Late(number, answer) => {
+                        out[1] += 1
+                        _ = check(answer, name, number, asked)
+                    }
+                    TimedOut(_) => out[2] += 1,
+                    NewSession(n) => assert(n == clients[i].session()),
+                }
+            }
+            assert(clients[i].session() >= at[i])
+            at[i] = clients[i].session()
+        }
+        while let a = net.take(0) {
+            match s.receive(a.bytes, now) {
+                Do(c) => working.push((c, a.from, step + random.below(60))),
+                Send(m) => _ = net.send(0, a.from, m),
+                Wait => {}
+            }
+        }
+        var i: usize = 0
+        while i < working.len() {
+            if working[i].2 > step {
+                i += 1
+                continue
+            }
+            let (c, end, _) = working.swap_remove(i)
+            if let m = s.expired(c, now) {
+                _ = net.send(0, end, m)
+                continue
+            }
+            let what = (c.client, c.body[0], c.body[1])
+            assert(not did.contains(what))
+            did.push(what)
+            _ = net.send(0, end, s.finish(c, Answer.Done(c.body.copy()))!)
+        }
+        if random.below(400) == 0 {
+            out[4] += i32.wrap(s.counts().repeated)
+            session += 1
+            s = Server.new(session, Limits { running: 8, answers: 8 })
+            working.clear()
+        }
+    }
+    // Everything that was asked for came to an end of some sort.
+    for c in clients {
+        assert(c.again().is_empty())
+    }
+    assert(asked.len() + clients.len() == usize.wrap(out[0] + out[2]))
+    out[4] += i32.wrap(s.counts().repeated)
+    return out
+}
+
+/// Whether the answer is that it was done, which has to repeat what was asked for under its number.
+fn check(a: Answer, client: u64, number: u64, asked: List<(u64, u64, u8, u8)>) -> bool {
+    return match a {
+        Done(body) if body.len() == 4 => true,
+        Done(body) => {
+            assert(asked.contains((client, number, body[0], body[1])))
+            true
+        }
+        _ => false,
+    }
+}

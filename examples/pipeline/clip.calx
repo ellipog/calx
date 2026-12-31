@@ -1,0 +1,214 @@
+/// What a clip shows and sounds like once it's decoded, whichever way it was made, and the plain way to
+/// make one: every frame through the encoder one after another, with no stage, queue or thread.
+///
+/// Two clips are the same when each picture and each sound is, at the same time and for as long, on as
+/// many tracks. How large the packets were, or what the file says about itself, isn't enough: a clip
+/// with the right sizes and times can still be one that nobody can play.
+import media.encoder.{EncodeError, Frame, Settings}
+import media.fake.gpu.{Gpu}
+import media.files.{Files}
+import media.packet.{from_window, Packet, to_window}
+import media.picture.{Picture}
+import media.record.{Ending, Holds, read_all}
+import media.synthetic.{Decoder, Rules, SyntheticEncoder}
+import media.time.{Rate}
+import replay.packet.{Config}
+import replay.reference.{Reference}
+
+import pipeline.{sound_of}
+
+/// A picture, and when it's shown.
+pub struct Shown {
+    pub id: u64
+    pub pts: i64
+    pub duration: i64
+    pub picture: Picture
+}
+
+pub struct Clip {
+    pub tracks: usize
+    /// Where decoding starts, where what was asked for starts, and where the last frame ends.
+    pub start: i64
+    pub from: i64
+    pub end: i64
+    /// In the order they're shown.
+    pub shown: List<Shown>
+    pub heard: List<Packet>
+}
+
+impl Clip {
+    /// How long it plays, in ticks.
+    pub fn duration(self) -> i64 {
+        return self.end - self.start
+    }
+}
+
+/// Decodes the packets of a clip, in the order they're in.
+pub fn decode(packets: List<Packet>, start: i64, from: i64, end: i64) -> Clip ! String {
+    var clip = Clip { tracks: 0, start: start, from: from, end: end, shown: [], heard: [] }
+    var tracks = List<u8>()
+    var decoder = Decoder.new()
+    for p in packets {
+        if not tracks.contains(p.track) {
+            tracks.push(p.track)
+        }
+        if not p.is_video() {
+            clip.heard.push(p.copy())
+            continue
+        }
+        match decoder.decode(p.data) {
+            ok(d) => {
+                if d.id != p.id {
+                    fail "packet {p.id} holds frame {d.id}"
+                }
+                clip.shown.push(Shown { id: p.id, pts: p.pts, duration: p.duration, picture: d.picture })
+            }
+            err(e) => fail "packet {p.id}: {e}",
+        }
+    }
+    clip.shown.sort_by_key(|s| s.pts)
+    clip.tracks = tracks.len()
+    return clip
+}
+
+/// The number after `name` in what a clip says about itself.
+fn number(about: String, name: str) -> i64 ! String {
+    for line in about.lines() {
+        if line.starts_with("{name} ") {
+            if let n = i64.parse(line[name.len() + 1..]) {
+                return n
+            }
+        }
+    }
+    fail "it doesn't say `{name}`"
+}
+
+/// Reads and decodes a clip that was saved.
+pub fn play<F: Files>(files: mut F, path: String) -> Clip ! String {
+    let contents = match read_all(mut files, path, Holds.Clip) {
+        ok(some(c)) => c,
+        ok(none) => fail "there's no clip {path}",
+        err(e) => fail "{path}: {e}",
+    }
+    if contents.ending != Ending.Whole {
+        fail "{path} is {contents.ending}"
+    }
+    let a = contents.about
+    return try decode(contents.packets, try number(a, "start"), try number(a, "from"), try number(a, "end"))
+}
+
+/// What's recorded, in the order it is.
+pub enum Input {
+    Video(u64)
+    Sound(u64)
+    /// What was held back comes out, as at a pause, and the next frame is a keyframe.
+    Flush
+    /// The encoder is started again.
+    Cut
+}
+
+/// The plain recorder.
+struct Plain {
+    encoder: SyntheticEncoder
+    window: Reference
+    /// How many more packets of video are retained.
+    video: u64
+}
+
+impl Plain {
+    /// Retains what the encoder has done.
+    fn collect(mut self) ! EncodeError {
+        while let p = try self.encoder.take(0) {
+            if self.video > 0 {
+                self.video -= 1
+                _ = self.window.push(to_window(p), p.data)
+            }
+        }
+    }
+}
+
+/// Records `inputs` one after another, and gives the clip of the last `length` ticks. Only the first
+/// `video` and `sound` packets are retained, so that it can stop where another recorder had got to.
+pub fn sequential(settings: Settings, inputs: List<Input>, video: u64, sound: u64, config: Config, length: i64) -> Clip ! String {
+    let device = settings.adapter ?? 1
+    var plain = Plain { encoder: SyntheticEncoder.new(Rules { adapter: device }), window: Reference.new(config, 1), video: video }
+    if let err(e) = record(mut plain, settings, inputs, sound) {
+        fail e.text()
+    }
+    let opened = match plain.window.open(length) {
+        ok(o) => o,
+        err(e) => fail "{e}",
+    }
+    var packets = List<Packet>()
+    var bytes = List<u8>()
+    while let ok(p) = plain.window.next(opened.save, mut bytes) {
+        packets.push(from_window(p, bytes.copy()))
+    }
+    let s = opened.selection
+    return try decode(packets, s.start, s.from, s.end)
+}
+
+fn record(plain: mut Plain, settings: Settings, inputs: List<Input>, sound: u64) ! EncodeError {
+    let rate = Rate { num: i64(settings.rate_num), den: i64(settings.rate_den) }
+    var gpu = Gpu.new(settings.adapter ?? 1)
+    var sounds: u64 = 0
+    _ = try plain.encoder.open(settings)
+    for input in inputs {
+        if plain.video == 0 and sounds >= sound {
+            return
+        }
+        match input {
+            Video(n) => {
+                let at = i64.wrap(n)
+                let drawn = gpu.draw(n, settings.width, settings.height)
+                let image = gpu.convert(drawn, settings.format)!
+                try plain.encoder.submit(image, Frame { id: n, pts: rate.time_of(at)!, duration: rate.length_of(at)! })
+                try plain.collect()
+            }
+            Sound(n) => {
+                if sounds < sound {
+                    let p = sound_of(n)
+                    _ = plain.window.push(to_window(p), p.data)
+                }
+                sounds += 1
+            }
+            Flush => {
+                try plain.encoder.flush()
+                try plain.collect()
+            }
+            Cut => {
+                _ = try plain.encoder.reset()
+                plain.window.cut()
+            }
+        }
+    }
+    try plain.encoder.flush()
+    try plain.collect()
+}
+
+/// The first thing that's different in what two clips show and sound like, or `none`.
+pub fn difference(a: Clip, b: Clip) -> String? {
+    if a.tracks != b.tracks {
+        return some("{a.tracks} tracks and {b.tracks}")
+    }
+    if (a.start, a.from, a.end) != (b.start, b.from, b.end) {
+        return some("from {a.start}, {a.from} to {a.end} and from {b.start}, {b.from} to {b.end}")
+    }
+    if a.shown.len() != b.shown.len() or a.heard.len() != b.heard.len() {
+        return some("{a.shown.len()} pictures and {a.heard.len()} sounds, and {b.shown.len()} and {b.heard.len()}")
+    }
+    for i in 0..a.shown.len() {
+        if a.shown[i].id != b.shown[i].id or a.shown[i].pts != b.shown[i].pts or a.shown[i].duration != b.shown[i].duration {
+            return some("picture {i} is frame {a.shown[i].id} at {a.shown[i].pts} and frame {b.shown[i].id} at {b.shown[i].pts}")
+        }
+        if a.shown[i].picture != b.shown[i].picture {
+            return some("frame {a.shown[i].id} looks different")
+        }
+    }
+    for i in 0..a.heard.len() {
+        if a.heard[i] != b.heard[i] {
+            return some("sound {i} is {a.heard[i].id} at {a.heard[i].pts} and {b.heard[i].id} at {b.heard[i].pts}, or sounds different")
+        }
+    }
+    return none
+}

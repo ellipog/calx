@@ -1,0 +1,249 @@
+/// Made-up sound devices that do what they're told to, the same each time: lose frames, say nothing,
+/// come late, run fast or slow, go away. Nothing is recorded and no time passes but their own.
+///
+/// What they play is the time itself: a sample is `time_code` of when it was heard. So a sample that
+/// comes out of a track says how far it is from its place.
+import audio_input.{Heard, SoundInput, SoundOpened}
+import audio_track.{SoundPacket}
+import time.{rescale, Round, TICKS}
+
+/// What a made-up device does, one after another.
+pub enum Act {
+    /// Gives so many packets.
+    Play(u32)
+    /// Gives so many that it says are silent, whose samples aren't.
+    Mute(u32)
+    /// Loses so many frames. The next packet says so, and the count goes on.
+    Lose(u32)
+    /// The same, but only the count shows it.
+    LoseUnsaid(u32)
+    /// Nothing plays for so many ticks: no packets come, and the count stands still.
+    Rest(i64)
+    /// The next packet comes so many ticks after it's due. The time on it is right.
+    Delay(i64)
+    /// The time on the next packet is off by so many ticks.
+    Misstamp(i64)
+    /// The time on every packet from here on is off by up to so many ticks, either way.
+    Shake(i64)
+    /// The next packet's time and count are nonsense, and it says so.
+    Untimed
+    /// Another device is the one to be heard now.
+    Change
+    /// The device goes.
+    Unplug
+}
+
+pub struct SyntheticDevice {
+    pub rate: u32 = 48000
+    pub channels: u32 = 2
+    /// How much faster its clock runs than it says, in parts in a billion.
+    pub ppb: i64 = 0
+    /// Frames in a packet.
+    pub packet: usize = 480
+    /// How long after the last device went, or the start, this one is there, in ticks.
+    pub after: i64 = 0
+    /// What it does once it's opened, and nothing after that.
+    pub acts: List<Act>
+}
+
+/// What's heard at `time`, in ticks: from 0 up to 0.5 as a second goes by, and half that with the sign
+/// turned on every second channel.
+pub fn time_code(time: i64, channel: usize) -> f32 {
+    let part = f64.nearest(time.floor_mod(TICKS)) / f64.nearest(TICKS)
+    return f32.nearest(if channel % 2 == 0 { part * 0.5 } else { part * -0.25 })
+}
+
+/// An input whose devices are made up.
+pub struct Synthetic {
+    devices: List<SyntheticDevice>
+    /// The device that's open, or the next one.
+    number: usize = 0
+    is_open: bool = false
+    /// When the last one went.
+    gone: i64
+    clock: i64
+    /// What the device does next, and how many packets of that there have been.
+    act: usize = 0
+    played: u32 = 0
+    /// The next one is the one to be heard.
+    is_other: bool = false
+    /// Its count was `count` at `count_time`, and has gone on by `since` frames.
+    count: u64 = 0
+    count_time: i64 = 0
+    since: i64 = 0
+    /// What's to happen to the next packet.
+    broken: bool = false
+    delay: i64 = 0
+    misstamp: i64 = 0
+    shake: i64 = 0
+    untimed: bool = false
+    seed: u64 = 1
+    /// How often it was opened and closed.
+    pub opens: u32 = 0
+    pub closes: u32 = 0
+}
+
+impl Synthetic {
+    /// Devices that are there one after another, the first at `start`, in ticks.
+    pub fn new(devices: own List<SyntheticDevice>, start: i64) -> Synthetic {
+        return Synthetic { devices: devices, gone: start, clock: start }
+    }
+
+    /// Whether every device has done all it was to do.
+    pub fn is_over(self) -> bool {
+        return self.number == self.devices.len() or
+            (self.number + 1 == self.devices.len() and self.is_open and self.act == self.devices[self.number].acts.len())
+    }
+
+    // When frame `n` after the last break is heard, by the computer's clock.
+    fn heard(self, n: i64) -> i64 {
+        let rate = i64(self.devices[self.number].rate) * (1000000000 + self.devices[self.number].ppb)
+        return self.count_time + rescale(n * 1000000000, TICKS, rate, Round.Near)!
+    }
+
+    // Starts counting from here, `ticks` later and `frames` further on.
+    fn go_on(mut self, ticks: i64, frames: u64) {
+        self.count_time = self.heard(self.since) + ticks
+        self.count += u64.wrap(self.since) + frames
+        self.since = 0
+    }
+
+    // A number from `-most` to `most`.
+    fn noise(mut self, most: i64) -> i64 {
+        self.seed = self.seed * 6364136223846793005 + 1442695040888963407
+        return i64.wrap((self.seed >> 33) % u64.wrap(2 * most + 1)) - most
+    }
+
+    fn packet(mut self, samples: mut List<f32>, silent: bool) -> SoundPacket {
+        let n = self.devices[self.number].packet
+        let channels = usize(self.devices[self.number].channels)
+        for i in 0usize..n {
+            let time = self.heard(self.since + i64.wrap(u64(i)))
+            for c in 0..channels {
+                samples[i * channels + c] = if silent { 0.75 } else { time_code(time, c) }
+            }
+        }
+        let shake = self.shake
+        let off = self.misstamp + if shake > 0 { self.noise(shake) } else { 0 }
+        var p = SoundPacket {
+            frames: n,
+            position: self.count + u64.wrap(self.since),
+            time: self.heard(self.since) + off,
+            silent: silent,
+            broken: self.broken,
+        }
+        if self.untimed {
+            p.untimed = true
+            p.position = 0
+            p.time = 0
+        }
+        self.since += i64.wrap(u64(n))
+        self.broken = false
+        self.delay = 0
+        self.misstamp = 0
+        self.untimed = false
+        return p
+    }
+
+    // One of `n` packets, if it's there by `until`.
+    fn play(mut self, samples: mut List<f32>, n: u32, silent: bool, until: i64) -> SoundPacket? {
+        let due = self.heard(self.since + i64.wrap(u64(self.devices[self.number].packet))) + self.delay
+        if due > until {
+            return none
+        }
+        self.clock = self.clock.max(due)
+        self.played += 1
+        if self.played == n {
+            self.played = 0
+            self.act += 1
+        }
+        return some(self.packet(mut samples, silent))
+    }
+
+    fn lose(mut self, frames: u32) {
+        let ticks = self.heard(self.since + i64(frames)) - self.heard(self.since)
+        self.go_on(ticks, u64(frames))
+    }
+
+    fn leave(mut self) {
+        self.is_open = false
+        self.is_other = false
+        self.number += 1
+        self.gone = self.clock
+    }
+}
+
+impl SoundInput for Synthetic {
+    fn open(mut self) -> SoundOpened ! String {
+        if self.number == self.devices.len() {
+            fail "there's no device"
+        }
+        if self.clock < self.gone + self.devices[self.number].after {
+            fail "there's no device yet"
+        }
+        self.is_open = true
+        self.opens += 1
+        self.act = 0
+        self.played = 0
+        self.count = 0
+        self.count_time = self.clock
+        self.since = 0
+        self.shake = 0
+        return SoundOpened {
+            rate: self.devices[self.number].rate,
+            channels: self.devices[self.number].channels,
+            most: self.devices[self.number].packet,
+        }
+    }
+
+    fn next(mut self, samples: mut List<f32>, wait: i64) -> Heard ! String {
+        let until = self.clock + wait
+        while self.is_open and self.act < self.devices[self.number].acts.len() {
+            match self.devices[self.number].acts[self.act] {
+                Play(0) | Mute(0) => {},
+                Play(n) => {
+                    let p = self.play(mut samples, n, false, until) else break
+                    return Heard.Packet(p)
+                },
+                Mute(n) => {
+                    let p = self.play(mut samples, n, true, until) else break
+                    return Heard.Packet(p)
+                },
+                Lose(n) => {
+                    self.lose(n)
+                    self.broken = true
+                },
+                LoseUnsaid(n) => self.lose(n),
+                Rest(ticks) => self.go_on(ticks, 0),
+                Delay(ticks) => self.delay = ticks,
+                Misstamp(ticks) => self.misstamp = ticks,
+                Shake(ticks) => self.shake = ticks,
+                Untimed => self.untimed = true,
+                Change => {
+                    self.act += 1
+                    self.is_other = true
+                    return Heard.Changed
+                },
+                Unplug => {
+                    self.leave()
+                    return Heard.Lost
+                },
+            }
+            self.act += 1
+        }
+        self.clock = until
+        return Heard.Nothing
+    }
+
+    fn close(mut self) {
+        self.closes += 1
+        if self.is_other {
+            self.leave()
+        }
+        self.is_open = false
+    }
+
+    fn now(self) -> i64 {
+        return self.clock
+    }
+}

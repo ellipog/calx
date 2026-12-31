@@ -1,0 +1,346 @@
+// The encoder interface, held against the made-up encoder: its packets decode to the pictures that went
+// in, settings are checked against what it can do, it pushes back when it's full, it's lost and started
+// again, and another encoder in its place is never passed off as the one asked for.
+module tests.encoder
+
+import encoder.{Attempt, Codec, EncodeError, Format, Frame, Preset, RateMode, Settings}
+import fake.device.{Finish}
+import fake.gpu.{Gpu}
+import packet.{Packet}
+import picture.{converted, mark, scene}
+import synthetic.{Decoder, Kind, Rules, SyntheticEncoder}
+import time.{TICKS}
+
+const FRAME: i64 = TICKS / 60
+
+fn settings(b_frames: u32) -> Settings {
+    return Settings {
+        codec: Codec.Synthetic, width: 64, height: 32, format: Format.Bgra8, rate_num: 60, mode: RateMode.Quality, quality: 20, keyframe_every: 12, b_frames: b_frames,
+    }
+}
+
+/// Encodes frames `from` up to `to` of the scene, as a recorder does: whatever is ready is taken
+/// before the next frame, and when it's full it waits.
+fn record(e: mut SyntheticEncoder, s: Settings, from: u64, to: u64, out: mut List<Packet>) ! EncodeError {
+    let gpu = Gpu.new(1)
+    for n in from..to {
+        let image = gpu.draw(n, s.width, s.height)
+        loop {
+            match e.submit(image, Frame { id: n, pts: i64.wrap(n) * FRAME, duration: FRAME }) {
+                ok => break,
+                err(EncodeError.Busy) => {
+                    if let p = try e.take(1000000) {
+                        out.push(p)
+                    }
+                }
+                err(why) => fail why,
+            }
+        }
+        while let p = try e.take(0) {
+            out.push(p)
+        }
+    }
+}
+
+fn drain(e: mut SyntheticEncoder, out: mut List<Packet>) ! EncodeError {
+    try e.flush()
+    while e.waiting() > 0 {
+        if let p = try e.take(1000000) {
+            out.push(p)
+        }
+    }
+}
+
+/// Decodes packets and holds each picture against the one that went in.
+fn compare(packets: List<Packet>) -> String {
+    var d = Decoder.new()
+    var same = 0
+    var kinds = String()
+    var rises = true
+    for i in 0..packets.len() {
+        let p = packets[i].copy()
+        match d.decode(p.data) {
+            ok(x) => {
+                if x.picture == scene(p.id, x.picture.width, x.picture.height) and x.id == p.id {
+                    same += 1
+                }
+                kinds.push_str("{x.kind}"[..1])
+                if (x.kind == Kind.Key) != p.key {
+                    return "packet {i} is a {x.kind} and says key {p.key}"
+                }
+            }
+            err(e) => return "packet {i} of {packets.len()}: {e}",
+        }
+        rises = rises and p.dts <= p.pts and (i == 0 or p.dts > packets[i - 1].dts)
+    }
+    return "{same} of {packets.len()} same, times {if rises { "right" } else { "wrong" }}, {kinds}"
+}
+
+fn try_open(e: mut SyntheticEncoder, s: Settings) -> String {
+    return match e.open(s) {
+        ok(o) => "{o.name} {o.settings == s}",
+        err(x) => x.text(),
+    }
+}
+
+/// Everything about packets, as one number.
+fn all_of(packets: List<Packet>) -> u32 {
+    var bytes = List<u8>()
+    for p in packets {
+        bytes.extend("{p.id} {p.key} {p.pts} {p.dts} {p.duration} {mark(p.data)};".to_bytes())
+    }
+    return mark(bytes)
+}
+
+/// What came of a call that gives nothing but an error.
+fn said(e: mut SyntheticEncoder, n: u64, pts: i64) -> String {
+    let image = Gpu.new(1).draw(n, 64, 32)
+    return match e.submit(image, Frame { id: n, pts: pts, duration: 1 }) {
+        ok => "taken",
+        err(x) => x.text(),
+    }
+}
+
+fn decoded(d: mut Decoder, data: List<u8>) -> String {
+    return match d.decode(data) {
+        ok(x) => "frame {x.id}",
+        err(x) => "{x}",
+    }
+}
+
+fn main() {
+    // 05-ENC-FAKE: without B-frames and with them. Each packet decodes in the order it comes, to the
+    // picture that went in.
+    for b in [0u32, 2] {
+        var e = SyntheticEncoder.new(Rules {})
+        _ = e.open(settings(b))!
+        var out = List<Packet>()
+        record(mut e, settings(b), 0, 28, mut out)!
+        drain(mut e, mut out)!
+        println(compare(out))
+        println("{out.map(|p| p.id)[..8]}")
+        // A flush ends a group, and what's after it starts another.
+        record(mut e, settings(b), 28, 40, mut out)!
+        drain(mut e, mut out)!
+        println("{compare(out)[..29]} {out[28].key} {e.counts()}")
+    }
+    // out: 28 of 28 same, times right, KPPPPPPPPPPPKPPPPPPPPPPPKPPP
+    // out: [0, 1, 2, 3, 4, 5, 6, 7]
+    // out: 40 of 40 same, times right, K true EncodeCounts { submitted: 40, packets: 40, refused: 0, lost: 0 }
+    // out: 28 of 28 same, times right, KPBBPBBPBBPBKPBBPBBPBBPBKPBB
+    // out: [0, 3, 1, 2, 6, 4, 5, 9]
+    // out: 40 of 40 same, times right, K true EncodeCounts { submitted: 40, packets: 40, refused: 0, lost: 0 }
+
+    // The same goes in, the same comes out, however slow the device is and in whatever order it's done.
+    var marks = List<u32>()
+    for finish in [Finish.Forwards, Finish.Backwards, Finish.Mixed(5), Finish.Mixed(6)] {
+        for time in [0u64, 3000000] {
+            var e = SyntheticEncoder.new(Rules { time: time, finish: some(finish) })
+            e.jobs.delay(5, 40000000)
+            _ = e.open(settings(3))!
+            var out = List<Packet>()
+            record(mut e, settings(3), 0, 50, mut out)!
+            drain(mut e, mut out)!
+            marks.push(all_of(out))
+        }
+    }
+    println("{marks.len()} {marks.all(|m| m == marks[0])}")    // out: 8 true
+
+    // A packet can't be decoded without the one it's made from, nor when a byte of it was changed.
+    var e = SyntheticEncoder.new(Rules {})
+    _ = e.open(settings(0))!
+    var out = List<Packet>()
+    record(mut e, settings(0), 0, 14, mut out)!
+    var d = Decoder.new()
+    println("{decoded(mut d, out[3].data)} {decoded(mut d, out[0].data)} {decoded(mut d, out[2].data)} {decoded(mut d, out[1].data)}")
+    // out: NeedsFrame(2) frame 0 NeedsFrame(1) frame 1
+    var caught = 0
+    for at in 0..out[2].data.len() {
+        var bad = out[2].data.copy()
+        bad[at] ^= 16
+        if decoded(mut d, bad) == "Damaged" or (at < 4 and decoded(mut d, bad) == "NotSynthetic") {
+            caught += 1
+        }
+        if decoded(mut d, out[2].data[..at].copy()) == "frame 2" {
+            caught -= 1
+        }
+    }
+    println("{caught == i32.wrap(out[2].data.len())} {decoded(mut d, out[2].data)}")    // out: true frame 2
+    // A constant bitrate is filled up to: 60 frames at 2,400,000 bits a second are 300,000 bytes, though a
+    // frame may be over its part, as the first is here.
+    var steady = settings(0)
+    steady.mode = RateMode.Constant
+    steady.quality = 0
+    steady.bitrate = 2400000
+    _ = e.open(steady)!
+    out.clear()
+    record(mut e, steady, 0, 60, mut out)!
+    var size: usize = 0
+    for p in out {
+        size += p.data.len()
+    }
+    println("{size} {out[0].data.len() > 5000} {compare(out)[..29]}")    // out: 300000 true 60 of 60 same, times right, K
+
+    // 05-ENC-QUERY: what it can do is the driver's answer, and different drivers answer differently.
+    let small = SyntheticEncoder.new(Rules { room: 3, adapter: 77, name: "small" })
+    let c = small.capabilities()!
+    println("{c.name} {c.hardware} {c.adapter} {c.max_waiting} {c.codecs[0].max_b_frames} {c.codecs[0].formats}")
+    // out: small true some(77) 3 1 [Bgra8, Nv12, P010]
+
+    // 05-ENC-VALIDATE and 05-ENC-FORMAT: each setting by itself, and nothing is changed quietly.
+    var v = SyntheticEncoder.new(Rules {})
+    let good = settings(0)
+    var bad: List<Settings> = [good; 14]
+    bad[0].width = 0
+    bad[1].rate_den = 0
+    bad[2].keyframe_every = 0
+    bad[3].bitrate = 5
+    bad[4].quality = 52
+    bad[5].codec = Codec.H264
+    bad[6].width = 63
+    bad[7].width = 1922
+    bad[8].height = 8
+    bad[9].preset = Preset.Best
+    bad[10].adapter = some(2)
+    bad[11].b_frames = 5
+    bad[12].rate_num = 1000000
+    bad[13].mode = RateMode.Variable
+    bad[13].quality = 0
+    bad[13].bitrate = 1000
+    bad[13].peak = 2000
+    for b in bad {
+        println(try_open(mut v, b))
+    }
+    // out: a setting is wrong: an image of 0x32 has no pixels
+    // out: a setting is wrong: 60/0 isn't a number of frames a second
+    // out: a setting is wrong: keyframe_every is 0, and the first frame is always one
+    // out: a setting is wrong: Quality has a quality from 1 to 51 and nothing else
+    // out: a setting is wrong: Quality has a quality from 1 to 51 and nothing else
+    // out: the encoder doesn't have it: codec H264, only [Synthetic]
+    // out: the encoder doesn't have it: size 63x32, only multiples of 2
+    // out: the encoder doesn't have it: size 1922x32, only 16x16 to 1920x1088
+    // out: the encoder doesn't have it: size 64x8, only 16x16 to 1920x1088
+    // out: the encoder doesn't have it: preset Best, only [Fast, Balanced]
+    // out: the encoder doesn't have it: images on adapter some(2), only some(1)
+    // out: the encoder doesn't have it: 5 B-frames in a row, only 4
+    // out: the encoder doesn't have it: 64x32 at 1000000/1, only 250675200 pixels a second
+    // out: the encoder doesn't have it: rate control Variable, only [Constant, Quality]
+    println("{said(mut v, 0, 0)}; {try_open(mut v, good)}")    // out: the encoder isn't open; synthetic true
+    // An image it wasn't opened for, one on another device, and a time that stands still.
+    var gpu = Gpu.new(1)
+    let drawn = gpu.draw(0, 64, 32)
+    let images = [gpu.draw(0, 32, 32), gpu.convert(drawn, Format.Nv12)!, Gpu.new(9).draw(0, 64, 32)]
+    for image in images {
+        if let err(x) = v.submit(image, Frame { id: 0, pts: 0, duration: 1 }) {
+            println(x.text())
+        }
+    }
+    // out: the frame is wrong: the image is Bgra8 of 32x32, and it was opened for Bgra8 of 64x32
+    // out: the frame is wrong: the image is Nv12 of 64x32, and it was opened for Bgra8 of 64x32
+    // out: the frame is wrong: the image is on device 9, not 1
+    println("{said(mut v, 0, 5)}, {said(mut v, 1, 5)}, {v.counts().submitted}")
+    // out: taken, the frame is wrong: its time isn't after the one before, or it lasts no time, 1
+
+    // The same settings in another format, decoded and held against a conversion made here.
+    var p010 = settings(1)
+    p010.format = Format.P010
+    var ten = SyntheticEncoder.new(Rules {})
+    _ = ten.open(p010)!
+    let third = gpu.draw(3, 64, 32)
+    ten.submit(gpu.convert(third, Format.P010)!, Frame { id: 3, pts: 0, duration: FRAME })!
+    ten.flush()!
+    var fresh = Decoder.new()
+    println("{fresh.decode(ten.take(0)!!.data)!.picture == converted(scene(3, 64, 32), Format.P010)!}")    // out: true
+
+    // 05-ENC-SATURATED: it takes 4, refuses the fifth without losing anything, and has room again after
+    // one is taken.
+    var full = SyntheticEncoder.new(Rules { room: 4, time: 10000000 })
+    _ = full.open(settings(0))!
+    var answers = List<String>()
+    for n in 0..6u64 {
+        answers.push(said(mut full, n, i64.wrap(n)))
+    }
+    println("{answers.count(|a| a == "taken")} {answers[4]}, {full.counts().refused} {full.waiting()}")
+    // out: 4 the encoder is full, 2 4
+    println("{full.take(9999999)! == none} {full.take(1)!!.id} {said(mut full, 4, 4)} {said(mut full, 5, 5)}")
+    // out: true 0 taken the encoder is full
+
+    // 05-ENC-RESET: lost with frames inside. Every call says so until it's reset, and then it starts at
+    // a keyframe. What was taken before and what comes after both decode.
+    var r = SyntheticEncoder.new(Rules { time: 1000000 })
+    _ = r.open(settings(2))!
+    out.clear()
+    record(mut r, settings(2), 0, 17, mut out)!
+    let before = compare(out)
+    r.jobs.lose()
+    println("{said(mut r, 17, 17 * FRAME)}")    // out: the encoder was lost: the device is gone
+    if let err(x) = r.take(0) {
+        println(x.text())    // out: the encoder was lost: the device is gone
+    }
+    if let err(x) = r.flush() {
+        println(x.text())    // out: the encoder was lost: the device is gone
+    }
+    println("{before}, {r.waiting()}")    // out: 13 of 13 same, times right, KPBBPBBPBBPBK, 4
+    let inside = r.reset()!
+    out.clear()
+    record(mut r, settings(2), 17, 30, mut out)!
+    drain(mut r, mut out)!
+    println("{inside} {out[0].id} {compare(out)} {r.counts()}")
+    // out: 4 17 13 of 13 same, times right, KPBBPBBPBBPBK EncodeCounts { submitted: 30, packets: 26, refused: 3, lost: 4 }
+    // A frame that fails says so by its number, and a reset is needed after it too.
+    let next = r.jobs.next_number()
+    r.jobs.fail_with(next + 1, -5)
+    println("{said(mut r, 40, 40 * FRAME)} {said(mut r, 41, 41 * FRAME)}")    // out: taken taken
+    r.flush()!
+    println("{r.take(1000000)!!.id}")    // out: 40
+    if let err(x) = r.take(1000000) {
+        println(x.text())    // out: the encoder failed with -5: frame 41 wasn't encoded
+    }
+    println("{said(mut r, 42, 42 * FRAME)}, {r.reset()!}, {said(mut r, 42, 42 * FRAME)}")
+    // out: the encoder was lost: the device is gone, 1, taken
+    // Still gone when it's reset, it says that too. Both `reset` and `open` look for it again.
+    r.jobs.stay_lost(2)
+    r.jobs.lose()
+    if let err(x) = r.reset() {
+        println(x.text())    // out: the encoder was lost: the device is still gone
+    }
+    println("{try_open(mut r, settings(2))}; {try_open(mut r, settings(2))}")    // out: synthetic true; synthetic true
+
+    // 05-ENC-MISSING: no driver is an error that says so, from the question and from opening.
+    var gone = SyntheticEncoder.new(Rules { name: "absent", missing: true })
+    if let err(x) = gone.capabilities() {
+        println(x.text())    // out: the encoder isn't on this computer: there's no driver for absent
+    }
+    println(try_open(mut gone, good))    // out: the encoder isn't on this computer: there's no driver for absent
+
+    // 05-ENC-FALLBACK: what's running, what was asked for and who refused are all said. Only the first
+    // encoder with everything as it was asked for counts as that.
+    var hd = settings(0)
+    hd.width = 1280
+    hd.height = 720
+    var less = hd
+    less.width = 640
+    less.height = 360
+    var software = SyntheticEncoder.new(Rules { name: "software", hardware: false })
+    var first = Attempt.new(hd, true)
+    println("{first.open("absent", mut gone, hd) == none}")    // out: true
+    let second = first.open("software", mut software, less)!
+    println("{second.is_as_asked()} {second.got.hardware} {second.changes()}")
+    // out: false false [hardware became software, size 1280x720 became 640x360]
+    println(second.text())
+    // out: FALLBACK to software, software, Synthetic 640x360 at 60/1; hardware became software; size 1280x720 became 640x360; absent refused: the encoder isn't on this computer: there's no driver for absent
+    // The right size from another encoder is still a fallback, and so is software alone.
+    var third_try = Attempt.new(hd, true)
+    _ = third_try.open("absent", mut gone, hd)
+    let hardware = third_try.open("synthetic", mut v, hd)!
+    println("{hardware.is_as_asked()} {hardware.changes()} {hardware.text()}")
+    // out: false [] FALLBACK to synthetic, hardware, Synthetic 1280x720 at 60/1; absent refused: the encoder isn't on this computer: there's no driver for absent
+    var fourth = Attempt.new(hd, true)
+    let plain = fourth.open("software", mut software, hd)!
+    println("{plain.is_as_asked()} {plain.text()}")
+    // out: false FALLBACK to software, software, Synthetic 1280x720 at 60/1; hardware became software
+    var fifth = Attempt.new(hd, true)
+    let right = fifth.open("synthetic", mut v, hd)!
+    println("{right.is_as_asked()} {right.text()}")
+    // out: true synthetic, hardware, Synthetic 1280x720 at 60/1
+}

@@ -1,0 +1,277 @@
+// A track of sound from made-up devices, by the loop that real ones go through: silence, frames the
+// device lost, packets that come late or are stamped wrong, devices that change and go, and clocks that
+// are off. Each sample says when it was heard, so the track is held against the time each of its frames
+// stands for.
+module tests.audio_track
+
+import audio_input.{Listener}
+import audio_synthetic.{Act, Synthetic, SyntheticDevice, time_code}
+import audio_track.{SoundPacket, Track, TrackOptions}
+import time.{rescale, Round, TICKS}
+
+// A thousandth of a second, and a frame of 48,000.
+const MS: i64 = TICKS / 1000
+const FRAME: i64 = TICKS / 48000
+
+// What a recording came to.
+struct Take {
+    // What the steps said, but for packets that went in without a word.
+    said: List<String>
+    // What the track is made of, in runs: `right` where each sample is what was heard then, `silent`
+    // where it's 0, and `off` anywhere else.
+    runs: List<String>
+    frames: i64 = 0
+    // How many frames are further than 0.0001 from what was heard then.
+    far: i64 = 0
+}
+
+struct Runs {
+    kind: str = ""
+    len: i64 = 0
+    all: List<String> = []
+}
+
+impl Runs {
+    fn add(mut self, kind: str) {
+        if kind != self.kind {
+            self.end()
+            self.kind = kind
+        }
+        self.len += 1
+    }
+
+    fn end(mut self) {
+        if self.len > 0 {
+            self.all.push("{self.len} {self.kind}")
+        }
+        self.len = 0
+    }
+}
+
+fn record(input: own Synthetic, options: TrackOptions, wait: i64) -> Take {
+    var l = Listener.new(input, options)!
+    var said = List<String>()
+    var runs = Runs {}
+    var frames: i64 = 0
+    var far: i64 = 0
+    var expected: i64 = 0
+    let channels = usize(options.channels)
+    var out: List<f32> = [0.0; 100 * channels]
+    var is_over = false
+    loop {
+        if not is_over {
+            match l.step(wait)! {
+                Sound(p) => {
+                    if p.filled > 0 or p.dropped > 0 or p.skipped > 0 or p.broken {
+                        said.push("{p.at}: filled {p.filled}, dropped {p.dropped}, skipped {p.skipped}{if p.broken { ", broken" } else { "" }}")
+                    }
+                },
+                Quiet(n) => {
+                    if n > 0 {
+                        said.push("quiet {n}")
+                    }
+                },
+                Opened(o) => said.push("open {o.rate}/{o.channels}"),
+                Closed => said.push("closed"),
+                Missing(why) => said.push(why),
+                Full => said.push("full"),
+            }
+            is_over = l.input.is_over()
+            if is_over {
+                l.finish()
+            }
+        }
+        var got = false
+        loop {
+            let b = l.pull(mut out, 0, 100)
+            if b.frames == 0 {
+                break
+            }
+            got = true
+            if b.at != expected {
+                runs.end()
+                runs.all.push("{b.at - expected} left out")
+            }
+            for i in 0usize..b.frames {
+                let time = options.start + rescale(b.at + i64.wrap(u64(i)), TICKS, i64(options.rate), Round.Near)!
+                var right = true
+                var silent = true
+                for c in 0..channels {
+                    let x = out[i * channels + c]
+                    right = right and x == time_code(time, c)
+                    silent = silent and x == 0.0
+                }
+                far += if (out[i * channels] - time_code(time, 0)).abs() > 0.0001 { 1 } else { 0 }
+                runs.add(if silent { "silent" } else if right { "right" } else { "off" })
+            }
+            expected = b.at + i64.wrap(u64(b.frames))
+            frames += i64.wrap(u64(b.frames))
+        }
+        if is_over and not got {
+            break
+        }
+    }
+    runs.end()
+    said.push("opened {l.input.opens}, closed {l.input.closes}")
+    return Take { said: said, runs: runs.all.copy(), frames: frames, far: far }
+}
+
+fn show(name: str, t: Take) {
+    println("{name}: {t.runs.join(", ")}")
+    println("  {t.said.join("; ")}")
+}
+
+fn one(acts: own List<Act>) -> Synthetic {
+    return Synthetic.new([SyntheticDevice { acts: acts }], 100 * MS)
+}
+
+// A device of one channel at 8,000 frames a second whose clock is off, and how far from its time the
+// track's sound is at the most, in ms: at all, and after a minute.
+fn drift(ppb: i64, shake: i64, seconds: u32) -> (f64, f64, i64) {
+    let input = Synthetic.new([SyntheticDevice { rate: 8000, channels: 1, ppb: ppb, packet: 80, acts: [Act.Shake(shake), Act.Play(seconds * 100)] }], 0)
+    var l = Listener.new(input, TrackOptions { rate: 8000, channels: 1, most: 80, start: 0 })!
+    var out: List<f32> = [0.0; 80]
+    var worst = 0.0
+    var late = 0.0
+    while not l.input.is_over() or not l.is_drained() {
+        _ = l.step(TICKS)!
+        loop {
+            let b = l.pull(mut out, 0, 80)
+            if b.frames == 0 {
+                break
+            }
+            for i in 0usize..b.frames {
+                let n = b.at + i64.wrap(u64(i))
+                // Each sample is the second's part it was heard at. It turns back at a whole second,
+                // where the filter rings.
+                let part = n % 8000
+                if part > 160 and part < 7840 {
+                    let off = (f64(out[i]) * 2.0 - f64.nearest(part) / 8000.0).abs() * 1000.0
+                    worst = worst.max(off)
+                    if n > 60 * 8000 {
+                        late = late.max(off)
+                    }
+                }
+            }
+        }
+    }
+    return (worst, late, l.clock_off())
+}
+
+fn main() {
+    let o = TrackOptions { most: 480, start: 100 * MS }
+
+    // 05-AUD-SYNTH: 0.8 s of packets are 0.8 s of the track, sample for sample.
+    show("plain", record(one([Act.Play(80)]), o, 20 * MS))
+    // out: plain: 38400 right
+    // out:   open 48000/2; opened 1, closed 1
+
+    // The track may start before the device does, or after it, by a part of a packet.
+    show("starts before", record(one([Act.Play(2)]), TrackOptions { most: 480, start: 99 * MS }, 20 * MS))
+    // out: starts before: 48 silent, 960 right
+    // out:   open 48000/2; 48: filled 48, dropped 0, skipped 0; opened 1, closed 1
+    show("starts after", record(one([Act.Play(4)]), TrackOptions { most: 480, start: 115 * MS }, 20 * MS))
+    // out: starts after: 1200 right
+    // out:   open 48000/2; 0: filled 0, dropped 480, skipped 0; 0: filled 0, dropped 240, skipped 0; opened 1, closed 1
+
+    // 05-AUD-SILENCE: packets that say they're silent are, whatever is in them. Where none come,
+    // there's silence for just as long, from `advance` while waiting and then up to the next packet.
+    show("said to be silent", record(one([Act.Play(3), Act.Mute(2), Act.Play(3)]), o, 20 * MS))
+    // out: said to be silent: 1440 right, 960 silent, 1440 right
+    // out:   open 48000/2; opened 1, closed 1
+    show("nothing plays", record(one([Act.Play(3), Act.Rest(777 * MS + 5 * FRAME), Act.Play(3)]), o, 100 * MS))
+    // out: nothing plays: 1440 right, 37301 silent, 1440 right
+    // out:   open 48000/2; quiet 4800; quiet 4800; quiet 4800; quiet 4800; quiet 4800; 38741: filled 13301, dropped 0, skipped 0; opened 1, closed 1
+    show("nothing ever", record(one([Act.Rest(TICKS), Act.Play(1)]), o, 250 * MS))
+    // out: nothing ever: 48000 silent, 480 right
+    // out:   open 48000/2; quiet 2400; quiet 12000; quiet 12000; quiet 12000; 48000: filled 9600, dropped 0, skipped 0; opened 1, closed 1
+
+    // 05-AUD-DISCONT: frames the device lost are reported, by its flag or by its count alone, and
+    // there's silence of their number in their place. With the flag, nothing may be missing at all.
+    show("lost", record(one([Act.Play(2), Act.Lose(100), Act.Play(2), Act.LoseUnsaid(7), Act.Play(2), Act.Lose(0), Act.Play(1)]), o, 20 * MS))
+    // out: lost: 960 right, 100 silent, 960 right, 7 silent, 1440 right
+    // out:   open 48000/2; 1060: filled 100, dropped 0, skipped 0, broken; 2027: filled 7, dropped 0, skipped 0, broken; 2987: filled 0, dropped 0, skipped 0, broken; opened 1, closed 1
+
+    // A packet without a time goes after the last one, and if its count is off too, nothing is lost.
+    show("no time", record(one([Act.Play(2), Act.Untimed, Act.Play(2)]), o, 20 * MS))
+    // out: no time: 1920 right
+    // out:   open 48000/2; opened 1, closed 1
+
+    // Late events: up to `late` they cost nothing. After that there's silence, and what comes for it
+    // is left out.
+    show("late", record(one([Act.Play(2), Act.Delay(150 * MS), Act.Play(20)]), o, 10 * MS))
+    // out: late: 10560 right
+    // out:   open 48000/2; opened 1, closed 1
+    show("too late", record(one([Act.Play(2), Act.Delay(260 * MS), Act.Play(40)]), o, 10 * MS))
+    // out: too late: 960 right, 2880 silent, 16320 right
+    // out:   open 48000/2; quiet 480; quiet 480; quiet 480; quiet 480; quiet 480; quiet 480; 3840: filled 0, dropped 480, skipped 0; 3840: filled 0, dropped 480, skipped 0; 3840: filled 0, dropped 480, skipped 0; 3840: filled 0, dropped 480, skipped 0; 3840: filled 0, dropped 480, skipped 0; 3840: filled 0, dropped 480, skipped 0; opened 1, closed 1
+
+    // A gap that's too long isn't filled, and the track says where it goes on.
+    show("slept", record(one([Act.Play(2), Act.Rest(3600 * TICKS + FRAME), Act.Play(2)]), o, 7200 * TICKS))
+    // out: slept: 960 right, 172800001 left out, 960 right
+    // out:   open 48000/2; 172800961: filled 0, dropped 0, skipped 172800001; opened 1, closed 1
+    show("slept, looked at", record(one([Act.Play(2), Act.Rest(3600 * TICKS), Act.Play(2)]), o, 1800 * TICKS))
+    // out: slept, looked at: 960 right, 172790400 left out, 9600 silent, 960 right
+    // out:   open 48000/2; 172800960: filled 9600, dropped 0, skipped 0; opened 1, closed 1
+
+    // 05-AUD-DEVICE: another device becomes the default, one goes and comes back later, and they
+    // have other rates and channels. The track goes on through all of it.
+    let devices: List<SyntheticDevice> = [
+        SyntheticDevice { acts: [Act.Play(5), Act.Change, Act.Play(99)] },
+        SyntheticDevice { acts: [Act.Rest(30 * MS), Act.Play(5), Act.Unplug, Act.Play(99)] },
+        SyntheticDevice { after: 45 * MS, acts: [Act.Play(5)] },
+    ]
+    show("changes", record(Synthetic.new(devices, 100 * MS), o, 20 * MS))
+    // out: changes: 2400 right, 1440 silent, 2400 right, 2880 silent, 2400 right
+    // out:   open 48000/2; closed; open 48000/2; 3840: filled 1440, dropped 0, skipped 0; closed; there's no device yet; there's no device yet; there's no device yet; open 48000/2; 9120: filled 2880, dropped 0, skipped 0; opened 3, closed 3
+    let others: List<SyntheticDevice> = [
+        SyntheticDevice { acts: [Act.Play(5), Act.Change] },
+        SyntheticDevice { rate: 44100, packet: 441, acts: [Act.Play(10), Act.Unplug] },
+        SyntheticDevice { rate: 16000, channels: 1, packet: 160, acts: [Act.Play(10)] },
+    ]
+    let mixed = record(Synthetic.new(others, 100 * MS), o, 20 * MS)
+    println("{mixed.frames} {mixed.said.join("; ")}")
+    // out: 12000 open 48000/2; closed; open 44100/2; closed; open 16000/1; opened 3, closed 3
+    // Only where one device's sound ends and another's starts isn't it what was heard: the filter
+    // reaches 24 frames over that, or 72 of the track for 16,000 a second.
+    println("{mixed.far} {mixed.far < 250}")
+    // out: 105 true
+    // What was learnt of one device's clock isn't held against the next.
+    let slow: List<SyntheticDevice> = [
+        SyntheticDevice { ppb: 800000, acts: [Act.Play(6000), Act.Change] },
+        SyntheticDevice { acts: [Act.Play(100)] },
+    ]
+    var next = Listener.new(Synthetic.new(slow, o.start), o)!
+    var out: List<f32> = [0.0; 960]
+    var learnt: i64 = 0
+    while next.input.opens < 2 {
+        learnt = next.clock_off()
+        _ = next.step(20 * MS)!
+        while next.pull(mut out, 0, 480).frames > 0 {}
+    }
+    println("{(learnt - 800000).abs() < 20000} {next.clock_off()}")    // out: true 0
+    show("another number of channels", record(Synthetic.new([SyntheticDevice { channels: 1, acts: [Act.Play(2)] }], 100 * MS), TrackOptions { channels: 1, most: 480, start: 100 * MS }, 20 * MS))
+    // out: another number of channels: 960 right
+    // out:   open 48000/1; opened 1, closed 1
+    var six = Listener.new(Synthetic.new([SyntheticDevice { channels: 6, acts: [] }], 0), o)!
+    match six.step(0) {
+        ok(_) => println("opened"),
+        err(e) => println(e),
+    }
+    // out: a device of 6 channels doesn't go in a track of 2
+
+    // 05-AUD-DRIFT: how far off a sound ever is, with clocks that are off and times that shake.
+    for (ppb, shake) in [(0i64, 0i64), (500000, 0), (-500000, MS), (100000, MS), (3000000, 0)] {
+        let (worst, late, found) = drift(ppb, shake, 120)
+        println("{ppb / 1000} ppm: {worst < 0.001} {worst < 3.0} {worst < 11.5} {late < 0.25}, found {(found - ppb).abs() <= 2000}")
+    }
+    // out: 0 ppm: true true true true, found true
+    // out: 500 ppm: false true true true, found true
+    // out: -500 ppm: false true true true, found true
+    // out: 100 ppm: false true true true, found true
+    // out: 3000 ppm: false false true false, found false
+
+    // What a program must not do.
+    var t = Track.new(o, 48000, 2)!
+    _ = t.push(SoundPacket { frames: 1, position: 0, time: o.start }, [0.5])    // panic: 1 frames of 2 channels aren't all in 1 samples
+}

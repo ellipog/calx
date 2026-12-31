@@ -1,0 +1,963 @@
+/// A recorder from end to end, with a made-up source, device and encoder: frames are captured,
+/// converted and encoded on the device, sound is added, the last stretch of both is retained, and
+/// commands save it to clips.
+///
+/// ```text
+/// capture --> convert --> encode --+
+///                                  +--> retain --> save --> notify
+///                         sound ---+
+/// ```
+///
+/// Each stage does a little at each turn and has a queue with a fixed amount of room before it. Time
+/// is a number that the caller gives, and nothing here waits or starts a thread, so a run is the same
+/// each time and a test can put any fault at any moment. `threads.calx` has the same stages on threads.
+///
+/// What happens when something can't keep up or goes away:
+///
+/// - **A stage that's too slow** fills the queue before it. Capture is the only stage that drops: a frame
+///   for which there's no room is counted, and shows as a gap in what's saved.
+/// - **The encoder is lost.** The state is `Recovery`, and it's started again after a while, a few
+///   times. Nothing plays across the loss, so it's a cut. Saves that were begun go on. When it's told to
+///   stop meanwhile, or is stopping, it isn't started again: what came out of it is retained, and then
+///   the recorder is stopped.
+/// - **A worker is lost.** One that has had no turn for some time is replaced. What it had in its hands is
+///   gone, and is counted; what's in the queues and in the store isn't. A save that's in its hands is
+///   ended and removed, and whoever asked for it hears so.
+/// - **The controller goes away.** Nothing changes. Its commands are done, their replies wait for whoever
+///   carries them, and of the notices that nobody takes the oldest are dropped.
+/// - **Nobody takes the replies.** None is dropped, as somebody may wait for it. There are places for a
+///   set number, and a command keeps one from when it's taken until its reply is. Once there's none
+///   left, commands are given back with nothing done, and whoever carries them says `Busy`.
+/// - **The store refuses a packet**, as it's full of what saves still need, or something's wrong with the
+///   packet. It's counted, and the next frame is made a keyframe, so that what follows can be played.
+import media.control.{Answer, Command, Refusal}
+import media.copies.{Copies}
+import media.encoder.{EncodeError, Frame, Settings}
+import media.fake.gpu.{FramePool, Gpu, Surface}
+import media.files.{Files}
+import media.packet.{Packet, to_window}
+import media.picture.{mark}
+import media.save.{SaveError, SaveId, SaveJob}
+import media.synthetic.{SyntheticEncoder}
+import media.time.{from_nanos, Rate, Round, TICKS}
+import replay.packet.{Replay, Status}
+
+import machine.{Machine, State}
+import queue.{Bounded}
+
+/// The stages, by their numbers.
+pub enum Stage {
+    Capture
+    Convert
+    Encode
+    Sound
+    Retain
+    Save
+    Notify
+}
+
+pub const STAGES: usize = 7
+
+/// What the commands' kinds are.
+///
+/// `SAVE` carries a length in ticks, in 8 bytes, and the clip's name. It's answered when the clip has
+/// its name, or when it's sure that there will be none. `CANCEL` carries the number of the client's own
+/// request for the save, in 8 bytes. `STATUS` says what the recorder is doing and what it has counted.
+pub const SAVE: u32 = 1
+pub const CANCEL: u32 = 2
+pub const PAUSE: u32 = 3
+pub const RESUME: u32 = 4
+pub const START: u32 = 5
+pub const STOP: u32 = 6
+pub const STATUS: u32 = 7
+
+/// What's recorded, and how much room there is.
+pub struct Plan {
+    /// What's encoded. Frames are captured as `Bgra8` and converted to this format.
+    pub settings: Settings
+    pub captured: usize = 4
+    pub converted: usize = 4
+    pub packets: usize = 16
+    pub sounds: usize = 16
+    pub saves: usize = 4
+    pub notices: usize = 16
+    /// Commands that were taken and whose replies weren't, saves that haven't ended among them.
+    pub replies: usize = 32
+    /// The surfaces that a capture has.
+    pub surfaces: usize = 6
+    /// Nanoseconds in which nothing changes until it pauses by itself, or 0 for never.
+    pub idle: u64 = 0
+    /// Nanoseconds that a worker may go without a turn before it's replaced.
+    pub patience: u64 = 50000000
+    /// Nanoseconds from one try to start the encoder again to the next, and how many there are.
+    pub retry: u64 = 20000000
+    pub tries: u32 = 5
+    /// How many bytes of a save are written at each turn.
+    pub block: usize = 1 << 16
+    /// The folder the clips go to, and the store's own.
+    pub clips: String
+    pub state: String
+    /// This run's own number, new and random each time.
+    pub session: u64
+}
+
+/// A frame on its way to the encoder.
+pub struct Shot {
+    pub frame: Frame
+    pub image: Surface
+}
+
+/// What the encoder's stage passes on.
+enum Encoded {
+    One(Packet)
+    /// Nothing before this plays together with what comes next.
+    Cut
+}
+
+/// What a recorder tells whoever listens.
+pub enum Notice {
+    Is(State)
+    /// A clip, by the client and the number of the request for it.
+    Saved(u64, u64, String)
+    NotSaved(u64, u64, SaveError)
+    Cancelled(u64, u64)
+    EncoderLost
+    Replaced(Stage)
+}
+
+/// A command that was done, which its server is to answer.
+pub struct Reply {
+    pub command: Command
+    pub answer: Answer
+}
+
+struct Worker {
+    alive: bool = true
+    /// When it last had a turn.
+    beat: u64 = 0
+    /// It does something only every so many turns.
+    every: u64 = 1
+}
+
+struct Wanted {
+    command: Command
+    name: String
+    length: i64
+}
+
+struct Saving {
+    wanted: Wanted
+    job: SaveJob
+}
+
+/// What a recorder has counted. Once it has stopped, each frame there was is in one of `dropped`,
+/// `Pipeline.lost()`, `video` and `refused`, and each packet of sound in `sound` or `silent`.
+pub struct Tally {
+    /// Frames there were to capture, and those of them for which there was no room.
+    pub frames: u64 = 0
+    pub dropped: u64 = 0
+    /// Frames that were in the hands of a worker, or on their way to an encoder, that was lost.
+    pub lost: u64 = 0
+    /// Packets of video in the store, and those it had no room for or that came before a keyframe.
+    pub video: u64 = 0
+    pub refused: u64 = 0
+    /// Packets of sound there were, those in the store, and those that didn't get there.
+    pub sounds: u64 = 0
+    pub sound: u64 = 0
+    pub silent: u64 = 0
+    /// Saves that were begun, and those that became a clip.
+    pub begun: u64 = 0
+    pub saved: u64 = 0
+    /// Notices that nobody took in time.
+    pub unheard: u64 = 0
+    /// Workers that were replaced, and times the encoder was started again.
+    pub replaced: u64 = 0
+    pub restarted: u64 = 0
+}
+
+pub struct Pipeline<R: Replay, F: Files> {
+    plan: Plan
+    pub machine: Machine
+    /// Tests make its device slow, lose it or make it fail.
+    pub encoder: SyntheticEncoder
+    pub store: R
+    pub files: F
+    pub tally: Tally = Tally {}
+    /// The device as the capture and the converter use it.
+    pub device: Gpu
+    pool: FramePool
+    captured: Bounded<Shot>
+    converted: Bounded<Shot>
+    packets: Bounded<Encoded>
+    sounds: Bounded<Packet>
+    wanted: Bounded<Wanted>
+    news: Bounded<Notice>
+    notices: Bounded<Notice>
+    replies: Bounded<Reply>
+    workers: List<Worker>
+    /// What the encoder's worker has in its hands.
+    shot: Shot? = none
+    saving: Saving? = none
+    /// Surfaces that a lost worker had.
+    stranded: List<Surface> = []
+    rate: Rate
+    /// The numbers of the next frame and of the next packet of sound.
+    frame: u64 = 0
+    sample: u64 = 0
+    turns: u64 = 0
+    now: u64 = 0
+    needs_key: bool = true
+    /// When the last frame that the encoder took is shown.
+    last_pts: i64? = none
+    /// The next thing to pass on is a cut, and the next thing to retain comes after one.
+    cut_next: bool = false
+    cut_store: bool = false
+    /// The encoder has been told that no frame follows for now.
+    flushed: bool = false
+    /// The encoder was lost when no frame was to follow, and was closed for good.
+    ended: bool = false
+    /// Since when nothing changes in what's captured.
+    still: u64? = none
+    /// It was paused because nothing changed, and not by a command.
+    slept: bool = false
+    /// What it goes on with after `Recovery`.
+    then: State = State.Running
+    /// When the encoder is started again, and how often that was tried.
+    again: u64 = 0
+    tried: u32 = 0
+}
+
+/// How much sound is in a packet, in ticks: 1,024 samples at 48 kHz.
+pub const SOUND: i64 = TICKS / 48000 * 1024
+
+/// The made-up sound of packet `n`. What's in it is worked out from its number, so that whoever reads
+/// it back can tell.
+pub fn sound_of(n: u64) -> Packet {
+    var data = List<u8>()
+    for i in 0..96 {
+        data.push(u8.wrap(mark("{n} {i}".to_bytes())))
+    }
+    let at = i64.wrap(n) * SOUND
+    return Packet { id: n, track: 1, key: true, pts: at, dts: at, duration: SOUND, data: data }
+}
+
+/// A request for a save of the last `length` ticks, as `SAVE` carries it.
+pub fn save_body(length: i64, name: String) -> List<u8> {
+    var out = number_body(u64.wrap(length))
+    out.extend(name.to_bytes())
+    return out
+}
+
+/// A number, as `CANCEL` carries it.
+pub fn number_body(n: u64) -> List<u8> {
+    var out = List<u8>()
+    for i in 0..8 {
+        out.push(u8.wrap(n >> (i * 8)))
+    }
+    return out
+}
+
+fn number_in(body: List<u8>) -> u64 {
+    var n: u64 = 0
+    for i in 0..8 {
+        n |= u64(body[usize.wrap(i)]) << (i * 8)
+    }
+    return n
+}
+
+fn text(s: String) -> List<u8> {
+    return s.to_bytes()
+}
+
+impl<R: Replay, F: Files> Pipeline<R, F> {
+    /// Makes one that's stopped.
+    pub fn new(plan: own Plan, encoder: own SyntheticEncoder, store: own R, files: own F) -> Pipeline<R, F> {
+        let s = plan.settings
+        return Pipeline {
+            machine: Machine.new(), encoder: encoder, store: store, files: files, device: Gpu.new(s.adapter ?? 1),
+            pool: FramePool.new(plan.surfaces), captured: Bounded.new(plan.captured), converted: Bounded.new(plan.converted),
+            packets: Bounded.new(plan.packets), sounds: Bounded.new(plan.sounds), wanted: Bounded.new(plan.saves), news: Bounded.new(plan.notices),
+            notices: Bounded.new(plan.notices), replies: Bounded.new(plan.replies), workers: [Worker {}; STAGES], rate: Rate { num: i64(s.rate_num), den: i64(s.rate_den) },
+            plan: plan,
+        }
+    }
+
+    pub fn state(self) -> State {
+        return self.machine.state()
+    }
+
+    /// Copies of whole frames, by every user of the device.
+    pub fn copies(self) -> Copies {
+        var all = self.device.copies()
+        all.join(self.encoder.copies())
+        return all
+    }
+
+    /// Frames that were lost, those inside the encoder included.
+    pub fn lost(self) -> u64 {
+        return self.tally.lost + self.encoder.counts().lost
+    }
+
+    /// Surfaces of the capture that are in use.
+    pub fn surfaces(self) -> usize {
+        return self.pool.in_use()
+    }
+
+    /// The most each queue has held: captured, converted, packets, sounds, saves, news and notices.
+    pub fn highest(self) -> List<usize> {
+        return [
+            self.captured.highest(), self.converted.highest(), self.packets.highest(), self.sounds.highest(), self.wanted.highest(), self.news.highest(),
+            self.notices.highest(),
+        ]
+    }
+
+    /// Whether there's a save that hasn't ended.
+    pub fn is_saving(self) -> bool {
+        return self.saving != none or self.wanted.len() > 0
+    }
+
+    /// The replies there are, whose places are free again after that.
+    pub fn take_replies(mut self) -> List<Reply> {
+        var all = List<Reply>()
+        while let r = self.replies.pop() {
+            all.push(r)
+        }
+        return all
+    }
+
+    pub fn take_notice(mut self) -> Notice? {
+        return self.notices.pop()
+    }
+
+    /// Gives a stage only every so many turns something to do.
+    pub fn slow(mut self, s: Stage, turns: u64) {
+        self.workers[number_of(s)].every = turns.max(1)
+    }
+
+    /// Says whether what's captured stands still from now on.
+    pub fn set_still(mut self, still: bool, now: u64) {
+        if not still {
+            self.still = none
+            if self.slept and self.state() == State.Paused {
+                _ = self.resume("something changes again", now)
+            } else if self.slept and self.state() == State.Recovery {
+                self.then = State.Running
+                self.slept = false
+            }
+        } else if self.still == none {
+            self.still = some(now)
+        }
+    }
+
+    // What's told to others.
+
+    fn tell(mut self, n: own Notice) {
+        // The oldest is of the least use to somebody who comes late.
+        if self.news.is_full() {
+            _ = self.news.pop()
+            self.tally.unheard += 1
+        }
+        _ = self.news.push(n)
+    }
+
+    fn notify(mut self) {
+        while let n = self.news.pop() {
+            if self.notices.is_full() {
+                _ = self.notices.pop()
+                self.tally.unheard += 1
+            }
+            _ = self.notices.push(n)
+        }
+    }
+
+    fn reply(mut self, c: own Command, a: own Answer) {
+        // `ask` only takes a command there's a place for.
+        assert(self.replies.push(Reply { command: c, answer: a }) == none)
+    }
+
+    /// Whether there's a place for another reply, besides those of the saves that haven't ended.
+    fn has_place(self) -> bool {
+        let coming = self.wanted.len() + if self.saving == none { 0 } else { 1 }
+        return self.replies.len() + coming < self.plan.replies
+    }
+
+    // The state.
+
+    fn go(mut self, to: State, why: String) -> bool {
+        if not self.machine.go(to, why, self.now) {
+            return false
+        }
+        self.tell(Notice.Is(to))
+        return true
+    }
+
+    /// Opens the encoder and starts to record. `false` when it isn't stopped or has no encoder.
+    pub fn start(mut self, now: u64) -> bool {
+        self.now = now
+        if not self.go(State.Startup, "it was asked to") {
+            return false
+        }
+        for w in mut self.workers {
+            w.beat = now
+        }
+        self.then = State.Running
+        self.slept = false
+        self.flushed = false
+        self.ended = false
+        self.needs_key = true
+        self.tried = 0
+        // What was retained before is of another run of the encoder.
+        self.cut_next = true
+        match self.encoder.open(self.plan.settings) {
+            ok(_) => return self.go(State.Running, "the encoder is open"),
+            err(EncodeError.Lost(_)) => return self.lose_encoder(),
+            err(e) => {
+                _ = self.go(State.Stopped, e.text())
+                return false
+            }
+        }
+    }
+
+    /// Takes no more frames, and stops once what's inside has been retained. Saves go on after that.
+    pub fn stop(mut self, now: u64) -> bool {
+        self.now = now
+        let is_lost = self.state() == State.Recovery
+        if not self.go(State.Draining, "it was asked to") {
+            return false
+        }
+        if is_lost {
+            self.end_encoder()
+        }
+        return true
+    }
+
+    pub fn pause(mut self, now: u64) -> bool {
+        self.now = now
+        self.slept = false
+        if self.state() == State.Recovery {
+            self.then = State.Paused
+            return true
+        }
+        return self.state() == State.Paused or self.go(State.Paused, "it was asked to")
+    }
+
+    fn resume(mut self, why: String, now: u64) -> bool {
+        self.now = now
+        self.slept = false
+        if self.state() == State.Recovery {
+            self.then = State.Running
+            return true
+        }
+        // It would sleep again at once if it stood still from before.
+        if self.still != none {
+            self.still = some(now)
+        }
+        return self.state() == State.Running or self.go(State.Running, why)
+    }
+
+    /// The encoder doesn't work any more. What was on its way to it is of no use when it's back.
+    fn lose_encoder(mut self) -> bool {
+        self.tell(Notice.EncoderLost)
+        self.drop_shots()
+        self.cut_next = true
+        self.flushed = false
+        if self.state() == State.Draining {
+            self.end_encoder()
+            return false
+        }
+        if self.state() != State.Recovery {
+            self.then = if self.state() == State.Paused { State.Paused } else { State.Running }
+            _ = self.go(State.Recovery, "the encoder was lost")
+            self.tried = 0
+        }
+        self.again = self.now + self.plan.retry
+        return true
+    }
+
+    /// Closes an encoder that's lost and isn't needed again before the next start. Its frames are gone.
+    /// What came out of it before is still retained, and as nothing comes after that, neither does a cut.
+    fn end_encoder(mut self) {
+        self.encoder.close()
+        self.ended = true
+        self.cut_next = false
+    }
+
+    fn drop_shots(mut self) {
+        while let s = self.captured.pop() {
+            self.pool.release(s.image)
+            self.tally.lost += 1
+        }
+        self.tally.lost += u64(self.converted.clear())
+        if self.shot != none {
+            self.shot = none
+            self.tally.lost += 1
+        }
+    }
+
+    /// Looks after what nobody else does: workers that are gone, an encoder that is, and moves that
+    /// come by themselves.
+    fn watch(mut self) {
+        for i in 0..STAGES {
+            if self.workers[i].alive {
+                self.workers[i].beat = self.now
+            } else if self.now - self.workers[i].beat > self.plan.patience {
+                self.replace(i)
+            }
+        }
+        match self.state() {
+            Running => if let since = self.still {
+                if self.plan.idle > 0 and self.now - since >= self.plan.idle and self.go(State.Paused, "nothing changes") {
+                    self.slept = true
+                }
+            },
+            Recovery => if self.now >= self.again {
+                self.try_again()
+            },
+            Draining => if self.is_drained() {
+                self.encoder.close()
+                _ = self.go(State.Stopped, "all of it is retained")
+            },
+            _ => {}
+        }
+    }
+
+    fn try_again(mut self) {
+        self.tried += 1
+        let then = self.then
+        let error = match self.encoder.reset() {
+            ok(_) => {
+                self.tally.restarted += 1
+                self.needs_key = true
+                _ = self.go(then, "the encoder is back")
+                return
+            }
+            // It was lost before it was ever open.
+            err(EncodeError.NotOpen) => match self.encoder.open(self.plan.settings) {
+                ok(_) => {
+                    self.tally.restarted += 1
+                    _ = self.go(then, "the encoder is there")
+                    return
+                }
+                err(e) => e,
+            },
+            err(e) => e,
+        }
+        if self.tried >= self.plan.tries {
+            self.encoder.close()
+            _ = self.go(State.Stopped, error.text())
+            return
+        }
+        self.again = self.now + self.plan.retry
+    }
+
+    fn is_drained(self) -> bool {
+        return self.captured.len() == 0 and self.converted.len() == 0 and self.shot == none and self.encoder.waiting() == 0 and self.packets.len() == 0 and
+            self.sounds.len() == 0 and self.stranded.is_empty()
+    }
+
+    /// Whether a stage would have something to do now.
+    pub fn has_work(self, s: Stage) -> bool {
+        return match s {
+            Capture => self.state() == State.Running,
+            Convert => self.captured.len() > 0,
+            Encode => self.shot != none or self.converted.len() > 0,
+            Sound => self.state() == State.Running,
+            Retain => self.packets.len() > 0,
+            Save => self.is_saving(),
+            Notify => self.news.len() > 0,
+        }
+    }
+
+    /// Ends a stage's worker, with what it has in its hands: the next thing that it would have done.
+    pub fn lose_worker(mut self, s: Stage) {
+        self.workers[number_of(s)].alive = false
+        match s {
+            Capture => if self.state() == State.Running {
+                if let ok(image) = self.pool.acquire(self.device, self.frame, self.plan.settings.width, self.plan.settings.height) {
+                    self.stranded.push(image)
+                    self.tally.frames += 1
+                    self.tally.lost += 1
+                    self.frame += 1
+                }
+            },
+            Convert => if let shot = self.captured.pop() {
+                self.stranded.push(shot.image)
+                self.tally.lost += 1
+            },
+            Encode => {
+                let had = self.shot != none or self.converted.pop() != none
+                self.shot = none
+                self.tally.lost += if had { 1 } else { 0 }
+            }
+            Sound => if self.state() == State.Running {
+                self.sample += 1
+                self.tally.sounds += 1
+                self.tally.silent += 1
+            },
+            Retain => match self.packets.pop() {
+                some(One(_)) => {
+                    // The frames after it are made from it.
+                    self.tally.lost += 1
+                    self.cut_store = true
+                }
+                some(Cut) => self.cut_store = true,
+                none => {}
+            },
+            Save => {}
+            Notify => if self.news.pop() != none {
+                self.tally.unheard += 1
+            },
+        }
+    }
+
+    /// Puts another worker in the place of one that's gone.
+    fn replace(mut self, i: usize) {
+        let s = stages()[i]
+        self.workers[i].alive = true
+        self.workers[i].beat = self.now
+        self.tally.replaced += 1
+        if s == Stage.Capture or s == Stage.Convert {
+            while let image = self.stranded.pop() {
+                self.pool.release(image)
+            }
+        }
+        if s == Stage.Save {
+            if let had = self.saving.take() {
+                self.give_up(had, "the worker that wrote it was lost")
+            }
+        }
+        self.tell(Notice.Replaced(s))
+    }
+
+    // The stages.
+
+    /// One turn of every stage at `now`, which is never before the last one's. They have it from the last
+    /// to the first, so what comes out of one is taken up by the next in the next turn.
+    pub fn turn(mut self, now: u64) {
+        self.encoder.jobs.advance(now - self.now)
+        self.now = now
+        self.turns += 1
+        self.watch()
+        if self.has_turn(Stage.Notify) {
+            self.notify()
+        }
+        if self.has_turn(Stage.Save) {
+            self.save()
+        }
+        if self.has_turn(Stage.Retain) {
+            self.retain()
+        }
+        if self.has_turn(Stage.Sound) {
+            self.make_sound()
+        }
+        if self.has_turn(Stage.Encode) {
+            self.encode()
+        }
+        if self.has_turn(Stage.Convert) {
+            self.convert()
+        }
+        if self.has_turn(Stage.Capture) {
+            self.capture()
+        }
+    }
+
+    fn has_turn(self, s: Stage) -> bool {
+        let i = number_of(s)
+        return self.workers[i].alive and self.turns % self.workers[i].every == 0
+    }
+
+    fn ticks(self) -> i64 {
+        return from_nanos(i64.wrap(self.now), Round.Down) ?? 0
+    }
+
+    /// Whether the next frame's time has come.
+    fn is_due(self) -> bool {
+        return self.state() == State.Running and (self.rate.time_of(i64.wrap(self.frame)) ?? i64.MAX) <= self.ticks()
+    }
+
+    fn capture(mut self) {
+        if self.state() != State.Running or self.still != none {
+            // What there was meanwhile isn't captured later.
+            self.frame = self.frame.max(u64.wrap(self.rate.number_at(self.ticks()) ?? 0) + 1)
+            return
+        }
+        while self.is_due() {
+            let n = self.frame
+            self.frame += 1
+            self.tally.frames += 1
+            if self.captured.is_full() {
+                self.tally.dropped += 1
+                continue
+            }
+            match self.pool.acquire(self.device, n, self.plan.settings.width, self.plan.settings.height) {
+                ok(image) => {
+                    let at = i64.wrap(n)
+                    let frame = Frame { id: n, pts: self.rate.time_of(at)!, duration: self.rate.length_of(at)! }
+                    _ = self.captured.push(Shot { frame: frame, image: image })
+                }
+                err(_) => self.tally.dropped += 1,
+            }
+        }
+    }
+
+    fn convert(mut self) {
+        while not self.converted.is_full() {
+            let shot = self.captured.pop() else return
+            match self.device.convert(shot.image, self.plan.settings.format) {
+                ok(image) => _ = self.converted.push(Shot { frame: shot.frame, image: image }),
+                err(_) => self.tally.lost += 1,
+            }
+            self.pool.release(shot.image)
+        }
+    }
+
+    fn encode(mut self) {
+        if self.state() == State.Startup or self.state() == State.Stopped or self.state() == State.Recovery or self.ended {
+            return
+        }
+        if let err(_) = self.collect() {
+            _ = self.lose_encoder()
+            return
+        }
+        // After a flush it takes nothing until all that's inside is out.
+        if self.flushed and self.encoder.waiting() > 0 {
+            return
+        }
+        loop {
+            if self.shot == none {
+                self.shot = self.converted.pop()
+            }
+            let shot = self.shot.take() else break
+            var frame = shot.frame
+            // One that comes long after the frame before it isn't made from that one, or whatever is saved
+            // from here on would have to start before the pause.
+            let since = frame.pts - (self.last_pts ?? frame.pts)
+            frame.key = self.needs_key or since > i64(self.plan.settings.keyframe_every) * frame.duration
+            let inside = self.encoder.counts().submitted
+            match self.encoder.submit(shot.image, frame) {
+                ok => {
+                    self.last_pts = some(frame.pts)
+                    self.needs_key = false
+                    self.flushed = false
+                }
+                err(EncodeError.Busy) => {
+                    self.shot = some(shot)
+                    return
+                }
+                err(EncodeError.BadFrame(_)) => self.tally.lost += 1,
+                err(_) => {
+                    // Unless the encoder had it already, and counts it itself.
+                    if self.encoder.counts().submitted == inside {
+                        self.tally.lost += 1
+                    }
+                    _ = self.lose_encoder()
+                    return
+                }
+            }
+        }
+        let is_last = self.state() == State.Paused or self.state() == State.Draining
+        if is_last and not self.flushed and self.captured.len() == 0 and self.encoder.waiting() > 0 {
+            match self.encoder.flush() {
+                ok => self.flushed = true,
+                err(_) => _ = self.lose_encoder(),
+            }
+        }
+    }
+
+    /// Takes what the encoder has done, as far as there's room.
+    fn collect(mut self) ! EncodeError {
+        while not self.packets.is_full() {
+            if self.cut_next {
+                _ = self.packets.push(Encoded.Cut)
+                self.cut_next = false
+                continue
+            }
+            let p = (try self.encoder.take(0)) else return
+            _ = self.packets.push(Encoded.One(p))
+        }
+    }
+
+    fn sound_is_due(self) -> bool {
+        return self.state() == State.Running and i64.wrap(self.sample + 1) * SOUND <= self.ticks()
+    }
+
+    fn make_sound(mut self) {
+        if self.state() != State.Running {
+            self.sample = self.sample.max(u64.wrap(self.ticks() / SOUND))
+            return
+        }
+        while self.sound_is_due() {
+            self.tally.sounds += 1
+            if self.sounds.push(sound_of(self.sample)) != none {
+                self.tally.silent += 1
+            }
+            self.sample += 1
+        }
+    }
+
+    fn retain(mut self) {
+        while let e = self.packets.pop() {
+            match e {
+                One(p) => {
+                    if self.cut_store {
+                        self.cut_store = false
+                        self.store.cut()
+                        self.needs_key = true
+                    }
+                    match self.store.push(to_window(p), p.data) {
+                        Ok => self.tally.video += 1,
+                        // It waits for the keyframe that was asked for when the first was refused.
+                        NeedsKey => self.tally.refused += 1,
+                        _ => {
+                            self.tally.refused += 1
+                            self.needs_key = true
+                        }
+                    }
+                }
+                Cut => {
+                    self.cut_store = false
+                    self.store.cut()
+                }
+            }
+        }
+        while let p = self.sounds.pop() {
+            if self.store.push(to_window(p), p.data) == Status.Ok {
+                self.tally.sound += 1
+            } else {
+                self.tally.silent += 1
+            }
+        }
+    }
+
+    fn save(mut self) {
+        if self.saving == none {
+            let w = self.wanted.pop() else return
+            let id = SaveId { session: self.plan.session, id: self.tally.begun }
+            self.tally.begun += 1
+            match SaveJob.begin(mut self.files, mut self.store, self.plan.state, id, self.plan.clips, w.name, w.length) {
+                ok(job) => self.saving = some(Saving { wanted: w, job: job }),
+                err(e) => self.not_saved(w.command, e),
+            }
+            return
+        }
+        var s = self.saving.take()!
+        match s.job.step(mut self.files, mut self.store, self.plan.block) {
+            ok(none) => self.saving = some(s),
+            ok(some(done)) => {
+                self.tally.saved += 1
+                self.tell(Notice.Saved(s.wanted.command.client, s.wanted.command.number, done.path.copy()))
+                self.reply(s.wanted.command, Answer.Done(text(done.path)))
+            }
+            err(e) => self.not_saved(s.wanted.command, e),
+        }
+    }
+
+    fn not_saved(mut self, c: own Command, e: own SaveError) {
+        let said = text("{e}")
+        self.tell(Notice.NotSaved(c.client, c.number, e))
+        self.reply(c, Answer.Failed(said))
+    }
+
+    /// Ends a save that was begun, and removes what there is of it.
+    fn give_up(mut self, s: own Saving, why: str) {
+        var had = s
+        had.job.cancel(mut self.files, mut self.store)
+        self.cancelled(had.wanted, why)
+    }
+
+    fn cancelled(mut self, w: own Wanted, why: str) {
+        self.tell(Notice.Cancelled(w.command.client, w.command.number))
+        self.reply(w.command, Answer.Failed(why.to_bytes()))
+    }
+
+    // The commands.
+
+    /// Does what a command says, or starts it. Each gets one reply, from `take_replies`, at once or
+    /// when it's done. While there's no place for another reply it's given back, and nothing was done.
+    pub fn ask(mut self, c: own Command, now: u64) -> Command? {
+        if not self.has_place() {
+            return some(c)
+        }
+        self.carry_out(c, now)
+        return none
+    }
+
+    fn carry_out(mut self, c: own Command, now: u64) {
+        self.now = self.now.max(now)
+        let at = self.now
+        let done = match c.kind {
+            SAVE => {
+                self.want(c)
+                return
+            }
+            CANCEL => {
+                let found = c.body.len() == 8 and self.cancel(c.client, number_in(c.body))
+                self.reply(c, if found { Answer.Done([]) } else { Answer.Failed(text("no such save")) })
+                return
+            }
+            PAUSE => self.pause(at),
+            RESUME => self.resume("it was asked to", at),
+            START => self.start(at),
+            STOP => self.stop(at),
+            STATUS => true,
+            _ => {
+                self.reply(c, Answer.Failed(text("no such command")))
+                return
+            }
+        }
+        let t = self.tally
+        let said = "{self.state()}: {t.frames} frames, {t.dropped} dropped, {self.lost()} lost, {t.video} and {t.sound} retained, {t.refused} refused"
+        self.reply(c, if done { Answer.Done(text(said)) } else { Answer.Failed(text(said)) })
+    }
+
+    fn want(mut self, c: own Command) {
+        let name = if c.body.len() > 8 { String.from_utf8(c.body[8..].copy()) } else { none }
+        let n = name else {
+            self.reply(c, Answer.Failed(text("a save has a length and a name")))
+            return
+        }
+        let w = Wanted { length: i64.wrap(number_in(c.body)), name: n, command: c }
+        if let back = self.wanted.push(w) {
+            self.reply(back.command, Answer.Refused(Refusal.Busy))
+        }
+    }
+
+    fn cancel(mut self, client: u64, number: u64) -> bool {
+        if let had = self.saving.take() {
+            if had.wanted.command.client == client and had.wanted.command.number == number {
+                self.give_up(had, "it was cancelled")
+                return true
+            }
+            self.saving = some(had)
+        }
+        // The others keep their order.
+        var found = false
+        for _ in 0..self.wanted.len() {
+            let w = self.wanted.pop()!
+            if w.command.client == client and w.command.number == number {
+                found = true
+                self.cancelled(w, "it was cancelled")
+            } else {
+                _ = self.wanted.push(w)
+            }
+        }
+        return found
+    }
+}
+
+fn number_of(s: Stage) -> usize {
+    return match s {
+        Capture => 0,
+        Convert => 1,
+        Encode => 2,
+        Sound => 3,
+        Retain => 4,
+        Save => 5,
+        Notify => 6,
+    }
+}
+
+/// All of them, in the order of their numbers.
+pub fn stages() -> List<Stage> {
+    return [Stage.Capture, Stage.Convert, Stage.Encode, Stage.Sound, Stage.Retain, Stage.Save, Stage.Notify]
+}

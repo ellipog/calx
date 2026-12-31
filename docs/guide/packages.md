@@ -195,6 +195,16 @@ Keep calx.lock in version control with calx.toml, as `Cargo.lock` is kept. Every
 
 Only the calx.lock of the package whose program is built counts. A dependency's own calx.lock is left alone, as Cargo does.
 
+## Packages in Calx's repository
+
+These aren't part of `std`, since most programs have no use for them. A program names the one it wants by `path`, in a copy of the repository or of the package's folder: a `git` dependency has to be at its repository's root, which these aren't.
+
+| Package | |
+| --- | --- |
+| [`media`](../../packages/media) | What a program that records needs between its devices and its files: times, packets, the last stretch of a recording kept in memory or on a disk, and files that are whole or not there. It has made-up devices to test with, and uses no others |
+
+[`examples/pipeline`](../../examples/pipeline) is a whole recorder made of the first, from made-up frames to a clip that's decoded again and compared.
+
 ## When something's wrong
 
 Each mistake is an error at its place in calx.toml, saying what to write:

@@ -1,0 +1,146 @@
+/// A recorder with somebody at its controls, for the tests: what's asked for, the time going by, and a
+/// record of all of it, from which the plain recorder makes the clip there should be.
+import media.control.{Answer, Command, Refusal}
+import media.encoder.{Codec, Format, RateMode, Settings}
+import media.fake.files.{FakeFiles}
+import media.synthetic.{Rules, SyntheticEncoder}
+import replay.packet.{Config, Replay}
+import replay.window.{Window}
+import media.files.{Files}
+import std.fs.{Kind}
+
+import media.time.{TICKS}
+import pipeline.{Notice, Pipeline, Plan, save_body, SAVE, Tally}
+
+pub const MS: u64 = 1000000
+
+/// Small frames, so that thousands are nothing.
+pub fn settings() -> Settings {
+    return Settings {
+        codec: Codec.Synthetic, width: 64, height: 32, format: Format.Nv12, rate_num: 60, mode: RateMode.Quality, quality: 20, keyframe_every: 30, b_frames: 2,
+    }
+}
+
+pub fn plan(session: u64) -> Plan {
+    return Plan { settings: settings(), clips: "clips", state: "state", session: session }
+}
+
+/// Five seconds, and at most 4 MiB of them.
+pub fn config() -> Config {
+    return Config { packets: 4000, bytes: 4 << 20, keep: 5 * TICKS, tolerance: TICKS / 10, tracks: 2 }
+}
+
+/// A made-up disk with the two folders there are.
+pub fn disk() -> FakeFiles {
+    var f = FakeFiles.new(64 << 20, 1)
+    f.put("clips", Kind.Dir, [])
+    f.put("state", Kind.Dir, [])
+    return f
+}
+
+/// An encoder that takes 9 ms for a frame and gives its packets in a mixed order.
+pub fn encoder() -> SyntheticEncoder {
+    return SyntheticEncoder.new(Rules { time: 9 * MS })
+}
+
+pub fn recorder(p: own Plan) -> Pipeline<Window, FakeFiles> {
+    return Pipeline.new(p, encoder(), Window.new(config(), 2), disk())
+}
+
+/// How many packets were retained when a save was begun.
+pub struct Begun {
+    pub video: u64
+    pub sound: u64
+}
+
+pub struct Rig<R: Replay, F: Files> {
+    pub p: Pipeline<R, F>
+    pub now: u64 = 0
+    /// Nanoseconds from one turn to the next.
+    pub step: u64 = 4000000
+    /// What there was when each save was begun.
+    pub begun: List<Begun> = []
+    pub notices: List<Notice> = []
+    pub replies: List<(u64, Answer)> = []
+    asked: u64 = 0
+}
+
+impl<R: Replay, F: Files> Rig<R, F> {
+    pub fn new(p: own Pipeline<R, F>) -> Rig<R, F> {
+        return Rig { p: p }
+    }
+
+    pub fn turn(mut self) {
+        let before: Tally = self.p.tally
+        self.now += self.step
+        self.p.turn(self.now)
+        for _ in before.begun..self.p.tally.begun {
+            self.begun.push(Begun { video: before.video, sound: before.sound })
+        }
+        while let n = self.p.take_notice() {
+            self.notices.push(n)
+        }
+        for r in self.p.take_replies() {
+            self.replies.push((r.command.number, r.answer.copy()))
+        }
+    }
+
+    /// Lets `ms` milliseconds go by.
+    pub fn run(mut self, ms: u64) {
+        let until = self.now + ms * MS
+        while self.now < until {
+            self.turn()
+        }
+    }
+
+    /// Asks for something, and gives the request's number.
+    pub fn ask(mut self, kind: u32, body: own List<u8>) -> u64 {
+        self.asked += 1
+        if let back = self.p.ask(Command { client: 1, number: self.asked, kind: kind, body: body, until: u64.MAX }, self.now) {
+            self.replies.push((back.number, Answer.Refused(Refusal.Busy)))
+        }
+        return self.asked
+    }
+
+    /// Asks for a clip of the last `ms` milliseconds.
+    pub fn save(mut self, ms: i64, name: String) -> u64 {
+        return self.ask(SAVE, save_body(ms * (TICKS / 1000), name))
+    }
+
+    /// Where the newest clip is.
+    pub fn saved(self) -> String? {
+        var path: String? = none
+        for n in self.notices {
+            if let Saved(_, _, at) = n {
+                path = some(at.copy())
+            }
+        }
+        return path
+    }
+
+    /// What was said to a request, in words. Text as it is.
+    pub fn said(self, number: u64) -> String {
+        var out = List<String>()
+        for (n, a) in self.replies {
+            if n == number {
+                out.push(match a {
+                    Done(b) => "done {String.from_utf8(b.copy()) ?? "?"}",
+                    Failed(b) => "failed {String.from_utf8(b.copy()) ?? "?"}",
+                    Refused(r) => "refused {r}",
+                })
+            }
+        }
+        return out.join(" and ")
+    }
+
+    /// Lets time go by until a request has its answer, at most 20 seconds, and gives it.
+    pub fn wait(mut self, number: u64) -> String {
+        for _ in 0..5000 {
+            if self.replies.any(|r| r.0 == number) {
+                break
+            }
+            self.turn()
+        }
+        return self.said(number)
+    }
+}
