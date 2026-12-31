@@ -34,12 +34,13 @@ fn since(start: Instant) -> u64 {
     return unsafe { Instant.now() }.nanos_since(start) / 1000000
 }
 
-// Whether `/small.txt` is answered on `conn` within 20 seconds.
+// Whether `/small.txt` is answered on `conn` within 100 seconds. An emulated 32-bit Arm needs over 20 of
+// them for the part of the large file that's encrypted first.
 fn answered(conn: TlsConn) -> bool {
     conn.send("GET /small.txt HTTP/1.1\r\n\r\n".to_bytes())!
     let start = unsafe { Instant.now() }
     var got = List<u8>()
-    while since(start) < 20000 {
+    while since(start) < 100000 {
         if let bytes = conn.receive(100)! {
             got.extend(bytes[..])
         }
@@ -90,7 +91,7 @@ fn main() {
     let start = unsafe { Instant.now() }
     var ended = false
     var all = true
-    while all and not ended and since(start) < 40000 {
+    while all and not ended and since(start) < 200000 {
         all = answered(other)
         while not ended {
             match client.receive(0) {
