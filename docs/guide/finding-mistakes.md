@@ -12,6 +12,8 @@ It adds amounts on another computer, each exactly once, over a network that can 
 ```console
 $ calx test once.calx
 ok    a_repeated_packet_is_added_once
+ok    one_ahead_of_its_turn_isnt_made
+ok    other_bytes_are_no_packet
 ok    each_is_made_once
       verified: all 99 states, 653 steps between them, 8 deep
 ok    the_total_is_right_in_any_weather
@@ -81,32 +83,21 @@ ok    a_packet_reads_back_holds
 
 ## In every order
 
-To add each amount once, it seems enough to remember the last addition, and pass over it if it comes again:
+To add each amount once, it seems enough to pass over the addition that was made last, if it comes again:
 
 ```diff
--    /// How many are made.
--    made: u32 = 0
-+    /// The last one made.
-+    last: u32? = none
-```
-
-```diff
--            if number > self.made {
--                return none
--            }
 -            if number == self.made {
--                self.total += amount
--                self.made += 1
--            }
-+            if self.last != some(number) {
-+                self.total += amount
-+                self.last = some(number)
-+            }
++            if number + 1 != self.made {
 ```
 
 ```console
 $ calx test once.calx repeated_packet
 ok    a_repeated_packet_is_added_once
+```
+
+```console
+$ calx test once.calx ahead_of_its_turn
+ok    one_ahead_of_its_turn_isnt_made
 ```
 
 A test of what comes in which order only tries the orders its author thought of. [`std.model`](../std/model.md) tries them all. `Exchange` in the example holds the real `Asker` and `Adder`, and the packets on their way between them. It says what can happen next, which is that a packet is sent, comes, comes and is brought again, or is lost, and what must be true whatever happens:
@@ -115,14 +106,14 @@ A test of what comes in which order only tries the orders its author thought of.
 $ calx test once.calx made_once
 FAIL  each_is_made_once: exit status 101
     each_is_made_once breaks a rule after 6 steps, the fewest that do:
-        start: Exchange { asker: Asker { amounts: [1, 10], known: 0 }, adder: Adder { total: 0, last: none }, there: [], back: [] }
-        1. Ask: Exchange { asker: Asker { amounts: [1, 10], known: 0 }, adder: Adder { total: 0, last: none }, there: [Add(0, 1)], back: [] }
-        2. Comes(0, true): Exchange { asker: Asker { amounts: [1, 10], known: 0 }, adder: Adder { total: 1, last: some(0) }, there: [Add(0, 1)], back: [Made(0)] }
-        3. Answered(0, false): Exchange { asker: Asker { amounts: [1, 10], known: 1 }, adder: Adder { total: 1, last: some(0) }, there: [Add(0, 1)], back: [] }
-        4. Ask: Exchange { asker: Asker { amounts: [1, 10], known: 1 }, adder: Adder { total: 1, last: some(0) }, there: [Add(0, 1), Add(1, 10)], back: [] }
-        5. Comes(1, false): Exchange { asker: Asker { amounts: [1, 10], known: 1 }, adder: Adder { total: 11, last: some(1) }, there: [Add(0, 1)], back: [Made(1)] }
+        start: Exchange { asker: Asker { amounts: [1, 10], known: 0 }, adder: Adder { total: 0, made: 0 }, there: [], back: [] }
+        1. Ask: Exchange { asker: Asker { amounts: [1, 10], known: 0 }, adder: Adder { total: 0, made: 0 }, there: [Add(0, 1)], back: [] }
+        2. Comes(0, true): Exchange { asker: Asker { amounts: [1, 10], known: 0 }, adder: Adder { total: 1, made: 1 }, there: [Add(0, 1)], back: [Made(0)] }
+        3. Answered(0, false): Exchange { asker: Asker { amounts: [1, 10], known: 1 }, adder: Adder { total: 1, made: 1 }, there: [Add(0, 1)], back: [] }
+        4. Ask: Exchange { asker: Asker { amounts: [1, 10], known: 1 }, adder: Adder { total: 1, made: 1 }, there: [Add(0, 1), Add(1, 10)], back: [] }
+        5. Comes(1, false): Exchange { asker: Asker { amounts: [1, 10], known: 1 }, adder: Adder { total: 11, made: 2 }, there: [Add(0, 1)], back: [Made(1)] }
         6. Comes(0, false)
-      assertion failed: the total is 12, at once.calx:203:9
+      assertion failed: the total is 12, at once.calx:206:9
 ```
 
 The first addition is brought a second time, late, after the second one was made. By then it isn't the last, so it's added again. No shorter run goes wrong, so all six steps matter.
@@ -134,35 +125,21 @@ The model leaves out time: how long to wait before asking again, and how that go
 ```console
 $ calx test once.calx any_weather
 FAIL  the_total_is_right_in_any_weather: exit status 101
-    panic at once.calx:257:9: assertion failed: with seed 1 the total is 11122
+    panic at once.calx:260:9: assertion failed: with seed 1 the total is 23322
 ```
 
-Seed 1 does the same every time, on every computer, so it can be looked at for as long as it takes. A model tries every order of a small system, and says so. A simulation tries the real one at its real size, but only the orders it comes across. Remember how many are made, not which was last, and both hold:
+Seed 1 does the same every time, on every computer, so it can be looked at for as long as it takes. A model tries every order of a small system, and says so. A simulation tries the real one at its real size, but only the orders it comes across. Make only the addition whose turn it is, and both hold:
 
 ```diff
--    /// The last one made.
--    last: u32? = none
-+    /// How many are made.
-+    made: u32 = 0
-```
-
-```diff
--            if self.last != some(number) {
--                self.total += amount
--                self.last = some(number)
--            }
-+            if number > self.made {
-+                return none
-+            }
+-            if number + 1 != self.made {
 +            if number == self.made {
-+                self.total += amount
-+                self.made += 1
-+            }
 ```
 
 ```console
 $ calx test once.calx
 ok    a_repeated_packet_is_added_once
+ok    one_ahead_of_its_turn_isnt_made
+ok    other_bytes_are_no_packet
 ok    each_is_made_once
       verified: all 99 states, 653 steps between them, 8 deep
 ok    the_total_is_right_in_any_weather

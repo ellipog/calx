@@ -43,10 +43,10 @@ The program has 100 modules of eleven functions and a struct, each using two mod
 - an import changed
 - more than half of the modules would be
 - a declaration changed and the program has generic code that modules share, in a build
-- the changed module defines or uses a library's attributes
+- the changed module, or one that its new interface reaches, defines or uses a library's attributes, or is imported by a module that defines one, also through others
 - the program has something that's checked as a whole, as [below](#checking-types-moves-and-effects-again)
 
-The program here has no generic code that modules share. With one generic function that two of them use, a build after the edit of a parameter in the last module checks everything, not 167 functions.
+The program here has no generic code that modules share. With one generic function that modules in two C files use, a build after the edit of a parameter in the last module checks everything, not 167 functions.
 
 **Counted.** A body: 11 functions of 1,201, or 1 of 6,303. A parameter of a function that one module and `main` call: all 1,201, though the three modules that name it have 123 between them.
 

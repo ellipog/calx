@@ -70,14 +70,15 @@ fn main() {
         }
     }
     remove_dir_all(dir)!
-    // out: $ calx test once.calx: 5 lines
+    // out: $ calx test once.calx: 7 lines
     // out: $ calx test --save once.calx reads_back: 7 lines
     // out: $ calx test once.calx a_packet_reads_back_holds --replay 1-1abicwk8sub95-0.0.2: 2 lines
     // out: $ calx test once.calx a_packet_reads_back_holds --replay 1-1abicwk8sub95-0.0.2: 1 lines
     // out: $ calx test once.calx repeated_packet: 1 lines
+    // out: $ calx test once.calx ahead_of_its_turn: 1 lines
     // out: $ calx test once.calx made_once: 10 lines
     // out: $ calx test once.calx any_weather: 2 lines
-    // out: $ calx test once.calx: 5 lines
+    // out: $ calx test once.calx: 7 lines
     // out: $ calx test --affected --explain once.calx: 6 lines
     // out: $ calx test --affected --explain once.calx: 8 lines
 }
