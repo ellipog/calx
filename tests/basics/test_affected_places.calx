@@ -112,10 +112,12 @@ fn main() {
     make_dir_all("{dir}/exports/found")!
     write_text("{dir}/exports/found/more.def", "#define MORE 0\n")!
     write_text("{dir}/exports/found/angle.def", "#define ANGLE 0\n")!
-    let c = "#import \"plus.h\"\n#include \"more.def\"\n#include <angle.def>\nint cb_one(void);\nint cb_two(void);\nint ask_back(void) \{ return cb_one() + PLUS + MORE + ANGLE; \}\n"
+    // Microsoft's `#import` is another thing, which clang refuses with Visual Studio's headers.
+    let import_word = if os() == "windows" { "include" } else { "import" }
+    let c = "#{import_word} \"plus.h\"\n#include \"more.def\"\n#include <angle.def>\nint cb_one(void);\nint cb_two(void);\nint ask_back(void) \{ return cb_one() + PLUS + MORE + ANGLE; \}\n"
     write_text("{dir}/exports/x.c", c)!
     // One the package's folder doesn't have as a header, so only the `#import` says it's used.
-    write_text("{dir}/exports/plus.h", "#import \"more/plus.inc\"\n")!
+    write_text("{dir}/exports/plus.h", "#{import_word} \"more/plus.inc\"\n")!
     make_dir_all("{dir}/exports/more")!
     write_text("{dir}/exports/more/plus.inc", "#define PLUS 0\n")!
     write_text("{dir}/exports/t.calx", EXPORTS)!
