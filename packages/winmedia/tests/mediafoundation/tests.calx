@@ -216,6 +216,8 @@ fn a_lost_device_holds_up_nothing() {
         var b = Bench.on(device)
         b.submit(1)!
         b.submit(2)!
+        // `lose` wants what the device draws to be finished, and this waits for the copies of both.
+        _ = device.read_back(b.image)!
         device.lose()!
         let clock = Clock.system()!
         let start = unsafe { Clock.now() }
