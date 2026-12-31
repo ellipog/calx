@@ -77,7 +77,7 @@ fn main() {
 }
 ```
 
-- They search as a `String`'s `find` does: `memchr` for one byte, and for a longer needle, 32 places tested at once with AVX2, or 16 with SSE2 or NEON, for two of its rarer bytes, so only where both are there is the rest compared. The language benchmarks' reverse-complement finds its line ends with `find_byte` ([`bench/suite/revcomp`](../../bench/suite/revcomp)).
+- They search as a `String`'s `find` does: `memchr` for one byte, or on Windows a loop that tests more at once, and for a longer needle, 32 places tested at once with AVX2, or 16 with SSE2 or NEON, for two of its rarer bytes, so only where both are there is the rest compared. The language benchmarks' reverse-complement finds its line ends with `find_byte` ([`bench/suite/revcomp`](../../bench/suite/revcomp)).
 
 ## Numbers
 
