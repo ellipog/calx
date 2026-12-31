@@ -46,6 +46,7 @@ fn main() ! YamlError {
 | `YamlError` | Why text isn't YAML as PyYAML reads it: `message`, and the `line` and `column` in the text, from 1. `{e}` is `line 3, column 5: ...` |
 | `parse(text: String) -> Yaml ! YamlError` | The document in `text`, as `yaml.safe_load(text)` reads it: `Yaml.Null` for no document, and an error for a second one |
 | `parse_all(text: String) -> List<Yaml> ! YamlError` | Every document in `text`, as `list(yaml.safe_load_all(text))` reads them |
+| `visit<E: Events>(text: String, events: mut E) ! YamlError` | Calls `events` for what every document in `text` holds, without a tree of it. See [Without a tree](#without-a-tree) |
 | `write(doc: Yaml, ...) -> String` | `doc` as a document, as `yaml.safe_dump(doc, sort_keys=False, allow_unicode=True)` writes it. See [Writing](#writing) for what else it takes |
 | `write_all(docs: List<Yaml>, ...) -> String` | The documents, as `yaml.safe_dump_all` writes them, with `---` before each but the first. It takes what `write` takes |
 | `{v}` | The value in flow style on one line: `{a: 1, b: [x, 'yes']}` |
@@ -143,6 +144,45 @@ What reads differently from PyYAML is what Calx can't hold, and is an error inst
 And three tags give their nearest tree: `!!set` a mapping with `null` values, where Python has a `set`; and `!!omap` and `!!pairs` a list of two-element lists, where Python has a list of tuples. A date and time keeps nanoseconds, where Python keeps microseconds.
 
 Aliases copy, so text can't make a tree much bigger than itself with aliases of aliases, the "billion laughs": `parse` gives an error when they'd copy more values than a few times the text's length.
+
+### Without a tree
+
+`visit` goes through text and calls an `Events` of yours for what's there, without making a tree: for a large file, or to read YAML straight into something of your own. A scalar's text is borrowed from the YAML where it's written as it's meant, so nothing is copied that you don't copy.
+
+```calx
+import std.yaml.{Events, visit}
+
+// Counts the values, and finds the longest.
+struct Longest {
+    count: usize = 0
+    text: String = String()
+}
+
+impl Events for Longest {
+    fn start_document(mut self) {}
+    fn end_document(mut self) {}
+    fn start_map(mut self) {}
+    fn end_map(mut self) {}
+    fn start_list(mut self) {}
+    fn end_list(mut self) {}
+    fn scalar(mut self, text: String, plain: bool) {
+        self.count += 1
+        if text.len() > self.text.len() {
+            self.text = text.copy()
+        }
+    }
+    fn alias(mut self, name: String) {}
+    fn note(mut self, anchor: own String?, tag: own String?) {}
+}
+
+fn main() {
+    var longest = Longest {}
+    visit("name: stone\ndrops: [cobblestone, 'nothing']\n", mut longest)!
+    println("{longest.count} {longest.text}")    // out: 5 cobblestone
+}
+```
+
+A mapping gives its keys and values by turns, and a node that isn't there, as after `a:`, is an empty plain scalar. `visit` says how text is written, not what it means: `yes` is the text `yes`, `<<` is a key, an alias is its name, and a key can come twice. It fails where `parse_all` does for text that isn't YAML, after the calls for what's before that.
 
 ## Writing
 

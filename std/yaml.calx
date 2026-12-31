@@ -240,8 +240,11 @@ struct Tok {
     style: u8
     // Where it starts, in bytes, for errors.
     at: usize
-    // A scalar's value, an anchor's or an alias's name, a tag's suffix or a directive's name.
+    // A scalar's value, an anchor's or an alias's name, a tag's suffix or a directive's name. A
+    // scalar that's written as it's meant has none, and is the text from `from` to `to`.
     text: String?
+    from: usize
+    to: usize
     // What only a tag or a directive has. Few tokens are one, and all of them get moved.
     more: Box<TokMore>?
 }
@@ -258,7 +261,7 @@ struct TokMore {
 }
 
 fn tok(kind: u8, at: usize) -> Tok {
-    return Tok { kind: kind, style: PLAIN, at: at, text: none, more: none }
+    return Tok { kind: kind, style: PLAIN, at: at, text: none, from: 0, to: 0, more: none }
 }
 
 // A token that could be a key, if a `:` comes after it on its line.
@@ -1223,7 +1226,8 @@ fn scan_flow_scalar(t: String, s: mut Scan, style: u8) -> Tok ! YamlError {
     }
     if end < n and t.byte_at(end) == quote and (double or ch(t, end + 1) != quote) {
         var whole = tok(T_SCALAR, start)
-        whole.text = some(t[s.pos..end].copy())
+        whole.from = s.pos
+        whole.to = end
         whole.style = style
         let len = end - s.pos
         if all < 0x80 {
@@ -1484,7 +1488,11 @@ fn scan_plain(t: String, s: mut Scan) -> Tok ! YamlError {
         spaces.push_str(breaks)
     }
     var p = tok(T_SCALAR, start)
-    p.text = some(if folded { out } else { t[start..end].copy() })
+    if folded {
+        p.text = some(out)
+    }
+    p.from = start
+    p.to = end
     return p
 }
 
@@ -1549,6 +1557,11 @@ fn take(t: String, p: mut Parser) -> usize ! YamlError {
     p.s.head += 1
     p.s.taken += 1
     return i
+}
+
+// The text of the token taken at `i`.
+fn token_text(t: String, p: mut Parser, i: usize) -> String {
+    return p.s.toks[i].text.take() ?? t[p.s.toks[i].from..p.s.toks[i].to].copy()
 }
 
 fn token_name(kind: u8) -> String {
@@ -1784,7 +1797,7 @@ fn node(t: String, p: mut Parser, block: bool, indentless: bool) -> Got ! YamlEr
     }
     if kind == T_SCALAR {
         let i = try take(t, mut p)
-        let text = p.s.toks[i].text.take() ?? String()
+        let text = token_text(t, mut p, i)
         return try scalar(t, text, p.s.toks[i].style == PLAIN, none, start)
     }
     var anchor = String()
@@ -1828,7 +1841,7 @@ fn node(t: String, p: mut Parser, block: bool, indentless: bool) -> Got ! YamlEr
         got = try tagged_seq(t, tag, tag_at, xs)
     } else if kind == T_SCALAR {
         let i = try take(t, mut p)
-        let text = p.s.toks[i].text.take() ?? String()
+        let text = token_text(t, mut p, i)
         let plain = p.s.toks[i].style == PLAIN
         got = try scalar(t, text, plain or tag != none, tag, if tag == none { start } else { tag_at })
     } else if kind == T_FLOW_SEQ {
@@ -2191,6 +2204,276 @@ fn flow_map(t: String, p: mut Parser) -> LinkedMap<Yaml, Yaml> ! YamlError {
         }
         _ = try take(t, mut p)
         return try finish_map(t, b)
+    }
+}
+
+// --- the walk ---------------------------------------------------------------------------------
+
+/// What `visit` finds in YAML text, in order: a document's start, its one node, and its end. A
+/// mapping has its keys and values by turns, each a node, between its start and end, and a list its
+/// items. The text is as it's written, once its quotes, escapes and folded lines are read: `yes`
+/// is the text `yes`, `<<` is a key like others, and an alias is its name. Each `String` is
+/// borrowed for the call, so `copy()` it to keep it.
+pub interface Events {
+    fn start_document(mut self)
+    fn end_document(mut self)
+    fn start_map(mut self)
+    fn end_map(mut self)
+    fn start_list(mut self)
+    fn end_list(mut self)
+
+    /// A scalar, and whether it's plain, not quoted or a block, so `parse` would look at whether
+    /// it's a number or the like. A node that isn't there, as in `a:`, is an empty plain one.
+    fn scalar(mut self, text: String, plain: bool)
+
+    fn alias(mut self, name: String)
+
+    /// The anchor and the whole tag of the node that comes next, called only when it has one.
+    fn note(mut self, anchor: own String?, tag: own String?)
+}
+
+/// Calls `events` for what's in `text`, all its documents, without making a tree of it: the way to
+/// go through a large file, or to read YAML into something of your own. It fails where `parse_all`
+/// does for how the text is written, after the calls for what's before that. What a scalar's text
+/// means isn't looked at, nor whether an alias has an anchor or a key comes twice.
+pub fn visit<E: Events>(text: String, events: mut E) ! YamlError {
+    try check_printable(text)
+    var p = new_parser(text)
+    _ = try take(text, mut p)
+    var implicit = true
+    loop {
+        var kind = try peek(text, mut p)
+        // Only the first can start without `---`, and then it isn't empty.
+        let bare = implicit and kind != T_DIRECTIVE and kind != T_DOC_START and kind != T_STREAM_END
+        if bare {
+            default_handles(mut p)
+        } else {
+            while kind == T_DOC_END {
+                _ = try take(text, mut p)
+                kind = try peek(text, mut p)
+            }
+            if kind == T_STREAM_END {
+                return
+            }
+            try directives(text, mut p)
+            kind = try peek(text, mut p)
+            if kind != T_DOC_START {
+                fail error_here(text, p, "{token_name(kind)} where `---` should start a document")
+            }
+            _ = try take(text, mut p)
+        }
+        implicit = false
+        events.start_document()
+        kind = try peek(text, mut p)
+        if not bare and (kind == T_DIRECTIVE or kind == T_DOC_START or kind == T_DOC_END or kind == T_STREAM_END) {
+            events.scalar("", true)
+        } else {
+            try walk(text, mut p, mut events, true, false)
+        }
+        try document_end(text, mut p)
+        events.end_document()
+    }
+}
+
+// A node, as `node` reads it.
+fn walk<E: Events>(t: String, p: mut Parser, events: mut E, block: bool, indentless: bool) ! YamlError {
+    var kind = try peek(t, mut p)
+    var start = p.s.toks[p.s.head].at
+    if kind == T_ALIAS {
+        let i = try take(t, mut p)
+        events.alias(token_text(t, mut p, i))
+        return
+    }
+    if p.depth >= MAX_DEPTH {
+        fail error_at(t, start, "collections nested more than {MAX_DEPTH} deep")
+    }
+    if kind == T_SCALAR {
+        let i = try take(t, mut p)
+        let plain = p.s.toks[i].style == PLAIN
+        if let whole = p.s.toks[i].text {
+            events.scalar(whole, plain)
+        } else {
+            events.scalar(t[p.s.toks[i].from..p.s.toks[i].to], plain)
+        }
+        return
+    }
+    var noted = false
+    if kind == T_ANCHOR or kind == T_TAG {
+        var anchor: String? = none
+        var tag: String? = none
+        for _ in 0..2 {
+            kind = try peek(t, mut p)
+            if kind == T_ANCHOR and anchor == none {
+                let i = try take(t, mut p)
+                anchor = some(token_text(t, mut p, i))
+            } else if kind == T_TAG and tag == none {
+                tag = some(try tag_name(t, mut p))
+            }
+        }
+        events.note(anchor, tag)
+        noted = true
+        kind = try peek(t, mut p)
+        start = p.s.toks[p.s.head].at
+    }
+    p.depth += 1
+    if indentless and kind == T_BLOCK_ENTRY {
+        events.start_list()
+        while try peek(t, mut p) == T_BLOCK_ENTRY {
+            _ = try take(t, mut p)
+            let next = try peek(t, mut p)
+            if next != T_BLOCK_ENTRY and next != T_KEY and next != T_VALUE and next != T_BLOCK_END {
+                try walk(t, mut p, mut events, true, false)
+            } else {
+                events.scalar("", true)
+            }
+        }
+        events.end_list()
+    } else if kind == T_SCALAR {
+        p.depth -= 1
+        try walk(t, mut p, mut events, block, indentless)
+        return
+    } else if kind == T_FLOW_SEQ {
+        try walk_flow_list(t, mut p, mut events)
+    } else if kind == T_FLOW_MAP {
+        try walk_flow_map(t, mut p, mut events)
+    } else if block and kind == T_BLOCK_SEQ {
+        _ = try take(t, mut p)
+        events.start_list()
+        loop {
+            let k = try peek(t, mut p)
+            if k != T_BLOCK_ENTRY {
+                if k != T_BLOCK_END {
+                    fail error_here(t, p, "{token_name(k)} in a list, where `-` should start an item at the list's indent; the list starts at line {error_at(t, start, "").line}")
+                }
+                _ = try take(t, mut p)
+                break
+            }
+            _ = try take(t, mut p)
+            let next = try peek(t, mut p)
+            if next != T_BLOCK_ENTRY and next != T_BLOCK_END {
+                try walk(t, mut p, mut events, true, false)
+            } else {
+                events.scalar("", true)
+            }
+        }
+        events.end_list()
+    } else if block and kind == T_BLOCK_MAP {
+        _ = try take(t, mut p)
+        events.start_map()
+        loop {
+            let k = try peek(t, mut p)
+            if k != T_KEY {
+                if k != T_BLOCK_END {
+                    fail error_here(t, p, "{token_name(k)} in a mapping, where a key should be at the mapping's indent; the mapping starts at line {error_at(t, start, "").line}")
+                }
+                _ = try take(t, mut p)
+                break
+            }
+            _ = try take(t, mut p)
+            let next = try peek(t, mut p)
+            if next != T_KEY and next != T_VALUE and next != T_BLOCK_END {
+                try walk(t, mut p, mut events, true, true)
+            } else {
+                events.scalar("", true)
+            }
+            var there = false
+            if try peek(t, mut p) == T_VALUE {
+                _ = try take(t, mut p)
+                let after = try peek(t, mut p)
+                there = after != T_KEY and after != T_VALUE and after != T_BLOCK_END
+            }
+            if there {
+                try walk(t, mut p, mut events, true, true)
+            } else {
+                events.scalar("", true)
+            }
+        }
+        events.end_map()
+    } else if noted {
+        events.scalar("", true)
+    } else {
+        fail error_here(t, p, "{token_name(kind)} where a value should be")
+    }
+    p.depth -= 1
+}
+
+// A key and its value in a flow collection that `end` ends, from the KEY token on.
+fn walk_flow_pair<E: Events>(t: String, p: mut Parser, events: mut E, end: u8) ! YamlError {
+    _ = try take(t, mut p)
+    let next = try peek(t, mut p)
+    if next != T_VALUE and next != T_FLOW_ENTRY and next != end {
+        try walk(t, mut p, mut events, false, false)
+    } else {
+        events.scalar("", true)
+    }
+    var there = false
+    if try peek(t, mut p) == T_VALUE {
+        _ = try take(t, mut p)
+        let after = try peek(t, mut p)
+        there = after != T_FLOW_ENTRY and after != end
+    }
+    if there {
+        try walk(t, mut p, mut events, false, false)
+    } else {
+        events.scalar("", true)
+    }
+}
+
+fn walk_flow_list<E: Events>(t: String, p: mut Parser, events: mut E) ! YamlError {
+    let start = p.s.toks[try take(t, mut p)].at
+    events.start_list()
+    var first = true
+    loop {
+        var k = try peek(t, mut p)
+        if k != T_FLOW_SEQ_END and not first {
+            if k != T_FLOW_ENTRY {
+                fail error_here(t, p, "{token_name(k)} in a `[` list, where `,` or `]` should be; the list starts at line {error_at(t, start, "").line}")
+            }
+            _ = try take(t, mut p)
+            k = try peek(t, mut p)
+        }
+        first = false
+        if k == T_FLOW_SEQ_END {
+            _ = try take(t, mut p)
+            events.end_list()
+            return
+        }
+        if k == T_KEY {
+            // `[a: 1]`, a mapping of one pair.
+            events.start_map()
+            try walk_flow_pair(t, mut p, mut events, T_FLOW_SEQ_END)
+            events.end_map()
+        } else {
+            try walk(t, mut p, mut events, false, false)
+        }
+    }
+}
+
+fn walk_flow_map<E: Events>(t: String, p: mut Parser, events: mut E) ! YamlError {
+    let start = p.s.toks[try take(t, mut p)].at
+    events.start_map()
+    var first = true
+    loop {
+        var k = try peek(t, mut p)
+        if k != T_FLOW_MAP_END and not first {
+            if k != T_FLOW_ENTRY {
+                fail error_here(t, p, "{token_name(k)} in a `\{` mapping, where `,` or `\}` should be; the mapping starts at line {error_at(t, start, "").line}")
+            }
+            _ = try take(t, mut p)
+            k = try peek(t, mut p)
+        }
+        first = false
+        if k == T_FLOW_MAP_END {
+            _ = try take(t, mut p)
+            events.end_map()
+            return
+        }
+        if k == T_KEY {
+            try walk_flow_pair(t, mut p, mut events, T_FLOW_MAP_END)
+        } else {
+            try walk(t, mut p, mut events, false, false)
+            events.scalar("", true)
+        }
     }
 }
 
