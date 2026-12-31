@@ -1,0 +1,689 @@
+/// Commands from one program to another, such as from a window to the recorder it controls: each done
+/// once however often it's sent, and each answered or known to be lost.
+///
+/// `Client` and `Server` only turn messages into decisions. They open no connection and read no clock,
+/// so what carries the messages is the program's choice: `media.link` does over a local socket, and
+/// `media.fake.net` does in memory, with every fault there is. Times are nanoseconds from any start.
+///
+/// The rules they follow:
+///
+/// - **A version comes first.** The first 8 bytes of a message are the same in every version, so a
+///   server refuses a version it doesn't know, and says which it does, without reading on.
+/// - **A request has a number**, which its answer repeats. A client counts its own up, and picks a
+///   random name for itself, so two clients' numbers don't meet.
+/// - **A repeated request isn't done again.** The server keeps its answers for a while and gives the
+///   same one. A repeat that comes while the first is still being done gets no answer of its own; the
+///   one that's coming is for both. One that's so old that its answer was thrown away is refused with
+///   `Forgotten` rather than done twice, and one with a number that was used for something else with
+///   `Changed`. Of a client that others have pushed out, the server still knows its last number, so what
+///   it asks next is done as before. It knows 1024 of those, and forgets one whole when it needs the
+///   room and a minute has gone by since the time of all the client asked for was over. If there's none,
+///   a new client gets `Busy`. So a copy of a request mustn't take longer than that minute to come.
+/// - **A time limit** is the client's. Once it's over, the client says so, and an answer that still
+///   comes is given as `Late`, since the command was done. A request that the server has had for so long
+///   without starting it isn't started.
+/// - **A restarted server** has another session number. Requests and tickets from before it are refused
+///   with `Restarted`, as nothing of what they were about is there. So a client says `hello` first, to
+///   hear the number, and a request can't be done by one server and then again by the next. The number
+///   is only taken from the answer to a request that was made for the server the client knows. So an
+///   answer that comes late, or twice, doesn't lead it back to a server that's gone.
+import picture.{mark, mark_more}
+
+/// The version of the messages this package writes, and the oldest a server still reads.
+pub const VERSION: u16 = 1
+
+/// A message's bytes before what it carries.
+pub const HEAD: usize = 48
+
+const MAGIC: u32 = 0x4C544343
+
+/// Something that only lives as long as the server that gave it, such as a save.
+pub struct Ticket {
+    pub session: u64
+    pub number: u64
+}
+
+/// Why a request wasn't done.
+pub enum Refusal {
+    /// The server knows the versions from the first to the second.
+    Version(u16, u16)
+    /// It's larger than so many bytes.
+    TooLarge(u32)
+    /// It isn't a message.
+    Malformed
+    /// It's for a server that ended, or doesn't say for which. The session of this one.
+    Restarted(u64)
+    /// Its number was used for another request.
+    Changed
+    /// It's so old that nobody knows any more whether it was done.
+    Forgotten
+    /// There are too many at once.
+    Busy
+    /// Its time was over before it was started.
+    Expired
+}
+
+/// What came of a request.
+pub enum Answer {
+    /// It was done, with what it gives.
+    Done(List<u8>)
+    /// It was tried and failed, with what the program says about it.
+    Failed(List<u8>)
+    Refused(Refusal)
+}
+
+fn put(out: mut List<u8>, x: u64, size: i32) {
+    for i in 0..size {
+        out.push(u8.wrap(x >> (i * 8)))
+    }
+}
+
+fn get(data: List<u8>, at: usize, size: i32) -> u64 {
+    var x: u64 = 0
+    for i in 0..size {
+        x |= u64(data[at + usize.wrap(i)]) << (i * 8)
+    }
+    return x
+}
+
+/// A message as it's sent.
+///
+/// ```text
+/// 0   4  the mark "CCTL"
+/// 4   2  version
+/// 6   2  0 for a request, 1 for done, 2 for failed, and from 16 on what a refusal says
+/// 8   8  the client's name
+/// 16  8  the request's number
+/// 24  8  the server's session, 0 from a client that doesn't know it yet
+/// 32  4  a request's kind, or a number that goes with a refusal
+/// 36  4  how many milliseconds a request may wait to be started
+/// 40  4  how many bytes follow
+/// 44  4  the `mark` of all the rest
+/// ```
+struct Message {
+    version: u16 = VERSION
+    what: u16
+    client: u64
+    number: u64
+    session: u64
+    kind: u32 = 0
+    wait: u32 = 0
+    body: List<u8> = []
+}
+
+fn sum(head: List<u8>, body: List<u8>) -> u32 {
+    return mark_more(mark(head), body)
+}
+
+impl Message {
+    fn bytes(self) -> List<u8> {
+        var out = List<u8>()
+        out.reserve(HEAD + self.body.len())
+        put(mut out, u64(MAGIC), 4)
+        put(mut out, u64(self.version), 2)
+        put(mut out, u64(self.what), 2)
+        put(mut out, self.client, 8)
+        put(mut out, self.number, 8)
+        put(mut out, self.session, 8)
+        put(mut out, u64(self.kind), 4)
+        put(mut out, u64(self.wait), 4)
+        put(mut out, u64(self.body.len()), 4)
+        let checked = sum(out, self.body)
+        put(mut out, u64(checked), 4)
+        out.extend(self.body)
+        return out
+    }
+}
+
+/// Reads a message of this version. `none` when it isn't one, or its bytes aren't those that were sent.
+fn read(data: List<u8>) -> Message? {
+    if data.len() < HEAD or get(data, 0, 4) != u64(MAGIC) or get(data, 40, 4) != u64(data.len() - HEAD) {
+        return none
+    }
+    if get(data, 44, 4) != u64(sum(data[..44], data[HEAD..])) {
+        return none
+    }
+    return some(Message {
+        version: u16.wrap(get(data, 4, 2)), what: u16.wrap(get(data, 6, 2)), client: get(data, 8, 8), number: get(data, 16, 8),
+        session: get(data, 24, 8), kind: u32.wrap(get(data, 32, 4)), wait: u32.wrap(get(data, 36, 4)), body: data[HEAD..],
+    })
+}
+
+/// How large the message is that starts with these bytes: `none` while it's too early to say, and 0
+/// when no message starts so.
+pub fn size_of(start: List<u8>) -> usize? {
+    if start.len() >= 4 and get(start, 0, 4) != u64(MAGIC) {
+        return some(0)
+    }
+    if start.len() < HEAD {
+        return none
+    }
+    // The most there can be, where that and the head don't fit a `usize`.
+    return some(usize.wrap(get(start, 40, 4)).saturating_add(HEAD))
+}
+
+/// The kind of a request that only asks which session it is. The server answers it itself.
+pub const HELLO: u32 = 0
+
+/// The client a whole message is from, or `none` when it isn't a message.
+pub fn sender(message: List<u8>) -> u64? {
+    let m = read(message) else return none
+    return if m.what == REQUEST and m.client != 0 { some(m.client) } else { none }
+}
+
+const REQUEST: u16 = 0
+const DONE: u16 = 1
+const FAILED: u16 = 2
+
+/// The answer to a request, as a message.
+fn answering(m: Message, session: u64, a: Answer) -> Message {
+    var r = Message { what: DONE, client: m.client, number: m.number, session: session }
+    match a {
+        Done(body) => r.body = body.copy(),
+        Failed(body) => {
+            r.what = FAILED
+            r.body = body.copy()
+        }
+        Refused(why) => match why {
+            Version(low, high) => {
+                r.what = 16
+                r.kind = u32(high) << 16 | u32(low)
+            }
+            TooLarge(most) => {
+                r.what = 17
+                r.kind = most
+            }
+            Malformed => r.what = 18,
+            Restarted(_) => r.what = 19,
+            Changed => r.what = 20,
+            Forgotten => r.what = 21,
+            Busy => r.what = 22,
+            Expired => r.what = 23,
+        },
+    }
+    return r
+}
+
+fn answer_of(m: Message) -> Answer? {
+    return some(match m.what {
+        1 => Answer.Done(m.body.copy()),
+        2 => Answer.Failed(m.body.copy()),
+        16 => Answer.Refused(Refusal.Version(u16.wrap(m.kind), u16.wrap(m.kind >> 16))),
+        17 => Answer.Refused(Refusal.TooLarge(m.kind)),
+        18 => Answer.Refused(Refusal.Malformed),
+        19 => Answer.Refused(Refusal.Restarted(m.session)),
+        20 => Answer.Refused(Refusal.Changed),
+        21 => Answer.Refused(Refusal.Forgotten),
+        22 => Answer.Refused(Refusal.Busy),
+        23 => Answer.Refused(Refusal.Expired),
+        _ => return none,
+    })
+}
+
+/// How much a server takes on.
+pub struct Limits {
+    /// The most bytes a request, or an answer, carries. A larger answer is sent as `Failed` with nothing
+    /// in it, as the client wouldn't read it.
+    pub size: usize = 1 << 16
+    /// The most requests that are being done or wait at once.
+    pub running: usize = 32
+    /// How many answers it keeps for each client, and for how many clients. The client that was heard
+    /// from longest ago goes first, unless something of its is still being done. It can still ask for
+    /// something new, but its last answers are gone.
+    pub answers: usize = 64
+    pub clients: usize = 16
+}
+
+/// A request to be done, once.
+pub struct Command {
+    pub client: u64
+    pub number: u64
+    pub kind: u32
+    pub body: List<u8>
+    /// When it's too late to start.
+    pub until: u64
+}
+
+/// What to do with a message that came.
+pub enum Next {
+    /// Do this, and then call `Server.finish`.
+    Do(Command)
+    /// Send this back on the connection it came from.
+    Send(List<u8>)
+    /// Nothing: it's a repeat of one that's being done.
+    Wait
+}
+
+struct Kept {
+    number: u64
+    /// What was asked for, to tell a repeat from another request under its number.
+    asked: u32
+    /// The whole answer, or `none` while it's being done.
+    answer: List<u8>?
+}
+
+struct Known {
+    client: u64
+    /// When it was heard from, as a count of messages.
+    heard: u64
+    kept: List<Kept> = []
+    /// Requests up to this one are forgotten.
+    forgotten: u64 = 0
+    /// When the time of all it asked for is over.
+    until: u64 = 0
+}
+
+/// A client that was let go: requests up to its `last` may have been done.
+struct Gone {
+    client: u64
+    last: u64
+    until: u64
+}
+
+/// How many clients that were let go a server knows.
+const GONE: usize = 1024
+/// How long after its time a copy of a request may still come, in nanoseconds.
+const STRAY: u64 = 60000000000
+
+pub struct ServerCounts {
+    pub done: u64 = 0
+    pub repeated: u64 = 0
+    pub refused: u64 = 0
+}
+
+/// The side that does what it's told.
+pub struct Server {
+    current: u64
+    limits: Limits
+    known: List<Known> = []
+    running: usize = 0
+    heard: u64 = 0
+    /// Clients that were let go, the first of them first.
+    gone: List<Gone> = []
+    tally: ServerCounts = ServerCounts {}
+}
+
+impl Server {
+    /// `session` is a new random number each time the program starts, and not 0.
+    pub fn new(session: u64, limits: Limits) -> Server {
+        assert(session != 0 and limits.running > 0 and limits.answers > 0 and limits.clients > 0 and limits.size <= 1 << 28)
+        return Server { current: session, limits: limits }
+    }
+
+    pub fn session(self) -> u64 {
+        return self.current
+    }
+
+    /// The largest message it reads. What's larger is refused with `too_large` before it has come.
+    pub fn largest(self) -> usize {
+        return HEAD + self.limits.size
+    }
+
+    pub fn counts(self) -> ServerCounts {
+        return self.tally
+    }
+
+    /// A ticket for something of this session.
+    pub fn ticket(self, number: u64) -> Ticket {
+        return Ticket { session: self.current, number: number }
+    }
+
+    /// Whether a ticket is of this session.
+    pub fn owns(self, t: Ticket) -> bool {
+        return t.session == self.current
+    }
+
+    fn refuse(mut self, m: Message, why: Refusal) -> Next {
+        self.tally.refused += 1
+        return Next.Send(answering(m, self.current, Answer.Refused(why)).bytes())
+    }
+
+    /// The answer to a message that starts with `start` and is too large to be read. The connection is
+    /// closed after it, as nothing says where the next message starts.
+    pub fn too_large(mut self, start: List<u8>) -> List<u8> {
+        self.tally.refused += 1
+        let known = start.len() >= HEAD and get(start, 0, 4) == u64(MAGIC)
+        let m = Message { what: REQUEST, client: if known { get(start, 8, 8) } else { 0 }, number: if known { get(start, 16, 8) } else { 0 }, session: 0 }
+        return answering(m, self.current, Answer.Refused(Refusal.TooLarge(u32.wrap(self.limits.size)))).bytes()
+    }
+
+    /// Takes a whole message that came at `now`.
+    pub fn receive(mut self, data: List<u8>, now: u64) -> Next {
+        if data.len() >= 24 and get(data, 0, 4) == u64(MAGIC) and get(data, 4, 2) != u64(VERSION) {
+            let m = Message { what: REQUEST, client: get(data, 8, 8), number: get(data, 16, 8), session: 0 }
+            return self.refuse(m, Refusal.Version(VERSION, VERSION))
+        }
+        let m = read(data) else return self.refuse(Message { what: REQUEST, client: 0, number: 0, session: 0 }, Refusal.Malformed)
+        if m.what != REQUEST or m.client == 0 or m.number == 0 {
+            return self.refuse(m, Refusal.Malformed)
+        }
+        let (most, current) = (self.limits.size, self.current)
+        if m.body.len() > most {
+            return self.refuse(m, Refusal.TooLarge(u32.wrap(most)))
+        }
+        self.heard += 1
+        if let i = self.known.position(|k| k.client == m.client) {
+            self.known[i].heard = self.heard
+        }
+        if m.kind == HELLO {
+            var body = List<u8>()
+            put(mut body, u64(most), 4)
+            return Next.Send(answering(m, current, Answer.Done(body)).bytes())
+        }
+        if m.session != current {
+            return self.refuse(m, Refusal.Restarted(current))
+        }
+        let asked = sum(data[32..36], m.body)
+        let i = match self.find(m.client, m.number, now) {
+            ok(i) => i,
+            err(why) => return self.refuse(m, why),
+        }
+        if let j = self.known[i].kept.position(|k| k.number == m.number) {
+            if self.known[i].kept[j].asked != asked {
+                return self.refuse(m, Refusal.Changed)
+            }
+            self.tally.repeated += 1
+            let had = self.known[i].kept[j].answer else return Next.Wait
+            return Next.Send(had.copy())
+        }
+        if m.number <= self.known[i].forgotten {
+            return self.refuse(m, Refusal.Forgotten)
+        }
+        if self.running >= self.limits.running {
+            return self.refuse(m, Refusal.Busy)
+        }
+        if not self.make_room(i) {
+            return self.refuse(m, Refusal.Busy)
+        }
+        self.known[i].kept.push(Kept { number: m.number, asked: asked, answer: none })
+        self.running += 1
+        let until = now.saturating_add(u64(m.wait) * 1000000)
+        self.known[i].until = self.known[i].until.max(until)
+        return Next.Do(Command { client: m.client, number: m.number, kind: m.kind, body: m.body, until: until })
+    }
+
+    /// Where a client is kept, which is made room for if it's new or was let go.
+    fn find(mut self, client: u64, number: u64, now: u64) -> usize ! Refusal {
+        if let i = self.known.position(|k| k.client == client) {
+            return i
+        }
+        var forgotten: u64 = 0
+        // It can still repeat what it asked for before, so that time counts on.
+        var until: u64 = 0
+        let back = self.gone.position(|g| g.client == client)
+        if let g = back {
+            // What it asked for before may have been done. What it never asked for can't have been.
+            forgotten = self.gone[g].last
+            until = self.gone[g].until
+            if number <= forgotten {
+                fail Refusal.Forgotten
+            }
+        }
+        if self.known.len() >= self.limits.clients {
+            if back == none and self.gone.len() >= GONE {
+                // Only one whose requests nobody sends again can be forgotten, or they'd be done twice.
+                let over = self.gone.position(|g| now > g.until.saturating_add(STRAY)) else fail Refusal.Busy
+                _ = self.gone.remove(over)
+            }
+            var oldest: usize? = none
+            for i in 0..self.known.len() {
+                let is_idle = not self.known[i].kept.any(|k| k.answer == none)
+                if is_idle and (oldest == none or self.known[i].heard < self.known[oldest!].heard) {
+                    oldest = some(i)
+                }
+            }
+            let o = oldest else fail Refusal.Busy
+            let let_go = self.known.remove(o)
+            var last = let_go.forgotten
+            for k in let_go.kept {
+                last = last.max(k.number)
+            }
+            self.gone.push(Gone { client: let_go.client, last: last, until: let_go.until })
+        }
+        if let g = self.gone.position(|g| g.client == client) {
+            _ = self.gone.remove(g)
+        }
+        self.known.push(Known { client: client, heard: self.heard, forgotten: forgotten, until: until })
+        return self.known.len() - 1
+    }
+
+    /// Throws away a client's oldest answers until there's room for one more.
+    fn make_room(mut self, i: usize) -> bool {
+        while self.known[i].kept.len() >= self.limits.answers {
+            var oldest: usize? = none
+            for j in 0..self.known[i].kept.len() {
+                let k = self.known[i].kept[j].number
+                if self.known[i].kept[j].answer != none and (oldest == none or k < self.known[i].kept[oldest!].number) {
+                    oldest = some(j)
+                }
+            }
+            let o = oldest else return false
+            let number = self.known[i].kept.remove(o).number
+            self.known[i].forgotten = self.known[i].forgotten.max(number)
+        }
+        return true
+    }
+
+    /// Whether a command may still be started at `now`. If not, this is its answer, and it's done with.
+    pub fn expired(mut self, c: Command, now: u64) -> List<u8>? {
+        if now < c.until {
+            return none
+        }
+        return self.finish(c, Answer.Refused(Refusal.Expired))
+    }
+
+    /// Ends a command, and gives the message to send to its client, on whichever connection that has
+    /// now. `none` when it had ended already.
+    pub fn finish(mut self, c: Command, a: Answer) -> List<u8>? {
+        for i in 0..self.known.len() {
+            if self.known[i].client != c.client {
+                continue
+            }
+            for j in 0..self.known[i].kept.len() {
+                if self.known[i].kept[j].number == c.number and self.known[i].kept[j].answer == none {
+                    let m = Message { what: REQUEST, client: c.client, number: c.number, session: 0 }
+                    var said = answering(m, self.current, a)
+                    if said.body.len() > self.limits.size {
+                        said = answering(m, self.current, Answer.Failed([]))
+                    }
+                    let bytes = said.bytes()
+                    self.known[i].kept[j].answer = some(bytes.copy())
+                    self.running -= 1
+                    self.tally.done += 1
+                    return some(bytes)
+                }
+            }
+        }
+        return none
+    }
+}
+
+/// What a client learns from a message, or from the time.
+pub enum Event {
+    /// The answer to a request.
+    Answered(u64, Answer)
+    /// The answer to a request whose time was over. It was done, or refused, all the same.
+    Late(u64, Answer)
+    /// A request's time is over. Whether it's done isn't known.
+    TimedOut(u64)
+    /// The server isn't the one from before. Its tickets are worth nothing now.
+    NewSession(u64)
+}
+
+struct Asked {
+    number: u64
+    /// The server it was made for.
+    session: u64
+    message: List<u8>
+    until: u64
+    timed_out: bool = false
+}
+
+/// The side that tells it what to do.
+pub struct Client {
+    name: u64
+    size: usize
+    last: u64 = 0
+    asked: List<Asked> = []
+    heard_from: u64 = 0
+}
+
+/// How many requests a client remembers after their time was over, to know a late answer.
+const REMEMBERED: usize = 64
+
+impl Client {
+    /// `name` is a random number, not 0, and another one each time the program starts. `size` is the
+    /// most bytes a request may carry, the server's limit.
+    pub fn new(name: u64, size: usize) -> Client {
+        assert(name != 0)
+        return Client { name: name, size: size }
+    }
+
+    /// The session of the server it last heard from, or 0.
+    pub fn session(self) -> u64 {
+        return self.heard_from
+    }
+
+    /// How many requests have no answer yet, those whose time is over included.
+    pub fn waiting(self) -> usize {
+        return self.asked.len()
+    }
+
+    /// Asks for the server's session, which every other request needs. The answer is `Done`, with the
+    /// most bytes a request may carry as 4 bytes.
+    pub fn hello(mut self, now: u64, wait: u64) -> (u64, List<u8>) {
+        return self.request(HELLO, [], now, wait) ?? panic("nothing is never too large")
+    }
+
+    /// Makes a request that has `wait` nanoseconds from `now`, and gives its number and the message to
+    /// send. `none` when `body` is larger than the server takes.
+    pub fn request(mut self, kind: u32, body: List<u8>, now: u64, wait: u64) -> (u64, List<u8>)? {
+        if body.len() > self.size {
+            return none
+        }
+        self.last += 1
+        let m = Message {
+            what: REQUEST, client: self.name, number: self.last, session: self.heard_from, kind: kind,
+            wait: u32.wrap((wait.saturating_add(999999) / 1000000).min(u64(u32.MAX))), body: body.copy(),
+        }
+        let bytes = m.bytes()
+        while self.asked.len() >= REMEMBERED {
+            let old = self.asked.position(|a| a.timed_out) else break
+            _ = self.asked.remove(old)
+        }
+        self.asked.push(Asked { number: self.last, session: self.heard_from, message: bytes.copy(), until: now.saturating_add(wait) })
+        return some((self.last, bytes))
+    }
+
+    /// The messages to send again on a new connection, or because an answer may be lost: those of all
+    /// requests whose time isn't over. None of them is done twice for it.
+    pub fn again(self) -> List<List<u8>> {
+        var out = List<List<u8>>()
+        for a in self.asked {
+            if not a.timed_out {
+                out.push(a.message.copy())
+            }
+        }
+        return out
+    }
+
+    /// Takes a message from the server. What isn't one, or isn't for this client, gives nothing.
+    pub fn receive(mut self, data: List<u8>) -> List<Event> {
+        var events = List<Event>()
+        let m = read(data) else return events
+        if m.client != self.name and m.client != 0 {
+            return events
+        }
+        let answer = answer_of(m) else return events
+        let i = self.asked.position(|a| a.number == m.number) else return events
+        let a = self.asked.remove(i)
+        // Only what was asked of the server it knows is sure to be answered by that one or by one after it.
+        if m.session != self.heard_from and a.session == self.heard_from {
+            if self.heard_from != 0 {
+                events.push(Event.NewSession(m.session))
+            }
+            self.heard_from = m.session
+        }
+        events.push(if a.timed_out { Event.Late(a.number, answer) } else { Event.Answered(a.number, answer) })
+        return events
+    }
+
+    /// The requests whose time is over at `now`, each told once.
+    pub fn expired(mut self, now: u64) -> List<Event> {
+        var events = List<Event>()
+        for a in mut self.asked {
+            if not a.timed_out and now >= a.until {
+                a.timed_out = true
+                events.push(Event.TimedOut(a.number))
+            }
+        }
+        return events
+    }
+}
+
+/// Finds the messages in the bytes of a connection, which come in pieces of any size.
+pub struct Pieces {
+    most: usize
+    held: List<u8> = []
+    /// How many of them have been given out.
+    from: usize = 0
+    broken: bool = false
+}
+
+/// What the bytes so far have.
+pub enum Piece {
+    /// A whole message.
+    Whole(List<u8>)
+    /// Not all of one yet.
+    More
+    /// One that's larger than may be, with its first bytes, or no message at all. Nothing after it can
+    /// be read.
+    Bad(List<u8>)
+}
+
+impl Pieces {
+    /// `most` is the largest message that's read.
+    pub fn new(most: usize) -> Pieces {
+        return Pieces { most: most }
+    }
+
+    pub fn largest(self) -> usize {
+        return self.most
+    }
+
+    pub fn add(mut self, bytes: List<u8>) {
+        if not self.broken {
+            self.held.extend(bytes)
+        }
+    }
+
+    pub fn next(mut self) -> Piece {
+        if self.broken {
+            return Piece.More
+        }
+        let left = self.held.len() - self.from
+        let start = self.held[self.from..self.from + HEAD.min(left)]
+        let size = size_of(start) else return self.more()
+        if size == 0 or size > self.most {
+            self.broken = true
+            self.held.clear()
+            self.from = 0
+            return Piece.Bad(start)
+        }
+        if left < size {
+            return self.more()
+        }
+        let message = self.held[self.from..self.from + size]
+        self.from += size
+        return Piece.Whole(message)
+    }
+
+    /// Lets go of what was given out, once for all the messages that came together.
+    fn more(mut self) -> Piece {
+        if self.from > 0 {
+            self.held = self.held[self.from..]
+            self.from = 0
+        }
+        return Piece.More
+    }
+}

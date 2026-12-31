@@ -1,7 +1,7 @@
 // std.net: local sockets (CLX-480). A listener and a client on one `Net` echo bytes; a second
 // listener on the same name, a name nothing listens on, and a name that can't be one fail as they
 // should; and on Windows a program confined under a name the listener doesn't allow can't connect,
-// while one it allows can.
+// while one it allows can, and can't tell there whether the listener is the same user's.
 import std.env.{args, os}
 import std.fs.{remove_dir_all, temp_dir}
 import std.net.{Event, Net, NetError}
@@ -44,10 +44,16 @@ fn echo(net: Net, name: String) -> String {
 
 fn child(name: String) {
     let net = Net.new()!
-    println(match net.connect_local(name) {
-        ok(_) => "connected",
-        err(_) => "kept out",
-    })
+    let ok(c) = net.connect_local(name) else {
+        println("kept out")
+        return
+    }
+    var events = List<Event>()
+    net.poll(5000, mut events)
+    match net.local_peer(c) {
+        ok(p) => println("connected {p.is_same_user}"),
+        err(e) => println("connected, but {e}"),
+    }
 }
 
 fn main() {
@@ -75,7 +81,7 @@ fn main() {
         err(e) => "bad name: {e == NetError.BadAddress}",               // out: bad name: true
     })
     if not confine_supported() {
-        println("allowed: connected")
+        println("allowed: true")
         println("not allowed: true")
         return
     }
@@ -89,9 +95,9 @@ fn main() {
         let kid = Command.new(current_exe()).arg(name.copy()).confine(c).output()!
         said.push(kid.text().trim())
     }
-    println("allowed: {said[0]}")                                       // out: allowed: connected
-    let kept = if os() == "windows" { said[1] == "kept out" } else { said[1] == "connected" }
-    println("not allowed: {kept}")                                      // out: not allowed: true
+    let (let_in, kept_out) = if os() == "windows" { ("connected false", "kept out") } else { ("connected true", "connected true") }
+    println("allowed: {if said[0] == let_in { String("true") } else { said[0].copy() }}")        // out: allowed: true
+    println("not allowed: {if said[1] == kept_out { String("true") } else { said[1].copy() }}")    // out: not allowed: true
     Confine.remove("calx-allowed-{id}")!
     Confine.remove("calx-other-{id}")!
     remove_dir_all(home)!

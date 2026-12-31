@@ -1,0 +1,38 @@
+// What an atomic operation on a pointer gives depends on other threads, so every one of them is an
+// effect, and none can be `@deterministic`. The list is written out: an operation that `calx effects`
+// says nothing of would be missing in what's printed.
+import std.env.{variable}
+import std.fs.{remove_dir_all, temp_dir, write_text}
+import std.process.{Command}
+
+fn main() {
+    let calls = [
+        "load_relaxed()", "load_acquire()", "load_seq_cst()", "store_relaxed(1)", "store_release(1)", "store_seq_cst(1)",
+        "cas_acq_rel(1, 2)", "cas_seen_acq_rel(1, 2)", "exchange_acq_rel(1)", "fetch_add_relaxed(1)", "fetch_add_acq_rel(1)",
+        "fetch_sub_relaxed(1)", "fetch_sub_acq_rel(1)", "fetch_or_acq_rel(1)", "fetch_and_acq_rel(1)",
+    ]
+    var program = String()
+    var use_all = String()
+    for (i, call) in calls.enumerate() {
+        let has_result = not call.starts_with("store")
+        program.push_str("unsafe fn f{i}(p: *u32) \{ unsafe \{ {if has_result { "_ = " } else { "" }}p.atomic_{call} \} \}\n")
+        use_all.push_str("        f{i}(p)\n")
+    }
+    program.push_str("fn main() \{\n    var xs: List<u32> = [0]\n    unsafe \{\n        let p = xs.as_mut_ptr()\n{use_all}    \}\n\}\n")
+    let dir = temp_dir()!
+    let path = "{dir}/a.calx"
+    write_text(path, program)!
+    let calx = variable("CALX") ?? String("calx")
+    let said = Command.new(calx).args(["effects", path]).output()!
+    print(said.error_text())
+    var known: usize = 0
+    for line in said.text().lines() {
+        if line.starts_with("f") and line.contains("threads: uses memory that threads share") {
+            known += 1
+        } else if line.starts_with("f") {
+            println(line)
+        }
+    }
+    remove_dir_all(dir)!
+    println("{known} of {calls.len()}")    // out: 15 of 15
+}

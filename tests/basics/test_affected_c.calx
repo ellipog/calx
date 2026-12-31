@@ -1,0 +1,315 @@
+// What `calx test --affected` makes of C: a changed C file, header, `[c]` setting, package or library each
+// run the tests that call C, also where a declaration says it's `@deterministic`, and leave the others
+// out. A library Calx can't look into runs them always. What the C compiler and the linker say is said with
+// nothing to run too, and so is a mistake in Calx that no test uses.
+// mode: once
+import std.env.{os, variable}
+import std.fs.{copy, make_dir_all, metadata, read_text, remove_dir_all, set_modified, temp_dir, write_text}
+import std.time.{Timestamp}
+import std.process.{Command}
+
+const TESTS: str = #"
+import dep.{plus, word}
+
+@deterministic
+extern "C" {
+    fn extra(x: i32) -> i32
+}
+
+@test
+fn calls_c() { assert(unsafe { extra(1) } == 2) }
+@test
+fn calls_package() { assert(plus(1) == 2) }
+@test
+fn uses_package() { assert(word() == "one") }
+@test
+fn alone() { assert(1 + 1 == 2) }
+"#
+
+const DEP: str = #"
+@deterministic
+extern "C" fn dep_plus(x: i32) -> i32
+pub fn plus(x: i32) -> i32 { return unsafe { dep_plus(x) } }
+pub fn word() -> str { return "one" }
+"#
+
+const LINKED: str = #"
+@link("extra")
+@deterministic
+extern "C" fn extra(x: i32) -> i32
+
+@test
+fn calls_c() { assert(unsafe { extra(1) } == 2) }
+@test
+fn alone() { assert(1 + 1 == 2) }
+"#
+
+struct Project {
+    dir: String
+}
+
+impl Project {
+    fn write(self, name: String, text: String) {
+        write_text("{self.dir}/{name}", text)!
+    }
+
+    // `from` to `to` in a file, which gives what it was before.
+    fn edit(self, name: String, from: String, to: String) -> String {
+        let was = read_text("{self.dir}/{name}")!!
+        assert(was.contains(from), "{name} has no `{from}`")
+        write_text("{self.dir}/{name}", was.replace(from, to))!
+        return was
+    }
+
+    // What `calx test --affected` in a folder says ran and why, its first error, and its status.
+    fn test(self, what: String, folder: String, more: List<String>) {
+        var args: List<String> = ["test", "t.calx", "--affected", "--explain"]
+        for m in more {
+            args.push(m.copy())
+        }
+        var cmd = Command.new(variable("CALX") ?? String("calx")).dir("{self.dir}/{folder}").env("CALX_CACHE", "{self.dir}/cache").args(args)
+        if folder == "linked" and more.is_empty() {
+            // Search the fixture first, keeping the system libraries supplied by the toolchain.
+            let sep = if os() == "windows" { ";" } else { ":" }
+            for key in ["LIB", "LIBRARY_PATH"] {
+                let old = variable(String(key)) ?? String()
+                cmd = cmd.env(String(key), if old.is_empty() { "{self.dir}/out" } else { "{self.dir}/out{sep}{old}" })
+            }
+        }
+        let o = cmd.output()!
+        println("-- {what}")
+        for line in "{o.error_text()}{o.text()}".lines() {
+            var shown = String()
+            if line.starts_with("run ") or line.starts_with("FAIL ") {
+                shown = line.copy()
+            } else if line.contains(" passed, ") {
+                shown = line[0..line.find(" (") ?? line.len()]
+            } else if line.contains("_missing_one") and line.contains("referenced from") {
+                // Apple's linker puts the unresolved symbol on a line of its own.
+                shown = "error: ... missing_one ..."
+            } else if line.contains("error: ") and not line.contains("linker command failed") {
+                shown = reason(line)
+            }
+            if not shown.is_empty() {
+                println(shown.replace(self.dir, "DIR"))
+            }
+        }
+        println("status {o.status.code ?? -1}")
+    }
+}
+
+// An error without what's before it, which is the linker's own way or a place in a folder.
+fn reason(line: String) -> String {
+    let said = line[line.find("error: ")!..line.len()]
+    return if said.contains("missing_one") { "error: ... missing_one ..." } else { said }
+}
+
+// Runs the C compiler in the test's folder.
+fn clang(p: Project, args: List<String>) -> String {
+    let made = Command.new(variable("CALX_CC") ?? String("clang")).dir(p.dir.copy()).args(args).output()!
+    assert(made.status.success(), made.error_text())
+    return made.text()
+}
+
+// Makes `out/libextra.a`, or the like, from C.
+fn library(p: Project, text: String) {
+    p.write("lib.c", text)
+    _ = clang(p, ["-c", "lib.c", "-o", "lib.o"])
+    // An object is a library of one, to every linker.
+    let name = if os() == "windows" { "extra.lib" } else { "libextra.a" }
+    copy("{p.dir}/lib.o", "{p.dir}/out/{name}")!
+}
+
+// Makes `shared/libextra.so`, or the like, from C.
+fn shared_library(p: Project, text: String) {
+    p.write("shared.c", "#ifdef _WIN32\n__declspec(dllexport)\n#endif\n{text}")
+    var args: List<String> = ["-shared", "shared.c"]
+    match os() {
+        "windows" => {
+            args.extend(["-o", "shared/extra.dll"])
+            let target = clang(p, ["-dumpmachine"])
+            if target.contains("mingw") or target.contains("windows-gnu") {
+                args.push("-Wl,--out-implib,shared/libextra.dll.a")
+            }
+        },
+        "macos" => args.extend(["-fPIC", "-mmacosx-version-min=11.0", "-o", "shared/libextra.dylib", "-Wl,-install_name,@rpath/libextra.dylib"]),
+        _ => args.extend(["-fPIC", "-o", "shared/libextra.so"]),
+    }
+    _ = clang(p, args)
+}
+
+fn main() {
+    let dir = temp_dir()!
+    let p = Project { dir: dir.copy() }
+    for folder in ["app", "dep", "dep2", "linked", "out", "shared"] {
+        make_dir_all("{dir}/{folder}")!
+    }
+    p.write("app/calx.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\ndep = \{ path = \"../dep\" \}\n\n[c]\nsources = [\"extra.c\"]\ndefine = [\"BY=1\"]\n")
+    p.write("app/extra.c", "#include \"extra.h\"\nint extra(int x) \{ return x + BY * ONE; \}\n")
+    p.write("app/extra.h", "#define ONE 1\n")
+    p.write("app/t.calx", String(TESTS))
+    for (folder, version, plus, word) in [("dep", "0.1.0", "x + 1", "one"), ("dep2", "0.2.0", "x + 2", "two")] {
+        p.write("{folder}/calx.toml", "[package]\nname = \"dep\"\nversion = \"{version}\"\n\n[c]\nsources = [\"dep.c\"]\n")
+        p.write("{folder}/dep.c", "int dep_plus(int x) \{ return {plus}; \}\n")
+        p.write("{folder}/dep.calx", DEP.replace("one", word))
+    }
+
+    p.test("new", "app", [])
+    p.test("nothing changed", "app", [])
+    var was = p.edit("app/extra.c", "BY * ONE", "BY * ONE + 1")
+    p.test("the C changed", "app", [])
+    p.write("app/extra.c", was.copy())
+    p.test("and back", "app", [])
+    was = p.edit("app/extra.h", "ONE 1", "ONE 2")
+    p.test("a header changed", "app", [])
+    p.write("app/extra.h", was.copy())
+    was = p.edit("app/calx.toml", "BY=1", "BY=3")
+    p.test("a macro in calx.toml changed", "app", [])
+    p.write("app/calx.toml", was.copy())
+    was = p.edit("dep/dep.c", "x + 1", "x + 5")
+    p.test("a package's C changed", "app", [])
+    p.write("dep/dep.c", was.copy())
+    was = p.edit("app/calx.toml", "../dep", "../dep2")
+    p.test("another version of the package", "app", [])
+    p.write("app/calx.toml", was.copy())
+    p.test("and back", "app", [])
+
+    // With nothing to run, the mistakes are still said.
+    was = p.edit("app/extra.c", "return x", "return y")
+    p.test("the C has a mistake", "app", ["alone"])
+    // In one that's used, as a linker can leave out the others before it looks.
+    p.write("app/extra.c", "int missing_one(void);\n{was.replace("return x", "return missing_one() + x")}")
+    p.test("the C calls what isn't there", "app", ["alone"])
+    p.write("app/extra.c", was.copy())
+    was = p.edit("app/t.calx", "@test\nfn alone()", "pub fn bad() -> i64 \{ return \"\" \}\n@test\nfn alone()")
+    p.test("Calx has a mistake no test uses", "app", ["alone"])
+    p.write("app/t.calx", was.copy())
+    p.test("none of them", "app", ["alone"])
+
+    // A library, which is looked into, and one only the linker can find.
+    p.write("linked/t.calx", String(LINKED))
+    library(p, "int extra(int x) \{ return x + 1; \}\n")
+    p.test("a library", "linked", ["-L", "../out"])
+    p.test("the same library", "linked", ["-L", "../out"])
+    library(p, "int extra(int x) \{ return x + 7; \}\n")
+    p.test("another library of its name", "linked", ["-L", "../out"])
+    library(p, "int extra(int x) \{ return x + 1; \}\n")
+    p.test("one Calx can't find", "linked", [])
+    p.test("which may be another each time", "linked", [])
+    // Replace just the library the program loads. The import library, size and timestamp stay put.
+    let name = match os() {
+        "windows" => "extra.dll",
+        "macos" => "libextra.dylib",
+        _ => "libextra.so",
+    }
+    let file = "{dir}/shared/{name}"
+    let stamp = Timestamp { unix_ms: 1700000000000 }
+    shared_library(p, "int extra(int x) \{ return x + 7; \}\n")
+    copy(file.copy(), "{dir}/replacement")!
+    shared_library(p, "int extra(int x) \{ return x + 1; \}\n")
+    set_modified(file.copy(), stamp)!
+    let before = metadata(file.copy())!
+    p.test("a shared library", "linked", ["-L", "../shared"])
+    p.test("the same shared library", "linked", ["-L", "../shared"])
+    copy("{dir}/replacement", file.copy())!
+    set_modified(file.copy(), stamp)!
+    let after = metadata(file)!
+    assert(before.size == after.size and before.modified.unix_ms == after.modified.unix_ms)
+    p.test("another shared library of its name", "linked", ["-L", "../shared"])
+    remove_dir_all(dir)!
+    // out: -- new
+    // out: run   calls_c: it hasn't run before
+    // out: run   calls_package: it hasn't run before
+    // out: run   uses_package: it hasn't run before
+    // out: run   alone: it hasn't run before
+    // out: 4 passed, 0 failed
+    // out: status 0
+    // out: -- nothing changed
+    // out: 0 passed, 0 failed, 4 unchanged
+    // out: status 0
+    // out: -- the C changed
+    // out: run   calls_c: `extra` changed
+    // out: run   calls_package: `dep_plus` changed
+    // out: FAIL  calls_c: exit status 101
+    // out: 1 passed, 1 failed, 2 unchanged
+    // out: status 1
+    // out: -- and back
+    // out: 0 passed, 0 failed, 4 unchanged
+    // out: status 0
+    // out: -- a header changed
+    // out: run   calls_c: `extra` changed
+    // out: run   calls_package: `dep_plus` changed
+    // out: FAIL  calls_c: exit status 101
+    // out: 1 passed, 1 failed, 2 unchanged
+    // out: status 1
+    // out: -- a macro in calx.toml changed
+    // out: run   calls_c: it failed the last time
+    // out: run   calls_package: `dep_plus` changed
+    // out: FAIL  calls_c: exit status 101
+    // out: 1 passed, 1 failed, 2 unchanged
+    // out: status 1
+    // out: -- a package's C changed
+    // out: run   calls_c: it failed the last time
+    // out: run   calls_package: `dep_plus` changed
+    // out: FAIL  calls_package: exit status 101
+    // out: 1 passed, 1 failed, 2 unchanged
+    // out: status 1
+    // out: -- another version of the package
+    // out: run   calls_c: `extra` changed
+    // out: run   calls_package: it failed the last time
+    // out: run   uses_package: `word` changed
+    // out: FAIL  calls_package: exit status 101
+    // out: FAIL  uses_package: exit status 101
+    // out: 1 passed, 2 failed, 1 unchanged
+    // out: status 1
+    // out: -- and back
+    // out: 0 passed, 0 failed, 4 unchanged
+    // out: status 0
+    // out: -- the C has a mistake
+    // out: error: use of undeclared identifier 'y'
+    // out: status 1
+    // out: -- the C calls what isn't there
+    // out: error: ... missing_one ...
+    // out: status 1
+    // out: -- Calx has a mistake no test uses
+    // out: error: expected `i64`, found `str`
+    // out: status 1
+    // out: -- none of them
+    // out: 0 passed, 0 failed, 1 unchanged
+    // out: status 0
+    // out: -- a library
+    // out: run   calls_c: it hasn't run before
+    // out: run   alone: it hasn't run before
+    // out: 2 passed, 0 failed
+    // out: status 0
+    // out: -- the same library
+    // out: 0 passed, 0 failed, 2 unchanged
+    // out: status 0
+    // out: -- another library of its name
+    // out: run   calls_c: `extra` changed
+    // out: FAIL  calls_c: exit status 101
+    // out: 0 passed, 1 failed, 1 unchanged
+    // out: status 1
+    // out: -- one Calx can't find
+    // out: run   calls_c: it always runs, as it calls C, and Calx can't see whether the library `extra` is another now
+    // out: run   alone: the compiler, the runtime or how the tests run has changed
+    // out: 2 passed, 0 failed
+    // out: status 0
+    // out: -- which may be another each time
+    // out: run   calls_c: it always runs, as it calls C, and Calx can't see whether the library `extra` is another now
+    // out: 1 passed, 0 failed, 1 unchanged
+    // out: status 0
+    // out: -- a shared library
+    // out: run   calls_c: `extra` changed
+    // out: run   alone: the compiler, the runtime or how the tests run has changed
+    // out: 2 passed, 0 failed
+    // out: status 0
+    // out: -- the same shared library
+    // out: 0 passed, 0 failed, 2 unchanged
+    // out: status 0
+    // out: -- another shared library of its name
+    // out: run   calls_c: `extra` changed
+    // out: FAIL  calls_c: exit status 101
+    // out: 0 passed, 1 failed, 1 unchanged
+    // out: status 1
+}

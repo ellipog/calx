@@ -1,0 +1,203 @@
+// Times of streams that aren't as they should be, in media.timeline: stamps that are missing or jump,
+// a variable cadence, clocks that drift apart, B-frames, and work that's finished out of order.
+module tests.timeline
+
+import std.random.{Random}
+import time.{Rate, TICKS}
+import timeline.{DecodeTimes, Follow, InOrder, Misplaced, Timeline}
+
+// Every order in which frames of a group can be decoded, as an encoder does it: a frame that others
+// need first, then those shown before it. `pyramid` has a B-frame that two others need.
+fn decode_order(count: usize, b_frames: usize, pyramid: bool) -> List<usize> {
+    var out: List<usize> = [0]
+    var at: usize = 1
+    while at < count {
+        let next = (at + b_frames).min(count - 1)
+        out.push(next)
+        let middle = (at + next) / 2
+        if pyramid and middle > at and middle < next {
+            out.push(middle)
+        }
+        for i in at..next {
+            if not (pyramid and middle > at and middle < next and i == middle) {
+                out.push(i)
+            }
+        }
+        at = next + 1
+    }
+    return out
+}
+
+fn put(o: mut InOrder<String>, number: u64) -> String {
+    return match o.put(number, "done {number}") {
+        ok => "kept",
+        err(Misplaced.Twice) => "twice",
+        err(Misplaced.TooFar) => "too far",
+    }
+}
+
+fn main() {
+    let frame = TICKS / 60
+
+    // 06-TIME-MISSING: frames without a time are put a frame apart, counted from the last one known.
+    // 11 a second don't divide a second, and still the time after a second of guesses is one second on.
+    var t = Timeline.new(Rate { num: 11 }, TICKS)
+    _ = t.next(some(1000))
+    var guess = t.next(none)
+    for _ in 1..11 {
+        guess = t.next(none)
+    }
+    println("{guess.time - 1000 == TICKS} {guess.guessed} {guess.jump}")    // out: true true 0
+    // The guesses went too far: the frames had come faster. No time goes back, and it isn't a jump.
+    let late = t.next(some(1000 + TICKS - 5))
+    println("{late.time - 1000 - TICKS} {late.guessed} {late.jump} {late.part}")    // out: 1 true 0 0
+    let sure = t.next(some(1000 + TICKS + 9))
+    println("{sure.time - 1000 - TICKS} {sure.guessed} {sure.part}")    // out: 9 false 0
+    // Guesses go on from the last time that's known, and not from how many there were before it: once the
+    // stream has caught up with ten that went too far, every frame is where its stamp says.
+    var behind = Timeline.new(Rate { num: 60 }, TICKS)
+    _ = behind.next(some(0))
+    for _ in 0..10 {
+        _ = behind.next(none)
+    }
+    var places = List<String>()
+    for half in [some(19i64), none, some(23), some(25), none, none, some(31)] {
+        let s = behind.next(if let h = half { some(h * frame / 2) } else { none })
+        places.push("{s.time * 2 / frame}{if s.guessed { "?" } else { "" }}")
+        assert(s.jump == 0 and s.part == 0)
+    }
+    println(places.join(" "))    // out: 20? 21? 23 25 27? 29? 31
+    // Two stamps that the guesses went past are each a tick after the one before, and the next is itself.
+    _ = behind.next(none)
+    _ = behind.next(none)
+    for (half, ticks) in [(33i64, frame + 1), (35, 2), (37, 0)] {
+        assert(behind.next(some(half * frame / 2)).time == half * frame / 2 + ticks)
+    }
+    // A stream whose first frame has no time starts at 0.
+    var blank = Timeline.new(Rate { num: 60 }, TICKS)
+    println("{blank.next(none).time} {blank.next(none).time} {blank.next(some(frame * 2 + 7)).time - frame * 2}")
+    // out: 0 11760000 7
+
+    // 06-TIME-VFR: any wait up to the longest is a frame's, and none is moved.
+    var random = Random.new(11)
+    var steady = Timeline.new(Rate { num: 60 }, TICKS * 2)
+    var time: i64 = 50
+    var moved = 0
+    for _ in 0..5000 {
+        let s = steady.next(some(time))
+        if s.time != time or s.guessed or s.jump != 0 {
+            moved += 1
+        }
+        time += random.range(1, TICKS * 2 + 1)
+    }
+    println("{moved} moved")    // out: 0 moved
+
+    // 06-TIME-DISCONT: forward by too much, back, and standing still are jumps, each counted once.
+    var d = Timeline.new(Rate { num: 60 }, frame * 4)
+    var said = List<String>()
+    for s in [0i64, 1, 5, 6, 2, 3, 3, 4] {
+        let stamp = d.next(some(s * frame))
+        said.push("{stamp.part}:{stamp.jump / frame}")
+    }
+    println(said.join(" "))    // out: 0:0 0:0 0:0 0:0 1:-4 1:0 2:0 2:0
+    println("{d.next(some(9 * frame)).jump / frame} {d.next(some(i64.MAX)).part} {d.next(some(i64.MIN)).part}")    // out: 5 4 5
+
+    // 06-TIME-CLOCKDRIFT: a sound card's clock that runs 80 millionths fast for 10 hours, read every
+    // 10 ms with 1 ms of noise. Left alone it's 2.88 s ahead. Followed, it stays within the noise, and
+    // its times never go back.
+    var follow = Follow.new(500, TICKS / 10)
+    var worst: i64 = 0
+    var last = i64.MIN
+    var back = 0
+    let step = TICKS / 100
+    for i in 0..3600000i64 {
+        let real = i * step
+        let own_time = 12345 + real + real / 12500
+        let jump = follow.read(own_time, real + random.range(0, TICKS / 1000))
+        let at = follow.time(own_time)
+        if at <= last or jump != 0 {
+            back += 1
+        }
+        last = at
+        if i > 0 {
+            worst = worst.max((at - real).abs())
+        }
+    }
+    println("{back} {worst <= TICKS / 1000 + step / 2000} {follow.drifted() * 1000 / TICKS}")    // out: 0 true -2879
+    // Nor do they between two readings, or right after one: read once a second and asked every ms.
+    var often = Follow.new(500, TICKS)
+    var before = i64.MIN
+    var wrong = 0
+    for i in 0..60000i64 {
+        let own_time = i * (TICKS / 1000)
+        if i % 1000 == 0 {
+            // A thousandth off, one way and then the other.
+            _ = often.read(own_time, own_time + (if i / 1000 % 2 == 0 { TICKS / 1000 } else { 0 }))
+        }
+        let at = often.time(own_time)
+        // A ms is stretched by up to 500 millionths, and a tick that's rounded.
+        if before != i64.MIN and (at - before - TICKS / 1000).abs() > TICKS / 1000 / 2000 + 1 {
+            wrong += 1
+        }
+        before = at
+    }
+    println("{wrong} wrong")    // out: 0 wrong
+    // One that was set by a second hasn't drifted.
+    let now = last - follow.time(0)
+    println("{follow.read(now, last + TICKS) == TICKS} {follow.time(now) - last == TICKS}")    // out: true true
+    // Drift too small to steer by on each read adds up instead of being lost.
+    var slow = Follow.new(100, TICKS)
+    for i in 0..200000i64 {
+        _ = slow.read(i * 1000, i * 1000 + i / 20)
+    }
+    println("{slow.drifted()}")    // out: 9999
+
+    // 06-TIME-PTSDTS and 06-TIME-BFRAMES: whatever the pattern and the cadence, decode times rise, none
+    // is after its frame is shown, and without B-frames the two are the same.
+    var bad = 0
+    var tried = 0
+    for round in 0..600usize {
+        let count = 1 + round % 23
+        let b_frames = round % 5
+        let pyramid = b_frames >= 3 and round % 2 == 0
+        let depth: usize = if b_frames == 0 { 0 } else if pyramid { 2 } else { 1 }
+        var times = List<i64>()
+        var at = random.range(-1000000, 1000000)
+        for _ in 0..count {
+            times.push(at)
+            at += random.range(1, frame * 3)
+        }
+        var dts = DecodeTimes.new(depth)
+        var got = List<i64>()
+        for pts in times {
+            dts.add(pts)
+            while let x = dts.next() {
+                got.push(x)
+            }
+        }
+        dts.end()
+        while let x = dts.next() {
+            got.push(x)
+        }
+        let order = decode_order(count, b_frames, pyramid)
+        for i in 0..count {
+            tried += 1
+            if got[i] > times[order[i]] or (i > 0 and got[i] <= got[i - 1]) or (depth == 0 and got[i] != times[i]) {
+                bad += 1
+            }
+        }
+        if got.len() != count {
+            bad += 1
+        }
+    }
+    println("{tried} frames, {bad} bad")    // out: 7179 frames, 0 bad
+
+    // 06-TIME-OUTOFORDER: back in order, held to its room, with a lost one named and gone past.
+    var o = InOrder<String>.new(4)
+    println("{put(mut o, 2)} {put(mut o, 1)} {o.take() == none} {o.missing()}")    // out: kept kept true some(0)
+    println("{put(mut o, 4)} {put(mut o, 1)} {put(mut o, 0)}")                     // out: too far twice kept
+    println("{o.take()} {o.take()} {put(mut o, 0)} {o.len()}")                     // out: some(done 0) some(done 1) twice 1
+    println("{put(mut o, 4)} {o.take()} {o.take()} {o.missing()}")                 // out: kept some(done 2) none some(3)
+    o.skip()
+    println("{o.take()} {o.take()} {o.missing()} {put(mut o, 3)}")                 // out: some(done 4) none none twice
+}

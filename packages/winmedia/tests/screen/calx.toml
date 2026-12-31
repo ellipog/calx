@@ -1,0 +1,22 @@
+[package]
+name = "screen_tests"
+version = "0.1.0"
+description = "winmedia's screen capture over COM objects of its own, so that no screen is captured"
+
+[dependencies]
+winmedia = { path = "../.." }
+
+[c]
+include = ["../../c"]
+
+[c.windows]
+sources = ["fake.c", "system.c", "window.c"]
+define = [
+    "WIN32_LEAN_AND_MEAN",
+    "NOMINMAX",
+    "COBJMACROS",
+    "_WIN32_WINNT=0x0A00",
+    "WINVER=0x0A00",
+    "NTDDI_VERSION=0x0A000010",
+    "WINDOWS_FOUNDATION_UNIVERSALAPICONTRACT_VERSION=0x130000",
+]

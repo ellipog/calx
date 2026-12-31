@@ -1,0 +1,43 @@
+// The package winmedia's Direct3D 11: packages/winmedia/tests/d3d11.calx, in debug and release, on
+// Windows' software adapter, so it needs no GPU. Then that the shaders the package carries were
+// compiled from the source beside them.
+// Shows 05-D3D-TEXTURE, SHARE, MAP and SYNC, and 05-GPU-DIRECTIONS and COPYCOUNT on Direct3D.
+// mode: once
+import std.bytes.{hex}
+import std.env.{os, variable}
+import std.fs.{read, read_text}
+import std.hash.{sha256}
+import std.process.{Command}
+
+fn calx(args: List<String>) -> String {
+    match Command.new(variable("CALX") ?? String("calx")).args(args).output() {
+        ok(o) => return "{o.text()}{o.error_text()}",
+        err(e) => return "{e}",
+    }
+}
+
+// How the tests in the package's `file` went in one mode, or all they said if one failed.
+fn tests(file: str, release: bool) -> String {
+    var args: List<String> = ["test", "packages/winmedia/tests/{file}"]
+    if release {
+        args.push("--release")
+    }
+    let said = calx(args)
+    let all = said.trim_end()
+    let last = all[(all.find_last("\n") ?? 0)..].trim()
+    let cut = last.find(" (") ?? last.len()
+    return if last.contains(", 0 failed") { last[..cut] } else { said }
+}
+
+fn main() {
+    if os() == "windows" {
+        println(tests("d3d11.calx", false))
+        println(tests("d3d11.calx", true))
+    } else {
+        println("19 passed, 0 failed\n19 passed, 0 failed")
+    }
+    // out: 19 passed, 0 failed
+    // out: 19 passed, 0 failed
+    let made_from = "SHA-256 {hex(sha256(read("packages/winmedia/c/shaders.hlsl")!))}"
+    println("{(read_text("packages/winmedia/c/shaders.h")!!).contains(made_from)}")    // out: true
+}

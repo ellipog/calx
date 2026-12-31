@@ -1,0 +1,163 @@
+// The compiler says what's wrong with a damaged program, and never crashes on one: lines and words of
+// this repository's own tests are taken out, repeated, swapped and cut, and `calx check` has to end
+// within 10 seconds with 0 or 1 and, with 1, an error. Most stop at the syntax, and none is compiled
+// further. One that crashes it is made smaller, by lines and then by words, for as long as it still
+// crashes the same way, and one it doesn't end for is printed as it is. CALX_DAMAGED and
+// CALX_DAMAGE_SEED make it more, or others, and `calx run damaged_sources.calx -- EXE` checks another
+// compiler. CALX_DAMAGE_KEEP names a folder where the minimized programs should be saved.
+// mode: once
+import std.env.{args, script, variable}
+import std.fs.{read_text, remove_dir_all, temp_dir, walk, write_text}
+import std.path.{file_name, parent_dir}
+import std.process.{Command}
+import std.random.{Random}
+
+fn number(name: str, other: u64) -> u64 {
+    let v = variable(name) else return other
+    return u64.parse(v) ?? panic("{name} isn't a number: {v}")
+}
+
+const LATE: str = "didn't end"
+
+// The words, marks and spaces of a text, which make it again when joined.
+fn pieces(text: String) -> List<String> {
+    var out = List<String>()
+    var start = 0usize
+    for i in 1..text.len() {
+        if kind(text.byte_at(i)) != kind(text.byte_at(i - 1)) or kind(text.byte_at(i)) == 3 {
+            out.push(text[start..i].copy())
+            start = i
+        }
+    }
+    out.push(text[start..text.len()].copy())
+    return out
+}
+
+fn kind(b: u8) -> i32 {
+    let word = b == b'_' or (b >= b'0' and b <= b'9') or (b >= b'a' and b <= b'z') or (b >= b'A' and b <= b'Z') or b >= 128
+    return if word { 1 } else if b == b' ' { 2 } else { 3 }
+}
+
+fn damage(text: String, rng: mut Random) -> String {
+    let by_line = rng.index(3) == 0
+    var all = if by_line { text.lines().map(|l| "{l}\n") } else { pieces(text) }
+    for _ in 0..1 + rng.index(3) {
+        if all.len() < 4 {
+            break
+        }
+        let at = rng.index(all.len() - 1)
+        let other = rng.index(all.len())
+        match rng.index(6) {
+            0 => _ = all.remove(at),
+            1 => all.insert(at, all[other].copy()),
+            2 => all.swap(at, other),
+            3 => all[at] = all[other].copy(),
+            4 => all.truncate(at + 1),
+            _ => {
+                // What a word becomes at a slip.
+                let slips = ["0", "\"", "\{", "\}", "(", "mut ", "fn ", "-", "\\", "é", "..", "<", "9999999999999999999999"]
+                all[at] = String(slips[rng.index(slips.len())])
+            },
+        }
+    }
+    return all.join("")
+}
+
+struct Try {
+    n: usize
+    text: String
+    from: String
+    said: String
+}
+
+/// What `exe check` ends with and says for `text`, written to `path`, or nothing if it ends as it may.
+fn crash(exe: String, path: String, text: String) -> (String, String) {
+    write_text(path, text)!
+    let out = Command.new(exe.copy()).args(["check", path.copy()]).timeout(10000).output()!
+    let said = "{out.text()}{out.error_text()}"
+    if out.status.timed_out {
+        return (String(LATE), said)
+    }
+    let code = out.status.code ?? -1
+    if code == 0 or (code == 1 and said.contains("error")) {
+        return (String(), said)
+    }
+    return ("{out.status}", said)
+}
+
+/// The fewest of `parts` that joined still crash `exe` with `status`: all are left out, then halves of
+/// them, then quarters, and so on down to one at a time, until there's none that isn't needed.
+fn fewest(exe: String, path: String, status: String, parts: List<String>) -> List<String> {
+    var all = parts.copy()
+    var size = all.len()
+    while size > 0 {
+        var fewer = false
+        var at: usize = 0
+        while at < all.len() {
+            let to = (at + size).min(all.len())
+            var rest = all[..at].copy()
+            rest.extend(all[to..].copy())
+            if crash(exe, path, rest.join("")).0 == status {
+                all = rest
+                fewer = true
+            } else {
+                at = to
+            }
+        }
+        if size > 1 or not fewer {
+            size /= 2
+        }
+    }
+    return all
+}
+
+fn main() {
+    let exe = if args().is_empty() { variable("CALX") ?? String("calx") } else { args()[0].copy() }
+    let here = parent_dir(parent_dir(script()!)!)!
+    var rng = Random.new(number("CALX_DAMAGE_SEED", 1))
+    var files = List<String>()
+    for e in walk(here)! {
+        if e.path.ends_with(".calx") {
+            files.push(e.path.copy())
+        }
+    }
+    files.sort()
+    var tries = List<Try>()
+    let count = number("CALX_DAMAGED", 1000)
+    assert(count > 0)
+    while u64(tries.len()) < count {
+        let from = files[rng.index(files.len())].copy()
+        let text = read_text(from)! ?? String()
+        if text.len() > 0 and text.len() < 40000 {
+            tries.push(Try { n: tries.len(), text: damage(text, mut rng), from: from, said: String() })
+        }
+    }
+    let dir = temp_dir()!
+    parallel for t in mut tries {
+        t.said = crash(exe, "{dir}/{t.n}.calx", t.text).0
+    }
+    var crashed = 0
+    for t in tries {
+        if not t.said.is_empty() {
+            crashed += 1
+            // The first few say enough, and each takes some hundred checks.
+            if crashed > 3 {
+                println("from {t.from}: {t.said}, try {t.n}")
+                continue
+            }
+            if t.said == LATE {
+                println("from {t.from}, try {t.n}: {t.said}\n{t.text}")
+                continue
+            }
+            let path = "{dir}/smaller.calx"
+            let lines = fewest(exe, path, t.said, t.text.lines().map(|l| "{l}\n"))
+            let words = fewest(exe, path, t.said, pieces(lines.join(""))).join("")
+            println("from {t.from}, try {t.n}: {t.said}: {crash(exe, path, words).1}\n{words}")
+            if let folder = variable("CALX_DAMAGE_KEEP") {
+                write_text("{folder}/crash_{t.n}.calx", "// `calx check` {t.said} on this, made from {file_name(t.from) ?? t.from.copy()}.\n{words}")!
+            }
+        }
+    }
+    remove_dir_all(dir)!
+    println("{crashed} crashed")    // out: 0 crashed
+}

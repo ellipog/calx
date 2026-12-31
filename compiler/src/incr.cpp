@@ -10,6 +10,7 @@
 #include <memory>
 #include <thread>
 
+#include "contracts.h"
 #include "modules.h"
 
 namespace fs = std::filesystem;
@@ -162,7 +163,7 @@ std::string dotted(const Slice<Name>& parts, const Names& names) {
 bool is_builtin_attr(std::string_view n) {
     return n == "test" || n == "export" || n == "export_c" || n == "on_load" || n == "track_caller" ||
            n == "handle" || n == "link" || n == "link_name" || n == "attribute" || n == "packed" || n == "align" ||
-           n == "repr" || n == "inline" || n == "noinline" || n == "cold";
+           n == "repr" || n == "inline" || n == "noinline" || n == "cold" || limits_function(n);
 }
 
 // Appends `seg` to `out`, stripping `//` comments (but `///` ones only without `keep_docs`) and
@@ -483,6 +484,23 @@ std::string extract_stub_text(std::string_view src, const std::vector<SkippedBod
     return out;
 }
 
+// Whether a function says what it may do, which only a build of the whole program checks.
+bool module_limits_functions(const Module* m, const Names& names) {
+    auto any = [&](const Item* it) {
+        for (const Attribute& a : it->attributes) {
+            if (a.name.parts.size() == 1 && limits_function(names.text(a.name.parts[0]))) return true;
+        }
+        return false;
+    };
+    for (const Item* it : m->items) {
+        if (any(it)) return true;
+        for (const Item* member : it->members) {
+            if (any(member)) return true;
+        }
+    }
+    return false;
+}
+
 bool module_has_library_attrs(const Module* m, const Names& names) {
     // Like expanded attributes, target selection changes the source-to-body index mapping.
     if (m->has_target) return true;
@@ -502,7 +520,7 @@ bool module_has_library_attrs(const Module* m, const Names& names) {
             std::string_view nm = names.text(a.name.parts[0]);
             if (nm == "attribute") return true;
             if (!is_builtin_attr(nm)) return true;
-            if (nm == "repr" && imports(a.name.parts[0])) return true;
+            if ((limits_function(nm) || nm == "repr") && imports(a.name.parts[0])) return true;
         }
         return false;
     };
@@ -839,7 +857,10 @@ IncrManifest build_incr_manifest(
     m.expand_answer = expand_answer;
     for (const Module* mod : prog.modules) {
         for (const Item* it : mod->items) {
-            if (!it->require_message.empty()) m.has_requirements = true;
+            // What a function may depend on is found in the whole program's C.
+            bool limits = it->effects_said || it->contracts;
+            for (const Item* member : it->members) limits = limits || member->effects_said || member->contracts;
+            if (!it->require_message.empty() || limits) m.has_requirements = true;
         }
         // Every module's C is another with std.schedule than without.
         if (dotted(mod->name.parts, names) == "std.schedule") m.has_requirements = true;
@@ -1163,6 +1184,7 @@ IncrPlan plan_incremental(const IncrManifest& manifest, bool check_only,
             return fail("syntax error in changed module: " + mod.module_name);
         }
         if (module_has_library_attrs(parsed, tmp_names)) return fail("new library attr in: " + mod.module_name);
+        if (module_limits_functions(parsed, tmp_names)) return fail("new limit on a function in: " + mod.module_name);
         if (!parsed->name.parts.empty() && dotted(parsed->name.parts, tmp_names) != mod.module_name) {
             return fail("module name changed: " + mod.module_name);
         }
@@ -1199,8 +1221,9 @@ IncrPlan plan_incremental(const IncrManifest& manifest, bool check_only,
             }
         } else if (new_local != mod.local_decl_hash) {
             any_decl_changed = true;
-        } else if (!mod.fn_entries.empty() && skipped.size() == mod.fn_entries.size()) {
-            // Tier 2: pure body edit inside a large module (> 256 KB).
+        } else if (text.size() > kLargeModuleBytes && !mod.fn_entries.empty() && skipped.size() == mod.fn_entries.size()) {
+            // Tier 2: pure body edit inside a module that was large and still is. One that no longer
+            // is gets made whole, as the ownership pass looks further in it (`Rooms`).
             const SourceFile& sf = tmp_src.file(fid);
             bool names_match = true;
             std::vector<IncrFnEntry> updated = mod.fn_entries;
@@ -1697,9 +1720,9 @@ bool update_incr_manifest(
             }
             const SourceFile& sf = sources.file(mod->file);
             bool is_std = !mod->name.parts.empty() && names.text(mod->name.parts[0]) == "std";
-        if (!is_std && sf.text.size() > kLargeModuleBytes) {
+            im.fn_entries.clear();  // also of a module that's no longer large, whose functions these were
+            if (!is_std && sf.text.size() > kLargeModuleBytes) {
                 std::vector<SkippedBody> skipped = collect_non_generic_bodies(mod);
-                im.fn_entries.clear();
                 im.fn_entries.reserve(skipped.size());
                 for (const SkippedBody& b : skipped) {
                     IncrFnEntry fe;

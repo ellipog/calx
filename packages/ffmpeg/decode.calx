@@ -1,0 +1,206 @@
+/// What a file's packets decode to: its pictures one at a time, its sound, and whether all of it decodes.
+import media.encoder.{Format}
+import media.picture.{Picture, size_of_picture}
+import probe.{Info, Kind, probe}
+import std.json
+import std.process.{Child, Stdio}
+import structure.{first_break, Span}
+import tools.{file_url, last_lines, lines_said, MediaError, part_url, started, Tools}
+
+/// Decodes the first video of a file, a picture at a time. It holds one picture and what's in a pipe.
+@handle
+pub struct Pictures {
+    child: Child
+    held: List<u8>
+    pub width: u32
+    pub height: u32
+    pub format: Format
+    limit_ms: u64
+    ended: bool = false
+}
+
+fn pixels(f: Format) -> str {
+    return match f {
+        Bgra8 => "bgra",
+        Nv12 => "nv12",
+        P010 => "p010le",
+    }
+}
+
+impl Pictures {
+    /// Starts decoding the file `at` to pictures of this format, each as often as it's in the file, in
+    /// the order they're shown. Fails with `Damaged` when the file doesn't say how large they are, and with
+    /// `BadInput` for one with an odd width or height in a format that has colour for every other pixel.
+    pub fn open(tools: Tools, at: String, format: Format) -> Pictures ! MediaError {
+        let video = (try probe(tools, at)).of(Kind.Video)
+        if video.is_empty() {
+            fail MediaError.BadInput("{at} has no video")
+        }
+        let (width, height) = (video[0].width, video[0].height)
+        if width == 0 or height == 0 {
+            fail MediaError.Damaged("it doesn't say how large its pictures are")
+        }
+        if format != Format.Bgra8 and (width % 2 == 1 or height % 2 == 1) {
+            fail MediaError.BadInput("pictures of {width}x{height} can't be {pixels(format)}, which takes an even width and height")
+        }
+        // Raw pictures have no times, but ffmpeg rounds the ones they had to the file's rate, and complains
+        // when two that are close together get the same. So they're counted instead, once they're encoded: a
+        // filter would start again when the size changes.
+        let command = tools.ffmpeg_command([
+            "-noautorotate", "-i", file_url(at), "-map", "0:v:0", "-fps_mode", "passthrough", "-bsf:v", "setts=ts=N", "-f", "rawvideo",
+            "-pix_fmt", String(pixels(format)), "pipe:1",
+        ]).stdin(Stdio.Null).stdout(Stdio.Pipe).stderr(Stdio.Pipe).timeout(tools.limit_ms)
+        return match command.spawn() {
+            ok(c) => Pictures {
+                child: c, held: [], width: width, height: height, format: format, limit_ms: tools.limit_ms,
+            },
+            err(e) => fail started(e),
+        }
+    }
+
+    /// The next picture, or `none` after the last. Fails with `Damaged` when the file stops making sense,
+    /// after the pictures that came before.
+    pub fn next(mut self) -> Picture? ! MediaError {
+        if self.ended {
+            return none
+        }
+        let size = size_of_picture(self.width, self.height, self.format)
+        while self.held.len() < size and not self.child.ended() {
+            let more = self.child.read(1000)
+            self.held.extend(more)
+        }
+        if self.held.len() >= size {
+            let data = self.held[..size]
+            self.held = self.held[size..]
+            return some(Picture { width: self.width, height: self.height, format: self.format, data: data })
+        }
+        self.ended = true
+        let o = self.child.wait()
+        let said = o.error_text()
+        if o.status.timed_out {
+            fail MediaError.TooLong("decoding")
+        }
+        if not o.status.success() or not said.trim().is_empty() {
+            fail MediaError.Damaged(last_lines(said))
+        }
+        if not self.held.is_empty() {
+            fail MediaError.Damaged("the last picture has {self.held.len()} bytes of {size}")
+        }
+        return none
+    }
+
+    fn drop(mut self) {
+        if not self.ended {
+            self.child.kill()
+            _ = self.child.wait()
+        }
+    }
+}
+
+/// A sound stream of the file, the `number`th from 0, as 16-bit samples of its channels one after another,
+/// at its own rate. The first is what's heard at the stream's `start`.
+pub fn sound(tools: Tools, at: String, number: u32) -> List<i16> ! MediaError {
+    let o = try tools.run(["-i", file_url(at), "-map", "0:a:{number}", "-f", "s16le", "-c:a", "pcm_s16le", "pipe:1"])
+    let said = o.error_text()
+    if not said.trim().is_empty() {
+        fail MediaError.Damaged(last_lines(said))
+    }
+    var out = List<i16>()
+    out.reserve(o.stdout.len() / 2)
+    for i in 0..o.stdout.len() / 2 {
+        out.push(i16.wrap(i32(o.stdout[i * 2]) | (i32(o.stdout[i * 2 + 1]) << 8)))
+    }
+    return out
+}
+
+/// What became of decoding all of a file.
+pub struct Checked {
+    pub info: Info
+    /// What each stream has and how much of it came out of the decoder.
+    pub streams: List<Counted>
+    /// Decoder complaints and gaps in the container.
+    pub problems: List<String>
+    /// Where the first part starts that couldn't be read or is missing, in bytes. A decoder can skip it
+    /// silently.
+    pub gap: u64? = none
+}
+
+pub struct Counted {
+    pub packets: u64
+    pub frames: u64
+}
+
+impl Checked {
+    /// All of it decodes, and there's something in it. Damage that still decodes, to a wrong picture,
+    /// can only be told by comparing with what went in. A stream that isn't pictures or sound, such as a
+    /// timecode, has nothing to decode, and a decoder can take the first packets of sound without giving any.
+    pub fn is_whole(self) -> bool {
+        if not self.problems.is_empty() {
+            return false
+        }
+        var decodes = false
+        for i in 0..self.streams.len() {
+            let kind = self.info.streams[i].kind
+            if kind == Kind.Video or kind == Kind.Audio {
+                if self.streams[i].frames > 0 {
+                    decodes = true
+                } else if self.streams[i].packets > (if kind == Kind.Audio { LEAD_IN } else { 0 }) {
+                    return false
+                }
+            }
+        }
+        return decodes
+    }
+}
+
+// How many packets of sound a decoder can take before it gives anything.
+const LEAD_IN: u64 = 2
+
+/// Decodes all of a file, and says what's wrong with it. Fails with `Damaged` when it can't be read at all.
+/// With `until` it's read as if it ended at that byte.
+pub fn check(tools: Tools, at: String, until: u64? = none) -> Checked ! MediaError {
+    let info = try probe(tools, at, until)
+    // The decoder stops hiding what's broken, and says it instead.
+    let o = match tools.ask([
+        "-err_detect", "+crccheck+bitstream+buffer+careful", "-count_packets", "-count_frames", "-show_entries",
+        "stream=id,nb_read_packets,nb_read_frames:packet=pos,size", "-of", "json", "-i", part_url(at, until),
+    ]) {
+        ok(o) => o,
+        err(Failed(why)) => fail MediaError.Damaged(why),
+        err(e) => fail e,
+    }
+    var streams = List<Counted>()
+    var silent = List<u32>()
+    let j = match json.parse(o.text()) {
+        ok(j) => j,
+        err(e) => fail MediaError.Failed("ffprobe's answer isn't JSON: {e}"),
+    }
+    for i in 0..info.streams.len() {
+        let packets = j.pointer("/streams/{i}/nb_read_packets")?.as_str() ?? String("0")
+        let frames = j.pointer("/streams/{i}/nb_read_frames")?.as_str() ?? String("0")
+        streams.push(Counted { packets: u64.parse(packets) ?? 0, frames: u64.parse(frames) ?? 0 })
+        // FFmpeg reads chapters for itself, and gives none of their packets.
+        let id = j.pointer("/streams/{i}/id")?.as_str() ?? String()
+        if info.streams[i].kind == Kind.Other and streams[i].packets == 0 {
+            if let n = u32.parse_radix(id.trim_prefix("0x"), 16) {
+                silent.push(n)
+            }
+        }
+    }
+    var problems = lines_said(o.error_text())
+    var spans = List<Span>()
+    let rows = match j.get("packets") {
+        some(Array(xs)) => xs,
+        _ => [],
+    }
+    for row in rows {
+        let pos = u64.parse(row.get("pos")?.as_str() ?? String()) else continue
+        let size = u64.parse(row.get("size")?.as_str() ?? String()) else continue
+        spans.push(Span { from: pos, to: pos.saturating_add(size) })
+    }
+    let gap = try first_break(at, info.format, info.size, spans, silent)
+    if let offset = gap {
+        problems.push("unreadable container data at byte {offset}")
+    }
+    return Checked { info: info, streams: streams, problems: problems, gap: gap }
+}

@@ -12,5 +12,11 @@ fn main() {
     unsafe {
         sleep(0)
     }
+    // Check the lower bound only. A busy machine may run the thread arbitrarily late.
+    for ns in [1u64, 99, 100, 101, 50000, 100000, 999999, 1000000, 1000001] {
+        let before = unsafe { Instant.now() }
+        unsafe { sleep(ns) }
+        assert(unsafe { Instant.now() }.nanos_since(before) >= ns)
+    }
     println("done")    // out: done
 }

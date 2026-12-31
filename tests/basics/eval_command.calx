@@ -41,6 +41,16 @@ fn main() {
     println(eval(["env.args()", "--", "one", "two words"]))    // out: [one, two words]
     println(eval([#"hex(hash.sha256("abc".to_bytes()))[..16]; import std.bytes.{hex}"#]))    // out: ba7816bf8f01cfea
     println(eval([#"let path = "a/b"; path.len()"#]))    // out: 3
+    // A module named in a string or a comment isn't a use of it.
+    println(eval([#""math.sqrt""#]))    // out: math.sqrt
+    println(eval([#"1 // fs.read"#]))    // out: 1
+    // A module named inside an interpolation is code.
+    println(eval([#""world {math.sin(0.0)}""#]))    // out: world 0.0
+    println(eval([###"##"#{fs.read} ##{math.sin(0.0)}"##"###]))    // out: #{fs.read} 0.0
+    println(eval([##"#"f("#{math.sin(0.0)}")"#"##]))    // out: f("0.0")
+    // A quote or a semicolon can be a character.
+    println(eval(["let q = '\"'; q == '\"' and math.sin(0.0) == 0.0"]))    // out: true
+    println(eval(["let s = ';'; s == '\\'' or s == ';'"]))    // out: true
     // Errors name the line of the program it built.
     println(eval([#"1 + "a""#]))
     // out: eval:2:17: error: expected `str`, found `i32`

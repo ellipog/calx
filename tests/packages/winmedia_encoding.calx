@@ -1,0 +1,137 @@
+// What winmedia's encoders say on a computer that hasn't got them, which needs no GPU:
+// packages/winmedia/tests/encoding.calx, in debug and release. NVIDIA's, AMD's and Media Foundation's also
+// run on made-up drivers that are slow, busy or fail (nvidia, amd and mediafoundation beside it). Then that
+// a program with them imports none of the makers' libraries, so it starts on a computer without one, and
+// that it doesn't take one that somebody put beside it or in the folder it runs in.
+// mode: once
+import std.env.{os, variable}
+import std.fs.{current_dir, exists, read, remove_dir_all, temp_dir, write_text}
+import std.process.{Command}
+
+fn calx(args: List<String>) -> String {
+    match Command.new(variable("CALX") ?? String("calx")).args(args).output() {
+        ok(o) => return "{o.text()}{o.error_text()}",
+        err(e) => return "{e}",
+    }
+}
+
+// How the tests in the package's `file` went in one mode, or all they said if one failed.
+fn tests(file: str, release: bool) -> String {
+    var args: List<String> = ["test", "packages/winmedia/tests/{file}"]
+    if release {
+        args.push("--release")
+    }
+    let said = calx(args)
+    let all = said.trim_end()
+    let last = all[(all.find_last("\n") ?? 0)..].trim()
+    let cut = last.find(" (") ?? last.len()
+    return if last.contains(", 0 failed") { last[..cut] } else { said }
+}
+
+const PROGRAM: str = #"
+    import winmedia.amf
+    import winmedia.d3d11.{Device}
+    import winmedia.mf
+    import winmedia.nvenc
+    import winmedia.vpl
+
+    fn main() {
+        let device = Device.software()!
+        for e in [nvenc.encoder(device), amf.encoder(device), mf.encoder(device), vpl.encoder(device)] {
+            if let ok(c) = e.capabilities() {
+                println(c.name)
+            }
+        }
+        var e = nvenc.encoder(device)
+        e.with_library("planted-encoder.dll")
+        match e.capabilities() {
+            ok(c) => println(c.name),
+            err(why) => println(why.text()),
+        }
+    }
+"#
+
+// It has what NVIDIA's has, so a program that loads it calls it, and then says something else than that
+// there's no such library.
+const PLANTED: str = #"
+    @export_c
+    pub fn NvEncodeAPIGetMaxSupportedVersion(version: *u32) -> u32 {
+        unsafe { version.write(0x10) }
+        return 0
+    }
+
+    @export_c
+    pub fn NvEncodeAPICreateInstance(_: *u8) -> u32 {
+        return 1
+    }
+"#
+
+// Whether `program` has this name, in small or large letters, with a NUL after it.
+fn has(program: List<u8>, name: String) -> bool {
+    var want = name.to_bytes()
+    want.push(0)
+    for from in 0..program.len() - want.len() {
+        var n: usize = 0
+        while n < want.len() and (program[from + n] == want[n] or (want[n] >= 97 and (program[from + n] | 32) == want[n])) {
+            n += 1
+        }
+        if n == want.len() {
+            return true
+        }
+    }
+    return false
+}
+
+// Which of these DLLs a program with all four encoders imports, by the names in its import table, and
+// what it says with the planted one beside it, which is the folder it runs in too.
+fn with_encoders(names: List<String>) -> (List<String>, String) {
+    let dir = temp_dir()!
+    let packages = "{current_dir()!}/packages".replace("\\", "/")
+    var toml = String("[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\n")
+    toml.push_str("winmedia = \{ path = \"{packages}/winmedia\" \}\n")
+    write_text("{dir}/calx.toml", toml)!
+    write_text("{dir}/app.calx", String(PROGRAM))!
+    write_text("{dir}/planted.calx", String(PLANTED))!
+    let built = calx(["build", "{dir}/app.calx", "-o", "{dir}/app.exe"])
+    let planted = calx(["build", "--cdylib", "{dir}/planted.calx", "-o", "{dir}/planted-encoder.dll"])
+    let program = match read("{dir}/app.exe") {
+        ok(p) => p,
+        err(_) => panic(built),
+    }
+    assert(exists("{dir}/planted-encoder.dll"), planted)
+    let said = match Command.new("{dir}/app.exe").dir(dir).output() {
+        ok(o) => "{o.text()}{o.error_text()}",
+        err(e) => "{e}",
+    }
+    remove_dir_all(dir)!
+    return (names.filter(|name| has(program, name)), said)
+}
+
+fn main() {
+    let files: List<(str, i64)> = [
+        ("encoding.calx", 5), ("nvidia/tests.calx", 9), ("amd/tests.calx", 8), ("mediafoundation/tests.calx", 5),
+    ]
+    for (file, count) in files {
+        for release in [false, true] {
+            println(if os() == "windows" { tests(file, release) } else { "{count} passed, 0 failed" })
+        }
+    }
+    // out: 5 passed, 0 failed
+    // out: 5 passed, 0 failed
+    // out: 9 passed, 0 failed
+    // out: 9 passed, 0 failed
+    // out: 8 passed, 0 failed
+    // out: 8 passed, 0 failed
+    // out: 5 passed, 0 failed
+    // out: 5 passed, 0 failed
+    if os() == "windows" {
+        // The program has the encoders' names too, but as Windows' wide text.
+        let (imported, said) = with_encoders(["d3d11.dll", "nvencodeapi64.dll", "amfrt64.dll", "mfplat.dll", "libvpl.dll"])
+        println("{imported}")
+        println(if said.contains("nvEncodeAPI64.dll") and not said.contains("older one") { String("it isn't taken") } else { said })
+    } else {
+        println("[d3d11.dll]\nit isn't taken")
+    }
+    // out: [d3d11.dll]
+    // out: it isn't taken
+}

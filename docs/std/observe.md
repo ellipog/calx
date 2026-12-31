@@ -7,6 +7,8 @@ description: Counters for what only a running program can say - its slowest turn
 
 Some things only a running program can say: which frame took 40 milliseconds, or that a queue was full every evening. `std.observe` has counters for them, and a report as text or JSON.
 
+[`calx analyze`](../reference/command.md#finding-what-costs-time) says what can be known without running it: where the program takes memory, and which loops didn't become vector code.
+
 They're plain values, with no clock, thread or lock of their own: a program puts the numbers in, keeps a counter for each thread and joins them. A program that doesn't import the module has none of it in its C.
 
 ```calx
@@ -85,7 +87,7 @@ An imbalance of 2 means the busiest thread had twice its share, so the loop took
 
 ## The JSON
 
-`to_json` gives an object with `schema`, which is 1, `tool`, `"std.observe"`, and `findings`. Each has `kind`, `basis`, `name`, `message` and `values`. `basis` is always `"observed"`, which tells a fact about a run from one about the code.
+`to_json` gives an object with `schema`, which is 1, `tool`, `"std.observe"`, and `findings`. Each has `kind`, `basis`, `name`, `message` and `values`, as those of [`calx analyze --json`](../reference/command.md#finding-what-costs-time) do. `basis` is always `"observed"` here, where `calx analyze` says `"static"` or `"guess"`, which tells a fact about a run from one about the code.
 
 | `kind` | `values` |
 | --- | --- |

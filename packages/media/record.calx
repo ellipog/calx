@@ -1,0 +1,275 @@
+/// How packets lie in a file: in the segments a store keeps, and in a saved clip.
+///
+/// Each packet is a record with its own length and mark, so a file that was cut short or damaged gives
+/// all that's whole before the damage. A clip ends in a record that counts the others. One without it
+/// was never finished.
+///
+/// ```text
+/// file      8 bytes, "CMSEGM" or "CMCLIP" with 0 and 1, the version; then records
+/// record    4 bytes, N, the bytes of its body; 4 bytes, the body's `mark`; the body
+/// about     the first record's body is text about the whole, a `name value` on each line
+/// packet    id 8, pts 8, dts 8, duration 8, track 1, 1 for a keyframe 1, 0 2, then the packet's data
+/// end       N is 4,294,967,295. The body is 20 bytes: packets 8, bytes of data 8, and the `mark` 4 of
+///           every record's mark in turn
+/// ```
+///
+/// Numbers are little endian.
+import std.fs.{FsError}
+
+import files.{Files}
+import packet.{Packet}
+import picture.{mark, mark_more}
+
+/// What a file of records is.
+pub enum Holds {
+    /// A piece of what a store retains.
+    Segment
+    /// What was saved for good.
+    Clip
+}
+
+/// How many bytes a packet takes beside its data.
+pub const OVERHEAD: usize = 44
+
+const START: usize = 8
+const HEAD: usize = 8
+const BODY: usize = 36
+const END: usize = 20
+const LAST: u32 = u32.MAX
+
+/// The largest body that's believed. A length beyond it is damage.
+const LARGEST: u32 = 1 << 28
+
+fn put(out: mut List<u8>, x: u64, size: i32) {
+    for i in 0..size {
+        out.push(u8.wrap(x >> (i * 8)))
+    }
+}
+
+fn get(data: List<u8>, at: usize, size: i32) -> u64 {
+    var x: u64 = 0
+    for i in 0..size {
+        x |= u64(data[at + usize.wrap(i)]) << (i * 8)
+    }
+    return x
+}
+
+fn begins(holds: Holds) -> List<u8> {
+    let name = match holds {
+        Segment => "CMSEGM\0\u{1}",
+        Clip => "CMCLIP\0\u{1}",
+    }
+    return name.to_bytes()
+}
+
+/// Makes the bytes of a file, piece by piece.
+pub struct Writer {
+    holds: Holds
+    packets: u64 = 0
+    bytes: u64 = 0
+    marks: u32 = 2166136261
+}
+
+impl Writer {
+    pub fn new(holds: Holds) -> Writer {
+        return Writer { holds: holds }
+    }
+
+    fn record(mut self, body: List<u8>) -> List<u8> {
+        var out = List<u8>()
+        out.reserve(body.len() + HEAD)
+        put(mut out, u64(body.len()), 4)
+        var marked = List<u8>()
+        put(mut marked, u64(mark(body)), 4)
+        self.marks = mark_more(self.marks, marked)
+        out.extend(marked)
+        out.extend(body)
+        return out
+    }
+
+    /// The start of the file, with what's said about it.
+    pub fn start(mut self, about: String) -> List<u8> {
+        var out = begins(self.holds)
+        out.extend(self.record(about.to_bytes()))
+        return out
+    }
+
+    pub fn packet(mut self, p: Packet) -> List<u8> {
+        var body = List<u8>()
+        body.reserve(BODY + p.data.len())
+        put(mut body, p.id, 8)
+        put(mut body, u64.wrap(p.pts), 8)
+        put(mut body, u64.wrap(p.dts), 8)
+        put(mut body, u64.wrap(p.duration), 8)
+        put(mut body, u64(p.track), 1)
+        put(mut body, if p.key { 1 } else { 0 }, 1)
+        put(mut body, 0, 2)
+        body.extend(p.data)
+        self.packets += 1
+        self.bytes += u64(p.data.len())
+        return self.record(body)
+    }
+
+    /// The end, which says that nothing is missing.
+    pub fn end(self) -> List<u8> {
+        var body = List<u8>()
+        put(mut body, self.packets, 8)
+        put(mut body, self.bytes, 8)
+        put(mut body, u64(self.marks), 4)
+        var out = List<u8>()
+        put(mut out, u64(LAST), 4)
+        put(mut out, u64(mark(body)), 4)
+        out.extend(body)
+        return out
+    }
+}
+
+/// How the reading of a file ended.
+pub enum Ending {
+    /// There's more to read.
+    Open
+    /// It ended with the record that says all is there, and all was.
+    Whole
+    /// It stops after a whole record, or in the middle of one, as when its writer was stopped.
+    Cut
+    /// What follows isn't a record, or its bytes aren't those that were written.
+    Damaged
+}
+
+/// Reads a file a block at a time, up to where it stops making sense.
+pub struct Scanner {
+    path: String
+    size: u64
+    /// Where the next record starts.
+    at: u64
+    block: List<u8> = []
+    block_at: u64 = 0
+    counted: Writer
+    pub about: String = ""
+    pub ending: Ending = Ending.Open
+}
+
+/// How much is read at once.
+const BLOCK: usize = 1 << 20
+
+impl Scanner {
+    /// Opens a file, and reads what's said about it. `none` when it isn't a file of `holds`, however
+    /// it's called. One that's cut before its first record ends has nothing to read, and isn't
+    /// refused.
+    pub fn open<F: Files>(files: mut F, path: String, holds: Holds) -> Scanner? ! FsError {
+        let size = try files.size(path)
+        var s = Scanner { path: path.copy(), size: size, at: u64(START), counted: Writer.new(holds) }
+        let begin = try s.bytes(mut files, 0, usize.wrap(size.min(u64(START))))
+        if begin != begins(holds)[..begin.len()] {
+            return none
+        }
+        if begin.len() < START {
+            s.ending = Ending.Cut
+            return some(s)
+        }
+        if let body = try s.body(mut files) {
+            if let text = String.from_utf8(body) {
+                s.about = text
+            } else {
+                s.ending = Ending.Damaged
+            }
+        }
+        return some(s)
+    }
+
+    /// `n` bytes from `from`, all of which are in the file.
+    fn bytes<F: Files>(mut self, files: mut F, from: u64, n: usize) -> List<u8> ! FsError {
+        if from < self.block_at or from + u64(n) > self.block_at + u64(self.block.len()) {
+            self.block = try files.read(self.path, from, n.max(BLOCK))
+            self.block_at = from
+        }
+        let a = usize.wrap(from - self.block_at)
+        return self.block[a..(a + n).min(self.block.len())]
+    }
+
+    /// The next record's body, or `none` when there's none, with `ending` saying why.
+    fn body<F: Files>(mut self, files: mut F) -> List<u8>? ! FsError {
+        if self.ending != Ending.Open {
+            return none
+        }
+        let at = self.at
+        if at + u64(HEAD) > self.size {
+            self.ending = Ending.Cut
+            return none
+        }
+        let head = try self.bytes(mut files, at, HEAD)
+        if head.len() < HEAD {
+            self.ending = Ending.Cut
+            return none
+        }
+        let n = u32.wrap(get(head, 0, 4))
+        let size = if n == LAST { END } else { usize(n) }
+        if n != LAST and n > LARGEST {
+            self.ending = Ending.Damaged
+            return none
+        }
+        if at + u64(HEAD + size) > self.size {
+            self.ending = Ending.Cut
+            return none
+        }
+        let body = try self.bytes(mut files, at + u64(HEAD), size)
+        if body.len() < size {
+            self.ending = Ending.Cut
+            return none
+        }
+        if u64(mark(body)) != get(head, 4, 4) {
+            self.ending = Ending.Damaged
+            return none
+        }
+        if n == LAST {
+            // It's the last thing there, and counts just what was read.
+            let same = self.counted.end()[HEAD..] == body and at + u64(HEAD + END) == self.size
+            self.ending = if same { Ending.Whole } else { Ending.Damaged }
+            return none
+        }
+        self.at += u64(HEAD + size)
+        self.counted.marks = mark_more(self.counted.marks, head[4..])
+        return some(body)
+    }
+
+    /// The next packet, or `none` when there's none, with `ending` saying why.
+    pub fn next<F: Files>(mut self, files: mut F) -> Packet? ! FsError {
+        let body = (try self.body(mut files)) else return none
+        if body.len() < BODY or body[33] > 1 or body[34] != 0 or body[35] != 0 {
+            self.ending = Ending.Damaged
+            return none
+        }
+        self.counted.packets += 1
+        self.counted.bytes += u64(body.len() - BODY)
+        return some(Packet {
+            id: get(body, 0, 8), pts: i64.wrap(get(body, 8, 8)), dts: i64.wrap(get(body, 16, 8)), duration: i64.wrap(get(body, 24, 8)),
+            track: body[32], key: body[33] == 1, data: body[BODY..],
+        })
+    }
+
+    /// How many bytes the file has.
+    pub fn whole_size(self) -> u64 {
+        return self.size
+    }
+
+    /// How many bytes of the file have been read as whole records.
+    pub fn good(self) -> u64 {
+        return self.at
+    }
+}
+
+/// All of a file at once, for one that isn't large.
+pub struct Contents {
+    pub about: String
+    pub packets: List<Packet>
+    pub ending: Ending
+}
+
+pub fn read_all<F: Files>(files: mut F, path: String, holds: Holds) -> Contents? ! FsError {
+    var s = (try Scanner.open(mut files, path, holds)) else return none
+    var packets = List<Packet>()
+    while let p = try s.next(mut files) {
+        packets.push(p)
+    }
+    return some(Contents { about: s.about.copy(), packets: packets, ending: s.ending })
+}

@@ -3047,8 +3047,14 @@ static int l_open(request* r, lconn* c, cx_u64 deadline) {
     memset(&a, 0, sizeof a);
     a.sun_family = AF_UNIX;
     char p[sizeof a.sun_path + 64];
-    if (strchr(r->host, '/')) snprintf(p, sizeof p, "%s", r->host);
-    else snprintf(p, sizeof p, "/tmp/calx-local-%u/%s", (unsigned)getuid(), r->host);
+    if (strchr(r->host, '/')) {
+        snprintf(p, sizeof p, "%s", r->host);
+    } else {
+        int n = snprintf(p, sizeof p, "/tmp/calx-local-%u", (unsigned)getuid());
+        r->code = cx_own_folder(p);
+        if (r->code) return E_CONNECT;
+        snprintf(p + n, sizeof p - (size_t)n, "/%s", r->host);
+    }
     if (strlen(p) >= sizeof a.sun_path) return E_BAD_URL;
     memcpy(a.sun_path, p, strlen(p) + 1);
     c->fd = socket(AF_UNIX, SOCK_STREAM, 0);

@@ -1,0 +1,69 @@
+// NVIDIA's encoder on NVIDIA's GPU, with small pictures drawn there. tests/packages/nvenc.calx runs
+// these where CALX_HARDWARE has `nvidia`.
+module tests.nvenc
+
+import media.encoder.{Format}
+import trial
+import trial.{gpu, settings}
+import winmedia.encoding.{Maker}
+
+const VENDOR: u32 = 0x10de
+
+// 05-ENC-NVENC.
+@test
+fn nv12_decodes_to_what_was_drawn() {
+    trial.encodes(Maker.Nvenc, gpu(VENDOR)!, settings(Format.Nv12))
+}
+
+@test
+fn bgra_decodes_to_what_was_drawn() {
+    trial.encodes(Maker.Nvenc, gpu(VENDOR)!, settings(Format.Bgra8))
+}
+
+@test
+fn b_frames_come_in_the_order_to_decode_them() {
+    for count in [1u32, 2] {
+        var s = settings(Format.Nv12)
+        s.b_frames = count
+        trial.encodes(Maker.Nvenc, gpu(VENDOR)!, s)
+    }
+}
+
+@test
+fn it_keeps_the_rate() {
+    trial.keeps_the_rate(Maker.Nvenc, gpu(VENDOR)!)
+}
+
+// 05-ENC-QUERY.
+@test
+fn it_does_what_it_says() {
+    trial.does_what_it_says(Maker.Nvenc, gpu(VENDOR)!)
+}
+
+// 05-ENC-VALIDATE and 05-ENC-FORMAT.
+@test
+fn what_it_has_not_got_is_refused() {
+    trial.refuses(Maker.Nvenc, gpu(VENDOR)!)
+}
+
+// 05-ENC-SATURATED.
+@test
+fn a_full_one_pushes_back() {
+    trial.pushes_back(Maker.Nvenc, gpu(VENDOR)!)
+}
+
+// 05-ENC-RESET.
+@test
+fn it_starts_again_at_a_keyframe() {
+    trial.starts_again(Maker.Nvenc, gpu(VENDOR)!)
+}
+
+@test
+fn it_goes_on_after_a_flush() {
+    trial.goes_on_after_a_flush(Maker.Nvenc, gpu(VENDOR)!)
+}
+
+@test
+fn all_goes_back() {
+    trial.gives_all_back(Maker.Nvenc, VENDOR)
+}

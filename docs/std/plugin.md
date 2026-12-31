@@ -395,7 +395,8 @@ What a call can reach is only memory, so resetting its heap is enough to undo it
 - What a call or a read is given or gives back, and an instance's state and input, can't be or hold a pointer, a `Sender`, a `Receiver`, a `Thread`, a `Library`, an `Arena`, a `Shared` value, a `dyn` value, or a type marked `@handle`, such as a `Heap`.
 - A closure can't read a captured value that holds a `Shared`, a `Sender`, a `Receiver`, an `Arena`, an `ArenaList` or a `dyn` value.
 - A `Heap` can run one call at a time: calling `run` on a heap from inside its own call, or from two threads at once, panics, as do resetting and freeing a heap while a call is running in it.
-- Inside a call, `Thread.spawn` panics, since the thread would outlive the heap, and so does sending to or making a sender for a queue made outside it. A `parallel for` runs on the call's own thread, one iteration after another, with the result it would have on many.
+- Inside a call, `Thread.spawn` panics, since the thread would outlive the heap. A `parallel for` runs on the call's own thread, one iteration after another, with the result it would have on many.
+- A call can only use queues made in its own heap. Even in a host callback, [copying a value that holds a sender](thread.md#queues) shares that sender, so it panics for a host queue even if the callback sends nothing. An optional sender set to `none` has nothing to share. Keep the queue in the host and return the data for the host to send.
 
 ```calx
 import std.plugin.{Heap}

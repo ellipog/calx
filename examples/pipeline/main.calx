@@ -1,0 +1,56 @@
+// Records ten made-up seconds in no time, saves the last five to a clip in a folder, and plays it.
+//
+//     calx run examples/pipeline/main.calx -- FOLDER
+//
+// Nothing of the screen, a sound device or a graphics card is used: frames, sound, device and encoder are
+// all made up, so it does the same on every computer.
+import media.files.{Disk}
+import media.store.{claim, DiskConfig, DiskWindow}
+import media.time.{TICKS}
+import std.env.{args}
+import std.random.{Random}
+
+import clip.{play}
+import pipeline.{Pipeline}
+import rig.{config, encoder, plan, Rig}
+
+fn main() {
+    let a = args()
+    if a.len() != 1 {
+        println("usage: calx run examples/pipeline/main.calx -- FOLDER")
+        return
+    }
+    let folder = a[0].copy()
+    let state = "{folder}/state"
+    var random = Random.system()
+    let session = random.next_u64() | 1
+    var files = Disk.new()
+    if let err(e) = claim(mut files, state) {
+        println("{state}: {e}")
+        return
+    }
+    let store = DiskWindow.new(files, state, session, DiskConfig { window: config() })
+    var p = plan(session)
+    p.clips = folder.copy()
+    p.state = state.copy()
+    var r = Rig.new(Pipeline.new(p, encoder(), store, Disk.new()))
+    _ = r.p.start(0)
+    r.run(10000)
+    let save = r.save(5000, "clip-{session:016x}")
+    println(r.wait(save))
+    r.turn()
+    if let path = r.saved() {
+        match play(mut r.p.files, path) {
+            ok(c) => println("{c.shown.len()} pictures and {c.heard.len()} sounds on {c.tracks} tracks, {c.duration() * 1000 / TICKS} ms"),
+            err(e) => println(e),
+        }
+    }
+    _ = r.p.stop(r.now)
+    r.run(500)
+    println("{r.p.machine.path()}")
+    if let err(e) = r.p.store.remove_all() {
+        println("the store's files stay in {state}: {e}")
+    }
+    r.p.store.files.end()!
+    r.p.files.end()!
+}

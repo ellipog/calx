@@ -1,0 +1,71 @@
+// Where `@assume` and the contracts' own attributes can go, and what they take.
+extern "C" {
+    @assume(no_alloc)    // error: `@assume` needs a reason, since nothing checks it
+    fn a1(x: i32)
+
+    @assume(no_alloc, reason: " ")    // error: `@assume` needs a reason, since nothing checks it
+    fn a2(x: i32)
+
+    @assume(reason: "it's small")    // error: `@assume` takes what's assumed, such as `@assume(no_alloc, reason: "...")`
+    fn a3(x: i32)
+
+    @assume(fast, reason: "it's small")    // error: `@assume` takes names of what's assumed, which are `no_alloc`, `no_blocking`
+    fn a4(x: i32)
+
+    @assume(no_alloc, because: "it's small")    // error: `@assume` takes what's assumed, then `reason:` and why that's true
+    fn a5(x: i32)
+
+    @assume("no_alloc", reason: "it's small")    // error: `@assume` takes names of what's assumed
+    fn a6(x: i32)
+
+    @no_alloc    // error: `@no_alloc` is checked, and there's nothing of a C function to check; what's known of one is said with `@assume(no_alloc, reason: "...")`
+    fn a7(x: i32)
+
+    @assume(no_alloc, reason: "it's small")
+    @assume(no_blocking, reason: "it's small")    // error: what's assumed of `a8` is already said
+    fn a8(x: i32)
+}
+
+@assume(no_alloc, reason: "it's mine")    // error: `@assume` is for a C function, or a block of them; what a function written in Calx does is checked, not assumed
+pub fn mine() {
+}
+
+@realtime    // error: `@realtime` is for a function
+pub struct Point {
+    x: i32
+}
+
+@no_alloc("always")    // error: `@no_alloc` takes no arguments
+pub fn often() {
+}
+
+@no_alloc
+@no_alloc    // error: `@no_alloc` is already on `twice`
+pub fn twice() {
+}
+
+@realtime    // error: `@realtime` is checked, and there's nothing of a C function to check
+extern "C" {
+    fn a9(x: i32)
+}
+
+@assume(no_alloc, reason: "none of them keep anything")
+extern "C" {
+    @assume(realtime, reason: "nor wait")    // error: what's assumed of `a10` is already said
+    fn a10(x: i32)
+}
+
+fn main() {
+    unsafe {
+        a10(1)
+        a1(1)
+        a2(1)
+        a3(1)
+        a4(1)
+        a5(1)
+        a6(1)
+        a7(1)
+        a8(1)
+        a9(1)
+    }
+}

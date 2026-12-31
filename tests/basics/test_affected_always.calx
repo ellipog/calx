@@ -1,0 +1,202 @@
+// The tests `calx test --affected` always runs, as what they find can change without the program changing:
+// those that use files, the network, the clock, chance, the environment, another program, a thread, the
+// terminal, the commit it was built from, an address, or C that Calx can't look into, also through a
+// function that came out of a queue, a value the whole program shares, or a library opened as it runs.
+// Those that only look like it are left out.
+// mode: once
+// needs: git
+import std.env.{variable}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write_text}
+import std.process.{Command}
+
+const TESTS: str = #"
+import std.build.{build_id}
+import std.build_info.{build_info}
+import std.c.{CLibrary}
+import std.env.{os, variable}
+import std.fs.{exists}
+import std.io.{flush}
+import std.memory.{Global}
+import std.net.{host_name}
+import std.process.{Command}
+import std.random.{Random}
+import std.thread.{Task}
+import std.time.{Timestamp}
+
+extern "C" fn abs(a: i32) -> i32
+
+struct Idle {}
+impl Task for Idle { fn run(own self) {} }
+
+struct Work { run: fn(i32) -> i32 }
+
+fn next(n: i32) -> i32 { return n + 1 }
+fn call(run: fn(i32) -> i32) -> i32 { return run(1) }
+
+@test
+fn files() { assert(not exists("nowhere")) }
+@test
+fn network() { assert(host_name() != "") }
+@test
+fn clock() { assert(unsafe { Timestamp.now() }.unix_ms > 0) }
+@test
+fn chance() {
+    var r = Random.system()
+    assert(r.next_u64() != r.next_u64())
+}
+@test
+fn environment() { assert(variable("CALX_NOWHERE") == none) }
+@test
+fn process() {
+    match Command.new("no such program").output() {
+        ok(_) => panic("there is one"),
+        err(_) => {},
+    }
+}
+@test
+fn thread() {
+    let t = unsafe { Thread.spawn(Idle {}) }
+    t.join()
+}
+@test
+fn terminal() { flush() }
+@test
+fn branch() { assert(build_info().branch == "one") }
+@test
+fn build() { assert(build_id().len() > 0) }
+@test
+fn address() {
+    let b: List<u8> = [1]
+    assert(unsafe { b.as_ptr().addr() } != 0)
+}
+@test
+fn foreign() { assert(unsafe { abs(-1) } == 1) }
+@test
+fn opened() {
+    match unsafe { CLibrary.open("no such library") } {
+        ok(_) => panic("there is one"),
+        err(_) => {},
+    }
+}
+@test
+fn from_shared() {
+    unsafe { Global<Work>.put(Work { run: next }) }
+    let w = unsafe { Global<Work>.take() }!
+    assert((w.run)(1) == 2)
+}
+@test
+fn from_queue() {
+    var jobs = Receiver<Work>()
+    var send = jobs.sender()
+    send.send(Work { run: next })
+    let w = jobs.next()!
+    assert((w.run)(1) == 2)
+}
+
+@test
+fn seeded() {
+    var r = Random.new(1)
+    assert(r.next_u64() != r.next_u64())
+}
+@test
+fn system() { assert(os() != "") }
+@test
+fn handed_over() { assert(call(next) == 2) }
+"#
+
+fn test(dir: String) {
+    let cmd = Command.new(variable("CALX") ?? String("calx")).dir("{dir}/app").env("CALX_CACHE", "{dir}/cache")
+    let o = cmd.args(["test", "t.calx", "--affected", "--explain"]).output()!
+    for line in "{o.error_text()}{o.text()}".lines() {
+        if not line.starts_with("ok ") {
+            println(if line.contains(" passed, ") { line[0..line.find(" (") ?? line.len()] } else { line.copy() })
+        }
+    }
+    println("status {o.status.code ?? -1}")
+}
+
+fn git(dir: String, args: List<String>) {
+    let o = Command.new("git").dir("{dir}/app").args(args).output()!
+    assert(o.status.success(), o.error_text())
+}
+
+fn main() {
+    let dir = temp_dir()!
+    make_dir_all("{dir}/app")!
+    write_text("{dir}/app/t.calx", TESTS)!
+    git(dir.copy(), ["init", "--quiet"])
+    git(dir.copy(), ["symbolic-ref", "HEAD", "refs/heads/one"])
+    test(dir.copy())
+    println("--")
+    test(dir.copy())
+    // Not one byte of the program changes, but the branch it's built from does.
+    git(dir.copy(), ["symbolic-ref", "HEAD", "refs/heads/two"])
+    println("--")
+    test(dir.copy())
+    remove_dir_all(dir)!
+    // out: run   files: it always runs, as it can use files (`std.fs.exists`)
+    // out: run   network: it always runs, as it can use the network (`std.net.host_name`)
+    // out: run   clock: it always runs, as it can read the clock or wait (`std.time.Timestamp.now`)
+    // out: run   chance: it always runs, as it can use the system's random numbers (`std.random.Random.system`)
+    // out: run   environment: it always runs, as it can read the environment (`std.env.variable`)
+    // out: run   process: it always runs, as it can use other processes or signals (`std.process.Command.output`)
+    // out: run   thread: it always runs, as it can use threads or queues
+    // out: run   terminal: it always runs, as it can use the terminal (`std.io.flush`)
+    // out: run   branch: it always runs, as it can read the environment (`std.build_info.build_info`)
+    // out: run   build: it always runs, as it can read the environment (`std.build.build_id`)
+    // out: run   address: it always runs, as it can tell where things are in memory
+    // out: run   foreign: it always runs, as it can run code Calx can't look into (`abs`)
+    // out: run   opened: it always runs, as it can run code Calx can't look into (`std.c.CLibrary.open`)
+    // out: run   from_shared: it always runs, as it can use what the whole program shares (`std.memory.Global<Work>.put`)
+    // out: run   from_queue: it always runs, as it can use threads or queues
+    // out: run   seeded: it hasn't run before
+    // out: run   system: it hasn't run before
+    // out: run   handed_over: it hasn't run before
+    // out: 18 passed, 0 failed
+    // out: status 0
+    // out: --
+    // out: run   files: it always runs, as it can use files (`std.fs.exists`)
+    // out: run   network: it always runs, as it can use the network (`std.net.host_name`)
+    // out: run   clock: it always runs, as it can read the clock or wait (`std.time.Timestamp.now`)
+    // out: run   chance: it always runs, as it can use the system's random numbers (`std.random.Random.system`)
+    // out: run   environment: it always runs, as it can read the environment (`std.env.variable`)
+    // out: run   process: it always runs, as it can use other processes or signals (`std.process.Command.output`)
+    // out: run   thread: it always runs, as it can use threads or queues
+    // out: run   terminal: it always runs, as it can use the terminal (`std.io.flush`)
+    // out: run   branch: it always runs, as it can read the environment (`std.build_info.build_info`)
+    // out: run   build: it always runs, as it can read the environment (`std.build.build_id`)
+    // out: run   address: it always runs, as it can tell where things are in memory
+    // out: run   foreign: it always runs, as it can run code Calx can't look into (`abs`)
+    // out: run   opened: it always runs, as it can run code Calx can't look into (`std.c.CLibrary.open`)
+    // out: run   from_shared: it always runs, as it can use what the whole program shares (`std.memory.Global<Work>.put`)
+    // out: run   from_queue: it always runs, as it can use threads or queues
+    // out: skip  seeded: it passed with all it uses as it is now
+    // out: skip  system: it passed with all it uses as it is now
+    // out: skip  handed_over: it passed with all it uses as it is now
+    // out: 15 passed, 0 failed, 3 unchanged
+    // out: status 0
+    // out: --
+    // out: run   files: it always runs, as it can use files (`std.fs.exists`)
+    // out: run   network: it always runs, as it can use the network (`std.net.host_name`)
+    // out: run   clock: it always runs, as it can read the clock or wait (`std.time.Timestamp.now`)
+    // out: run   chance: it always runs, as it can use the system's random numbers (`std.random.Random.system`)
+    // out: run   environment: it always runs, as it can read the environment (`std.env.variable`)
+    // out: run   process: it always runs, as it can use other processes or signals (`std.process.Command.output`)
+    // out: run   thread: it always runs, as it can use threads or queues
+    // out: run   terminal: it always runs, as it can use the terminal (`std.io.flush`)
+    // out: run   branch: it always runs, as it can read the environment (`std.build_info.build_info`)
+    // out: run   build: it always runs, as it can read the environment (`std.build.build_id`)
+    // out: run   address: it always runs, as it can tell where things are in memory
+    // out: run   foreign: it always runs, as it can run code Calx can't look into (`abs`)
+    // out: run   opened: it always runs, as it can run code Calx can't look into (`std.c.CLibrary.open`)
+    // out: run   from_shared: it always runs, as it can use what the whole program shares (`std.memory.Global<Work>.put`)
+    // out: run   from_queue: it always runs, as it can use threads or queues
+    // out: skip  seeded: it passed with all it uses as it is now
+    // out: skip  system: it passed with all it uses as it is now
+    // out: skip  handed_over: it passed with all it uses as it is now
+    // out: FAIL  branch: exit status 101
+    // out:     panic at t.calx:52:15: assertion failed
+    // out:     	at t.branch(t.calx:52)
+    // out: 14 passed, 1 failed, 3 unchanged
+    // out: status 1
+}

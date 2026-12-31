@@ -1,0 +1,185 @@
+/// A network in memory whose messages come late, twice, in another order or not at all, as it's told.
+/// It has no clock and no threads: time passes when it's told to, so everything happens the same way
+/// each time.
+///
+/// Its rules:
+///
+/// - Ends are numbers that the test picks. A message goes from one to another, whole or not at all.
+/// - Each takes a time between the two delays, as the seed has it. Those that arrive at one moment come
+///   in the order they were sent.
+/// - An ordered network never lets one message pass another between the same two ends, as a socket
+///   doesn't. One that isn't ordered lets the faster one arrive first.
+/// - Of every thousand messages, so many are lost and so many come twice, as the seed has it, but for
+///   those a test loses by `lose_next`.
+/// - A message with a time limit that hasn't arrived by then never does.
+/// - One that's cancelled before it arrives never does either.
+/// - Two ends that are cut off from each other lose what's on its way between them and all that's sent
+///   until they're joined again.
+/// - Each message's fate can be asked for, by its number.
+module fake.net
+
+import std.random.{Random}
+
+/// What came of a message.
+pub enum Fate {
+    OnItsWay
+    Arrived
+    Lost
+    Cancelled
+    TimedOut
+}
+
+/// A message that arrived.
+pub struct Arrived {
+    pub number: u64
+    pub from: u32
+    pub bytes: List<u8>
+}
+
+struct Moving {
+    number: u64
+    from: u32
+    to: u32
+    at: u64
+    until: u64
+    bytes: List<u8>
+}
+
+pub struct FakeNet {
+    random: Random
+    least: u64
+    most: u64
+    ordered: bool
+    time: u64 = 0
+    losing: u32 = 0
+    doubling: u32 = 0
+    lose: u32 = 0
+    cuts: List<(u32, u32)> = []
+    moving: List<Moving> = []
+    here: List<(u32, Arrived)> = []
+    fates: List<Fate> = []
+}
+
+impl FakeNet {
+    /// Messages take from `least` to `most` nanoseconds.
+    pub fn new(seed: u64, least: u64, most: u64, ordered: bool) -> FakeNet {
+        assert(least <= most and most < 1 << 62)
+        return FakeNet { random: Random.new(seed), least: least, most: most, ordered: ordered }
+    }
+
+    /// Loses `losing` messages of a thousand from now on, and gives `doubling` of them twice.
+    pub fn set_faults(mut self, losing: u32, doubling: u32) {
+        self.losing = losing
+        self.doubling = doubling
+    }
+
+    /// Loses the next `n` messages.
+    pub fn lose_next(mut self, n: u32) {
+        self.lose = n
+    }
+
+    pub fn now(self) -> u64 {
+        return self.time
+    }
+
+    fn is_cut(self, a: u32, b: u32) -> bool {
+        return self.cuts.contains((a.min(b), a.max(b)))
+    }
+
+    /// Cuts two ends off from each other.
+    pub fn cut(mut self, a: u32, b: u32) {
+        if not self.is_cut(a, b) {
+            self.cuts.push((a.min(b), a.max(b)))
+        }
+        for m in self.moving {
+            if (m.from == a and m.to == b) or (m.from == b and m.to == a) {
+                self.fates[usize.wrap(m.number)] = Fate.Lost
+            }
+        }
+        self.moving.retain(|m| not ((m.from == a and m.to == b) or (m.from == b and m.to == a)))
+    }
+
+    pub fn join(mut self, a: u32, b: u32) {
+        self.cuts.retain(|c| c != (a.min(b), a.max(b)))
+    }
+
+    fn delay(mut self) -> u64 {
+        return self.least + self.random.below(self.most - self.least + 1)
+    }
+
+    /// Sends a message, and gives its number. It has `limit` nanoseconds to arrive in, if there's one.
+    pub fn send(mut self, from: u32, to: u32, bytes: List<u8>, limit: u64? = none) -> u64 {
+        let number = u64(self.fates.len())
+        self.fates.push(Fate.OnItsWay)
+        let is_lost = self.random.below(1000) < u64(self.losing)
+        let copies = if self.random.below(1000) < u64(self.doubling) { 2 } else { 1 }
+        if self.lose > 0 or is_lost or self.is_cut(from, to) {
+            self.lose = self.lose.saturating_sub(1)
+            self.fates[usize.wrap(number)] = Fate.Lost
+            return number
+        }
+        for _ in 0..copies {
+            var at = self.time + self.delay()
+            if self.ordered {
+                for m in self.moving {
+                    if m.from == from and m.to == to {
+                        at = at.max(m.at)
+                    }
+                }
+            }
+            let until = if let l = limit { self.time.saturating_add(l) } else { u64.MAX }
+            let i = self.moving.count(|m| m.at <= at)
+            self.moving.insert(i, Moving { number: number, from: from, to: to, at: at, until: until, bytes: bytes.copy() })
+        }
+        return number
+    }
+
+    /// Takes a message back. `false` when it has arrived, or is lost already.
+    pub fn cancel(mut self, number: u64) -> bool {
+        if self.fate(number) != Fate.OnItsWay {
+            return false
+        }
+        self.moving.retain(|m| m.number != number)
+        self.fates[usize.wrap(number)] = Fate.Cancelled
+        return true
+    }
+
+    pub fn fate(self, number: u64) -> Fate {
+        return self.fates[usize.wrap(number)]
+    }
+
+    /// Lets time pass.
+    pub fn advance(mut self, ns: u64) {
+        self.time += ns
+        while not self.moving.is_empty() and self.moving[0].at.min(self.moving[0].until) <= self.time {
+            let m = self.moving.remove(0)
+            if m.at > m.until {
+                if self.fates[usize.wrap(m.number)] == Fate.OnItsWay {
+                    self.fates[usize.wrap(m.number)] = Fate.TimedOut
+                }
+                continue
+            }
+            self.fates[usize.wrap(m.number)] = Fate.Arrived
+            self.here.push((m.to, Arrived { number: m.number, from: m.from, bytes: m.bytes }))
+        }
+        // Those behind the first may have run out of time too.
+        for m in self.moving {
+            if m.until <= self.time and self.fates[usize.wrap(m.number)] == Fate.OnItsWay {
+                self.fates[usize.wrap(m.number)] = Fate.TimedOut
+            }
+        }
+        let time = self.time
+        self.moving.retain(|m| m.until > time)
+    }
+
+    /// How long until the next message arrives, or `none` when there's none on its way.
+    pub fn next_time(self) -> u64? {
+        return if self.moving.is_empty() { none } else { some(self.moving[0].at - self.time) }
+    }
+
+    /// The next message that has arrived at `end`.
+    pub fn take(mut self, end: u32) -> Arrived? {
+        let i = self.here.position(|h| h.0 == end) else return none
+        return some(self.here.remove(i).1)
+    }
+}

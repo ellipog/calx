@@ -1,0 +1,140 @@
+// What `@bounded` takes: loops over ranges and collections, and loops that count to a number that's fixed
+// while they run.
+import std.kernels.{sum_f32}
+import std.math.{cos, sin, tan}
+
+struct Cursor {
+    at: usize
+    ends: usize
+}
+
+@bounded
+fn sum(xs: List<i32>) -> i32 {
+    var n = 0
+    for x in xs {
+        n += x
+    }
+    for i in 0..xs.len() {
+        n += xs[i]
+    }
+    return n
+}
+
+@bounded
+fn up(n: i32) -> i32 {
+    var i = 0
+    var turns = 0
+    while i < n {
+        turns += 1
+        i += 1
+    }
+    return turns
+}
+
+@bounded
+fn down(xs: List<i32>) -> i32 {
+    var i = xs.len()
+    var last = 0
+    while i > 0 and last == 0 {
+        i -= 1
+        last = xs[i]
+    }
+    return last
+}
+
+// By eights, and then one by one.
+@bounded
+fn by_eights(xs: mut List<i32>) -> usize {
+    var i: usize = 0
+    while i + 8 <= xs.len() {
+        xs[i] = 1
+        i += 8
+    }
+    while i < xs.len() {
+        xs[i] = 2
+        if xs[i] > 5 {
+            i += 2
+        }
+        i += 1
+    }
+    return i
+}
+
+@bounded
+fn to_ten() -> i32 {
+    var i = 0
+    while i <= 10 {
+        i += 3
+    }
+    return i
+}
+
+// A retry that gives up, which `for` over a range is.
+@bounded
+unsafe fn add_one(p: *i32) -> i32? {
+    unsafe {
+        for _ in 0..8 {
+            let v = p.atomic_load_acquire()
+            if p.atomic_cas_acq_rel(v, v + 1) {
+                return some(v)
+            }
+        }
+    }
+    return none
+}
+
+@bounded
+fn field(c: Cursor) -> usize {
+    var i = c.at
+    while i < c.ends {
+        i += 1
+    }
+    return i
+}
+
+// Allocating and printing are other contracts' business.
+@bounded
+fn show(n: i32) {
+    for i in 0..n {
+        println("turn {i}")
+    }
+}
+
+// At most two steps in a turn, whichever way it goes, which end before the type does.
+@bounded
+fn two_steps() -> i32 {
+    var i: u8 = 0
+    var turns = 0
+    while i < 253 {
+        i += 1
+        if turns % 2 == 0 {
+            i += 1
+        } else if turns > 200 {
+            i += 1
+        } else {
+            turns += 10
+        }
+        turns += 1
+    }
+    return turns
+}
+
+// What sound is made with, from the standard library.
+@realtime
+fn tone(xs: List<f32>, at: f64) -> f64 {
+    return sin(at) + cos(at) + tan(at) + f64(sum_f32(xs))
+}
+
+fn main() {
+    println("{tone([1.0, 2.0], 0.0)} {tone([], 1.0e22) < 1.0e9}")    // out: 4.0 true
+    println("{two_steps()}")    // out: 305
+    println("{sum([1, 2])} {up(4)} {down([1, 2, 0])} {to_ten()} {field(Cursor { at: 1, ends: 4 })}")    // out: 6 4 2 12 4
+    var xs: List<i32> = [0; 10].to_list()
+    println("{by_eights(mut xs)} {xs}")    // out: 10 [1, 0, 0, 0, 0, 0, 0, 0, 2, 2]
+    var n: List<i32> = [41]
+    let was = unsafe { add_one(n.as_mut_ptr()) }
+    println("{was} {n[0]}")    // out: some(41) 42
+    show(2)
+    // out: turn 0
+    // out: turn 1
+}

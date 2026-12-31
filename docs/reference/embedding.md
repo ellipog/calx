@@ -139,7 +139,7 @@ void core_stop(uint8_t* core);
 
 Each function's `///` comment is copied into it. Calx's types are C's: `i32` is `int32_t`, `usize` is `size_t`, `bool` is `bool`, `*T` is `T*`, `*const T` is `const T*`, and an `extern "C" fn` is a function pointer.
 
-Text crosses as a pointer and a length. `String.from_utf8` gives `none` for bytes that aren't UTF-8, so the function can say so to C, as `text_at` above does.
+Text crosses as a pointer and a length. `String.from_utf8` gives `none` for bytes that aren't UTF-8, so the function can say so to C, as `text_at` above does. A host whose text is UTF-16 has [`std.text.utf16`](../std/text-utf16.md).
 
 ### Structs
 

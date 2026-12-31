@@ -49,7 +49,9 @@
  * bzip2/libbzip2 version 1.0.8 of 13 July 2019 */
 #include "calx_rt.h"
 
+#ifndef __wasm__
 #include <string.h>
+#endif
 
 /* What cx_bz2_run gives: the stream ended, `out` is full, or why it stopped. std.bz2 reads these. */
 #define BZ_END 0

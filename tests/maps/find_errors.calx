@@ -4,6 +4,14 @@ fn make() -> Map<i32, String> {
     return Map()
 }
 
+struct Holder {
+    items: Map<i32, String>
+}
+
+fn maybe() -> Map<i32, String>? {
+    return none
+}
+
 fn main() {
     var m = Map<i32, String>()
     m.insert(1, String("one"))
@@ -12,6 +20,21 @@ fn main() {
         some(s) => println("{s}")
         none => println("none")
     }
+    let fields = JavaHashMap<String, String>()
+    _ = fields.find("result") != none    // error: To test for the key, use `fields.contains("result")`
+    _ = fields.find("result") == none    // error: To test for the key, use `not fields.contains("result")`
+    _ = none != m.find(1)                // error: To test for the key, use `m.contains(1)`
+    _ = none == m.find(1)                // error: To test for the key, use `not m.contains(1)`
+    _ = m.find(                          // error: To test for the key, use `m.contains("x")`
+        "x"                              // error: expected `i32`, found `str`
+    ) != none
+    _ = none                             // error: can't tell what kind of optional `none` is
+    let pair = (1, 2)
+    let holder = Holder { items: make() }
+    _ = m.find((pair).0) != none    // error: To test for the key, use `m.contains((pair).0)`
+    _ = ((holder).items).find(1) != none    // error: To test for the key, use `holder.items.contains(1)`
+    _ = (holder).items.find(1) == none    // error: To test for the key, use `not holder.items.contains(1)`
+    _ = (maybe() ?? make()).find(1) != none    // error: To test for the key, use `(maybe() ?? make()).contains(1)`
     var counts = Map<i32, i32>()
     println("{counts.find(1)}")  // error: `find` gives a view of the value where it is, so it's what `if let`, `while let` or `let ... else` matches: `if let v = m.find(key) { ... }`; `get` gives a copy
     let fixed = Map<i32, i32>()

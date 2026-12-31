@@ -1,0 +1,109 @@
+// How `calx test --compare` ends: 0 when every test passes and gives the same each way, 1 when one fails or
+// differs, when no test's name holds what's asked for, and when there are none or it doesn't build, and 2 for
+// options that don't go together. The totals of `--json` count the same tests.
+// Finding none is an error for `--affected` and `--all` too.
+// mode: once
+import std.env.{variable}
+import std.fs.{remove_dir_all, temp_dir, write_text}
+import std.json.{parse}
+import std.process.{Command, output_all}
+
+const TESTS: str = #"
+import std.pool.{workers}
+
+@test
+fn same() { println("{1 + 1}") }
+// A line of ordinary output, even though it looks like a panic's stack trace.
+@test
+fn differs() { println("\tat {unsafe { workers() } == 1}") }
+@test
+fn fails() { assert(1 + 1 == 3) }
+"#
+
+const EXITS: str = #"
+import std.process.{exit}
+import std.pool.{workers}
+@test
+fn exits() { exit(if unsafe { workers() } == 1 { 3u8 } else { 4u8 }) }
+"#
+
+fn main() {
+    let dir = temp_dir()!
+    write_text("{dir}/exits.calx", EXITS)!
+    write_text("{dir}/t.calx", TESTS)!
+    write_text("{dir}/empty.calx", "")!
+    write_text("{dir}/none.calx", "fn main() \{\}\n")!
+    write_text("{dir}/wrong.calx", "@test\nfn t() \{ assert(1) \}\n")!
+    let asked: List<str> = [
+        "t.calx same", "t.calx differs", "t.calx fails", "t.calx", "t.calx nothing", "empty.calx", "none.calx", "wrong.calx",
+        "nowhere.calx", "t.calx --release", "t.calx --affected", "t.calx --all", "t.calx --save", "t.calx --replay 0 same", "t.calx --workers 2",
+        "t.calx --explain", "t.calx --fast", "exits.calx",
+    ]
+    var commands = List<Command>()
+    for json in [false, true] {
+        for line in asked {
+            var args: List<String> = ["test", "--compare"]
+            if json {
+                args.push("--json")
+            }
+            for w in line.split(" ") {
+                args.push(w.copy())
+            }
+            commands.push(Command.new(variable("CALX") ?? String("calx")).dir(dir.copy()).env("CALX_CACHE", "{dir}/cache").args(args))
+        }
+    }
+    let ran = output_all(commands, 3)!
+    for (i, line) in asked.enumerate() {
+        let o = ran[i].copy()
+        let j = ran[i + asked.len()].copy()
+        let all = "{o.text()}{o.error_text()}".lines()
+        // The last line has the totals, or the errors.
+        assert(not all.is_empty(), line)
+        let last = if o.text().is_empty() { all[0].copy() } else { all[all.len() - 1].copy() }
+        println("{o.status.code ?? -1} {line}: {last}")
+        assert(o.status.code == j.status.code, "{j.text()}{j.error_text()}")
+        if o.text().contains(" differ") {
+            let totals = parse(j.text().lines()[j.text().lines().len() - 1])!
+            println("  {totals}")
+        }
+    }
+    // No tests is an error for the others too, and not that nothing had to run.
+    for line in ["--affected empty.calx", "--affected none.calx", "--all empty.calx", "--all none.calx", "--affected --explain t.calx nothing"] {
+        var args: List<String> = ["test"]
+        for w in line.split(" ") {
+            args.push(w.copy())
+        }
+        let o = Command.new(variable("CALX") ?? String("calx")).dir(dir.copy()).env("CALX_CACHE", "{dir}/cache").args(args).output()!
+        println("{o.status.code ?? -1} {line}: {o.text()}{o.error_text().trim()}")
+    }
+    remove_dir_all(dir)!
+    // out: 0 t.calx same: 1 passed, 0 failed, 0 differ
+    // out:   {"schema":1,"passed":1,"failed":0,"differs":0}
+    // out: 1 t.calx differs: 0 passed, 0 failed, 1 differ
+    // out:   {"schema":1,"passed":0,"failed":0,"differs":1}
+    // out: 1 t.calx fails: 0 passed, 1 failed, 0 differ
+    // out:   {"schema":1,"passed":0,"failed":1,"differs":0}
+    // out: 1 t.calx: 1 passed, 1 failed, 1 differ
+    // out:   {"schema":1,"passed":1,"failed":1,"differs":1}
+    // out: 1 t.calx nothing: calx: no test's name holds `nothing`
+    // out: 1 empty.calx: calx: empty.calx has no tests; a test is a function marked `@test`
+    // out: 1 none.calx: calx: none.calx has no tests; a test is a function marked `@test`
+    // out: 1 wrong.calx: wrong.calx:2:17: error: expected `bool`, found `i32`
+    // out: 1 nowhere.calx: calx: can't read nowhere.calx
+    // out: 2 t.calx --release: calx: --compare runs the tests in debug and in release, so it doesn't take --release
+    // out: 2 t.calx --affected: calx: --compare runs every test, so it doesn't go with --affected or --all
+    // out: 2 t.calx --all: calx: --compare runs every test, so it doesn't go with --affected or --all
+    // out: 2 t.calx --save: calx: --compare keeps no inputs, so it doesn't take --save
+    // out: 1 t.calx --replay 0 same: 0 passed, 1 failed, 0 differ
+    // out:   {"schema":1,"passed":0,"failed":1,"differs":0}
+    // out: 2 t.calx --workers 2: calx: --compare picks how many workers there are, so it doesn't take --workers
+    // out: 2 t.calx --explain: calx: --explain and --no-cache go with --affected or --all
+    // out: 2 t.calx --fast: calx: unknown option --fast
+    // out: 1 exits.calx: 0 passed, 0 failed, 1 differ
+    // out:   {"schema":1,"passed":0,"failed":0,"differs":1}
+    // out: 1 --affected empty.calx: calx: empty.calx has no tests; a test is a function marked `@test`
+    // out: 1 --affected none.calx: calx: none.calx has no tests; a test is a function marked `@test`
+    // out: 1 --all empty.calx: calx: empty.calx has no tests; a test is a function marked `@test`
+    // out: 1 --all none.calx: calx: none.calx has no tests; a test is a function marked `@test`
+    // out: 1 --affected --explain t.calx nothing: calx: no test's name holds `nothing`
+}

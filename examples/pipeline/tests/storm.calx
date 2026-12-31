@@ -1,0 +1,138 @@
+// Everything that can go wrong, at random and on top of each other: slow stages, lost workers, a lost
+// encoder, a frame that fails, pauses, a standstill, a disk that says no, stops and starts. Whatever is
+// saved can be played, all that's counted adds up, and once it's quiet the recorder is as good as new.
+module tests.storm
+
+import media.fake.files.{FakeFiles}
+import media.picture.{converted, scene}
+import media.time.{TICKS}
+import replay.window.{Window}
+import std.fs.{FsError}
+import std.random.{Random}
+
+import clip.{Clip, play}
+import machine.{State}
+import pipeline.{PAUSE, RESUME, sound_of, Stage, stages, START, STOP}
+import rig.{MS, plan, recorder, Rig, settings}
+
+type Made = Rig<Window, FakeFiles>
+
+fn stage(random: mut Random) -> Stage {
+    return random.pick(stages())!
+}
+
+/// Every picture and sound is what was made up, in order.
+fn is_true(c: Clip) -> bool {
+    let format = settings().format
+    for i in 0..c.shown.len() {
+        let s = c.shown[i].copy()
+        if s.pts != i64.wrap(s.id) * (TICKS / 60) or s.picture != converted(scene(s.id, 64, 32), format)! or (i > 0 and s.id <= c.shown[i - 1].id) {
+            return false
+        }
+    }
+    return c.heard.all(|p| p == sound_of(p.id))
+}
+
+fn main() {
+    // Clips, saves without one, encoders started again, workers replaced, frames dropped, lost and refused.
+    var totals: List<u64> = [0; 7]
+    for seed in 0..40u64 {
+        var random = Random.new(seed)
+        var p = plan(seed + 1)
+        p.idle = 300 * MS
+        p.block = 1 + usize.wrap(random.below(20000))
+        var r: Made = Rig.new(recorder(p))
+        _ = r.p.start(0)
+        var saves = List<(u64, String)>()
+        for step in 0..60 {
+            r.step = MS * (1 + random.below(15))
+            match random.below(14) {
+                0 => {
+                    let s = stage(mut random)
+                    r.p.slow(s, 1 + random.below(60))
+                }
+                1 => {
+                    let s = stage(mut random)
+                    r.p.slow(s, 1)
+                }
+                2 => {
+                    let s = stage(mut random)
+                    for _ in 0..10 {
+                        if not r.p.has_work(s) {
+                            r.turn()
+                        }
+                    }
+                    r.p.lose_worker(s)
+                }
+                3 => {
+                    r.p.encoder.jobs.stay_lost(u32.wrap(random.below(4)))
+                    r.p.encoder.jobs.lose()
+                }
+                4 => {
+                    let n = r.p.encoder.jobs.next_number() + random.below(9)
+                    r.p.encoder.jobs.fail_with(n, -7)
+                }
+                5 => _ = r.ask(PAUSE, []),
+                6 => _ = r.ask(RESUME, []),
+                7 => r.p.set_still(true, r.now),
+                8 => r.p.set_still(false, r.now),
+                9 => if random.below(3) == 0 {
+                    _ = r.ask(STOP, [])
+                },
+                10 => _ = r.ask(START, []),
+                11 => {
+                    let at = r.p.files.changed() + random.below(12)
+                    r.p.files.fail_at(at, FsError.Denied)
+                }
+                _ => {
+                    let n = r.save(i64.wrap(1 + random.below(4000)), "{step}")
+                    saves.push((n, "{step}"))
+                }
+            }
+            let ms = random.below(300)
+            r.run(ms)
+        }
+
+        // Quiet again.
+        r.step = 4 * MS
+        for s in stages() {
+            r.p.slow(s, 1)
+        }
+        r.p.encoder.jobs.stay_lost(0)
+        r.p.set_still(false, r.now)
+        r.p.files.fail_at(u64.MAX, FsError.Denied)
+        r.run(2000)
+        _ = r.ask(START, [])
+        _ = r.ask(RESUME, [])
+        r.run(3000)
+        assert(r.p.state() == State.Running, "{seed}: {r.p.state()}")
+        for (n, name) in saves {
+            let said = r.said(n)
+            if said == "done clips/{name}" {
+                assert(is_true(play(mut r.p.files, "clips/{name}")!))
+                totals[0] += 1
+            } else {
+                assert(said.starts_with("failed ") or said == "refused Busy", "{seed} {name}: {said}")
+                assert(not r.p.files.names("clips").contains(name))
+                totals[1] += 1
+            }
+        }
+        let n = r.save(2000, "last")
+        assert(r.wait(n) == "done clips/last")
+        let c = play(mut r.p.files, "clips/last")!
+        assert(is_true(c) and c.shown[c.shown.len() - 1].id - c.shown[0].id + 1 == u64(c.shown.len()))
+        _ = r.ask(STOP, [])
+        r.run(500)
+        let t = r.p.tally
+        assert(r.p.state() == State.Stopped and r.p.surfaces() == 0 and r.p.encoder.waiting() == 0)
+        assert(t.frames == t.dropped + r.p.lost() + t.video + t.refused, "{seed}: {t} {r.p.lost()}")
+        assert(t.sounds == t.sound + t.silent, "{seed}: {t}")
+        for _ in 0..2 {
+            _ = r.p.store.open(TICKS)!
+        }
+        for (i, x) in [t.restarted, t.replaced, t.dropped, r.p.lost(), t.refused].enumerate() {
+            totals[i + 2] += x
+        }
+    }
+    println("{totals}")    // out: [220, 121, 284, 166, 1315, 733, 4]
+}
