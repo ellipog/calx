@@ -44,25 +44,37 @@ A packet's times go in as ticks of 1/705,600,000 of a second and are rounded onc
 
 - **MP4** keeps every packet's decoding time, showing time, length and keyframe flag as it was given, B-frames too.
 - **Matroska** counts in milliseconds whatever it's given, and has no decoding times. The packets, their order and their flags are kept.
-- **Sound** goes on from its last sample when a packet's time is within a millisecond of it, which is how a clock is read. A longer hole in samples is filled with silence, which `Written.filled` counts, so what follows is heard when it should be. Sound that overlaps what came before it is refused.
+- **Sound** goes on from its last sample when a packet's time is within a millisecond of it, which is how a clock is read. A longer hole in samples is filled with silence, which `Written.filled` counts, so what follows is heard when it should be. Sound that overlaps what came before it by more than that is refused.
+
+A device has a clock of its own, and one that's a little fast overlaps by a millisecond after a while: 20 seconds for 50 millionths. Give a device's sound to `Track` in [`media.audio_track`](../media/audio.md) first, which evens that out, and write what comes out of it.
+
+In MP4 two pictures can't be more than 2,147,483,647 units apart, so `write` refuses that. It's 6.6 hours with the usual scale of 90000, and 2.1 seconds with one of 1000000000. Matroska has no such limit.
+
+`write` waits until `ffmpeg` has taken the packet, however long that takes. When the disk stands still it does too, so a recorder calls it from a thread of its own.
 
 ## Which container
 
 `Container.Mp4` is what most players and editors open, and it has its index at the end: one that's cut short can't be read at all. `Container.Pieces` is MP4 with an index in each keyframe's piece, and it and `Container.Matroska` can be read up to where they stop. While something's being recorded, write one of those two.
 
-Whichever it is, a file is written as `NAME.part`, read back, synced to the disk and then given its name. A file that's there already is never replaced, even one that came while this one was written, and one that isn't finished leaves nothing. If the program itself is killed the `.part` stays, and `mend` saves what's in it.
+Whichever it is, a file is written as `NAME.part`, read back, synced to the disk and then given its name. A file that's there already is never replaced, even one that came while this one was written, and one that isn't finished leaves nothing. If the program itself is killed the `.part` stays, and `mend` saves what's in it, also under the name the file was to have.
 
 ## Damaged files
 
-`mend` decodes the whole file. If something's wrong it writes a new file with everything up to the last keyframe before the damage, without encoding it again, and checks that all of that decodes. It says how many pictures were saved, and what went wrong. The new file starts at 0, whenever the damaged one did, and that one is never changed.
+`mend` decodes the whole file. If something's wrong it writes a new file with everything up to the last keyframe before the damage, without encoding it again, and checks that all of that decodes and is what the damaged file starts with. It says how many pictures were saved, and what went wrong. The new file starts at 0, whenever the damaged one did, and that one is never changed. A timecode, or another stream that isn't pictures, sound or subtitles, isn't in the new one.
 
-`check` also looks for data FFmpeg skipped. In MP4 it checks top-level box lengths and looks for media boxes with no readable packets. In Matroska it treats more than 128 bytes between packets as a break, so `mend` won't copy pictures from a later cluster that may depend on missing pictures. This rule fits the block and cluster headers written by FFmpeg. Other writers may put larger metadata there and have a good file refused. Small gaps and missing data at either end of Matroska can go unnoticed.
+FFmpeg passes over what it can't read and goes on after it, so `check` goes through the file's own structure too. In Matroska every element has to be a known one that fits in what it's in, and every block has to have given a packet. In MP4 the same goes for the outermost boxes. In one that's in pieces it also goes for each piece's index, and packets have to fill the piece.
 
-It fails with `Damaged` when there's nothing to save, as in an MP4 whose index is missing. Damage that still decodes, to a wrong picture, isn't noticed: only a hash of what was written tells that. A file cut short may lack one or two pictures that are shown just before its last.
+`mend` fails with `Damaged` when there's nothing to save, as in an MP4 whose index is missing. What isn't noticed:
+
+- **Damage that still decodes**, to a wrong picture. Only a hash of what was written tells that.
+- **Damage in the index of an MP4 that isn't in pieces**, where FFmpeg reads it without a complaint. Pictures at the end or a whole track can be missing then.
+- **A piece or a cluster that's gone altogether**, from its first byte to its last.
+
+A file cut short may lack one or two pictures that are shown just before its last.
 
 ## Joining
 
-`join` takes files whose streams have the same codec, profile, level, size, format, rate, channels, units and encoder settings, which is what one encoder gives from one session to the next. Any difference fails with `Incompatible`, which names them all, and nothing's written. Each file starts where the longest stream of the one before it ends. Where its own first packet is makes no difference, so one that starts late leaves no hole.
+`join` takes files whose streams have the same codec, profile, level, size, format, rate, channels, units and encoder settings, which is what one encoder gives from one session to the next. Any difference fails with `Incompatible`, which names them all, and nothing's written. Each file starts where the longest stream of the one before it ends. Where its own first packet is makes no difference, so one that starts late leaves no hole. A timecode, or another stream that isn't pictures, sound or subtitles, is left out.
 
 H.264 parameter sets can be in the stream header or in the keyframes. The join keeps them where they were. It uses packet timestamps and durations to find the end of each part, falling back to the stream or file duration when the last packet has no duration.
 

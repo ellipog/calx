@@ -3,17 +3,20 @@ import decode.{check}
 import media.time.{Round}
 import part.{Part}
 import probe.{Info, Kind, packets, Stream}
+import std.env.{os}
 import tools.{file_url, last_lines, MediaError, Tools}
 
 /// Everything in which `b` differs from `a` that would make them undecodable as one stream, or play at
-/// the wrong speed. Nothing when they fit together.
+/// the wrong speed. Nothing when they fit together. Streams that aren't joined, such as a timecode, aren't
+/// looked at.
 pub fn differences(a: Info, b: Info) -> List<String> {
-    if a.streams.len() != b.streams.len() {
-        return ["{a.streams.len()} streams and {b.streams.len()}"]
+    let (first, second) = (played(a), played(b))
+    if first.len() != second.len() {
+        return ["{first.len()} streams and {second.len()}"]
     }
     var out = List<String>()
-    for i in 0..a.streams.len() {
-        let (x, y) = (a.streams[i].copy(), b.streams[i].copy())
+    for i in 0..first.len() {
+        let (x, y) = (first[i].copy(), second[i].copy())
         if x.kind != y.kind or x.codec != y.codec {
             out.push("stream {i} is {x.codec} and {y.codec}")
             continue
@@ -51,6 +54,11 @@ pub fn differences(a: Info, b: Info) -> List<String> {
     return out
 }
 
+// The streams that are joined.
+fn played(info: Info) -> List<Stream> {
+    return info.streams.filter(|s| s.kind != Kind.Other)
+}
+
 // Tags that say what a file is itself, or which program wrote it, and not what it's about.
 const ITS_OWN: [str; 5] = ["major_brand", "minor_version", "compatible_brands", "encoder", "duration"]
 
@@ -58,8 +66,9 @@ const ITS_OWN: [str; 5] = ["major_brand", "minor_version", "compatible_brands", 
 fn length(info: Info, has: Held) -> i64 {
     let start = info.start ?? 0
     var most: i64 = 0
-    for i in 0..info.streams.len() {
-        let s = info.streams[i].copy()
+    let streams = played(info)
+    for i in 0..streams.len() {
+        let s = streams[i].copy()
         var end = has.ends[i]
         // A container duration can include AAC's lead-in even when the start already accounts for it.
         // Only fall back to it when the last packet doesn't say how long it lasts.
@@ -77,7 +86,7 @@ fn length(info: Info, has: Held) -> i64 {
     return most
 }
 
-// What a file's packets are, all together.
+// What the packets of a file's joined streams are, all together.
 struct Held {
     // Samples that aren't encoded are cut into packets anew each time they're read, so those aren't counted.
     count: u64
@@ -87,11 +96,21 @@ struct Held {
     open: List<bool>
 }
 
+fn place_of(streams: List<Stream>, index: u32) -> usize? {
+    for i in 0..streams.len() {
+        if streams[i].index == index {
+            return some(i)
+        }
+    }
+    return none
+}
+
 fn held(tools: Tools, at: String, info: Info) -> Held ! MediaError {
-    let n = info.streams.len()
+    let streams = played(info)
+    let n = streams.len()
     var h = Held { count: 0, sizes: [0; n], ends: [i64.MIN; n], open: [false; n] }
     for p in try packets(tools, at, false) {
-        let i = usize(p.stream)
+        let i = place_of(streams, p.stream) else continue
         h.sizes[i] += p.size
         // Packets can arrive out of presentation order.
         let end = (p.pts ?? p.dts ?? 0).saturating_add(p.duration)
@@ -99,7 +118,7 @@ fn held(tools: Tools, at: String, info: Info) -> Held ! MediaError {
             h.ends[i] = end
             h.open[i] = p.duration == 0
         }
-        if not info.streams[i].codec.starts_with("pcm_") {
+        if not streams[i].codec.starts_with("pcm_") {
             h.count += 1
         }
     }
@@ -118,7 +137,8 @@ pub struct Joined {
 /// Joins the files, each starting where the one before it ends, into `at`, a file of the same kind as the
 /// first. Nothing is encoded again. Fails with `Incompatible`, and everything that differs, unless they
 /// were all made with the same settings, and writes nothing then. Each part keeps its AAC encoder
-/// delay and padding. Playing the samples consecutively can accumulate drift at each join.
+/// delay and padding. Playing the samples consecutively can accumulate drift at each join. Streams that
+/// aren't pictures, sound or subtitles, such as a timecode, are left out.
 pub fn join(tools: Tools, parts: List<String>, at: String) -> Joined ! MediaError {
     if parts.len() < 2 {
         fail MediaError.BadInput("there's nothing to join")
@@ -154,7 +174,9 @@ pub fn join(tools: Tools, parts: List<String>, at: String) -> Joined ! MediaErro
             fail MediaError.BadInput("a file's name has a line break in it")
         }
         let micros = length(c.info, has)
-        list.push_str("file '{file_url(parts[i].replace("\\", "/")).replace("'", "'\\''")}'\n")
+        // Only Windows has `\` between folders. Elsewhere it's a letter like any other.
+        let name = if os() == "windows" { parts[i].replace("\\", "/") } else { parts[i].copy() }
+        list.push_str("file '{file_url(name).replace("'", "'\\''")}'\n")
         list.push_str("duration {micros / 1000000}.{(micros % 1000000):0>6}\n")
         starts.push(from)
         from += micros
@@ -168,7 +190,7 @@ pub fn join(tools: Tools, parts: List<String>, at: String) -> Joined ! MediaErro
     }
     var part = try Part.new(at)
     // Leave H.264 parameter sets in the stream header instead of inserting them into keyframes.
-    var args: List<String> = ["-f", "concat", "-safe", "0", "-auto_convert", "0", "-i", "pipe:0", "-map", "0", "-map_metadata", "-1", "-c", "copy", "-f", String(kind)]
+    var args: List<String> = ["-f", "concat", "-safe", "0", "-auto_convert", "0", "-i", "pipe:0", "-map", "0", "-dn", "-ignore_unknown", "-map_metadata", "-1", "-c", "copy", "-f", String(kind)]
     if kind == "mp4" {
         for s in infos[0].streams {
             if s.kind == Kind.Video {
@@ -182,7 +204,7 @@ pub fn join(tools: Tools, parts: List<String>, at: String) -> Joined ! MediaErro
             args.extend(["-metadata", "{tag.name}={tag.value}"])
         }
     }
-    named(mut args, infos[0].streams)
+    named(mut args, played(infos[0]))
     args.extend(["-y", file_url(part.path())])
     let o = match tools.ffmpeg_command(args).input_text(list).timeout(tools.limit_ms).output() {
         ok(o) => o,

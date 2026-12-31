@@ -40,8 +40,8 @@ const APP: str = #"
 "#
 
 fn main() {
-    println(tests("units.calx", false))    // out: 12 passed, 0 failed
-    println(tests("units.calx", true))    // out: 12 passed, 0 failed
+    println(tests("units.calx", false))    // out: 15 passed, 0 failed
+    println(tests("units.calx", true))    // out: 15 passed, 0 failed
 
     let dir = temp_dir()!.replace("\\", "/")
     let package = "{current_dir()!}/packages/ffmpeg".replace("\\", "/")

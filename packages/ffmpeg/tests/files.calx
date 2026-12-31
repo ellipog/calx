@@ -16,7 +16,7 @@ import sample
 import sample.{Folder, Video}
 import std.bytes.{f64_be, set_f64_be, u32_be}
 import std.fs
-import tools.{find, MediaError, Tools}
+import tools.{file_url, find, MediaError, Tools}
 
 fn ntsc(first: u64, count: u32) -> Video {
     return Video { width: 128, height: 96, rate: Rate { num: 60000, den: 1001 }, count: count, b_frames: 2, keyframe_every: 10, first: first }
@@ -230,6 +230,175 @@ fn a_copy_stops_before_a_skipped_matroska_block() ! MediaError {
             err(e) => fail e,
         }
         assert(fs.read(from)! == bytes)
+    }
+}
+
+// 180 pictures with a keyframe every 30, and sound beside them, which is in the same pieces and clusters.
+fn with_sound(t: Tools, at: String, container: Container) ! MediaError {
+    let v = Video { width: 128, height: 96, rate: Rate { num: 30 }, count: 180, b_frames: 0, keyframe_every: 30 }
+    var all = try sample.encode(t, v)
+    let bytes = sample.bytes_of(sample.beeps(48000, 1, 288000, []))
+    for i in 0usize..60 {
+        let from = i64.wrap(i) * TICKS / 10
+        all.push(Packet { id: 0, track: 1, key: true, pts: from, dts: from, duration: 0, data: bytes[i * 9600..(i + 1) * 9600] })
+    }
+    _ = try sample.write(t, at, Clip {
+        container: container, video: some(VideoTrack { scale: 90000 }), tags: [],
+        audio: [AudioTrack { sound: Sound.Int16, rate: 48000, channels: 1, aac_bits: 96000 }],
+    }, all)
+}
+
+// Where `name` is in `all`, each time.
+fn places_of(all: List<u8>, name: List<u8>) -> List<usize> {
+    var out = List<usize>()
+    for i in 0..all.len() - name.len() {
+        if all[i] == name[0] and all[i..i + name.len()] == name {
+            out.push(i)
+        }
+    }
+    return out
+}
+
+// The index of one track in a piece, or a block in a cluster, can be lost while all of the rest is fine. The
+// sound that's still there is no excuse for the pictures that aren't.
+@test
+fn pictures_lost_beside_whole_sound_are_noticed() ! MediaError {
+    let t = try find()
+    let folder = try Folder.new()
+    for (container, mark) in [(Container.Pieces, "traf".to_bytes()), (Container.Matroska, [0x1F, 0x43, 0xB6, 0x75])] {
+        let name = name_of(container)
+        let at = folder.at(String(name))
+        try with_sound(t, at, container)
+        assert((try check(t, at)).is_whole(), name)
+        let bytes = fs.read(at)!
+        let there = places_of(bytes, mark)
+        // The fifth is the third piece's, which has the pictures from 60, and a cluster is up to a second.
+        assert(there.len() > 5, "{name}: {there}")
+        for (n, most) in [(0usize, 0u64), (4, if container == Container.Pieces { 60 } else { 120 })] {
+            var hurt = bytes.copy()
+            hurt[there[n]] = b'x'
+            let from = folder.at("hurt{n}.{name}")
+            let to = folder.at("saved{n}.{name}")
+            fs.write(from, hurt)!
+            let c = try check(t, from)
+            assert(not c.is_whole() and c.gap != none, "{name} {n}: {c.streams}")
+            match mend(t, from, to) {
+                ok(Whole) => panic("{name} {n} is said to be whole"),
+                ok(Saved(s)) => {
+                    assert(s.pictures <= most and try pictures(t, to) == counted(0, s.pictures), "{name} {n}: {s}")
+                }
+                err(Damaged(_)) => assert(not fs.exists(to), "{name} {n}"),
+                err(e) => fail e,
+            }
+            assert(fs.read(from)! == hurt)
+        }
+    }
+}
+
+// Bytes taken out of the first part of a file. What comes after decodes, and isn't the start of anything.
+@test
+fn what_comes_after_the_damage_isnt_saved() ! MediaError {
+    let t = try find()
+    let folder = try Folder.new()
+    for container in [Container.Pieces, Container.Matroska] {
+        let name = name_of(container)
+        let at = folder.at(String(name))
+        try with_sound(t, at, container)
+        let bytes = fs.read(at)!
+        for part in 1usize..12 {
+            let cut = bytes.len() * part / 40
+            var hurt = bytes[..cut].copy()
+            hurt.extend(bytes[cut + 75..])
+            let from = folder.at("hurt{part}.{name}")
+            let to = folder.at("saved{part}.{name}")
+            fs.write(from, hurt)!
+            match mend(t, from, to) {
+                ok(Whole) => panic("{name} {part} is said to be whole"),
+                ok(Saved(s)) => assert(s.pictures > 0 and try pictures(t, to) == counted(0, s.pictures), "{name} {part}: {s}"),
+                err(Damaged(_)) => assert(not fs.exists(to), "{name} {part}"),
+                err(e) => fail e,
+            }
+        }
+    }
+}
+
+// All of the pictures are gone, and some of the sound isn't. That's nothing saved.
+@test
+fn sound_alone_isnt_a_saved_video() ! MediaError {
+    let t = try find()
+    let folder = try Folder.new()
+    let at = folder.at("a.mkv")
+    try with_sound(t, at, Container.Matroska)
+    var bytes = fs.read(at)!
+    // Every block of the first track gets a track number that nothing has, and then FFmpeg leaves it out.
+    for i in 0..bytes.len() - 8 {
+        if bytes[i] == 0xA3 and ((bytes[i + 1] & 0x80 != 0 and bytes[i + 2] == 0x81) or (bytes[i + 1] & 0xC0 == 0x40 and bytes[i + 3] == 0x81)) {
+            bytes[i + (if bytes[i + 1] & 0x80 != 0 { 2usize } else { 3 })] = 0x89
+        }
+    }
+    let from = folder.at("hurt.mkv")
+    fs.write(from, bytes)!
+    match mend(t, from, folder.at("to.mkv")) {
+        err(Damaged(_)) => {}
+        err(e) => fail e,
+        ok(m) => panic("{m}"),
+    }
+    assert(folder.names() == ["a.mkv", "hurt.mkv"], "{folder.names()}")
+}
+
+// A timecode is a stream with nothing to decode. The file is whole, and is joined and saved without it.
+@test
+fn a_timecode_is_no_damage() ! MediaError {
+    let t = try find()
+    let folder = try Folder.new()
+    let plain = folder.at("plain.mp4")
+    let at = folder.at("timecode.mp4")
+    let video = try sample.encode(t, ntsc(0, 40))
+    _ = try sample.write(t, plain, video_only(Container.Mp4), video)
+    _ = try t.run(["-i", file_url(plain), "-c", "copy", "-timecode", "01:00:00:00", file_url(at)])
+    assert((try probe(t, at)).streams.len() == 2)
+    assert((try check(t, at)).is_whole())
+    let j = try join(t, [at.copy(), at.copy()], folder.at("joined.mp4"))
+    assert(j.packets == 80 and j.info.of(Kind.Video).len() == 1, "{j}")
+    let s = try mended(t, folder, "timecode.mp4", video[24])
+    assert(s.pictures == 20 and try pictures(t, folder.at("saved.timecode.mp4")) == counted(0, 20), "{s}")
+}
+
+// What a recorder that was killed left behind takes the name it was to have, and stays as it is.
+@test
+fn what_was_left_can_take_its_own_name() ! MediaError {
+    let t = try find()
+    let folder = try Folder.new()
+    let at = folder.at("a.mkv")
+    _ = try sample.write(t, at, video_only(Container.Matroska), try sample.encode(t, ntsc(0, 40)))
+    let bytes = fs.read(at)!
+    fs.remove_file(at)!
+    let left = folder.at("a.mkv.part")
+    fs.write(left, bytes[..bytes.len() * 3 / 4])!
+    match try mend(t, left, at) {
+        Saved(s) => assert(s.pictures >= 20 and try pictures(t, at) == counted(0, s.pictures), "{s}"),
+        Whole => panic("it was cut"),
+    }
+    assert(fs.read(left)! == bytes[..bytes.len() * 3 / 4])
+    assert(folder.names() == ["a.mkv", "a.mkv.part"], "{folder.names()}")
+}
+
+// Pictures that come when they come can be closer together than the file's rate.
+@test
+fn uneven_times_are_no_damage() ! MediaError {
+    let t = try find()
+    let folder = try Folder.new()
+    var video = try sample.encode(t, Video { width: 128, height: 96, rate: Rate { num: 60 }, count: 120, b_frames: 0, keyframe_every: 30 })
+    for i in 0..video.len() {
+        // Up to 12 ms late, and in order.
+        video[i].pts += i64.wrap(i * 7 % 13) * TICKS / 1000
+        video[i].dts = video[i].pts
+    }
+    for container in [Container.Mp4, Container.Pieces, Container.Matroska] {
+        let name = name_of(container)
+        let at = folder.at(String(name))
+        _ = try sample.write(t, at, video_only(container), video)
+        assert((try check(t, at)).is_whole() and try pictures(t, at) == counted(0, 120), name)
     }
 }
 

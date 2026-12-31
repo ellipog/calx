@@ -23,6 +23,6 @@ fn tests(release: bool) -> String {
 }
 
 fn main() {
-    println(tests(false))    // out: 15 passed, 0 failed
-    println(tests(true))    // out: 15 passed, 0 failed
+    println(tests(false))    // out: 21 passed, 0 failed
+    println(tests(true))    // out: 21 passed, 0 failed
 }

@@ -13,7 +13,7 @@ import probe.{Info, Kind, Packed, packets, probe, Stream, Tag}
 import sample
 import sample.{Folder, Video}
 import std.fs
-import tools.{find, MediaError, Tools}
+import tools.{file_url, find, MediaError, Tools}
 
 // 60000/1001 frames a second with 2 B-frames in a row and a keyframe every 10, so pictures are decoded in
 // another order than they're shown and no time is a whole number of milliseconds.
@@ -270,6 +270,74 @@ fn what_cant_be_right_is_refused() ! MediaError {
     p[6].pts = TICKS
     p[6].dts = TICKS
     assert(try refusal(t, clip, p) == "the files don't fit together: the video's parameter sets change at packet 0")
+}
+
+// A screen that stands still for longer than MP4 can say in the units that were asked for. Read back, all
+// that comes after would be at once.
+@test
+fn a_hole_mp4_cant_say_is_refused() ! MediaError {
+    let t = try find()
+    let video = try sample.encode(t, Video { width: 64, height: 64, rate: Rate { num: 30 }, count: 12, b_frames: 0, keyframe_every: 12 })
+    let folder = try Folder.new()
+    for (scale, seconds, fits) in [(1000000000u32, 2i64, true), (1000000000, 3, false), (90000, 20000, true), (90000, 25000, false)] {
+        var far = video.copy()
+        for i in 6..far.len() {
+            far[i].pts += seconds * TICKS
+            far[i].dts += seconds * TICKS
+        }
+        for container in [Container.Mp4, Container.Pieces, Container.Matroska] {
+            let at = folder.at("{scale} {seconds} {container}")
+            match sample.write(t, at, video_only(container, scale), far) {
+                ok(w) => {
+                    assert(fits or container == Container.Matroska, at)
+                    assert((w.info.micros! - seconds * 1000000 - 400000).abs() <= 1000, "{at}: {w.info.micros}")
+                }
+                err(BadInput(why)) => assert(not fits and why.starts_with("nothing for {seconds} seconds before packet 6"), "{at}: {why}"),
+                err(e) => fail e,
+            }
+        }
+    }
+}
+
+// A microphone that's off gives nothing, and that's no reason to lose the pictures.
+@test
+fn a_track_that_nothing_came_for_is_no_loss() ! MediaError {
+    let t = try find()
+    let video = try sample.encode(t, ntsc(24))
+    let folder = try Folder.new()
+    for container in [Container.Mp4, Container.Pieces, Container.Matroska] {
+        for bits in [0u32, 96000] {
+            let at = folder.at("{container} {bits}")
+            var all = video.copy()
+            all.extend(samples(2, [0; 9600 * 2], 2))
+            let w = try sample.write(t, at, Clip {
+                container: container, video: some(VideoTrack { scale: 60000 }), tags: [],
+                audio: [AudioTrack { sound: Sound.Int16, rate: 48000, channels: 1, aac_bits: bits }, AudioTrack { sound: Sound.Int16, rate: 48000, channels: 1 }],
+            }, all)
+            assert(w.video_packets == 24 and w.info.of(Kind.Audio).len() >= 1, at)
+            assert((try check(t, at)).is_whole(), at)
+        }
+    }
+}
+
+@test
+fn pictures_have_a_size_that_fits_their_format() ! MediaError {
+    let t = try find()
+    let folder = try Folder.new()
+    let at = folder.at("odd.mp4")
+    _ = try t.run(["-f", "lavfi", "-i", "color=red:s=33x21:d=1,format=yuv444p", "-c:v", "libx264", file_url(at)])
+    match Pictures.open(t, at, Format.Nv12) {
+        err(BadInput(why)) => assert(why == "pictures of 33x21 can't be nv12, which takes an even width and height", why),
+        err(e) => fail e,
+        ok(_) => panic("odd pictures were opened as NV12"),
+    }
+    var d = try Pictures.open(t, at, Format.Bgra8)
+    var n = 0
+    while let p = try d.next() {
+        assert(p.is_valid())
+        n += 1
+    }
+    assert(n == 25, "{n}")
 }
 
 @test

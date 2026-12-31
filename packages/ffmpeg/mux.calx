@@ -48,6 +48,9 @@ pub struct VideoTrack {
     pub header: List<u8> = []
     /// How many units of the file's times there are in a second. The default is exact for every whole
     /// frame rate up to 60 and a few above it. For 60000/1001 frames a second it's 60000.
+    ///
+    /// MP4 can't have two pictures more than 2,147,483,647 units apart: 6.6 hours with the default, and 2.1
+    /// seconds in nanoseconds, so a screen that stands still for longer is refused there. Matroska can.
     pub scale: u32 = 90000
     pub title: String = ""
 }
@@ -76,7 +79,7 @@ pub struct Clip {
     pub start: i64? = none
 }
 
-/// What's in the finished file.
+/// What's in the finished file. A track of sound that got no packets can be missing from it.
 pub struct Written {
     pub info: Info
     pub video_packets: u64
@@ -104,6 +107,12 @@ struct Heard {
     next: i64? = none
 }
 
+// How far apart two times in a row can be in MP4, in units. FFmpeg reads a longer step as one back.
+const MOST_STEP: i64 = 0x7FFFFFFF
+// How much longer or shorter than what was written a file can say it is, in microseconds: an encoder adds
+// a part of a second of its own.
+const SLACK: i64 = 1000000
+
 @handle
 pub struct Muxer {
     tools: Tools
@@ -115,6 +124,8 @@ pub struct Muxer {
     zero: i64? = none
     pieces: u32 = 0
     last_dts: i64? = none
+    // Where the last of what was written ends, in ticks from the start.
+    until: i64 = 0
     heard: List<Heard>
     // What came before the video's first packet, and how many bytes that is.
     kept: List<(Piece, List<u8>)>? = none
@@ -144,6 +155,9 @@ impl Muxer {
 
     /// Adds a packet. Those of one track come in the order they're decoded, and those of different tracks
     /// roughly by their times. After an error the file can't be finished.
+    ///
+    /// It waits until `ffmpeg` has taken the packet, for as long as that takes, so a disk that stands still
+    /// holds up whoever calls this. A recorder calls it from a thread of its own.
     pub fn write(mut self, p: Packet) ! MediaError {
         if self.ended {
             fail MediaError.BadInput("the file has ended")
@@ -213,14 +227,23 @@ impl Muxer {
             if dts <= last {
                 fail MediaError.BadInput("packet {p.id} is decoded at {dts} and the one before it at {last}, in units of 1/{v} of a second")
             }
+            try self.check_step(p, dts - last, v)
         }
         if pts - dts > i64(i32.MAX) or end - pts > i64(i32.MAX) or end < pts {
             fail MediaError.BadInput("packet {p.id} lasts too long, or is shown too long after it's decoded")
         }
         self.last_dts = some(dts)
+        self.until = self.until.max(p.end() - zero)
         self.video_packets += 1
         let piece = Piece { track: 0, dts: u64.wrap(dts + AHEAD * i64(v)), later: i32.wrap(pts - dts), duration: u32.wrap(end - pts), key: p.key }
         try self.send(piece, h264.with_lengths(p.data))
+    }
+
+    // Refuses what comes so long after the one before it that the file couldn't say when.
+    fn check_step(self, p: Packet, step: i64, scale: u32) ! MediaError {
+        if self.clip.container != Container.Matroska and step > MOST_STEP {
+            fail MediaError.BadInput("nothing for {step / i64(scale)} seconds before packet {p.id} of track {p.track}, more than MP4 can say in units of 1/{scale} of a second")
+        }
     }
 
     fn add_audio(mut self, p: Packet, zero: i64) ! MediaError {
@@ -250,7 +273,9 @@ impl Muxer {
             }
             if gap <= slack {
                 at = next
-            } else if step > 0 {
+            } else if step == 0 {
+                try self.check_step(p, gap + count, rate)
+            } else {
                 if gap > MOST_SILENCE * i64(rate) {
                     fail MediaError.BadInput("nothing for {gap / i64(rate)} seconds before packet {p.id} of track {p.track}")
                 }
@@ -266,6 +291,7 @@ impl Muxer {
             }
         }
         self.heard[i].next = some(at + count)
+        self.until = self.until.max(rescale(at + count, TICKS, i64(rate), Round.Near) ?? 0)
         self.audio_packets += 1
         let piece = self.sound_piece(i, at, count)
         try self.send(piece, p.data.copy())
@@ -330,6 +356,10 @@ impl Muxer {
             let s = h264.shape(self.sets.sps)
             if not self.sets.is_whole() or s == none {
                 fail MediaError.BadInput("the video has no parameter sets, in its header or its first packet")
+            }
+            // What describes them has 16 bits for each size and 8 for how many there are.
+            if s!.width > 65535 or s!.height > 65535 or self.sets.sps.len() > 65535 or self.sets.pps.len() > 255 or self.sets.pps.any(|p| p.len() > 65535) {
+                fail MediaError.BadInput("the video's parameter sets are too large, or too many")
             }
             tracks.push(carrier.Track { scale: v.scale, entry: Entry.Avc { width: s!.width, height: s!.height, config: h264.config(self.sets) } })
             args.extend(["-video_track_timescale", "{v.scale}"])
@@ -406,11 +436,21 @@ impl Muxer {
         let info = try probe(self.tools, self.part.path())
         let video = info.of(Kind.Video)
         let pictures: usize = if self.clip.video == none { 0 } else { 1 }
-        if video.len() != pictures or info.of(Kind.Audio).len() != self.clip.audio.len() {
+        // MP4 leaves out a track that nothing came for, as from a microphone that's off.
+        let sounds = info.of(Kind.Audio).len()
+        if video.len() != pictures or (sounds != self.clip.audio.len() and sounds != self.heard.count(|h| h.next != none)) {
             fail MediaError.Failed("the file has {info.streams.len()} streams, not what it was given")
         }
         if pictures == 1 and (video[0].packets ?? self.video_packets) != self.video_packets {
             fail MediaError.Failed("the file has {video[0].packets} pictures of {self.video_packets}")
+        }
+        // A time that was read as another leaves everything there, in the wrong place.
+        if let micros = info.micros {
+            let first: i64 = if self.clip.container == Container.Matroska { 0 } else { info.start ?? 0 }
+            let end = rescale(self.until, 1000000, TICKS, Round.Near) ?? 0
+            if (first + micros - end).abs() > SLACK {
+                fail MediaError.Failed("the file ends after {first + micros} microseconds, and what it was given after {end}")
+            }
         }
         var lost = List<String>()
         for t in self.clip.tags {

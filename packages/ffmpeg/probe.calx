@@ -24,6 +24,8 @@ impl Base {
 pub enum Kind {
     Video
     Audio
+    Subtitles
+    /// A timecode, an attached file, or anything else that isn't played.
     Other
 }
 
@@ -38,7 +40,8 @@ pub struct Stream {
     /// FFmpeg's name for the codec, such as `h264`, `aac` or `pcm_s16le`.
     pub codec: String
     pub base: Base
-    /// When its first packet is shown, and how long it lasts, or `none` where the file doesn't say.
+    /// When it starts, and how long it lasts, by what the file says of itself, or `none` where it doesn't.
+    /// In MP4 in pieces and Matroska that's 0 for sound that starts later, and `packets` says when it does.
     pub start: i64?
     pub duration: i64?
     /// How many packets there are, where the file says.
@@ -183,6 +186,7 @@ fn stream_of(j: Json) -> Stream {
     let kind = match text_of(j, "codec_type") {
         "video" => Kind.Video,
         "audio" => Kind.Audio,
+        "subtitle" => Kind.Subtitles,
         _ => Kind.Other,
     }
     let (num, den) = text_of(j, "time_base").split_once("/") ?? (String("1"), String("1"))

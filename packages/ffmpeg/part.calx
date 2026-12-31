@@ -14,10 +14,14 @@ pub struct Part {
 impl Part {
     /// Makes the empty file. Fails with `Exists` if there's a file at `at`, or one that another run left.
     pub fn new(at: String) -> Part ! MediaError {
+        return try Part.beside(at, "{at}.part")
+    }
+
+    /// The same, but it's written as `path`, which has to be in the same folder.
+    pub fn beside(at: String, path: own String) -> Part ! MediaError {
         if fs.exists(at) {
             fail MediaError.Exists(at.copy())
         }
-        let path = "{at}.part"
         match fs.create_new(path, 0o644) {
             ok(f) => if let err(e) = f.close() {
                 fail MediaError.File(path, e)

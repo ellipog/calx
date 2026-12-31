@@ -2,7 +2,8 @@
 import decode.{check, Checked}
 import media.time.{Round}
 import part.{Part}
-import probe.{Base, Kind, packets}
+import probe.{Base, Info, Kind, Packed, packets}
+import std.fs
 import tools.{file_url, MediaError, Tools}
 
 /// What became of a file.
@@ -28,6 +29,9 @@ pub struct Saved {
 /// first damage, up to the keyframe before it, without encoding it again. Fails with `Damaged` when not
 /// even the first pictures can be saved. `from` is never changed.
 ///
+/// `to` can be the name that `from` was to have, when that's the `NAME.part` a `Muxer` left. Streams that
+/// aren't pictures, sound or subtitles, such as a timecode, aren't in the new file.
+///
 /// What's damaged in a way that still decodes isn't noticed.
 pub fn mend(tools: Tools, from: String, to: String) -> Mended ! MediaError {
     let found = try check(tools, from)
@@ -45,7 +49,8 @@ pub fn mend(tools: Tools, from: String, to: String) -> Mended ! MediaError {
     var of: u64 = 0
     var last: i64 = 0
     var past_gap = false
-    for p in try packets(tools, from, false) {
+    let there = try packets(tools, from, true)
+    for p in there {
         if p.stream != video[0].index {
             continue
         }
@@ -68,6 +73,9 @@ pub fn mend(tools: Tools, from: String, to: String) -> Mended ! MediaError {
         }
         last = at.max(last).saturating_add(p.duration.max(1))
     }
+    if of == 0 {
+        fail MediaError.Damaged("none of its pictures can be read, {why(found)}")
+    }
     if not past_gap {
         if let e = end_at(base, last, start) {
             ends.push(e)
@@ -75,13 +83,16 @@ pub fn mend(tools: Tools, from: String, to: String) -> Mended ! MediaError {
     }
     // Once damage is inside it stays inside, so the longest that's whole is found by halves.
     let kind = if found.info.format.contains("matroska") { "matroska" } else { "mp4" }
-    var part = try Part.new(to)
+    let place = "{to}.part"
+    var part = try Part.beside(to, if fs.exists(place) { "{to}.mended.part" } else { place })
+    let before = encoded(found.info, there)
     var good: usize = 0
     var bad = ends.len() + 1
     while bad - good > 1 {
         let middle = (good + bad) / 2
         let whole = match copied(tools, from, part.path(), kind, ends[middle - 1]) {
-            ok(c) => c.is_whole(),
+            // What FFmpeg had to pass over in the old file isn't told by the new one.
+            ok(c) => c.is_whole() and starts(before, encoded(c.info, try packets(tools, part.path(), true))),
             err(Damaged(_) | Failed(_)) => false,
             err(e) => fail e,
         }
@@ -99,14 +110,42 @@ pub fn mend(tools: Tools, from: String, to: String) -> Mended ! MediaError {
     if not c.is_whole() {
         fail MediaError.Damaged(why(c))
     }
-    try part.settle()
     var pictures: u64 = 0
     for i in 0..c.streams.len() {
         if c.info.streams[i].kind == Kind.Video {
             pictures += c.streams[i].packets
         }
     }
+    if pictures == 0 {
+        fail MediaError.Damaged("not even its first pictures can be saved, {why(found)}")
+    }
+    try part.settle()
     return Mended.Saved(Saved { problems: found.problems.copy(), pictures: pictures, of: of, micros: c.info.micros ?? 0 })
+}
+
+// The hashes of the packets of each stream of pictures or encoded sound. Samples that aren't encoded are cut
+// into packets anew each time they're read.
+fn encoded(info: Info, all: List<Packed>) -> List<List<String>> {
+    var out = List<List<String>>()
+    for s in info.streams {
+        if s.kind == Kind.Video or (s.kind == Kind.Audio and not s.codec.starts_with("pcm_")) {
+            out.push(all.filter(|p| p.stream == s.index).map(|p| p.hash.copy()))
+        }
+    }
+    return out
+}
+
+// Whether each stream of `part` is the start of the same one of `all`.
+fn starts(all: List<List<String>>, part: List<List<String>>) -> bool {
+    if all.len() != part.len() {
+        return false
+    }
+    for i in 0..all.len() {
+        if part[i].len() > all[i].len() or part[i] != all[i][..part[i].len()] {
+            return false
+        }
+    }
+    return true
 }
 
 fn why(c: Checked) -> String {
@@ -125,8 +164,8 @@ fn end_at(base: Base, at: i64, start: i64) -> i64? {
 // what that gives.
 fn copied(tools: Tools, from: String, to: String, kind: str, end: i64) -> Checked ! MediaError {
     _ = try tools.run([
-        "-fflags", "+discardcorrupt", "-err_detect", "ignore_err", "-i", file_url(from), "-map", "0", "-c", "copy", "-to", "{end}us", "-f",
-        String(kind), "-y", file_url(to),
+        "-fflags", "+discardcorrupt", "-err_detect", "ignore_err", "-i", file_url(from), "-map", "0", "-dn", "-ignore_unknown", "-c", "copy", "-to",
+        "{end}us", "-f", String(kind), "-y", file_url(to),
     ])
     return try check(tools, to)
 }

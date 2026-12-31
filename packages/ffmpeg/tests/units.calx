@@ -13,6 +13,7 @@ import std.fs
 import std.random.{Random}
 import std.thread.{Task}
 import std.time.{Instant}
+import structure.{first_break, Span}
 import tools.{about, find_in, last_lines, Licence, MediaError}
 
 @test
@@ -96,6 +97,70 @@ fn aac_is_described_and_taken_apart() {
     assert(a.packets == [[1, 2, 3], [9]], "{a.packets}")
     for n in 1..two.len() {
         assert((aac.split(two[..n]) == none) == (n != 10), "{n} bytes")
+    }
+}
+
+// Two packets with headers of 7 bytes, the second of another rate or number of channels.
+@test
+fn aac_that_changes_is_refused() {
+    let first = from_hex("fff14c80013ffcaabb")!
+    for (second, fits) in [("fff14c80013ffcccdd", true), ("fff15080013ffcccdd", false), ("fff14c40013ffcccdd", false)] {
+        var both = first.copy()
+        both.extend(from_hex(second)!)
+        assert((aac.split(both) != none) == fits, second)
+    }
+}
+
+// The bytes of a file, and where it's said to break. A packet is where each block's bytes are.
+fn breaks(name: str, bytes: List<u8>, packets: List<(u64, u64)>) -> u64? ! MediaError {
+    let folder = try Folder.new()
+    let at = folder.at("a")
+    fs.write(at, bytes)!
+    return try first_break(at, String(name), u64(bytes.len()), packets.map(|p| Span { from: p.0, to: p.1 }))
+}
+
+// A file of Matroska with two clusters of two blocks, by hand.
+@test
+fn matroska_is_gone_through_element_by_element() ! MediaError {
+    // The header, a segment that doesn't say how long it is, and Info with nothing in it.
+    let start = "1a45dfa380 18538067ff 1549a96680"
+    let one = "1f43b67591 e78100 a3858100008001 a3858100010002"
+    let whole = from_hex("{start}{one}{one}".replace(" ", ""))!
+    let (a, b) = (15u64, 37u64)
+    let second: usize = 37
+    let all: List<(u64, u64)> = [(a + 14, a + 15), (a + 21, a + 22), (b + 14, b + 15), (b + 21, b + 22)]
+    assert(whole.len() == 59, "{whole.len()}")
+    assert(try breaks("matroska,webm", whole, all) == none, "{try breaks("matroska,webm", whole, all)}")
+    // A block that gave no packet, and one that lost its name.
+    assert(try breaks("matroska,webm", whole, [all[0], all[1], all[3]]) == some(b + 8))
+    var hurt = whole.copy()
+    hurt[second + 8] = 0xA4
+    assert(try breaks("matroska,webm", hurt, all) == some(b + 8))
+    // Cut in a block, and right after one.
+    assert(try breaks("matroska,webm", whole[..57], all) == some(b + 15))
+    assert(try breaks("matroska,webm", whole[..52], all) == some(52))
+    // A file that ends with a cluster is whole, as nobody said how long it would be.
+    assert(try breaks("matroska,webm", whole[..second], all) == none)
+    // Another cluster's name is lost: what's after the first belongs to nothing.
+    hurt = whole.copy()
+    hurt[second] = 0x1E
+    assert(try breaks("matroska,webm", hurt, all) == some(b))
+}
+
+@test
+fn any_bytes_break_somewhere_or_nowhere() ! MediaError {
+    var r = Random.new(7)
+    let folder = try Folder.new()
+    let at = folder.at("a")
+    for n in 0..3000 {
+        var bytes: List<u8> = if n % 2 == 0 { from_hex("1a45dfa38018538067ff1f43b675ff")! } else { from_hex("00000008667479700000000866726565")! }
+        for _ in 0..r.below(40) {
+            bytes.push(u8.wrap(r.below(256)))
+        }
+        fs.write(at, bytes)!
+        let size = u64(bytes.len())
+        let place = try first_break(at, if n % 2 == 0 { "matroska" } else { "mp4" }, size, [])
+        assert((place ?? 0) <= size, "{bytes}: {place}")
     }
 }
 
