@@ -3,7 +3,7 @@
 // packets, in every order that packets can come in, and on a network in memory with a clock of its own.
 //
 //     calx test once.calx
-//     calx verify once.calx
+//     calx test --affected --explain once.calx
 module once
 
 import std.bytes.{i64_le, put_i64_le, put_u32_le, u32_le}

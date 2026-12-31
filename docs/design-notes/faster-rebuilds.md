@@ -5,7 +5,7 @@ description: What Calx checks, makes and compiles again after an edit, counted, 
 
 # Faster rebuilds: what was looked at
 
-What Calx does again after an edit, counted, and eight ideas for doing less. The counts were recorded before the runtime was split into separate files. The fixture is [tests/basics/rebuild_counts.calx](../../tests/basics/rebuild_counts.calx), which makes the program, edits it and fails when a count changes. They're of functions checked and files compiled, not times, so how fast a computer is and how many processors it has don't change them. What any of the ideas would save in time wasn't measured. [Fast builds](../reference/command.md#fast-builds) has the times of a large program.
+What Calx does again after an edit, counted, and eight ideas for doing less. [tests/basics/rebuild_counts.calx](../../tests/basics/rebuild_counts.calx) makes the program, edits it and fails when a count changes. They're of functions checked and files compiled, not times, so how fast a computer is and how many processors it has don't change them. What any of the ideas would save in time wasn't measured. [Fast builds](../reference/command.md#fast-builds) has the times of a large program.
 
 The program has 100 modules of eleven functions and a struct, each using two modules before it, and a `main` with a test for each: 1,201 functions. After each edit, `calx check`, `calx build` and `calx test --affected` run in one cache, in that order, so the last finds most of its C compiled.
 
@@ -98,6 +98,6 @@ The program has 100 modules of eleven functions and a struct, each using two mod
 
 **Now.** lld links the whole program whenever an object changed, and not when none did. With `--release` it keeps the machine code of each file it optimized.
 
-**Counted.** After an edit of one body, lld is given all 20 object files again, 17 of the program and 3 of the runtime, and 1 of them is new. The test checks that. On Windows they're 3.2 MB in a debug build, of which the new one is 0.15 MB, and 2.5 MB with `--release`. There ThinLTO splits the program in 19 parts, and made the machine code of 7 again, whether the body was in the last module or the first. How long a link takes wasn't measured for this.
+**Counted.** After an edit of one body, lld is given all 23 object files again, 17 of the program and 6 of the runtime, and 1 of them is new. The test checks that all but that one are the same. When the runtime was still 3 files, they were 3.2 MB on Windows in a debug build, of which the new one was 0.15 MB, and 2.5 MB with `--release`. There ThinLTO split the program in 19 parts, and made the machine code of 7 again, whether the body was in the last module or the first. How long a link takes wasn't measured for this.
 
 **Decision: no.** Of 3.2 MB, 0.15 are new, so there's work to save. But lld doesn't link in steps. The ways around it, such as a library for each module, change what the program is.

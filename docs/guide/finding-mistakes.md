@@ -155,18 +155,15 @@ Seed 1 does the same every time, on every computer, so it can be looked at for a
 ```
 
 ```console
-$ calx verify once.calx
-tested       a_repeated_packet_is_added_once: it checks nothing in every state or every order
-verified     each_is_made_once: all 99 states, 653 steps between them, 8 deep
-tested       the_total_is_right_in_any_weather: it checks nothing in every state or every order
-tested       a_packet_reads_back_holds: it checks nothing in every state or every order
-1 verified, 0 bounded, 0 without an answer, 0 unsupported, 0 failed
-What holds rests on this:
-    what's modelled does what the machine does
-    a step depends on nothing but the state it's taken in, and states that are `==` go on alike, which was tried on some and isn't proved
+$ calx test once.calx
+ok    a_repeated_packet_is_added_once
+ok    each_is_made_once
+      verified: all 99 states, 653 steps between them, 8 deep
+ok    the_total_is_right_in_any_weather
+ok    a_packet_reads_back_holds
 ```
 
-[`calx verify`](../reference/command.md#checks-that-are-proofs) tells the proof from the tests: `verified` is true of two additions with at most two packets on their way each way, and in no order of those can the total be wrong. The last lines say what it takes for granted.
+`verified` tells the proof from the tests. It's true of two additions with at most two packets on their way each way: in no order of those can the total be wrong. It takes for granted that `Exchange` does what the program does, and that a step depends on nothing but the state it's taken in.
 
 ## After each change
 
@@ -221,4 +218,4 @@ Each closes a gap that another leaves, and leaves one of its own:
 | `std.sim` | What goes wrong outside the program, decided by a test | What a particular disk, network or system does |
 | `std.replay` | The run that did go wrong | Any other run |
 
-[`calx verify`](../reference/command.md) says with each answer what it assumes. Everything here is run by Calx itself: there's no solver or other program to install, and none is asked.
+Everything here is run by Calx itself: there's no solver or other program to install.
