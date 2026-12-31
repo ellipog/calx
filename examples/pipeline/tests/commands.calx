@@ -2,7 +2,7 @@
 // that leaves, one that comes back, one from before a restart, and three that ask for everything at once.
 module tests.commands
 
-import media.control.{Answer, Client, Limits, Refusal, Server}
+import media.control.{Answer, Client, Command, Limits, Refusal, Server}
 import media.fake.files.{FakeFiles}
 import media.fake.net.{FakeNet}
 import media.picture.{converted, scene}
@@ -12,7 +12,7 @@ import std.random.{Random}
 
 import clip.{play}
 import pipeline.{CANCEL, number_body, PAUSE, Pipeline, Plan, RESUME, SAVE, save_body, START, STATUS, STOP}
-import rig.{config, disk, encoder, MS, plan, settings}
+import rig.{config, disk, encoder, MS, plan, recorder, settings}
 
 const SECOND: u64 = 1000 * MS
 
@@ -271,10 +271,30 @@ fn together() {
         }
         totals[5] += i32.wrap(w.server.counts().repeated)
     }
-    println("{totals}")    // out: [520, 18, 63, 146, 196, 2448]
+    println("{totals}")    // out: [521, 18, 62, 146, 196, 2451]
+}
+
+/// Whoever asks how it is, at any moment between two turns, takes no time from the encoder.
+fn asking() {
+    for early in 0..5u64 {
+        var p = recorder(plan(1))
+        _ = p.start(0)
+        for n in 1..1000u64 {
+            let now = n * 4 * MS
+            if early > 0 {
+                let c = Command { client: 1, number: n, kind: STATUS, body: [], until: u64.MAX }
+                assert(p.ask(c, now - 4 * MS + early * MS) == none and p.take_replies().len() == 1)
+            }
+            p.turn(now)
+            while p.take_notice() != none {
+            }
+        }
+        assert(p.tally.dropped == 0 and p.tally.video > 230, "{early}: {p.tally.dropped} dropped, {p.tally.video} retained")
+    }
 }
 
 fn main() {
+    asking()
     leaving()
     together()
 }

@@ -1,9 +1,10 @@
 /// Times that never drift: whole ticks of 1/705,600,000 of a second, and checked arithmetic between
 /// them and every other unit a stream is counted in.
 ///
-/// Every common frame rate, NTSC's 60000/1001 included, and every common sample rate divides a second
-/// of these ticks, so their frames and samples start on whole ones. For the units that don't, such as
-/// nanoseconds, a time is worked out from the first one of the stream each time. It's rounded once,
+/// Every common frame rate, NTSC's 60000/1001 included, and every common sample rate up to 192 kHz
+/// divides a second of these ticks, so their frames and samples start on whole ones. For what doesn't,
+/// such as nanoseconds, 384 kHz or 165 frames a second (`Rate.is_exact` says which), a time is worked
+/// out from the first one of the stream each time. It's rounded once,
 /// and what was rounded before never adds up.
 ///
 /// An `i64` of ticks reaches 414 years either way. What doesn't fit gives `none`, and nothing wraps.
@@ -92,15 +93,20 @@ impl Rate {
         return to.checked_sub(from)
     }
 
-    /// How many start before or at `time`, less one: the number of the one that's going on then.
+    /// How many start before or at `time`, less one: the number of the one that's going on then. For a
+    /// rate over `TICKS` a second, where several start on one tick, it's one of those.
     pub fn number_at(self, time: i64) -> i64? {
         if not self.is_valid() {
             return none
         }
         let n = rescale(time, self.num, TICKS * self.den, Round.Down) else return none
         // A start that was rounded is up to half a tick from its exact time, on either side.
-        if n < i64.MAX and (self.time_of(n + 1) ?? i64.MAX) <= time {
-            return some(n + 1)
+        if n < i64.MAX {
+            if let next = self.time_of(n + 1) {
+                if next <= time {
+                    return some(n + 1)
+                }
+            }
         }
         let start = self.time_of(n) else return none
         return if start > time { some(n - 1) } else { some(n) }
@@ -132,16 +138,17 @@ impl Counter {
     /// The whole count for `value`, of which only the counter's bits are looked at. The first is as
     /// it is. `none`, and nothing changes, when the whole count no longer fits.
     pub fn next(mut self, value: u64) -> i64? {
-        let range = 1i64 << self.bits
-        let part = i64.wrap(value & u64.wrap(range - 1))
+        let range = 1u64 << self.bits
+        let part = value & (range - 1)
         let last = self.last else {
-            self.last = some(part)
-            return some(part)
+            self.last = some(i64.wrap(part))
+            return self.last
         }
         // How far on it is, from 0 up to the range, and the same as a step back.
-        var step = (part.wrapping_sub(last)) & (range - 1)
-        if step >= range / 2 and self.bits > 1 {
-            step -= range
+        let on = part.wrapping_sub(u64.wrap(last)) & (range - 1)
+        var step = i64.wrap(on)
+        if on >= range / 2 and self.bits > 1 {
+            step = i64.wrap(on.wrapping_sub(range))
         }
         let whole = last.checked_add(step) else return none
         self.last = some(whole)
@@ -172,7 +179,7 @@ impl Clock {
         let count = whole else return none
         let first = self.first ?? count
         self.first = some(first)
-        let since = count.checked_sub(first) else return none
-        return self.rate.time_of(since)
+        // One of 64 bits may go past the middle of them, or round, and still be a little further on.
+        return self.rate.time_of(count.wrapping_sub(first))
     }
 }

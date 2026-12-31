@@ -2,7 +2,7 @@
 
 The sound half of the package `media`: samples as devices give them, mixing, changing the rate, and one even track from a device that isn't even. Everything is worked on in blocks, in buffers made at the start, so a thread that records asks for no memory while it does.
 
-Sound is `f32` samples from -1 to 1 with a frame's channels side by side, and times are `i64` ticks of 1/705,600,000 s ([time.calx](time.calx)), of which every usual rate has a whole number to a frame.
+Sound is `f32` samples from -1 to 1 with a frame's channels side by side, and times are `i64` ticks of 1/705,600,000 s ([time.calx](time.calx)), of which every usual rate up to 192,000 has a whole number to a frame. For another, such as 384,000, each time is rounded once.
 
 | Module | What's in it |
 | --- | --- |
@@ -70,6 +70,7 @@ fn main() {
 - **Silence has the right length.** A packet a device calls silent is zeros, whatever is in it. Where frames are missing, the device's count of them says how many, or the packets' times where the count doesn't agree with those. Where nothing comes at all, as from a computer that plays nothing, silence follows `late` behind the clock.
 - **Nothing is hidden.** `Placed` says for each packet what was filled, dropped or skipped before it, in the device's own frames, and whether the device lost something. A gap over `longest` isn't filled: the next `Block.at` jumps.
 - **Drift is corrected by resampling**, by at most 0.1%, steered by how far the packets' times are from their place. A clock that's 500 millionths off, with times that shake by 1 ms, is never more than 3 ms from its place, and under 0.25 ms after a minute. One that's over 1,000 millionths off can't be followed: it's put right by a jump each time it's `jump` away, 10 ms unless you say otherwise.
+- **A wrong time does little harm.** A packet stamped later than now goes after the last one, and one whose time is over is left out. When the clock itself is set back, the track goes on without a gap, and `Placed.set_back` and `TrackCounts.set_back` say so. It's only told from late sound when it's by more than `late` and `jump` together.
 - **A device that changes or goes is followed.** The listener closes it and opens the one that's there, tries again while there's none, and the track goes on.
 
 ## Mixing
@@ -101,6 +102,6 @@ fn main() {
 
 ## Changing the rate
 
-`Resampler.new(from, to, channels, most)` works from 8,000 to 384,000 frames a second, and down by at most 16 times. What's below 0.9 of the lower rate's half goes through unchanged, and what the lower rate can't hold is 80 dB down from 1.12 of it. The output has no delay, it's exactly `ceil(frames * to / from)` long, and it's the same bits whatever pieces the sound came in. The same rate gives the same samples, untouched.
+`Resampler.new(from, to, channels, most)` works from 8,000 to 384,000 frames a second, and down by at most 16 times. What's below 0.9 of the lower rate's half goes through unchanged, and what the lower rate can't hold is 80 dB down from 1.12 of it. The output has no delay, it's exactly `ceil(frames * to / from)` long, and it's the same bits whatever pieces the sound came in. The same rate gives the same samples, untouched. A sample that isn't a finite number makes the ones the filter reaches around it not finite either, 52 of them or so, and nothing after those.
 
 Sources: [audio.calx](audio.calx), [audio_resample.calx](audio_resample.calx), [audio_track.calx](audio_track.calx), [audio_input.calx](audio_input.calx), [audio_synthetic.calx](audio_synthetic.calx).

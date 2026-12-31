@@ -391,9 +391,18 @@ impl<R: Replay, F: Files> Pipeline<R, F> {
         return true
     }
 
+    /// Has it be `now`, for the encoder too. Everything that's told the time comes through here, or the
+    /// encoder would miss what went by between two turns. Time doesn't go back.
+    fn pass_time(mut self, now: u64) {
+        if now > self.now {
+            self.encoder.jobs.advance(now - self.now)
+            self.now = now
+        }
+    }
+
     /// Opens the encoder and starts to record. `false` when it isn't stopped or has no encoder.
     pub fn start(mut self, now: u64) -> bool {
-        self.now = now
+        self.pass_time(now)
         if not self.go(State.Startup, "it was asked to") {
             return false
         }
@@ -420,7 +429,7 @@ impl<R: Replay, F: Files> Pipeline<R, F> {
 
     /// Takes no more frames, and stops once what's inside has been retained. Saves go on after that.
     pub fn stop(mut self, now: u64) -> bool {
-        self.now = now
+        self.pass_time(now)
         let is_lost = self.state() == State.Recovery
         if not self.go(State.Draining, "it was asked to") {
             return false
@@ -432,7 +441,7 @@ impl<R: Replay, F: Files> Pipeline<R, F> {
     }
 
     pub fn pause(mut self, now: u64) -> bool {
-        self.now = now
+        self.pass_time(now)
         self.slept = false
         if self.state() == State.Recovery {
             self.then = State.Paused
@@ -442,7 +451,7 @@ impl<R: Replay, F: Files> Pipeline<R, F> {
     }
 
     fn resume(mut self, why: String, now: u64) -> bool {
-        self.now = now
+        self.pass_time(now)
         self.slept = false
         if self.state() == State.Recovery {
             self.then = State.Running
@@ -634,8 +643,7 @@ impl<R: Replay, F: Files> Pipeline<R, F> {
     /// One turn of every stage at `now`, which is never before the last one's. They have it from the last
     /// to the first, so what comes out of one is taken up by the next in the next turn.
     pub fn turn(mut self, now: u64) {
-        self.encoder.jobs.advance(now - self.now)
-        self.now = now
+        self.pass_time(now)
         self.turns += 1
         self.watch()
         if self.has_turn(Stage.Notify) {
@@ -733,7 +741,6 @@ impl<R: Replay, F: Files> Pipeline<R, F> {
             // from here on would have to start before the pause.
             let since = frame.pts - (self.last_pts ?? frame.pts)
             frame.key = self.needs_key or since > i64(self.plan.settings.keyframe_every) * frame.duration
-            let inside = self.encoder.counts().submitted
             match self.encoder.submit(shot.image, frame) {
                 ok => {
                     self.last_pts = some(frame.pts)
@@ -746,10 +753,8 @@ impl<R: Replay, F: Files> Pipeline<R, F> {
                 }
                 err(EncodeError.BadFrame(_)) => self.tally.lost += 1,
                 err(_) => {
-                    // Unless the encoder had it already, and counts it itself.
-                    if self.encoder.counts().submitted == inside {
-                        self.tally.lost += 1
-                    }
+                    // The encoder counts those it had, and this isn't one.
+                    self.tally.lost += 1
                     _ = self.lose_encoder()
                     return
                 }
@@ -788,8 +793,11 @@ impl<R: Replay, F: Files> Pipeline<R, F> {
         }
         while self.sound_is_due() {
             self.tally.sounds += 1
-            if self.sounds.push(sound_of(self.sample)) != none {
+            // It isn't made for nothing, as there can be an hour of it after a sleep.
+            if self.sounds.is_full() {
                 self.tally.silent += 1
+            } else {
+                _ = self.sounds.push(sound_of(self.sample))
             }
             self.sample += 1
         }
@@ -883,7 +891,7 @@ impl<R: Replay, F: Files> Pipeline<R, F> {
     }
 
     fn carry_out(mut self, c: own Command, now: u64) {
-        self.now = self.now.max(now)
+        self.pass_time(now)
         let at = self.now
         let done = match c.kind {
             SAVE => {

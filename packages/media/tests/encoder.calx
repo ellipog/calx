@@ -297,7 +297,7 @@ fn main() {
         println(x.text())    // out: the encoder failed with -5: frame 41 wasn't encoded
     }
     println("{said(mut r, 42, 42 * FRAME)}, {r.reset()!}, {said(mut r, 42, 42 * FRAME)}")
-    // out: the encoder was lost: the device is gone, 1, taken
+    // out: the encoder was lost: a frame failed, and it wasn't reset since, 1, taken
     // Still gone when it's reset, it says that too. Both `reset` and `open` look for it again.
     r.jobs.stay_lost(2)
     r.jobs.lose()

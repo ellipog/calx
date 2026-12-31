@@ -12,12 +12,13 @@ fn calx(args: List<String>) -> String {
 
 fn main() {
     let args: List<String> = [
-        "run", "tests/run.calx", "--", "-j", "2", "--modes", "debug,release", "packages/media/tests/record.calx", "packages/media/tests/store.calx", "packages/media/tests/save.calx", "packages/media/tests/recover.calx", "packages/media/tests/wrap.calx",
+        "run", "tests/run.calx", "--", "-j", "2", "--modes", "debug,release", "packages/media/tests/record.calx", "packages/media/tests/store.calx", "packages/media/tests/save.calx", "packages/media/tests/recover.calx", "packages/media/tests/disk_faults.calx", "packages/media/tests/wrap.calx",
     ]
     let said = calx(args)
     let last = said[(said.find_last("\n") ?? 0)..].trim()
-    println(if last.contains(", 0 failed") { last[..last.find(" (") ?? last.len()].copy() } else { said })
-    // out: 10 passed, 0 failed
+    // Twice each, after the six words before them.
+    println(if last.starts_with("{(args.len() - 7) * 2} passed, 0 failed (") { String("all passed") } else { said })
+    // out: all passed
 
     // The page's example prints what it says.
     let page = (read_text("packages/media/README.md")!!).replace("\r", "")

@@ -38,6 +38,7 @@ pub interface SoundInput {
     /// Stops and gives back what it held. Closing twice does nothing.
     fn close(mut self)
 
+    /// The time now, which no packet's first frame is later than.
     fn now(self) -> i64
 }
 
@@ -97,7 +98,7 @@ impl<I: SoundInput> Listener<I> {
         }
         match try self.input.next(mut self.samples, wait) {
             Packet(p) => {
-                let placed = self.track.push(p, self.samples) else return Step.Full
+                let placed = self.track.push(p, self.samples, some(self.input.now())) else return Step.Full
                 return Step.Sound(placed)
             },
             Nothing => return Step.Quiet(self.track.advance(self.input.now())),
@@ -115,7 +116,10 @@ impl<I: SoundInput> Listener<I> {
                     self.input.close()
                     fail "the device's packets have up to {o.most} frames, and there's room for {self.options.most}"
                 }
-                _ = try self.track.restart(o.rate, o.channels)
+                if let err(why) = self.track.restart(o.rate, o.channels) {
+                    self.input.close()
+                    fail why
+                }
                 self.is_open = true
                 self.failed = false
                 return Step.Opened(o)

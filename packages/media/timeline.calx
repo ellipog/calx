@@ -71,13 +71,15 @@ impl Timeline {
 }
 
 /// Brings the times of one clock onto another's that runs a little slower or faster, as a sound
-/// card's does next to the computer's. The times never go back, and are stretched by no more than a
-/// set part.
+/// card's does next to the computer's. Times that are asked for in the order they come, after the
+/// reading before them, never go back but for a jump, and are stretched by no more than a set part.
 pub struct Follow {
     most: i64
     jump: i64
+    /// How far the other clock is ahead at `at`, by its own time. From there on it goes to `target`, no
+    /// faster than it may.
     offset: i64? = none
-    /// Its time when the two were last read together.
+    target: i64 = 0
     at: i64 = 0
     first: i64 = 0
 }
@@ -96,29 +98,41 @@ impl Follow {
         let apart = other - own_time
         let offset = self.offset else {
             self.offset = some(apart)
+            self.target = apart
             self.at = own_time
             self.first = apart
             return 0
         }
-        let off = apart - offset
-        let since = own_time - self.at
-        if off.abs() > self.jump or since < 0 {
+        let here = self.offset_at(own_time)
+        let off = apart - here
+        if off.abs() > self.jump or own_time < self.at {
             self.offset = some(apart)
+            self.target = apart
             self.at = own_time
             return off
         }
         // What's too little to steer by yet isn't lost: `at` stays, and more time adds up.
-        let step = rescale(since, self.most, 1000000, Round.Down) ?? i64.MAX
-        if step > 0 or off == 0 {
-            self.offset = some(offset + off.max(-step).min(step))
+        if here != offset or self.target == offset {
+            self.offset = some(here)
             self.at = own_time
         }
+        self.target = apart
         return 0
+    }
+
+    // How far the other clock is taken to be ahead at a time of this one.
+    fn offset_at(self, own_time: i64) -> i64 {
+        let offset = self.offset ?? 0
+        if own_time <= self.at {
+            return offset
+        }
+        let step = rescale(own_time.saturating_sub(self.at), self.most, 1000000, Round.Down) ?? i64.MAX
+        return offset + (self.target - offset).max(-step).min(step)
     }
 
     /// A time of the first clock as one of the other's.
     pub fn time(self, own_time: i64) -> i64 {
-        return own_time + (self.offset ?? 0)
+        return own_time + self.offset_at(own_time)
     }
 
     /// How far the clocks have come apart since they were first read, as far as it has been followed.

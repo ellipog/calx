@@ -313,6 +313,10 @@ pub interface Encoder {
 
     /// Gives it a frame. The image is the caller's again when this returns, whatever it returns: an
     /// encoder that's still to read it makes a copy, and counts that in `copies`.
+    ///
+    /// Any error means that this frame wasn't taken: no packet of it follows, and neither `waiting` nor
+    /// `counts` has it as submitted or lost. After `Lost` and `Failed` those that were inside are gone
+    /// too, and `reset` says how many.
     fn submit(mut self, image: Self.Image, frame: Frame) ! EncodeError
 
     /// The next packet, in the order to decode them, or `none` when there's none within `wait`

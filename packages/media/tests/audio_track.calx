@@ -197,6 +197,47 @@ fn main() {
     // out: no time: 1920 right
     // out:   open 48000/2; opened 1, closed 1
 
+    // One whose time is later than now goes after the last too, however far off it is, and those after it
+    // are where they belong. One whose time is long over costs itself.
+    for off in [30 * MS, 5 * TICKS, 3600 * TICKS, -3600 * TICKS] {
+        let t = record(one([Act.Play(2), Act.Misstamp(off), Act.Play(78)]), o, 20 * MS)
+        println("{off / MS} ms: {t.runs.join(", ")}")
+    }
+    // out: 30 ms: 38400 right
+    // out: 5000 ms: 38400 right
+    // out: 3600000 ms: 38400 right
+    // out: -3600000 ms: 960 right, 480 silent, 36960 right
+
+    // A clock that's set back: every packet is there, one after another, whether it's by less than the
+    // longest gap or by more. What was heard then says another time than its place in the track does.
+    for by in [TICKS, 30 * TICKS] {
+        var l = Listener.new(one([Act.Play(100), Act.SetBack(by + 7 * FRAME), Act.Play(100), Act.Rest(TICKS), Act.Play(1)]), o)!
+        var buffer: List<f32> = [0.0; 960]
+        var frames: i64 = 0
+        var set_back: i64 = 0
+        var is_over = false
+        while not is_over {
+            if let Sound(p) = l.step(20 * MS)! {
+                set_back += p.set_back
+            }
+            is_over = l.input.is_over()
+            if is_over {
+                l.finish()
+            }
+            loop {
+                let b = l.pull(mut buffer, 0, 480)
+                if b.frames == 0 {
+                    break
+                }
+                assert(b.at == frames)
+                frames += i64.wrap(u64(b.frames))
+            }
+        }
+        println("{frames} {set_back / FRAME} {l.counts().set_back} {l.counts().dropped}")
+    }
+    // out: 144480 -48007 1 0
+    // out: 144480 -1440007 1 0
+
     // Late events: up to `late` they cost nothing. After that there's silence, and what comes for it
     // is left out.
     show("late", record(one([Act.Play(2), Act.Delay(150 * MS), Act.Play(20)]), o, 10 * MS))
@@ -256,9 +297,9 @@ fn main() {
     var six = Listener.new(Synthetic.new([SyntheticDevice { channels: 6, acts: [] }], 0), o)!
     match six.step(0) {
         ok(_) => println("opened"),
-        err(e) => println(e),
+        err(e) => println("{e}, opened {six.input.opens}, closed {six.input.closes}"),
     }
-    // out: a device of 6 channels doesn't go in a track of 2
+    // out: a device of 6 channels doesn't go in a track of 2, opened 1, closed 1
 
     // 05-AUD-DRIFT: how far off a sound ever is, with clocks that are off and times that shake.
     for (ppb, shake) in [(0i64, 0i64), (500000, 0), (-500000, MS), (100000, MS), (3000000, 0)] {

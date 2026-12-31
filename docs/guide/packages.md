@@ -197,11 +197,11 @@ Only the calx.lock of the package whose program is built counts. A dependency's 
 
 ## Packages in Calx's repository
 
-These aren't part of `std`, since most programs have no use for them. A program names the one it wants by `path`, in a copy of the repository or of the package's folder: a `git` dependency has to be at its repository's root, which these aren't.
+These aren't part of `std`, since most programs have no use for them. A program names the one it wants by `path`, in a copy of the repository: a `git` dependency has to be at its repository's root, which these aren't. `media` uses the package in `examples/replay`, so a copy of only what's needed has `packages/media` and `examples/replay` at the same places next to each other.
 
 | Package | |
 | --- | --- |
-| [`media`](../../packages/media) | What a program that records needs between its devices and its files: times, packets, the last stretch of a recording kept in memory or on a disk, and files that are whole or not there. It has made-up devices to test with, and uses no others |
+| [`media`](../../packages/media) | What a program that records needs between its devices and its files: times, packets, the last stretch of a recording kept in memory or on a disk, and files that are whole or not there. It has made-up devices to test with, and uses no real ones |
 
 [`examples/pipeline`](../../examples/pipeline) is a whole recorder made of the first, from made-up frames to a clip that's decoded again and compared.
 

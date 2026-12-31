@@ -13,6 +13,10 @@
 ///   `Placed.off` says how far that is each time.
 /// - **Long gaps**, as when the computer slept, aren't filled. The track goes on at the frame the next
 ///   packet belongs at, and `Block.at` jumps.
+/// - **Wrong times.** `push` is told what time it is, and a packet can't be from later than that. One
+///   that says so goes after the last, as one without a time does.
+/// - **A clock that's set back** leaves the track ahead of it. The track then goes on without a gap and
+///   counts its time from there, which `Placed.set_back` and `TrackCounts.set_back` say.
 ///
 /// Everything is made in `new`, but for a new resampler when `restart` starts on another device.
 import audio_resample.{Resampler}
@@ -66,6 +70,11 @@ pub struct Placed {
     /// How much later than its place it was, in ticks, before anything was done about it. Less than 0
     /// is earlier.
     pub off: i64 = 0
+    /// Its time was later than now, so it wasn't used.
+    pub mistimed: bool = false
+    /// How far the clock was set back before it, in ticks, below 0, and 0 when it wasn't. What the track
+    /// has from here on was heard that much earlier by the clock than its frames' numbers say.
+    pub set_back: i64 = 0
 }
 
 /// Frames that were pulled.
@@ -82,6 +91,10 @@ pub struct TrackCounts {
     pub dropped: u64 = 0
     pub broken: u64 = 0
     pub skips: u64 = 0
+    /// Packets whose times were later than now.
+    pub mistimed: u64 = 0
+    /// How often the clock was set back.
+    pub set_back: u64 = 0
 }
 
 pub struct Track {
@@ -168,8 +181,11 @@ impl Track {
     /// Puts a packet in its place, with its samples in `samples`, their channels side by side. Gives
     /// `none`, and does nothing, if the track isn't ready. Panics if the packet has more frames than
     /// the track was made for, or than there are samples for.
+    ///
+    /// `now` is the time by the clock the packets are stamped with. Without it any time is believed: one
+    /// that's wrong by an hour takes the track there, and an hour of sound is left out after it.
     @track_caller
-    pub fn push(mut self, packet: SoundPacket, samples: List<f32>) -> Placed? {
+    pub fn push(mut self, packet: SoundPacket, samples: List<f32>, now: i64? = none) -> Placed? {
         if not self.is_ready() {
             return none
         }
@@ -181,10 +197,20 @@ impl Track {
             panic("{packet.frames} frames of {channels} channels aren't all in {samples.len()} samples")
         }
         self.done.packets += 1
-        let late = if packet.untimed { 0.0 } else { self.lateness(packet.time) }
+        var mistimed = false
+        var set_back: i64 = 0
+        if let n = now {
+            mistimed = not packet.untimed and packet.time > n.saturating_add(self.options.jump)
+            if self.is_beyond(n) {
+                set_back = self.move_back(if packet.untimed or mistimed { n } else { packet.time })
+            }
+            self.done.mistimed += if mistimed { 1 } else { 0 }
+        }
+        let untimed = packet.untimed or mistimed
+        let late = if untimed { 0.0 } else { self.lateness(packet.time) }
         let off = i64.round(late * f64.nearest(TICKS))
-        let lost = self.lost_before(packet)
-        var placed = Placed { at: 0, off: off, broken: packet.broken or lost > 0 }
+        let lost: i64 = if untimed { 0 } else { self.lost_before(packet) }
+        var placed = Placed { at: 0, off: off, broken: packet.broken or lost > 0, mistimed: mistimed, set_back: set_back }
         // What the device said it lost is a gap however short, but for what's within the times' noise.
         let most_off: i64 = if not self.is_placed {
             0
@@ -194,8 +220,8 @@ impl Track {
             self.options.jump
         }
         var gap: i64 = 0
-        if packet.untimed {
-            gap = lost
+        if untimed {
+            // It goes after the last.
         } else if off > self.options.longest {
             self.skip_to(packet.time, mut placed)
         } else if lost > 0 and (late - f64.nearest(lost) / f64(self.rate)).abs() * f64.nearest(TICKS) <= f64.nearest(self.options.jump) {
@@ -213,7 +239,7 @@ impl Track {
         } else if gap < 0 {
             placed.dropped = packet.frames.min(usize.wrap(-gap))
         }
-        if not packet.untimed {
+        if not untimed {
             // After one that was all over, the next is put in its place to the frame too.
             self.is_placed = placed.dropped == 0 or placed.dropped < packet.frames
         }
@@ -223,7 +249,7 @@ impl Track {
         self.done.broken += if placed.broken { 1 } else { 0 }
         let left = packet.frames - placed.dropped
         // The position goes on from the packet's end, whatever became of it.
-        self.position = if packet.untimed { none } else { some(packet.position + u64(packet.frames)) }
+        self.position = if untimed { none } else { some(packet.position + u64(packet.frames)) }
         if packet.silent and not self.is_ending {
             self.owed += u64(left)
             return some(placed)
@@ -239,7 +265,7 @@ impl Track {
     // How many frames the device's count says are missing before `packet`.
     fn lost_before(self, packet: SoundPacket) -> i64 {
         let expected = self.position else return 0
-        if packet.untimed or packet.position <= expected {
+        if packet.position <= expected {
             return 0
         }
         return i64.try_from(packet.position - expected) ?? 0
@@ -249,6 +275,23 @@ impl Track {
     fn end_frame(self) -> i64 {
         let ahead = (self.resampler.ahead() + f64.nearest(self.owed)) * f64(self.options.rate) / self.true_rate()
         return self.base + i64.wrap(self.resampler.pulled_frames()) + i64.saturate(ahead.ceil())
+    }
+
+    // Whether the track goes further than `now`. It never gets there by itself, but for what the times
+    // are off by, so the clock was set back.
+    fn is_beyond(self, now: i64) -> bool {
+        // One that starts later has nothing yet.
+        return self.end_frame() > 0 and -self.lateness(now) * f64.nearest(TICKS) > f64.nearest(self.options.late.saturating_add(self.options.jump))
+    }
+
+    // Has what's heard at `time` come next, and gives how far back that is.
+    fn move_back(mut self, time: i64) -> i64 {
+        let off = i64.round(self.lateness(time) * f64.nearest(TICKS))
+        self.options.start += off
+        self.is_placed = false
+        self.position = none
+        self.done.set_back += 1
+        return off
     }
 
     fn skip_to(mut self, time: i64, placed: mut Placed) {
@@ -264,6 +307,9 @@ impl Track {
     pub fn advance(mut self, now: i64) -> u64 {
         if not self.is_ready() {
             return 0
+        }
+        if self.is_beyond(now) {
+            _ = self.move_back(now)
         }
         let until = now - self.options.late
         let late = self.lateness(until)

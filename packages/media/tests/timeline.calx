@@ -124,6 +124,24 @@ fn main() {
         }
     }
     println("{back} {worst <= TICKS / 1000 + step / 2000} {follow.drifted() * 1000 / TICKS}")    // out: 0 true -2879
+    // Nor do they between two readings, or right after one: read once a second and asked every ms.
+    var often = Follow.new(500, TICKS)
+    var before = i64.MIN
+    var wrong = 0
+    for i in 0..60000i64 {
+        let own_time = i * (TICKS / 1000)
+        if i % 1000 == 0 {
+            // A thousandth off, one way and then the other.
+            _ = often.read(own_time, own_time + (if i / 1000 % 2 == 0 { TICKS / 1000 } else { 0 }))
+        }
+        let at = often.time(own_time)
+        // A ms is stretched by up to 500 millionths, and a tick that's rounded.
+        if before != i64.MIN and (at - before - TICKS / 1000).abs() > TICKS / 1000 / 2000 + 1 {
+            wrong += 1
+        }
+        before = at
+    }
+    println("{wrong} wrong")    // out: 0 wrong
     // One that was set by a second hasn't drifted.
     let now = last - follow.time(0)
     println("{follow.read(now, last + TICKS) == TICKS} {follow.time(now) - last == TICKS}")    // out: true true

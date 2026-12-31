@@ -122,6 +122,17 @@ fn main() {
         }
     }
     println("{lost} lost, {real / 8589934592} turns")    // out: 0 lost, 1 turns
+    // As many bits as there can be, on and back.
+    for bits in [61u32, 62, 63] {
+        var wide = Counter.new(bits)
+        println("{wide.next(100)} {wide.next(105)} {wide.next(99)} {wide.next(110)}")
+    }
+    // out: some(100) some(105) some(99) some(110)
+    // out: some(100) some(105) some(99) some(110)
+    // out: some(100) some(105) some(99) some(110)
+    var near = Counter.new(63)
+    println("{near.next(9223372036854775806)} {near.next(9223372036854775807)} {near.next(0)}")
+    // out: some(9223372036854775806) some(9223372036854775807) none
     var clock = Clock.new(Rate { num: 10000000 }, 24)
     _ = clock.at(16777215)
     var halfs = List<i64>()
@@ -131,4 +142,8 @@ fn main() {
     println("{halfs}")    // out: [71, 352800000, 705600000, 1058400000, 1411200000]
     var whole = Clock.new(Rate { num: 10000000 }, 64)
     println("{whole.at(5)} {whole.at(10000005)} {whole.at(u64.MAX)}")    // out: some(0) some(705600000) some(-423)
+    // One that starts high goes on past the middle of its 64 bits.
+    var high = Clock.new(Rate { num: 10000000 }, 64)
+    println("{high.at(9223372036854775807)} {high.at(9223372036864775807)}")    // out: some(0) some(705600000)
+    println("{sixty.number_at(i64.MAX)! == i64.MAX / 11760000}")    // out: true
 }

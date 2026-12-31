@@ -23,6 +23,8 @@ pub enum Act {
     Delay(i64)
     /// The time on the next packet is off by so many ticks.
     Misstamp(i64)
+    /// The clock is set back by so many ticks.
+    SetBack(i64)
     /// The time on every packet from here on is off by up to so many ticks, either way.
     Shake(i64)
     /// The next packet's time and count are nonsense, and it says so.
@@ -197,7 +199,7 @@ impl SoundInput for Synthetic {
     }
 
     fn next(mut self, samples: mut List<f32>, wait: i64) -> Heard ! String {
-        let until = self.clock + wait
+        var until = self.clock + wait
         while self.is_open and self.act < self.devices[self.number].acts.len() {
             match self.devices[self.number].acts[self.act] {
                 Play(0) | Mute(0) => {},
@@ -217,6 +219,11 @@ impl SoundInput for Synthetic {
                 Rest(ticks) => self.go_on(ticks, 0),
                 Delay(ticks) => self.delay = ticks,
                 Misstamp(ticks) => self.misstamp = ticks,
+                SetBack(ticks) => {
+                    self.go_on(-ticks, 0)
+                    self.clock -= ticks
+                    until -= ticks
+                },
                 Shake(ticks) => self.shake = ticks,
                 Untimed => self.untimed = true,
                 Change => {

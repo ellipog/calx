@@ -2,15 +2,16 @@
 /// make one: every frame through the encoder one after another, with no stage, queue or thread.
 ///
 /// Two clips are the same when each picture and each sound is, at the same time and for as long, on as
-/// many tracks. How large the packets were, or what the file says about itself, isn't enough: a clip
-/// with the right sizes and times can still be one that nobody can play.
+/// many tracks, and each picture is decoded at the same time and is a keyframe in both or in neither.
+/// How large the packets were, or what the file says about itself, isn't enough: a clip with the right
+/// sizes and times can still be one that nobody can play.
 import media.encoder.{EncodeError, Frame, Settings}
 import media.fake.gpu.{Gpu}
 import media.files.{Files}
 import media.packet.{from_window, Packet, to_window}
 import media.picture.{Picture}
 import media.record.{Ending, Holds, read_all}
-import media.synthetic.{Decoder, Rules, SyntheticEncoder}
+import media.synthetic.{Decoder, Kind, Rules, SyntheticEncoder}
 import media.time.{Rate}
 import replay.packet.{Config}
 import replay.reference.{Reference}
@@ -21,7 +22,9 @@ import pipeline.{sound_of}
 pub struct Shown {
     pub id: u64
     pub pts: i64
+    pub dts: i64
     pub duration: i64
+    pub key: bool
     pub picture: Picture
 }
 
@@ -43,11 +46,12 @@ impl Clip {
     }
 }
 
-/// Decodes the packets of a clip, in the order they're in.
+/// Decodes the packets of a clip, in the order they're in, which has to be that of their decode times.
 pub fn decode(packets: List<Packet>, start: i64, from: i64, end: i64) -> Clip ! String {
     var clip = Clip { tracks: 0, start: start, from: from, end: end, shown: [], heard: [] }
     var tracks = List<u8>()
     var decoder = Decoder.new()
+    var last = i64.MIN
     for p in packets {
         if not tracks.contains(p.track) {
             tracks.push(p.track)
@@ -61,7 +65,14 @@ pub fn decode(packets: List<Packet>, start: i64, from: i64, end: i64) -> Clip ! 
                 if d.id != p.id {
                     fail "packet {p.id} holds frame {d.id}"
                 }
-                clip.shown.push(Shown { id: p.id, pts: p.pts, duration: p.duration, picture: d.picture })
+                if p.dts <= last or p.dts > p.pts {
+                    fail "packet {p.id} is decoded at {p.dts}, after one at {last}, and shown at {p.pts}"
+                }
+                if p.key != (d.kind == Kind.Key) {
+                    fail "packet {p.id} says {if p.key { "it's" } else { "it isn't" }} a keyframe, and has {d.kind}"
+                }
+                last = p.dts
+                clip.shown.push(Shown { id: p.id, pts: p.pts, dts: p.dts, duration: p.duration, key: p.key, picture: d.picture })
             }
             err(e) => fail "packet {p.id}: {e}",
         }
@@ -152,6 +163,7 @@ fn record(plain: mut Plain, settings: Settings, inputs: List<Input>, sound: u64)
     let rate = Rate { num: i64(settings.rate_num), den: i64(settings.rate_den) }
     var gpu = Gpu.new(settings.adapter ?? 1)
     var sounds: u64 = 0
+    var is_first = true
     _ = try plain.encoder.open(settings)
     for input in inputs {
         if plain.video == 0 and sounds >= sound {
@@ -162,7 +174,8 @@ fn record(plain: mut Plain, settings: Settings, inputs: List<Input>, sound: u64)
                 let at = i64.wrap(n)
                 let drawn = gpu.draw(n, settings.width, settings.height)
                 let image = gpu.convert(drawn, settings.format)!
-                try plain.encoder.submit(image, Frame { id: n, pts: rate.time_of(at)!, duration: rate.length_of(at)! })
+                try plain.encoder.submit(image, Frame { id: n, pts: rate.time_of(at)!, duration: rate.length_of(at)!, key: is_first })
+                is_first = false
                 try plain.collect()
             }
             Sound(n) => {
@@ -173,8 +186,12 @@ fn record(plain: mut Plain, settings: Settings, inputs: List<Input>, sound: u64)
                 sounds += 1
             }
             Flush => {
-                try plain.encoder.flush()
-                try plain.collect()
+                // One that holds nothing back isn't flushed, as in the pipeline.
+                is_first = true
+                if plain.encoder.waiting() > 0 {
+                    try plain.encoder.flush()
+                    try plain.collect()
+                }
             }
             Cut => {
                 _ = try plain.encoder.reset()
@@ -200,6 +217,9 @@ pub fn difference(a: Clip, b: Clip) -> String? {
     for i in 0..a.shown.len() {
         if a.shown[i].id != b.shown[i].id or a.shown[i].pts != b.shown[i].pts or a.shown[i].duration != b.shown[i].duration {
             return some("picture {i} is frame {a.shown[i].id} at {a.shown[i].pts} and frame {b.shown[i].id} at {b.shown[i].pts}")
+        }
+        if a.shown[i].dts != b.shown[i].dts or a.shown[i].key != b.shown[i].key {
+            return some("frame {a.shown[i].id} is decoded at {a.shown[i].dts} and {b.shown[i].dts}, or is a keyframe in one of them")
         }
         if a.shown[i].picture != b.shown[i].picture {
             return some("frame {a.shown[i].id} looks different")

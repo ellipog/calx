@@ -21,7 +21,7 @@ What a program that records needs between its devices and its files: times that 
 
 ## Times
 
-A time is an `i64` of ticks. Every common frame rate, 60000/1001 included, and every common sample rate has a whole number of ticks to a frame, so `Rate.time_of(n)` is exact. A time is always worked out from the frame's number, never by adding a rounded length to the last, so nothing adds up over a day. For a rate that doesn't divide a second so well, `rescale` rounds once, the way it's told to, and gives `none` when the result doesn't fit.
+A time is an `i64` of ticks. Every common frame rate, 60000/1001 included, and every common sample rate up to 192 kHz has a whole number of ticks to a frame, so `Rate.time_of(n)` is exact. A time is always worked out from the frame's number, never by adding a rounded length to the last, so nothing adds up over a day. For a rate that doesn't divide a second so well, `rescale` rounds once, the way it's told to, and gives `none` when the result doesn't fit.
 
 A packet has a time to be shown, `pts`, and one to be decoded, `dts`. They differ when there are B-frames.
 

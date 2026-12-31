@@ -267,6 +267,8 @@ pub struct SyntheticEncoder {
     pub jobs: FakeDevice<Packet>
     settings: Settings? = none
     is_lost: bool = false
+    /// A frame failed, and it wasn't reset since.
+    has_failed: bool = false
     flushing: bool = false
     /// Frames that become B-frames when the one after them comes.
     held: List<Waiting> = []
@@ -305,6 +307,7 @@ impl SyntheticEncoder {
         self.ready = none
         self.since_key = 0
         self.inside = 0
+        self.has_failed = false
         self.flushing = false
         self.last_pts = none
         self.last_dts = none
@@ -385,7 +388,28 @@ impl SyntheticEncoder {
         if self.is_lost or self.jobs.lost() {
             fail EncodeError.Lost("the device is gone")
         }
+        if self.has_failed {
+            fail EncodeError.Lost("a frame failed, and it wasn't reset since")
+        }
         return s
+    }
+
+    /// Encodes a frame that was taken, or keeps it until those it's made from are there.
+    fn put(mut self, w: own Waiting, s: Settings) ! EncodeError {
+        if w.frame.key or self.since_key == 0 or self.since_key == s.keyframe_every {
+            try self.encode_held(s)
+            let place = self.place
+            self.place += 1
+            self.since_key = 1
+            try self.encode(Kind.Key, w, place, s)
+            return
+        }
+        self.since_key += 1
+        self.place += 1
+        self.held.push(w)
+        if self.held.len() > usize(s.b_frames) {
+            try self.encode_held(s)
+        }
     }
 }
 
@@ -461,26 +485,11 @@ impl Encoder for SyntheticEncoder {
             self.gpu.add(other.copies())
             mine = some(self.gpu.from_memory(p))
         }
-        let w = Waiting { surface: mine!, frame: frame }
-        let is_key = frame.key or self.since_key == 0 or self.since_key == s.keyframe_every
         self.last_pts = some(frame.pts)
+        self.times.add(frame.pts)
+        try self.put(Waiting { surface: mine!, frame: frame }, s)
         self.done.submitted += 1
         self.inside += 1
-        self.times.add(frame.pts)
-        if is_key {
-            try self.encode_held(s)
-            let place = self.place
-            self.place += 1
-            self.since_key = 1
-            try self.encode(Kind.Key, w, place, s)
-            return
-        }
-        self.since_key += 1
-        self.place += 1
-        self.held.push(w)
-        if self.held.len() > usize(s.b_frames) {
-            try self.encode_held(s)
-        }
     }
 
     fn take(mut self, wait: u64) -> Packet? ! EncodeError {
@@ -496,7 +505,7 @@ impl Encoder for SyntheticEncoder {
             if self.ready == none {
                 if let d = self.order.take() {
                     if d.code != 0 {
-                        self.is_lost = true
+                        self.has_failed = true
                         fail EncodeError.Failed(d.code, "frame {d.job.id} wasn't encoded")
                     }
                     self.ready = some(d.job)
