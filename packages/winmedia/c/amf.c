@@ -28,16 +28,22 @@ static HRESULT code(AMF_RESULT r) {
     }
 }
 
+void* (*enc_amf_find)(const char* name);
+
+static void* find(Enc* e, const char* name) {
+    return enc_amf_find ? enc_amf_find(name) : (void*)GetProcAddress(e->dll, name);
+}
+
 static HRESULT amd_load(Enc* e, uint64_t* version) {
-    AMFQueryVersion_Fn ask = (AMFQueryVersion_Fn)(void*)GetProcAddress(e->dll, AMF_QUERY_VERSION_FUNCTION_NAME);
-    if (!ask || !GetProcAddress(e->dll, AMF_INIT_FUNCTION_NAME) || ask(version)) return ENC_NO_LIBRARY;
+    AMFQueryVersion_Fn ask = (AMFQueryVersion_Fn)find(e, AMF_QUERY_VERSION_FUNCTION_NAME);
+    if (!ask || !find(e, AMF_INIT_FUNCTION_NAME) || ask(version)) return ENC_NO_LIBRARY;
     /* The first whose headers have all the settings used here. MaxConsecutiveBPictures came last. */
     return *version < AMF_MAKE_FULL_VERSION(1, 4, 24, 0) ? ENC_OLD_LIBRARY : S_OK;
 }
 
 static HRESULT begin(Enc* e, Amd* a) {
-    AMFInit_Fn init = (AMFInit_Fn)(void*)GetProcAddress(e->dll, AMF_INIT_FUNCTION_NAME);
-    AMFQueryVersion_Fn ask = (AMFQueryVersion_Fn)(void*)GetProcAddress(e->dll, AMF_QUERY_VERSION_FUNCTION_NAME);
+    AMFInit_Fn init = (AMFInit_Fn)find(e, AMF_INIT_FUNCTION_NAME);
+    AMFQueryVersion_Fn ask = (AMFQueryVersion_Fn)find(e, AMF_QUERY_VERSION_FUNCTION_NAME);
     amf_uint64 has = 0;
     AMF_RESULT r = ask(&has);
     /* An older library doesn't start for a newer header, though it has all that's used of it. */
@@ -131,7 +137,7 @@ static HRESULT ask_all(Amd* a, EncCan* out) {
 }
 
 static HRESULT amd_can(Enc* e, EncCan* out) {
-    HRESULT hr = amd(e->dev);
+    HRESULT hr = enc_amf_find ? S_OK : amd(e->dev);
     if (FAILED(hr)) return hr;
     Amd* a = wm_alloc(sizeof *a);
     if (!a) return E_OUTOFMEMORY;

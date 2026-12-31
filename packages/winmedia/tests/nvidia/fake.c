@@ -30,6 +30,7 @@ static Job jobs[JOBS];
 static uint32_t given, finished;
 static Job kept[ENC_MOST_SLOTS]; /* pictures it wants the ones after of first */
 static uint32_t keeps, in_kept;
+static uint32_t most_between, apart = 1; /* B-frames it can do, and pictures from one P-frame to the next */
 static DWORD picture_ms, end_ms;
 static int running, busy_for, fails_to_map, fails_to_lock, sessions;
 static char text[8192];
@@ -167,12 +168,18 @@ static NVENCSTATUS NVENCAPI caps(void* s, GUID codec, NV_ENC_CAPS_PARAM* p, int*
         case NV_ENC_CAPS_WIDTH_MAX:
         case NV_ENC_CAPS_HEIGHT_MAX: *out = 4096; break;
         case NV_ENC_CAPS_LEVEL_MAX: *out = 62; break;
+        case NV_ENC_CAPS_NUM_MAX_BFRAMES: *out = (int)most_between; break;
         default: *out = 0;
     }
     return NV_ENC_SUCCESS;
 }
 
-static NVENCSTATUS NVENCAPI initialize(void* s, NV_ENC_INITIALIZE_PARAMS* p) { return (void)s, (void)p, NV_ENC_SUCCESS; }
+static NVENCSTATUS NVENCAPI initialize(void* s, NV_ENC_INITIALIZE_PARAMS* p) {
+    (void)s;
+    apart = (uint32_t)p->encodeConfig->frameIntervalP;
+    return NV_ENC_SUCCESS;
+}
+
 static NVENCSTATUS NVENCAPI register_event(void* s, NV_ENC_EVENT_PARAMS* p) { return (void)s, (void)p, NV_ENC_SUCCESS; }
 
 static NVENCSTATUS NVENCAPI unregister_event(void* s, NV_ENC_EVENT_PARAMS* p) {
@@ -220,6 +227,21 @@ static NVENCSTATUS NVENCAPI unmap(void* s, NV_ENC_INPUT_PTR p) {
     return NV_ENC_SUCCESS;
 }
 
+/* Begins what it kept, the last of each group before the B-frames that need it. The packets go to the
+ * outputs in the order those were given, so a picture's own output isn't always where its packet is. */
+static void begin_kept(void) {
+    for (uint32_t from = 0; from < in_kept; from += apart) {
+        uint32_t n = in_kept - from < apart ? in_kept - from : apart;
+        for (uint32_t i = 0; i < n; i++) {
+            Job j = kept[from + (i ? i - 1 : n - 1)];
+            j.out = kept[from + i].out;
+            j.done = kept[from + i].done;
+            jobs[given++ % JOBS] = j;
+        }
+    }
+    in_kept = 0;
+}
+
 static NVENCSTATUS NVENCAPI encode(void* s, NV_ENC_PIC_PARAMS* p) {
     (void)s;
     if (busy_for && busy_for--) return NV_ENC_ERR_ENCODER_BUSY;
@@ -235,16 +257,20 @@ static NVENCSTATUS NVENCAPI encode(void* s, NV_ENC_PIC_PARAMS* p) {
         j.key = (p->encodePicFlags & NV_ENC_PIC_FLAG_FORCEIDR) != 0;
         j.grey = first_byte(p->inputBuffer);
     }
-    if (j.in && keeps) {
+    if (j.in && !j.key && (keeps || in_kept + 1 < apart)) {
         kept[in_kept++] = j;
         return NV_ENC_ERR_NEED_MORE_INPUT;
     }
     AcquireSRWLockExclusive(&lock);
     /* The end of a stream has nothing that may not go. */
     if (!j.in) j.busy = 0;
-    for (uint32_t i = 0; i < in_kept; i++) jobs[given++ % JOBS] = kept[i];
-    in_kept = 0;
-    jobs[given++ % JOBS] = j;
+    if (j.in && !j.key) {
+        kept[in_kept++] = j;
+        begin_kept();
+    } else {
+        begin_kept();
+        jobs[given++ % JOBS] = j;
+    }
     ReleaseSRWLockExclusive(&lock);
     WakeConditionVariable(&more);
     return NV_ENC_SUCCESS;
@@ -310,6 +336,8 @@ void fake_driver(uint32_t ms, uint32_t end) {
 void fake_busy(int32_t n) { busy_for = n; }
 /* Has it begin no picture before the end of the stream, as if each could still be a B-frame's other. */
 void fake_keeps(int32_t on) { keeps = (uint32_t)on; }
+/* Has it say that it can do so many B-frames in a row. */
+void fake_b_frames(uint32_t n) { most_between = n; }
 /* So many of the next pictures can't be mapped, and packets not be read. */
 void fake_fails(int32_t to_map, int32_t to_lock) {
     fails_to_map = to_map;
@@ -317,6 +345,17 @@ void fake_fails(int32_t to_map, int32_t to_lock) {
 }
 
 int32_t fake_sessions(void) { return sessions; }
+
+/* Waits until its GPU has done all it was given. */
+void fake_settle(void) {
+    AcquireSRWLockExclusive(&lock);
+    while (finished != given) {
+        ReleaseSRWLockExclusive(&lock);
+        Sleep(1);
+        AcquireSRWLockExclusive(&lock);
+    }
+    ReleaseSRWLockExclusive(&lock);
+}
 
 size_t fake_said(uint8_t* out, size_t room) {
     AcquireSRWLockExclusive(&lock);

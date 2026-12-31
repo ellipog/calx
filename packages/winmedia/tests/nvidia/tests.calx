@@ -14,8 +14,10 @@ extern "C" {
     fn fake_driver(ms: u32, end: u32)
     fn fake_busy(n: i32)
     fn fake_keeps(on: i32)
+    fn fake_b_frames(n: u32)
     fn fake_fails(to_map: i32, to_lock: i32)
     fn fake_sessions() -> i32
+    fn fake_settle()
     fn fake_said(out: *u8, room: usize) -> usize
 }
 
@@ -51,12 +53,16 @@ impl Bench {
     }
 
     fn on(device: Device) -> Bench {
+        return Bench.with(device, 0)
+    }
+
+    fn with(device: Device, b_frames: u32) -> Bench {
         var e = nvenc.encoder(device)
         // Any library of Windows' does: the made-up driver's functions aren't looked for in it.
         e.with_library("kernel32.dll")
         _ = e.open(Settings {
             codec: Codec.H264, width: SIDE, height: SIDE, format: Format.Bgra8, rate_num: 60, bitrate: 1000000, preset: Preset.Balanced,
-            keyframe_every: 60,
+            keyframe_every: 60, b_frames: b_frames,
         })!
         return Bench { image: device.texture(SIDE, SIDE, d3d11.Format.Bgra8)!, e: e }
     }
@@ -169,6 +175,8 @@ fn a_lost_device_takes_its_frames_along() {
         var b = Bench.on(device)
         b.submit(1)!
         b.submit(2)!
+        // Nothing waits for a GPU that's gone, and this one would go on and set events that aren't there.
+        unsafe { fake_settle() }
         device.lose()!
         assert_lost(match b.e.submit(b.image, Frame { id: 3, pts: 3, duration: 1 }) {
             ok => none,
@@ -394,6 +402,45 @@ fn a_busy_driver_is_asked_again() {
         b.submit(7)!
         b.e.close()
         assert_nothing_taken("a busy driver")
+    }
+    assert_nothing_open()
+}
+
+// Its packets come in the order to decode them, each with the picture and the times of its own frame.
+@test
+fn b_frames_come_after_the_frame_they_need() {
+    {
+        for between in [1u32, 2] {
+            unsafe {
+                fake_driver(1, 0)
+                fake_b_frames(between)
+            }
+            var b = Bench.with(Device.software()!, between)
+            var last = i64.MIN
+            for round in 0u8..2 {
+                // The last group isn't whole when the stream ends.
+                let n = round * 6
+                for i in 1u8..=6 {
+                    b.submit(n + i)!
+                }
+                b.e.flush()!
+                let order: List<u8> = if between == 1 { [1, 3, 2, 5, 4, 6] } else { [1, 4, 2, 3, 6, 5] }
+                for i in order {
+                    let p = b.e.take(10 * SECOND)! ?? panic("nothing came for frame {n + i}")
+                    assert(p.id == u64(n + i) and p.pts == i64(n + i), "frame {p.id} came, and not {n + i}")
+                    assert(p.data[p.data.len() - 1] == n + i, "frame {n + i} shows {p.data}")
+                    assert(p.key == (i == 1) and p.dts <= p.pts and p.dts > last, "after {last}: {p}")
+                    last = p.dts
+                }
+                assert(b.e.take(0)! == none and b.e.waiting() == 0)
+            }
+            // Closed with some inside, one of them not begun.
+            b.submit(20)!
+            b.submit(21)!
+            b.e.close()
+            unsafe { fake_b_frames(0) }
+            assert_nothing_taken("B-frames")
+        }
     }
     assert_nothing_open()
 }

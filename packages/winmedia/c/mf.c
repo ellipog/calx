@@ -54,15 +54,19 @@ typedef struct Mf {
     IMFMediaBuffer* packet;
 } Mf;
 
+void* (*enc_mf_find)(const char* name);
+
+static void* named(HMODULE dll, const char* name) { return enc_mf_find ? enc_mf_find(name) : (void*)GetProcAddress(dll, name); }
+
 static int find(HMODULE dll, Fns* f) {
-    *(FARPROC*)(void*)&f->start = GetProcAddress(dll, "MFStartup");
-    *(FARPROC*)(void*)&f->stop = GetProcAddress(dll, "MFShutdown");
-    *(FARPROC*)(void*)&f->list = GetProcAddress(dll, "MFTEnum2");
-    *(FARPROC*)(void*)&f->attributes = GetProcAddress(dll, "MFCreateAttributes");
-    *(FARPROC*)(void*)&f->type = GetProcAddress(dll, "MFCreateMediaType");
-    *(FARPROC*)(void*)&f->sample = GetProcAddress(dll, "MFCreateSample");
-    *(FARPROC*)(void*)&f->surface = GetProcAddress(dll, "MFCreateDXGISurfaceBuffer");
-    *(FARPROC*)(void*)&f->manager = GetProcAddress(dll, "MFCreateDXGIDeviceManager");
+    *(void**)(void*)&f->start = named(dll, "MFStartup");
+    *(void**)(void*)&f->stop = named(dll, "MFShutdown");
+    *(void**)(void*)&f->list = named(dll, "MFTEnum2");
+    *(void**)(void*)&f->attributes = named(dll, "MFCreateAttributes");
+    *(void**)(void*)&f->type = named(dll, "MFCreateMediaType");
+    *(void**)(void*)&f->sample = named(dll, "MFCreateSample");
+    *(void**)(void*)&f->surface = named(dll, "MFCreateDXGISurfaceBuffer");
+    *(void**)(void*)&f->manager = named(dll, "MFCreateDXGIDeviceManager");
     return f->start && f->stop && f->list && f->attributes && f->type && f->sample && f->surface && f->manager;
 }
 

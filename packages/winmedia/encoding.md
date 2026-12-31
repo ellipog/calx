@@ -69,4 +69,4 @@ The first implementation deliberately limits H.264 to progressive NV12, Balanced
 
 ## Tests
 
-`tests/encoding.calx` needs no hardware, and neither does `tests/nvidia`, which has a made-up driver that's slow, busy or fails when it's told to. `tests/encoders` uses the GPU for a few dozen small pictures that it draws itself, decodes what comes out with `ffmpeg`, and compares. `CALX_HARDWARE=nvidia,amd,intel,mf` runs them all with `tests/run.calx`; without it they're skipped, and named.
+`tests/encoding.calx` needs no hardware, and neither do `tests/nvidia`, `tests/amd` and `tests/mediafoundation`, which have made-up drivers that are slow, busy or fail when they're told to. `tests/encoders` uses the GPU for a few dozen small pictures that it draws itself, decodes what comes out with `ffmpeg`, and compares. `CALX_HARDWARE=nvidia,amd,intel,mf` runs them all with `tests/run.calx`; without it they're skipped, and named.

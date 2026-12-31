@@ -1,8 +1,8 @@
 // What winmedia's encoders say on a computer that hasn't got them, which needs no GPU:
-// packages/winmedia/tests/encoding.calx, in debug and release. NVIDIA's also runs on a made-up driver
-// that's slow, busy or fails (packages/winmedia/tests/nvidia). Then that a program with them imports
-// none of the makers' libraries, so it starts on a computer without one, and that it doesn't take one
-// that somebody put beside it or in the folder it runs in.
+// packages/winmedia/tests/encoding.calx, in debug and release. NVIDIA's, AMD's and Media Foundation's also
+// run on made-up drivers that are slow, busy or fail (nvidia, amd and mediafoundation beside it). Then that
+// a program with them imports none of the makers' libraries, so it starts on a computer without one, and
+// that it doesn't take one that somebody put beside it or in the folder it runs in.
 // mode: once
 import std.env.{os, variable}
 import std.fs.{current_dir, exists, read, remove_dir_all, temp_dir, write_text}
@@ -108,18 +108,22 @@ fn with_encoders(names: List<String>) -> (List<String>, String) {
 }
 
 fn main() {
-    if os() == "windows" {
-        println(tests("encoding.calx", false))
-        println(tests("encoding.calx", true))
-        println(tests("nvidia/tests.calx", false))
-        println(tests("nvidia/tests.calx", true))
-    } else {
-        println("5 passed, 0 failed\n5 passed, 0 failed\n8 passed, 0 failed\n8 passed, 0 failed")
+    let files: List<(str, i64)> = [
+        ("encoding.calx", 5), ("nvidia/tests.calx", 9), ("amd/tests.calx", 7), ("mediafoundation/tests.calx", 5),
+    ]
+    for (file, count) in files {
+        for release in [false, true] {
+            println(if os() == "windows" { tests(file, release) } else { "{count} passed, 0 failed" })
+        }
     }
     // out: 5 passed, 0 failed
     // out: 5 passed, 0 failed
-    // out: 8 passed, 0 failed
-    // out: 8 passed, 0 failed
+    // out: 9 passed, 0 failed
+    // out: 9 passed, 0 failed
+    // out: 7 passed, 0 failed
+    // out: 7 passed, 0 failed
+    // out: 5 passed, 0 failed
+    // out: 5 passed, 0 failed
     if os() == "windows" {
         // The program has the encoders' names too, but as Windows' wide text.
         let (imported, said) = with_encoders(["d3d11.dll", "nvencodeapi64.dll", "amfrt64.dll", "mfplat.dll", "libvpl.dll"])

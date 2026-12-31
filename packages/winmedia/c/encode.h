@@ -110,9 +110,11 @@ struct Enc {
 
 extern const EncApi enc_nvenc, enc_amf, enc_mf, enc_vpl;
 
-/* Finds a function of a made-up driver's, which a test puts in place of NVIDIA's own. It then runs on
- * any GPU. Null but for that. */
+/* Each finds a function of a made-up library's, which a test puts in place of the maker's own. It then
+ * runs on any GPU. Null but for that. */
 extern void* (*enc_nvenc_find)(const char* name);
+extern void* (*enc_amf_find)(const char* name);
+extern void* (*enc_mf_find)(const char* name);
 
 /* From d3d11.c, which declares them nowhere else. */
 int32_t wm11_texture_new(Dev11* d, uint32_t width, uint32_t height, uint32_t format, uint32_t kind, uint32_t encoder, Tex11** out);
