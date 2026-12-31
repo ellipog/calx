@@ -1,9 +1,10 @@
 // The compiler says what's wrong with a damaged program, and never crashes on one: lines and words of
 // this repository's own tests are taken out, repeated, swapped and cut, and `calx check` has to end
-// with 0 or 1 and, with 1, an error. One that crashes it is made smaller, by lines and then by words,
-// for as long as it still crashes the same way. CALX_DAMAGED and CALX_DAMAGE_SEED make it more, or
-// others, and `calx run damaged_sources.calx -- EXE` checks another compiler. CALX_DAMAGE_KEEP
-// names a folder where the minimized programs should be saved.
+// within 10 seconds with 0 or 1 and, with 1, an error. Most stop at the syntax, and none is compiled
+// further. One that crashes it is made smaller, by lines and then by words, for as long as it still
+// crashes the same way, and one it doesn't end for is printed as it is. CALX_DAMAGED and
+// CALX_DAMAGE_SEED make it more, or others, and `calx run damaged_sources.calx -- EXE` checks another
+// compiler. CALX_DAMAGE_KEEP names a folder where the minimized programs should be saved.
 // mode: once
 import std.env.{args, script, variable}
 import std.fs.{read_text, remove_dir_all, temp_dir, walk, write_text}
@@ -13,8 +14,10 @@ import std.random.{Random}
 
 fn number(name: str, other: u64) -> u64 {
     let v = variable(name) else return other
-    return u64.parse(v) ?? other
+    return u64.parse(v) ?? panic("{name} isn't a number: {v}")
 }
+
+const LATE: str = "didn't end"
 
 // The words, marks and spaces of a text, which make it again when joined.
 fn pieces(text: String) -> List<String> {
@@ -52,7 +55,7 @@ fn damage(text: String, rng: mut Random) -> String {
             4 => all.truncate(at + 1),
             _ => {
                 // What a word becomes at a slip.
-                let slips = ["0", "\"", "\{", "\}", "(", "mut ", "fn ", "-", "\\", "Ã©", "..", "<", "9999999999999999999999"]
+                let slips = ["0", "\"", "\{", "\}", "(", "mut ", "fn ", "-", "\\", "é", "..", "<", "9999999999999999999999"]
                 all[at] = String(slips[rng.index(slips.len())])
             },
         }
@@ -70,8 +73,11 @@ struct Try {
 /// What `exe check` ends with and says for `text`, written to `path`, or nothing if it ends as it may.
 fn crash(exe: String, path: String, text: String) -> (String, String) {
     write_text(path, text)!
-    let out = Command.new(exe.copy()).args(["check", path.copy()]).output()!
+    let out = Command.new(exe.copy()).args(["check", path.copy()]).timeout(10000).output()!
     let said = "{out.text()}{out.error_text()}"
+    if out.status.timed_out {
+        return (String(LATE), said)
+    }
     let code = out.status.code ?? -1
     if code == 0 or (code == 1 and said.contains("error")) {
         return (String(), said)
@@ -117,7 +123,9 @@ fn main() {
     }
     files.sort()
     var tries = List<Try>()
-    while u64(tries.len()) < number("CALX_DAMAGED", 200) {
+    let count = number("CALX_DAMAGED", 1000)
+    assert(count > 0)
+    while u64(tries.len()) < count {
         let from = files[rng.index(files.len())].copy()
         let text = read_text(from)! ?? String()
         if text.len() > 0 and text.len() < 40000 {
@@ -135,6 +143,10 @@ fn main() {
             // The first few say enough, and each takes some hundred checks.
             if crashed > 3 {
                 println("from {t.from}: {t.said}, try {t.n}")
+                continue
+            }
+            if t.said == LATE {
+                println("from {t.from}, try {t.n}: {t.said}\n{t.text}")
                 continue
             }
             let path = "{dir}/smaller.calx"

@@ -1,8 +1,10 @@
 // Programs written at random do what the reference says, in debug and in release: whole numbers of 32
 // and 64 bits with Java's rules, floats, conditions, loops, lists, calls, `parallel for`, closures that
 // read and that change what's around them, passed on through a second function, and functions kept in a
-// list. The reference, `Env`, runs the same program without the operations it checks: it adds in halves,
-// doubles to shift and multiplies by adding. std.check makes a program that fails smaller.
+// list. The reference, `Env`, runs the same program without the whole numbers' arithmetic it checks: it
+// adds in halves, doubles to shift and multiplies by adding. For floats, comparisons and `& | ^` it uses
+// the same operations, so it finds them wrong only where the two are compiled differently; tests/floats
+// has the right bits of floats. std.check makes a program that fails smaller.
 // CALX_TEST_INPUTS makes it more programs, and CALX_TEST_SEED others.
 //
 // `calx run random_programs.calx -- write SEED COUNT FOLDER` writes COUNT programs there as p0.calx and on,
@@ -764,7 +766,7 @@ fn main() {
         }, inputs: 200)
         return
     }
-    check(program, holds, inputs: 4)
+    check(program, holds, inputs: 40, milliseconds: 60000)
     println("held")    // out: held
     println("{noticed(Op.Ushr)} {noticed(Op.Mod)} {noticed(Op.Min)}")    // out: true true true
 }

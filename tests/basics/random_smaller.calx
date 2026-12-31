@@ -24,6 +24,7 @@ fn main() {
     let dir = temp_dir()!
     var fine = 0
     let seeds = u64.parse(variable("CALX_TEST_INPUTS") ?? String("4"))!
+    assert(seeds > 0)
     for seed in 1..=seeds {
         let words: List<String> = ["run", "tests/basics/random_programs.calx", "--", "broken"]
         let out = said(Command.new(calx.copy()).args(words).env("CALX_TEST_SEED", "{seed}").env("CALX_TEST_INPUTS", "200").output()!)

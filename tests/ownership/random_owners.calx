@@ -3,8 +3,9 @@
 // go through variables, fields, optionals, lists, boxes, `Shared`, generic functions, closures, loops,
 // `parallel for` and early exits. `judge` follows the same programs by the rules alone and knows which
 // use a value that's gone, or that may be: the compiler has to refuse each variable used so, where it's
-// used, and nothing else. Arenas and C functions aren't among what they use. std.check makes a program that fails smaller. CALX_TEST_INPUTS makes it more
-// programs, and CALX_TEST_SEED others.
+// used, and nothing else. Arenas and C functions aren't among what they use, and the order of drops at
+// one place isn't looked at, which dead_moves.calx does. std.check makes a program that fails smaller.
+// CALX_TEST_INPUTS makes it more programs, and CALX_TEST_SEED others.
 // mode: once
 import std.check.{Source, check}
 import std.env.{variable}
@@ -780,7 +781,8 @@ fn run(body: List<Stmt>, k: usize, n: i32) -> List<String> {
     return r.said
 }
 
-// What's dropped at the same place is dropped in an order the language doesn't say.
+// What's dropped at one place in a row, sorted, since the reference doesn't follow the order variables are
+// declared in, which is the reverse of the one they're dropped in.
 fn sorted_drops(lines: List<String>) -> String {
     var out = List<String>()
     var drops = List<String>()
@@ -861,6 +863,9 @@ fn faults(p: Program, slip: Slip) -> String {
         var error = String()
         for line in said.lines() {
             if line.contains(": error: ") {
+                if not error.is_empty() {
+                    why.push_str("an error at a line that isn't a statement's: {error}\n")
+                }
                 error = line.copy()
                 if not line.contains("moved") {
                     why.push_str("another error: {line}\n")
@@ -875,6 +880,9 @@ fn faults(p: Program, slip: Slip) -> String {
                     error = String()
                 }
             }
+        }
+        if not error.is_empty() {
+            why.push_str("an error at a line that isn't a statement's: {error}\n")
         }
         for bad in wrong {
             // A variable's first misuse gets an error, and those after it may not.
@@ -946,7 +954,8 @@ fn noticed(slip: Slip) -> bool {
 }
 
 fn main() {
-    check(program, holds, inputs: 8)
+    // Making one that fails smaller ends in time for the runner to still print it.
+    check(program, holds, inputs: 16, milliseconds: 50000)
     println("held")    // out: held
     // If the reference were wrong, or the compiler were, it would be noticed.
     println("{noticed(Slip.Blind)} {noticed(Slip.Strict)} {noticed(Slip.Leaks)}")    // out: true true true

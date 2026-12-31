@@ -21,6 +21,7 @@ fn main() {
     let calx = variable("CALX") ?? String("calx")
     let seed = variable("CALX_TEST_SEED") ?? String("41")
     let count = variable("CALX_TEST_INPUTS") ?? String("5")
+    assert(u64.parse(count)! > 0)
     print(output(Command.new(calx.copy()).args(["run", "tests/basics/random_programs.calx", "--", "write", seed.copy(), count.copy(), dir.copy()])))
     var same = 0
     for i in 0..u64.parse(count)! {

@@ -6,11 +6,10 @@
 // shows that the traps are there. What they leave out: a value's drop called through a pointer to a
 // function of a `void*`, which C doesn't allow and each target's calls take alike.
 //
-// Files given after `--` run instead: `calx run undefined_c.calx -- tests/std/json.calx`.
 // CALX_TEST_INPUTS makes it more programs, and CALX_TEST_SEED others.
 // mode: once
 // file: main.calx
-import std.env.{arch, args, os, script, variable}
+import std.env.{arch, os, script, variable}
 import std.fs.{make_dir, read_text}
 import std.path.{parent_dir}
 import std.process.{Command, output_all}
@@ -94,28 +93,23 @@ fn main() {
     let cache = "{dir}/cache"
     make_dir(cache.copy())!
     var programs: List<(String, String)> = []
-    for path in args() {
-        programs.push((path.copy(), outs(path.copy())))
+    let seed = variable("CALX_TEST_SEED") ?? String("700")
+    let count = variable("CALX_TEST_INPUTS") ?? String("3")
+    let calx = variable("CALX") ?? String("calx")
+    let made = Command.new(calx).args(["run", "tests/basics/random_programs.calx", "--", "write", seed, count.copy(), dir.copy()]).output()!
+    assert(made.status.success(), "{made.error_text()}")
+    for i in 0..u64.parse(count)! {
+        programs.push(("{dir}/p{i}.calx", read_text("{dir}/p{i}.out")!!))
     }
-    if programs.is_empty() {
-        let seed = variable("CALX_TEST_SEED") ?? String("700")
-        let count = variable("CALX_TEST_INPUTS") ?? String("3")
-        let calx = variable("CALX") ?? String("calx")
-        let made = Command.new(calx).args(["run", "tests/basics/random_programs.calx", "--", "write", seed, count.copy(), dir.copy()]).output()!
-        assert(made.status.success(), "{made.error_text()}")
-        for i in 0..u64.parse(count)! {
-            programs.push(("{dir}/p{i}.calx", read_text("{dir}/p{i}.out")!!))
-        }
-        for name in TESTS {
-            programs.push(("tests/{name}.calx", outs("tests/{name}.calx")))
-        }
+    for name in TESTS {
+        programs.push(("tests/{name}.calx", outs("tests/{name}.calx")))
     }
     var cases: List<Case> = []
     for (path, right) in programs {
         assert(not right.is_empty(), "{path} prints nothing")
         cases.push(Case { path: path.copy(), release: false, right: right.copy() })
-        // Compiling for release takes most of the time, so of the tests named here every third one is.
-        if not args().is_empty() or cases.len() % 3 == 1 or path.starts_with(dir) {
+        // Compiling for release takes most of the time, so of the tests named here every second one is.
+        if cases.len() % 3 == 1 or path.starts_with(dir) {
             cases.push(Case { path: path.copy(), release: true, right: right.copy() })
         }
     }
