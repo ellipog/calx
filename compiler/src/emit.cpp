@@ -1749,8 +1749,13 @@ private:
 public:
     // --- what each part of the program uses, for `Reach` ----------------------------------------
 
-    static Reached reach_of(std::initializer_list<const Uses*> all) {
+    static std::string hash_strings(const std::vector<std::string>& text) {
+        return hash_hex(std::vector<std::string_view>(text.begin(), text.end()));
+    }
+
+    static Reached reach_of(std::initializer_list<const Uses*> all, const std::vector<std::string>& text) {
         Reached r;
+        r.hash = hash_strings(text);
         std::unordered_set<const void*> seen;
         auto add_type = [&](const Type* t) {
             if (t && seen.insert(t).second) r.types.push_back(t);
@@ -1783,10 +1788,16 @@ public:
     }
 
     Reached reach_fn(Item* f) {
-        if (f->is_extern) return {};
+        if (f->is_extern) {
+            Reached r;
+            r.hash = hash_strings({c_declaration(f)});
+            return r;
+        }
         // The emitter writes `isolate` and the rest itself, and what they call is a closure's type.
         FnOut o = emit_fn(f);
-        Reached r = reach_of({&o.sig_uses, &o.uses});
+        // The name C calls it by, and what's around the call.
+        std::string exported = f->export_c && !f->origin ? export_c_definition(f) : std::string();
+        Reached r = reach_of({&o.sig_uses, &o.uses}, {o.directive, o.sig, o.body, o.helpers, exported});
         // C's `main` shows the error of one that fails.
         if ((f == prog_.main || f->is_test) && f->result_type->is_result) r.shown.push_back(f->result_type->args[1]);
         return r;
@@ -1794,26 +1805,50 @@ public:
 
     Reached reach_const(Item* c) {
         ConstOut o = emit_const(c);
-        return reach_of({&o.uses});
+        std::string bytes;
+        if (!c->embed_file.empty()) read_file(std::string(c->embed_file), bytes);
+        return reach_of({&o.uses}, {o.text, bytes});
     }
 
     // What a value of `t` holds, and what its drop, its `==` and the rest that's written for it call.
+    // The C for those follows from what's hashed here, and from the version of the compiler.
     Reached reach_type(const Type* t) {
         Reached r;
+        r.c_name = ctype(t);
+        std::vector<std::string> own = {r.c_name, std::to_string(static_cast<int>(t->kind)), std::to_string(t->length),
+                                        std::to_string(static_cast<int>(t->table))};
         auto add = [&](const Type* x) {
-            if (x) r.types.push_back(x);
+            if (!x) return;
+            own.push_back(ctype(x));
+            r.types.push_back(x);
         };
         auto call = [&](const Item* f) {
-            if (f) r.fns.push_back(f);
+            if (!f) return;
+            own.push_back(std::string(f->c_name));
+            r.fns.push_back(f);
         };
         if (t->kind == TypeKind::struct_ && t->item) {
-            for (const FieldDecl& f : t->item->fields) add(f.resolved);
+            own.push_back(t->item->c_union ? "a C union" : t->item->repr_c ? "as C has it" : "");
+            own.push_back(t->item->is_handle ? "handle" : "");
+            for (const FieldDecl& f : t->item->fields) {
+                own.push_back(std::string(text(f.name)));
+                add(f.resolved);
+            }
             call(t->item->drop_fn);
         } else if (t->kind == TypeKind::enum_ && t->item) {
+            own.push_back(t->repr ? ctype(t->repr) : std::string());
             for (const VariantDecl& v : t->item->variants) {
+                own.push_back(std::string(text(v.name)) + "=" + std::to_string(v.tag) + " " + std::to_string(v.types.size()));
+                for (const FieldDecl& f : v.fields) own.push_back(std::string(text(f.name)));
                 for (const Type* x : v.types) add(x);
             }
-        } else if (t->kind != TypeKind::fn_ && t->kind != TypeKind::dyn) {
+        } else if (t->kind == TypeKind::dyn) {
+            // A call says only which place in the table it takes, so which method is there goes in here.
+            for (const Item* m : (t->item->origin ? t->item->origin : t->item)->members) {
+                if (m->kind == ItemKind::fn) own.push_back(std::string(text(m->name)));
+            }
+            for (std::uint8_t mode : t->modes) own.push_back(std::to_string(mode));
+        } else if (t->kind != TypeKind::fn_) {
             for (const Type* x : held(t)) add(x);
             if (t->kind == TypeKind::sender || t->kind == TypeKind::receiver) add(t->elem);
             if (t->kind == TypeKind::closure) call(t->item);
@@ -1821,13 +1856,23 @@ public:
         for (int prop = 0; prop < kProps; prop++) {
             if (prop != prop_display) call(hand(t, prop));
         }
+        r.hash = hash_strings(own);
         return r;
     }
 
     Reached reach_shown(const Type* t) {
         Reached r;
-        if (const Item* h = hand(t, prop_display)) r.fns.push_back(h);
-        else r.shown = held(t);
+        r.c_name = ctype(t);
+        std::vector<std::string> own = {r.c_name};
+        if (const Item* h = hand(t, prop_display)) {
+            own.push_back(std::string(h->c_name));
+            r.fns.push_back(h);
+        } else {
+            // How it's written follows from its own hash, which whatever shows it has too.
+            own.push_back("derived");
+            r.shown = held(t);
+        }
+        r.hash = hash_strings(own);
         return r;
     }
 

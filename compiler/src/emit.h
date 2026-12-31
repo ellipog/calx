@@ -79,6 +79,8 @@ std::vector<CFile> emit_c(const Program& program, const Sources& sources, const 
 // comes with all of its own but its `Display`, which only what prints one uses. Each is worked out when
 // it's first asked for.
 struct Reached {
+    std::string hash;                  // of its own C, or how it's laid out, and of the names below
+    std::string c_name;                // a type's name in C, which no other type has
     std::vector<const Item*> fns;      // it calls these, or makes values of them
     std::vector<const Item*> consts;
     std::vector<const Type*> types;
