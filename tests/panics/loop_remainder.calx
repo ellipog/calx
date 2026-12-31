@@ -1,0 +1,15 @@
+import std.hint.{black_box}
+
+fn sum(d: u32) -> u32 {
+    var total = 0u32
+    for i in 0u32..4 {
+        if i > 0 {
+            total += i % d    // panic: division by zero
+        }
+    }
+    return total
+}
+
+fn main() {
+    println("{sum(black_box(0))}")
+}

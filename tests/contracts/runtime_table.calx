@@ -179,6 +179,10 @@ fn parts(file: String, w: List<String>, out: mut List<Part>) {
             } else if t.starts_with("#endif") {
                 _ = sides.pop()
             }
+            // What came before it ends there, such as a macro's use, which has no `;`.
+            if depth == 0 {
+                head = i + 1
+            }
             if d.len() > 3 and d[0] == "define" and d[2] == "(" and t.contains("{d[1]}(") {
                 out.push(Part { file: file.copy(), name: d[1].copy(), calls: called(d, 3, d.len()), does: 0, cold: false })
             }
