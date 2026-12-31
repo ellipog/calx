@@ -374,6 +374,64 @@ fn a_window_is_followed_until_it_closes() ! winmedia.WinError {
     assert_nothing_open()
 }
 
+// A display's frame, or for a `present` of 0 what only the cursor changed.
+fn say(present: i64, mouse: i64) {
+    unsafe { fake_dup_say(fake_last(), 0, present, mouse, 5, 5, 0, 1, 0) }
+}
+
+@test
+fn a_cursors_frame_has_no_picture_of_its_own() ! winmedia.WinError {
+    unsafe { fake_system() }
+    {
+        let d = try Device.software()
+        let shows = try marked(d, 64, 48)
+        plug(0, d.adapter(), Monitor(), shows)
+        var c = try Capture<Duplication>.start(try Duplication.screen(0x10001), d.share(), Settings())
+        // The first says nothing of what's on the display, and isn't stamped.
+        say(0, 0)
+        expect(mut c, "Quiet")
+        say(1000, 0)
+        let first = picture(mut c)
+        assert(first.time == 1000 and red_corner(d, first) == "top left")
+        // The surface that comes with the cursor holds something else, and it's stamped before the
+        // picture.
+        try shows.fill([0.0, 1.0, 0.0, 1.0], none)
+        say(0, 400)
+        let second = picture(mut c)
+        assert(second.time == 1001 and red_corner(d, second) == "top left", "{second.time}")
+        say(0, 5000)
+        assert(picture(mut c).time == 5000)
+        _ = c.stop()
+        over()
+    }
+    assert_nothing_open()
+}
+
+@test
+fn a_window_outlasts_its_displays() ! winmedia.WinError {
+    unsafe { fake_system() }
+    {
+        let d = try Device.software()
+        plug(0, d.adapter(), Monitor(), try marked(d, 64, 48))
+        unsafe { fake_window(1, 0x123, 0x10001, 64, 48, 0) }
+        var g = try Capture<Graphics>.start(try Graphics.window(0x123), d.share(), Settings())
+        unsafe { fake_unplug() }
+        expect(mut g, "AccessLost({winmedia.ACCESS_LOST})")
+        expect(mut g, "Quiet")
+        plug(0, d.adapter(), Monitor(), try marked(d, 64, 48))
+        expect(mut g, "Regained(2)")
+        _ = g.stop()
+        // A display that's gone is gone for good.
+        g = try Capture<Graphics>.start(try Graphics.screen(0x10001), d.share(), Settings())
+        unsafe { fake_unplug() }
+        expect(mut g, "AccessLost({winmedia.ACCESS_LOST})")
+        expect(mut g, "Ended(OutputGone)")
+        _ = g.stop()
+        over()
+    }
+    assert_nothing_open()
+}
+
 @test
 fn a_refusal_is_told_apart_from_a_moments() ! winmedia.WinError {
     unsafe { fake_system() }

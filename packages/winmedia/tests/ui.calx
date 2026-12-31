@@ -1,6 +1,6 @@
 // The hidden window, its loop, the icon, notices and hotkeys, with simulated messages: nothing is
 // shown or registered. The window procedure, what it's sent and what it would tell Windows are the
-// real ones. tests/packages/winmedia_ui.calx runs these, on Windows, each in a process of its own.
+// real ones. tests/packages/winmedia_ui.calx runs these, on Windows.
 module tests.ui
 
 import std.thread.{Task}
@@ -211,6 +211,11 @@ fn the_icon_comes_and_goes() ! WinError {
     assert_nothing_open()
 }
 
+// The timer that asks for the icon again.
+fn try_again() -> Pretend {
+    return Pretend.Message(0x113, 1, 0)
+}
+
 @test
 fn a_taskbar_that_refuses_the_icon() ! WinError {
     let log = try DesktopLog.new()
@@ -227,6 +232,19 @@ fn a_taskbar_that_refuses_the_icon() ! WinError {
     try d.pretend(Pretend.TaskbarBack)
     assert_happened(d, [])
     assert_log(log, ["icon 1 added \"a\" 0x87 message 0x8001", "icon 1 speaks version 4"])
+    // One that was only busy never says that it's back, so it's asked again, until it has the icon.
+    let busy = try Desktop.simulated("busy", log)
+    log.refuse(0, 4, 1460)
+    assert(not (try busy.show_icon(Picture.Program, "b")))
+    try busy.pretend(try_again())
+    assert_happened(busy, [])
+    assert(log.take().len() == 4)
+    try busy.pretend(try_again())
+    try busy.pretend(try_again())
+    assert_happened(busy, [])
+    assert_log(log, ["icon 1 added \"b\" 0x87 message 0x8001", "icon 1 speaks version 4"])
+    try busy.close()
+    assert_log(log, ["icon 1 deleted", "window gone"])
     // It took the icon and said so too late.
     log.refuse(0, 1, 1460)
     try d.pretend(Pretend.TaskbarBack)
@@ -441,6 +459,16 @@ fn a_full_ring_says_so_and_keeps_the_end() ! WinError {
     assert(d.lost() == 7)
     let got = all(d)
     assert(got.len() == 64 and got[62] == "Screens" and got[63] == "Close", "{got.len()} {got[63]}")
+    // Neither of the two that are never lost takes the other's place, however often one comes.
+    for _ in 0..70 {
+        _ = unsafe { SendMessageW(window, 0x7e, 0, 0) }
+    }
+    for _ in 0..70 {
+        _ = unsafe { SendMessageW(window, 0x10, 0, 0) }
+    }
+    _ = unsafe { SendMessageW(window, 0x16, 1, 0) }
+    let end = all(d)
+    assert(end.len() == 64 and end[62] == "Close" and end[63] == "Ending", "{end.len()} {end[62]} {end[63]}")
 }
 
 // Takes a desktop to another thread, which only code that vouches for it can.

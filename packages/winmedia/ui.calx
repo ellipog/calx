@@ -58,7 +58,8 @@ pub enum Happened {
     IconLost(u32)
     /// The program was asked to end, as an installer or `taskkill` does. It ends only if it wants to.
     Close
-    /// The session is ending. Windows ends the program soon after this, whatever it's doing.
+    /// The session is ending. Windows may end the program at any moment now, so there's no time left to
+    /// finish anything: a file that's being written has to be good without that.
     Ending
     /// The computer is about to sleep, within about two seconds.
     Asleep
@@ -230,7 +231,8 @@ impl Desktop {
     /// Shows the icon beside the clock, or changes it, with `tip` where the mouse rests on it, cut to
     /// 127 UTF-16 units. If the taskbar starts again the icon is put back.
     ///
-    /// Gives false when there's no taskbar yet, as while the user is signing in. The icon comes with it.
+    /// Gives false when there's no taskbar yet, as while the user is signing in, or it's too busy. The
+    /// icon comes with it, or when it's asked again in the next 20 seconds, while the program waits.
     pub fn show_icon(self, picture: Picture, tip: String) -> bool ! WinError {
         let text = tip.to_bytes()
         var hr: i32 = 0

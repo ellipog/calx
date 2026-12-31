@@ -1,7 +1,7 @@
 // The package's WASAPI code against made-up devices (fake.c) behind the same COM interfaces: what it
 // asks of them, what it makes of their packets, flags and failures, and that it gives everything back.
-// No device of this computer is opened. tests/packages/winmedia_wasapi.calx runs these, on Windows,
-// each in a process of its own.
+// No device of this computer is opened. tests/packages/winmedia_wasapi.calx runs these, on Windows.
+// `calx test` can run several in one process, so each starts with `fake_reset`.
 module tests
 
 import media.audio_input.{Heard, Listener, SoundOpened}
@@ -16,6 +16,7 @@ extern "C" {
     fn fake_device(n: i32, tag: u32, sub: u32, rate: u32, channels: u32, bits: u32)
     fn fake_default(n: i32, tell: i32)
     fn fake_packet(n: i32, frames: u32, flags: u32, position: u64, time: u64, value: i32)
+    fn fake_reset()
     fn fake_wake()
     fn fake_size(frames: u32)
     fn fake_fail(n: i32, after: u32, code: u32)
@@ -91,6 +92,7 @@ fn assert_heard(w: mut Wasapi, samples: mut List<f32>, want: String) {
 // 05-AUD-CAPTURE, as far as a device that isn't real can show it.
 @test
 fn the_computer_is_heard() {
+    unsafe { fake_reset() }
     {
         device(1)
         unsafe { fake_default(1, 0) }
@@ -107,7 +109,7 @@ fn the_computer_is_heard() {
         packet(1, 480, 1480, 50100000, value: 200)
         packet(1, 480, 2000, 50208333, flags: BROKEN, value: 300)
         packet(1, 480, 2480, 50308333, flags: SILENT)
-        packet(1, 480, 0, 0, flags: UNTIMED, value: 500)
+        packet(1, 480, 0, 1u64 << 63, flags: UNTIMED, value: 500)
         packet(1, 480, 3440, 0, value: 600)
         packet(1, 1, 3920, 50608333, flags: BROKEN | SILENT | UNTIMED)
         assert_heard(mut w, mut samples, "480 at 1000 50000000  100")
@@ -119,7 +121,7 @@ fn the_computer_is_heard() {
         assert_heard(mut w, mut samples, "480 at 0 0 u 500")
         // A time of 0 is none, whatever the flags say.
         assert_heard(mut w, mut samples, "480 at 3440 0 u 600")
-        assert_heard(mut w, mut samples, "1 at 3920 50608333 bsu 600")
+        assert_heard(mut w, mut samples, "1 at 3920 0 bsu 600")
         assert_heard(mut w, mut samples, "Nothing")
         assert_said([])
         w.close()
@@ -132,6 +134,7 @@ fn the_computer_is_heard() {
 
 @test
 fn formats() {
+    unsafe { fake_reset() }
     var samples: List<f32> = [0.0; 960]
     unsafe { fake_default(1, 0) }
     var w = listen(SoundFrom.System)
@@ -153,6 +156,17 @@ fn formats() {
     }
     // What the media package doesn't read, or has too many channels, the system converts: to floats,
     // at the device's rate, with the track's channels.
+    // At a rate that's higher than any the media package takes, it does too.
+    device(1, rate: 768000)
+    assert(w.open()!.rate == 48000)
+    w.close()
+    assert_said(["the default output, role 0", "Initialize shared 0x88060000 200 ms, 48000 Hz 2 ch 32 bit tag 0x3", "Start", "Stop"])
+    // More than two channels say where their speakers are.
+    device(1)
+    var six = unsafe { Wasapi.from_system(SoundFrom.System, 480, 6, fake_system()) }!
+    assert(six.open()!.channels == 6)
+    six.close()
+    assert_said(["the default output, role 0", "Initialize shared 0x88060000 200 ms, 48000 Hz 6 ch 32 bit tag 0xfffe", "Start", "Stop"])
     for (channels, bits, tag, sub) in [(6u32, 32u32, 0xfffeu32, 3u32), (2, 8, 1, 0), (2, 64, 0xfffe, 3), (2, 16, 0x55, 0), (2, 32, 0xfffe, 9)] {
         device(1, rate: 96000, channels: channels, bits: bits, tag: tag, sub: sub)
         let o = w.open()!
@@ -170,6 +184,7 @@ fn formats() {
 
 @test
 fn a_long_packet_comes_in_parts() {
+    unsafe { fake_reset() }
     var samples: List<f32> = [0.0; 400]
     device(1)
     unsafe { fake_default(1, 0) }
@@ -203,6 +218,7 @@ fn next_of(w: mut Wasapi, samples: mut List<f32>, where: String) -> Heard {
 
 @test
 fn what_is_said_of_the_buffer_does_not_matter() {
+    unsafe { fake_reset() }
     {
         var samples: List<f32> = [0.0; 960]
         device(1)
@@ -268,6 +284,7 @@ fn what_is_said_of_the_buffer_does_not_matter() {
 
 @test
 fn a_device_goes() {
+    unsafe { fake_reset() }
     {
         var samples: List<f32> = [0.0; 960]
         device(1)
@@ -305,6 +322,7 @@ fn a_device_goes() {
 
 @test
 fn another_device_becomes_the_default() {
+    unsafe { fake_reset() }
     var samples: List<f32> = [0.0; 960]
     device(1)
     device(2, rate: 44100)
@@ -345,6 +363,7 @@ fn another_device_becomes_the_default() {
 
 @test
 fn what_fails_leaves_nothing() {
+    unsafe { fake_reset() }
     var samples: List<f32> = [0.0; 960]
     device(1)
     unsafe { fake_default(1, 0) }
@@ -384,6 +403,7 @@ fn what_fails_leaves_nothing() {
 
 @test
 fn one_program_is_heard() {
+    unsafe { fake_reset() }
     {
         var samples: List<f32> = [0.0; 960]
         var w = listen(SoundFrom.Program(4321))
@@ -417,6 +437,7 @@ fn one_program_is_heard() {
 
 @test
 fn all_but_one_program_is_heard() {
+    unsafe { fake_reset() }
     var w = listen(SoundFrom.AllBut(99))
     _ = w.open()!
     assert_said(["ActivateAudioInterfaceAsync VAD\\Process_Loopback kind 1 process 99 mode 1",
@@ -425,6 +446,7 @@ fn all_but_one_program_is_heard() {
 
 @test
 fn a_program_that_is_never_ready() {
+    unsafe { fake_reset() }
     {
         var w = listen(SoundFrom.Program(1))
         // It takes longer than it's waited for. The system still has what it was given, and lets go of
@@ -450,6 +472,7 @@ fn a_program_that_is_never_ready() {
 
 @test
 fn the_microphone() {
+    unsafe { fake_reset() }
     {
         var samples: List<f32> = [0.0; 960]
         device(1, channels: 1, bits: 16, sub: 1)
@@ -468,6 +491,7 @@ fn the_microphone() {
 
 @test
 fn waits_end() {
+    unsafe { fake_reset() }
     var samples: List<f32> = [0.0; 960]
     device(1)
     var w = listen(SoundFrom.System)
@@ -497,13 +521,15 @@ fn waits_end() {
 // the frames of a track.
 @test
 fn a_recording_goes_on() {
+    unsafe { fake_reset() }
     {
         device(1)
         device(2, rate: 24000, channels: 1, bits: 16, sub: 1)
         unsafe { fake_default(1, 0) }
         let w = listen(SoundFrom.System)
-        let start = w.now() * 25 / 1764
-        var l = Listener.new(w, TrackOptions { most: 480, start: start * 1764 / 25 })!
+        // It all was a moment ago, as no packet can be from later than now, and none of it is late.
+        let start = w.now() * 25 / 1764 - 5000000
+        var l = Listener.new(w, TrackOptions { most: 480, start: start * 1764 / 25, late: 60 * TICKS })!
         let at = u64.wrap(start)
         // 10 ms each: sound, silence, 20 ms lost and said so, sound, 30 ms lost and only counted.
         packet(1, 480, 0, at, value: 1000)
@@ -578,75 +604,81 @@ fn a_recording_goes_on() {
     assert_nothing_open()
 }
 
-// A packet's time that's a little after now, so what starts to listen next keeps it.
-fn soon() -> u64 {
-    return u64.wrap(rescale(listen(SoundFrom.System).now(), 10000000, TICKS, Round.Near)!) + 200000
+// How `listens` goes, for a moment and with what was heard in the 10 seconds before.
+fn went() -> u8 {
+    return listens(listen(SoundFrom.System), TICKS / 10, before: 10 * TICKS)
+}
+
+// A packet's time, 5 seconds ago, so what starts to listen next keeps it.
+fn lately() -> u64 {
+    return u64.wrap(rescale(listen(SoundFrom.System).now(), 10000000, TICKS, Round.Near)!) - 50000000
 }
 
 // The program that listens to a real device ends with a status that says what came of it, which
 // 05-AUD-CAPTURE is judged by.
 @test
 fn listening_says_how_it_went() {
+    unsafe { fake_reset() }
     {
         // Every other call fails for a moment while a device goes, so only what stays is an error.
         let every_time: u32 = 0xffffffff
-        let long = TICKS / 10
         device(1)
-        assert(listens(listen(SoundFrom.System), long) == 3, "there's no device")
+        assert(went() == 3, "there's no device")
         unsafe { fake_fail(DEFAULT, every_time, 0x88890010) }
-        assert(listens(listen(SoundFrom.System), long) == 3, "the sound service is off")
+        assert(went() == 3, "the sound service is off")
         unsafe {
             fake_fail(DEFAULT, 0, 0)
             fake_default(1, 0)
         }
-        assert(listens(listen(SoundFrom.System), long) == 3, "nothing plays")
+        assert(went() == 3, "nothing plays")
         packet(1, 480, 0, 1)
-        assert(listens(listen(SoundFrom.System), long) == 3, "one packet says nothing of the order")
+        assert(went() == 3, "one packet says nothing of the order")
         packet(1, 480, 0, 1)
         packet(1, 480, 480, 100001)
-        assert(listens(listen(SoundFrom.System), long) == 3, "it was all from before the start")
+        assert(went() == 3, "it was all from before the start")
         // Filling a gap after the stale packets mustn't count as hearing them.
         packet(1, 480, 0, 1, value: 1)
         packet(1, 480, 480, 100001, value: 1)
-        packet(1, 480, 960, soon(), flags: SILENT)
-        assert(listens(listen(SoundFrom.System), long) == 3, "only the silent packet was in time")
+        packet(1, 480, 960, lately(), flags: SILENT)
+        assert(went() == 3, "only the silent packet was in time")
         // Untimed packets follow one another with no silence inserted before them.
         packet(1, 480, 0, 0, flags: UNTIMED, value: 1)
         packet(1, 480, 480, 0, flags: UNTIMED, value: 1)
-        assert(listens(listen(SoundFrom.System), long) == 0, "continuous sound needs no gap")
-        var at = soon()
+        assert(went() == 0, "continuous sound needs no gap")
+        var at = lately()
         packet(1, 480, 960, at, flags: SILENT)
         packet(1, 480, 1440, at + 100000, flags: SILENT)
-        assert(listens(listen(SoundFrom.System), long) == 3, "it was silence")
-        at = soon()
+        assert(went() == 3, "it was silence")
+        at = lately()
         packet(1, 480, 960, at, value: 1)
         packet(1, 480, 1440, at + 100000, flags: SILENT)
         packet(1, 480, 4800, at + 700000, flags: BROKEN)
-        assert(listens(listen(SoundFrom.System), long) == 0, "it was heard")
+        assert(went() == 0, "it was heard")
         // The first try at opening it fails, and the next doesn't.
         unsafe { fake_fail(INITIALIZE, 0, 0x88890004) }
-        at = soon()
+        at = lately()
         packet(1, 480, 0, at)
         packet(1, 480, 480, at + 100000)
-        assert(listens(listen(SoundFrom.System), long) == 0, "it was heard after another try")
+        assert(went() == 0, "it was heard after another try")
         for call in [DEFAULT, INITIALIZE] {
             unsafe { fake_fail(call, every_time, 0x80070057) }
-            assert(listens(listen(SoundFrom.System), long) == 1, "call {call} never works")
+            assert(went() == 1, "call {call} never works")
             unsafe { fake_fail(call, 0, 0) }
         }
         packet(1, 480, 0, 1)
         packet(1, 480, 480, 100001)
         unsafe { fake_fail(NEXT, 2, 0x88890007) }
-        assert(listens(listen(SoundFrom.System), long) == 1, "a call failed after two packets")
+        assert(went() == 1, "a call failed after two packets")
         packet(1, 480, 4800, 1)
         packet(1, 480, 4799, 100001)
-        assert(listens(listen(SoundFrom.System), long) == 1, "a packet went back")
+        assert(went() == 1, "a packet went back")
     }
     assert_nothing_open()
 }
 
 @test
 fn the_real_ones_come_and_go() {
+    unsafe { fake_reset() }
     // Asking Windows for its devices' list and to be told of changes opens none of them.
     for from in [SoundFrom.System, SoundFrom.Microphone, SoundFrom.Program(1)] {
         match Wasapi.new(from, 480) {

@@ -17,8 +17,6 @@ fn calx(args: List<String>) -> String {
 
 // How the tests in the package's `file` went in one mode, or all they said if one failed.
 fn tests(file: str, release: bool) -> String {
-    // `calx test` runs each case in a process of its own, as native handles and the fake device log are the
-    // whole process's.
     var args: List<String> = ["test", "packages/winmedia/tests/{file}"]
     if release {
         args.push("--release")

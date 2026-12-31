@@ -422,6 +422,15 @@ void fake_fail(int32_t n, uint32_t after, uint32_t code) {
     fails[n].code = code;
 }
 
+/* As it all was at the start, for the next test. */
+void fake_reset(void) {
+    ZeroMemory(devices, sizeof devices);
+    ZeroMemory(fails, sizeof fails);
+    now_default = 0;
+    used = 0;
+    size_says = delay = -1;
+}
+
 /* How long a program's sound takes to be ready, in ms, on another thread. -1: at once, inside the call. */
 void fake_delay(int32_t ms) { delay = ms; }
 

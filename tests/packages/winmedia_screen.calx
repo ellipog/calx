@@ -53,12 +53,18 @@ fn main() {
         println(tests("screen/system.calx", true))
         println(calx(["run", "packages/winmedia/tests/screen/real.calx"]).trim())
     } else {
-        println("8 passed, 0 failed\n8 passed, 0 failed\n6 passed, 0 failed\n6 passed, 0 failed\nnothing was captured: say `--wgc` or `--dup`")
+        println("8 passed, 0 failed\n8 passed, 0 failed\n8 passed, 0 failed\n8 passed, 0 failed\nnothing was captured: say `--wgc` or `--dup`")
     }
     // out: 8 passed, 0 failed
     // out: 8 passed, 0 failed
-    // out: 6 passed, 0 failed
-    // out: 6 passed, 0 failed
+    // out: 8 passed, 0 failed
+    // out: 8 passed, 0 failed
     // out: nothing was captured: say `--wgc` or `--dup`
     println("the page's program:{example("graphics.md").trim_end()}")    // out: the page's program:
+    // Those two are skipped nearly everywhere, which would hide that they don't compile.
+    for device in ["dup", "wgc"] {
+        println("{device}:{calx(["check", "tests/packages/winmedia_screen_{device}.calx"]).trim_end()}")
+    }
+    // out: dup:
+    // out: wgc:
 }

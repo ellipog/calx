@@ -124,6 +124,8 @@ pub struct Scripted {
     surfaces: List<Texture> = []
     turn: usize = 0
     held: bool = false
+    // The frame that's held has nothing in its surface to go by.
+    empty: bool = false
 }
 
 impl Scripted {
@@ -250,6 +252,7 @@ impl Scripted {
         }
         self.asked.taken += 1
         self.held = true
+        self.empty = not changed
         let size = self.lies()
         let missed = self.missed
         self.missed = 0
@@ -417,6 +420,9 @@ impl Source for Scripted {
     }
 
     fn surface(mut self) -> Texture ! WinError {
+        if self.empty {
+            fail self.mistake("asked for the surface of a frame that only the cursor changed")
+        }
         if not self.held {
             fail self.mistake("asked for a surface with no frame held")
         }

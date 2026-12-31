@@ -27,6 +27,7 @@ fn main() {
 - **Notices** come from the icon, make no sound unless asked, and are kept back while the user doesn't want any.
 - **Hotkeys.** Holding one down is one press. Changing one sets the new keys before it gives the old ones back, so if another program has them (`KEY_TAKEN`) the old ones go on working. After `clear_key` or a change, a press of the old keys that was on its way isn't told.
 - **Leaving.** Dropping the `Desktop`, however the function ends, gives back the hotkeys, the icon, and then the window. A `Desktop` can't go to another thread.
-- **`Close` only asks.** An installer or `taskkill` sends it, and the program ends if it wants to. After `Ending`, Windows ends it soon whatever it does.
+- **`Close` only asks.** An installer or `taskkill` sends it, and the program ends if it wants to.
+- **`Ending` leaves no time.** Windows may end the program as soon as it's told, so don't count on finishing a file after it. Write one that's good up to where it stops.
 
 `Desktop.simulated(name, log)` is the same code with its last calls into Windows written to a `DesktopLog`, and `pretend` sends it what the system would. A program can test its own handling that way, with nothing shown and no keys taken from anyone. The package's tests do only that. `calx run packages/winmedia/tests/real/ui.calx -- --show-it` shows the real ones. It ends with 0 if the system did all of it, with 1 if something failed, and with 3 if there's no taskbar or another program has the hotkey.

@@ -16,7 +16,7 @@ fn calx(args: List<String>) -> String {
 
 // How the tests in the package's `file` went in one mode, or all they said if one failed.
 fn tests(file: str, release: bool) -> String {
-    // Isolate each forced device removal in its own process.
+    // Two at once, as each draws on the software adapter, which uses every processor.
     var args: List<String> = ["test", "--jobs", "2", "packages/winmedia/tests/{file}"]
     if release {
         args.push("--release")
@@ -33,8 +33,8 @@ fn main() {
         println(tests("capture.calx", false))
         println(tests("capture.calx", true))
     } else {
-        println("28 passed, 0 failed\n28 passed, 0 failed")
+        println("29 passed, 0 failed\n29 passed, 0 failed")
     }
-    // out: 28 passed, 0 failed
-    // out: 28 passed, 0 failed
+    // out: 29 passed, 0 failed
+    // out: 29 passed, 0 failed
 }

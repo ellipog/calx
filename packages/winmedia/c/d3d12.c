@@ -292,6 +292,8 @@ static HRESULT share(Dev12* d, ID3D12DeviceChild* what, uintptr_t* out) {
 
 int32_t wm12_fence_handle(Fence12* x, uintptr_t* out) { return share(x->dev, (ID3D12DeviceChild*)x->f, out); }
 uint64_t wm12_fence_done(Fence12* x) { return ID3D12Fence_GetCompletedValue(x->f); }
+/* Whether the fence's device is still there. */
+int32_t wm12_fence_status(Fence12* x) { return wm12_device_status(x->dev); }
 
 /* A fence that went back would end a wait for a value it hasn't been at yet, or never end one. */
 static HRESULT goes_up(Fence12* x, uint64_t value) {

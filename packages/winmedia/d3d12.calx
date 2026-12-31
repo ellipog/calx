@@ -39,6 +39,7 @@ extern "C" {
     fn wm12_fence_drop(f: *u8) -> i32
     fn wm12_fence_handle(f: *u8, out: *usize) -> i32
     fn wm12_fence_done(f: *u8) -> u64
+    fn wm12_fence_status(f: *u8) -> i32
     fn wm12_fence_set(f: *u8, value: u64) -> i32
     fn wm12_fence_event(f: *u8, value: u64, event: usize) -> i32
     fn wm12_queue_new(d: *u8, kind: u32, out: **u8) -> i32
@@ -549,11 +550,12 @@ impl Fence {
         try check(unsafe { wm12_fence_event(self.f, value, event.raw()) }, "waiting for a fence")
     }
 
-    /// Waits until it's at `value`.
+    /// Waits until it's at `value`. Fails if the device is lost, which ends the wait too.
     pub fn wait(self, value: u64) ! WinError {
         let event = try Event.new()
         try self.tell(value, event)
         try event.wait()
+        try check(unsafe { wm12_fence_status(self.f) }, "waiting for a fence")
     }
 
     /// A handle another device, or Direct3D 11, opens it with.

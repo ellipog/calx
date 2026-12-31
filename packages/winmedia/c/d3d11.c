@@ -634,6 +634,9 @@ int32_t wm11_wait(Fence11* f, uint64_t value) {
     return FAILED(hr) ? hr : wm11_device_status(f->dev);
 }
 
+/* Whether the fence's device is still there. */
+int32_t wm11_fence_status(Fence11* f) { return wm11_device_status(f->dev); }
+
 /* Sets the event once the fence is at `value`. */
 int32_t wm11_fence_event(Fence11* f, uint64_t value, uintptr_t event) {
     return ID3D11Fence_SetEventOnCompletion(f->fence, value, (HANDLE)event);

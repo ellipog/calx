@@ -10,7 +10,7 @@ import std.process.{Command}
 
 fn main() {
     let program = "packages/winmedia/tests/screen/real.calx"
-    match Command.new(variable("CALX") ?? String("calx")).args(["run", program, "--", "--dup"]).output() {
+    match Command.new(variable("CALX") ?? String("calx")).args(["run", String(program), "--", "--dup"]).output() {
         ok(o) => println("{o.text()}{o.error_text()}".trim()),
         err(e) => println("{e}"),
     }

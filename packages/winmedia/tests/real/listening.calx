@@ -5,6 +5,7 @@ module tests.real.listening
 
 import media.audio_input.{Heard, Listener, SoundInput, SoundOpened}
 import media.audio_track.{TrackOptions}
+import media.time.{TICKS}
 import wasapi.{Wasapi}
 
 // What an input gave, kept as it goes by to the listener.
@@ -102,10 +103,11 @@ fn hears(sound: mut Listener<Watched>, long: i64) -> bool ! String {
     return frames > at
 }
 
-/// Listens to `input` for `long` ticks, says what came of it, and gives the status to end with.
-pub fn listens(input: own Wasapi, long: i64) -> u8 {
-    let start = input.now()
-    let heard = match Listener<Watched>.new(Watched { inner: input }, TrackOptions { most: 480, start: start }) {
+/// Listens to `input` for `long` ticks, says what came of it, and gives the status to end with. What a
+/// made-up device heard up to `before` ticks ago counts too.
+pub fn listens(input: own Wasapi, long: i64, before: i64 = 0) -> u8 {
+    let options = TrackOptions { most: 480, start: input.now() - before, late: TICKS / 5 + before }
+    let heard = match Listener<Watched>.new(Watched { inner: input }, options) {
         ok(made) => {
             var sound = made
             match hears(mut sound, long) {

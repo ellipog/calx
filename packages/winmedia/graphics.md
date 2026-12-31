@@ -69,6 +69,8 @@ Its rules are others, and so are its types: a texture, fence or device of one AP
 `support` says what this Windows can do, without starting any of it.
 
 - **A frame goes back once,** as soon as it's been copied or drawn into a picture, whether that worked or not. `Counts` has how many were taken, given back, copied and drawn.
+- **Times go up:** each picture's is after the one before.
+- **The cursor** that `Capture` draws is in a new picture when only it moved, over what the display showed last. Each frame is copied once more for that, which `Counts.kept` counts. `Settings.cursor` leaves both out.
 - **A `Picture` is one of a ring** (`Settings.pictures`), and is free again when it's dropped, from any thread. While all are in use `next` gives `Full`, takes the frame off the source all the same, and counts it as dropped.
 - **A change of size** is told as `Resized`. With `Settings.size` pictures keep that one, with black where the target's shape differs. Without it their sides are even, and there are none while the target has a side under two pixels: `next` gives `Quiet` until it's larger.
 - **A display on its side** gives upright pictures.
@@ -76,7 +78,7 @@ Its rules are others, and so are its types: a texture, fence or device of one AP
 - **Lost access,** as when the secure desktop comes up or the display's mode changes, is told as `AccessLost`, and then `Regained` once it can be opened again. Before each try it waits longer than before the last, from 8 ms up to half a second, and after `Settings.tries` ends with `GaveUp`. The 60 it has by default take 28 seconds, whatever time `next` is given: a call that's shorter than such a wait gives `Quiet` and uses up no try.
 - **A lost device** is told as `DeviceLost` and `Remade`. Pictures of the old one have to be dropped first: `Picture.device` says which it's of.
 - **HDR becomes SDR** by dividing by the display's SDR white, keeping everything below `Settings.knee` as it is, and rolling off what's brighter towards white. With a knee of 1 it's cut off. Each surface's own format says whether it needs that: what a program that has the whole display shows in sRGB bytes is taken as it is.
-- **What's protected stays protected.** Windows blacks out windows that ask for it; a picture then says `protected`, and `Changed(Protected(true))` is told once. If Windows or its user refuses the capture, it ends with `Refused`, and nothing tries again or another way.
+- **What's protected stays protected.** Windows blacks out windows that ask for it; a picture then says `protected`, and `Changed(Protected(true))` is told once. `Graphics.screen` can't tell, as Windows doesn't say so there. If Windows or its user refuses the capture, it ends with `Refused`, and nothing tries again or another way.
 
 ## Tests
 

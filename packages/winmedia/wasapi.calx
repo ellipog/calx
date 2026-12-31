@@ -101,6 +101,7 @@ impl Wasapi {
 
     /// Has `event` end a wait: while it's set, `next` gives `Nothing` rather than wait for a packet.
     /// For another thread to stop this one with; a manual one, as an automatic one ends only one wait.
+    /// It doesn't end `open`, which can take 5 seconds for a program's sound.
     pub fn wake_with(mut self, event: own Event) {
         self.wake = some(event)
     }

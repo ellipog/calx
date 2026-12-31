@@ -1,6 +1,6 @@
 // Handles, COM, HRESULTs, events, the performance counter and shutting down with waits outstanding.
-// tests/packages/winmedia_com.calx runs these, on Windows. Each is a process of its own, so what
-// open_now() counts is its own too.
+// tests/packages/winmedia_com.calx runs these, on Windows. `calx test` can run several in one process,
+// so each leaves nothing open that open_now() counts.
 module tests.com
 
 import std.bigint.{BigInt}
@@ -38,10 +38,10 @@ fn code(e: WinError) -> str {
 fn handles_close_once() ! WinError {
     let event = try Event.new()
     let raw = unsafe { event.raw() }
-    let one = unsafe { WinHandle.from_raw(raw) }    // two owners of one handle, on purpose
+    let one = unsafe { WinHandle.adopted(raw) }    // two owners of one handle, on purpose
     try one.close()
     // The first close really closed it, so the second is told there's no such handle.
-    let other = unsafe { WinHandle.from_raw(raw) }
+    let other = unsafe { WinHandle.adopted(raw) }
     if let err(e) = other.close() {
         assert(code(e) == "E_HANDLE", "{e}")
     } else {
@@ -62,7 +62,7 @@ fn dropping_a_handle_closes_it() ! WinError {
         assert(unsafe { try event.wait_for(0) }, "a shared handle is to the same event")
     }
     assert_nothing_open()
-    if let ok = unsafe { WinHandle.from_raw(raw) }.close() {
+    if let ok = unsafe { WinHandle.adopted(raw) }.close() {
         panic("the handle was still open after its owner ended")
     }
 }
@@ -305,6 +305,7 @@ fn ticks_convert_exactly() ! WinError {
     assert(ten.hundreds(123456789012345) == 123456789012345 and ten.from_hundreds(77) == 77)
     // Before zero it still rounds down, and up.
     assert(scale(-1, 1, 3, false) == -1 and scale(-1, 1, 3, true) == 0 and scale(-3, 2, 3, true) == -2)
+    assert(scale(i64.MAX, 1, 1, false) == i64.MAX and scale(-i64.MAX, 1, 1, true) == -i64.MAX)
     // A product far over 64 bits, whose answer fits.
     assert(scale(9000000000000000000, 1000000000, 1000000001, false) == 8999999991000000008)
 }

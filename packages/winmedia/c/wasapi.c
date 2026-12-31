@@ -20,6 +20,8 @@ enum { NEXT_NOTHING, NEXT_PACKET, NEXT_CHANGED, NEXT_LOST, NEXT_LARGER };
 #define BUFFER_TIME 2000000
 /* What's said to be longer than this isn't a packet. They have 10 ms or so. */
 #define MOST_SECONDS 10
+/* The highest rate the media package takes. */
+#define HIGHEST_RATE 384000
 
 static const GUID pcm = {STATIC_KSDATAFORMAT_SUBTYPE_PCM};
 static const GUID ieee_float = {STATIC_KSDATAFORMAT_SUBTYPE_IEEE_FLOAT};
@@ -269,27 +271,39 @@ static uint32_t sample_of(const WAVEFORMATEX* f) {
 /* Opens the stream in the device's own format where that has the channels the program wants, or one.
  * Otherwise, and for a program's sound, which has no format of its own, the system converts. */
 static HRESULT open_stream(Sound* s) {
+    /* Where the usual speakers for so many channels are: front, middle, bass, back, side. */
+    static const DWORD places[] = {0, 0x4, 0x3, 0x7, 0x33, 0x37, 0x3f, 0x13f, 0x63f};
     DWORD flags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
     if (s->from != SOUND_MICROPHONE) flags |= AUDCLNT_STREAMFLAGS_LOOPBACK;
-    WAVEFORMATEX own = {0};
+    WAVEFORMATEXTENSIBLE ours = {0};
+    WAVEFORMATEX* own = &ours.Format;
     WAVEFORMATEX* mix = NULL;
-    const WAVEFORMATEX* f = &own;
+    const WAVEFORMATEX* f = own;
     uint32_t rate = 48000;
     HRESULT hr = S_OK;
     if (s->id) {
         hr = IAudioClient_GetMixFormat(s->client, &mix);
         if (FAILED(hr)) return hr;
-        if (mix->nSamplesPerSec) rate = mix->nSamplesPerSec;
-        if (sample_of(mix) != SAMPLE_NONE && (mix->nChannels == 1 || mix->nChannels == s->channels)) f = mix;
+        int known = mix->nSamplesPerSec && mix->nSamplesPerSec <= HIGHEST_RATE;
+        if (known) rate = mix->nSamplesPerSec;
+        if (known && sample_of(mix) != SAMPLE_NONE && (mix->nChannels == 1 || mix->nChannels == s->channels)) f = mix;
     }
-    s->converted = f == &own;
+    s->converted = f == own;
     if (s->converted) {
-        own.wFormatTag = WAVE_FORMAT_IEEE_FLOAT;
-        own.nChannels = (WORD)s->channels;
-        own.nSamplesPerSec = rate;
-        own.wBitsPerSample = 32;
-        own.nBlockAlign = (WORD)(s->channels * 4);
-        own.nAvgBytesPerSec = rate * own.nBlockAlign;
+        own->wFormatTag = WAVE_FORMAT_IEEE_FLOAT;
+        own->nChannels = (WORD)s->channels;
+        own->nSamplesPerSec = rate;
+        own->wBitsPerSample = 32;
+        own->nBlockAlign = (WORD)(s->channels * 4);
+        own->nAvgBytesPerSec = rate * own->nBlockAlign;
+        if (s->channels > 2) {
+            /* More than two have to say where they are. */
+            own->wFormatTag = WAVE_FORMAT_EXTENSIBLE;
+            own->cbSize = sizeof ours - sizeof ours.Format;
+            ours.Samples.wValidBitsPerSample = 32;
+            ours.dwChannelMask = places[s->channels];
+            ours.SubFormat = ieee_float;
+        }
         flags |= AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
     }
     s->rate = f->nSamplesPerSec;
@@ -315,7 +329,7 @@ static HRESULT open_stream(Sound* s) {
 void wm_sound_close(void* p) {
     Sound* s = p;
     if (s->started) IAudioClient_Stop(s->client);
-    s->started = 0;
+    s->started = s->leaving = 0;
     LET_GO(s->capture);
     LET_GO(s->client);
     CoTaskMemFree(s->id);
@@ -441,6 +455,8 @@ static HRESULT take(Sound* s, uint8_t* out, size_t room, int64_t* facts) {
     if (!s->any) flags &= ~(DWORD)AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY;
     s->any = 1;
     if (!time) flags |= AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR;
+    /* A time that can't be trusted may be any number, also one that's no time at all. */
+    if (flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR) time = 0;
     facts[0] = NEXT_PACKET;
     facts[1] = frames;
     facts[2] = flags;

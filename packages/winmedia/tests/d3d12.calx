@@ -668,6 +668,10 @@ fn a_lost_device_says_so_and_is_made_again() ! WinError {
             err(e) => assert_refused(e, winmedia.DEVICE_REMOVED),
         }
         assert(gate.reached() == u64.MAX)
+        match gate.wait(2) {
+            ok => panic("this was let through"),
+            err(e) => assert_refused(e, winmedia.DEVICE_REMOVED),
+        }
         match d.queue(Kind.Copy) {
             ok(_) => panic("a lost device made a queue"),
             err(e) => assert(e.is_device_lost(), "{e}"),

@@ -134,7 +134,9 @@ int32_t wmc_window_display(uint64_t window, Display* out) {
     HWND h = (HWND)(uintptr_t)window;
     if (!wmc_system->is_window(h)) return CLOSED;
     HMONITOR on = wmc_system->monitor_of(h, MONITOR_DEFAULTTONEAREST);
-    return on ? find_display(0, (uint64_t)(uintptr_t)on, out, NULL) : CLOSED;
+    HRESULT hr = on ? find_display(0, (uint64_t)(uintptr_t)on, out, NULL) : DXGI_ERROR_NOT_FOUND;
+    /* While displays come and go there may be none for a moment, and the window is still there. */
+    return hr == DXGI_ERROR_NOT_FOUND ? DXGI_ERROR_NOT_CURRENTLY_AVAILABLE : hr;
 }
 
 /* What this Windows can do. */
@@ -513,12 +515,14 @@ static HRESULT look_at(Wgc* w, FrameFacts* out) {
     return S_OK;
 }
 
-/* S_OK with a frame, S_FALSE when none came in time, or CLOSED. */
+/* S_OK with a frame, S_FALSE when none came in time, CLOSED for a window that was closed, or
+ * DXGI_ERROR_NOT_FOUND for a display that went. */
 int32_t wmc_graphics_poll(Wgc* w, uint32_t ms, FrameFacts* out) {
     ULONGLONG until = GetTickCount64() + ms;
     if (!w->pool || w->frame) return DXGI_ERROR_INVALID_CALL;
     for (;;) {
-        if (w->closed->rung || (w->window && !wmc_system->is_window(w->window))) return CLOSED;
+        if (w->closed->rung) return w->window ? CLOSED : DXGI_ERROR_NOT_FOUND;
+        if (w->window && !wmc_system->is_window(w->window)) return CLOSED;
         HRESULT hr = wm11_device_status(w->dev);
         if (FAILED(hr)) return hr;
         /* A display was turned, unplugged, or went into HDR: the frames would go on as they were. */

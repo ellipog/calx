@@ -414,7 +414,7 @@ fn a_capture_goes_through_a_frame_pool() ! WinError {
         // So does the target's end.
         let end = unsafe { fake_wgc_end(f) }
         match c.next(60000) {
-            Ended(why) => assert("{why}" == "Closed", "{why}"),
+            Ended(why) => assert("{why}" == "OutputGone", "{why}"),
             Picture(_) => panic("a picture"),
             Quiet => panic("the wait wasn't ended"),
             Full => panic("full"),

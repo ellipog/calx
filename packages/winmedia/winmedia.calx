@@ -594,7 +594,7 @@ pub fn scale(n: i64, by: i64, per: i64, up: bool) -> i64 {
     let (whole, rest) = u64.div_wide(high, low, u64.wrap(per))
     // Rounding a negative number down takes it away from zero.
     let away = rest != 0 and up != below
-    if whole >= 0x7fffffffffffffff {
+    if whole > 0x7fffffffffffffff or (away and whole == 0x7fffffffffffffff) {
         panic("{n} * {by} / {per} doesn't fit")
     }
     let q = i64.wrap(whole) + if away { 1 } else { 0 }
