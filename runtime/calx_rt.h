@@ -788,6 +788,39 @@ CX_INLINE void cx_keep_String(cx_String* kept, cx_String* s) {
     }
 }
 CX_FN(cx_String, cx_copy_String, (const cx_String* s));
+/* Copies `n` bytes. Most text is short, and memcpy is a call into another library, on Windows
+ * through a pointer, that works out how to copy each time. Up to 32 bytes are read before any is
+ * written, in two parts that overlap. A constant `n` is left to the compiler. */
+static __attribute__((noinline, unused)) void cx_copy_bytes(cx_u8* to, const cx_u8* from, cx_usize n) {
+    if (n > 32) {
+        __builtin_memcpy(to, from, n);
+    } else if (n >= 16) {
+        cx_u64 a[2], b[2];
+        __builtin_memcpy(a, from, 16);
+        __builtin_memcpy(b, from + n - 16, 16);
+        __builtin_memcpy(to, a, 16);
+        __builtin_memcpy(to + n - 16, b, 16);
+    } else if (n >= 8) {
+        cx_u64 a, b;
+        __builtin_memcpy(&a, from, 8);
+        __builtin_memcpy(&b, from + n - 8, 8);
+        __builtin_memcpy(to, &a, 8);
+        __builtin_memcpy(to + n - 8, &b, 8);
+    } else if (n >= 4) {
+        cx_u32 a, b;
+        __builtin_memcpy(&a, from, 4);
+        __builtin_memcpy(&b, from + n - 4, 4);
+        __builtin_memcpy(to, &a, 4);
+        __builtin_memcpy(to + n - 4, &b, 4);
+    } else if (n) {
+        cx_u8 a = from[0], b = from[n / 2], c = from[n - 1];
+        to[0] = a, to[n / 2] = b, to[n - 1] = c;
+    }
+}
+CX_INLINE void cx_copy(cx_u8* to, const cx_u8* from, cx_usize n) {
+    if (__builtin_constant_p(n)) __builtin_memcpy(to, from, n);
+    else cx_copy_bytes(to, from, n);
+}
 /* Inline fast path for `String.copy()`: literals and interned strings (`cap == 0`) copy in 1 cycle
  * without a function call; owned strings allocate and memcpy inline. */
 CX_INLINE cx_String cx_copy_String_fast(const cx_String* s) {
@@ -797,7 +830,7 @@ CX_INLINE cx_String cx_copy_String_fast(const cx_String* s) {
         return z;
     }
     cx_u8* p = (cx_u8*)cx_alloc(s->len);
-    __builtin_memcpy(p, s->ptr, s->len);
+    cx_copy(p, s->ptr, s->len);
     cx_String r = {p, s->len, s->len};
     return r;
 }
@@ -950,7 +983,7 @@ CX_INLINE void cx_string_push_bytes(cx_String* s, const cx_u8* p, cx_usize n) {
         s->ptr = ptr;
         s->cap = cap;
     }
-    __builtin_memcpy(ptr + len, p, n);
+    cx_copy(ptr + len, p, n);
     s->len = len + n;
 }
 CX_INLINE void cx_string_push_rune(cx_String* s, cx_rune r) {
