@@ -65,7 +65,7 @@ fn format_code(format: Format) -> u32 {
 }
 
 // The inflate context's size, CX_INFLATE_CTX in the runtime.
-const INFLATE_CTX: usize = 31232
+const INFLATE_CTX: usize = 30720
 
 /// The bytes compressed at `level`: 0 stores them as they are, 1 is the fastest, and 9 the
 /// smallest. 6 is Java's default, and what vanilla uses. Panics for a level past 9.
