@@ -529,15 +529,25 @@ cx_usize cx_bytes_rare(const cx_u8* needle, cx_usize n) {
     return k1 | (k2 << 16);
 }
 
-/* Whether the `n` bytes at `s` are the needle's. A short needle is compared a byte at a time,
+/* Whether the `n` bytes at `s` are the needle's. Up to 16 are compared as two numbers that overlap,
  * which beats calling `memcmp` for the few bytes there are. */
 static inline int bytes_same(const cx_u8* s, const cx_u8* needle, cx_usize n) {
-    if (n <= 32) {
-        cx_usize j = 0;
-        while (j < n && s[j] == needle[j]) j++;
-        return j == n;
+    if (n > 16) return memcmp(s, needle, n) == 0;
+    if (n >= 8) {
+        cx_u64 a, b, c, d;
+        memcpy(&a, s, 8), memcpy(&b, needle, 8);
+        memcpy(&c, s + n - 8, 8), memcpy(&d, needle + n - 8, 8);
+        return ((a ^ b) | (c ^ d)) == 0;
     }
-    return memcmp(s, needle, n) == 0;
+    if (n >= 4) {
+        cx_u32 a, b, c, d;
+        memcpy(&a, s, 4), memcpy(&b, needle, 4);
+        memcpy(&c, s + n - 4, 4), memcpy(&d, needle + n - 4, 4);
+        return ((a ^ b) | (c ^ d)) == 0;
+    }
+    for (cx_usize j = 0; j < n; j++)
+        if (s[j] != needle[j]) return 0;
+    return 1;
 }
 
 /* `cx_bytes_find`, given what `cx_bytes_rare` says of the needle, for a search that looks for the
@@ -582,12 +592,47 @@ static inline find_v find_pair(const cx_u8* p, cx_usize k1, cx_usize k2, cx_u8 c
     return (a == (char)c1) & (b == (char)c2);
 }
 #endif
+/* Where the first byte from `p` that's `a` or `b` is, or `end`. Four steps at a time once there's
+ * none in the first. Windows' `memchr` tests 16 bytes at a time. */
+static cx_usize find_either(const cx_u8* hay, cx_usize p, cx_usize end, cx_u8 a, cx_u8 b) {
+#if defined(FIND_STEP)
+    if (end - p >= FIND_STEP) {
+        find_v w = *(const find_v*)(hay + p);
+        find_m m = FIND_MASK((w == (char)a) | (w == (char)b));
+        if (m) return p + FIND_AT(m);
+        p += FIND_STEP;
+        while (end - p >= 4 * FIND_STEP) {
+            find_v v[4], any = {0};
+            for (int i = 0; i < 4; i++) {
+                w = *(const find_v*)(hay + p + i * FIND_STEP);
+                v[i] = (w == (char)a) | (w == (char)b);
+                any |= v[i];
+            }
+            if (FIND_MASK(any)) {
+                for (int i = 0;; i++) {
+                    m = FIND_MASK(v[i]);
+                    if (m) return p + i * FIND_STEP + FIND_AT(m);
+                }
+            }
+            p += 4 * FIND_STEP;
+        }
+        while (end - p >= FIND_STEP) {
+            w = *(const find_v*)(hay + p);
+            m = FIND_MASK((w == (char)a) | (w == (char)b));
+            if (m) return p + FIND_AT(m);
+            p += FIND_STEP;
+        }
+    }
+#endif
+    while (p < end && hay[p] != a && hay[p] != b) p++;
+    return p;
+}
 cx_usize cx_bytes_find_rare(const cx_u8* hay, cx_usize len, const cx_u8* needle, cx_usize n, cx_usize k) {
     if (n == 0) return 0;
     if (n > len) return CX_NOT_FOUND;
     if (n == 1) {
-        const cx_u8* q = (const cx_u8*)memchr(hay, needle[0], (size_t)len);
-        return q ? (cx_usize)(q - hay) : CX_NOT_FOUND;
+        cx_usize q = find_either(hay, 0, len, needle[0], needle[0]);
+        return q < len ? q : CX_NOT_FOUND;
     }
     cx_usize k1 = k & 0xFFFF, k2 = (k >> 16) & 0xFFFF;
     cx_u8 c1 = needle[k1], c2 = needle[k2];
@@ -596,18 +641,22 @@ cx_usize cx_bytes_find_rare(const cx_u8* hay, cx_usize len, const cx_u8* needle,
 #if defined(FIND_STEP)
     /* Each step's loads end at p + k + FIND_STEP - 1, which is inside the text while the starts it
      * tests, up to p + FIND_STEP - 1, are no later than `last`. */
-    /* On a long search with no candidate in the first step, reject four steps with one mask.
-     * A nonzero mask says only that a candidate exists. Resume in order at that block, since a
-     * low lane of a later step may come after a high lane of an earlier one. */
+    /* On a long search with no candidate in the first step, four steps go by with one mask, and
+     * only where one has a candidate are they looked at, each in its order. */
     if (last >= 5 * FIND_STEP - 1 && !FIND_MASK(find_pair(hay, k1, k2, c1, c2))) {
         p = FIND_STEP;
         while (p <= last && last - p >= 4 * FIND_STEP - 1) {
             const cx_u8* q = hay + p;
-            find_v a = find_pair(q, k1, k2, c1, c2);
-            find_v b = find_pair(q + FIND_STEP, k1, k2, c1, c2);
-            find_v c = find_pair(q + 2 * FIND_STEP, k1, k2, c1, c2);
-            find_v d = find_pair(q + 3 * FIND_STEP, k1, k2, c1, c2);
-            if (FIND_MASK((a | b) | (c | d))) break;
+            find_v v[4];
+            for (int i = 0; i < 4; i++) v[i] = find_pair(q + i * FIND_STEP, k1, k2, c1, c2);
+            if (__builtin_expect(FIND_MASK((v[0] | v[1]) | (v[2] | v[3])) != 0, 0)) {
+                for (int i = 0; i < 4; i++) {
+                    for (find_m m = FIND_MASK(v[i]); m; m &= m - 1) {
+                        const cx_u8* s = q + i * FIND_STEP + FIND_AT(m);
+                        if (bytes_same(s, needle, n)) return (cx_usize)(s - hay);
+                    }
+                }
+            }
             p += 4 * FIND_STEP;
         }
     }
@@ -641,7 +690,7 @@ cx_usize cx_str_find(cx_str hay, cx_str needle) { return cx_bytes_find(hay.ptr, 
 
 /* For std.regex: the first byte from `from` that a match can start with, or `len` if there's none.
  * `set` has a nonzero entry for each of them, `count` of them, and with three or fewer, `bytes`
- * holds them, one a byte. One is found by `memchr`; two or three by testing many bytes at once
+ * holds them, one a byte. One is found by `find_either`; two or three by testing many bytes at once
  * for any of them, 32 or 16 with SIMD and 8 without, then looking at those one by one only when
  * one is there; more by the table, a byte at a time. */
 #define RX_ONES 0x0101010101010101ull
@@ -651,8 +700,7 @@ cx_usize cx_rx_skip(const cx_u8* hay, cx_usize len, cx_usize from, const cx_u8* 
     const cx_u8* p = hay + from;
     const cx_u8* end = hay + len;
     if (count == 1) {
-        const cx_u8* q = (const cx_u8*)memchr(p, (int)(bytes & 0xFF), (size_t)(end - p));
-        return q ? (cx_usize)(q - hay) : len;
+        return find_either(hay, from, len, (cx_u8)bytes, (cx_u8)bytes);
     }
     if (count == 2 || count == 3) {
 #if defined(FIND_STEP)
@@ -761,12 +809,19 @@ cx_usize cx_rx_find_grams(const cx_u8* hay, cx_usize len, cx_usize from, const c
 }
 
 /* For std.regex: the first place from `from` where a match of a pattern such as `(?i)get|post` or
- * ` [45][0-9]{2} ` can start, by its first `k` bytes, 2 to 4, or `len` if there's none. The ways a
- * match can start are in 8 groups or fewer, a bit each, and each group has a set of bytes for each
- * of the `k` places. `tables` has 32 bytes for a place: for each low half of a byte the groups with
- * a byte like that there, then for each high half. A byte can be in a group's set only where both
- * have the group's bit, so a place that passes at every byte is one a match may start at, and the
- * regex looks there. A shuffle looks up 32 or 16 bytes at once, as in Hyperscan's Teddy. */
+ * ` [45][0-9]{2} ` can start, by its first `k & 255` bytes, 2 to 8, or `len` if there's none. The ways
+ * a match can start are in 8 groups or fewer, a bit each, and each group has a set of bytes for each
+ * of the places. `tables` has 32 bytes for a place: for each low half of a byte the groups with a
+ * byte like that there, then for each high half. A byte can be in a group's set only where both have
+ * the group's bit, so a place that passes at every byte is one a match may start at, and the regex
+ * looks there. A shuffle looks up 32 or 16 bytes at once, as in Hyperscan's Teddy. Two of the
+ * places are looked up everywhere, those that rule out the most, which are in bits 8 and 12 up of
+ * `k`, and the rest only where those two pass.
+ *
+ * Where each of three groups or fewer has one letter, or one in either case, at both of those
+ * places, comparing is cheaper than looking up. Then bits 16 up of `k` count the groups, and past
+ * `tables` are 4 bytes for each: for either place, the bits to set in a byte first, the 0x20 that
+ * makes a letter small or none, and what it's then equal to. */
 static inline int rx_sets_at(const cx_u8* at, const cx_u8* tables, cx_u32 k) {
     cx_u8 m = 0xFF;
     for (cx_u32 j = 0; j < k; j++) m &= tables[32 * j + (at[j] & 15)] & tables[32 * j + 16 + (at[j] >> 4)];
@@ -783,44 +838,71 @@ static inline int rx_sets_at(const cx_u8* at, const cx_u8* tables, cx_u32 k) {
 typedef cx_u8 rx_sets_v __attribute__((vector_size(FIND_STEP), aligned(1)));
 typedef char rx_sets_c __attribute__((vector_size(FIND_STEP))); /* what the builtins take */
 #endif
-static inline __attribute__((always_inline)) cx_usize rx_sets_k(const cx_u8* hay, cx_usize len, cx_usize from, const cx_u8* tables, const cx_u32 k) {
+cx_usize cx_rx_find_sets(const cx_u8* hay, cx_usize len, cx_usize from, const cx_u8* tables, cx_u32 k) {
+    cx_u32 one = k >> 8 & 15, two = k >> 12 & 15, letters = k >> 16;
+    k &= 255;
+    if (len < k || from > len - k) return len;
     cx_usize last = len - k;  // the last place one can start
     cx_usize p = from;
 #if defined(RX_LOOKUP)
-    rx_sets_v lo[4], hi[4];
-    for (cx_u32 j = 0; j < k; j++) {
-        for (cx_u32 at = 0; at < FIND_STEP; at += 16) {
-            memcpy((cx_u8*)&lo[j] + at, tables + 32 * j, 16);
-            memcpy((cx_u8*)&hi[j] + at, tables + 32 * j + 16, 16);
+    if (letters) {
+        const cx_u8* each = tables + 32 * k;
+#define RX_LETTERS(q)                                                                                      \
+    ({                                                                                                     \
+        find_v a = *(const find_v*)((q) + one), b = *(const find_v*)((q) + two);                           \
+        find_v any = ((a | (char)each[0]) == (char)each[1]) & ((b | (char)each[2]) == (char)each[3]);      \
+        if (letters > 1) any |= ((a | (char)each[4]) == (char)each[5]) & ((b | (char)each[6]) == (char)each[7]);   \
+        if (letters > 2) any |= ((a | (char)each[8]) == (char)each[9]) & ((b | (char)each[10]) == (char)each[11]); \
+        any;                                                                                               \
+    })
+        while (p <= last && last - p >= FIND_STEP - 1) {
+            for (find_m hit = FIND_MASK(RX_LETTERS(hay + p)); hit; hit &= hit - 1) {
+                cx_usize at = p + FIND_AT(hit);
+                if (rx_sets_at(hay + at, tables, k)) return at;
+            }
+            p += FIND_STEP;
+            while (p <= last && last - p >= 4 * FIND_STEP - 1) {
+                find_v v[4];
+                for (int i = 0; i < 4; i++) v[i] = RX_LETTERS(hay + p + i * FIND_STEP);
+                if (FIND_MASK((v[0] | v[1]) | (v[2] | v[3]))) break;
+                p += 4 * FIND_STEP;
+            }
         }
+#undef RX_LETTERS
     }
-    /* Each step's loads end at p + k - 1 + FIND_STEP - 1, inside the text while the places it tests,
-     * up to p + FIND_STEP - 1, are no later than `last`. */
+    rx_sets_v lo1, hi1, lo2, hi2;
+    for (cx_u32 at = 0; at < FIND_STEP; at += 16) {
+        memcpy((cx_u8*)&lo1 + at, tables + 32 * one, 16);
+        memcpy((cx_u8*)&hi1 + at, tables + 32 * one + 16, 16);
+        memcpy((cx_u8*)&lo2 + at, tables + 32 * two, 16);
+        memcpy((cx_u8*)&hi2 + at, tables + 32 * two + 16, 16);
+    }
+#define RX_BOTH(q)                                                                                             \
+    ({                                                                                                         \
+        rx_sets_v a = *(const rx_sets_v*)((q) + one), b = *(const rx_sets_v*)((q) + two);                      \
+        RX_LOOKUP(lo1, a & 15) & RX_LOOKUP(hi1, a >> 4) & RX_LOOKUP(lo2, b & 15) & RX_LOOKUP(hi2, b >> 4);     \
+    })
+    /* A step's loads end at p + k - 1 + FIND_STEP - 1, inside the text while the places it tests, up
+     * to p + FIND_STEP - 1, are no later than `last`. */
     while (p <= last && last - p >= FIND_STEP - 1) {
-        rx_sets_v w = *(const rx_sets_v*)(hay + p);
-        rx_sets_v m = RX_LOOKUP(lo[0], w & 15) & RX_LOOKUP(hi[0], w >> 4);
-        for (cx_u32 j = 1; j < k; j++) {
-            w = *(const rx_sets_v*)(hay + p + j);
-            m &= RX_LOOKUP(lo[j], w & 15) & RX_LOOKUP(hi[j], w >> 4);
+        find_m hit = FIND_MASK((find_v)(RX_BOTH(hay + p) != 0));
+        while (hit) {
+            cx_usize at = p + FIND_AT(hit);
+            if (k == 2 || rx_sets_at(hay + at, tables, k)) return at;
+            hit &= hit - 1;
         }
-        find_m hit = FIND_MASK((find_v)(m != 0));
-        if (hit) return p + FIND_AT(hit);
         p += FIND_STEP;
+        while (p <= last && last - p >= 2 * FIND_STEP - 1) {
+            if (FIND_MASK((find_v)((RX_BOTH(hay + p) | RX_BOTH(hay + p + FIND_STEP)) != 0))) break;
+            p += 2 * FIND_STEP;
+        }
     }
+#undef RX_BOTH
 #endif
     for (; p <= last; p++) {
         if (rx_sets_at(hay + p, tables, k)) return p;
     }
     return len;
-}
-
-cx_usize cx_rx_find_sets(const cx_u8* hay, cx_usize len, cx_usize from, const cx_u8* tables, cx_u32 k) {
-    if (len < k || from > len - k) return len;
-    switch (k) {
-    case 2: return rx_sets_k(hay, len, from, tables, 2);
-    case 3: return rx_sets_k(hay, len, from, tables, 3);
-    default: return rx_sets_k(hay, len, from, tables, 4);
-    }
 }
 
 /* Whether `cx_rx_find_sets` has a shuffle to test many places at once with, which plain x86-64

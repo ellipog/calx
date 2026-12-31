@@ -1362,6 +1362,7 @@ cx_usize cx_rx_find_grams(const cx_u8* hay, cx_usize len, cx_usize from, const c
 }
 
 cx_usize cx_rx_find_sets(const cx_u8* hay, cx_usize len, cx_usize from, const cx_u8* tables, cx_u32 k) {
+    k &= 255;
     if (len < k || from > len - k) return len;
     for (cx_usize i = from; i <= len - k; i++) {
         cx_u8 m = 0xFF;

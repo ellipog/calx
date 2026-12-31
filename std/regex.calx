@@ -2003,11 +2003,13 @@ const SKIP_GRAMS: u32 = 4
 // At most this many of them, each this long at most.
 const MAX_GRAMS: usize = 8
 const GRAM_LEN: usize = 8
-// To the next place whose first 2 to 4 bytes are each in a set, for one of the ways a match can
+// To the next place whose first 2 to 8 bytes are each in a set, for one of the ways a match can
 // start.
 const SKIP_SETS: u32 = 5
 // The first bytes it looks at, at most, and the ways to start it tells apart.
-const SET_LEN: usize = 4
+const SET_LEN: usize = 8
+// Where that makes too many ways to start, it looks at this many.
+const SET_LEN_LESS: usize = 4
 const SET_GROUPS: usize = 8
 // How many of text's places it may look at, at most, by `ByteSet.share`'s guess.
 const SETS_SHARE: f64 = 0.01
@@ -2088,7 +2090,7 @@ struct Dfa {
     grams: List<u8>
     gram_count: u32
     gram_len: u32
-    // For `SKIP_SETS`: `cx_rx_find_sets`' tables, for `sets_len` bytes.
+    // For `SKIP_SETS`: `cx_rx_find_sets`' tables, and its `k`.
     sets: List<u8>
     sets_len: u32
     skip_set: List<u8>
@@ -2339,8 +2341,9 @@ impl Dfa {
     }
 
     // Has the search skip to where the first bytes of one of the ways a match can start are, when
-    // that's rare enough to be worth it, and much rarer than the bytes it would skip to otherwise.
-    fn plan_sets(mut self, node: Node) {
+    // that's rare enough to be worth it, and much rarer than the bytes it would skip to otherwise,
+    // or than `than`.
+    fn plan_sets(mut self, node: Node, than: f64) {
         if not self.ok or not self.first or self.first_bytes() == none {
             return
         }
@@ -2349,12 +2352,16 @@ impl Dfa {
                 return
             }
         }
-        let groups = start_groups(node) else return
+        var found = start_groups(node, SET_LEN)
+        if found == none {
+            found = start_groups(node, SET_LEN_LESS)
+        }
+        let groups = found else return
         var often = 0.0
         for g in groups {
             often += g.share()
         }
-        if often > SETS_SHARE {
+        if often > SETS_SHARE or often * 4.0 > than {
             return
         }
         if self.skip == SKIP_BYTES {
@@ -2368,8 +2375,39 @@ impl Dfa {
                 return
             }
         }
-        self.sets_len = u32.wrap(groups[0].sets.len())
+        // The two places that pass least often together are looked at first.
+        let k = groups[0].sets.len()
+        var least = 1e9
+        var one: usize = 0
+        var two: usize = 1
+        for i in 0..k {
+            for j in i + 1..k {
+                var often_both = 0.0
+                for g in groups {
+                    often_both += g.sets[i].share() * g.sets[j].share()
+                }
+                if often_both < least {
+                    least = often_both
+                    one = i
+                    two = j
+                }
+            }
+        }
+        self.sets_len = u32.wrap(k | one << 8 | two << 12)
+        var letters = List<u8>()
+        for g in groups {
+            for at in [one, two] {
+                if let (bits, letter) = g.sets[at].letter() {
+                    letters.push(bits)
+                    letters.push(letter)
+                }
+            }
+        }
         self.sets = tables_of(groups)
+        if groups.len() <= 3 and letters.len() == 4 * groups.len() {
+            self.sets.extend(letters)
+            self.sets_len = self.sets_len | u32.wrap(groups.len()) << 16
+        }
         self.skip = SKIP_SETS
     }
 
@@ -2912,8 +2950,19 @@ impl Regex {
         // per step, try it even when their literal prefixes are known. A complete set of strings
         // of one length already answers the search directly.
         let many_prefixes = fwd.skip == SKIP_GRAMS and fwd.gram_count >= 4 and lit_count == 0
-        if inner.is_empty() and (fwd.skip == SKIP_NONE or fwd.skip == SKIP_BYTES or many_prefixes) {
-            fwd.plan_sets(node)
+        if inner.len() <= 1 and (fwd.skip == SKIP_NONE or fwd.skip == SKIP_BYTES or many_prefixes) {
+            // One byte inside, such as the `-` of a date, is passed over for sets a match starts
+            // with only when they're rarer.
+            var than = 1.0
+            if not inner.is_empty() {
+                var one = ByteSet()
+                one.add(u32(inner[0]), u32(inner[0]))
+                than = one.share()
+            }
+            fwd.plan_sets(node, than)
+            if fwd.skip == SKIP_SETS {
+                inner = List<u8>()
+            }
         }
         var inner_rare: usize = 0
         var lit_rare: usize = 0
@@ -3197,6 +3246,22 @@ impl Regex {
     /// Append the matches of `find_all` as half-open UTF-8 byte ranges, without copying their text.
     /// Call `out.clear()` first to reuse the list's storage for a fresh set of matches.
     pub fn find_all_spans_into(mut self, text: String, out: mut List<(usize, usize)>) {
+        if let lit = self.literal {
+            let n = text.len()
+            let m = lit.len()
+            var from: usize = 0
+            while m > 0 and not self.python_re and from < n {
+                let k = from + unsafe { cx_bytes_find_rare(text.as_ptr().add(from), n - from, lit.as_ptr(), m, self.lit_rare) }
+                if k > n or k < from {
+                    return
+                }
+                out.push((k, k + m))
+                from = k + m
+            }
+            if m > 0 and not self.python_re {
+                return
+            }
+        }
         var at: usize = 0
         var last_end = usize.wrap(UNSET)
         while let span = self.next_span(text, mut at, mut last_end) {
@@ -3962,6 +4027,12 @@ fn add_start(out: mut List<(List<u8>, bool)>, bs: own List<u8>, whole: bool) {
     out.push((bs, whole))
 }
 
+// About how many of text's bytes each small letter is, as in English.
+const LETTERS: [f64; 26] = [
+    0.064, 0.012, 0.022, 0.033, 0.098, 0.018, 0.016, 0.047, 0.055, 0.001, 0.006, 0.032, 0.019,
+    0.055, 0.060, 0.015, 0.001, 0.047, 0.050, 0.071, 0.022, 0.008, 0.018, 0.001, 0.015, 0.001,
+]
+
 // A set of bytes, a bit for each.
 struct ByteSet {
     w: [u64; 4] = [0; 4]
@@ -3984,6 +4055,24 @@ impl ByteSet {
         return ByteSet { w: [self.w[0] | o.w[0], self.w[1] | o.w[1], self.w[2] | o.w[2], self.w[3] | o.w[3]] }
     }
 
+    // The bits to set in a byte and what it's equal to then, if it's in the set: for one byte, or
+    // for a letter in both cases.
+    fn letter(self) -> (u8, u8)? {
+        var bytes = List<u32>()
+        for b in 0..256u32 {
+            if self.has(b) {
+                bytes.push(b)
+            }
+        }
+        if bytes.len() == 1 {
+            return some((0, u8.wrap(bytes[0])))
+        }
+        if bytes.len() == 2 and bytes[0] ^ bytes[1] == 0x20 {
+            return some((0x20, u8.wrap(bytes[1])))
+        }
+        return none
+    }
+
     // About how many of text's bytes are in it, from 0 to 1: more of them are spaces and small
     // letters than digits, and those than the rest.
     fn share(self) -> f64 {
@@ -3991,8 +4080,14 @@ impl ByteSet {
         let space = self.w[0] & 0x0000000100000000
         let small = self.w[1] & 0x07FFFFFE00000000
         let rest = (self.w[0] ^ digits ^ space).count_ones() + (self.w[1] ^ small).count_ones()
+        var letters = 0.0
+        for i in 0..26u32 {
+            if (small >> (33 + i)) & 1 != 0 {
+                letters += LETTERS[usize(i)]
+            }
+        }
         let high = self.w[2].count_ones() + self.w[3].count_ones()
-        return 0.15 * f64(space.count_ones()) + 0.03 * f64(small.count_ones()) + 0.02 * f64(digits.count_ones()) +
+        return 0.15 * f64(space.count_ones()) + letters + 0.02 * f64(digits.count_ones()) +
             0.01 * f64(rest) + 0.004 * f64(high)
     }
 }
@@ -4014,11 +4109,11 @@ impl Start {
         return p
     }
 
-    // This followed by `o`, up to `SET_LEN` bytes.
-    fn then(self, o: Start) -> Start {
+    // This followed by `o`, up to `most` bytes.
+    fn then(self, o: Start, most: usize) -> Start {
         var sets = self.sets.copy()
         for s in o.sets {
-            if sets.len() == SET_LEN {
+            if sets.len() == most {
                 return Start { sets: sets, whole: false }
             }
             sets.push(s)
@@ -4055,7 +4150,7 @@ fn note_start(out: mut List<Start>, s: own Start) {
 
 // Each of `acc` that's all of its part followed by each of `next`, and the rest as they are; none
 // if there are too many.
-fn then_starts(acc: List<Start>, next: List<Start>) -> List<Start>? {
+fn then_starts(acc: List<Start>, next: List<Start>, most: usize) -> List<Start>? {
     var out = List<Start>()
     for a in acc {
         if not a.whole {
@@ -4063,7 +4158,7 @@ fn then_starts(acc: List<Start>, next: List<Start>) -> List<Start>? {
             continue
         }
         for b in next {
-            note_start(mut out, a.then(b))
+            note_start(mut out, a.then(b, most))
         }
         if out.len() > MAX_STARTS {
             return none
@@ -4072,9 +4167,9 @@ fn then_starts(acc: List<Start>, next: List<Start>) -> List<Start>? {
     return some(out)
 }
 
-// The ways a match of `node` can start, by the sets its first bytes are in, up to `SET_LEN` of
+// The ways a match of `node` can start, by the sets its first bytes are in, up to `most` of
 // them. A part that isn't known this way ends them there. None if there are too many.
-fn start_sets(node: Node) -> List<Start>? {
+fn start_sets(node: Node, most: usize) -> List<Start>? {
     let nothing = Start { sets: List<ByteSet>(), whole: true }
     match node {
         Node.Empty => return some([nothing]),
@@ -4083,13 +4178,13 @@ fn start_sets(node: Node) -> List<Start>? {
             var bs = List<u32>()
             for r in rs {
                 push_utf8(mut bs, r)
-                if bs.len() > SET_LEN {
+                if bs.len() > most {
                     break
                 }
             }
             var s = nothing
             for b in bs {
-                if s.sets.len() == SET_LEN {
+                if s.sets.len() == most {
                     s.whole = false
                     break
                 }
@@ -4128,18 +4223,18 @@ fn start_sets(node: Node) -> List<Start>? {
             }
             return some(out)
         },
-        Node.Group(inner, _) => return start_sets(inner.value),
+        Node.Group(inner, _) => return start_sets(inner.value, most),
         Node.Concat(items) => {
             var acc: List<Start> = [nothing]
             for item in items {
                 if not acc.any(|s| s.whole) {
                     break
                 }
-                var next = start_sets(item) ?? List<Start>()
+                var next = start_sets(item, most) ?? List<Start>()
                 if next.is_empty() {
                     next.push(Start { sets: List<ByteSet>(), whole: false })
                 }
-                let more = then_starts(acc, next) else return none
+                let more = then_starts(acc, next, most) else return none
                 acc = more
             }
             return some(acc)
@@ -4147,7 +4242,7 @@ fn start_sets(node: Node) -> List<Start>? {
         Node.Alt(items) => {
             var out = List<Start>()
             for item in items {
-                let s = start_sets(item) else return none
+                let s = start_sets(item, most) else return none
                 for x in s {
                     note_start(mut out, x.copy())
                 }
@@ -4158,7 +4253,7 @@ fn start_sets(node: Node) -> List<Start>? {
             return some(out)
         },
         Node.Repeat(inner, min, max, _) => {
-            let once = start_sets(inner.value) else return none
+            let once = start_sets(inner.value, most) else return none
             // After each number of times it can stop at, up to as many as there are bytes to look
             // at, after which it can go on.
             var out = List<Start>()
@@ -4173,13 +4268,13 @@ fn start_sets(node: Node) -> List<Start>? {
                 if times == max or not acc.any(|s| s.whole) {
                     break
                 }
-                if times == u32.wrap(SET_LEN) {
+                if times == u32.wrap(most) {
                     for s in acc {
                         note_start(mut out, Start { sets: s.sets.copy(), whole: false })
                     }
                     break
                 }
-                let more = then_starts(acc, once) else return none
+                let more = then_starts(acc, once, most) else return none
                 acc = more
                 times += 1
             }
@@ -4195,9 +4290,9 @@ fn start_sets(node: Node) -> List<Start>? {
 // The ways a match of `node` can start, in `SET_GROUPS` groups or fewer, each as long as the
 // shortest, 2 bytes or more. Two put in one group have a set that's both of theirs at each place,
 // so the two that add the fewest places to look at are put together first.
-fn start_groups(node: Node) -> List<Start>? {
-    let all = start_sets(node) else return none
-    var k = SET_LEN
+fn start_groups(node: Node, most: usize) -> List<Start>? {
+    let all = start_sets(node, most) else return none
+    var k = most
     for s in all {
         k = k.min(s.sets.len())
     }
