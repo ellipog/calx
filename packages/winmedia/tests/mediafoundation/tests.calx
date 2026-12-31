@@ -138,14 +138,17 @@ fn a_stream_starts_after_the_last_one_ended() {
     {
         unsafe { fake_driver(5, LATER) }
         var b = Bench.new()
-        for round in 0u8..4 {
-            let n = round * 4
-            b.submit(n + 1)!
-            b.submit(n + 2)!
-            b.submit(n + 3)!
-            b.submit(n + 4)!
+        var n: u8 = 0
+        // A short one ends while the driver still has room, which isn't for the next one's frames.
+        for count in [4u8, 1, 2, 1, 4] {
+            var frames = List<u8>()
+            for _ in 0..count {
+                n += 1
+                b.submit(n)!
+                frames.push(n)
+            }
             b.e.flush()!
-            b.assert_gives([n + 1, n + 2, n + 3, n + 4], true)
+            b.assert_gives(frames, true)
         }
         b.e.close()
         assert_no_complaint("one stream after another")
@@ -192,6 +195,14 @@ fn closing_with_frames_inside_leaves_nothing() {
             b.e.close()
             assert_no_complaint("closing")
         }
+        // With one that waits for the end of the stream before it.
+        var b = Bench.new()
+        b.submit(1)!
+        b.e.flush()!
+        b.assert_gives([1], true)
+        b.submit(2)!
+        b.e.close()
+        assert_no_complaint("closing between two streams")
     }
     assert_nothing_open()
 }
@@ -208,7 +219,7 @@ fn a_lost_device_holds_up_nothing() {
         device.lose()!
         let clock = Clock.system()!
         let start = unsafe { Clock.now() }
-        let took: EncodeError? = match b.e.take(SECOND) {
+        let took: EncodeError? = match b.e.take(SECOND / 10) {
             ok(_) => none,
             err(e) => some(e),
         }

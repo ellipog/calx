@@ -40,7 +40,7 @@ typedef struct Encoder {
 
 static amf_uint64 version;
 static DWORD picture_ms;
-static int busy_for, fails;
+static int busy_for, fails, ends_badly;
 
 /* Pictures and packets. */
 
@@ -230,6 +230,7 @@ static AMF_RESULT AMF_STD_CALL take(AMFComponent* c, AMFData** out) {
 }
 
 static AMF_RESULT AMF_STD_CALL drain(AMFComponent* c) {
+    if (ends_badly && ends_badly--) return AMF_NOT_SUPPORTED;
     if (busy_for && busy_for--) return AMF_INPUT_FULL;
     ((Encoder*)c)->ended = 1;
     return AMF_OK;
@@ -309,10 +310,12 @@ void fake_driver(uint32_t ms, uint32_t minor) {
     enc_amf_find = find;
     picture_ms = ms;
     version = AMF_MAKE_FULL_VERSION(1, 4, minor, 0);
-    busy_for = fails = 0;
+    busy_for = fails = ends_badly = 0;
 }
 
 /* So many of the next calls that give it a picture, or the end, find it full. */
 void fake_busy(int32_t n) { busy_for = n; }
+/* So many of the next ends are something it hasn't got. */
+void fake_ends_badly(int32_t n) { ends_badly = n; }
 /* So many of the next pictures aren't taken, with an error. */
 void fake_fails(int32_t n) { fails = n; }

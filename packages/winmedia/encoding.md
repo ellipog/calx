@@ -53,7 +53,7 @@ fn encode(e: mut HardwareEncoder, image: Texture, f: Frame, out: mut List<Packet
 - **At most `slots` frames are inside,** 8 unless it's said. `submit` then fails with `Busy` and takes nothing, and `take` waits only for as long as it's told to. A frame that `submit` fails for, whatever it says, isn't encoded later either.
 - **Times are the ones given.** Each packet has its frame's `pts`, `duration` and `id`, and a `dts` that goes up from one to the next and is never after the `pts`, with B-frames too.
 - **Keyframes are where `keyframe_every` and `Frame.key` put them,** the first frame, and the first after `flush` or `reset`. Each has the SPS and PPS, so a file or a stream can start at any.
-- **After `Lost` or `Failed`, `reset` starts again,** and gives how many frames were inside. Until then every call says `Lost`. The times after it may be any. When the GPU itself is gone, make another `Device` and `move_to` it first.
+- **After `Lost`, `Failed` or anything else the driver fails with, `reset` starts again,** and gives how many frames were inside. Until then every call says `Lost`. Only `Busy` and `BadFrame` leave the encoder as it was. The times after a reset may be any. When the GPU itself is gone, make another `Device` and `move_to` it first.
 - **Dropping it gives back everything:** the session, the textures and the library, once the GPU is done with the frames it has begun.
 - **Colour.** NV12 is taken to be BT.709 in limited range, as `Texture.convert` makes it. BGRA is converted by the driver, by BT.601 with NVENC and BT.709 with AMF, and the stream says which.
 

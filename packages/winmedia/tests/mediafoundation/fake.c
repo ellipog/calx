@@ -236,6 +236,7 @@ static HRESULT STDMETHODCALLTYPE message(IMFTransform* t, MFT_MESSAGE_TYPE m, UL
         for (e->asked = 0; e->asked < ROOM; e->asked++) tell(METransformNeedInput);
     }
     if (m == MFT_MESSAGE_COMMAND_DRAIN) {
+        if (e->draining) say("told of the end twice");
         e->draining = 1;
         e->streaming = 0;
         e->drained = GetTickCount64() + end_ms;

@@ -414,9 +414,10 @@ static void mf_read(Enc* e) {
 
 static HRESULT mf_end(Enc* e) {
     Mf* m = e->own;
-    m->draining = 1;
     HRESULT hr = IMFTransform_ProcessMessage(m->t, MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
-    return FAILED(hr) ? hr : IMFTransform_ProcessMessage(m->t, MFT_MESSAGE_COMMAND_DRAIN, 0);
+    if (SUCCEEDED(hr)) hr = IMFTransform_ProcessMessage(m->t, MFT_MESSAGE_COMMAND_DRAIN, 0);
+    if (SUCCEEDED(hr)) m->draining = 1;
+    return hr;
 }
 
 /* A transform that's let go while it's at work isn't safe: NVIDIA's has work in a system queue that
@@ -427,7 +428,8 @@ static HRESULT mf_end(Enc* e) {
 static void settle(Enc* e, Mf* m) {
     ULONGLONG until = GetTickCount64() + 2000;
     HRESULT hr = wm11_device_status(e->dev);
-    if (SUCCEEDED(hr) && m->begun && !m->drained && !e->ended) hr = mf_end(e);
+    /* A frame may wait for the end of the stream before it, and then that end is still to come. */
+    if (SUCCEEDED(hr) && m->begun && !m->drained && !m->draining) hr = mf_end(e);
     while (m->begun && !m->drained && SUCCEEDED(hr) && SUCCEEDED(wm11_device_status(e->dev)) && GetTickCount64() < until) {
         EncOut out;
         hr = mf_next(e, 0, &out);

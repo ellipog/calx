@@ -311,11 +311,13 @@ impl HardwareEncoder {
         return unsafe { s.e.addr() }
     }
 
-    // `check` for a call on an open session, which is of no use after it failed.
+    // `check` for a call on an open session, which is of no use after it failed. A driver can say that
+    // it hasn't got something in the middle of a stream too.
     fn did(mut self, hr: i32, doing: str) ! EncodeError {
         if let err(e) = self.check(hr, doing, String("")) {
-            if let Failed(_, _) = e {
-                self.has_failed = true
+            match e {
+                Busy | BadFrame(_) => {}
+                _ => self.has_failed = true,
             }
             fail e
         }

@@ -109,7 +109,7 @@ fn with_encoders(names: List<String>) -> (List<String>, String) {
 
 fn main() {
     let files: List<(str, i64)> = [
-        ("encoding.calx", 5), ("nvidia/tests.calx", 9), ("amd/tests.calx", 7), ("mediafoundation/tests.calx", 5),
+        ("encoding.calx", 5), ("nvidia/tests.calx", 9), ("amd/tests.calx", 8), ("mediafoundation/tests.calx", 5),
     ]
     for (file, count) in files {
         for release in [false, true] {
@@ -120,8 +120,8 @@ fn main() {
     // out: 5 passed, 0 failed
     // out: 9 passed, 0 failed
     // out: 9 passed, 0 failed
-    // out: 7 passed, 0 failed
-    // out: 7 passed, 0 failed
+    // out: 8 passed, 0 failed
+    // out: 8 passed, 0 failed
     // out: 5 passed, 0 failed
     // out: 5 passed, 0 failed
     if os() == "windows" {
