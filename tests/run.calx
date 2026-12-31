@@ -4,6 +4,7 @@
 //     calx run tests/run.calx -- --modes debug,release
 //     calx run tests/run.calx -- tests/integers docs/std     # the tests under folders, or single files
 //     calx run tests/run.calx -- --shard 2/3                 # a third of them, so three machines run them all
+//     calx run tests/run.calx -- --target armv7-linux   # programs for another system, run with CALX_RUNNER
 //
 // It tests the compiler that runs it, with its runtime and standard library, as CI tests a
 // release's. To test the one built in the repository, build it, with
@@ -54,12 +55,20 @@
 //   new, as every build's is. On Windows such a test runs only in CI, whose runners don't ask, and
 //   is skipped elsewhere, saying so.
 // - `// needs: PROGRAM` marks a test that runs PROGRAM, a tool Calx doesn't need, such as `rustc`
-//   for a Rust host of a static library. Where `PROGRAM --version` doesn't run, it's skipped, saying
-//   so.
+//   for a Rust host of a static library. Where neither `PROGRAM --version` nor `PROGRAM -version`,
+//   which is how ffmpeg says it, runs, it's skipped, saying so.
+// - `// hardware: NAME` marks a test that uses a device of the machine it runs on, such as `nvidia`
+//   for the encoder of one of its graphics cards. It runs only where CALX_HARDWARE, a list with commas
+//   between, has that name, so that an ordinary run leaves devices alone. Elsewhere it's skipped,
+//   saying so.
 // - `// simulator: TEXT` marks a test that runs something on the iOS simulator, which takes a Mac
 //   with Xcode. It finds the simulator in CALX_SIMULATOR, the UDID `xcrun simctl` takes, of one
 //   that this started for the run, or found running. Elsewhere, or without one, such a test is skipped,
 //   saying so; in CI on macOS, a missing simulator fails the run (CLX-408).
+// - `// opens: LIBRARY` marks a test that opens a library, as std.http's client opens libcurl on Linux.
+//   With `--target armv7-linux`, whose programs are static and can't, it's left out.
+// - `// usize: 64` marks a test that counts on `usize` and pointers being 64 bits, which is left out
+//   with `--target armv7-linux` too.
 // - `// mode: once` marks a driver test that invokes `CALX` directly with its own flags, so it runs
 //   once (in the first mode) instead of duplicating all its subprocess builds across every mode.
 //
@@ -75,6 +84,7 @@
 // A test that runs longer than two minutes (RUN_SECONDS) fails, and its program is stopped. One that
 // runs on the iOS simulator has ten (SIMULATOR_SECONDS), as it builds for iOS, installs an app and
 // launches it, which a busy CI runner can take minutes over (CLX-424).
+// With `--target` each has ten (EMULATED_SECONDS), as an emulator may run them.
 //
 // Each program's temporary folder, TMP and TEMP on Windows and TMPDIR elsewhere, is one of its own
 // in its test's folder. A test that leaves anything there fails, as a folder `fs.temp_dir()`
@@ -95,6 +105,7 @@ import std.text.utf8.{decode_lossy}
 
 const RUN_SECONDS: u64 = 120
 const SIMULATOR_SECONDS: u64 = 600
+const EMULATED_SECONDS: u64 = 600
 
 /// Runs the compiler's tests: the files under tests/ and the examples in the docs.
 @cli(name: "tests/run.calx")
@@ -104,6 +115,9 @@ struct Args {
     paths: List<String>
     /// The build modes, with commas between: debug, release.
     modes: String = "debug"
+    /// Build the programs for this target, such as armv7-linux, and run them with CALX_RUNNER. Tests
+    /// that expect errors, run the compiler themselves or build libraries are left out.
+    target: String = ""
     /// How many commands to run at once; as many as there are processors if 0.
     @short("j")
     jobs: u32 = 0
@@ -135,6 +149,26 @@ fn is_heavy_test(t: Test) -> bool {
     return t.source.contains("CALX") or t.source.contains("Command.new")
 }
 
+// Whether a test is only a program, which another system can run without the compiler.
+fn runs_elsewhere(t: Test) -> bool {
+    if not t.errors.is_empty() or not t.libs.is_empty() or not t.needs.is_empty() or not t.kind.is_empty() {
+        return false
+    }
+    // An emulator gives the program a name of its own, which its usage says.
+    if t.stderr.any(|line| line.starts_with("Usage: ")) {
+        return false
+    }
+    if t.source.contains("\n// opens: ") or t.source.contains("\n// usize: 64") {
+        return false
+    }
+    return t.simulator == none and not t.once and not is_heavy_test(t)
+}
+
+// `calx run`, with the target the programs are built for if it isn't this system.
+fn run_words(target: String) -> List<String> {
+    return if target.is_empty() { ["run"] } else { ["run", "--target", target.copy()] }
+}
+
 // Whether a single-file runnable test is pure and safe to fuse into a shared multi-module binary.
 fn can_fuse(t: Test) -> bool {
     if not t.files.is_empty() or not t.errors.is_empty() or t.panics != none or not t.stderr.is_empty() {
@@ -143,7 +177,7 @@ fn can_fuse(t: Test) -> bool {
     if not t.stdin.is_empty() or not t.args.is_empty() or not t.libs.is_empty() or not t.flags.is_empty() {
         return false
     }
-    if t.firewall != none or not t.needs.is_empty() or t.simulator != none or t.status != 0 or not t.kind.is_empty() or t.once {
+    if t.firewall != none or not t.needs.is_empty() or t.hardware != none or t.simulator != none or t.status != 0 or not t.kind.is_empty() or t.once {
         return false
     }
     let blocked = [
@@ -185,21 +219,33 @@ fn rewrite_for_fusion(source: String) -> String {
 
 // Runs `cmds` up to `at_once` in parallel, launching highest-weight commands first (LPT) so slow
 // multi-build tests start immediately at t=0 and fast tests backfill the tail.
-fn output_all_lpt(cmds: List<Command>, weights: List<u32>, at_once: usize) -> List<Output> ! Error {
+fn output_all_lpt(cmds: List<Command>, weights: List<u32>, devices: List<usize>, at_once: usize) -> List<Output> ! Error {
     let n = cmds.len()
     if n <= 1 {
         return try output_all(cmds, at_once)
     }
     var order: List<usize> = []
     for i in 0..n {
-        order.push(i)
+        if not devices.contains(i) {
+            order.push(i)
+        }
     }
     order.sort_by(|a, b| weights[b].cmp(weights[a]))
     var sorted: List<Command> = []
     for idx in order {
         sorted.push(cmds[idx].copy())
     }
-    let sorted_outs = try output_all(sorted, at_once)
+    var sorted_outs = try output_all(sorted, at_once)
+    // Media Foundation and a vendor encoder can claim the same GPU session.
+    // Keep device runs separate, including when a built program is repeated.
+    if not devices.is_empty() {
+        var serial: List<Command> = []
+        for idx in devices {
+            serial.push(cmds[idx].copy())
+            order.push(idx)
+        }
+        sorted_outs.extend(try output_all(serial, 1))
+    }
     var inv: List<usize> = [0usize; n]
     for pos in 0..n {
         inv[order[pos]] = pos
@@ -339,7 +385,7 @@ struct Patterns {
 
 fn patterns() -> Patterns {
     return Patterns {
-        expect: Regex.new("//\\s*(out|error|panic|trace|stderr|stdin|args|status|lib|plugin|kind|flags|firewall|needs|simulator|mode):(.*)$")!,
+        expect: Regex.new("//\\s*(out|error|panic|trace|stderr|stdin|args|status|lib|plugin|kind|flags|firewall|needs|hardware|simulator|mode):(.*)$")!,
         file: Regex.new("^// file: (\\S+)\\s*$")!,
         diag: Regex.new("^(.*?):(\\d+):(\\d+): error: (.*)$")!,
         panic_line: Regex.new("^panic at (.*?):(\\d+):(\\d+): (.*)$")!,
@@ -370,15 +416,17 @@ struct Test {
     flags: List<String>           // options it's built with, such as `--fuel`
     firewall: String?             // why it listens on every address
     needs: List<String>           // programs it runs that Calx doesn't need, such as `rustc`
+    hardware: String?             // the device it uses, which has to be asked for
     simulator: String?            // what it runs on the iOS simulator
     once: bool                    // driver/CLI test: run once instead of once per build mode
+    emulated: bool                // run by CALX_RUNNER, which may be much slower than this system
     files: List<(String, String)> // (name, text) for a test of several modules, the main one first
 }
 
 fn parse_test(name: own String, source: String, file_path: own String?, p: mut Patterns) -> Test {
     var t = Test {
         name: name, source: source.copy(), file_path: file_path, out: [], errors: [], panics: none, trace: [], stderr: [],
-        stdin: [], args: [], status: 0, libs: [], lib_plugin: [], kind: String(), flags: [], firewall: none, needs: [], simulator: none, once: false, files: [],
+        stdin: [], args: [], status: 0, libs: [], lib_plugin: [], kind: String(), flags: [], firewall: none, needs: [], hardware: none, simulator: none, once: false, emulated: false, files: [],
     }
     let lines = source.lines()
     var starts: List<(usize, String)> = []
@@ -437,6 +485,8 @@ fn parse_test(name: own String, source: String, file_path: own String?, p: mut P
                 t.firewall = some(text.trim())
             } else if kind == "needs" {
                 t.needs.push(text.trim())
+            } else if kind == "hardware" {
+                t.hardware = some(text.trim())
             } else if kind == "trace" {
                 t.trace.push(text.trim())
             } else if kind == "error" {
@@ -457,6 +507,13 @@ fn lacks(t: Test, missing: List<String>) -> String? {
         }
     }
     return none
+}
+
+fn says_version(program: String, option: str) -> bool {
+    return match Command.new(program.copy()).arg(String(option)).output() {
+        ok(o) => o.status.success(),
+        err(_) => false,
+    }
 }
 
 // Paths with `/` only, which every system's calls take.
@@ -523,6 +580,14 @@ struct Folder {
     temp: bool    // whether it holds a `tmp` folder for its program's temporary files
 }
 
+// A multi-file test finds its other files beside the first one through std.env.script().
+fn add_files(folder: mut Folder, t: Test) -> String {
+    for f in t.files {
+        folder.files.push(("{folder.dir}/{f.0}", f.1.copy()))
+    }
+    return "{folder.dir}/{t.files[0].0}"
+}
+
 // A test file or a docs page, and its text.
 struct Found {
     path: String
@@ -568,6 +633,7 @@ struct Job {
     stdin_text: String   // stdin for --repeat > 1 runs
     main_cmd: usize
     run_cmds: List<usize> // extra runs when --repeat > 1
+    repeat_sources: List<String> = [] // the extra runs' private copies of a multi-file test
     json_cmd: usize
     batch_check_id: usize? // set when checked via in-process `calx check --batch`
     fused_batch: usize?    // set when run inside a fused multi-module test binary
@@ -609,6 +675,12 @@ fn main() {
     // No firewall prompts at a Windows desktop: those tests run there only in CI.
     let asks = windows and env.variable("CI") == none
     var tests = all
+    if not a.target.is_empty() {
+        tests.retain(|t| runs_elsewhere(t))
+        for t in mut tests {
+            t.emulated = true
+        }
+    }
     if a.no_simulator {
         tests.retain(|t| t.simulator == none)
     } else if a.simulator_only {
@@ -638,17 +710,27 @@ fn main() {
         }
     }
     tests.retain(|t| t.firewall == none or not asks)
+    // Devices are used only by a run that names them.
+    var devices = List<String>()
+    for name in (env.variable("CALX_HARDWARE") ?? String()).split(",") {
+        devices.push(name.trim())
+    }
+    for t in tests {
+        if let device = t.hardware {
+            if not devices.contains(device) {
+                println("skipped {t.name}: it uses `{device}` hardware, which CALX_HARDWARE doesn't name")
+                skipped += 1
+            }
+        }
+    }
+    tests.retain(|t| t.hardware == none or devices.any(|d| t.hardware == some(d.copy())))
     // Tools a test runs that Calx doesn't need, such as a Rust host's `rustc`, each looked for once.
     var missing: List<String> = []
     var found: List<String> = []
     for t in tests {
         for program in t.needs {
             if not found.contains(program) and not missing.contains(program) {
-                let runs = match Command.new(program.copy()).arg("--version").output() {
-                    ok(o) => o.status.success(),
-                    err(_) => false,
-                }
-                if runs {
+                if says_version(program, "--version") or says_version(program, "-version") {
                     found.push(program.copy())
                 } else {
                     missing.push(program.copy())
@@ -708,6 +790,7 @@ fn main() {
     var lib_cmds: List<Command> = []
     var cmds: List<Command> = []
     var cmd_weights: List<u32> = []
+    var device_cmds: List<usize> = []
     // The runs on the iOS simulator, one at a time once the rest are done: a build cache lets them
     // all start at once, and with the simulator that busy, http_ios's connections sat idle past
     // their limit and closed.
@@ -734,10 +817,7 @@ fn main() {
             var folder = Folder { dir: dir.copy(), files: [], temp: t.errors.is_empty() and not fuseable }
             var source = String()
             if not t.files.is_empty() {
-                for f in t.files {
-                    folder.files.push(("{dir}/{f.0}", f.1.copy()))
-                }
-                source = "{dir}/{t.files[0].0}"
+                source = add_files(mut folder, t)
             } else if let fp = t.file_path {
                 source = fp.copy()
             } else {
@@ -816,6 +896,15 @@ fn main() {
                 }
                 if repeat > 1 and t.simulator == none {
                     // Build once in round one, then run the built program `repeat` times in round two.
+                    // Tests can write beside their source. Reusing those files would race a
+                    // concurrent run and leave changes for a later one even with a single worker.
+                    if not t.files.is_empty() {
+                        for r in 1..repeat {
+                            var extra = Folder { dir: "{tmp}/repeat-{jobs.len()}-{r}", files: [], temp: false }
+                            job.repeat_sources.push(add_files(mut extra, t))
+                            folders.push(extra)
+                        }
+                    }
                     let prog = "{dir}/prog{if windows { ".exe" } else { "" }}"
                     var bwords: List<String> = ["build"]
                     if job.release {
@@ -832,7 +921,7 @@ fn main() {
                     job.stdin_text = input
                     lib_cmds.push(calx_cmd(calx.copy(), root.copy(), bwords))
                 } else {
-                    var words: List<String> = ["run"]
+                    var words = run_words(a.target)
                     if job.release {
                         words.push("--release")
                     }
@@ -850,6 +939,9 @@ fn main() {
                     var run = calx_cmd(calx.copy(), root.copy(), words).env("CALX", calx.copy()).input_text(input).timeout(limit(t) * 1000)
                     if limit_child_jobs and not t.name.ends_with("lto_jobs.calx") {
                         run = run.env("CALX_JOBS", if heavy { "2" } else { "1" })
+                    }
+                    if t.hardware != none and t.simulator == none {
+                        device_cmds.push(cmds.len())
                     }
                     if t.simulator != none {
                         job.sim = true
@@ -886,7 +978,7 @@ fn main() {
                     folder.files.push((jobs[jidx].source.copy(), tests[tidx].source.copy()))
                 }
                 folders.push(folder)
-                var words: List<String> = ["run"]
+                var words = run_words(a.target)
                 if is_rel {
                     words.push("--release")
                 }
@@ -940,12 +1032,12 @@ fn main() {
             let dpath = "{bdir}/driver.calx"
             bfolder.files.push((dpath.copy(), driver))
             folders.push(bfolder)
-            var words: List<String> = ["run"]
+            var words = run_words(a.target)
             if is_rel {
                 words.push("--release")
             }
             words.push(dpath)
-            var run = calx_cmd(calx.copy(), root.copy(), words).env("CALX", calx.copy()).timeout(RUN_SECONDS * 1000)
+            var run = calx_cmd(calx.copy(), root.copy(), words).env("CALX", calx.copy()).timeout((if a.target.is_empty() { RUN_SECONDS } else { EMULATED_SECONDS }) * 1000)
             if limit_child_jobs {
                 run = run.env("CALX_JOBS", "2")
             }
@@ -1073,8 +1165,14 @@ fn main() {
                 let ms = limit(tests[job.test]) * 1000
                 for r in 0..repeat {
                     let rtmp = if r == 0 { "{job.dir}/tmp" } else { "{job.dir}/tmp-{r}" }
-                    let run = Command.new(job.prog.copy()).args(pargs.copy()).dir(root.copy()).env("CALX", calx.copy()).input_text(job.stdin_text.copy()).timeout(ms)
+                    // The executable is launched directly, so supply the path calx run normally sets.
+                    let script = if r == 0 or job.repeat_sources.is_empty() { job.source.copy() } else { job.repeat_sources[r - 1].copy() }
+                    let cmd = Command.new(job.prog.copy()).args(pargs.copy()).dir(root.copy()).env("CALX", calx.copy())
+                    let run = cmd.env("CALX_SCRIPT", if windows { script.replace("/", "\\") } else { script }).input_text(job.stdin_text.copy()).timeout(ms)
                     let ix = cmds.len()
+                    if tests[job.test].hardware != none {
+                        device_cmds.push(ix)
+                    }
                     if windows {
                         let temp = rtmp.replace("/", "\\")
                         cmds.push(run.env("TMP", temp.copy()).env("TEMP", temp))
@@ -1095,7 +1193,7 @@ fn main() {
 
     // Round two: every program, fused batch and fallback check in LPT order, then the simulator's
     // runs one at a time.
-    let outs = output_all_lpt(cmds, cmd_weights, at_once)!
+    let outs = output_all_lpt(cmds, cmd_weights, device_cmds, at_once)!
     let sim_outs = if sim_cmds.is_empty() { List<Output>() } else { output_all(sim_cmds, 1)! }
 
     // Inspect fused batches; any batch that failed to build/run or had a test mismatch falls back
@@ -1156,7 +1254,7 @@ fn main() {
             fs.write_text(jobs[jidx].source.copy(), tests[tidx].source.copy())!
         }
         folders.push(Folder { dir: fdir.copy(), files: [], temp: true })
-        var words: List<String> = ["run"]
+        var words = run_words(a.target)
         if jobs[jidx].release {
             words.push("--release")
         }
@@ -1315,6 +1413,10 @@ fn main() {
         // machine, passes then, and is named as flaky; one that fails again fails the run.
         println("running again, alone: {failed_tests.join(", ")}")
         var words: List<String> = ["run", "--release", "tests/run.calx", "--", "--modes", modes.join(","), "--jobs", "1"]
+        if not a.target.is_empty() {
+            words.push("--target")
+            words.push(a.target.copy())
+        }
         words.extend(failed_tests.copy())
         let again = calx_cmd(calx.copy(), root.copy(), words).status()!
         if not again.success() {
@@ -1332,7 +1434,7 @@ fn main() {
 
 // How many seconds a test's program may run before it's stopped.
 fn limit(t: Test) -> u64 {
-    return if t.simulator != none { SIMULATOR_SECONDS } else { RUN_SECONDS }
+    return if t.simulator != none { SIMULATOR_SECONDS } else if t.emulated { EMULATED_SECONDS } else { RUN_SECONDS }
 }
 
 // An iOS simulator the tests that need one run on (CLX-408): its UDID, for `xcrun simctl`, and

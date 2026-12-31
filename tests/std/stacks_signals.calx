@@ -193,3 +193,4 @@ fn main() {
         r.join()    // out: read 1: 42
     }
 }
+// opens: the C library

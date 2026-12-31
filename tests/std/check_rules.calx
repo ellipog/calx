@@ -1,0 +1,78 @@
+// What a generator's rules say stays so while an input is made smaller, for every input that's tried: a
+// range that ends no sooner than it starts, a list in order without repeats, and an index within its list.
+// `find` and `check_any` take a type whose rules are in its own `Arbitrary`.
+import std.check.{Arbitrary, Source, any, check_any, find}
+import std.memory.{Global}
+
+struct Range {
+    from: i64,
+    to: i64,
+}
+
+impl Arbitrary for Range {
+    fn arbitrary(s: mut Source) -> Range {
+        let from = s.int(-1000, 1000)
+        return Range { from: from, to: s.int(from, 1000) }
+    }
+    fn written(self) -> String {
+        return "Range \{ from: {self.from}, to: {self.to} \}"
+    }
+}
+
+// How many inputs there have been, and how many of them broke a rule.
+struct Count {
+    seen: i32,
+    broken: i32,
+}
+
+fn look(fits: bool) {
+    unsafe {
+        let c = Global<Count>.take() ?? Count { seen: 0, broken: 0 }
+        Global<Count>.put(Count { seen: c.seen + 1, broken: c.broken + if fits { 0 } else { 1 } })
+    }
+}
+
+// The smallest range found, and whether more than 100 were made and none broke the rule.
+fn least<F: Fn(Range) -> bool>(holds: F) -> String {
+    unsafe {
+        Global<Count>.put(Count { seen: 0, broken: 0 })
+    }
+    let r = find(any<Range>, |r| {
+        look(r.from <= r.to and r.from >= -1000 and r.to <= 1000)
+        assert(holds(r))
+    })!
+    let c = unsafe { Global<Count>.take()! }
+    return "{r.written()} {c.seen > 20} {c.broken}"
+}
+
+// Numbers that grow, each made from the one before, and where one of them is.
+fn growing(s: mut Source) -> (List<i64>, usize) {
+    var out: List<i64> = [s.int(0, 50)]
+    while out.len() < 12 and s.bool() {
+        let last = out[out.len() - 1]
+        out.push(last + s.int(1, 50))
+    }
+    let at = s.index(0, out.len() - 1)
+    return (out, at)
+}
+
+fn main() {
+    println(least(|r| r.to - r.from < 10))    // out: Range { from: 0, to: 10 } true 0
+    println(least(|r| r.from < 500))    // out: Range { from: 500, to: 500 } true 0
+    println(least(|r| r.to > -500))    // out: Range { from: -500, to: -500 } true 0
+    println(least(|r| r.to - r.from < 1700 or r.from % 2 == 0))    // out: Range { from: -701, to: 999 } true 0
+
+    let last = find(growing, |p| {
+        let (xs, at) = p
+        look(at < xs.len())
+        for i in 1..xs.len() {
+            look(xs[i] > xs[i - 1])
+        }
+        assert(at < 2)
+    })!
+    let c = unsafe { Global<Count>.take()! }
+    println("{last} {c.seen > 100} {c.broken}")    // out: ([0, 1, 2], 2) true 0
+
+    check_any(|r: Range| assert(r.from <= r.to))
+    println("held")    // out: held
+}

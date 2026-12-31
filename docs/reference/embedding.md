@@ -16,7 +16,7 @@ calx build --plugin myplugin.calx                # myplugin.dll/.so/.dylib and m
 calx build --plugin --allow-unsafe myplugin.calx # permits unsafe/extern and stamps trusted_required = true
 ```
 
-A static library is a main file and the modules it imports, as a program is, without a `main`. It exports at least one function with `@export_c`, or has one that runs [as it's loaded](#starting-as-the-library-loads). Unlike a [library](libraries.md) a Calx program opens, it shares nothing with another Calx program: each has a runtime of its own, and a process should link one.
+A static library is a main file and the modules it imports, as a program is, without a `main`. It exports at least one function with `@export_c`, or has one that runs [as it's loaded](#starting-as-the-library-loads). The functions can be in any of its modules, and importing one for those alone is enough: `import audio`, and nothing of `audio` named. Unlike a [library](libraries.md) a Calx program opens, it shares nothing with another Calx program: each has a runtime of its own, and a process should link one.
 
 ## The C it exports
 
@@ -114,6 +114,7 @@ typedef struct calx_panic {
     const char* location; /* "core.calx:42:13", or the part of the runtime, such as "std.thread" */
     const char* trace;
     const char* function;
+    const char* context;  /* std.panic's push_context, "while: entity 7 12\n" */
 } calx_panic;
 
 /* Has `hook` called with `ctx` for each panic in the library from now on, ... */
@@ -138,16 +139,119 @@ void core_stop(uint8_t* core);
 
 Each function's `///` comment is copied into it. Calx's types are C's: `i32` is `int32_t`, `usize` is `size_t`, `bool` is `bool`, `*T` is `T*`, `*const T` is `const T*`, and an `extern "C" fn` is a function pointer.
 
+Text crosses as a pointer and a length. `String.from_utf8` gives `none` for bytes that aren't UTF-8, so the function can say so to C, as `text_at` above does. A host whose text is UTF-16 has [`std.text.utf16`](../std/text-utf16.md).
+
+### Structs
+
+A pointer to an [`@repr(c)` struct](unsafe.md#structs-c-reads) in an exported function puts the struct in the header, with those it holds or points at:
+
+```calx
+// kind: staticlib
+/// How the core is set up.
+@repr(c, "core_config")
+struct Config {
+    /// The size of this struct where the host was compiled.
+    size: u32
+    /// Threads to start, or 0 for as many as there are processors.
+    threads: u32
+}
+
+/// Starts the core. Gives 0, or -1 if `config` isn't one this library knows.
+@export_c
+fn core_configure(config: *const Config) -> i32 {
+    let c = unsafe { config.read() }
+    return if c.size == 8 and c.threads <= 64 { 0 } else { -1 }
+}
+```
+
+```c
+typedef struct core_config core_config;
+
+/// How the core is set up.
+struct core_config {
+    /// The size of this struct where the host was compiled.
+    uint32_t size;
+    /// Threads to start, or 0 for as many as there are processors.
+    uint32_t threads;
+};
+CALX_CORE_H_LAYOUT(sizeof(core_config) == 8, "core_config has another size here");
+CALX_CORE_H_ALIGN(core_config, 4, "core_config has another alignment here");
+CALX_CORE_H_LAYOUT(offsetof(core_config, size) == 0, "core_config.size is elsewhere here");
+CALX_CORE_H_LAYOUT(offsetof(core_config, threads) == 4, "core_config.threads is elsewhere here");
+```
+
+A [union](unsafe.md#unions) is a `union` there. The last lines check the size, alignment and field offsets at compile time. A `#pragma pack` around the header can change the alignment even when the size and offsets stay the same. A field or a parameter named with a word of C's or C++'s, such as `class`, or with the name of a type or a constant in the header, has a `_` after it. A function named with a word of C++'s is there for C only. A program that opens the library while it runs may have been compiled with an older or a newer header, which no compiler can see: a first field with the struct's size, as here, is how the library can tell.
+
+### Enums
+
+`@repr(c)` on an enum with a [representation](enums.md#representations) puts its numbers in the header: a type as wide as the enum is, which C's own `enum` doesn't promise, and a constant for each variant, named for the enum and the variant:
+
+```calx
+// kind: staticlib
+/// What the core does between two requests.
+@repr(c, "core_mode")
+enum Mode: u32 {
+    Off
+    LowPower
+    /// Only for tests.
+    Manual = 100
+}
+
+/// Sets what the core does. Gives 0, or -1 for a number that isn't a `core_mode`.
+@export_c
+fn core_set_mode(mode: u32) -> i32 {
+    let m = Mode.try_from(mode) else {
+        return -1
+    }
+    return if m == Mode.Manual { 1 } else { 0 }
+}
+```
+
+```c
+/// What the core does between two requests.
+typedef uint32_t core_mode;
+#define CORE_MODE_OFF 0u
+#define CORE_MODE_LOW_POWER 1u
+/// Only for tests.
+#define CORE_MODE_MANUAL 100u
+```
+
+- **The function takes the number**, not the enum, since C can pass one that no variant has. `try_from` gives `none` for that, so the library can refuse it.
+- **The names** are in capitals, with a `_` where a word starts: `USB3Host` is `USB3_HOST`. The name in `@repr(c, "core_mode")` starts each of them, so two libraries whose enums have the same name in Calx needn't have it in C. Without one, the enum's own name does, and another library's enum of that name clashes with it. Two constants, types or functions of one name in a header are an error.
+- **Any module's** `@repr(c)` enums are in the header, whether a function mentions them or not. An enum without it isn't, and neither is one of a library without an `@export_c` function.
+- **A new variant** at the end changes none of the others' numbers. An older host that's given it back has no name for it, so it needs a `default`.
+
+### Several libraries in one file
+
+A C file can include the headers of several Calx libraries, in any order, if one version of Calx made them. `calx_panic`, and the types a plugin's host uses, come from the first. If the versions' types differ, the second header is an error that says so, since each library fills in its own.
+
+Each library also has a `calx_init`, `calx_shutdown`, `calx_on_panic` and `calx_panicked` of its own, for a runtime of its own, and a program can't be linked with two functions of one name. So a program that uses two libraries builds them with `--cdylib` and opens at least one of them as it runs, with `dlopen` or `LoadLibrary`, and finds its functions with `dlsym` or `GetProcAddress`. The test suite's [`tests/library/headers_together.calx`](../../tests/library/headers_together.calx) does so with two.
+
 ## Starting and stopping
 
 The host calls `calx_init` before anything else in the library, and `calx_shutdown` last, unless the library [starts itself as it's loaded](#starting-as-the-library-loads):
 
 - `calx_init` does what a program's start does for the whole process, without its command line, which is the host's: std.env's `args` is empty. Calling it again while the runtime runs does nothing, and calling it after `calx_shutdown` starts the library again.
-- `calx_shutdown` writes out what the library printed and puts the terminal back as it was. The library's threads must have stopped first, as a stop function of its own would see to. What its [`Global`s](#state-between-calls) hold is dropped. A debug build then checks that everything Calx allocated was freed, says what wasn't, and gives 102; otherwise it gives 0. After a [panic](#panics) it gives 101.
+- `calx_shutdown` writes out what the library printed and puts the terminal back as it was. The library's threads must have stopped first, as a stop function of its own would see to. What its [`Global`s](#state-between-calls) hold is dropped. The threads its `parallel for` loops ran on have ended when it returns, after any loop another thread was still running. A debug build then checks that everything Calx allocated was freed, says what wasn't, and gives 102; otherwise it gives 0. After a [panic](#panics) it gives 101.
 - A call into the library before `calx_init`, or after `calx_shutdown`, is refused: the runtime says which function was called and ends the process with status 101.
 - A panic in the library doesn't end the process: the call returns, and the host hears why ([panics](#panics)).
 
-Any of the host's threads can call in, and the library's threads can call the host back, at the same time ([callbacks on C's threads](unsafe.md#callbacks-on-cs-threads)).
+Any of the host's threads can call in, and the library's threads can call the host back, at the same time ([callbacks on C's threads](unsafe.md#callbacks-on-cs-threads)). When several of them run a [`parallel for`](parallel.md) at once, the first one's has the library's threads, and the others run theirs on their own thread, with the same result.
+
+### Unloading
+
+A host that opened a shared library with `LoadLibrary` or `dlopen` can close it once `calx_shutdown` has returned, and open it again. Loading it starts no thread, and neither does `calx_init`: the threads for `parallel for` start with the first loop that needs them, and start again after a `calx_shutdown` and a `calx_init`.
+
+- **Calls end first.** The host waits for its own threads to come back from the library before it closes it. `calx_shutdown` waits for the loop that's running on the library's threads, but not for a loop on a host's own thread. A loop such a call starts after `calx_shutdown` runs on the call's own thread.
+- **One at a time.** `calx_init` and `calx_shutdown` aren't called while another thread is in `calx_shutdown`.
+- **Threads `Thread.spawn` started** are told by `calx_shutdown`: `stopping()` is true, a queue's `wait` gives `none`, and a wait of [std.sync](../std/sync.md)'s ends as if its time were up. It doesn't wait for them. On Windows each thread the library started keeps the DLL loaded until it ends, so closing the library while one is on its way out is safe, and the DLL goes with the last of them. On Linux and macOS nothing does that, so the library's own stop function has to `join` them before the host closes it.
+- **Signals and the terminal.** What a library handles with [`std.signal`](../std/signal.md), or looks after with [`std.term`](../std/term.md), is the process's. `calx_shutdown` gives the host back what it had for each signal, unless the host has set its own since, and a signal that comes after is the host's. A thread of the library's that waits for one is told, and `wait` gives `none`. On Windows the DLL goes once the system lets its handler go, which it doesn't while another handler runs, such as one of the host's that waits for the host to finish.
+- **Several libraries that handle one signal** are shut down in the opposite order they first handled it, as each gives back what it found. In another order, the last one gives back the handler of one that has stopped, which ignores the signal, and once that library is closed the signal crashes the host. If it's closed already as the last one stops, the signal gets the system's own handling.
+- **A signal the host had blocked** on the thread that called the library's `handle` is no longer blocked there, also after `calx_shutdown`. A host that blocks signals, to read them with `sigwait` or a `signalfd`, blocks them again.
+- **A library that used [`std.http`](../std/http.md)** stays loaded on Linux and macOS after the host closes it, since the thread that runs its requests goes on. Opening it again gives the same one, which the host starts with `calx_init`, also if it [started itself](#starting-as-the-library-loads) the first time.
+- **A process the host forks** has none of the library's threads. Loops and `calx_shutdown` work there, with new threads for the loops, if none of the host's threads was in the library at the fork: one that was can have held a lock that nobody gives back in the new process. `std.http` doesn't work there if the library used it before the fork, and a debug build doesn't check there that everything was freed.
+- **A library that's never shut down** stays loaded on Windows after a loop, or once it handles signals, since its threads and its handler are still there. On Linux and macOS closing it then takes the code from under them, which crashes the host.
+- **Not from `DllMain`.** `calx_shutdown` waits for threads to end, which they can't do while Windows holds its loader lock. Called there as the library is unloaded, it gives up waiting after 2 seconds; as the process ends, Windows has already ended every other thread, and it doesn't wait. Called from inside a loop of the library's own, by a function a chunk calls, it doesn't end the loop's threads; calling it again afterwards does.
 
 ## Starting as the library loads
 
@@ -249,7 +353,7 @@ fn core_number(index: usize) -> i64 {
 - **The call returns.** A panic inside an `@export_c` function returns from it to C, with what its `on_panic:` gives, or its result type's zero, `0`, `false` or `NULL`, without one ([calling Calx from C](unsafe.md#calling-calx-from-c)). A function whose every result means something, such as a count, can say whether it worked through a pointer it's given, or the host can ask `calx_panicked()` after the call.
 - **The host hears why.** `calx_on_panic(hook, ctx)` has the host's function called for each panic, on the thread that panicked, before the call returns: with `ctx`, and a `calx_panic` with the message, such as `index 5 is out of bounds for length 3`, where it happened, as `core.calx:6:12`, the Calx calls that led there, innermost first, a line each, and the `@export_c` function it was in, or `NULL` for a panic on a thread of the library's own, and its `context`: the frames [`std.panic`](../std/panic.md)'s `push_context` gave the thread, a `while:` line each, innermost first, or `""`. The `calx_panic` is only valid during the call, so the hook copies what it keeps. Without a hook, a panic is written to standard error, as a program's is. The hook is the host's from `calx_on_panic` on, before `calx_init` or after it, until it's set again, and `calx_on_panic(NULL, NULL)` takes it away.
 - **The library stops.** A panic leaves things half done: what the calls that panicked owned is never freed, since Calx doesn't unwind, and a value they were changing may be partly changed. So from the first panic on, every call into the library returns at once, with its `on_panic` value, without running any Calx, and `calx_panicked()` gives that first panic, until the library starts again. `calx_shutdown()` then gives 101, and `calx_init()` starts it again, from nothing: the boxes C still holds from before, such as a core `core_start` gave, are the old library's, and aren't passed to the new one, and what its [`Global`s](#state-between-calls) held is dropped. The memory the panic left is never freed, and a debug build no longer checks for leaks.
-- **The library's threads are told.** A panic on a thread the library started with `Thread.spawn` ends that thread there, and `join` on it returns. The library's other threads keep running, since nothing can stop a thread safely from outside, but a queue's `wait` gives `none` to each of them from then on, as a `Global`'s `take` does, so a thread that takes its work from a queue ends its loop, and std.thread's [`stopping()`](../std/thread.md) turns true, for a thread that loops on something else, such as a `Net`'s `poll`, to ask between turns. `calx_shutdown` tells them too. A thread that doesn't ask runs on, and can still call the host back. Calls that were already running on other threads when the panic happened finish as they would have.
+- **The library's threads are told.** A panic on a thread the library started with `Thread.spawn` ends that thread there, and `join` on it returns. The library's other threads keep running, since nothing can stop a thread safely from outside, but a queue's `wait` gives `none` to each of them from then on, as a `Global`'s `take` does, and a wait of [std.sync](../std/sync.md)'s ends as if its time were up, so a thread that takes its work from a queue ends its loop, and std.thread's [`stopping()`](../std/thread.md) turns true, for a thread that loops on something else, such as a `Net`'s `poll`, to ask between turns. `calx_shutdown` tells them too. A thread that doesn't ask runs on, and can still call the host back. Calls that were already running on other threads when the panic happened finish as they would have.
 - **`parallel for`.** A panic in an iteration of a `parallel for` comes back from the call that ran the loop, once the iterations before it have run, as in a program, and the threads that help with loops wait for the next one.
 - **A stack that overflows** isn't a panic in a static library. `calx_init` leaves the handlers for such faults to the host, since the host's own, such as Rust's, are for the whole process, so the process ends as the system or the host ends it, as for C code that recursed too deep.
 - **`isolate`.** A panic that [`std.panic`](../std/panic.md)'s `isolate` catches inside the library comes back to it, as in a program: the library doesn't stop, and the host's hook doesn't hear of it.
@@ -286,7 +390,7 @@ The library holds the runtime's code, not the system's, so the host links the sy
 
 | Platform | The host links |
 | --- | --- |
-| Windows | Nothing more: the library names the system libraries it needs, such as `ws2_32.lib`, for the linker. It's built for the MSVC ABI with the DLL C runtime, `/MD`, which is what Rust's `x86_64-pc-windows-msvc` and Visual Studio's defaults use |
+| Windows | Nothing more, unless a [package](../guide/packages.md#c-and-c-in-a-package) names libraries, which the host then links too: the library names those that Calx itself needs, such as `ws2_32.lib`, for the linker. It's built for the MSVC ABI with the DLL C runtime, `/MD`, which is what Rust's `x86_64-pc-windows-msvc` and Visual Studio's defaults use |
 | Linux | `-lm -lpthread -ldl` |
 | macOS | Nothing more |
 | iOS | Nothing more: build it as an [XCFramework](#ios-and-swift) for Xcode |
@@ -412,7 +516,7 @@ What's different on iOS:
 
 `calx build --target aarch64-ios-sim` builds a program too, which `xcrun simctl spawn booted ./program` runs on a simulator that's started, for trying code there without an app. A program for an iPhone needs an app around it, and its signing, to run, so for an iPhone a static library is what's built.
 
-## Shared libraries (`--cdylib`)
+## Shared libraries (`cdylib`)
 
 `calx build --cdylib` builds a C-ABI shared library (`.so` on Linux, `.dll` and `.lib` import library on Windows, `.dylib` on macOS) with its own embedded runtime and a generated C header beside it (CLX-390). A host opens it at run time with `dlopen`, `LoadLibrary` or [`std.c.CLibrary`](../std/c.md), or links against it (`-lcore` on Linux and macOS, `core.lib` on Windows).
 
@@ -437,7 +541,7 @@ fn math_pick(index: usize) -> i64 {
 - An [`@on_load`](#starting-as-the-library-loads) function runs inside `dlopen` or `LoadLibrary`, or before the host's `main` for a host linked against the library, and what the library printed and didn't flush is written as it's unloaded.
 - Unlike `--lib`, a `--cdylib` carries its own runtime and links its own `@link` and `[c]` dependencies, so a host does not need to match the compiler build version that built it.
 
-## Standalone plugins (`--plugin`)
+## Standalone plugins (`plugin`)
 
 `calx build --plugin` builds on `--cdylib` to emit a standalone C-ABI plugin shared library independent of the host's Calx compiler build version (CLX-620).
 
@@ -458,6 +562,7 @@ fn plugin_score(bonus: i32) -> i32 {
 
 - **`--safe-only` is on by default.** A `--plugin` build forbids `unsafe` blocks, `unsafe fn`, `unsafe impl`, `extern` declarations, raw pointer types (`*T`, `*const T`), and `extern "C" fn` / `unsafe fn` types outside `std` and explicitly blessed SDK ABI glue modules.
 - **Blessing SDK ABI glue modules.** Pass `--allow-unsafe-module MOD` (repeatable; matches `MOD` and `MOD.*`) or list modules in the main package's `calx.toml` under `[package]` as `allow_unsafe_modules = ["sdk.abi"]`. Code in `std` and blessed modules can use `unsafe` and `extern` without setting `trusted_required`.
+- **Source nobody has looked at.** `--safe-only` is about what the plugin's own code does, not what building it does, which can run its attributes and read files it embeds. Build uploaded source with [`--sealed`](unsafe.md#sealed-builds-sealed).
 - **Always built with `--fuel`.** A plugin counts a tick at each turn of a loop and each function it enters, and checks its stack, as a program built with [`--fuel`](command.md#options) does. Bound to a host ([below](#binding-a-plugin-to-its-host)), its calls count against the host's budget. Unbound, it has no budget, so the ticks only cost time.
 - **Trusted plugins (`--allow-unsafe`).** Passing `--allow-unsafe` with `--plugin` lifts the `--safe-only` restriction so the plugin's own code can use `unsafe` and `extern`. If any non-`std`, non-blessed module uses `unsafe`, `extern`, or raw pointer types, the compiler stamps `trusted_required = true` into the binary's descriptor.
 - **Inspecting before initialization (`calx_plugin_info`).** Every `--plugin` binary exports `const calx_plugin_descriptor* calx_plugin_info(void)`. Hosts call it after `dlopen` / `LoadLibrary` / `CLibrary.open` and **before** `calx_init()` to verify `abi_version`, inspect `trusted_required` (refusing untrusted plugins that require trust), read `calx_version`, `name` and `version`, see that it counts ticks (`fuel`), and look up exported `@export_c` symbols. A tool that mustn't load the library reads the first four from its file instead ([below](#reading-the-descriptor-without-loading-the-plugin)). `bind`, after `symbols`, is there when `struct_size` covers it, in plugins a calx with CLX-623 built:
@@ -555,6 +660,7 @@ typedef struct calx_host {
                               uint32_t segment_count);
     const uint32_t* (*interrupt)(void);
     uint64_t* (*interrupt_position)(void);
+    uint64_t* (*interrupt_timing)(void);
 } calx_host;
 ```
 

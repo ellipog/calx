@@ -1,0 +1,44 @@
+// An argument that's looked at where it is can't be moved away by a later part of the same expression:
+// what's looked at would be gone by the time the call reads it.
+struct Pair {
+    left: String
+    right: String
+}
+
+fn eat(names: own List<String>) -> usize {
+    return names.len()
+}
+
+fn eat1(name: own String) -> usize {
+    return name.len()
+}
+
+fn both(name: String, n: usize) -> usize {
+    return name.len() + n
+}
+
+fn kept(name: String, own_one: own String) -> bool {
+    return name == own_one
+}
+
+fn main() {
+    let names: List<String> = ["one", "two"]
+    println("{both(names[1], eat(names))}")  // error: can't move `names` after `names[...]` in the same expression, which looks at it until it's done; use a copy with `names[...].copy()`
+    let name = String("one")
+    println("{both(name, eat1(name))}")  // error: can't move `name` after `name` in the same expression, which looks at it until it's done; use a copy with `name.copy()`
+    let again = String("one")
+    println("{kept(again, again)}")  // error: can't move `again` after `again` in the same expression, which looks at it until it's done; use a copy with `again.copy()`
+    let third: List<String> = ["one", "two"]
+    println(third[0][eat(third)..].copy())  // error: can't move `third` after `third[...]` in the same expression, which looks at it until it's done; use a copy with `third[...].copy()`
+    let p = Pair { left: "left", right: "right" }
+    println("{both(p.left, eat1(p.left))}")  // error: can't move `p.left` after `p.left` in the same expression, which looks at it until it's done; use a copy with `p.left.copy()`
+    // Another part of the same value can go, and so can a copy.
+    let q = Pair { left: "left", right: "right" }
+    println("{both(q.left, eat1(q.right))}")
+    let last = String("one")
+    println("{both(last, eat1(last.copy()))}")
+    // What's read as it's worked out isn't waiting any more.
+    let few: List<i32> = [1, 2]
+    let n = few[0] + few.sum()
+    println("{n}")
+}

@@ -1,0 +1,262 @@
+/// Holds what a window answered against what was put into it: whether what a save gave can be played,
+/// is all there, and is what the save said it would be.
+///
+/// It knows nothing of how a window works, so it finds what both versions have wrong, which comparing
+/// them can't. It reads the text a trace gives back, so it judges a host in any language too.
+import packet.{LATER, Packet, SHORT, TrackPart, TRACKS}
+import trace.{mark, Op, payload, Trace}
+
+struct Taken {
+    packet: Packet
+    epoch: u32
+}
+
+/// A save as it was announced, and what has been read of it.
+struct Save {
+    number: u64
+    start: i64
+    end: i64
+    packets: usize
+    bytes: u64
+    epoch: u32
+    tracks: List<TrackPart>
+    /// How many packets the window had taken when it was opened.
+    until: usize
+    /// Which of them were read.
+    read: List<usize>
+    is_open: bool = true
+    is_done: bool = false
+}
+
+struct Judge {
+    trace: Trace
+    taken: List<Taken> = []
+    epoch: u32 = 0
+    saves: List<Save> = []
+    /// No keyframe was taken since the last cut, or since a video packet was turned away.
+    lost: bool = true
+    /// Frames shown before this may need some that were turned away.
+    lead: i64 = i64.MIN
+}
+
+/// Goes through what came back for each thing done, and says what's wrong with the first that is.
+pub fn judge(trace: Trace, lines: List<String>) -> String? {
+    if lines.len() != trace.ops.len() + 1 {
+        return some("{lines.len()} lines came back for {trace.ops.len()} things done")
+    }
+    var j = Judge { trace: trace.copy() }
+    for i in 0..trace.ops.len() {
+        var n = List<i64>()
+        let words = lines[i].split_whitespace()
+        for w in words[1..] {
+            n.push(i64.parse(w) ?? panic("`{w}` isn't a number"))
+        }
+        if let problem = j.step(trace.ops[i], n) {
+            return some("line {i + 1}, `{lines[i]}` after `{trace.ops[i].text()}`: {problem}")
+        }
+    }
+    return none
+}
+
+impl Judge {
+    fn step(mut self, op: Op, n: List<i64>) -> String? {
+        match op {
+            Push(p) => {
+                if p.is_video() {
+                    if let problem = self.frame(p, n[0]) {
+                        return some(problem)
+                    }
+                }
+                if n[0] == 0 {
+                    self.taken.push(Taken { packet: p, epoch: self.epoch })
+                } else if n[0] == 5 and not self.saves.any(|s| s.is_open and s.read.len() < s.packets) {
+                    return some("it's full, and no save needs what's in it")
+                }
+            }
+            Cut => {
+                self.epoch += 1
+                self.lost = true
+            }
+            Open(length) => {
+                if n[0] == 0 {
+                    return self.open(length, n)
+                }
+            }
+            Read(back) => {
+                if n[0] == 0 or n[0] == 7 {
+                    let i = self.saves.len() - 1 - back
+                    if not self.saves[i].is_open {
+                        return some("the save was closed")
+                    }
+                    return if n[0] == 0 { self.read(i, n) } else { self.finish(i) }
+                }
+            }
+            Close(back) => {
+                if n[0] == 0 {
+                    let i = self.saves.len() - 1 - back
+                    self.saves[i].is_open = false
+                }
+            }
+            Stop => {}
+        }
+        return none
+    }
+
+    /// Looks at whether a video packet can be decoded with those that were taken before it. Every one
+    /// that's turned away counts as needed by the ones after it, whatever was wrong with it.
+    fn frame(mut self, p: Packet, status: i64) -> String? {
+        if p.is_key() and status == 6 {
+            return some("a keyframe needs none before it")
+        }
+        if status != 0 {
+            // One shown before the keyframe it came after isn't needed by those shown after that.
+            self.lost = self.lost or status != 6 or p.pts >= self.lead
+            return none
+        }
+        if p.is_key() {
+            self.lead = if self.lost { p.pts } else { i64.MIN }
+            self.lost = false
+        } else if self.lost {
+            return some("it can't be decoded, as no keyframe came since a frame was turned away")
+        } else if p.pts < self.lead {
+            return some("it can't be decoded, as it's shown before the keyframe that came after a loss")
+        }
+        return none
+    }
+
+    fn open(mut self, length: i64, n: List<i64>) -> String? {
+        let (from, flags) = (n[3], n[8])
+        var s = Save {
+            number: u64.wrap(n[1]), start: n[2], end: n[4], packets: usize.wrap(n[5]), bytes: u64.wrap(n[6]), epoch: u32.wrap(n[7]),
+            tracks: [], until: self.taken.len(), read: [],
+        }
+        for t in 0..self.trace.config.tracks {
+            let at = 9 + 3 * t
+            s.tracks.push(TrackPart { packets: u32.wrap(n[at]), gaps: u32.wrap(n[at + 1]), missing: n[at + 2] })
+        }
+        if s.start > from or from >= s.end {
+            return some("it starts at {s.start}, counts from {from} and ends at {s.end}")
+        }
+        if s.end - from > length {
+            return some("it's longer than asked for")
+        }
+        if (s.end - from < length) != (flags & i64(SHORT) != 0) {
+            return some("it isn't clear whether it's shorter than asked for")
+        }
+        if self.saves.any(|o| o.is_open and o.number == s.number) {
+            return some("another save has its number")
+        }
+        var newest: u32? = none
+        for t in self.taken {
+            if t.packet.is_video() and t.packet.is_key() {
+                newest = some(t.epoch)
+            }
+        }
+        if newest != some(s.epoch) {
+            return some("the newest stretch with a keyframe is {newest}")
+        }
+        let later = self.taken.any(|t| t.epoch == s.epoch and t.packet.is_video() and t.packet.pts >= s.end)
+        if later != (flags & i64(LATER) != 0) {
+            return some("it isn't clear whether frames at its end are left out")
+        }
+        self.saves.push(s)
+        return none
+    }
+
+    fn read(mut self, save: usize, n: List<i64>) -> String? {
+        let s = self.saves[save].copy()
+        let id = u64.wrap(n[1])
+        var found: usize? = none
+        for i in 0..s.until {
+            if self.taken[i].packet.id == id {
+                found = some(i)
+            }
+        }
+        let i = found else return some("no such packet was taken before the save")
+        let (p, epoch) = (self.taken[i].packet, self.taken[i].epoch)
+        let same = p.pts == n[2] and p.dts == n[3] and p.duration == n[4] and i64(p.size) == n[5] and i64(p.track) == n[6]
+        if not same or i64(p.flags) != n[7] {
+            return some("it isn't what was put in: `{Op.Push(p).text()}`")
+        }
+        if i64(mark(payload(p))) != n[8] {
+            return some("its bytes aren't those put in")
+        }
+        if epoch != s.epoch {
+            return some("it's from before a cut")
+        }
+        if not s.read.is_empty() and s.read[s.read.len() - 1] >= i {
+            return some("it isn't in the order it came")
+        }
+        if p.is_video() and not s.read.any(|r| self.taken[r].packet.is_video()) and (not p.is_key() or p.pts != s.start) {
+            return some("the first frame isn't the keyframe the save starts at")
+        }
+        self.saves[save].read.push(i)
+        return none
+    }
+
+    /// Looks at all a save gave, once it says that's all.
+    fn finish(mut self, save: usize) -> String? {
+        if self.saves[save].is_done {
+            return none
+        }
+        self.saves[save].is_done = true
+        let s = self.saves[save].copy()
+        var bytes: u64 = 0
+        var tracks: List<TrackPart> = [TrackPart {}; TRACKS]
+        var key: usize? = none
+        for r in s.read {
+            let p = self.taken[r].packet
+            bytes += u64(p.size)
+            tracks[usize(p.track)].packets += 1
+            if key == none and p.is_video() {
+                key = some(r)
+            }
+        }
+        if s.read.len() != s.packets or bytes != s.bytes {
+            return some("it gave {s.read.len()} packets of {bytes} bytes, not {s.packets} of {s.bytes}")
+        }
+        let first = key else return some("it has no video")
+
+        // All that's needed to show and hear what's from its start to its end was given.
+        for i in 0..s.until {
+            let p = self.taken[i].packet
+            if self.taken[i].epoch != s.epoch or s.read.contains(i) or p.end() <= s.start or p.pts >= s.end {
+                continue
+            }
+            if p.is_video() and p.pts >= s.start and i > first {
+                return some("frame {p.id} is missing")
+            }
+            if not p.is_video() {
+                // The window may have let it go, but only before anything it still had.
+                if s.read.any(|r| r < i) {
+                    return some("packet {p.id} of track {p.track} is missing")
+                }
+            }
+        }
+
+        // The gaps are where no packet is.
+        for t in 0..self.trace.config.tracks {
+            var spans: List<(i64, i64)> = [(s.end, s.end)]
+            for r in s.read {
+                let p = self.taken[r].packet
+                if usize(p.track) == t and p.pts < s.end {
+                    spans.push((p.pts, p.end()))
+                }
+            }
+            spans.sort()
+            var reached = s.start
+            for (from, to) in spans {
+                if from - reached > self.trace.config.tolerance {
+                    tracks[t].gaps += 1
+                    tracks[t].missing += from - reached
+                }
+                reached = reached.max(to)
+            }
+            let (found, said) = (tracks[t], s.tracks[t])
+            if found.packets != said.packets or found.gaps != said.gaps or found.missing != said.missing {
+                return some("track {t} has {found.packets} packets and {found.gaps} gaps of {found.missing} in all")
+            }
+        }
+        return none
+    }
+}

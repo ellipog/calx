@@ -2,7 +2,8 @@
 // x86-64-v2 for one without AVX2 (CLX-381). The runtime's AVX2 code checks for AVX2 as the
 // program runs, or has an SSE2 path a build without it takes, so the program gives the same output
 // at each level: here a search, zstd, JPEG, the hashes and normalizing, which have such code. The
-// level is in clang's flags, and so in the cache's keys; one the target hasn't is an error.
+// level is in clang's flags, and so in the cache's keys; one the target hasn't is an error. Without
+// one it's the target's own default, never the processor of the machine that builds.
 // mode: once
 import std.env.{arch, os, variable}
 import std.fs.{remove_dir_all, temp_dir, write_text, separator}
@@ -93,6 +94,7 @@ fn main() {
     // The default level, and each older one this target has, built in parallel and giving the same output.
     let levels: List<String> = if x86 { ["x86-64-v2", "x86-64"] } else if os() == "macos" { ["apple-m1"] } else { ["armv8-a"] }
     write_text("{dir}{s}flag.calx", "fn main() \{\n    println(#\"{dir}\"#)\n\}\n")!
+    write_text("{dir}{s}plain.calx", "fn main() \{\n    println(#\"plain {dir}\"#)\n\}\n")!
     var builds: List<Command> = []
     builds.push(Command.new(calx.copy()).args(["build", "--release", "simd.calx", "-o", "simd-default{exe}"]).dir(dir.copy()))
     for level in levels {
@@ -101,6 +103,7 @@ fn main() {
     builds.push(Command.new(calx.copy()).args(["build", "--release", "simd.calx", "-o", "simd-env{exe}"]).dir(dir.copy()).env("CALX_CPU", levels[0].copy()))
     builds.push(Command.new(calx.copy()).args(["run", "--cpu={levels[0]}", "simd.calx"]).dir(dir.copy()))
     builds.push(Command.new(calx.copy()).args(["build", "--release", "--verbose", "--cpu", levels[0].copy(), "flag.calx", "-o", "flag{exe}"]).dir(dir.copy()))
+    builds.push(Command.new(calx.copy()).args(["build", "--release", "--verbose", "plain.calx", "-o", "plain{exe}"]).dir(dir.copy()))
     let built_outs = output_all(builds, 4)!
     let base_status = "{built_outs[0].status}"
     let want = run("{dir}{s}simd-default{exe}", [], dir.copy(), "")
@@ -132,6 +135,16 @@ fn main() {
     // and printed with --verbose, rather than found in the cache: it prints its temporary folder.
     let march = if os() == "macos" { "-mcpu=" } else { "-march=" }
     println("{built_outs[3 + levels.len()].status} {built_outs[3 + levels.len()].error_text().trim_end().contains("{march}{levels[0]} ")}")    // out: exited with status 0 true
+
+    // Without a level, each file is compiled for the default one, and for no other.
+    let default = if x86 { "x86-64-v3" } else if os() == "macos" { "apple-m1" } else { "armv8.2-a" }
+    var named: List<String> = []
+    for word in built_outs[4 + levels.len()].error_text().split_whitespace() {
+        if word.starts_with("-march=") or word.starts_with("-mcpu=") or word.starts_with("-mtune=") {
+            named.push(word.copy())
+        }
+    }
+    println("{not named.is_empty()} {named.all(|w| w == "{march}{default}")}")    // out: true true
 
     // A level the target hasn't is an error, from --cpu or CALX_CPU, before anything is built.
     let other = String(if x86 { "armv8-a" } else { "x86-64-v2" })

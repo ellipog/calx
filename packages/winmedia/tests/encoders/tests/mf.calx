@@ -1,0 +1,110 @@
+// The encoder each GPU's driver gives Media Foundation, on every GPU of this computer that has one,
+// with small pictures drawn there. tests/packages/mf.calx runs these where CALX_HARDWARE has `mf`.
+module tests.mf
+
+import media.encoder.{Format}
+import trial
+import trial.{gpu, settings}
+import winmedia.encoding.{HardwareEncoder, Maker}
+
+// The makers whose GPUs are here: NVIDIA, AMD and Intel.
+fn vendors() -> List<u32> {
+    var out = List<u32>()
+    for vendor in [0x10deu32, 0x1002, 0x8086] {
+        if gpu(vendor) != none {
+            out.push(vendor)
+        }
+    }
+    assert(not out.is_empty(), "there's no GPU to try")
+    return out
+}
+
+@test
+fn nv12_decodes_to_what_was_drawn() {
+    for vendor in vendors() {
+        println("{vendor:#x}")
+        trial.encodes(Maker.MediaFoundation, gpu(vendor)!, settings(Format.Nv12))
+    }
+}
+
+// Where the driver has them. What isn't there is refused, and `it_does_what_it_says` sees to that.
+@test
+fn b_frames_come_in_the_order_to_decode_them() {
+    for vendor in vendors() {
+        println("{vendor:#x}")
+        let device = gpu(vendor)!
+        let caps = HardwareEncoder.new(Maker.MediaFoundation, device).capabilities()!
+        println("up to {caps.codecs[0].max_b_frames} B-frames")
+        for count in 1..caps.codecs[0].max_b_frames + 1 {
+            var s = settings(Format.Nv12)
+            s.b_frames = count
+            trial.encodes(Maker.MediaFoundation, device, s)
+        }
+    }
+}
+
+@test
+fn it_keeps_the_rate() {
+    for vendor in vendors() {
+        println("{vendor:#x}")
+        trial.keeps_the_rate(Maker.MediaFoundation, gpu(vendor)!)
+    }
+}
+
+// 05-ENC-QUERY.
+@test
+fn it_does_what_it_says() {
+    for vendor in vendors() {
+        println("{vendor:#x}")
+        trial.does_what_it_says(Maker.MediaFoundation, gpu(vendor)!)
+    }
+}
+
+// 05-ENC-VALIDATE and 05-ENC-FORMAT. It has no BGRA.
+@test
+fn what_it_has_not_got_is_refused() {
+    for vendor in vendors() {
+        println("{vendor:#x}")
+        let device = gpu(vendor)!
+        trial.refuses(Maker.MediaFoundation, device)
+        var e = HardwareEncoder.new(Maker.MediaFoundation, device)
+        match e.open(settings(Format.Bgra8)) {
+            err(Unsupported(why)) => assert(why == "format Bgra8, only [Nv12]", why),
+            _ => panic("it took BGRA"),
+        }
+    }
+}
+
+// 05-ENC-SATURATED.
+@test
+fn a_full_one_pushes_back() {
+    for vendor in vendors() {
+        println("{vendor:#x}")
+        trial.pushes_back(Maker.MediaFoundation, gpu(vendor)!)
+    }
+}
+
+// 05-ENC-RESET.
+@test
+fn it_starts_again_at_a_keyframe() {
+    for vendor in vendors() {
+        println("{vendor:#x}")
+        trial.starts_again(Maker.MediaFoundation, gpu(vendor)!)
+    }
+}
+
+@test
+fn it_goes_on_after_a_flush() {
+    for vendor in vendors() {
+        println("{vendor:#x}")
+        trial.goes_on_after_a_flush(Maker.MediaFoundation, gpu(vendor)!)
+    }
+}
+
+@test
+fn all_goes_back() {
+    for vendor in vendors() {
+        println("{vendor:#x}")
+        trial.gives_all_back(Maker.MediaFoundation, vendor)
+    }
+}

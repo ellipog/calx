@@ -1,0 +1,32 @@
+// A call that's given a part of a list can't change that list too, as it can be a view of it.
+
+struct Mixer {
+    buf: List<i32>
+}
+
+impl Mixer {
+    fn feed(mut self, xs: List<i32>) {
+        for x in xs {
+            self.buf.push(x)
+        }
+    }
+}
+
+fn grow(xs: List<i32>, all: mut List<i32>) {
+    for x in xs {
+        all.push(x)
+    }
+}
+
+fn around(xs: List<i32>, f: FnMut()) -> usize {
+    f()
+    return xs.len()
+}
+
+fn main() {
+    var xs = List<i32>()
+    grow(xs[..], mut xs)                      // error: `xs` is passed as `mut`, so it can't be used again in the same call
+    _ = around(xs[..], || xs.push(4))         // error: `xs` is changed by the closure, so it can't be used again in the same call
+    var m = Mixer { buf: [] }
+    m.feed(m.buf[..])                         // error: `m` is passed as `mut`, so it can't be used again in the same call
+}

@@ -206,7 +206,7 @@ A `pub` function's parameters and result, a `pub` struct's `pub` fields and a `p
 ## Where impls go
 
 - Methods for a type go in the type's module: `impl Square` belongs with `struct Square`.
-- An impl of an interface goes in the interface's module or the type's. An impl for a primitive, such as `impl Shape for i32`, goes in the interface's.
+- An impl of an interface goes in the interface's module or the type's. An impl for a primitive, `String`, a list or an array, such as `impl Shape for i32`, goes in the interface's.
 
 So there's one place to look for each impl, and two modules can't implement one interface for one type in different ways.
 

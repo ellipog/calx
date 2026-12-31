@@ -88,3 +88,4 @@ fn main() {
 // out: end
 // out: got hi
 // out: end
+// opens: the C library

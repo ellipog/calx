@@ -31,7 +31,10 @@
  *
  * WebSockets, behind std.http.websocket, are at the end of the file: on libcurl's connections on
  * Linux and macOS, on Network.framework's on iOS, and on Winsock and Schannel on Windows. */
-#include "calx_rt.h"
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE /* dladdr */
+#endif
+#include "calx_rt_internal.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -73,6 +76,7 @@
 #import <Security/Security.h>
 #include <Network/Network.h>
 #endif
+#include "calx_probe.h"
 
 /* In calx_rt.c: starts a thread with the stack every thread of a program has (D135). */
 #ifdef _WIN32
@@ -84,12 +88,14 @@ int cx_os_thread(pthread_t* thread, void* (*run)(void*), void* arg);
 /* Runs `init` once, before anything that needs it. */
 static void once(cx_u32* state, void (*init)(void)) {
     if (__atomic_load_n(state, __ATOMIC_ACQUIRE) == 2) return;
+    CX_PROBE_COUNT(LOCKS);
     cx_u32 idle = 0;
     if (__atomic_compare_exchange_n(state, &idle, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
         init();
         __atomic_store_n(state, 2, __ATOMIC_RELEASE);
     } else {
         while (__atomic_load_n(state, __ATOMIC_ACQUIRE) != 2) {
+            CX_PROBE_COUNT(WAITS);
         }
     }
 }
@@ -1150,7 +1156,7 @@ static PCCERT_CHAIN_CONTEXT win_chain(HCERTCHAINENGINE engine, PCCERT_CONTEXT ce
     para.RequestedUsage.Usage.rgpszUsageIdentifier = &usage;
     PCCERT_CHAIN_CONTEXT chain = NULL;
     DWORD flags = CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL | CERT_CHAIN_DISABLE_AIA;
-    return c32.get_chain(engine, cert, NULL, cert->hCertStore, &para, flags, NULL, &chain) ? chain : NULL;
+    return CX_PROBED(SYSTEM, c32.get_chain(engine, cert, NULL, cert->hCertStore, &para, flags, NULL, &chain)) ? chain : NULL;
 }
 
 /* The request's own roots, and what its thread and WinHTTP's tell each other by. */
@@ -2120,6 +2126,29 @@ static struct {
     int (*easy_pause)(void*, int);
 } curl;
 static void* curl_lib;
+
+#ifdef CX_STATIC_CURL
+/* A static program, as for armv7-linux, opens no library: libcurl is linked into it, with OpenSSL,
+ * where the build finds them, and its functions are found by name here (CLX-943). */
+#define CURL_LINKED(X) \
+    X(curl_easy_init) X(curl_easy_setopt) X(curl_easy_perform) X(curl_easy_getinfo) X(curl_easy_cleanup) \
+    X(curl_slist_append) X(curl_slist_free_all) X(curl_global_init) X(curl_easy_send) X(curl_easy_recv) \
+    X(curl_multi_init) X(curl_multi_setopt) X(curl_multi_add_handle) X(curl_multi_remove_handle) \
+    X(curl_multi_perform) X(curl_multi_wait) X(curl_multi_info_read) X(curl_easy_pause) X(curl_version_info) \
+    X(SSL_version) X(SSL_get_current_cipher) X(SSL_CIPHER_get_id)
+#define X(name) extern void name(void);
+CURL_LINKED(X)
+#undef X
+static void* curl_symbol(void* lib, const char* name) {
+    (void)lib;
+#define X(f) if (strcmp(name, #f) == 0) return (void*)f;
+    CURL_LINKED(X)
+#undef X
+    return NULL;
+}
+#else
+static void* curl_symbol(void* lib, const char* name) { return dlsym(lib, name); }
+#endif
 static int curl_loaded;
 static int curl_http2; /* whether it's built with HTTP/2, nghttp2 */
 static cx_u32 curl_state;
@@ -2135,6 +2164,9 @@ enum { BLOB_COPY = 1 };
 static int curl_blobs;
 
 static void curl_load(void) {
+#ifdef CX_STATIC_CURL
+    void* lib = &curl;
+#else
 #ifdef __APPLE__
     /* Every macOS has it, in the shared cache, which dlopen finds by this path. */
     const char* names[] = {"/usr/lib/libcurl.4.dylib", "libcurl.4.dylib", "libcurl.dylib"};
@@ -2144,17 +2176,18 @@ static void curl_load(void) {
     void* lib = NULL;
     for (int i = 0; i < 3 && !lib; i++) lib = dlopen(names[i], RTLD_NOW | RTLD_LOCAL);
     if (!lib) return;
+#endif
     curl_lib = lib;
     void** fns[] = {(void**)&curl.easy_init, (void**)&curl.easy_setopt, (void**)&curl.easy_perform, (void**)&curl.easy_getinfo,
                     (void**)&curl.easy_cleanup, (void**)&curl.slist_append, (void**)&curl.slist_free_all, (void**)&curl.global_init};
     const char* syms[] = {"curl_easy_init", "curl_easy_setopt", "curl_easy_perform", "curl_easy_getinfo",
                           "curl_easy_cleanup", "curl_slist_append", "curl_slist_free_all", "curl_global_init"};
     for (int i = 0; i < 8; i++) {
-        *fns[i] = dlsym(lib, syms[i]);
+        *fns[i] = curl_symbol(lib, syms[i]);
         if (!*fns[i]) return;
     }
-    *(void**)&curl.easy_send = dlsym(lib, "curl_easy_send");
-    *(void**)&curl.easy_recv = dlsym(lib, "curl_easy_recv");
+    *(void**)&curl.easy_send = curl_symbol(lib, "curl_easy_send");
+    *(void**)&curl.easy_recv = curl_symbol(lib, "curl_easy_recv");
     void** multi[] = {(void**)&curl.multi_init, (void**)&curl.multi_setopt, (void**)&curl.multi_add_handle,
                       (void**)&curl.multi_remove_handle, (void**)&curl.multi_perform, (void**)&curl.multi_wait,
                       (void**)&curl.multi_info_read};
@@ -2162,12 +2195,12 @@ static void curl_load(void) {
                                 "curl_multi_perform", "curl_multi_wait", "curl_multi_info_read"};
     int all = 1;
     for (int i = 0; i < 7; i++) {
-        *multi[i] = dlsym(lib, multi_syms[i]);
+        *multi[i] = curl_symbol(lib, multi_syms[i]);
         all = all && *multi[i];
     }
     if (!all) curl.multi_init = NULL;
-    *(void**)&curl.easy_pause = dlsym(lib, "curl_easy_pause");
-    *(void**)&curl.version_info = dlsym(lib, "curl_version_info");
+    *(void**)&curl.easy_pause = curl_symbol(lib, "curl_easy_pause");
+    *(void**)&curl.version_info = curl_symbol(lib, "curl_version_info");
     if (curl.version_info) {
         curl_version* v = curl.version_info(0);
         curl_http2 = v && (v->features & F_HTTP2) != 0;
@@ -2187,7 +2220,7 @@ static void curl_load(void) {
         /* Not empty, as libcurl 8 takes no empty blob. It's only read once a connection's made. */
         curl_blob some = {(void*)"-", 1, BLOB_COPY};
         curl_blobs = curl.easy_setopt(probe, O_CAINFO_BLOB, &some) == 0;
-        curl.easy_cleanup(probe);
+        CX_PROBED(SYSTEM, curl.easy_cleanup(probe));
     }
     curl_loaded = 1;
 }
@@ -2491,7 +2524,7 @@ static void* curl_begin(request* r) {
          * included (CLX-707). */
         if (!trust_only(h, r->trust, r->trust_len)) {
             r->error = E_UNAVAILABLE;
-            curl.easy_cleanup(h);
+            CX_PROBED(SYSTEM, curl.easy_cleanup(h));
             curl.slist_free_all(list);
             return NULL;
         }
@@ -2589,7 +2622,7 @@ static void curl_end(request* r, void* h, int e) {
          * WinHTTP's is: 0 is a total, not one that isn't known. */
         if (!r->sized) note_progress(r);
     }
-    curl.easy_cleanup(h);
+    CX_PROBED(SYSTEM, curl.easy_cleanup(h));
     curl.slist_free_all(r->list);
     r->list = NULL;
 }
@@ -2602,7 +2635,7 @@ static void run(request* r) {
         return;
     }
     r->easy = h;
-    int e = curl.easy_perform(h);
+    int e = CX_PROBED(WAITS, curl.easy_perform(h));
     r->easy = NULL;
     curl_end(r, h, e);
 }
@@ -2753,7 +2786,7 @@ static void* transfers(void* arg) {
             if (!r->easy || e != 0) {
                 /* unless curl_begin said what went wrong */
                 if (!r->error) r->error = E_OS, r->code = r->easy ? e : ENOMEM;
-                if (r->easy) curl.easy_cleanup(r->easy);
+                if (r->easy) CX_PROBED(SYSTEM, curl.easy_cleanup(r->easy));
                 r->easy = NULL;
                 curl.slist_free_all(r->list);
                 r->list = NULL;
@@ -2778,7 +2811,7 @@ static void* transfers(void* arg) {
             r = next;
         }
         int running = 0, left = 0;
-        curl.multi_perform(p->multi, &running);
+        (void)CX_PROBED(SYSTEM, curl.multi_perform(p->multi, &running));
         curl_msg* m;
         while ((m = curl.multi_info_read(p->multi, &left))) {
             if (m->msg != 1) continue;
@@ -2838,7 +2871,7 @@ static void* transfers(void* arg) {
             at = &s->reads;
         }
         curl_waitfd wake = {p->wake[0], POLLIN, 0};
-        curl.multi_wait(p->multi, &wake, 1, wait_ms, NULL);
+        (void)CX_PROBED(WAITS, curl.multi_wait(p->multi, &wake, 1, wait_ms, NULL));
         char drain[64];
         while (read(p->wake[0], drain, sizeof drain) > 0) {
         }
@@ -2856,6 +2889,12 @@ static void pool_open(pool* p) {
         fcntl(p->wake[i], F_SETFD, FD_CLOEXEC);
         fcntl(p->wake[i], F_SETFL, fcntl(p->wake[i], F_GETFL) | O_NONBLOCK);
     }
+#ifdef CX_STATICLIB
+    /* The thread never ends, so a host that closes the library mustn't take its code: this keeps it
+     * loaded, and a library opened again is the same one. */
+    Dl_info in;
+    if (dladdr((void*)(uintptr_t)transfers, &in) && in.dli_fname) (void)dlopen(in.dli_fname, RTLD_NOW | RTLD_NOLOAD | RTLD_NODELETE);
+#endif
     pthread_t t;
     if (cx_os_thread(&t, transfers, p) != 0) return;
     pthread_detach(t);
@@ -3008,8 +3047,14 @@ static int l_open(request* r, lconn* c, cx_u64 deadline) {
     memset(&a, 0, sizeof a);
     a.sun_family = AF_UNIX;
     char p[sizeof a.sun_path + 64];
-    if (strchr(r->host, '/')) snprintf(p, sizeof p, "%s", r->host);
-    else snprintf(p, sizeof p, "/tmp/calx-local-%u/%s", (unsigned)getuid(), r->host);
+    if (strchr(r->host, '/')) {
+        snprintf(p, sizeof p, "%s", r->host);
+    } else {
+        int n = snprintf(p, sizeof p, "/tmp/calx-local-%u", (unsigned)getuid());
+        r->code = cx_own_folder(p);
+        if (r->code) return E_CONNECT;
+        snprintf(p + n, sizeof p - (size_t)n, "/%s", r->host);
+    }
     if (strlen(p) >= sizeof a.sun_path) return E_BAD_URL;
     memcpy(a.sun_path, p, strlen(p) + 1);
     c->fd = socket(AF_UNIX, SOCK_STREAM, 0);
@@ -4312,7 +4357,7 @@ static void ws_random(cx_u8* p, size_t n) {
     arc4random_buf(p, n);
 #else
     while (n) {
-        ssize_t got = getrandom(p, n, 0);
+        ssize_t got = cx_linux_random(p, n);
         if (got < 0) {
             if (errno == EINTR) continue;
             cx_panic_text("<websocket>", "the system gave no random bytes");
@@ -4891,9 +4936,9 @@ static void tls_facts(wsock* w, void* h) {
     int (*version)(const void*);
     const void* (*cipher)(const void*);
     unsigned long (*cipher_id)(const void*);
-    *(void**)&version = dlsym(curl_lib, "SSL_version");
-    *(void**)&cipher = dlsym(curl_lib, "SSL_get_current_cipher");
-    *(void**)&cipher_id = dlsym(curl_lib, "SSL_CIPHER_get_id");
+    *(void**)&version = curl_symbol(curl_lib, "SSL_version");
+    *(void**)&cipher = curl_symbol(curl_lib, "SSL_get_current_cipher");
+    *(void**)&cipher_id = curl_symbol(curl_lib, "SSL_CIPHER_get_id");
     if (version) w->tls_version = (cx_u32)version(tls->session) & 0xFFFF;
     const void* c = cipher && cipher_id ? cipher(tls->session) : NULL;
     /* Its number is TLS's in the low 16 bits. */
@@ -4940,7 +4985,7 @@ static int ws_connect(wsock* w, ws_link* l, cx_u64 deadline, cx_i32* code) {
             curl.easy_setopt(h, O_SSL_VERIFYHOST, 0L);
         }
         if (w->trust && !trust_only(h, w->trust, w->trust_len)) {
-            curl.easy_cleanup(h);
+            CX_PROBED(SYSTEM, curl.easy_cleanup(h));
             return E_UNAVAILABLE;
         }
     }
@@ -4957,12 +5002,12 @@ static int ws_connect(wsock* w, ws_link* l, cx_u64 deadline, cx_i32* code) {
             curl.easy_setopt(h, O_RESOLVE, known);
         }
     }
-    int e = curl.easy_perform(h);
+    int e = CX_PROBED(WAITS, curl.easy_perform(h));
     curl.easy_setopt(h, O_RESOLVE, NULL);
     curl.slist_free_all(known);
     if (e != 0) {
         *code = e;
-        curl.easy_cleanup(h);
+        CX_PROBED(SYSTEM, curl.easy_cleanup(h));
         return curl_error(e);
     }
     long sock_long = -1;
@@ -4972,13 +5017,13 @@ static int ws_connect(wsock* w, ws_link* l, cx_u64 deadline, cx_i32* code) {
     }
     if (sock < 0) {
         *code = 0;
-        curl.easy_cleanup(h);
+        CX_PROBED(SYSTEM, curl.easy_cleanup(h));
         return E_OS;
     }
     if (w->raw) tls_facts(w, h);
     if (w->judge && !w->certs.len) {
         /* A TLS library that doesn't show the certificate leaves nothing to judge. */
-        curl.easy_cleanup(h);
+        CX_PROBED(SYSTEM, curl.easy_cleanup(h));
         *code = 0;
         return E_UNAVAILABLE;
     }
@@ -4986,12 +5031,12 @@ static int ws_connect(wsock* w, ws_link* l, cx_u64 deadline, cx_i32* code) {
     return 0;
 }
 
-static void ws_disconnect(ws_link* l) { curl.easy_cleanup(l->h); }
+static void ws_disconnect(ws_link* l) { CX_PROBED(SYSTEM, curl.easy_cleanup(l->h)); }
 
 static int ws_send_some(ws_link* l, bytes* out, size_t* at) {
     while (*at < out->len) {
         size_t n = 0;
-        int e = curl.easy_send(l->h, out->p + *at, out->len - *at, &n);
+        int e = CX_PROBED(SYSTEM, curl.easy_send(l->h, out->p + *at, out->len - *at, &n));
         if (e == E_CURL_AGAIN) break;
         if (e != 0) return 0;
         *at += n;
@@ -5010,7 +5055,7 @@ static int ws_recv_some(ws_link* l, bytes* in) {
     for (size_t most = in->len + (1u << 20); in->len < most;) {
         if (!grow(in, 65536)) cx_panic_capacity();
         size_t n = 0;
-        int e = curl.easy_recv(l->h, in->p + in->len, 65536, &n);
+        int e = CX_PROBED(SYSTEM, curl.easy_recv(l->h, in->p + in->len, 65536, &n));
         if (e == E_CURL_AGAIN) break;
         if (e != 0 || n == 0) return -1;
         in->len += n;
@@ -5258,7 +5303,7 @@ static LONG ws_tls_step(ws_link* l, int first) {
     ws_sec_buffer outb[2] = {{0, SSPI_TOKEN, NULL}, {0, SSPI_ALERT, NULL}};
     ws_sec_desc outd = {0, 2, outb};
     ULONG got = 0;
-    LONG st = sspi.init(&l->cred, first ? NULL : &l->ctx, l->target, SSPI_WANT, 0, 0, first ? NULL : &ind, 0, &l->ctx, &outd, &got, NULL);
+    LONG st = CX_PROBED(SYSTEM, sspi.init(&l->cred, first ? NULL : &l->ctx, l->target, SSPI_WANT, 0, 0, first ? NULL : &ind, 0, &l->ctx, &outd, &got, NULL));
     if (first && (st == SSPI_OK || st == SSPI_CONTINUE || st == SSPI_INCOMPLETE_CREDENTIALS)) l->has_ctx = 1;
     ws_take_token(l, outb);
     if (!first && st != SSPI_INCOMPLETE) ws_keep_extra(l, inb);
@@ -5356,12 +5401,12 @@ static int ws_tls_handshake(wsock* w, ws_link* l, cx_u64 deadline, cx_i32* code)
     creds.version = SSPI_SCH_CREDENTIALS_VERSION;
     creds.flags = SSPI_NO_DEFAULT_CREDS | checked;
     wchar_t package[] = L"Microsoft Unified Security Protocol Provider";
-    LONG st = sspi.acquire(NULL, package, SSPI_CRED_OUTBOUND, NULL, &creds, NULL, NULL, &l->cred, NULL);
+    LONG st = CX_PROBED(SYSTEM, sspi.acquire(NULL, package, SSPI_CRED_OUTBOUND, NULL, &creds, NULL, NULL, &l->cred, NULL));
     if (st != SSPI_OK) {
         ws_schannel_cred old = {0};
         old.version = SSPI_SCHANNEL_CRED_VERSION;
         old.flags = SSPI_NO_DEFAULT_CREDS | checked | SSPI_USE_STRONG_CRYPTO;
-        st = sspi.acquire(NULL, package, SSPI_CRED_OUTBOUND, NULL, &old, NULL, NULL, &l->cred, NULL);
+        st = CX_PROBED(SYSTEM, sspi.acquire(NULL, package, SSPI_CRED_OUTBOUND, NULL, &old, NULL, NULL, &l->cred, NULL));
     }
     if (st != SSPI_OK) {
         *code = (cx_i32)st;

@@ -1,0 +1,14 @@
+// An end of a ring can't be copied for a second thread, and its items are `Copy` and `Send`.
+
+import std.ring.{ring}
+
+struct Where {
+    at: *u8
+}
+
+fn main() {
+    let (p, _c) = ring<i32>(4)
+    _ = p.copy()    // error: `Producer<i32>` can't be copied
+    _ = ring<String>(4)    // error: `String` isn't `Copy`, which `ring` needs for `T`
+    _ = ring<Where>(4)    // error: `Where` isn't `Send`, which `ring` needs for `T`
+}

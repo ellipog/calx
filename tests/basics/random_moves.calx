@@ -1,0 +1,1235 @@
+// Programs written at random that own things, move them and drop them do what the reference says, in debug
+// and in release: each value prints when it's dropped, so the whole order of drops is held to it. Values
+// are made, moved into and out of variables, fields, optionals, lists, maps and enums, through functions
+// and calls that fail, given again and taken, in ifs and loops with break and continue, and what a scope
+// still owns when it ends, by its end, a return, an error passed on with `try` or a jump, is dropped, last
+// first. After a panic that `isolate` catches nothing is. The same programs with a value used after it
+// moved are refused at each such line, and nowhere else.
+//
+// What's moved where is known twice: `Maker` follows every path to write only programs that are right, or
+// wrong where it says, and `Runner` takes the one that's taken. std.check makes a program that fails
+// smaller. CALX_TEST_INPUTS makes it more programs, and CALX_TEST_SEED others.
+// mode: once
+import std.check.{Source, check}
+import std.env.{args, variable}
+import std.fs.{remove_dir_all, temp_dir, write_text}
+import std.process.{Command}
+
+enum Kind {
+    // A `Mark`, which prints when it's dropped.
+    One
+    // A struct of two, whose fields move on their own.
+    Two
+    // A `Mark?`.
+    Opt
+    // A list of them.
+    Many
+    // A map from numbers, in their order.
+    Table
+    // An enum with none, one or two.
+    Pick
+    // A struct that prints as well, before the one it has.
+    Held
+}
+
+enum Do {
+    Let
+    Look
+    Eat
+    Assign
+    Part
+    Discard
+    Push
+    Pop
+    Remove
+    SetAt
+    Shorten
+    Clear
+    Insert
+    Delete
+    Take
+    Open
+    When
+    Loop
+    Break
+    Continue
+    Return
+    Fail
+    Panic
+    // A use of what has moved, for a program that has to be refused.
+    Wrong
+}
+
+enum How {
+    Make
+    Move
+    Same
+    Instead
+    Try
+}
+
+/// Where one `Mark` comes from: made, or out of variable `v`, or its field `part` if that isn't 0.
+struct Src {
+    how: How
+    v: usize
+    part: usize
+    test: Test
+}
+
+/// `n == at`, or `k % 3 == at`, which changes as values are made.
+struct Test {
+    by_n: bool
+    at: i32
+}
+
+struct Stmt {
+    what: Do
+    v: usize
+    kind: Kind
+    from: List<Src>
+    // The variable the whole value comes from, if it isn't made of `from`.
+    whole: usize?
+    n: usize
+    test: Test
+    body: List<Stmt>
+    other: List<Stmt>
+}
+
+struct Func {
+    body: List<Stmt>
+    // Which variables are changed, so they're `var`.
+    changed: List<bool>
+}
+
+struct Program {
+    fns: List<Func>
+}
+
+// --- writing one -------------------------------------------------------------------------------------
+
+/// Whether a place has its value where the program is: it does, it has moved, it may have, or it has and
+/// the compiler can say either.
+enum Has {
+    Yes
+    No
+    Maybe
+    Either
+}
+
+/// The whole variable's, and its two fields'.
+struct State {
+    has: [Has; 3]
+}
+
+struct Loop {
+    before: List<State>
+    vars: usize
+    breaks: List<List<State>>
+}
+
+struct Maker {
+    s: Source
+    kinds: List<Kind>
+    changed: List<bool>
+    states: List<State>
+    // Those in scope.
+    seen: List<usize>
+    loops: List<Loop>
+    left: usize
+    // Whether to use a value that has moved, once in each function.
+    wrong: bool
+}
+
+fn meet(a: Has, b: Has) -> Has {
+    return if a == b { a } else if a == Has.Either or b == Has.Either { Has.Either } else { Has.Maybe }
+}
+
+fn joined(a: List<State>, b: List<State>) -> List<State> {
+    var out: List<State> = []
+    for i in 0..a.len().min(b.len()) {
+        out.push(State { has: [meet(a[i].has[0], b[i].has[0]), meet(a[i].has[1], b[i].has[1]), meet(a[i].has[2], b[i].has[2])] })
+    }
+    return out
+}
+
+fn full() -> State {
+    return State { has: [Has.Yes, Has.Yes, Has.Yes] }
+}
+
+fn fresh() -> Src {
+    return Src { how: How.Make, v: 0, part: 0, test: Test { by_n: true, at: 0 } }
+}
+
+impl Maker {
+    fn whole(self, v: usize) -> bool {
+        return self.states[v] == full()
+    }
+
+    fn test(mut self) -> Test {
+        return Test { by_n: self.s.pick(2) == 0, at: i32.wrap(self.s.pick(3)) }
+    }
+
+    /// The places one `Mark` can move from now.
+    fn places(self) -> List<(usize, usize)> {
+        var out: List<(usize, usize)> = []
+        for v in self.seen {
+            let has = self.states[v].has
+            if self.kinds[v] == Kind.One and has[0] == Has.Yes {
+                out.push((v, 0))
+            }
+            if self.kinds[v] == Kind.Two and has[0] == Has.Yes {
+                for part in 1..3usize {
+                    if has[part] == Has.Yes {
+                        out.push((v, part))
+                    }
+                }
+            }
+        }
+        return out
+    }
+
+    fn from(mut self) -> Src {
+        let all = self.places()
+        let how = [How.Make, How.Move, How.Same, How.Instead, How.Try][self.s.pick(5)]
+        if how == How.Make or all.is_empty() {
+            return fresh()
+        }
+        let (v, part) = all[self.s.pick(all.len())]
+        let test = self.test()
+        self.states[v].has[part] = Has.No
+        return Src { how: how, v: v, part: part, test: test }
+    }
+
+    fn stmt(self, what: Do, v: usize) -> Stmt {
+        let test = Test { by_n: true, at: 0 }
+        return Stmt { what: what, v: v, kind: if v < self.kinds.len() { self.kinds[v] } else { Kind.One }, from: [], whole: none, n: 0, test: test, body: [], other: [] }
+    }
+
+    /// What `v`, a new variable or one there is, gets: the whole of another, or one made here.
+    fn value(mut self, what: Do, v: usize, kind: Kind) -> Stmt {
+        var out = self.stmt(what, v)
+        out.kind = kind
+        var others: List<usize> = []
+        for w in self.seen {
+            if w != v and self.kinds[w] == kind and self.whole(w) {
+                others.push(w)
+            }
+        }
+        if not others.is_empty() and self.s.pick(3) == 2 {
+            let w = others[self.s.pick(others.len())]
+            self.states[w].has[0] = Has.No
+            out.whole = some(w)
+            return out
+        }
+        let count = match kind {
+            One => 1usize,
+            Two => 2,
+            Opt => self.s.pick(4).min(1),
+            Many => self.s.pick(4),
+            Table => 1,
+            Pick => self.s.pick(3),
+            Held => 1,
+        }
+        for _ in 0..count {
+            out.from.push(self.from())
+        }
+        out.n = self.s.pick(5)
+        return out
+    }
+
+    fn new_var(mut self, out: mut List<Stmt>) {
+        let kind = [Kind.One, Kind.Two, Kind.Opt, Kind.Many, Kind.Table, Kind.Pick, Kind.Held][self.s.pick(7)]
+        let v = self.kinds.len()
+        let made = self.value(Do.Let, v, kind)
+        self.kinds.push(kind)
+        self.changed.push(false)
+        self.states.push(full())
+        self.seen.push(v)
+        out.push(made)
+        out.push(self.stmt(Do.Look, v))
+    }
+
+    /// Gives each value back that a loop's body moved, as the next pass finds it there.
+    fn give_back(mut self, out: mut List<Stmt>) {
+        let before = self.loops[self.loops.len() - 1].before.copy()
+        for v in 0..before.len() {
+            for part in 0..3usize {
+                if before[v].has[part] == Has.Yes and self.states[v].has[part] != Has.Yes {
+                    var s = self.stmt(if part == 0 { Do.Assign } else { Do.Part }, v)
+                    s.n = part
+                    self.changed[v] = true
+                    s.from.push(fresh())
+                    if part == 0 {
+                        if s.kind == Kind.Two {
+                            s.from.push(fresh())
+                        }
+                        self.states[v] = full()
+                    } else {
+                        self.states[v].has[part] = Has.Yes
+                    }
+                    out.push(s)
+                }
+            }
+        }
+    }
+
+    /// A way out of the block, last in it. Gives whether there's one.
+    fn jump(mut self, out: mut List<Stmt>) -> bool {
+        let what = [Do.Look, Do.Return, Do.Fail, Do.Break, Do.Continue, Do.Break, Do.Continue, Do.Panic][self.s.pick(8)]
+        if what == Do.Look or ((what == Do.Break or what == Do.Continue) and self.loops.is_empty()) or (what == Do.Panic and self.wrong) {
+            return false
+        }
+        if what == Do.Continue {
+            self.give_back(mut out)
+        }
+        if what == Do.Break {
+            let last = self.loops.len() - 1
+            let now: List<State> = self.states[..self.loops[last].vars]
+            self.loops[last].breaks.push(now)
+        }
+        var s = self.stmt(what, 0)
+        if what == Do.Return and self.s.pick(3) != 0 {
+            s.from.push(self.from())
+        }
+        out.push(s)
+        // The compiler takes a panic for a call that comes back, so what moved before one might be gone.
+        return what != Do.Panic
+    }
+
+    /// Statements, and whether the program goes on after them.
+    fn block(mut self, depth: usize, ends: bool) -> (List<Stmt>, bool) {
+        var out: List<Stmt> = []
+        let seen = self.seen.len()
+        while out.len() < 12 and self.left > 0 and (out.is_empty() or self.s.pick(9) != 0) {
+            self.left -= 1
+            self.any(depth, mut out)
+        }
+        let jumps = ends and self.jump(mut out)
+        self.seen.truncate(seen)
+        return (out, not jumps)
+    }
+
+    fn any(mut self, depth: usize, out: mut List<Stmt>) {
+        if self.wrong and self.s.pick(4) == 0 {
+            var gone: List<(usize, usize)> = []
+            for v in self.seen {
+                let has = self.states[v].has
+                if has[0] != Has.Yes {
+                    gone.push((v, 0))
+                } else if self.kinds[v] == Kind.Two {
+                    for part in 1..3usize {
+                        if has[part] != Has.Yes {
+                            gone.push((v, part))
+                        }
+                    }
+                }
+            }
+            if not gone.is_empty() {
+                let (v, part) = gone[self.s.pick(gone.len())]
+                var s = self.stmt(Do.Wrong, v)
+                s.n = part
+                // In a loop what moved before may be there again on the next pass.
+                let has = if self.loops.is_empty() { self.states[v].has[part] } else { Has.Either }
+                s.test.at = if has == Has.No { 1 } else if has == Has.Maybe { 2 } else { 0 }
+                self.wrong = false
+                out.push(s)
+                return
+            }
+        }
+        let what = self.s.pick(18)
+        if what == 1 and depth > 0 {
+            var s = self.stmt(Do.When, 0)
+            s.test = self.test()
+            let before = self.states.copy()
+            let (body, goes) = self.block(depth - 1, true)
+            let after: List<State> = self.states[..before.len()]
+            self.states = before.copy()
+            self.forget(before.len())
+            let (other, _) = if self.s.pick(2) == 0 { (List<Stmt>(), true) } else { self.block(depth - 1, false) }
+            let there: List<State> = self.states[..before.len()]
+            self.states = if goes { joined(after, there) } else { there }
+            self.forget(before.len())
+            s.body = body
+            s.other = other
+            out.push(s)
+            return
+        }
+        if what == 2 and depth > 0 {
+            var s = self.stmt(Do.Loop, 0)
+            s.n = [1usize, 2, 3, 0][self.s.pick(4)]
+            let before = self.states.copy()
+            self.loops.push(Loop { before: before.copy(), vars: before.len(), breaks: [] })
+            let (body, _) = self.block(depth - 1, false)
+            var all = body
+            self.give_back(mut all)
+            // It may not run at all, and may end at any of its breaks.
+            var after = joined(before, self.states[..before.len()])
+            for b in self.loops.pop()!.breaks {
+                after = joined(after, b)
+            }
+            self.states = after
+            self.forget(before.len())
+            s.body = all
+            out.push(s)
+            return
+        }
+        if what == 0 or what == 3 or self.seen.is_empty() {
+            self.new_var(mut out)
+            return
+        }
+        var v = self.seen[self.s.pick(self.seen.len())]
+        let there = self.seen.filter(|w| self.states[w] == full())
+        if what > 6 and not there.is_empty() {
+            v = there[self.s.pick(there.len())]
+        }
+        let kind = self.kinds[v]
+        let whole = self.whole(v)
+        if what == 4 {
+            self.changed[v] = true
+            let s = self.value(Do.Assign, v, kind)
+            self.states[v] = full()
+            out.push(s)
+            return
+        }
+        if what == 5 and kind == Kind.Two and self.states[v].has[0] == Has.Yes {
+            var s = self.stmt(Do.Part, v)
+            s.n = 1 + self.s.pick(2)
+            s.from.push(self.from())
+            self.changed[v] = true
+            self.states[v].has[s.n] = Has.Yes
+            out.push(s)
+            return
+        }
+        if what == 6 {
+            var s = self.stmt(Do.Discard, v)
+            s.from.push(self.from())
+            out.push(s)
+            return
+        }
+        if not whole {
+            self.new_var(mut out)
+            return
+        }
+        if what == 7 {
+            let s = self.stmt(Do.Eat, v)
+            self.states[v].has[0] = Has.No
+            out.push(s)
+            return
+        }
+        if what == 8 {
+            out.push(self.stmt(Do.Look, v))
+            return
+        }
+        var s = self.stmt(Do.Look, v)
+        match kind {
+            Many => {
+                s.what = [Do.Push, Do.Pop, Do.Remove, Do.SetAt, Do.Shorten, Do.Clear][self.s.pick(6)]
+                self.changed[v] = true
+                if s.what == Do.Push {
+                    s.from.push(self.from())
+                }
+            },
+            Table => {
+                s.what = [Do.Insert, Do.Delete, Do.Clear][self.s.pick(3)]
+                s.n = self.s.pick(5)
+                self.changed[v] = true
+                if s.what == Do.Insert {
+                    s.from.push(self.from())
+                }
+            },
+            Opt => {
+                s.what = if self.s.pick(2) == 0 { Do.Take } else { Do.Open }
+                if s.what == Do.Take {
+                    self.changed[v] = true
+                } else {
+                    self.states[v].has[0] = Has.Either
+                }
+            },
+            Pick => {
+                s.what = Do.Open
+                s.n = self.s.pick(4)
+                self.states[v].has[0] = Has.Either
+            },
+            _ => {},
+        }
+        out.push(s)
+    }
+
+    /// Lets go of the variables from `n` on, whose block has ended: their numbers aren't used again.
+    fn forget(mut self, n: usize) {
+        for _ in n..self.kinds.len() {
+            self.states.push(State { has: [Has.No, Has.No, Has.No] })
+        }
+    }
+
+    fn func(mut self, wrong: bool) -> Func {
+        self.kinds = []
+        self.changed = []
+        self.states = []
+        self.seen = []
+        self.left = 30
+        self.wrong = wrong
+        var body: List<Stmt> = []
+        var first = self.stmt(Do.Let, 0)
+        first.from.push(fresh())
+        body.push(first)
+        self.kinds.push(Kind.One)
+        self.changed.push(false)
+        self.states.push(full())
+        self.seen.push(0)
+        body.push(self.stmt(Do.Look, 0))
+        let (rest, _) = self.block(2, false)
+        body.extend(rest)
+        return Func { body: body, changed: self.changed.copy() }
+    }
+}
+
+// Its text.
+
+impl Display for Test {
+    fn show(self) {
+        print("{if self.by_n { "n" } else { "k % 3" }} == {self.at}")
+    }
+}
+
+fn place(v: usize, part: usize) -> String {
+    return "v{v}{if part == 0 { "" } else if part == 1 { ".a" } else { ".b" }}"
+}
+
+impl Display for Src {
+    fn show(self) {
+        let at = place(self.v, self.part)
+        match self.how {
+            Make => print("make(mut k)"),
+            Move => print("{at}"),
+            Same => print("same({at})"),
+            Instead => print("instead({at}, mut k)"),
+            Try => print("try risky({at}, {self.test})"),
+        }
+    }
+}
+
+impl Stmt {
+    /// What makes the whole value it gives.
+    fn made(self) -> String {
+        if let w = self.whole {
+            return "v{w}"
+        }
+        let f = self.from.copy()
+        return match self.kind {
+            One => "{f[0]}",
+            Two => "Two \{ a: {f[0]}, b: {f[1]} \}",
+            Opt => if f.is_empty() { String("none") } else { "some({f[0]})" },
+            Many => "[{f.map(|x| "{x}").join(", ")}]",
+            Table => "table({self.n}, {f[0]})",
+            Pick => if f.is_empty() { String("Pick.Neither") } else if f.len() == 1 { "Pick.First({f[0]})" } else { "Pick.Both({f[0]}, {f[1]})" },
+            Held => "Held \{ id: tag(mut k), m: {f[0]} \}",
+        }
+    }
+
+    fn write(self, f: Func, indent: String, out: mut String) {
+        let v = "v{self.v}"
+        let kind = match self.kind {
+            One => "one",
+            Two => "two",
+            Opt => "opt",
+            Many => "many",
+            Table => "table",
+            Pick => "pick",
+            Held => "held",
+        }
+        let text = match self.what {
+            Let => {
+                let ty = match self.kind {
+                    Opt => ": Mark?",
+                    Many => ": List<Mark>",
+                    _ => "",
+                }
+                "{if f.changed[self.v] { "var" } else { "let" }} {v}{ty} = {self.made()}"
+            },
+            Look => "look_{kind}({v})",
+            Eat => "eat_{kind}({v})",
+            Assign => "{v} = {self.made()}",
+            Part => "{place(self.v, self.n)} = {self.from[0]}",
+            Discard => "_ = same({self.from[0]})",
+            Push => "{v}.push({self.from[0]})",
+            Pop => "if let x = {v}.pop() \{ eat_one(x) \} else \{ println(\"empty\") \}",
+            Remove => "if {v}.len() > 1 \{ eat_one({v}.remove(0)) \}",
+            SetAt => "if {v}.len() > 0 \{ {v}[0] = make(mut k) \}",
+            Shorten => "{v}.truncate(1)",
+            Clear => "{v}.clear()",
+            Insert => "{v}.insert({self.n}, {self.from[0]})",
+            Delete => "if let x = {v}.remove({self.n}) \{ eat_one(x) \} else \{ println(\"not there\") \}",
+            Take => "if let x = {v}.take() \{ eat_one(x) \} else \{ println(\"none\") \}",
+            Open => if self.kind == Kind.Opt {
+                "if let x = {v} \{ eat_one(x) \} else \{ println(\"none\") \}"
+            } else {
+                let first = if self.n == 3 { "look_one(x)" } else { "eat_one(x)" }
+                let all = [
+                    "eat_one(x)\n{indent}        eat_one(y)", "println(\"x \{x.id\}\")\n{indent}        eat_one(y)",
+                    "eat_one(x)\n{indent}        println(\"y \{y.id\}\")", "eat_one(y)\n{indent}        eat_one(x)",
+                ]
+                let both = all[self.n].copy()
+                "match {v} \{\n{indent}    First(x) => {first},\n{indent}    Both(x, y) => \{\n{indent}        {both}\n{indent}    \},\n{indent}    Neither => println(\"neither\"),\n{indent}\}"
+            },
+            When => "if {self.test} \{",
+            Loop => "for _ in 0..{self.n} \{",
+            Break => String("break"),
+            Continue => String("continue"),
+            Return => if self.from.is_empty() { String("return none") } else { "return some({self.from[0]})" },
+            Fail => String("fail \"stop \{k\}\""),
+            Panic => String("panic(\"stop \{k\}\")"),
+            Wrong => if self.n == 0 { "look_{kind}({v})    // WRONG {self.test.at}" } else { "look_one({place(self.v, self.n)})    // WRONG {self.test.at}" },
+        }
+        out.push_str("{indent}{text}\n")
+        let more = "{indent}    "
+        if self.what == Do.When or self.what == Do.Loop {
+            for s in self.body {
+                s.write(f, more.copy(), mut out)
+            }
+            if not self.other.is_empty() {
+                out.push_str("{indent}\} else \{\n")
+                for s in self.other {
+                    s.write(f, more.copy(), mut out)
+                }
+            }
+            out.push_str("{indent}\}\n")
+        }
+    }
+}
+
+const HEAD: str = #"
+import std.panic.{isolate}
+
+@handle
+pub struct Mark {
+    id: i32
+}
+
+impl Mark {
+    fn drop(mut self) {
+        println("- {self.id}")
+    }
+}
+
+pub struct Two {
+    a: Mark
+    b: Mark
+}
+
+pub enum Pick {
+    First(Mark)
+    Both(Mark, Mark)
+    Neither
+}
+
+@handle
+pub struct Held {
+    id: i32
+    m: Mark
+}
+
+impl Held {
+    fn drop(mut self) {
+        println("held {self.id}")
+    }
+}
+
+pub fn make(k: mut i32) -> Mark {
+    k += 1
+    return Mark { id: k }
+}
+
+pub fn tag(k: mut i32) -> i32 {
+    k += 1
+    return k
+}
+
+pub fn same(m: own Mark) -> Mark {
+    return m
+}
+
+pub fn instead(m: own Mark, k: mut i32) -> Mark {
+    println("instead {m.id}")
+    return make(mut k)
+}
+
+pub fn risky(m: own Mark, bad: bool) -> Mark ! String {
+    if bad {
+        fail "bad {m.id}"
+    }
+    return m
+}
+
+pub fn table(key: i32, m: own Mark) -> SortedMap<i32, Mark> {
+    var out = SortedMap<i32, Mark>()
+    out.insert(key, m)
+    return out
+}
+
+pub fn look_one(m: Mark) {
+    println("one {m.id}")
+}
+
+pub fn look_two(t: Two) {
+    println("two {t.a.id} {t.b.id}")
+}
+
+pub fn look_opt(o: Mark?) {
+    if let m = o {
+        println("some {m.id}")
+    } else {
+        println("none")
+    }
+}
+
+pub fn look_many(ms: List<Mark>) {
+    println("many {ms.map(|m| m.id)}")
+}
+
+pub fn look_table(t: SortedMap<i32, Mark>) {
+    var text = String("table")
+    for (key, m) in t {
+        text.push_str(" {key}: {m.id}")
+    }
+    println("{text}")
+}
+
+pub fn look_pick(p: Pick) {
+    match p {
+        First(x) => println("first {x.id}"),
+        Both(x, y) => println("both {x.id} {y.id}"),
+        Neither => println("neither"),
+    }
+}
+
+pub fn look_held(h: Held) {
+    println("held {h.id} with {h.m.id}")
+}
+
+pub fn eat_one(m: own Mark) {
+    println("eat {m.id}")
+}
+
+pub fn eat_two(t: own Two) {
+    println("eat {t.a.id} {t.b.id}")
+}
+
+pub fn eat_opt(o: own Mark?) {
+    println("eat {o != none}")
+}
+
+pub fn eat_many(ms: own List<Mark>) {
+    println("eat {ms.len()}")
+}
+
+pub fn eat_table(t: own SortedMap<i32, Mark>) {
+    println("eat {t.len()}")
+}
+
+pub fn eat_pick(p: own Pick) {
+    look_pick(p)
+}
+
+pub fn eat_held(h: own Held) {
+    println("eat {h.id}")
+}
+"#
+
+impl Display for Program {
+    fn show(self) {
+        println(HEAD)
+        for (i, f) in self.fns.enumerate() {
+            var t = "fn f{i}(n: i32) -> Mark? ! String \{\n    var k = n * 1000\n"
+            for s in f.body {
+                s.write(f, String("    "), mut t)
+            }
+            println("{t}    if k % 7 == 6 \{\n        fail \"end \{k\}\"\n    \}\n    return none\n\}\n")
+        }
+        for i in 0..self.fns.len() {
+            println("fn g{i}(n: i32) \{\n    match f{i}(n) \{\n        ok(m) => look_opt(m),")
+            println("        err(e) => println(\"failed: \{e\}\"),\n    \}\n\}\n")
+        }
+        println("fn main() \{")
+        for i in 0..self.fns.len() {
+            println("    for n in 0..3 \{\n        println(\"f{i} \{n\}\")\n        if let err(p) = isolate(|| g{i}(n)) \{")
+            println("            println(\"panicked: \{p.message\}\")\n        \}\n    \}")
+        }
+        println("\}")
+    }
+}
+
+// --- the reference -----------------------------------------------------------------------------------
+
+/// The numbers of the marks a variable has, 0 where one has moved, and their keys in a map. A `Held` has
+/// its own first.
+struct Value {
+    ids: List<i32>
+    keys: List<i32>
+}
+
+enum Goes {
+    On
+    Broke
+    Continued
+    Left
+    Stopped
+}
+
+struct Runner {
+    out: String
+    n: i32
+    k: i32
+    vals: List<Value>
+    result: String
+    given: i32
+}
+
+fn nothing() -> Value {
+    return Value { ids: [], keys: [] }
+}
+
+impl Runner {
+    fn say(mut self, line: String) {
+        self.out.push_str("{line}\n")
+    }
+
+    fn drop_all(mut self, kind: Kind, v: Value) {
+        for (i, id) in v.ids.enumerate() {
+            if id != 0 {
+                self.say("{if kind == Kind.Held and i == 0 { "held" } else { "-" }} {id}")
+            }
+        }
+    }
+
+    fn next(mut self) -> i32 {
+        self.k += 1
+        return self.k
+    }
+
+    fn eat(mut self, id: i32) {
+        self.say("eat {id}")
+        self.say("- {id}")
+    }
+
+    fn holds(self, t: Test) -> bool {
+        return if t.by_n { self.n == t.at } else { self.k % 3 == t.at }
+    }
+
+    /// The mark's number, or none if the call it's from failed.
+    fn from(mut self, s: Src) -> i32? {
+        if s.how == How.Make {
+            return some(self.next())
+        }
+        let at = if s.part == 2 { 1usize } else { 0 }
+        let id = self.vals[s.v].ids[at]
+        match s.how {
+            Instead => {
+                self.vals[s.v].ids[at] = 0
+                self.say("instead {id}")
+                let made = self.next()
+                self.say("- {id}")
+                return some(made)
+            },
+            Try => {
+                let bad = self.holds(s.test)
+                self.vals[s.v].ids[at] = 0
+                if bad {
+                    self.say("- {id}")
+                    self.result = "failed: bad {id}"
+                    return none
+                }
+            },
+            _ => self.vals[s.v].ids[at] = 0,
+        }
+        return some(id)
+    }
+
+    /// The whole value a statement gives, or none if a call failed.
+    fn made(mut self, s: Stmt) -> Value? {
+        if let w = s.whole {
+            let v = self.vals[w].copy()
+            self.vals[w] = nothing()
+            return some(v)
+        }
+        var out = nothing()
+        if s.kind == Kind.Held {
+            out.ids.push(self.next())
+        }
+        for f in s.from {
+            let id = self.from(f) else {
+                // What's made so far, the last first. A `Held`'s own number isn't one.
+                if s.kind != Kind.Held {
+                    out.ids.reverse()
+                    self.drop_all(Kind.Many, out)
+                }
+                return none
+            }
+            out.ids.push(id)
+        }
+        if s.kind == Kind.Table {
+            out.keys.push(i32.wrap(s.n))
+        }
+        return some(out)
+    }
+
+    fn block(mut self, body: List<Stmt>) -> Goes {
+        var here: List<(usize, Kind)> = []
+        var goes = Goes.On
+        for s in body {
+            goes = self.step(s)
+            if goes != Goes.On {
+                break
+            }
+            if s.what == Do.Let {
+                here.push((s.v, s.kind))
+            }
+        }
+        if goes != Goes.Stopped {
+            here.reverse()
+            for (v, kind) in here {
+                let last = self.vals[v].copy()
+                self.vals[v] = nothing()
+                self.drop_all(kind, last)
+            }
+        }
+        return goes
+    }
+
+    fn look(mut self, kind: Kind, v: Value) {
+        let ids = v.ids.copy()
+        match kind {
+            One => self.say("one {ids[0]}"),
+            Two => self.say("two {ids[0]} {ids[1]}"),
+            Opt => self.say(if ids.is_empty() { String("none") } else { "some {ids[0]}" }),
+            Many => self.say("many {ids}"),
+            Table => {
+                var text = String("table")
+                for i in 0..ids.len() {
+                    text.push_str(" {v.keys[i]}: {ids[i]}")
+                }
+                self.say(text)
+            },
+            Pick => self.say(if ids.is_empty() { String("neither") } else if ids.len() == 1 { "first {ids[0]}" } else { "both {ids[0]} {ids[1]}" }),
+            Held => self.say("held {ids[0]} with {ids[1]}"),
+        }
+    }
+
+    fn step(mut self, s: Stmt) -> Goes {
+        let v = s.v
+        match s.what {
+            Let => {
+                let made = self.made(s) else return Goes.Left
+                while self.vals.len() <= v {
+                    self.vals.push(nothing())
+                }
+                self.vals[v] = made
+            },
+            Look => {
+                let now = self.vals[v].copy()
+                self.look(s.kind, now)
+            },
+            Eat => {
+                let now = self.vals[v].copy()
+                self.vals[v] = nothing()
+                match s.kind {
+                    One => self.say("eat {now.ids[0]}"),
+                    Two => self.say("eat {now.ids[0]} {now.ids[1]}"),
+                    Opt => self.say("eat {not now.ids.is_empty()}"),
+                    Pick => self.look(s.kind, now),
+                    Held => self.say("eat {now.ids[0]}"),
+                    _ => self.say("eat {now.ids.len()}"),
+                }
+                self.drop_all(s.kind, now)
+            },
+            Assign => {
+                let made = self.made(s) else return Goes.Left
+                let old = self.vals[v].copy()
+                self.vals[v] = made
+                self.drop_all(s.kind, old)
+            },
+            Part => {
+                let id = self.from(s.from[0]) else return Goes.Left
+                let old = self.vals[v].ids[s.n - 1]
+                self.vals[v].ids[s.n - 1] = id
+                if old != 0 {
+                    self.say("- {old}")
+                }
+            },
+            Discard => {
+                let id = self.from(s.from[0]) else return Goes.Left
+                self.say("- {id}")
+            },
+            Push => {
+                let id = self.from(s.from[0]) else return Goes.Left
+                self.vals[v].ids.push(id)
+            },
+            Pop => {
+                if let id = self.vals[v].ids.pop() {
+                    self.eat(id)
+                } else {
+                    self.say(String("empty"))
+                }
+            },
+            Remove => {
+                if self.vals[v].ids.len() > 1 {
+                    let id = self.vals[v].ids.remove(0)
+                    self.eat(id)
+                }
+            },
+            SetAt => {
+                if self.vals[v].ids.len() > 0 {
+                    let old = self.vals[v].ids[0]
+                    self.vals[v].ids[0] = self.next()
+                    self.say("- {old}")
+                }
+            },
+            Shorten => {
+                while self.vals[v].ids.len() > 1 {
+                    let old = self.vals[v].ids.remove(1)
+                    self.say("- {old}")
+                }
+            },
+            Clear => {
+                let old = self.vals[v].copy()
+                self.vals[v] = nothing()
+                self.drop_all(s.kind, old)
+            },
+            Insert => {
+                let id = self.from(s.from[0]) else return Goes.Left
+                let key = i32.wrap(s.n)
+                var at: usize = 0
+                while at < self.vals[v].keys.len() and self.vals[v].keys[at] < key {
+                    at += 1
+                }
+                if at < self.vals[v].keys.len() and self.vals[v].keys[at] == key {
+                    let old = self.vals[v].ids[at]
+                    self.vals[v].ids[at] = id
+                    self.say("- {old}")
+                } else {
+                    self.vals[v].keys.insert(at, key)
+                    self.vals[v].ids.insert(at, id)
+                }
+            },
+            Delete => {
+                if let at = self.vals[v].keys.position(|x| x == i32.wrap(s.n)) {
+                    _ = self.vals[v].keys.remove(at)
+                    let id = self.vals[v].ids.remove(at)
+                    self.eat(id)
+                } else {
+                    self.say(String("not there"))
+                }
+            },
+            Take => self.open_opt(v),
+            Open => {
+                if s.kind == Kind.Opt {
+                    self.open_opt(v)
+                } else {
+                    self.open_pick(v, s.n)
+                }
+            },
+            When => return if self.holds(s.test) { self.block(s.body) } else { self.block(s.other) },
+            Loop => {
+                for _ in 0..s.n {
+                    let goes = self.block(s.body)
+                    if goes == Goes.Broke {
+                        break
+                    }
+                    if goes == Goes.Left or goes == Goes.Stopped {
+                        return goes
+                    }
+                }
+            },
+            Break => return Goes.Broke,
+            Continue => return Goes.Continued,
+            Return => {
+                self.result = String("none")
+                if not s.from.is_empty() {
+                    let id = self.from(s.from[0]) else return Goes.Left
+                    self.result = "some {id}"
+                    self.given = id
+                }
+                return Goes.Left
+            },
+            Fail => {
+                self.result = "failed: stop {self.k}"
+                return Goes.Left
+            },
+            Panic => {
+                self.result = "panicked: stop {self.k}"
+                return Goes.Stopped
+            },
+            Wrong => {},
+        }
+        return Goes.On
+    }
+
+    fn open_opt(mut self, v: usize) {
+        if let id = self.vals[v].ids.pop() {
+            self.eat(id)
+        } else {
+            self.say(String("none"))
+        }
+    }
+
+    fn open_pick(mut self, v: usize, how: usize) {
+        let ids = self.vals[v].ids.copy()
+        if ids.is_empty() {
+            self.say(String("neither"))
+            return
+        }
+        if ids.len() == 1 and how == 3 {
+            self.say("one {ids[0]}")
+            return
+        }
+        self.vals[v] = nothing()
+        if ids.len() == 1 or how == 0 {
+            for id in ids {
+                self.eat(id)
+            }
+        } else if how == 1 {
+            self.say("x {ids[0]}")
+            self.eat(ids[1])
+            self.say("- {ids[0]}")
+        } else if how == 2 {
+            self.eat(ids[0])
+            self.say("y {ids[1]}")
+            self.say("- {ids[1]}")
+        } else {
+            self.eat(ids[1])
+            self.eat(ids[0])
+        }
+    }
+}
+
+/// What the program prints.
+fn expected(p: Program) -> String {
+    var out = String()
+    for (i, f) in p.fns.enumerate() {
+        for n in 0i32..3 {
+            var r = Runner { out: String(), n: n, k: n * 1000, vals: [], result: String(), given: 0 }
+            r.say("f{i} {n}")
+            let goes = r.block(f.body)
+            // The end every function has.
+            if goes == Goes.On {
+                r.result = if r.k % 7 == 6 { "failed: end {r.k}" } else { String("none") }
+            }
+            let last = r.result.copy()
+            r.say(last)
+            if r.given != 0 {
+                let id = r.given
+                r.say("- {id}")
+            }
+            out.push_str(r.out)
+        }
+    }
+    return out
+}
+
+// --- running it --------------------------------------------------------------------------------------
+
+fn program(s: mut Source, wrong: bool) -> Program {
+    var m = Maker { s: s.copy(), kinds: [], changed: [], states: [], seen: [], loops: [], left: 0, wrong: false }
+    var fns: List<Func> = []
+    while fns.len() < 8 and (fns.is_empty() or m.s.pick(8) != 0) {
+        fns.push(m.func(wrong))
+    }
+    s = m.s
+    return Program { fns: fns }
+}
+
+fn right_one(s: mut Source) -> Program {
+    return program(mut s, false)
+}
+
+fn wrong_one(s: mut Source) -> Program {
+    return program(mut s, true)
+}
+
+fn calx() -> Command {
+    return Command.new(variable("CALX") ?? String("calx"))
+}
+
+/// Where two outputs part, with the four lines before.
+fn first_difference(right: String, got: String) -> String {
+    let a = right.lines()
+    let b = got.lines()
+    var i: usize = 0
+    while i < a.len() and i < b.len() and a[i] == b[i] {
+        i += 1
+    }
+    let before = a[i.saturating_sub(4)..i].join(" | ")
+    return "after {before}: expected {a[i..(i + 4).min(a.len())].join(" | ")}, got {b[i..(i + 4).min(b.len())].join(" | ")}"
+}
+
+fn runs(p: Program) {
+    let dir = temp_dir()!
+    write_text("{dir}/p.calx", "{p}")!
+    let right = expected(p)
+    var wrong = String()
+    for mode in ["--debug", "--release"] {
+        var cmd = calx().arg("run")
+        if mode == "--release" {
+            cmd = cmd.arg(mode)
+        }
+        let out = cmd.arg("{dir}/p.calx").output()!
+        let got = out.text().replace("\r", "")
+        if got != right or not out.status.success() {
+            wrong.push_str("{mode}: {first_difference(right, got)}\n{out.error_text()}")
+        }
+    }
+    remove_dir_all(dir)!
+    if not wrong.is_empty() {
+        panic(wrong)
+    }
+}
+
+/// The lines `p` is refused at, with what's said, against those it's marked wrong at.
+fn refused(p: Program) {
+    let dir = temp_dir()!
+    let text = "{p}"
+    write_text("{dir}/p.calx", text)!
+    let out = calx().args(["check", "{dir}/p.calx"]).output()!
+    remove_dir_all(dir)!
+    let said = out.error_text().replace("\r", "")
+    var wrong = String()
+    for (i, line) in text.lines().enumerate() {
+        var found: List<String> = []
+        for l in said.lines() {
+            if let (_, rest) = l.split_once(".calx:{i + 1}:") {
+                if rest.contains(" error: ") {
+                    found.push(rest.copy())
+                }
+            }
+        }
+        if let (_, what) = line.split_once("// WRONG ") {
+            let gone = found.len() == 1 and found[0].contains(" was moved, so")
+            let maybe = found.len() == 1 and found[0].contains(" might have been moved, so")
+            if (what == "1" and not gone) or (what == "2" and not maybe) or not (gone or maybe) {
+                wrong.push_str("line {i + 1}: {line.trim()}: {found}\n")
+            }
+        } else if not found.is_empty() {
+            wrong.push_str("line {i + 1}: {line.trim()}: {found}\n")
+        }
+    }
+    if not wrong.is_empty() {
+        panic("{wrong}{said}")
+    }
+}
+
+fn main() {
+    let words = args()
+    if words.len() == 4 and (words[0] == "write" or words[0] == "write-wrong") {
+        for i in 0..u64.parse(words[2])! {
+            var s = Source.new(u64.parse(words[1])! + i)
+            let p = program(mut s, words[0] == "write-wrong")
+            write_text("{words[3]}/p{i}.calx", "{p}")!
+            write_text("{words[3]}/p{i}.out", expected(p))!
+        }
+        return
+    }
+    check(right_one, runs, inputs: 10)
+    println("run")    // out: run
+    check(wrong_one, refused, inputs: 20)
+    println("refused")    // out: refused
+}

@@ -206,7 +206,7 @@ fn main() {
 }
 ```
 
-- In such a loop, each part is a view of the text, so the text can't change while the loop goes over it, as with a list, and a part can't be moved out of the loop: `kept.push(cell)` is an error. Keep a copy, `cell.copy()`, or anything made from it, such as `cell.trim()` or `"{cell}"`.
+- In such a loop, each part is a view of the text, so neither the text nor what `split` looks for can change while the loop goes over it, as with a list, and a part can't be moved out of the loop: `kept.push(cell)` is an error. Keep a copy, `cell.copy()`, or anything made from it, such as `cell.trim()` or `"{cell}"`.
 
 ## Changing the case
 
@@ -250,7 +250,7 @@ fn main() {
 
 - The loop decodes the text as it goes, with nothing allocated, since text is always UTF-8.
 - `runes()` and `chars()` are only what a `for` loop goes over, and a string itself isn't, so the loop says which it means.
-- `for b in s.to_bytes()` goes over the bytes, each a `u8`, where they are: the loop makes no list and copies nothing. `list.extend(s.to_bytes())` makes no list either and copies the bytes once, to the list's end. `to_bytes()` anywhere else is a copy.
+- `for b in s.to_bytes()` goes over the bytes, each a `u8`, where they are: the loop makes no list and copies nothing. `list.extend(s.to_bytes())` makes no list either and copies the bytes once, to the list's end. A function that only looks at its list is given the text's own bytes by `f(s.to_bytes())`, unless something in the call could change the text. `to_bytes()` anywhere else is a copy.
 - The string can't change while the loop goes over it, as with a list.
 
 ## Java's view of a string
@@ -268,7 +268,7 @@ fn main() {
 - `utf16_len` is what the protocol's string limits count, such as 16 for a player name and 32767 for a chat message.
 - They matched Java 25 on 20,000 random strings, with U+0000, every length of UTF-8, and surrogate pairs.
 - `java_hash` takes eight ASCII bytes a step, `h * 31^8` plus each byte times its power, so the chain of multiplies is an eighth as long as Java's loop.
-- [Modified UTF-8](../std/text-mutf8.md), which NBT uses, is in `std.text.mutf8`, and bytes that may not be UTF-8 are read as Java reads them by [`std.text.utf8`](../std/text-utf8.md).
+- [Modified UTF-8](../std/text-mutf8.md), which NBT uses, is in `std.text.mutf8`, bytes that may not be UTF-8 are read as Java reads them by [`std.text.utf8`](../std/text-utf8.md), and [`std.text.utf16`](../std/text-utf16.md) turns text into UTF-16 units and back.
 
 ## Comparing and matching
 
@@ -321,7 +321,7 @@ fn main() {
 - A `str` is `cx_str`, a pointer and a length.
 - A `String` is `cx_String`, a pointer, a length and a capacity. A capacity of 0 means it doesn't own its bytes: it's a literal, or empty. Freeing it frees the bytes only when it owns them.
 - A string grows by doubling, and starts at 16 bytes.
-- `push` and `push_str` compile to inline C, a check for room and then a store or a copy. Growing is a cold call to the runtime, `cx_string_grow_to`, given a copy of the capacity, as a list's is, so a string in a local keeps its pointer, length and capacity in registers ([lists](lists.md#in-c), D158). A literal's string has a capacity of 0, so its first push always takes the call, which copies the literal's bytes into a buffer of its own.
+- `push` and `push_str` compile to inline C, a check for room and then a store or a copy. Growing is a cold call to the runtime, `cx_string_grow_to`, given a copy of the capacity, as a list's is, so a string in a local keeps its pointer, length and capacity in registers ([lists](lists.md#in-c), D158). A `var` that starts as `String()` on each pass of a loop keeps its bytes' room from one pass to the next, as [a list does](lists.md#in-c), and gives it up where a list would. A literal's string has a capacity of 0, so its first push always takes the call, which copies the literal's bytes into a buffer of its own.
 - A rune that isn't ASCII is written with no branch on its length, when there are 4 bytes of room: all 4 are written, and the length counts the ones that belong to it. Text that isn't ASCII mixes lengths, so a branch on each would often guess wrong. A rune with less room than that goes through a call (D160).
 - A function with a loop that's given a `String` to change works on a copy of it, as one given a list does ([lists](lists.md#in-c), D159).
 

@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <charconv>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -14,15 +15,20 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <random>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 #ifdef __GLIBC__
 #include <malloc.h>
 #endif
 
+#include "analyze.h"
 #include "check.h"
+#include "contracts.h"
+#include "effects.h"
 #include "emit.h"
 #include "eval_fast.h"
 #include "expand.h"
@@ -106,13 +112,16 @@ const std::vector<HelpGroup>& help_groups() {
           {"build", "FILE", "build a program (`-o` names the output)"},
           {"check", "FILE", "check a program without building it"},
           {"test", "FILE [NAMES]", "run a file's @test functions, as many at once as there are processors; names pick tests"},
+          {"replay", "LOG [LOG | FILE]", "say what a log of std.replay holds, where two differ, or whether a program still does the same"},
           {"eval", "CODE", "run code and print its last value: `calx eval \"1 << 20\"`"}}},
         {"tools",
          {{"fmt", "PATHS", "format .calx files, or a folder's (`--check` changes nothing, `--stdin` reads standard input)"},
           {"lsp", "", "tell an editor about a file as it's written: errors, completion, definitions (docs/reference/editors.md)"},
           {"serve", "[FOLDER]", "serve a folder's files over HTTP on this machine (`--port N`, `--bind ADDRESS`)"},
           {"emit-c", "FILE", "print the C a program compiles to (`-o` names a file)"},
-          {"expand", "FILE", "print the code a program's attributes generate"}}},
+          {"expand", "FILE", "print the code a program's attributes generate"},
+          {"effects", "FILE", "say what each of a file's functions depends on: the clock, chance, files and so on (`--contracts`: whether it allocates, waits, copies or panics)"},
+          {"analyze", "FILE", "list where a program allocates and copies, and which loops clang couldn't make vectors of (`--all`, `--json`)"}}},
         {"calx itself",
          {{"update", "", "install the newest release (`--check`, `--nightly`, `--stable`, `--to V`, `--rollback`)"},
           {"doctor", "", "check that Calx can build and run programs, and say how to fix what's wrong"},
@@ -130,6 +139,8 @@ const std::vector<HelpGroup>& help_groups() {
           {"--cdylib", "", "build a C-ABI shared library and its C header, to load dynamically or link"},
           {"--plugin", "", "build a standalone C-ABI plugin (`--safe-only` by default, always with `--fuel`) with `calx_plugin_info` metadata"},
           {"--safe-only", "", "forbid `unsafe` and `extern` outside `std` and blessed SDK glue modules"},
+          {"--sealed", "", "build source nobody trusts: `--safe-only`, and no `@attribute` functions, `embed`, C or git of its own"},
+          {"--trust-package", "DIR", "with `--sealed`, trust the package in the folder DIR"},
           {"--allow-unsafe", "", "allow `unsafe` and `extern` in a `--plugin` build, stamping `trusted_required = true`"},
           {"--allow-unsafe-module", "MOD", "bless module `MOD` (or prefix) as SDK ABI glue allowed to use `unsafe` under `--safe-only`"},
           {"--xcframework", "", "build a static library for an iPhone and the simulator, in an XCFramework Xcode links"},
@@ -144,6 +155,12 @@ const std::vector<HelpGroup>& help_groups() {
           {"--no-line", "", "leave #line directives out of the C"},
           {"--json", "", "errors as JSON lines on standard output, for editors"},
           {"--stdin", "", "read the file from standard input; its path names it in errors"}}},
+        {"test options",
+         {{"--seed", "N", "make std.check's inputs from another seed, or from a `random` one"},
+          {"--inputs", "N", "try each property with N inputs"},
+          {"--replay", "INPUT", "run one test with an input a failure printed"},
+          {"--save", "", "keep the inputs that fail in FILE.cases, which are tried first from then on"},
+          {"--workers", "N", "run each test's `parallel for` loops on N workers"}}},
     };
     return groups;
 }
@@ -203,10 +220,17 @@ int usage(bool asked = false) {
         "  run       build a program and run it; arguments after -- go to the program\n"
         "  test      build a file's @test functions and run each, as many at once as there are\n"
         "            processors; names after the file pick the tests whose names hold one\n"
+        "  replay    say what a log of std.replay holds, or where it differs from another, or run a\n"
+        "            program with it: calx replay LOG [OTHER | FILE.calx [TEST]]\n"
         "  eval      run code given as one argument, and print its last expression's value:\n"
         "            calx eval \"1 << 20\", or calx eval \"let x = 3; x * x\"\n"
         "  emit-c    print the C a program compiles to (-o names a file)\n"
         "  expand    print the code a program's attributes generate\n"
+        "  effects   say what each of a file's functions depends on: the clock, chance, files and so on\n"
+        "            (--contracts: whether it allocates, waits, copies or panics)\n"
+        "  analyze   list where a program allocates, copies and waits, locks taken in different\n"
+        "            orders, large stack frames, and which loops clang couldn't make vectors of, with\n"
+        "            why (--all takes in the standard library, --json prints it for tools)\n"
         "  fmt       format .calx files in place, or those under a folder (--check changes nothing,\n"
         "            --stdin formats standard input to standard output)\n"
         "  serve     serve a folder's files over HTTP on this machine, as python -m http.server\n"
@@ -235,6 +259,10 @@ int usage(bool asked = false) {
         "  --plugin    build a standalone C-ABI plugin (--safe-only by default, always with --fuel)\n"
         "              with calx_plugin_info\n"
         "  --safe-only forbid unsafe and extern outside std and blessed SDK glue modules\n"
+        "  --sealed    build source nobody trusts: --safe-only, and no @attribute functions, embed,\n"
+        "              C or git of its own\n"
+        "  --trust-package DIR\n"
+        "              with --sealed, trust the package in the folder DIR\n"
         "  --allow-unsafe\n"
         "              permit unsafe and extern in a --plugin build, stamping trusted_required = true\n"
         "  --allow-unsafe-module MOD\n"
@@ -253,7 +281,15 @@ int usage(bool asked = false) {
         "  --verbose   print the clang commands\n"
         "  --no-line   leave #line directives out of the C\n"
         "  --json      print errors as JSON lines on standard output, for editors\n"
-        "  --stdin     read the file's text from standard input; the path names it in errors\n");
+        "  --stdin     read the file's text from standard input; the path names it in errors\n"
+        "\n"
+        "test options:\n"
+        "  --seed N    make std.check's inputs from another seed, or from a `random` one\n"
+        "  --inputs N  try each property with N inputs\n"
+        "  --replay INPUT\n"
+        "              run one test with an input a failure printed\n"
+        "  --save      keep the inputs that fail in FILE.cases, which are tried first from then on\n"
+        "  --workers N run each test's `parallel for` loops on N workers\n");
     return asked ? 0 : 2;
 }
 
@@ -275,6 +311,7 @@ struct Options {
     bool safe_only = false;  // `--safe-only`, forbid `unsafe`/`extern` outside `std` and blessed modules
     bool allow_unsafe = false;  // `--allow-unsafe`, opt-in for trusted `--plugin` builds
     std::vector<std::string> allow_unsafe_modules;  // `--allow-unsafe-module MOD`
+    Sealing sealing;  // `--sealed`, and `--trust-package DIR` (CLX-968)
     bool xcframework = false;  // `--xcframework`: a static library for iOS, both kinds, for Xcode (CLX-408)
     bool fuel = false;  // `--fuel`: a tick at each loop turn and function entry, for std.plugin's budgets (CLX-6)
     bool plugin_stack = false;
@@ -283,14 +320,43 @@ struct Options {
     bool verbose = false;
     bool line_directives = true;
     bool json = false;
+    bool contracts = false;  // `calx effects --contracts`: what a contract is about, rather than what it depends on
+    bool all = false;  // `--all`, for `analyze`: the standard library's code too
     bool stdin_text = false;
     // CLX-331: `-l NAME`, C libraries to link, and `-L FOLDER`, where to look for them, absolute.
     std::vector<std::string> libraries;
     std::vector<std::string> library_folders;
+    // `calx test`: how std.check makes its inputs, "" where the command line doesn't say.
+    std::string test_seed;
+    std::string test_inputs;
+    std::string test_replay;
+    std::string test_workers;
+    bool test_save = false;
 
     bool is_clib() const { return staticlib || cdylib || plugin; }
-    bool effective_safe_only() const { return safe_only || (plugin && !allow_unsafe); }
+    bool effective_safe_only() const { return safe_only || sealing.on || (plugin && !allow_unsafe); }
 };
+
+// `--trust-package DIR` or `--trust-package=DIR` at `argv[i]` (CLX-968): 1 if it was one, 0 if it's
+// something else, and 2, the status to stop with, if DIR isn't a package's folder.
+int trust_package_option(int argc, char** argv, int& i, Options& opt) {
+    std::string a = argv[i];
+    std::string v;
+    if (a.rfind("--trust-package=", 0) == 0) v = a.substr(16);
+    else if (a != "--trust-package") return 0;
+    else v = i + 1 < argc ? argv[++i] : "";
+    if (v.empty() || v[0] == '-') {
+        std::fprintf(stderr, "calx: --trust-package takes a package's folder, such as `--trust-package vendor/sdk`\n");
+        return 2;
+    }
+    std::string dir = real_folder(v);
+    if (!file_exists(dir + "/calx.toml")) {
+        std::fprintf(stderr, "calx: --trust-package takes a package's folder, and there's no calx.toml in %s\n", v.c_str());
+        return 2;
+    }
+    opt.sealing.trusted.push_back(std::move(dir));
+    return 1;
+}
 
 int allow_unsafe_module_option(int argc, char** argv, int& i, Options& opt) {
     std::string a = argv[i];
@@ -306,14 +372,133 @@ int allow_unsafe_module_option(int argc, char** argv, int& i, Options& opt) {
     return 1;
 }
 
+// Reads one of `calx test`'s own options at `argv[i]`: 0 if it isn't one, 1 if it's read, 2 after an
+// error.
+int test_option(int argc, char** argv, int& i, Options& opt) {
+    std::string a = argv[i];
+    if (a == "--save") {
+        opt.test_save = true;
+        return 1;
+    }
+    for (auto [name, into, what] : {std::tuple{"--seed", &opt.test_seed, "a whole number of up to 64 bits, or `random`"},
+                                    std::tuple{"--inputs", &opt.test_inputs, "how many inputs each property is tried with"},
+                                    std::tuple{"--workers", &opt.test_workers, "how many workers `parallel for` has, 1 to 1024"},
+                                    std::tuple{"--replay", &opt.test_replay, "an input a failing test printed"}}) {
+        std::string eq = std::string(name) + "=";
+        if (a.rfind(eq, 0) == 0) *into = a.substr(eq.size());
+        else if (a != name) continue;
+        else *into = i + 1 < argc ? argv[++i] : "";
+        bool number = !into->empty() && into->size() <= 20 && into->find_first_not_of("0123456789") == std::string::npos;
+        std::uint64_t n = 0;
+        number = number && std::from_chars(into->data(), into->data() + into->size(), n).ec == std::errc();
+        bool good = into == &opt.test_replay ? !into->empty() && (*into)[0] != '-'
+                    : into == &opt.test_seed ? number || *into == "random"
+                                             : number && into->find_first_not_of('0') != std::string::npos;
+        if (into == &opt.test_workers) good = good && into->size() <= 4 && std::stoi(*into) <= 1024;
+        if (!good) {
+            std::fprintf(stderr, "calx: %s takes %s\n", name, what);
+            return 2;
+        }
+        return 1;
+    }
+    return 0;
+}
+
+// The file beside a test's that keeps the inputs that failed.
+std::string cases_file(const std::string& input) {
+    std::filesystem::path cases = input;
+    cases.replace_extension(".cases");
+    return cases.string();
+}
+
+// `word` as one word of a command that can be pasted. In double quotes PowerShell, sh and cmd all read
+// the same, unless it holds what one of them looks into there, and then in single ones. PowerShell
+// takes the curly quotes for the straight ones.
+std::string shell_word(const std::string& word) {
+    if (word.empty()) return "\"\"";
+    if (word.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-./:+=") == std::string::npos) return word;
+    auto holds = [&](std::initializer_list<const char*> any) {
+        return std::any_of(any.begin(), any.end(), [&](const char* x) { return word.find(x) != std::string::npos; });
+    };
+    if (!holds({"\"", "$", "`", "!", "\\\\", "\xE2\x80\x9C", "\xE2\x80\x9D", "\xE2\x80\x9E"}) && word.back() != '\\') return "\"" + word + "\"";
+    if (!holds({"'", "\xE2\x80\x98", "\xE2\x80\x99", "\xE2\x80\x9A", "\xE2\x80\x9B"})) return "'" + word + "'";
+    // With both it's in pieces, each in the kind that takes it. PowerShell joins them only after a letter
+    // or the like that's in neither, so a path that has none at its start is from this folder.
+    bool bare = std::isalnum(static_cast<unsigned char>(word[0])) || word[0] == '_' || word[0] == '.' || word[0] == '/';
+    std::string out = bare ? word.substr(0, 1) : "./";
+    bool twice = false, open = false;  // in double quotes, and in any
+    for (std::size_t i = bare ? 1 : 0; i < word.size();) {
+        std::size_t n = 1;
+        while (i + n < word.size() && (static_cast<unsigned char>(word[i + n]) & 0xC0) == 0x80) n++;
+        std::string letter = word.substr(i, n);
+        bool single = letter == "'" || letter == "\xE2\x80\x98" || letter == "\xE2\x80\x99" || letter == "\xE2\x80\x9A" || letter == "\xE2\x80\x9B";
+        if (!open || single != twice) {
+            if (open) out += twice ? '"' : '\'';
+            out += single ? '"' : '\'';
+            twice = single;
+            open = true;
+        }
+        out += letter;
+        i += n;
+    }
+    return open ? out + (twice ? '"' : '\'') : out;
+}
+
+// The command that runs this file's tests in the same way, up to the name of one.
+std::string test_command(const Options& opt) {
+    std::string c = "calx test";
+    auto add = [&](const std::string& word) { c += " " + shell_word(word); };
+    if (opt.mode == BuildMode::release) add("--release");
+    if (opt.fuel) add("--fuel");
+    if (opt.plugin_stack) add("--plugin-stack");
+    if (opt.cpu_given) add("--cpu"), add(opt.cpu);
+    for (const std::string& l : opt.libraries) add("-l"), add(l);
+    for (std::string f : opt.library_folders) {
+        // Windows PowerShell hands a program `"C:\my libs\"`, whose last quote is then one of the name's.
+        while (f.size() > 3 && (f.back() == '\\' || f.back() == '/')) f.pop_back();
+        add("-L"), add(f);
+    }
+    if (!opt.test_workers.empty()) add("--workers"), add(opt.test_workers);
+    add(opt.input);
+    return c;
+}
+
+// Tells the tests how they were asked to run, which std.check reads, and `mark`, which begins each
+// line std.check prints for `calx test`, so nothing a test prints itself is taken for one.
+void set_test_environment(const Options& opt, const std::string& mark) {
+    std::string seed = opt.test_seed;
+    if (seed == "random") {
+        std::random_device rd;
+        seed = std::to_string((static_cast<std::uint64_t>(rd()) << 32) ^ rd());
+    }
+    auto put = [](const char* name, const std::string& value) {
+        // One that isn't given is taken out, as a test can run `calx test` itself.
+        if (value.empty()) unset_environment(name);
+        else set_environment(name, value);
+    };
+    put("CALX_TEST_SEED", seed);
+    put("CALX_TEST_INPUTS", opt.test_inputs);
+    put("CALX_TEST_WORKERS", opt.test_workers);
+    put("CALX_TEST_REPLAY", opt.test_replay);
+    put("CALX_TEST_SAVE", opt.test_save ? "1" : "");
+    put("CALX_TEST_COMMAND", test_command(opt));
+    // Absolute, as a test can go to another folder first.
+    std::error_code ec;
+    std::filesystem::path cases = std::filesystem::absolute(cases_file(opt.input), ec);
+    put("CALX_TEST_CASES", ec ? cases_file(opt.input) : cases.string());
+    put("CALX_TEST_CASES_NAME", cases_file(opt.input));
+    put("CALX_TEST_MARK", mark);
+}
+
 CheckOptions check_options_for(const Options& opt, const PackageSet* packages) {
     CheckOptions co;
-    co.need_main = opt.command != "check" && opt.command != "test";
+    co.need_main = opt.command != "check" && opt.command != "test" && opt.command != "effects";
     co.library = opt.library;
     co.c_library = opt.is_clib();
     co.c_library_kind = opt.plugin ? "plugin" : opt.cdylib ? "shared library" : "static library";
     co.plugin = opt.plugin;
     co.safe_only = opt.effective_safe_only();
+    co.sealed = opt.sealing.on;
     co.allow_unsafe_modules = opt.allow_unsafe_modules;
     co.target = opt.target;
     if (packages && packages->any()) {
@@ -336,6 +521,7 @@ EmitOptions emit_options_for(const Options& opt) {
     eo.plugin_stack = opt.plugin_stack;
     eo.plugin_interrupt = opt.plugin_interrupt;
     eo.wasm32 = is_wasm(opt.target);
+    eo.ptr32 = is_32bit(opt.target);
     eo.calx_version = CALX_VERSION;
     return eo;
 }
@@ -411,7 +597,8 @@ int target_option(int argc, char** argv, int& i, Options& opt) {
 }
 
 bool is_command(const std::string& c) {
-    return c == "check" || c == "build" || c == "run" || c == "test" || c == "eval" || c == "emit-c" || c == "expand";
+    return c == "check" || c == "build" || c == "run" || c == "test" || c == "eval" || c == "emit-c" || c == "expand" ||
+           c == "effects" || c == "analyze";
 }
 
 // `calx [options] file.calx args...` is `calx run [options] file.calx -- args...`, as `python
@@ -461,12 +648,31 @@ int direct_run(int argc, char** argv, Options& opt) {
     return 0;
 }
 
-// CLX-87: runs each test the program was built with in a process of its own, so a panic or a
-// crash fails only that test, as many at once as there are processors, and reports them in the
-// order they're written, each as soon as those before it have. What a test wrote is shown only
-// if it failed. 0 if every test passed.
-int run_tests(const std::string& exe, const std::vector<std::string>& names, const std::vector<std::string>& filters) {
-    auto t0 = std::chrono::steady_clock::now();
+// Adds the inputs that failed, a line each, to the file `calx test` tries them from.
+bool save_cases(const std::string& path, const std::vector<std::string>& lines) {
+    std::string had, more;
+    std::error_code ec;
+    if (!read_file(path, had) && std::filesystem::exists(long_path(path), ec)) return false;
+    if (had.empty()) more = "# Inputs that failed once, which `calx test` tries first. `calx test --save` adds them.\n";
+    else if (had.back() != '\n') more = "\n";
+    std::size_t none = more.size();
+    for (const std::string& line : lines) {
+        if (("\n" + had + more).find("\n" + line + "\n") == std::string::npos) more += line + "\n";
+    }
+    if (more.size() == none) return true;
+    // Only added to, so another run that ends at once keeps what it adds.
+    std::ofstream out(long_path(path), std::ios::binary | std::ios::app);
+    out << more << std::flush;
+    return out.good();
+}
+
+// The tests the command line picks, by their places in `names`, or none and `status`, once it has said
+// what's wrong.
+std::vector<std::size_t> pick_tests(const std::vector<std::string>& names, const Options& opt, int& status) {
+    const std::vector<std::string>& filters = opt.filters;
+    // An input is one test's, so that's the one whose name is the filter, or the only one that holds it.
+    bool one = !opt.test_replay.empty();
+    status = 1;
     std::vector<std::size_t> chosen;
     for (std::size_t i = 0; i < names.size(); i++) {
         bool picked = filters.empty();
@@ -477,8 +683,30 @@ int run_tests(const std::string& exe, const std::vector<std::string>& names, con
         std::string list;
         for (const std::string& f : filters) list += (list.empty() ? "`" : ", `") + f + "`";
         std::fprintf(stderr, "calx: no test's name holds %s\n", list.c_str());
-        return 1;
+        return {};
     }
+    if (one && chosen.size() > 1) {
+        std::vector<std::size_t> exact;
+        for (std::size_t k : chosen) {
+            if (filters.size() == 1 && names[k] == filters[0]) exact.push_back(k);
+        }
+        if (exact.size() != 1) {
+            std::fprintf(stderr, "calx: --replay is for one test; name it after the file\n");
+            status = 2;
+            return {};
+        }
+        chosen = exact;
+    }
+    return chosen;
+}
+
+// CLX-87: report tests in source order. Each panic or crash fails only its own test.
+int run_tests(const std::string& exe, const std::vector<std::string>& names, const Options& opt, const std::string& mark) {
+    std::vector<std::string> to_save;
+    auto t0 = std::chrono::steady_clock::now();
+    int status = 0;
+    std::vector<std::size_t> chosen = pick_tests(names, opt, status);
+    if (chosen.empty()) return status;
     std::error_code ec;
     std::filesystem::path dir = std::filesystem::path(cache_dir()) / "tests" / unique_stamp();
     bool need_dir = true;
@@ -659,7 +887,7 @@ int run_tests(const std::string& exe, const std::vector<std::string>& names, con
                     if (read_ok) {
                         res.status = rep.status;
                         res.ms = rep.ms;
-                        if (rep.status != 0) res.output = read_all_h(out_h);
+                        res.output = read_all_h(out_h);
                         if (rep.recycle != 0) (void)stop_worker();
                     } else {
                         int st = stop_worker();
@@ -837,7 +1065,7 @@ int run_tests(const std::string& exe, const std::vector<std::string>& names, con
                     if (read_ok) {
                         res.status = rep.status;
                         res.ms = rep.ms;
-                        if (rep.status != 0) res.output = read_all_fd(out_fd);
+                        res.output = read_all_fd(out_fd);
                         if (rep.recycle != 0) (void)stop_worker();
                     } else {
                         int st = stop_worker();
@@ -904,6 +1132,11 @@ int run_tests(const std::string& exe, const std::vector<std::string>& names, con
             }
             r = std::move(results[k]);
         }
+        // An input for another test, or for a check this one no longer makes, tries nothing.
+        if (r.status == 0 && !opt.test_replay.empty() && r.output.find(mark + "replay: held") == std::string::npos) {
+            r.status = 1;
+            r.output += "nothing in it took the input of --replay, so it tested nothing\n";
+        }
         std::string took;
         if (c.color) {
             std::string t = term::duration(r.ms / 1000.0);
@@ -913,6 +1146,15 @@ int run_tests(const std::string& exe, const std::vector<std::string>& names, con
             passed++;
             if (c.color) std::printf("  %s %s%s\n", term::tick(c).c_str(), term::pad(name, name_width).c_str(), took.c_str());
             else std::printf("ok    %s\n", name.c_str());
+            // What std.check has to say about a test that passes.
+            const std::string note = mark + "note: ";
+            for (std::size_t at = 0; (at = r.output.find(note, at)) != std::string::npos;) {
+                std::size_t end = std::min(r.output.find('\n', at), r.output.size());
+                std::string line = r.output.substr(at, end - at);
+                if (!line.empty() && line.back() == '\r') line.pop_back();
+                std::printf("      %s\n", line.c_str() + note.size());
+                at = end;
+            }
         } else {
             failed++;
             std::string why = r.status < 0 ? "it couldn't start" : "exit status " + std::to_string(r.status);
@@ -931,6 +1173,13 @@ int run_tests(const std::string& exe, const std::vector<std::string>& names, con
                 if (end == std::string::npos) end = r.output.size();
                 std::string line = r.output.substr(at, end - at);
                 if (!line.empty() && line.back() == '\r') line.pop_back();
+                if (std::size_t own = line.find(mark); own != std::string::npos) {
+                    line.erase(own, mark.size());
+                    if (opt.test_save && line.compare(own, 6, "save: ") == 0) {
+                        to_save.push_back(line.substr(own + 6));
+                        line.replace(own, std::string::npos, "  saved in " + cases_file(opt.input));
+                    }
+                }
                 std::printf("%s%s\n", margin.c_str(), line.c_str());
                 at = end + 1;
             }
@@ -940,6 +1189,9 @@ int run_tests(const std::string& exe, const std::vector<std::string>& names, con
     std::fflush(stdout);
     for (std::thread& t : pool) t.join();
     std::filesystem::remove_all(dir, ec);
+    if (!to_save.empty() && !save_cases(cases_file(opt.input), to_save)) {
+        std::fprintf(stderr, "calx: can't write %s, so nothing was saved\n", cases_file(opt.input).c_str());
+    }
     if (c.color) {
         // The passes and failures as a bar, green into red, then in words.
         std::string tally = term::ratio(c, {{passed, term::Tone::good}, {failed, term::Tone::bad}}, 24) + "  " +
@@ -993,6 +1245,7 @@ struct Front {
         loader = std::make_unique<ModuleLoader>(pc, sources, home, home_error);
         PackageOptions po;
         po.enabled = packages;
+        po.sealing = opt.sealing;
         loader->use_packages(po);
         loader->load(file);
         double load_ms = ms(t0);
@@ -1009,6 +1262,7 @@ struct Front {
             if (opt.command == "expand") xo.shown = &shown;
             xo.answer_file = &expand_answer;
             xo.printed = &expand_printed;
+            xo.sealing = opt.sealing;
             if (capture_incr) {
                 xo.closure_modules = &attr_closure_mods;
                 xo.generated_by_module = &generated_by_mod;
@@ -1031,6 +1285,11 @@ struct Front {
             CheckOptions co = check_options_for(opt, &loader->packages());
             check_program(CheckContext{sources, names, arena, diags, types}, modules, program, co,
                           capture_incr ? &incr_check : nullptr);
+            // `calx effects` lists what a function does, whether it may or not.
+            if (opt.command != "effects") {
+                if (!diags.has_errors()) check_effects(program, sources, names, emit_options_for(opt), diags);
+                if (!diags.has_errors()) check_contracts(program, sources, names, emit_options_for(opt), diags);
+            }
         }
         double check_ms = ms(t2);
         if (detail) {
@@ -1265,6 +1524,15 @@ fn main() {
 }
 )";
 
+// The program `calx replay` builds. What it does is in std, beside the logs' format, so there's one
+// reader of it.
+const char* const kReplayProgram = R"(import std.replay.command.{run}
+
+fn main() {
+    run()
+}
+)";
+
 int serve_usage(FILE* to) {
     std::fputs("usage: calx serve [folder] [--port N] [--bind ADDRESS]\n"
                "\n"
@@ -1404,6 +1672,8 @@ std::vector<std::string> record_key_strings(const Options& opt) {
                                     env("DEVELOPER_DIR")};  // which Xcode, whose SDKs a build for iOS takes
     if (opt.is_clib()) key.push_back("clib:" + std::filesystem::path(build_output_path(opt)).filename().string());
     for (const std::string& m : opt.allow_unsafe_modules) key.push_back("--allow-unsafe-module=" + m);
+    if (opt.sealing.on) key.push_back("--sealed");
+    for (const std::string& t : opt.sealing.trusted) key.push_back("--trust-package=" + t);
     for (const std::string& l : opt.libraries) key.push_back("-l" + l);
     for (const std::string& f : opt.library_folders) key.push_back("-L" + f);
     return key;
@@ -1432,14 +1702,14 @@ void cant_run(const std::string& exe) {
     std::fprintf(stderr, "calx: can't run %s%s%s\n", exe.c_str(), why.empty() ? "" : ": ", why.c_str());
 }
 
-// Where `run`, `test` and `serve` start the program `exe` they built (CLX-432): on Windows a path
+// Where `run`, `test`, `serve` and `replay` start the program `exe` they built (CLX-432): on Windows a path
 // of its own for each script, by its full path, and each kind and mode of build, so the
 // firewall's answer for it holds when it's built again. It's named for the script, and for its
 // folder too when the script is `main`, so the firewall's question says which program asks.
-RunPath run_path(const Options& opt, bool serve, const std::string& exe) {
+RunPath run_path(const Options& opt, bool ours, const std::string& exe) {
     namespace fs = std::filesystem;
-    std::string where = "serve", name = "calx-serve";
-    if (!serve) {
+    std::string where = opt.command, name = "calx-" + opt.command;
+    if (!ours) {
         std::error_code ec;
         fs::path full = fs::absolute(fs::path(opt.input), ec).lexically_normal();
         where = full.string();
@@ -1455,9 +1725,17 @@ RunPath run_path(const Options& opt, bool serve, const std::string& exe) {
     return RunPath(exe, {"run", where, kind, mode}, name);
 }
 
+// What starts a program built for another system, with its path and arguments after it: the
+// program CALX_RUNNER names, such as QEMU's `qemu-arm`, or "" if there's none or the program is
+// for this one (CLX-936).
+std::string runner_of(const Options& opt) {
+    const char* v = opt.target == kHost ? nullptr : std::getenv("CALX_RUNNER");
+    return v ? v : "";
+}
+
 // What `run`, `build` and `test` do with the program they built, or found unchanged in the cache,
 // `reused` saying which, the build having started at `t0`.
-int finish(const Options& opt, bool serve, const std::string& exe, const std::vector<std::string>& tests,
+int finish(const Options& opt, bool ours, const std::string& exe, const std::vector<std::string>& tests,
            std::chrono::steady_clock::time_point t0, bool reused) {
     if (opt.command == "build") {
         std::string out = build_output_path(opt);
@@ -1532,11 +1810,14 @@ int finish(const Options& opt, bool serve, const std::string& exe, const std::ve
         }
         return status;
     }
-    RunPath at = run_path(opt, serve, exe);
+    RunPath at = run_path(opt, ours, exe);
     if (opt.verbose) std::fprintf(stderr, "running %s\n", at.path().c_str());
     if (opt.command == "test") {
         set_run_environment(opt.input);
-        return run_tests(at.path(), tests, opt.filters);
+        std::random_device rd;
+        const std::string mark = "calx-" + std::to_string(rd()) + "-" + std::to_string(rd()) + " ";
+        set_test_environment(opt, mark);
+        return run_tests(at.path(), tests, opt, mark);
     }
     std::vector<std::string> run = {at.path()};
     run.insert(run.end(), opt.program_args.begin(), opt.program_args.end());
@@ -1546,8 +1827,12 @@ int finish(const Options& opt, bool serve, const std::string& exe, const std::ve
     // `sys.argv[0]`, rather than the cached program's path, so `std.env.program()` names it.
     // Its full path is `std.env.script()`, as Python's `__file__` is, and this compiler's is in
     // CALX, as Python's `sys.executable` is.
-    if (!serve) set_run_environment(opt.input);
-    int status = run_last(run, serve ? opt.command : opt.input, &at);
+    // `calx replay`'s program starts this compiler, which it finds the same way.
+    if (!ours || opt.command == "replay") set_run_environment(opt.input);
+    // The runner is argv[0] itself, so it gets its own path there.
+    std::string runner = runner_of(opt);
+    if (!runner.empty()) run.insert(run.begin(), runner);
+    int status = run_last(run, !runner.empty() ? "" : ours ? opt.command : opt.input, &at);
     if (status < 0) {
         cant_run(at.path());
         return 1;
@@ -1740,16 +2025,21 @@ int main(int argc, char** argv) {
         return run_check_batch(rest[1], rest[2]);
     }
     if (opt.command == "lsp") return run_lsp(rest);
-    bool serve = opt.command == "serve";
-    if (serve) {
+    // Whether the program is one of the compiler's own, so there's no file to read or watch.
+    bool ours = opt.command == "serve" || opt.command == "replay";
+    if (opt.command == "serve") {
         int status = serve_options(rest, opt);
         if (status >= 0) return status;
     }
-    bool direct = !is_command(opt.command) && !serve;
+    if (opt.command == "replay") {
+        opt.input = "replay";
+        opt.program_args = rest;
+    }
+    bool direct = !is_command(opt.command) && !ours;
     if (direct) {
         if (int status = direct_run(argc, argv, opt)) return status;
     }
-    for (int i = 2; i < argc && !direct && !serve; i++) {
+    for (int i = 2; i < argc && !direct && !ours; i++) {
         std::string a = argv[i];
         if (a == "--") {
             for (int j = i + 1; j < argc; j++) opt.program_args.push_back(argv[j]);
@@ -1775,6 +2065,10 @@ int main(int argc, char** argv) {
             opt.plugin_interrupt = true;
         } else if (a == "--safe-only") {
             opt.safe_only = true;
+        } else if (a == "--sealed") {
+            opt.sealing.on = true;
+        } else if (int got = trust_package_option(argc, argv, i, opt)) {
+            if (got == 2) return 2;
         } else if (a == "--allow-unsafe") {
             opt.allow_unsafe = true;
         } else if (int got = allow_unsafe_module_option(argc, argv, i, opt)) {
@@ -1787,8 +2081,18 @@ int main(int argc, char** argv) {
             opt.line_directives = false;
         } else if (a == "--json") {
             opt.json = true;
+        } else if (a == "--contracts" && opt.command == "effects") {
+            opt.contracts = true;
+        } else if (a == "--runtime" && opt.command == "effects") {
+            std::string list = list_runtime();
+            std::fwrite(list.data(), 1, list.size(), stdout);
+            return 0;
+        } else if (a == "--all" && opt.command == "analyze") {
+            opt.all = true;
         } else if (a == "--stdin") {
             opt.stdin_text = true;
+        } else if (int got = opt.command == "test" ? test_option(argc, argv, i, opt) : 0) {
+            if (got == 2) return 2;
         } else if (int got = cpu_option(argc, argv, i, opt)) {
             if (got == 2) return 2;
         } else if (int got = target_option(argc, argv, i, opt)) {
@@ -1834,6 +2138,29 @@ int main(int argc, char** argv) {
         }
     }
     if (!opt.json) update_notice();
+    if (opt.command == "analyze") {
+        // What it says is of a release build, and of this system's, whose clang it asks.
+        opt.mode = BuildMode::release;
+        if (opt.target != kHost) {
+            std::fprintf(stderr, "calx: `calx analyze` looks at a program as it's built for this %s; leave out --target\n",
+                         target_label(kHost).c_str());
+            return 2;
+        }
+        if (!opt.line_directives) {
+            std::fprintf(stderr, "calx: `calx analyze` finds its places by the C's #line directives; leave out --no-line\n");
+            return 2;
+        }
+        if (opt.library || opt.is_clib()) {
+            std::fprintf(stderr, "calx: `calx analyze` takes a program, not a library; give it one that calls the library's functions\n");
+            return 2;
+        }
+        const char* unused = !opt.output.empty() ? "-o" : opt.verbose ? "--verbose" : opt.timings ? "--timings" : !opt.libraries.empty() ? "-l"
+                             : !opt.library_folders.empty() ? "-L" : nullptr;
+        if (unused) {
+            std::fprintf(stderr, "calx: `calx analyze` builds no program; leave out %s\n", unused);
+            return 2;
+        }
+    }
     if (opt.library && opt.command == "run") {
         std::fprintf(stderr, "calx: a library doesn't run by itself; build it with `calx build --lib`, and open it from a program\n");
         return 2;
@@ -1865,17 +2192,18 @@ int main(int argc, char** argv) {
                              "binds it; build the library with `--plugin` to count its ticks against a host's std.plugin budget\n");
         return 2;
     }
-    if (opt.staticlib && opt.command != "build" && opt.command != "check" && opt.command != "emit-c") {
+    const bool only_builds = opt.command == "build" || opt.command == "check" || opt.command == "emit-c" || opt.command == "effects";
+    if (opt.staticlib && !only_builds) {
         std::fprintf(stderr, "calx: a static library doesn't run by itself; build it with `calx build --staticlib`, and link it "
                              "into a program\n");
         return 2;
     }
-    if (opt.cdylib && opt.command != "build" && opt.command != "check" && opt.command != "emit-c") {
+    if (opt.cdylib && !only_builds) {
         std::fprintf(stderr, "calx: a shared library doesn't run by itself; build it with `calx build --cdylib`, and load or link it "
                              "from a program\n");
         return 2;
     }
-    if (opt.plugin && opt.command != "build" && opt.command != "check" && opt.command != "emit-c") {
+    if (opt.plugin && !only_builds) {
         std::fprintf(stderr, "calx: a plugin doesn't run by itself; build it with `calx build --plugin`, and load it from a host\n");
         return 2;
     }
@@ -1883,12 +2211,27 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "calx: --safe-only forbids `unsafe` and `extern`, and --allow-unsafe permits them; pick one\n");
         return 2;
     }
+    if (opt.sealing.on && (opt.allow_unsafe || !opt.allow_unsafe_modules.empty())) {
+        std::fprintf(stderr, "calx: --sealed goes by the package code is from, not its module's name; name the package's folder with "
+                             "`--trust-package` in place of `%s`\n", opt.allow_unsafe ? "--allow-unsafe" : "--allow-unsafe-module");
+        return 2;
+    }
+    if (!opt.sealing.trusted.empty() && !opt.sealing.on) {
+        std::fprintf(stderr, "calx: --trust-package is for `--sealed` builds; every package is trusted without it\n");
+        return 2;
+    }
+    if (opt.sealing.on && !only_builds && opt.command != "expand" && opt.command != "analyze") {
+        std::fprintf(stderr, "calx: --sealed is about what a build does, and `calx %s` runs the program too; use it with `build`, `check`, "
+                             "`emit-c`, `effects`, `analyze` or `expand`\n", opt.command.c_str());
+        return 2;
+    }
     if (opt.allow_unsafe && !opt.plugin) {
         std::fprintf(stderr, "calx: --allow-unsafe is for `--plugin` builds, which enforce `--safe-only` by default\n");
         return 2;
     }
     // CLX-409: what's built for another system runs there, not here, so it's built, or checked.
-    if (opt.target != kHost && opt.command != "build" && opt.command != "check" && opt.command != "emit-c") {
+    // With CALX_RUNNER, `calx run` starts it with that, such as an emulator (CLX-936).
+    if (opt.target != kHost && !(opt.command == "run" && !runner_of(opt).empty()) && !only_builds) {
         std::fprintf(stderr, "calx: a program built for %s doesn't run on this %s; build it with `calx build --target %s`%s\n",
                      target_name(opt.target).c_str(), target_label(kHost).c_str(), target_name(opt.target).c_str(),
                      opt.target.os == Os::ios ? ", or `--staticlib` for an app to link" : "");
@@ -1905,6 +2248,11 @@ int main(int argc, char** argv) {
         const char* flag = opt.library ? "--lib" : opt.staticlib ? "--staticlib" : opt.cdylib ? "--cdylib" : "--plugin";
         std::fprintf(stderr, "calx: wasm32 builds a .wasm module directly; leave out `%s` and export functions with `@export_c`\n",
                      flag);
+        return 2;
+    }
+    // Everything is linked into a program for armv7-linux, which can't open a library (CLX-936).
+    if ((opt.library || opt.staticlib || opt.cdylib || opt.plugin) && is_armv7(opt.target)) {
+        std::fprintf(stderr, "calx: only programs can be built for armv7-linux so far, not libraries or plugins\n");
         return 2;
     }
     // The wasm32 runtime has no fuel counter, stack floor or std.plugin calls to stop a run with.
@@ -1934,8 +2282,9 @@ int main(int argc, char** argv) {
     // program it made, which is still in the cache, without reading or checking anything.
     std::int64_t started = stamp_now();
     std::string record;
-    // Nothing's checked out around code given on the command line or by an editor (CLX-847).
-    std::string main_file = opt.command == "eval" || serve || opt.stdin_text ? std::string() : opt.input;
+    // Nothing's checked out around code given on the command line or by an editor (CLX-847). A sealed
+    // build doesn't ask, as a repository's own settings can name programs for git to run (CLX-968).
+    std::string main_file = opt.command == "eval" || ours || opt.stdin_text || opt.sealing.on ? std::string() : opt.input;
     if ((opt.command == "run" || opt.command == "build" || opt.command == "test" || opt.command == "check") &&
         !opt.stdin_text && !opt.xcframework && (!opt.json || opt.command == "check")) {
         record = record_for(opt);
@@ -1954,7 +2303,7 @@ int main(int argc, char** argv) {
             }
             if (opt.timings) std::fprintf(stderr, "nothing changed: reused the cached program (%.1f ms)\n", ms(t0));
             opt.library_folders = found.library_folders;
-            return finish(opt, serve, found.exe, found.tests, t0, true);
+            return finish(opt, ours, found.exe, found.tests, t0, true);
         }
     }
     bool color = term::err().color;
@@ -1965,7 +2314,7 @@ int main(int argc, char** argv) {
         building.emplace("Building " + opt.input);
     }
     auto front = std::make_unique<Front>();
-    bool incr_eligible = !serve && !opt.xcframework && !opt.plugin && !opt.effective_safe_only() && !is_wasm(opt.target) &&
+    bool incr_eligible = !ours && !opt.xcframework && !opt.plugin && !opt.effective_safe_only() && !is_wasm(opt.target) &&
                          (opt.command == "check" || opt.command == "build" || opt.command == "run" || opt.command == "test");
     std::string incr_path = incr_eligible ? incr_manifest_for(opt) : std::string();
     IncrManifest incr_manifest;
@@ -2061,8 +2410,8 @@ int main(int argc, char** argv) {
                 plain->check(plain->sources.add("eval", eval_program(code, false)), opt, color);
                 if (plain->ok()) front = std::move(plain);
             }
-        } else if (serve) {
-            front->check(front->sources.add("serve", kServeProgram), opt, color);
+        } else if (ours) {
+            front->check(front->sources.add(opt.command, opt.command == "serve" ? kServeProgram : kReplayProgram), opt, color);
         } else {
             std::uint32_t file;
             if (opt.stdin_text) {
@@ -2106,6 +2455,12 @@ int main(int argc, char** argv) {
             std::printf("%s// %s, in %s\n%s", i ? "\n" : "", shown[i].what.c_str(), shown[i].path.c_str(),
                         shown[i].code.c_str());
         }
+        return 0;
+    }
+    if (opt.command == "effects") {
+        std::string list = opt.contracts ? list_contracts(program, sources, names, emit_options_for(opt), opt.json)
+                                         : list_effects(program, sources, names, emit_options_for(opt), opt.json);
+        std::fwrite(list.data(), 1, list.size(), stdout);
         return 0;
     }
     double front_ms = ms(t0) - emit_ms;
@@ -2274,6 +2629,19 @@ int main(int argc, char** argv) {
     if (!find_toolchain(tc, error)) {
         std::fprintf(stderr, "calx: %s\n", error.c_str());
         return 1;
+    }
+    if (opt.command == "analyze") {
+        AnalyzeOptions ao;
+        ao.input = opt.input;
+        ao.cpu = march;
+        ao.json = opt.json;
+        ao.all = opt.all;
+        if (front->loader) {
+            const std::vector<Package>& packages = front->loader->packages().packages;
+            if (!packages.empty()) ao.own = packages[0].dir;
+            for (std::size_t i = 1; i < packages.size(); i++) ao.others.push_back(packages[i].dir);
+        }
+        return analyze(program, sources, names, files, tc, ao);
     }
     std::vector<std::string> c_sources;
     for (CFile& f : files) c_sources.push_back(std::move(f.text));
@@ -2516,7 +2884,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "front end: %.1f ms, emit: %.1f ms, clang: %.1f ms, link: %.1f ms%s\n", front_ms, emit_ms,
                      b.compile_ms, b.link_ms, b.reused ? " (reused the cached program)" : "");
     }
-    if (!record.empty()) {
+    if (!record.empty() && !b.stale_profile) {
         made.exe = b.exe;
         made.checkout = b.checkout;
         save_record(record, made, started);
@@ -2526,5 +2894,5 @@ int main(int argc, char** argv) {
     // is left for the system to free as the process ends: freeing its many small pieces one at a
     // time took a cached build of a program that uses std.regex half a millisecond (CLX-240).
     (void)front.release();
-    return finish(opt, serve, b.exe, tests, t0, b.reused);
+    return finish(opt, ours, b.exe, tests, t0, b.reused);
 }

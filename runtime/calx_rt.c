@@ -138,10 +138,21 @@ extern int __ulock_wake(uint32_t operation, void* addr, uint64_t wake_value);
 #else
 #include <linux/futex.h>
 #include <sys/syscall.h>
-#if defined(__aarch64__)
+#if defined(__aarch64__) || !defined(__GLIBC__)
 #include <sys/auxv.h>
 #endif
+#ifndef __GLIBC__
+#include <sys/resource.h>
 #endif
+#endif
+#endif
+#include "calx_probe.h"
+
+#ifdef CX_PROBE
+/* --- std.probe ---------------------------------------------------------------------------- */
+
+_Thread_local cx_u64 cx_probe_counts[CX_PROBE_COUNTS];
+void cx_probe_read(cx_u64* out) { memcpy(out, cx_probe_counts, sizeof cx_probe_counts); }
 #endif
 
 /* --- output ------------------------------------------------------------------------------- */
@@ -545,6 +556,8 @@ void cx_signal_exit(void) {
  * would count, and whether this is one of them. */
 static cx_usize services_live;
 _Thread_local int par_service;
+/* Whether this is the thread a program's `main` runs on, whose loops have the main pool. */
+_Thread_local int cx_rt_main_thread;
 
 void cx_service_started(void) {
     __atomic_store_n(&out_shared, 1, __ATOMIC_RELEASE);
@@ -570,6 +583,9 @@ static void globals_end(void) {
  * system and overflow on another. It's address space kept for the stack, not memory: pages are
  * only taken as the stack grows into them. */
 #define CX_THREAD_STACK ((cx_usize)8 << 20)
+#if defined(__arm__)
+#define CX_ARM_GUARD ((cx_usize)2 << 20)
+#endif
 
 /* A call that goes past the end of the stack panics, as any other bug does, with the message and
  * the trace. The panic runs on stack kept for it: on Windows the end of the thread's own, which
@@ -658,6 +674,8 @@ static uintptr_t fault_pc(void* context) {
     return (uintptr_t)u->uc_mcontext.gregs[REG_RIP];
 #elif defined(__linux__) && defined(__aarch64__)
     return (uintptr_t)u->uc_mcontext.pc;
+#elif defined(__linux__) && defined(__arm__)
+    return (uintptr_t)u->uc_mcontext.arm_pc;
 #else
     (void)u;
     return 0;
@@ -665,6 +683,13 @@ static uintptr_t fault_pc(void* context) {
 }
 
 uintptr_t cx_signal_pc(void* context) { return fault_pc(context); }
+
+#if defined(__arm__)
+void cx_stack_bounds(uintptr_t* low, uintptr_t* high) {
+    *low = stack_low;
+    *high = stack_high;
+}
+#endif
 
 static void overflow_handler(int sig, siginfo_t* info, void* context) {
 #ifndef __APPLE__
@@ -677,6 +702,9 @@ static void overflow_handler(int sig, siginfo_t* info, void* context) {
 #endif
     uintptr_t at = (uintptr_t)info->si_addr, low = stack_low;
     if (info->si_code > 0 && low && at < low + 4096 && low - at <= ((uintptr_t)2 << 20)) {
+#if defined(__arm__)
+        cx_stopped_at = fault_pc(context);
+#endif
         catch_overflow(fault_pc(context), context);
 #ifdef __APPLE__
         /* Caught on macOS: the handler returns to the jump, as Darwin needs (see `catch_return`). */
@@ -712,6 +740,19 @@ static void overflow_thread_begin(void) {
         }
         pthread_attr_destroy(&attr);
     }
+#if defined(__linux__) && !defined(__GLIBC__)
+    /* For the main thread musl gives only the part of the stack used so far. It can grow to the
+     * limit, counted from its very end, which the program's path, the last thing there, is in the
+     * page of. */
+    if (getpid() == (pid_t)syscall(SYS_gettid)) {
+        const char* path = (const char*)getauxval(AT_EXECFN);
+        struct rlimit most;
+        if (path && getrlimit(RLIMIT_STACK, &most) == 0 && most.rlim_cur != RLIM_INFINITY) {
+            stack_high = ((uintptr_t)path + strlen(path) + 4096) & ~(uintptr_t)4095;
+            stack_low = most.rlim_cur < stack_high ? stack_high - (uintptr_t)most.rlim_cur : 4096;
+        }
+    }
+#endif
 #endif
     void* p = mmap(NULL, CX_PANIC_STACK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_STACK, -1, 0);
     if (p == MAP_FAILED) return;
@@ -852,6 +893,9 @@ typedef struct {
     LPTHREAD_START_ROUTINE run;
     void* arg;
     cx_thread_rec rec;
+#ifdef CX_STATICLIB
+    HMODULE self;
+#endif
 } os_start;
 
 static DWORD WINAPI os_thread_main(LPVOID p) {
@@ -861,23 +905,67 @@ static DWORD WINAPI os_thread_main(LPVOID p) {
     DWORD r = s->run(s->arg);
     thread_leave_list();
     overflow_thread_end();
+#ifdef CX_STATICLIB
+    HMODULE self = s->self;
     free(s);
+    if (self) FreeLibraryAndExitThread(self, r);
+#else
+    free(s);
+#endif
     return r;
 }
 
+/* Each thread a library starts holds the DLL its code is in, and lets go of it as it ends, so a host
+ * that unloads the DLL while one still runs, or is on its way out, doesn't take the code from under
+ * it: the DLL goes with the last of them. */
 static int start_thread(HANDLE* thread, LPTHREAD_START_ROUTINE run, void* arg, int hidden) {
     os_start* s = (os_start*)malloc(sizeof *s);
     if (!s) return ERROR_NOT_ENOUGH_MEMORY;
     s->run = run;
     s->arg = arg;
     s->rec.hidden = hidden;
+#ifdef CX_STATICLIB
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, (LPCWSTR)(void*)os_thread_main, &s->self)) s->self = NULL;
+#endif
     *thread = CreateThread(NULL, CX_THREAD_STACK, os_thread_main, s, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
     if (*thread) return 0;
+    int e = (int)GetLastError();
+#ifdef CX_STATICLIB
+    if (s->self) FreeLibrary(s->self);
+#endif
     free(s);
-    return (int)GetLastError();
+    return e;
 }
 
 int cx_os_thread(HANDLE* thread, LPTHREAD_START_ROUTINE run, void* arg) { return start_thread(thread, run, arg, 0); }
+
+/* A handler of the console's events, which is the process's, not a library's: one left behind by a DLL
+ * that has been unloaded is called all the same. So it holds the DLL, as a thread does, until it's taken
+ * back. That's done on a thread of its own, which nothing waits for: Windows holds a lock while a
+ * handler runs, and a host's may run for as long as the host takes to end, waiting for the very
+ * `calx_shutdown` that takes this one back. */
+#ifdef CX_STATICLIB
+static DWORD WINAPI console_unhook(LPVOID handler) {
+    HMODULE self = NULL;
+    SetConsoleCtrlHandler((PHANDLER_ROUTINE)handler, FALSE);
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCWSTR)handler, &self);
+    if (self) FreeLibraryAndExitThread(self, 0);
+    return 0;
+}
+#endif
+void cx_console_hook(PHANDLER_ROUTINE handler, int on) {
+#ifdef CX_STATICLIB
+    HMODULE self;
+    if (!on) {
+        /* If no thread starts, the DLL stays, and its handler, which leaves every event to the next. */
+        HANDLE t = cx_rt_os_ending() ? NULL : CreateThread(NULL, 64 * 1024, console_unhook, (LPVOID)handler, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+        if (t) CloseHandle(t);
+        return;
+    }
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, (LPCWSTR)handler, &self);
+#endif
+    if (on) SetConsoleCtrlHandler(handler, TRUE);
+}
 int cx_os_thread_hidden(HANDLE* thread, LPTHREAD_START_ROUTINE run, void* arg) { return start_thread(thread, run, arg, 1); }
 #else
 typedef struct {
@@ -914,6 +1002,11 @@ static int start_thread(pthread_t* thread, void* (*run)(void*), void* arg, int h
     int e = pthread_attr_init(&attr);
     if (!e) {
         e = pthread_attr_setstacksize(&attr, CX_THREAD_STACK);
+#if defined(__arm__)
+        /* clang has no -fstack-clash-protection for 32-bit Arm, so a function whose frame is bigger
+         * than the pages kept below the stack could step over them. No frame is as big as this. */
+        if (!e) e = pthread_attr_setguardsize(&attr, CX_ARM_GUARD);
+#endif
         if (!e) e = pthread_create(thread, &attr, os_thread_main, s);
         pthread_attr_destroy(&attr);
     }
@@ -1081,6 +1174,18 @@ static int test_dirty_flag = 0;
 
 void cx_test_dirty(void) { __atomic_store_n(&test_dirty_flag, 1, __ATOMIC_RELAXED); }
 
+/* The name of the test that's running, for std.check, with no bytes in any other program. */
+static cx_str test_running;
+static cx_u64 test_parts;
+void cx_test_named(cx_str name) {
+    test_running = name;
+    __atomic_store_n(&test_parts, 0, __ATOMIC_RELAXED);
+}
+const cx_u8* cx_test_name(void) { return test_running.ptr; }
+cx_usize cx_test_name_len(void) { return test_running.len; }
+/* Which of the test's calls of std.check this is, from 1. */
+cx_u64 cx_test_part(void) { return test_running.len == 0 ? 1 : __atomic_add_fetch(&test_parts, 1, __ATOMIC_RELAXED); }
+
 static cx_u64 test_monotonic_ns(void) {
 #if defined(_WIN32)
     LARGE_INTEGER now;
@@ -1103,6 +1208,13 @@ static cx_u64 test_monotonic_ns(void) {
 
 cx_i64 cx_test_start(int argc, char** argv) {
     cx_start(argc, argv);
+    /* `calx test --workers N`. */
+    const char* workers = getenv("CALX_TEST_WORKERS");
+    if (workers) {
+        cx_usize n = 0;
+        while (*workers >= '0' && *workers <= '9' && n <= 1024) n = n * 10 + (cx_usize)(*workers++ - '0');
+        if (n && n <= 1024) cx_set_workers(n);
+    }
     static const char wflag[] = "--calx-test-worker=";
     const cx_usize wn = sizeof wflag - 1;
     if (arg_count >= 2 && args[1].len > wn && memcmp(args[1].ptr, wflag, wn) == 0) {
@@ -1289,6 +1401,7 @@ void cx_start(int argc, char** argv) {
     take_script();
     overflow_start();
     memcpy(thread_name, "main", 5);
+    cx_rt_main_thread = 1;
     static cx_thread_rec main_rec;
     thread_join_list(&main_rec);
     __atomic_store_n(&rt_state, 1, __ATOMIC_RELEASE);
@@ -1322,6 +1435,13 @@ void cx_foreign_threads(void) { __atomic_store_n(&out_shared, 1, __ATOMIC_RELEAS
 
 int init_lock;
 
+#ifdef CX_DEBUG
+/* Set by calx_sync.c in a program that asks for its `Global`s to be taken in one order, and called by
+ * calx_thread.c: before one is taken, 0, and with its cell's lock, once it has been, 1, and as it's put back
+ * or the program's end empties it, 2. */
+void (*cx_global_order)(const void* cell, const char* name, const char* at, int step);
+#endif
+
 #ifdef CX_STATICLIB
 /* Each time `calx_init` starts the library counts one more run, from 1, and the last run that
  * has stopped, by a panic or `calx_shutdown`, is `lib_stopped`. A thread works for the run it
@@ -1336,11 +1456,24 @@ int lib_ever_panicked;
  * every thread waiting on a queue or for a `Global`'s value, so a thread of a run that has
  * stopped sees it has. */
 void (*cx_staticlib_wake)(void);
+/* The same for calx_sync.c, once a thread has slept on something of std.sync's. */
+void (*cx_staticlib_wake_sync)(void);
+/* The same for calx_signal.c, once the library handles a signal or waits for one. With 1, for `calx_shutdown`, it also
+ * gives the host back what it had for each. */
+void (*cx_staticlib_signals)(int over);
 void lib_tell_threads(void) {
     __atomic_store_n(&lib_stopped, __atomic_load_n(&lib_runs, __ATOMIC_ACQUIRE), __ATOMIC_SEQ_CST);
+#ifdef _WIN32
+    /* None is left to wake, or to say that it has seen it, and one may have ended with a lock. */
+    if (cx_rt_os_ending()) return;
+#endif
     /* After the store, so a thread about to wait either sees it or is woken (see calx_thread.c). */
     void (*wake)(void) = __atomic_load_n(&cx_staticlib_wake, __ATOMIC_SEQ_CST);
     if (wake) wake();
+    wake = __atomic_load_n(&cx_staticlib_wake_sync, __ATOMIC_SEQ_CST);
+    if (wake) wake();
+    void (*signals)(int) = __atomic_load_n(&cx_staticlib_signals, __ATOMIC_SEQ_CST);
+    if (signals) signals(0);
 }
 void lib_forget_panic(void);
 #endif
@@ -1349,6 +1482,9 @@ void lib_forget_panic(void);
 int catch_ever;
 
 #ifdef CX_DEBUG
+#if defined(CX_STATICLIB) && !defined(_WIN32)
+static pid_t lib_first_pid; /* the process `calx_init` first ran in */
+#endif
 /* For a debug build's leak check as the runtime ends: the blocks still allocated, or 0 when they
  * can't be told from a leak. A thread `Thread.spawn` started that's still running owns what it
  * holds, and stops where it is, and once `isolate` has caught a panic, what the code inside made
@@ -1357,6 +1493,10 @@ int catch_ever;
  * what's counted is what's left. Counted first, the blocks of a thread that ended between the two
  * were taken for a leak, and the report of where each was allocated found none left (CLX-488). */
 static cx_usize leak_count(void) {
+#if defined(CX_STATICLIB) && !defined(_WIN32)
+    /* In a process the host forked, what the threads that aren't in it held is left. */
+    if (lib_first_pid != getpid()) return 0;
+#endif
     if (__atomic_load_n(&services_live, __ATOMIC_ACQUIRE)) return 0;
     if (__atomic_load_n(&catch_ever, __ATOMIC_ACQUIRE)) return 0;
     /* A plugin's heap the program never freed counts as one, whatever it holds (CLX-74). */
@@ -1386,6 +1526,9 @@ CX_EXPORT_C void calx_init(void) {
 #endif
         /* The host's threads call in whenever they like, so output always takes the lock. */
         __atomic_store_n(&out_shared, 1, __ATOMIC_RELEASE);
+#if defined(CX_STATICLIB) && defined(CX_DEBUG) && !defined(_WIN32)
+        if (!lib_first_pid) lib_first_pid = getpid();
+#endif
 #ifdef CX_STATICLIB
         /* Stopped by a panic, and not shut down: what it printed goes out first, and what its
          * `Global`s hold is dropped, so the new run starts with them empty, as after a shutdown. */
@@ -1403,21 +1546,36 @@ CX_EXPORT_C void calx_init(void) {
 
 /* A static library's end: what it wrote is written out, and the terminal is put back as it was.
  * Threads the library started must have stopped, as its own stop function would see to; any
- * still waiting on a queue are woken, and told the library has stopped. A debug build then
+ * still waiting on a queue are woken, and told the library has stopped. The threads its loops ran
+ * on have ended when this returns, after the loop that was still running on them. A debug build then
  * checks that everything Calx allocated was freed, as a program's end does, and gives 102 if not,
  * having said so; otherwise it gives 0. After a panic it gives 101, as a program that panicked
  * ends with, and doesn't check (CLX-407). */
 CX_EXPORT_C int calx_shutdown(void) {
     int state = __atomic_load_n(&rt_state, __ATOMIC_ACQUIRE);
-    if (state != 1 && state != 3) return 0;
+    if (state != 1 && state != 3) {
+#ifdef CX_STATICLIB
+        /* Shut down before from inside a loop, whose workers couldn't end then. */
+        if (state == 2) cx_rt_par_end_main();
+#endif
+        return 0;
+    }
 #ifdef CX_STATICLIB
     lib_tell_threads();
 #endif
     /* After its threads are told, so none puts a value back once the cells are emptied. */
     globals_end();
     __atomic_store_n(&rt_state, 2, __ATOMIC_RELEASE);
+#ifdef CX_STATICLIB
+    cx_rt_par_end_main();
+#endif
     flush_out();
     cx_rt_term_end(1);
+#ifdef CX_STATICLIB
+    void (*signals)(int) = __atomic_load_n(&cx_staticlib_signals, __ATOMIC_SEQ_CST);
+    if (signals) signals(1);
+    cx_rt_term_disarm();
+#endif
     if (state == 3) return 101;
 #ifdef CX_DEBUG
     cx_usize live = leak_count();

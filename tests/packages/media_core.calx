@@ -1,0 +1,34 @@
+// The package media's times, encoders, made-up devices and commands: its tests, in debug and release, and
+// those in link.calx itself, of who may connect and for how long. Everything in them is made up but the
+// local sockets of link.calx, and no device is opened.
+// mode: once
+import std.env.{os, variable}
+import std.process.{Command}
+
+fn calx(args: List<String>) -> String {
+    let o = Command.new(variable("CALX") ?? String("calx")).args(args).output()!
+    return "{o.text()}{o.error_text()}".trim_end()
+}
+
+fn main() {
+    var files: List<String> = ["time", "timeline", "device", "encoder", "copies", "no_kit", "net", "control", "link"]
+    if os() == "windows" {
+        files.push("link_security")
+    }
+    var args: List<String> = ["run", "tests/run.calx", "--", "-j", "2", "--modes", "debug,release"]
+    args.extend(files.map(|f| "packages/media/tests/{f}.calx"))
+    let said = calx(args)
+    let last = said[(said.find_last("\n") ?? 0)..].trim()
+    println(if last.starts_with("{files.len() * 2} passed, 0 failed (") { String("all passed") } else { said })
+    // out: all passed
+
+    // 06-CMD-PEER: a program of another user is turned away, and one that never reads is let go.
+    for more in [List<String>(), ["--release"]] {
+        var one: List<String> = ["test", "packages/media/link.calx"]
+        one.extend(more)
+        let own_test = calx(one)
+        println(if own_test.contains("\n3 passed, 0 failed (") { String("and its own") } else { own_test })
+    }
+    // out: and its own
+    // out: and its own
+}

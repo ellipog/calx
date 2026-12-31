@@ -188,10 +188,14 @@ fn main() ! Error {
 | `signal.signal(signal.SIGTERM, on_stop)`, `signal.SIGINT` | `handle()` from [`std.signal`](../std/signal.md), then `take()` or `wait()` where the program is ready to stop, rather than a handler that runs anywhere |
 | `loop.add_signal_handler(SIGTERM, stop)`, `server.shutdown()` | `net.wake_on_signal()`, or `server.wake_on_signal()` and `server.shutdown()` from [`std.http.server`](../std/http-server.md#stopping-cleanly), whose `next` gives `none` at a signal |
 | `lib = ctypes.CDLL(path)`, `lib.name`, `ctypes.CFUNCTYPE` | `unsafe { CLibrary.open(path) }` from [`std.c`](../std/c.md), `unsafe { lib.symbol(name) }`, and `to_fn<extern "C" fn(...) -> T>()` on the address it gives |
+| `class Point(ctypes.Structure)`, `ctypes.Union`, `ctypes.c_int`, `ctypes.c_char_p` | [`@repr(c)`](../reference/unsafe.md#structs-c-reads) and [`@repr(c_union)`](../reference/unsafe.md#unions) structs, and `c.int` and `CStr` from [`std.c`](../std/c.md) |
 | `None` for a `NULL` pointer, `ctypes.c_void_p(addr)`, `ctypes.cast(addr, CFUNCTYPE(...))` | `null_ptr<u8>()`, `addr.to_ptr<u8>()` and `addr.to_fn<extern "C" fn(...) -> T>()` on a `usize`, in `unsafe` ([null pointers and addresses](../reference/unsafe.md#null-pointers-and-addresses)) |
 | pywin32's `win32serviceutil.ServiceFramework` | `service()` from [`std.signal`](../std/signal.md#windows-services), which runs the program as a Windows service, its stop coming as `Terminate` |
 | `sys.excepthook`, `threading.excepthook`, `faulthandler.enable()` | `unsafe { on_panic(hook) }` from [`std.panic`](../std/panic.md), which runs on a thread of its own at the first panic on any thread, or a crash such as SIGSEGV, before the program ends |
 | `faulthandler.dump_traceback(all_threads=True)`, `faulthandler.dump_traceback_later(10, exit=True)` | `unsafe { look(within_ns) }` from [`std.stacks`](../std/stacks.md), each thread's calls, C's functions too, and `unsafe { exit_in(10000, 1) }` |
+| `threading.Event()`, `threading.Lock()` | `Event.manual()` and `Lock.new("name")` from [`std.sync`](../std/sync.md), whose lock guards what's outside the program, since threads share no memory. A debug build finds two locks taken in opposite orders |
+| `queue.Queue(maxsize=n)`, `collections.deque(maxlen=n)` | `stage<T>(n, Policy.Refuse)` from [`std.stage`](../std/stage.md), whose `send_within` waits for room and whose other policies say what's dropped, and `BoundedDeque<T>.new(n)` with `push_over` from [`std.bounded`](../std/bounded.md) |
+| `asyncio.TaskGroup()`, `ThreadPoolExecutor` as a context manager | `Group.new()` from [`std.workers`](../std/workers.md), which ends after every worker has, and has their panics |
 | `contextvars`, or what's being worked on in a log record | `push_context_values("chunk", [x, z])` and `pop_context()` from [`std.panic`](../std/panic.md), which a panic prints after its message |
 
 ```calx

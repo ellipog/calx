@@ -1,0 +1,61 @@
+// A run of a check that's stopped while a thread has a lock leaves nothing of it for the next run's
+// threads: the order locks are taken in, which a debug build checks, still is after many such runs.
+import std.build_info.{build_info}
+import std.schedule.{Limits, explore, sample}
+import std.sync.{Event, Lock}
+import std.thread.{Task}
+
+struct Keeps {
+    a: Lock
+    never: Event
+}
+
+impl Task for Keeps {
+    fn run(own self) {
+        unsafe {
+            let h = self.a.take()
+            _ = self.never.wait()
+            h.give()
+        }
+    }
+}
+
+struct Inverts {}
+
+impl Task for Inverts {
+    fn run(own self) {
+        let a = Lock.new("a")
+        let b = Lock.new("b")
+        unsafe {
+            let x = a.take()
+            b.take().give()
+            x.give()
+            let y = b.take()
+            a.take().give()
+            y.give()
+        }
+    }
+}
+
+fn inverted() {
+    unsafe { Thread.spawn(Inverts {}) }.join()
+}
+
+fn leaves() {
+    let a = Lock.new("a")
+    let e = Event.auto()
+    _ = unsafe { Thread.spawn(Keeps { a: a.share(), never: e.share() }) }
+}
+
+fn finds_it() -> bool {
+    return match explore(|| inverted()).outcome {
+        Failed { why, at } => why.contains("`a` is taken here with `b` held") and at != "",
+        _ => build_info().release,
+    }
+}
+
+fn main() {
+    println("{finds_it()}")    // out: true
+    println("{sample(|| leaves(), 1, Limits { runs: 50, left_waiting: true }).outcome}")    // out: Sampled(50)
+    println("{finds_it()}")    // out: true
+}

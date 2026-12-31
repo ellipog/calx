@@ -1,0 +1,23 @@
+// A change to the field beside a view can run immediately. A part of text kept across a
+// closure that replaces the text still has its original bytes.
+struct Item {
+    name: String?
+    count: i32
+}
+
+fn run(f: FnMut()) {
+    f()
+}
+
+fn main() {
+    var it = Item { name: some("a name {2}"), count: 0 }
+    if let name = it.name {
+        run(|| { it.count += i32.wrap(name.len()) })
+        run(|| { run(|| { it.count += 1 }) })
+        println("{name} {it.count}")    // out: a name 2 9
+    }
+    var text = "the original text on the heap {1}"
+    let part = text[..12]
+    run(|| { text = "another heap string {2}" })
+    println("{part}|{text}")    // out: the original|another heap string 2
+}

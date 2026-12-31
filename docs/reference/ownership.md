@@ -145,7 +145,7 @@ fn main() {
 A `match` arm, `if let` or `let` with a pattern either looks at its value or takes it apart:
 
 - It **takes the value apart** when one of the names it binds that owns memory is moved somewhere, has a field moved out of it, or is bound with `var`. Its names then own their parts, and the rest of the value is freed. The value counts as moved.
-- Otherwise it **looks**: its names are views into the value. While they're in use, the value can't be changed or moved.
+- Otherwise it **looks**: its names are views into the value. While they're in use, the value can't be changed or moved. In a guard, `pattern if cond`, the names are always views, and none of them can be moved, since the arm isn't chosen yet.
 - `match mut` and `if let ... = mut` **change** it: its names are `mut` views of its parts, through which the arm changes them where they are ([changing the parts in place](patterns.md#changing-the-parts-in-place)).
 
 ```calx
@@ -223,7 +223,8 @@ Ownership is checked after everything else, so these errors appear once a progra
 - Moving an element out of a list or array, or a field out of a view.
 - Using a variable whole while one of its fields is moved out.
 - Binding a `var` with a pattern from a part of a value, which a pattern can't take apart.
-- Changing or moving a value while a pattern's names are views into it, or while a `for` loop goes over it, what holds it or what's in it ([looping over a field](control-flow.md#looping-over-a-field)).
+- Changing or moving a value while a pattern's names are views into it, or while a `for` loop goes over it, what holds it or what's in it ([looping over a field](control-flow.md#looping-over-a-field)), or looks at it on each pass, as at the text a `split` looks for. A closure that changes it counts as a change where the closure is given to a function.
+- Changing or moving what a `match` looks at in a guard, since the arms after it look at it too. What a guard moves away otherwise might be gone for the arms after it.
 - Moving a value after an earlier argument of the same call that's a view of it, or of a part of it ([evaluation order](functions.md#evaluation-order)).
 
 Each error says what to write instead: `own`, `.copy()`, `remove`, or the bound `Copy`.
@@ -233,6 +234,7 @@ Each error says what to write instead: `own`, `.copy()`, `remove`, or the bound 
 Ownership costs nothing at run time:
 
 - A move copies the value's bytes, and nothing frees the old place, since the compiler knows it's empty. There are no flags to say whether a value is still there.
+- A release build writes a value of over 64 bytes that `let x = if ..` or `let x = match ..` chooses straight into `x`, in each branch, and makes the branch's own variable there too when that's what the branch gives.
 - Each owning type gets a `static inline` C function that frees it, `cx_drop_T`, and one that copies it, `cx_copy_T`. The compiler calls them where values are freed and copied.
 - A variable that might have moved by the end of its scope is zeroed where it moves, and freeing a zeroed value does nothing. So is a field that's moved out.
 - A new value that's only looked at is a temporary declared before its statement, given its value inside it, and freed after it.
@@ -242,7 +244,7 @@ Every free gives the size of the block, which the compiler always knows: a list 
 - Cuts blocks of up to 32 KiB in 41 sizes: steps of 16 bytes up to 128 and one of 24, then four for each doubling. Each thread keeps a list of free blocks of each size, and takes and gives them with no lock. A thread that frees more than it takes passes its blocks on in batches of about 64 KiB, and a thread that runs out takes one batch, so the blocks one thread frees go back to all the threads that allocate, not to the first that runs out.
 - Gets bigger blocks from the system, and keeps one that's freed, up to 256 MiB in all, for the next block of its size or a little smaller: a new block takes a kept one up to three sizes bigger, at most three-quarters bigger, since memory the program holds already costs nothing more, where a new block adds to it. A table or list that grows and is freed every tick reuses the same memory, without the page faults that getting it from the system again would cost.
 - Gives back the pages of a kept block that nothing takes for 100 ms, keeping its addresses, and takes them again when the block is next taken. A block freed in one tick and taken in the next keeps its pages, and one an earlier part of the program left, at a size nothing asks for now, stops counting as memory the program holds. With both, the hash map benchmark's most memory held fell from 281 MB to about 240 on Windows, in the same time (CLX-318).
-- Grows a big block into a kept one up to 16 times its size, whose pages are there already, and keeps the one it grew out of. With none kept, the block grows where it is, without a copy: on Linux by moving its pages, unless part of it has other flags, such as 2 MiB pages, and on Windows into the room it reserved when it last moved. So a string built and dropped over and over goes round the same few blocks, and holds about what it needs, where keeping each block it grew out of held twice that (CLX-264).
+- Grows a big block into a kept one up to 16 times its size, whose pages are there already, and keeps the one it grew out of. With none kept, the block grows where it is, without a copy: on Linux by moving its pages, unless part of it has other flags, such as 2 MiB pages, and on Windows into the room it reserved when it last moved. So a string built and dropped over and over goes round the same few blocks, and holds about what it needs, where keeping each block it grew out of held twice that (CLX-264). One that still has its size 100 ms later gives back what is past it, when it has a MiB or more to spare, the next time the program gets or frees a big block.
 
 Debug builds use `malloc` instead, with each block's size in front of it. A block freed twice, or with a size it wasn't allocated with, stops the program with status 102, and so does a program that ends with blocks still allocated, reported on standard error. With `CALX_LEAKS=1`, the report also says where each block was allocated ([build modes](command.md#build-modes)). Since the compiler frees every value exactly once, each of these is a bug in Calx, and the test suite runs every test this way. Builds with AddressSanitizer use `malloc` too, so it sees every block.
 

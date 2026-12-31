@@ -4,7 +4,7 @@
 
 import std.env.{variable}
 import std.time.{Instant}
-import ir.{BLK_FOR_BODY, BLK_FOR_COND, BLK_FOR_UNROLL, BLK_IF_END, BLK_IF_THEN, BLK_WHILE_COND, IrBlock, IrFn, IrInst, IrModule, IrOp, intern_str, new_module}
+import ir.{BLK_FOR_BODY, BLK_FOR_COND, BLK_FOR_UNROLL, BLK_IF_END, BLK_IF_THEN, BLK_OTHER, BLK_WHILE_COND, IrBlock, IrFn, IrInst, IrModule, IrOp, IrType, emit_inst, intern_str, new_block_tag, new_fn}
 
 pub enum TargetOs {
     Windows
@@ -155,6 +155,7 @@ const DATA_PAR_TLS_SLOT: i64 = 976
 const DATA_LEAK_PTR: i64 = 984
 const DATA_LEAK_CNT: i64 = 992
 const DATA_LEAK_FN: i64 = 1000
+const DATA_LINUX_ARGS: i64 = 1000 // Linux: the stack the program started with, argc then argv
 const DATA_LIB_OUT_BUF: i64 = 1008
 const DATA_LIB_OUT_LEN: i64 = 1016
 const DATA_UNIT_PAIRS: i64 = 1024      // 256 * 16B = 4096B static immutable unit-enum {tag:i64, 0} pairs (0B on disk!)
@@ -490,7 +491,11 @@ const RT_STRUCT_NEW_3_SLIT0_IMM: i64 = 322
 const RT_STRUCT_NEW_3_SLIT1_IMM: i64 = 323
 const RT_STRUCT_NEW_3_SLIT2_IMM: i64 = 324
 const RT_STRUCT_NEW_4_SLIT0_IMM: i64 = 325
-pub const RT_COUNT: usize = 326
+const RT_C_SAVE: i64 = 326
+const RT_C_RESTORE: i64 = 327
+const RT_C_RUNTIME: i64 = 328
+const RT_C_MISSING: i64 = 329
+pub const RT_COUNT: usize = 330
 const RSP_SLOT_TAG: i64 = 1073741824
 
 struct Asm {
@@ -523,6 +528,8 @@ struct Asm {
     str_io_err: i32
     str_rt_dll: i32
     str_rt_dll_fb: i32
+    str_rt_missing: i32
+    str_no_symbol: i32
     str_cx_alloc: i32
     str_cx_free: i32
     str_cx_th_spawn: i32
@@ -548,6 +555,7 @@ struct Asm {
     caller_loc_fn: i32
     str_byte_at_loc_fn: i32
     fast_iso_tls: bool
+    c_dyn: bool
     compact_imm: bool
     touched_rsp: bool
     ol_pts: List<i32>
@@ -2013,6 +2021,77 @@ fn call_iat(a: mut Asm, iat_idx: i64) {
     a.fixups.push(Fixup { kind: FixKind.IatCall, code_off: off, target: iat_idx })
 }
 
+// What a dynamically linked Linux program takes from glibc. `call_iat` on one of these calls it
+// through the program's GOT, which `emit_elf64_dyn` has the dynamic loader fill in.
+pub const C_IMPORT_BASE: i64 = 1000
+const C_DLOPEN: i64 = 1000
+const C_DLSYM: i64 = 1001
+const C_DLCLOSE: i64 = 1002
+const C_EXIT: i64 = 1003
+const C_START_MAIN: i64 = 1004
+const C_PTHREAD_CREATE: i64 = 1005
+const C_PTHREAD_JOIN: i64 = 1006
+
+pub fn c_import_name(idx: i64) -> String {
+    return match idx {
+        1000 => String("dlopen"),
+        1001 => String("dlsym"),
+        1002 => String("dlclose"),
+        1003 => String("exit"),
+        1004 => String("__libc_start_main"),
+        1005 => String("pthread_create"),
+        1006 => String("pthread_join"),
+        _ => String(),
+    }
+}
+
+// The handle that stands for the Calx runtime and the program's own C libraries. RT_DL_SYM_CSTR
+// looks a name up in them when it's asked with this one, and opens the runtime the first time a
+// `cx_` name is looked for.
+const C_PROGRAM_HANDLE: i64 = 1
+
+// A DlSym's `imm2` when the program can't go on without the symbol.
+const C_MUST_HAVE: i64 = 1
+
+const C_SAVE_XMM: i64 = 160 // xmm6..xmm15, which Calx code keeps across a call and C doesn't
+
+fn and_rsp_16(a: mut Asm) {
+    emit8(mut a, 0x48); emit8(mut a, 0x83); emit8(mut a, 0xE4); emit8(mut a, 0xF0)
+}
+
+// A runtime helper's frame around calls to C: RSP aligned, with RDI, RSI and xmm6..xmm15 saved.
+fn c_frame_enter(a: mut Asm) {
+    push_r(mut a, RBP)
+    mov_rr(mut a, RBP, RSP)
+    and_rsp_16(mut a)
+    sub_ri32(mut a, RSP, C_SAVE_XMM + 32)
+    store64(mut a, RSP, C_SAVE_XMM, RSI)
+    store64(mut a, RSP, C_SAVE_XMM + 8, RDI)
+    lea_disp(mut a, R11, RSP, 0)
+    call_rt(mut a, RT_C_SAVE)
+}
+
+fn c_frame_leave(a: mut Asm) {
+    lea_disp(mut a, R11, RSP, 0)
+    call_rt(mut a, RT_C_RESTORE)
+    load64(mut a, RDI, RSP, C_SAVE_XMM + 8)
+    load64(mut a, RSI, RSP, C_SAVE_XMM)
+    mov_rr(mut a, RSP, RBP)
+    pop_r(mut a, RBP)
+    ret_op(mut a)
+}
+
+// Ends the program with the code in EDI, flushing what C has buffered when there is a C library.
+fn linux_exit(a: mut Asm) {
+    if a.c_dyn {
+        and_rsp_16(mut a)
+        call_iat(mut a, C_EXIT)
+    } else {
+        mov_ri64(mut a, RAX, 231)
+        syscall_op(mut a)
+    }
+}
+
 fn call_rt(a: mut Asm, rt_idx: i64) {
     let n = a.buf.len()
     if n + 8 > a.buf_cap { grow_asm_buf(mut a) }
@@ -2905,7 +2984,7 @@ fn emit_size_class(a: mut Asm, sz_reg: i32, idx_reg: i32, rounded_reg: i32, l_gt
     bind_label(mut a, l_done)
 }
 
-fn emit_start_entry(a: mut Asm, main_fn: i32, rt_used: List<bool>, has_cx_threads: bool, use_cx_alloc: bool, use_cx_stacks: bool, leak_strs: List<i32>, s_stk_panic: i32, iso_veh_off: i64) -> i64 {
+fn emit_start_entry(a: mut Asm, is_linux: bool, main_fn: i32, rt_used: List<bool>, has_cx_threads: bool, use_cx_alloc: bool, use_cx_stacks: bool, leak_strs: List<i32>, s_stk_panic: i32, iso_veh_off: i64) -> i64 {
     let entry_off = here(a)
     let is_win = match a.os { Windows => true, Linux => false }
     let track_leaks = is_win and leak_strs.len() == 7
@@ -3188,6 +3267,33 @@ fn emit_start_entry(a: mut Asm, main_fn: i32, rt_used: List<bool>, has_cx_thread
         }
         resolve_local_labels(mut a)
     } else {
+        if is_linux and rt_used[usize.wrap(RT_OS_ARGS)] { store_data64(mut a, DATA_LINUX_ARGS, RSP) }
+        if a.c_dyn {
+            // As glibc's own _start: RDX is what the loader wants run at exit, and argc, argv and
+            // the environment are on the stack. __libc_start_main sets C up, then calls `main`.
+            let l_main = new_label(mut a)
+            xor_rr(mut a, RBP, RBP)
+            mov_rr(mut a, R9, RDX)
+            pop_r(mut a, RSI)
+            mov_rr(mut a, RDX, RSP)
+            and_rsp_16(mut a)
+            push_r(mut a, RAX)
+            push_r(mut a, RSP)
+            xor_rr(mut a, R8, R8)
+            xor_rr(mut a, RCX, RCX)
+            lea_label(mut a, RDI, l_main)
+            call_iat(mut a, C_START_MAIN)
+            emit8(mut a, 0xF4) // hlt
+            bind_label(mut a, l_main)
+            push_r(mut a, RBP)
+            mov_rr(mut a, RBP, RSP)
+            sub_ri32(mut a, RSP, 32)
+            if has_cx_threads {
+                // C may call back on a thread of its own, so the allocator locks from the start
+                mov_ri64(mut a, RAX, 1)
+                store_data64(mut a, DATA_MT_ACTIVE, RAX)
+            }
+        }
         lea_data(mut a, R8, DATA_EMPTY_NUL)
         store_data64(mut a, DATA_EMPTY_STR, R8)
         lea_data(mut a, R8, DATA_UNIT_PAIRS)
@@ -3235,9 +3341,16 @@ fn emit_start_entry(a: mut Asm, main_fn: i32, rt_used: List<bool>, has_cx_thread
             mov_ri64(mut a, R8, 0x3F847AE147AE147B); store64(mut a, R9, 232, R8)
         }
         if main_fn >= 0 { call_fn(mut a, i64(main_fn)) }
-        mov_ri64(mut a, RDI, 0)
-        mov_ri64(mut a, RAX, 231)
-        syscall_op(mut a)
+        if a.c_dyn {
+            // Back to glibc, which runs what's to run at the end and exits with this
+            xor_rr(mut a, RAX, RAX)
+            mov_rr(mut a, RSP, RBP)
+            pop_r(mut a, RBP)
+        } else {
+            mov_ri64(mut a, RDI, 0)
+            mov_ri64(mut a, RAX, 231)
+            syscall_op(mut a)
+        }
         ret_op(mut a)
     }
     return entry_off
@@ -3514,13 +3627,17 @@ fn emit_core_runtime(a: mut Asm, rt_offs: mut List<i64>, rt_used: List<bool>, ha
         ret_op(mut a)
         resolve_local_labels(mut a)
     } else {
-        // Linux: fd = is_err ? 2 : 1; write(fd, buf, len)
+        // Linux: fd = is_err ? 2 : 1; write(fd, buf, len). Calx code keeps RDI and RSI across a call.
+        push_r(mut a, RDI)
+        push_r(mut a, RSI)
         mov_ri64(mut a, RDI, 1)
         add_rr(mut a, RDI, RCX) // 1 or 2
         mov_rr(mut a, RSI, RDX)
         mov_rr(mut a, RDX, R8)
         mov_ri64(mut a, RAX, 1)
         syscall_op(mut a)
+        pop_r(mut a, RSI)
+        pop_r(mut a, RDI)
         ret_op(mut a)
         resolve_local_labels(mut a)
     }
@@ -5006,8 +5123,7 @@ fn emit_core_runtime(a: mut Asm, rt_offs: mut List<i64>, rt_used: List<bool>, ha
             ret_op(mut a)
         } else {
             mov_ri64(mut a, RDI, 101)
-            mov_ri64(mut a, RAX, 231)
-            syscall_op(mut a)
+            linux_exit(mut a)
             ret_op(mut a)
         }
         resolve_local_labels(mut a)
@@ -5028,8 +5144,7 @@ fn emit_core_runtime(a: mut Asm, rt_offs: mut List<i64>, rt_used: List<bool>, ha
         call_rt(mut a, RT_WRITE_LIT)
         call_rt(mut a, RT_EPRINT_NL)
         mov_ri64(mut a, RDI, 101)
-        mov_ri64(mut a, RAX, 231)
-        syscall_op(mut a)
+        linux_exit(mut a)
         ret_op(mut a)
     }
     }
@@ -8322,6 +8437,49 @@ fn emit_extended_runtime(a: mut Asm, rt_offs: mut List<i64>, rt_used: List<bool>
         call_rt(mut a, RT_FREE)
         bind_label(mut a, l_adone)
         resolve_local_labels(mut a)
+    } else {
+        // argc, then argv up to a null: a string of each after the first
+        let l_done = new_label(mut a)
+        let l_arg = new_label(mut a)
+        let l_byte = new_label(mut a)
+        let l_push = new_label(mut a)
+        load_data64(mut a, R12, DATA_LINUX_ARGS)
+        test_rr(mut a, R12, R12)
+        jcc_label(mut a, 0x84, l_done)
+        load64(mut a, RAX, R12, 0)
+        cmp_ri32(mut a, RAX, 1)
+        jcc_label(mut a, 0x8E, l_done)
+        add_ri32(mut a, R12, 16)
+        bind_label(mut a, l_arg)
+        load64(mut a, R13, R12, 0)
+        test_rr(mut a, R13, R13)
+        jcc_label(mut a, 0x84, l_done)
+        mov_ri64(mut a, RCX, 24)
+        call_rt(mut a, RT_ALLOC)
+        mov_rr(mut a, R14, RAX)
+        lea_data(mut a, R10, DATA_EMPTY_NUL)
+        store64(mut a, R14, 0, R10)
+        xor_rr(mut a, RAX, RAX)
+        store64(mut a, R14, 8, RAX)
+        store64(mut a, R14, 16, RAX)
+        bind_label(mut a, l_byte)
+        mov_ri64(mut a, R10, 0)
+        load_u8_idx(mut a, RAX, R13, R10)
+        test_rr(mut a, RAX, RAX)
+        jcc_label(mut a, 0x84, l_push)
+        mov_rr(mut a, RCX, R14)
+        mov_rr(mut a, RDX, RAX)
+        call_rt(mut a, RT_STR_PUSH_BYTE)
+        add_ri32(mut a, R13, 1)
+        jmp_label(mut a, l_byte)
+        bind_label(mut a, l_push)
+        mov_rr(mut a, RCX, RBX)
+        mov_rr(mut a, RDX, R14)
+        call_rt(mut a, RT_LIST_PUSH)
+        add_ri32(mut a, R12, 8)
+        jmp_label(mut a, l_arg)
+        bind_label(mut a, l_done)
+        resolve_local_labels(mut a)
     }
     mov_rr(mut a, RAX, RBX)
     load64(mut a, R15, RBP, -40)
@@ -8422,8 +8580,7 @@ fn emit_extended_runtime(a: mut Asm, rt_offs: mut List<i64>, rt_used: List<bool>
         }
     } else {
         mov_rr(mut a, RDI, RCX)
-        mov_ri64(mut a, RAX, 231)
-        syscall_op(mut a)
+        linux_exit(mut a)
         ret_op(mut a)
     }
 
@@ -8462,6 +8619,8 @@ fn emit_extended_runtime(a: mut Asm, rt_offs: mut List<i64>, rt_used: List<bool>
         ret_op(mut a)
         resolve_local_labels(mut a)
     } else {
+        push_r(mut a, RDI)
+        push_r(mut a, RSI)
         sub_ri32(mut a, RSP, 24)
         mov_ri64(mut a, RDI, 1) // CLOCK_MONOTONIC
         mov_rr(mut a, RSI, RSP)
@@ -8473,6 +8632,8 @@ fn emit_extended_runtime(a: mut Asm, rt_offs: mut List<i64>, rt_used: List<bool>
         load64(mut a, RDX, RSP, 8)
         add_rr(mut a, RAX, RDX)
         add_ri32(mut a, RSP, 24)
+        pop_r(mut a, RSI)
+        pop_r(mut a, RDI)
         ret_op(mut a)
     }
 
@@ -9188,10 +9349,14 @@ fn emit_os_ext_runtime(a: mut Asm, rt_offs: mut List<i64>, rt_used: List<bool>, 
         imul_rri32(mut a, RDX, RDX, 1000000)
         store64(mut a, RBP, -16, RAX)
         store64(mut a, RBP, -8, RDX)
+        store64(mut a, RBP, -24, RDI)
+        store64(mut a, RBP, -32, RSI)
         lea_disp(mut a, RDI, RBP, -16)
         mov_ri64(mut a, RSI, 0)
         mov_ri64(mut a, RAX, 35)
         syscall_op(mut a)
+        load64(mut a, RSI, RBP, -32)
+        load64(mut a, RDI, RBP, -24)
     }
     mov_rr(mut a, RSP, RBP); pop_r(mut a, RBP); ret_op(mut a)
 
@@ -9392,6 +9557,10 @@ fn emit_os_ext_runtime(a: mut Asm, rt_offs: mut List<i64>, rt_used: List<bool>, 
     // 62: RT_DL_OPEN(rcx = path StrBuf*) -> rax = HMODULE
     }
     if rt_need(a, mut rt_offs, rt_used, RT_DL_OPEN) {
+    if a.c_dyn {
+        load64(mut a, RCX, RCX, 0)
+        jmp_rt(mut a, RT_DL_OPEN_CSTR)
+    } else {
     push_r(mut a, RBP); mov_rr(mut a, RBP, RSP); sub_ri32(mut a, RSP, 48)
     if is_win {
         load64(mut a, RCX, RCX, 0)
@@ -9400,10 +9569,15 @@ fn emit_os_ext_runtime(a: mut Asm, rt_offs: mut List<i64>, rt_used: List<bool>, 
         mov_ri64(mut a, RAX, 0)
     }
     mov_rr(mut a, RSP, RBP); pop_r(mut a, RBP); ret_op(mut a)
+    }
 
     // 63: RT_DL_SYM(rcx = HMODULE, rdx = name StrBuf*) -> rax = proc ptr
     }
     if rt_need(a, mut rt_offs, rt_used, RT_DL_SYM) {
+    if a.c_dyn {
+        load64(mut a, RDX, RDX, 0)
+        jmp_rt(mut a, RT_DL_SYM_CSTR)
+    } else {
     push_r(mut a, RBP); mov_rr(mut a, RBP, RSP); sub_ri32(mut a, RSP, 48)
     if is_win {
         load64(mut a, RDX, RDX, 0)
@@ -9412,15 +9586,94 @@ fn emit_os_ext_runtime(a: mut Asm, rt_offs: mut List<i64>, rt_used: List<bool>, 
         mov_ri64(mut a, RAX, 0)
     }
     mov_rr(mut a, RSP, RBP); pop_r(mut a, RBP); ret_op(mut a)
+    }
 
     // 64: RT_DL_CLOSE(rcx = HMODULE)
     }
     if rt_need(a, mut rt_offs, rt_used, RT_DL_CLOSE) {
+    if a.c_dyn {
+        let l_cl_none = new_label(mut a)
+        test_rr(mut a, RCX, RCX)
+        jcc_label(mut a, 0x84, l_cl_none)
+        c_frame_enter(mut a)
+        mov_rr(mut a, RDI, RCX)
+        call_iat(mut a, C_DLCLOSE)
+        c_frame_leave(mut a)
+        bind_label(mut a, l_cl_none)
+        ret_op(mut a)
+        resolve_local_labels(mut a)
+    } else {
     push_r(mut a, RBP); mov_rr(mut a, RBP, RSP); sub_ri32(mut a, RSP, 48)
     if is_win {
         call_iat(mut a, IAT_FREE_LIB)
     }
     mov_rr(mut a, RSP, RBP); pop_r(mut a, RBP); ret_op(mut a)
+    }
+
+    // RT_C_SAVE(r11 = 160 bytes) and RT_C_RESTORE(r11): xmm6..xmm15 around a call to C
+    }
+    if rt_need(a, mut rt_offs, rt_used, RT_C_SAVE) {
+        for x in 0i32..10 { movups_mr(mut a, R11, i64(x) * 16, x + 6) }
+        ret_op(mut a)
+    }
+    if rt_need(a, mut rt_offs, rt_used, RT_C_RESTORE) {
+        for x in 0i32..10 { movups_rm(mut a, x + 6, R11, i64(x) * 16) }
+        ret_op(mut a)
+    }
+
+    // RT_C_RUNTIME() -> rax = the handle of libcalx_rt.so: from where the loader finds libraries
+    // (beside the program first), then from where the compiler had it
+    if rt_need(a, mut rt_offs, rt_used, RT_C_RUNTIME) {
+        let l_rt_have = new_label(mut a)
+        let l_rt_save = new_label(mut a)
+        load_data64(mut a, RAX, DATA_RT_DLL)
+        test_rr(mut a, RAX, RAX)
+        jcc_label(mut a, 0x85, l_rt_have)
+        c_frame_enter(mut a)
+        let s_rt = a.str_rt_dll
+        lea_str(mut a, RDI, s_rt); add_ri32(mut a, RDI, 8)
+        mov_ri64(mut a, RSI, 2) // RTLD_NOW
+        call_iat(mut a, C_DLOPEN)
+        test_rr(mut a, RAX, RAX)
+        jcc_label(mut a, 0x85, l_rt_save)
+        let s_rt_path = a.str_rt_dll_fb
+        if s_rt_path >= 0 {
+            lea_str(mut a, RDI, s_rt_path); add_ri32(mut a, RDI, 8)
+            mov_ri64(mut a, RSI, 2)
+            call_iat(mut a, C_DLOPEN)
+            test_rr(mut a, RAX, RAX)
+            jcc_label(mut a, 0x85, l_rt_save)
+        }
+        mov_ri64(mut a, RCX, 1)
+        let s_miss = a.str_rt_missing
+        lea_str(mut a, RDX, s_miss)
+        call_rt(mut a, RT_WRITE_LIT)
+        mov_ri64(mut a, RDI, 127)
+        linux_exit(mut a)
+        bind_label(mut a, l_rt_save)
+        store_data64(mut a, DATA_RT_DLL, RAX)
+        c_frame_leave(mut a)
+        bind_label(mut a, l_rt_have)
+        ret_op(mut a)
+        resolve_local_labels(mut a)
+    }
+
+    // RT_C_MISSING(rdx = the string literal of a C function's name): says it's in no library the
+    // program is linked with, and ends the program, as the loader would
+    if rt_need(a, mut rt_offs, rt_used, RT_C_MISSING) {
+        and_rsp_16(mut a)
+        sub_ri32(mut a, RSP, 48)
+        store64(mut a, RSP, 32, RDX)
+        mov_ri64(mut a, RCX, 1)
+        let s_no1 = a.str_no_symbol
+        lea_str(mut a, RDX, s_no1)
+        call_rt(mut a, RT_WRITE_LIT)
+        mov_ri64(mut a, RCX, 1)
+        load64(mut a, RDX, RSP, 32)
+        call_rt(mut a, RT_WRITE_LIT)
+        call_rt(mut a, RT_EPRINT_NL)
+        mov_ri64(mut a, RDI, 127)
+        linux_exit(mut a)
 
     // 65: RT_THREAD_SPAWN(rcx = fn_ptr, rdx = arg) -> rax = HANDLE (Win64) / ThreadMeta* (Linux)
     }
@@ -9545,6 +9798,45 @@ fn emit_os_ext_runtime(a: mut Asm, rt_offs: mut List<i64>, rt_used: List<bool>, 
         mov_ri64(mut a, RAX, 1)
         lock_xadd64(mut a, R10, 0, RAX)
         mfence_op(mut a)
+        if a.c_dyn {
+            // pthread_create, as C code on the thread needs the thread-local storage it sets up.
+            // The handle is a block of { fn_ptr, arg, pthread_t }.
+            let l_pt_run = new_label(mut a)
+            let l_pt_ok = new_label(mut a)
+            push_r(mut a, RBX); push_r(mut a, R12); push_r(mut a, R13)
+            sub_ri32(mut a, RSP, 32)
+            mov_rr(mut a, R12, RCX)
+            mov_rr(mut a, R13, RDX)
+            mov_ri64(mut a, RCX, 24)
+            call_rt(mut a, RT_ALLOC)
+            mov_rr(mut a, RBX, RAX)
+            store64(mut a, RBX, 0, R12)
+            store64(mut a, RBX, 8, R13)
+            add_ri32(mut a, RSP, 32)
+            mov_rr(mut a, RCX, RBX)
+            pop_r(mut a, R13); pop_r(mut a, R12); pop_r(mut a, RBX)
+            c_frame_enter(mut a)
+            store64(mut a, RSP, C_SAVE_XMM + 16, RCX)
+            lea_disp(mut a, RDI, RCX, 16)
+            xor_rr(mut a, RSI, RSI)
+            lea_label(mut a, RDX, l_pt_run)
+            call_iat(mut a, C_PTHREAD_CREATE)
+            emit8(mut a, 0x85); emit8(mut a, 0xC0) // test eax, eax
+            load64(mut a, RAX, RSP, C_SAVE_XMM + 16)
+            jcc_label(mut a, 0x84, l_pt_ok)
+            mov_ri64(mut a, RAX, 0)
+            bind_label(mut a, l_pt_ok)
+            c_frame_leave(mut a)
+            bind_label(mut a, l_pt_run)
+            sub_ri32(mut a, RSP, 40)
+            load64(mut a, RCX, RDI, 8)
+            load64(mut a, RAX, RDI, 0)
+            call_rax(mut a)
+            xor_rr(mut a, RAX, RAX)
+            add_ri32(mut a, RSP, 40)
+            ret_op(mut a)
+            resolve_local_labels(mut a)
+        } else {
         // Linux raw clone(2): mmap 2 MiB stack, store ThreadMeta at top [stack+2MiB-32]:
         //   +0: tid_word (u32=1, cleared & futex-woken by kernel on thread exit via CLONE_CHILD_CLEARTID)
         //   +8: stack_base, +16: fn_ptr, +24: arg
@@ -9620,6 +9912,7 @@ fn emit_os_ext_runtime(a: mut Asm, rt_offs: mut List<i64>, rt_used: List<bool>, 
         mov_ri64(mut a, RAX, 60)               // SYS_exit (exits thread only, clears ctid & wakes futex)
         syscall_op(mut a)
         resolve_local_labels(mut a)
+        }
     }
 
     // 66: RT_THREAD_JOIN(rcx = HANDLE / ThreadMeta*)
@@ -9642,6 +9935,21 @@ fn emit_os_ext_runtime(a: mut Asm, rt_offs: mut List<i64>, rt_used: List<bool>, 
         bind_label(mut a, l_tj_win_done)
         load64(mut a, RBX, RBP, -8)
         mov_rr(mut a, RSP, RBP); pop_r(mut a, RBP); ret_op(mut a)
+        resolve_local_labels(mut a)
+    } else if a.c_dyn {
+        let l_pj_none = new_label(mut a)
+        test_rr(mut a, RCX, RCX)
+        jcc_label(mut a, 0x84, l_pj_none)
+        c_frame_enter(mut a)
+        load64(mut a, RDI, RCX, 16)
+        xor_rr(mut a, RSI, RSI)
+        call_iat(mut a, C_PTHREAD_JOIN)
+        lea_data(mut a, R10, DATA_MT_ACTIVE)
+        mov_ri64(mut a, RAX, -1)
+        lock_xadd64(mut a, R10, 0, RAX)
+        c_frame_leave(mut a)
+        bind_label(mut a, l_pj_none)
+        ret_op(mut a)
         resolve_local_labels(mut a)
     } else {
         push_r(mut a, RBP); mov_rr(mut a, RBP, RSP); sub_ri32(mut a, RSP, 48)
@@ -9713,11 +10021,15 @@ fn emit_os_ext_runtime(a: mut Asm, rt_offs: mut List<i64>, rt_used: List<bool>, 
         mov_rr(mut a, RSP, RBP); pop_r(mut a, RBP); ret_op(mut a)
         resolve_local_labels(mut a)
     } else {
+        push_r(mut a, RDI)
+        push_r(mut a, RSI)
         mov_rr(mut a, RSI, RCX)
         mov_rr(mut a, RDX, RDX)
         mov_ri64(mut a, RDI, 0)
         mov_ri64(mut a, RAX, 0)
         syscall_op(mut a)
+        pop_r(mut a, RSI)
+        pop_r(mut a, RDI)
         cmp_ri32(mut a, RAX, 0)
         let l_sr_l = new_label(mut a)
         jcc_label(mut a, 0x8D, l_sr_l)
@@ -9743,10 +10055,14 @@ fn emit_os_ext_runtime(a: mut Asm, rt_offs: mut List<i64>, rt_used: List<bool>, 
         mov_rr(mut a, RSP, RBP); pop_r(mut a, RBP); ret_op(mut a)
     } else {
         push_r(mut a, RBP); mov_rr(mut a, RBP, RSP); sub_ri32(mut a, RSP, 32)
+        store64(mut a, RBP, -24, RDI)
+        store64(mut a, RBP, -32, RSI)
         mov_ri64(mut a, RDI, 0) // CLOCK_REALTIME
         lea_disp(mut a, RSI, RBP, -16)
         mov_ri64(mut a, RAX, 228) // clock_gettime
         syscall_op(mut a)
+        load64(mut a, RSI, RBP, -32)
+        load64(mut a, RDI, RBP, -24)
         load64(mut a, RAX, RBP, -16)
         imul_rri32(mut a, RAX, RAX, 1000)
         load64(mut a, R8, RBP, -8)
@@ -9801,17 +10117,38 @@ fn emit_os_ext_runtime(a: mut Asm, rt_offs: mut List<i64>, rt_used: List<bool>, 
         mov_rr(mut a, RSP, RBP); pop_r(mut a, RBP); ret_op(mut a)
         resolve_local_labels(mut a)
     } else {
+        push_r(mut a, RDI)
+        push_r(mut a, RSI)
         mov_rr(mut a, RDI, RCX)
         mov_rr(mut a, RSI, RDX)
         mov_ri64(mut a, RDX, 0)
         mov_ri64(mut a, RAX, 318) // getrandom
         syscall_op(mut a)
+        pop_r(mut a, RSI)
+        pop_r(mut a, RDI)
         ret_op(mut a)
     }
 
     // 72: RT_DL_OPEN_CSTR(rcx = null-terminated cstr*) -> rax = HMODULE
     }
     if rt_need(a, mut rt_offs, rt_used, RT_DL_OPEN_CSTR) {
+    if a.c_dyn {
+        // dlopen gives the program itself for an empty path, which isn't a library
+        let l_op_none = new_label(mut a)
+        mov_ri64(mut a, RAX, 0)
+        test_rr(mut a, RCX, RCX)
+        jcc_label(mut a, 0x84, l_op_none)
+        emit8(mut a, 0x80); emit8(mut a, 0x39); emit8(mut a, 0x00) // cmp byte [rcx], 0
+        jcc_label(mut a, 0x84, l_op_none)
+        c_frame_enter(mut a)
+        mov_rr(mut a, RDI, RCX)
+        mov_ri64(mut a, RSI, 2) // RTLD_NOW
+        call_iat(mut a, C_DLOPEN)
+        c_frame_leave(mut a)
+        bind_label(mut a, l_op_none)
+        ret_op(mut a)
+        resolve_local_labels(mut a)
+    } else {
     push_r(mut a, RBP); mov_rr(mut a, RBP, RSP); sub_ri32(mut a, RSP, 48)
     if is_win {
         call_iat(mut a, IAT_LOAD_LIB_A)
@@ -9819,10 +10156,56 @@ fn emit_os_ext_runtime(a: mut Asm, rt_offs: mut List<i64>, rt_used: List<bool>, 
         mov_ri64(mut a, RAX, 0)
     }
     mov_rr(mut a, RSP, RBP); pop_r(mut a, RBP); ret_op(mut a)
+    }
 
     // 73: RT_DL_SYM_CSTR(rcx = HMODULE, rdx = null-terminated cstr*) -> rax = proc ptr
     }
     if rt_need(a, mut rt_offs, rt_used, RT_DL_SYM_CSTR) {
+    if a.c_dyn {
+        let l_sy_none = new_label(mut a)
+        let l_sy_look = new_label(mut a)
+        let l_sy_done = new_label(mut a)
+        mov_ri64(mut a, RAX, 0)
+        test_rr(mut a, RCX, RCX)
+        jcc_label(mut a, 0x84, l_sy_none)
+        c_frame_enter(mut a)
+        mov_rr(mut a, RDI, RCX)
+        mov_rr(mut a, RSI, RDX)
+        cmp_ri32(mut a, RCX, C_PROGRAM_HANDLE)
+        jcc_label(mut a, 0x85, l_sy_look)
+        // RTLD_DEFAULT: the C libraries the program is linked with
+        xor_rr(mut a, RDI, RDI)
+        load32_z(mut a, RAX, RSI, 0)
+        and_ri32(mut a, RAX, 0xFFFFFF)
+        cmp_ri32(mut a, RAX, 0x5F7863) // "cx_"
+        jcc_label(mut a, 0x85, l_sy_look)
+        store64(mut a, RSP, C_SAVE_XMM + 16, RSI)
+        call_rt(mut a, RT_C_RUNTIME)
+        load64(mut a, RSI, RSP, C_SAVE_XMM + 16)
+        mov_rr(mut a, RDI, RAX)
+        call_iat(mut a, C_DLSYM)
+        jmp_label(mut a, l_sy_done)
+        bind_label(mut a, l_sy_look)
+        store64(mut a, RSP, C_SAVE_XMM + 16, RSI)
+        store64(mut a, RSP, C_SAVE_XMM + 24, RDI)
+        call_iat(mut a, C_DLSYM)
+        test_rr(mut a, RAX, RAX)
+        jcc_label(mut a, 0x85, l_sy_done)
+        // A name the runtime has without `cx_`, such as sqlite3's, once the runtime is open
+        load64(mut a, RCX, RSP, C_SAVE_XMM + 24)
+        test_rr(mut a, RCX, RCX)
+        jcc_label(mut a, 0x85, l_sy_done)
+        load_data64(mut a, RDI, DATA_RT_DLL)
+        test_rr(mut a, RDI, RDI)
+        jcc_label(mut a, 0x84, l_sy_done)
+        load64(mut a, RSI, RSP, C_SAVE_XMM + 16)
+        call_iat(mut a, C_DLSYM)
+        bind_label(mut a, l_sy_done)
+        c_frame_leave(mut a)
+        bind_label(mut a, l_sy_none)
+        ret_op(mut a)
+        resolve_local_labels(mut a)
+    } else {
     push_r(mut a, RBP); mov_rr(mut a, RBP, RSP); sub_ri32(mut a, RSP, 48)
     if is_win {
         call_iat(mut a, IAT_GET_PROC_ADDR)
@@ -9830,6 +10213,7 @@ fn emit_os_ext_runtime(a: mut Asm, rt_offs: mut List<i64>, rt_used: List<bool>, 
         mov_ri64(mut a, RAX, 0)
     }
     mov_rr(mut a, RSP, RBP); pop_r(mut a, RBP); ret_op(mut a)
+    }
 
     // 74: RT_LIST_NEW_W(rcx = initial_cap, rdx = shift [0=1B,1=2B,2=4B]) -> rax = ListHeader*
     }
@@ -10876,6 +11260,12 @@ fn emit_rt_scratch_ctrl(a: mut Asm, is_win: bool) {
 }
 
 // --- User Function Lowering: Register-Allocated, Instruction-Fused, TCO x86-64 Codegen ---
+
+// An `Alloca` gets one 8-byte slot, wherever slot colouring puts it, so a larger one would overwrite
+// what is beside it (CLX-960). Larger blocks come from `HeapAlloc`.
+fn one_slot(bytes: i64) {
+    if bytes > 8 { panic("calxc x64: a stack slot is 8 bytes, not {bytes}") }
+}
 
 const FUSE_CONDBR_CMP: u8 = 1u8
 const FUSE_STORE_OP: u8 = 2u8
@@ -12316,6 +12706,7 @@ fn plan_fast_cold_inner(
                     Copy => { tag_u = 2u8 },
                     Alloca => {
                         tag_u = 3u8
+                        one_slot(ins_p1.imm)
                         if alloca_spills.len() < 2048 { alloca_spills.push(u) }
                         if agen_arr[u] != ag {
                             agen_arr[u] = ag
@@ -16145,6 +16536,7 @@ fn plan_fn_alloc(f: IrFn, cur_fn_idx: i64, jts: List<List<i32>>, compact_align: 
         if skip_flags[i] != 0u8 or (has_no_spill and no_spill_load[i] >= 0) or ssa_gpr[i] >= 0 or temp_gpr[i] >= 0 or (has_temp_xmm and temp_xmm[i] >= 0) { continue }
         if match f.insts[i].op { Alloca => true, _ => false } {
             if (has_alloca_gpr and alloca_gpr[i] >= 0) or (has_alloca_xmm and alloca_xmm[i] >= 0) { continue }
+            one_slot(f.insts[i].imm)
             alloca_spills.push(i)
             continue
         }
@@ -18660,7 +19052,7 @@ fn __calxc_ast_pause() {}
 fn __calxc_ast_free() {}
 fn __calxc_borrow_inst(xs: List<IrInst>, idx: usize) -> IrInst { return xs[idx].copy() }
 fn __calxc_borrow_blk(xs: List<IrBlock>, idx: usize) -> IrBlock { return xs[idx].copy() }
-fn __calxc_borrow_str_val(_m: IrModule) -> IrModule { return new_module() }
+fn __calxc_borrow_str_val(m: IrModule) -> IrModule { return m.copy() }
 fn __calxc_is_native() -> bool { return false }
 fn __calxc_spawn_x64(f: fn(mut X64ParCtx), ctx: mut X64ParCtx) -> i64 { f(mut ctx); return 0 }
 fn __calxc_join(_h: i64) {}
@@ -18671,6 +19063,110 @@ fn __calxc_atomic_add(arr: mut List<i64>, idx: usize, delta: i64) -> i64 {
 }
 fn __calxc_bytes_append(dst: mut List<u8>, src: List<u8>) {
     for i in 0usize..src.len() { dst.push(src[i]) }
+}
+
+// mov rax, fs:[-8] (0x8B) or mov fs:[-8], rax (0x89): the program's one thread-local slot, which
+// `emit_elf64_dyn` gives it with PT_TLS.
+fn tls_slot(a: mut Asm, opcode: i64) {
+    emit8(mut a, 0x64); emit8(mut a, 0x48); emit8(mut a, opcode); emit8(mut a, 0x04); emit8(mut a, 0x25)
+    emit32(mut a, -8)
+}
+
+const C_THUNK: str = "__calxc_c_thunk_"
+
+// How C passes one parameter or a result, four bits of a thunk's `imm2` each: the parameters from
+// the lowest, then the result in the highest.
+const C_KIND_WORD: i64 = 0
+const C_KIND_F64: i64 = 1
+const C_KIND_F32: i64 = 2
+const C_KIND_I32: i64 = 3
+const C_KIND_U32: i64 = 4
+const C_KIND_I16: i64 = 5
+const C_KIND_U16: i64 = 6
+const C_KIND_I8: i64 = 7
+const C_KIND_U8: i64 = 8
+
+fn c_kind(type_name: String, ty: IrType) -> i64 {
+    if type_name == "f32" { return C_KIND_F32 }
+    if type_name == "i32" { return C_KIND_I32 }
+    if type_name == "u32" { return C_KIND_U32 }
+    if type_name == "i16" { return C_KIND_I16 }
+    if type_name == "u16" { return C_KIND_U16 }
+    if type_name == "i8" { return C_KIND_I8 }
+    if type_name == "u8" or type_name == "bool" { return C_KIND_U8 }
+    return match ty { F64 => C_KIND_F64, _ => C_KIND_WORD }
+}
+
+// What C calls for a Calx function it's given: takes the arguments as the system's C ABI passes
+// them, makes a whole word of each narrow one, and calls the function as Calx code would.
+fn emit_c_thunk(a: mut Asm, f: IrFn) {
+    let call = f.insts[usize.wrap(f.blocks[0].insts[0])].copy()
+    let n = usize.wrap(f.param_count)
+    let calx_regs = [RCX, RDX, R8, R9]
+    // Win64 gives each of the first four arguments the register of its place, a general or an XMM
+    // one, and keeps room for them below the rest. System V counts the two kinds apart.
+    let is_win = match a.os { Windows => true, Linux => false }
+    let int_regs = if is_win { calx_regs.to_list() } else { [RDI, RSI, RDX, RCX, R8, R9] }
+    let max_fp: i32 = if is_win { 4 } else { 8 }
+    let stk_at: i64 = if is_win { 16 + 32 } else { 16 }
+    push_r(mut a, RBP)
+    mov_rr(mut a, RBP, RSP)
+    let extra: i64 = if n > 4 { i64.wrap(n - 4) * 8 } else { 0 }
+    sub_ri32(mut a, RSP, (32 + 32 + extra + 15) & (~15))
+    var n_int: usize = 0
+    var n_fp: i32 = 0
+    var n_stk: i64 = 0
+    for pi in 0usize..n {
+        let kind = if pi < 15 { (call.imm2 >> i64.wrap(pi * 4)) & 15 } else { c_kind(String(), f.param_types[pi]) }
+        if is_win {
+            n_int = pi
+            n_fp = i32.wrap(pi)
+        }
+        if kind == C_KIND_F64 or kind == C_KIND_F32 {
+            if n_fp < max_fp {
+                movq_r_x(mut a, RAX, n_fp)
+                n_fp += 1
+            } else {
+                load64(mut a, RAX, RBP, stk_at + n_stk * 8)
+                n_stk += 1
+            }
+            if kind == C_KIND_F32 {
+                movq_x_r(mut a, 0, RAX)
+                emit8(mut a, 0xF3); emit8(mut a, 0x0F); emit8(mut a, 0x5A); emit8(mut a, 0xC0) // cvtss2sd xmm0, xmm0
+                movq_r_x(mut a, RAX, 0)
+            }
+        } else {
+            if n_int < int_regs.len() {
+                mov_rr(mut a, RAX, int_regs[n_int])
+                n_int += 1
+            } else {
+                load64(mut a, RAX, RBP, stk_at + n_stk * 8)
+                n_stk += 1
+            }
+            let bits: i64 = if kind == C_KIND_I32 or kind == C_KIND_U32 { 32 }
+                else if kind == C_KIND_I16 or kind == C_KIND_U16 { 48 }
+                else if kind == C_KIND_I8 or kind == C_KIND_U8 { 56 }
+                else { 0 }
+            if bits != 0 {
+                shl_imm(mut a, RAX, bits)
+                if kind == C_KIND_I32 or kind == C_KIND_I16 or kind == C_KIND_I8 { sar_imm(mut a, RAX, bits) } else { shr_imm(mut a, RAX, bits) }
+            }
+        }
+        if pi < 4 { store64(mut a, RBP, -8 - i64.wrap(pi) * 8, RAX) } else { store64(mut a, RSP, 32 + i64.wrap(pi - 4) * 8, RAX) }
+    }
+    let n_reg = if n < 4 { n } else { 4 }
+    for pi in 0usize..n_reg { load64(mut a, calx_regs[pi], RBP, -8 - i64.wrap(pi) * 8) }
+    call_fn(mut a, call.imm)
+    let ret = (call.imm2 >> 60) & 15
+    if ret == C_KIND_F64 or ret == C_KIND_F32 {
+        movq_x_r(mut a, 0, RAX)
+        if ret == C_KIND_F32 {
+            emit8(mut a, 0xF2); emit8(mut a, 0x0F); emit8(mut a, 0x5A); emit8(mut a, 0xC0) // cvtsd2ss xmm0, xmm0
+        }
+    }
+    mov_rr(mut a, RSP, RBP)
+    pop_r(mut a, RBP)
+    ret_op(mut a)
 }
 
 fn is_used_only_at(f: IrFn, vid: i32, only_id: i32) -> bool {
@@ -18698,9 +19194,13 @@ fn emit_function(a: mut Asm, f: IrFn, cur_fn_idx: i64, jts: List<List<i32>>, com
         ret_op(mut a)
         return fn_start
     }
+    if f.name.starts_with(C_THUNK) {
+        emit_c_thunk(mut a, f)
+        return fn_start
+    }
     if a.fast_iso_tls and f.param_count == 0 and f.name == "__calx_iso_tls_get" {
         let l_it_ok = new_label(mut a)
-        load_data64(mut a, RAX, DATA_ISO_TLS_CACHE)
+        if a.c_dyn { tls_slot(mut a, 0x8B) } else { load_data64(mut a, RAX, DATA_ISO_TLS_CACHE) }
         test_rr(mut a, RAX, RAX)
         jcc_label(mut a, 0x85, l_it_ok)
         push_r(mut a, RBX)
@@ -18718,8 +19218,9 @@ fn emit_function(a: mut Asm, f: IrFn, cur_fn_idx: i64, jts: List<List<i32>>, com
         store64(mut a, RBX, 0x10, RAX)
         mov_ri64(mut a, RAX, 0x7FFFFFFFFFFFFEFF)
         store64(mut a, RBX, 0x68, RAX)
-        store_data64(mut a, DATA_ISO_TLS_CACHE, RBX)
+        if not a.c_dyn { store_data64(mut a, DATA_ISO_TLS_CACHE, RBX) }
         mov_rr(mut a, RAX, RBX)
+        if a.c_dyn { tls_slot(mut a, 0x89) }
         add_ri32(mut a, RSP, 32)
         pop_r(mut a, RBX)
         bind_label(mut a, l_it_ok)
@@ -22178,6 +22679,18 @@ fn emit_function(a: mut Asm, f: IrFn, cur_fn_idx: i64, jts: List<List<i32>>, com
                                 add_ri32(mut a, RCX, shdr)
                                 call_rt(mut a, RT_DL_OPEN_CSTR)
                             }
+                            let s_miss_w = a.str_rt_missing
+                            if s_miss_w >= 0 {
+                                test_rr(mut a, RAX, RAX)
+                                jcc_label(mut a, 0x85, l_save)
+                                and_rsp_16(mut a)
+                                sub_ri32(mut a, RSP, 48)
+                                mov_ri64(mut a, RCX, 1)
+                                lea_str(mut a, RDX, s_miss_w)
+                                call_rt(mut a, RT_WRITE_LIT)
+                                mov_ri64(mut a, RCX, 127)
+                                call_iat(mut a, IAT_EXIT_PROCESS)
+                            }
                             bind_label(mut a, l_save)
                             store_data64(mut a, DATA_RT_DLL, RAX)
                             bind_label(mut a, l_have)
@@ -22238,10 +22751,18 @@ fn emit_function(a: mut Asm, f: IrFn, cur_fn_idx: i64, jts: List<List<i32>>, com
                             bind_label(mut a, l_done_sym)
                         } else {
                             let shdr_s = lit_hdr_sz(a)
-                            load_val(mut a, f, fa, RCX, ins.a)
+                            if a.c_dyn { mov_ri64(mut a, RCX, C_PROGRAM_HANDLE) } else { load_val(mut a, f, fa, RCX, ins.a) }
                             lea_str(mut a, RDX, i32.wrap(ins.imm - 1))
                             add_ri32(mut a, RDX, shdr_s)
                             call_rt(mut a, RT_DL_SYM_CSTR)
+                            if a.c_dyn and ins.imm2 == C_MUST_HAVE {
+                                let l_sym_ok = new_label(mut a)
+                                test_rr(mut a, RAX, RAX)
+                                jcc_label(mut a, 0x85, l_sym_ok)
+                                lea_str(mut a, RDX, i32.wrap(ins.imm - 1))
+                                call_rt(mut a, RT_C_MISSING)
+                                bind_label(mut a, l_sym_ok)
+                            }
                         }
                     } else if ins.imm < 0 {
                         load_val(mut a, f, fa, RCX, ins.a)
@@ -22824,7 +23345,7 @@ fn emit_function(a: mut Asm, f: IrFn, cur_fn_idx: i64, jts: List<List<i32>>, com
                     } else {
                         // Linux SysV AMD64 C-ABI:
                         // Integer args in [RDI, RSI, RDX, RCX, R8, R9], float args in XMM0..XMM7,
-                        // overflow args on stack at [RSP+0], [RSP+8], ...; save/restore callee-saved RDI & RSI.
+                        // overflow args on stack at [RSP+0], [RSP+8], ...
                         var int_vals: List<i32> = []
                         var fp_vals: List<i32> = []
                         var stk_vals: List<i32> = []
@@ -22839,35 +23360,50 @@ fn emit_function(a: mut Asm, f: IrFn, cur_fn_idx: i64, jts: List<List<i32>>, com
                             }
                         }
                         let stk_bytes: i64 = (i64.wrap(stk_vals.len()) * 8 + 15) & (~15)
-                        let total_tmp: i64 = 16 + stk_bytes
+                        // Below them from RSP: the stack args, then what C doesn't keep and Calx code
+                        // does (xmm6..xmm15, RSI, RDI; `cxw_setjmp` in the runtime reads this part),
+                        // then the register args and the address, all read before any register is set.
+                        let save_at = stk_bytes
+                        let regs_at = save_at + C_SAVE_XMM + 16
+                        let n_regs = i64.wrap(int_vals.len() + fp_vals.len())
+                        let total_tmp: i64 = (regs_at + n_regs * 8 + 8 + 15) & (~15)
                         sub_ri32(mut a, RSP, total_tmp)
-                        store64(mut a, RSP, total_tmp - 8, RDI)
-                        store64(mut a, RSP, total_tmp - 16, RSI)
                         for si in 0usize..stk_vals.len() {
                             load_val(mut a, f, fa, RAX, stk_vals[si])
                             store64(mut a, RSP, i64.wrap(si) * 8, RAX)
                         }
+                        for ii_c in 0usize..int_vals.len() {
+                            load_val(mut a, f, fa, RAX, int_vals[ii_c])
+                            store64(mut a, RSP, regs_at + i64.wrap(ii_c) * 8, RAX)
+                        }
                         for fi in 0usize..fp_vals.len() {
                             load_val(mut a, f, fa, RAX, fp_vals[fi])
+                            store64(mut a, RSP, regs_at + i64.wrap(int_vals.len() + fi) * 8, RAX)
+                        }
+                        load_val(mut a, f, fa, RAX, ins.a)
+                        store64(mut a, RSP, regs_at + n_regs * 8, RAX)
+                        store64(mut a, RSP, save_at + C_SAVE_XMM, RSI)
+                        store64(mut a, RSP, save_at + C_SAVE_XMM + 8, RDI)
+                        lea_disp(mut a, R11, RSP, save_at)
+                        call_rt(mut a, RT_C_SAVE)
+                        load64(mut a, R10, RSP, regs_at + n_regs * 8)
+                        for ii_c in 0usize..int_vals.len() {
+                            let c_reg = match ii_c { 0 => RDI, 1 => RSI, 2 => RDX, 3 => RCX, 4 => R8, _ => R9 }
+                            load64(mut a, c_reg, RSP, regs_at + i64.wrap(ii_c) * 8)
+                        }
+                        for fi in 0usize..fp_vals.len() {
+                            load64(mut a, RAX, RSP, regs_at + i64.wrap(int_vals.len() + fi) * 8)
                             movq_x_r(mut a, i32.wrap(fi), RAX)
                         }
-                        load_val(mut a, f, fa, R10, ins.a)
-                        // Load [RDX, RCX, R8, R9] first while RDI/RSI/R11 are untouched, then RDI/RSI via RAX/R11
-                        if int_vals.len() > 2 { load_val(mut a, f, fa, RDX, int_vals[2]) }
-                        if int_vals.len() > 3 { load_val(mut a, f, fa, RCX, int_vals[3]) }
-                        if int_vals.len() > 4 { load_val(mut a, f, fa, R8, int_vals[4]) }
-                        if int_vals.len() > 5 { load_val(mut a, f, fa, R9, int_vals[5]) }
-                        if int_vals.len() > 0 { load_val(mut a, f, fa, RAX, int_vals[0]) }
-                        if int_vals.len() > 1 { load_val(mut a, f, fa, R11, int_vals[1]) }
-                        if int_vals.len() > 0 { mov_rr(mut a, RDI, RAX) }
-                        if int_vals.len() > 1 { mov_rr(mut a, RSI, R11) }
                         mov_ri64(mut a, RAX, i64.wrap(fp_vals.len()))
                         call_r10(mut a)
                         if (((ins.c_ty >> 1) & 7) == 3) {
                             movq_r_x(mut a, RAX, 0)
                         }
-                        load64(mut a, RSI, RSP, total_tmp - 16)
-                        load64(mut a, RDI, RSP, total_tmp - 8)
+                        lea_disp(mut a, R11, RSP, save_at)
+                        call_rt(mut a, RT_C_RESTORE)
+                        load64(mut a, RSI, RSP, save_at + C_SAVE_XMM)
+                        load64(mut a, RDI, RSP, save_at + C_SAVE_XMM + 8)
                         add_ri32(mut a, RSP, total_tmp)
                         store_val(mut a, fa, ins.id, RAX)
                     }
@@ -23525,6 +24061,7 @@ struct X64ParCtx {
     str_io_err: i32
     str_rt_dll: i32
     str_rt_dll_fb: i32
+    str_rt_missing: i32
     str_cx_alloc: i32
     str_cx_free: i32
     str_cx_th_spawn: i32
@@ -23540,6 +24077,7 @@ struct X64ParCtx {
     caller_loc_fn: i32
     str_byte_at_loc_fn: i32
     fast_iso_tls: bool
+    c_dyn: bool
 }
 
 fn parse_x64_jobs() -> usize {
@@ -23615,6 +24153,8 @@ fn x64_par_worker(ctx: mut X64ParCtx) {
         str_io_err: ctx.str_io_err,
         str_rt_dll: ctx.str_rt_dll,
         str_rt_dll_fb: ctx.str_rt_dll_fb,
+        str_rt_missing: ctx.str_rt_missing,
+        str_no_symbol: -1,
         str_cx_alloc: ctx.str_cx_alloc,
         str_cx_free: ctx.str_cx_free,
         str_cx_th_spawn: ctx.str_cx_th_spawn,
@@ -23640,6 +24180,7 @@ fn x64_par_worker(ctx: mut X64ParCtx) {
         caller_loc_fn: ctx.caller_loc_fn,
         str_byte_at_loc_fn: ctx.str_byte_at_loc_fn,
         fast_iso_tls: ctx.fast_iso_tls,
+        c_dyn: ctx.c_dyn,
         compact_imm: false,
         touched_rsp: false,
         ol_pts: [],
@@ -25894,6 +26435,7 @@ fn emit_all_fns(a: mut Asm, m: IrModule, compact_align: bool, force_fp: bool, pd
         str_io_err: a.str_io_err,
         str_rt_dll: a.str_rt_dll,
         str_rt_dll_fb: a.str_rt_dll_fb,
+        str_rt_missing: a.str_rt_missing,
         str_cx_alloc: a.str_cx_alloc,
         str_cx_free: a.str_cx_free,
         str_cx_th_spawn: a.str_cx_th_spawn,
@@ -25909,6 +26451,7 @@ fn emit_all_fns(a: mut Asm, m: IrModule, compact_align: bool, force_fp: bool, pd
         caller_loc_fn: a.caller_loc_fn,
         str_byte_at_loc_fn: a.str_byte_at_loc_fn,
         fast_iso_tls: a.fast_iso_tls,
+        c_dyn: a.c_dyn,
     }
 
     let xt0 = if prof_x { unsafe { Instant.now() } } else { unsafe { Instant.now() } }
@@ -26106,11 +26649,397 @@ fn has_capture_fixup(fixups: List<Fixup>) -> bool {
     return false
 }
 
+// What a Linux program needs of C, as `prepare_c_calls` finds it.
+pub struct CUse {
+    pub dynamic: bool       // it calls C, so it's linked dynamically
+    pub names: List<String> // what it looks up in the Calx runtime, empty when it doesn't need it
+    pub calls_back: bool    // C is given functions of its own to call, maybe on C's threads
+    pub own_tls: bool       // it keeps its panic trace's state itself, rather than in the runtime
+    pub is_linux: bool      // false for macOS on x64, whose code this makes too, but which starts otherwise
+}
+
+// Windows functions the lowering calls, which the runtime has as `cx_w_NAME` on Linux.
+pub fn is_win_shim(name: String) -> bool {
+    return match name {
+        "LoadLibraryA" | "CloseHandle" | "TlsAlloc" | "TlsGetValue" | "TlsSetValue" | "GetCurrentProcessId" => true,
+        "GetEnvironmentVariableA" | "SetEnvironmentVariableA" | "GetCurrentThreadStackLimits" => true,
+        "AddVectoredExceptionHandler" | "UnhandledExceptionFilter" | "_setjmp" | "longjmp" => true,
+        _ => false,
+    }
+}
+
+fn is_op(f: IrFn, v: i32, op: IrOp) -> bool {
+    return v >= 0 and f.insts[usize.wrap(v)].op == op
+}
+
+// The value `v` is a copy of: through copies, an alloca stored to once, and a function value
+// with nothing captured.
+fn trace_val(f: IrFn, v: i32) -> i32 {
+    var cur = resolve_id(f, v)
+    for _ in 0..8 {
+        if cur < 0 { return cur }
+        let ins = f.insts[usize.wrap(cur)].copy()
+        if ins.op == IrOp.Load and ins.imm == 0 and is_op(f, resolve_id(f, ins.a), IrOp.Alloca) {
+            let slot = resolve_id(f, ins.a)
+            var stored: i32 = -1
+            for blk in f.blocks {
+                for id in blk.insts {
+                    let st = __calxc_borrow_inst(f.insts, usize.wrap(id))
+                    if (st.c_ty & 1) == 0 and st.op == IrOp.Store and resolve_id(f, st.a) == slot {
+                        if stored >= 0 { return cur }
+                        stored = st.b
+                    }
+                }
+            }
+            if stored < 0 { return cur }
+            cur = resolve_id(f, stored)
+        } else if ins.op == IrOp.PairNew {
+            let captured = resolve_id(f, ins.b)
+            if not is_op(f, captured, IrOp.ConstInt) or f.insts[usize.wrap(captured)].imm != 0 { return cur }
+            cur = resolve_id(f, ins.a)
+        } else {
+            return cur
+        }
+    }
+    return cur
+}
+
+// The functions `@export_c` gives C, by index
+fn c_exports(m: IrModule) -> Set<i64> {
+    var out = Set<i64>()
+    for ei in 0usize..m.export_fns.len() {
+        if m.export_is_c[ei] { out.insert(i64(m.export_fns[ei])) }
+    }
+    return out
+}
+
+// Whether `f` takes or gives a float, which Calx code has in general registers and C in XMM ones.
+fn has_floats(f: IrFn) -> bool {
+    for i in 0usize..f.param_types.len() {
+        if match f.param_types[i] { F64 => true, _ => false } { return true }
+    }
+    return match f.ret_ty { F64 => true, _ => false }
+}
+
+// Puts its thunk's address in place of that of each function in `exported`, wherever it goes:
+// stored, compared or called. A Calx function value of it, a pair, keeps the function's own.
+fn give_c_thunks(m: mut IrModule, exported: Set<i64>, thunks: mut Map<i64, i64>) {
+    let n_fns = m.fns.len()
+    for fi in 0usize..n_fns {
+        var thunk_of = Map<i32, i32>()
+        for bi in 0usize..m.fns[fi].blocks.len() {
+            var out: List<i32> = []
+            for k in 0usize..m.fns[fi].blocks[bi].insts.len() {
+                let id = m.fns[fi].blocks[bi].insts[k]
+                out.push(id)
+                let u = usize.wrap(id)
+                if (m.fns[fi].insts[u].c_ty & 1) != 0 or m.fns[fi].insts[u].op != IrOp.FnAddr { continue }
+                let target = m.fns[fi].insts[u].imm
+                if not exported.contains(target) { continue }
+                let th = c_thunk_for(mut m, mut thunks, target)
+                let nv = push_fn_addr(mut m.fns[fi], th)
+                thunk_of.insert(id, nv)
+                out.push(nv)
+            }
+            if thunk_of.len() > 0 { m.fns[fi].blocks[bi].insts = out }
+        }
+        if thunk_of.len() == 0 { continue }
+        for u in 0usize..m.fns[fi].insts.len() {
+            let ins = m.fns[fi].insts[u].copy()
+            if (ins.c_ty & 1) != 0 { continue }
+            if match ins.op { Copy | PairNew | ThreadSpawn => true, _ => false } { continue }
+            let calls_calx = ins.op == IrOp.CallIndirect and ins.imm == 0
+            if not calls_calx and ins.a >= 0 {
+                if let nv = thunk_of.get(resolve_id(m.fns[fi], ins.a)) { m.fns[fi].insts[u].a = nv }
+            }
+            if ins.b >= 0 {
+                if let nv = thunk_of.get(resolve_id(m.fns[fi], ins.b)) { m.fns[fi].insts[u].b = nv }
+            }
+            let c = i32.wrap(ins.c_ty >> 32)
+            if c >= 0 {
+                if let nv = thunk_of.get(resolve_id(m.fns[fi], c)) { m.fns[fi].insts[u].c_ty = (i64(nv) << 32) | (ins.c_ty & 15) }
+            }
+            for ai in 0usize..ins.args.len() {
+                if ins.args[ai] < 0 { continue }
+                if let nv = thunk_of.get(resolve_id(m.fns[fi], ins.args[ai])) { m.fns[fi].insts[u].args[ai] = nv }
+            }
+        }
+    }
+}
+
+// Gives C thunks for the `@export_c` functions a Windows program hands out that take or give
+// floats. The rest have the same convention in C and in Calx code.
+fn prepare_win_callbacks(m: mut IrModule) {
+    var floats = Set<i64>()
+    let exported = c_exports(m)
+    for target in exported {
+        if has_floats(m.fns[usize.wrap(target)]) { floats.insert(target) }
+    }
+    if floats.is_empty() { return }
+    var thunks = Map<i64, i64>()
+    give_c_thunks(mut m, floats, mut thunks)
+}
+
+// The thunk C calls for the function `target`, made the first time it's asked for.
+fn c_thunk_for(m: mut IrModule, thunks: mut Map<i64, i64>, target: i64) -> i64 {
+    if let have = thunks.get(target) { return have }
+    let t = usize.wrap(target)
+    var exported: i64 = -1
+    for ei in 0usize..m.export_fns.len() {
+        if i64(m.export_fns[ei]) == target and m.export_is_c[ei] { exported = i64.wrap(ei) }
+    }
+    var kinds: i64 = 0
+    for pi in 0usize..m.fns[t].param_types.len() {
+        if pi >= 15 { break }
+        let named = exported >= 0 and pi < m.export_param_types[usize.wrap(exported)].len()
+        let tn = if named { m.export_param_types[usize.wrap(exported)][pi].copy() } else { String() }
+        kinds = kinds | (c_kind(tn, m.fns[t].param_types[pi]) << i64.wrap(pi * 4))
+    }
+    let rtn = if exported >= 0 { m.export_ret_types[usize.wrap(exported)].copy() } else { String() }
+    kinds = kinds | (c_kind(rtn, m.fns[t].ret_ty) << 60)
+    var th = new_fn("{C_THUNK}{target}", m.fns[t].param_types.copy(), IrType.Void)
+    let blk = new_block_tag(mut th, BLK_OTHER)
+    _ = emit_inst(mut th, blk, IrOp.Call, IrType.Void, -1, -1, -1, target, kinds, 0.0, [])
+    let idx = i64.wrap(m.fns.len())
+    m.fns.push(th)
+    thunks.insert(target, idx)
+    return idx
+}
+
+fn push_fn_addr(f: mut IrFn, target: i64) -> i32 {
+    // A value's id is its place in `insts`, which the optimizer can leave longer than `next_val`
+    let nv = i32.wrap(f.insts.len())
+    f.next_val = nv + 1
+    f.insts.push(IrInst { id: nv, op: IrOp.FnAddr, a: -1, b: -1, c_ty: (-1i64 << 32) | (2 << 1), imm: target, imm2: 0, args: [] })
+    return nv
+}
+
+// The runtime's functions a Windows program or library looks up in calx_rt.dll, after the optimizer.
+// What every program looks up isn't counted, since a program that needs no more runs without it.
+// calxc has its own ways to do without.
+pub fn windows_runtime_names(m: IrModule) -> List<String> {
+    var names: List<String> = []
+    var lookup_fn: i64 = -1
+    for fi in 0usize..m.fns.len() {
+        if m.fns[fi].name.ends_with("compile_x64_with_cdll") or m.fns[fi].name.ends_with("optimize_module") { return names }
+        if m.fns[fi].name == "__calx_rt_dlsym_cx" { lookup_fn = i64.wrap(fi) }
+    }
+    var seen = Set<String>()
+    for fi in 0usize..m.fns.len() {
+        if m.fns[fi].name == "__calx_iso_tls_get" or m.fns[fi].name == "__calx_iso_tls_idx" { continue }
+        for bi in 0usize..m.fns[fi].blocks.len() {
+            for k in 0usize..m.fns[fi].blocks[bi].insts.len() {
+                let u = usize.wrap(m.fns[fi].blocks[bi].insts[k])
+                if (m.fns[fi].insts[u].c_ty & 1) != 0 { continue }
+                let op = m.fns[fi].insts[u].op
+                let imm = m.fns[fi].insts[u].imm
+                var sid: i64 = -1
+                if op == IrOp.DlSym and imm > 0 {
+                    sid = imm - 1
+                } else {
+                    var at: i32 = -1
+                    if op == IrOp.DlSym { at = m.fns[fi].insts[u].b }
+                    if op == IrOp.Call and lookup_fn >= 0 and imm == lookup_fn and m.fns[fi].insts[u].args.len() == 1 { at = m.fns[fi].insts[u].args[0] }
+                    if at < 0 { continue }
+                    let name_at = resolve_id(m.fns[fi], at)
+                    if not is_op(m.fns[fi], name_at, IrOp.ConstStr) { continue }
+                    sid = m.fns[fi].insts[usize.wrap(name_at)].imm
+                }
+                let name = m.strings[usize.wrap(sid)].copy()
+                if not name.starts_with("cx_") or name == "cx_start" or name == "cx_finish" or seen.contains(name) { continue }
+                seen.insert(name.copy())
+                names.push(name)
+            }
+        }
+    }
+    return names
+}
+
+// Gets a program's calls to C ready for Linux, after the optimizer and before `compile_x64_linux`:
+// names what the runtime has in place of Windows' functions, drops what a program without the
+// runtime doesn't need, and gives C thunks for the functions it's passed.
+pub fn prepare_c_calls(m: mut IrModule) -> CUse {
+    var lookup_fn: i64 = -1
+    var has_tls = false
+    let is_exported = c_exports(m)
+    for fi in 0usize..m.fns.len() {
+        if m.fns[fi].name == "__calx_rt_dlsym_cx" { lookup_fn = i64.wrap(fi) }
+        if m.fns[fi].name == "__calx_iso_tls_get" and m.fns[fi].blocks.len() > 0 { has_tls = true }
+    }
+
+    // 1. Every lookup by a known name becomes a DlSym of that name with no handle, which looks in
+    //    the program's libraries and the runtime.
+    var names: List<String> = []
+    var seen = Set<String>()
+    var has_threads = false
+    var unknown_lookups = false
+    for fi in 0usize..m.fns.len() {
+        let is_tls = m.fns[fi].name == "__calx_iso_tls_get" or m.fns[fi].name == "__calx_iso_tls_idx"
+        for bi in 0usize..m.fns[fi].blocks.len() {
+            for k in 0usize..m.fns[fi].blocks[bi].insts.len() {
+                let u = usize.wrap(m.fns[fi].blocks[bi].insts[k])
+                let ins = m.fns[fi].insts[u].copy()
+                if (ins.c_ty & 1) != 0 { continue }
+                if ins.op == IrOp.ThreadSpawn { has_threads = true }
+                var name_id: i32 = -1
+                var from_win = false
+                if ins.op == IrOp.Call and lookup_fn >= 0 and ins.imm == lookup_fn and ins.args.len() == 1 {
+                    name_id = resolve_id(m.fns[fi], ins.args[0])
+                } else if ins.op == IrOp.DlSym and ins.imm == 0 {
+                    let h = resolve_id(m.fns[fi], ins.a)
+                    if not is_op(m.fns[fi], h, IrOp.DlOpen) { continue }
+                    let open = m.fns[fi].insts[usize.wrap(h)].copy()
+                    let lib = resolve_id(m.fns[fi], open.a)
+                    if open.imm == 0 {
+                        if not is_op(m.fns[fi], lib, IrOp.ConstStr) { continue }
+                        let ln = m.strings[usize.wrap(m.fns[fi].insts[usize.wrap(lib)].imm)].copy()
+                        from_win = ln == "kernel32.dll" or ln == "msvcrt.dll" or ln == "ucrtbase.dll"
+                        if not from_win { continue }
+                    } else if open.imm < 0 {
+                        continue
+                    }
+                    name_id = resolve_id(m.fns[fi], ins.b)
+                } else if ins.op != IrOp.DlSym or ins.imm < 0 {
+                    continue
+                }
+                var name = String()
+                if ins.op == IrOp.DlSym and ins.imm > 0 {
+                    name = m.strings[usize.wrap(ins.imm - 1)].copy()
+                } else if is_op(m.fns[fi], name_id, IrOp.ConstStr) {
+                    name = m.strings[usize.wrap(m.fns[fi].insts[usize.wrap(name_id)].imm)].copy()
+                } else {
+                    if ins.op == IrOp.Call { unknown_lookups = true }
+                    continue
+                }
+                // An `extern` function is looked for in the runtime, then in msvcrt.dll when it isn't
+                // there, and calling one that's nowhere gives 0. Here the second look is the last.
+                let last_look = from_win and not is_win_shim(name)
+                if from_win and not last_look { name = "cx_w_{name}" }
+                if name == "cx_start" { name = String("cx_w_start") }
+                if name == "cx_string_interned" { name = String("cx_w_string_interned") }
+                let sid = intern_str(mut m, name.copy())
+                m.fns[fi].insts[u].op = IrOp.DlSym
+                m.fns[fi].insts[u].a = -1
+                m.fns[fi].insts[u].b = -1
+                m.fns[fi].insts[u].args = []
+                m.fns[fi].insts[u].imm = 1 + i64(sid)
+                m.fns[fi].insts[u].imm2 = if last_look or name.starts_with("cx_") { C_MUST_HAVE } else { 0 }
+                if name.starts_with("cx_") and not is_tls and name != "cx_w_start" and name != "cx_finish" and not seen.contains(name) {
+                    seen.insert(name.copy())
+                    names.push(name)
+                }
+            }
+        }
+    }
+    let needs_rt = names.len() > 0 or unknown_lookups
+    if needs_rt and names.len() == 0 { names.push(String("cx_w_start")) }
+    let own_tls = has_tls and not needs_rt
+
+    // 2. What's left of the runtime when it isn't needed, and the handles nothing uses now
+    if lookup_fn >= 0 and not unknown_lookups { m.fns[usize.wrap(lookup_fn)].blocks.clear() }
+    var dynamic = own_tls and has_threads
+    for fi in 0usize..m.fns.len() {
+        if own_tls and (m.fns[fi].name == "__calx_iso_tls_get" or m.fns[fi].name == "__calx_iso_tls_idx") { continue }
+        for bi in 0usize..m.fns[fi].blocks.len() {
+            for k in 0usize..m.fns[fi].blocks[bi].insts.len() {
+                let u = usize.wrap(m.fns[fi].blocks[bi].insts[k])
+                if (m.fns[fi].insts[u].c_ty & 1) != 0 { continue }
+                let op = m.fns[fi].insts[u].op
+                let imm = m.fns[fi].insts[u].imm
+                if op == IrOp.DlOpen {
+                    var drop = imm > 0
+                    if imm == 0 and is_op(m.fns[fi], resolve_id(m.fns[fi], m.fns[fi].insts[u].a), IrOp.ConstStr) {
+                        let lib = usize.wrap(resolve_id(m.fns[fi], m.fns[fi].insts[u].a))
+                        let ln = m.strings[usize.wrap(m.fns[fi].insts[lib].imm)].copy()
+                        drop = ln == "kernel32.dll" or ln == "msvcrt.dll" or ln == "ucrtbase.dll"
+                    }
+                    if drop {
+                        m.fns[fi].insts[u].op = IrOp.ConstInt
+                        m.fns[fi].insts[u].a = -1
+                        m.fns[fi].insts[u].imm = C_PROGRAM_HANDLE
+                        m.fns[fi].insts[u].imm2 = 0
+                    } else {
+                        dynamic = true
+                    }
+                } else if op == IrOp.DlSym {
+                    if not needs_rt and imm > 0 {
+                        let nm = m.strings[usize.wrap(imm - 1)].copy()
+                        if nm == "cx_w_start" or nm == "cx_finish" {
+                            m.fns[fi].insts[u].op = IrOp.ConstInt
+                            m.fns[fi].insts[u].imm = 0
+                            continue
+                        }
+                    }
+                    dynamic = true
+                } else if op == IrOp.DlClose or (op == IrOp.FnAddr and is_exported.contains(imm)) {
+                    dynamic = true
+                }
+            }
+        }
+    }
+    if not dynamic {
+        return CUse { dynamic: false, names: [], calls_back: false, own_tls: own_tls, is_linux: true }
+    }
+
+    // 3. Functions given to C
+    var thunks = Map<i64, i64>()
+    let n_fns = m.fns.len()
+    give_c_thunks(mut m, is_exported, mut thunks)
+    for fi in 0usize..n_fns {
+        var has_addr = false
+        for ii in 0usize..m.fns[fi].insts.len() {
+            if m.fns[fi].insts[ii].op == IrOp.FnAddr { has_addr = true; break }
+        }
+        if not has_addr { continue }
+        // Other functions only when they're passed to C
+        for bi in 0usize..m.fns[fi].blocks.len() {
+            var out: List<i32> = []
+            var changed = false
+            for k in 0usize..m.fns[fi].blocks[bi].insts.len() {
+                let id = m.fns[fi].blocks[bi].insts[k]
+                let u = usize.wrap(id)
+                let ins = m.fns[fi].insts[u].copy()
+                let to_c = (ins.c_ty & 1) == 0 and ins.op == IrOp.CallIndirect and (ins.imm != 0 or is_op(m.fns[fi], resolve_id(m.fns[fi], ins.a), IrOp.DlSym))
+                if not to_c { out.push(id); continue }
+                for ai in 0usize..ins.args.len() {
+                    if ins.args[ai] < 0 { continue }
+                    let src = trace_val(m.fns[fi], ins.args[ai])
+                    if not is_op(m.fns[fi], src, IrOp.FnAddr) { continue }
+                    let target = m.fns[fi].insts[usize.wrap(src)].imm
+                    if m.fns[usize.wrap(target)].name.starts_with(C_THUNK) { continue }
+                    let th = c_thunk_for(mut m, mut thunks, target)
+                    let nv = push_fn_addr(mut m.fns[fi], th)
+                    out.push(nv)
+                    m.fns[fi].insts[u].args[ai] = nv
+                    changed = true
+                }
+                out.push(id)
+            }
+            if changed { m.fns[fi].blocks[bi].insts = out }
+        }
+    }
+    return CUse { dynamic: true, names: names, calls_back: thunks.len() > 0, own_tls: own_tls, is_linux: true }
+}
+
 pub fn compile_x64(m: mut IrModule, os: TargetOs) -> CodeImage {
     return compile_x64_with_cdll(mut m, os, String(), String())
 }
 
+// A Linux program, with `use` from `prepare_c_calls`. `runtime_path` is where the compiler has
+// libcalx_rt.so, for when it isn't beside the program.
+pub fn compile_x64_linux(m: mut IrModule, c: CUse, runtime_path: String) -> CodeImage {
+    return compile_x64_for(mut m, TargetOs.Linux, String(), String(), c, runtime_path)
+}
+
 pub fn compile_x64_with_cdll(m: mut IrModule, os: TargetOs, c_dll_name: String, c_dll_path: String) -> CodeImage {
+    let names = if match os { Windows => true, Linux => false } { windows_runtime_names(m) } else { [] }
+    let no_c = CUse { dynamic: false, names: names, calls_back: false, own_tls: false, is_linux: false }
+    if match os { Windows => true, Linux => false } { prepare_win_callbacks(mut m) }
+    return compile_x64_for(mut m, os, c_dll_name, c_dll_path, no_c, String())
+}
+
+fn compile_x64_for(m: mut IrModule, os: TargetOs, c_dll_name: String, c_dll_path: String, c: CUse, runtime_path: String) -> CodeImage {
+    let c_dyn = c.dynamic
     let is_win = match os { Windows => true, Linux => false }
     // Scan module strings/fns once to detect optional native runtime subsystems (0 bytes on normal programs!)
     var use_cx_alloc = false
@@ -26323,6 +27252,7 @@ pub fn compile_x64_with_cdll(m: mut IrModule, os: TargetOs, c_dll_name: String, 
     }
     if has_cx_par_rt { has_cx_threads = true }
     if has_cx_threads { fast_iso_tls = false }
+    if c.own_tls { fast_iso_tls = true }
     if str_true < 0 { str_true = i32.wrap(m.strings.len()); m.strings.push(String("true")) }
     if str_false < 0 { str_false = i32.wrap(m.strings.len()); m.strings.push(String("false")) }
     if str_nl < 0 { str_nl = i32.wrap(m.strings.len()); m.strings.push(String("\n")) }
@@ -26337,7 +27267,17 @@ pub fn compile_x64_with_cdll(m: mut IrModule, os: TargetOs, c_dll_name: String, 
     if str_rt_dll < 0 { str_rt_dll = i32.wrap(m.strings.len()); m.strings.push(String("calx_rt.dll")) }
     if want_compact_strs and str_empty < 0 { str_empty = i32.wrap(m.strings.len()); m.strings.push(String("")) }
     if is_win and s_stk_panic < 0 { s_stk_panic = i32.wrap(m.strings.len()); m.strings.push(String("panic at <stack>: the calls went deeper than the thread's 8 MiB stack holds\n")) }
-    let str_rt_dll_fb: i32 = if use_cx_alloc or use_cx_stacks or track_cx_leaks or has_cx_par_rt {
+    if c_dyn { str_rt_dll = intern_str(mut m, String("libcalx_rt.so")) }
+    var str_rt_missing: i32 = -1
+    if c_dyn {
+        str_rt_missing = intern_str(mut m, String("this program needs libcalx_rt.so, the Calx runtime, which isn't beside it or on the library path\n"))
+    } else if is_win and c.names.len() > 0 {
+        str_rt_missing = intern_str(mut m, String("this program needs calx_rt.dll, the Calx runtime, which isn't beside it or on the PATH\n"))
+    }
+    let str_no_symbol: i32 = if c_dyn { intern_str(mut m, String("no library this program is linked with has the C function ")) } else { -1 }
+    let str_rt_dll_fb: i32 = if c_dyn and not runtime_path.is_empty() {
+        intern_str(mut m, runtime_path.copy())
+    } else if use_cx_alloc or use_cx_stacks or track_cx_leaks or has_cx_par_rt {
         if rt_dll_abs >= 0 { rt_dll_abs } else { intern_str(mut m, String("build\\calxc\\calx_rt.dll")) }
     } else { -1 }
     let str_cx_alloc: i32 = if use_cx_alloc { intern_str(mut m, String("cx_alloc")) } else { -1 }
@@ -26394,6 +27334,8 @@ pub fn compile_x64_with_cdll(m: mut IrModule, os: TargetOs, c_dll_name: String, 
         str_io_err: str_io_err,
         str_rt_dll: str_rt_dll,
         str_rt_dll_fb: str_rt_dll_fb,
+        str_rt_missing: str_rt_missing,
+        str_no_symbol: str_no_symbol,
         str_cx_alloc: str_cx_alloc,
         str_cx_free: str_cx_free,
         str_cx_th_spawn: str_cx_th_spawn,
@@ -26419,6 +27361,7 @@ pub fn compile_x64_with_cdll(m: mut IrModule, os: TargetOs, c_dll_name: String, 
         caller_loc_fn: caller_loc_fn,
         str_byte_at_loc_fn: str_byte_at_loc_fn,
         fast_iso_tls: fast_iso_tls,
+        c_dyn: c_dyn,
         compact_imm: false,
         touched_rsp: false,
         ol_pts: [],
@@ -26602,7 +27545,7 @@ pub fn compile_x64_with_cdll(m: mut IrModule, os: TargetOs, c_dll_name: String, 
     }
     let has_scratch = rt_used[usize.wrap(RT_SCRATCH_CTRL)]
     let has_capture = has_capture_fixup(a.fixups)
-    let has_threads = rt_used[usize.wrap(RT_THREAD_SPAWN)] or has_cx_threads
+    let has_threads = rt_used[usize.wrap(RT_THREAD_SPAWN)] or has_cx_threads or c.calls_back
     var oob_at_strs: List<i32> = []
     if rt_used[usize.wrap(RT_PANIC_OOB_AT)] {
         oob_at_strs = [
@@ -26612,7 +27555,7 @@ pub fn compile_x64_with_cdll(m: mut IrModule, os: TargetOs, c_dll_name: String, 
         ]
     }
     var rt_offs = emit_micro_runtime(mut a, mut rt_used, has_scratch, has_capture, has_threads, false, use_cx_alloc, use_cx_stacks, oob_at_strs)
-    let entry_off = emit_start_entry(mut a, m.main_fn, rt_used, has_cx_threads, use_cx_alloc, use_cx_stacks, leak_strs, s_stk_panic, iso_veh_off)
+    let entry_off = emit_start_entry(mut a, c.is_linux, m.main_fn, rt_used, has_cx_threads or c.calls_back, use_cx_alloc, use_cx_stacks, leak_strs, s_stk_panic, iso_veh_off)
     let code_end_off = here(a)
     let c64_t2 = if prof_c64 { unsafe { Instant.now() } } else { c64_t0 }
 
@@ -26835,6 +27778,8 @@ pub fn compile_x64_lib(m: mut IrModule, os: TargetOs, exports: List<ExportEntry>
         str_io_err: str_io_err,
         str_rt_dll: str_rt_dll,
         str_rt_dll_fb: str_rt_dll_fb,
+        str_rt_missing: -1,
+        str_no_symbol: -1,
         str_cx_alloc: str_cx_alloc,
         str_cx_free: str_cx_free,
         str_cx_th_spawn: str_cx_th_spawn,
@@ -26860,6 +27805,7 @@ pub fn compile_x64_lib(m: mut IrModule, os: TargetOs, exports: List<ExportEntry>
         caller_loc_fn: lib_caller_loc_fn,
         str_byte_at_loc_fn: lib_str_ba_loc_fn,
         fast_iso_tls: false,
+        c_dyn: false,
         compact_imm: false,
         touched_rsp: false,
         ol_pts: [],

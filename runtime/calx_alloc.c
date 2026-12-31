@@ -107,6 +107,14 @@ static inline cx_usize large_size(unsigned c) {
 #else
 #include <sys/mman.h>
 #endif
+#define CX_PROBE_ALLOCATOR
+#include "calx_probe.h"
+#ifdef CX_PROBE
+/* An allocation of the program's, which this file's own functions don't count. */
+#define CX_PROBE_ALLOC(n) ((void)(cx_probe_counts[CX_PROBE_ALLOCATIONS]++, cx_probe_counts[CX_PROBE_BYTES] += (n)))
+#else
+#define CX_PROBE_ALLOC(n) ((void)0)
+#endif
 
 /* Panics a plugin's heap gives, in calx_rt.c: full at its limit of `limit` bytes. */
 CX_COLD void cx_panic_plugin_full(cx_usize limit);
@@ -144,6 +152,10 @@ CX_COLD void cx_panic_text(const char* at, const char* message);
 /* An app on iOS has far less address space to reserve: 32 heaps of 64 MiB. */
 #define PH_SLOT_SHIFT 26
 #define PH_SLOTS 32
+#elif __SIZEOF_POINTER__ == 4
+/* A 32-bit program has 3 GiB of addresses for everything: 16 heaps of 32 MiB (CLX-936). */
+#define PH_SLOT_SHIFT 25
+#define PH_SLOTS 16
 #else
 /* 1024 heaps of up to 1 GiB, in 1 TiB of addresses, which costs nothing until it's used. */
 #define PH_SLOT_SHIFT 30
@@ -526,6 +538,7 @@ static void* ph_cur_alloc(cx_usize n);
  * can't give, for the library to panic over. The heap is asked straight: clang takes cx_alloc's
  * promise never to give null, so a null must not come through it. */
 void* cx_ph_lend(cx_usize n) {
+    CX_PROBE_ALLOC(n);
     ph_trying = 1;
     void* p = cx_ph_cur ? ph_cur_alloc(n) : cx_alloc(n);
     ph_trying = 0;
@@ -534,6 +547,7 @@ void* cx_ph_lend(cx_usize n) {
 
 void* cx_ph_relend(void* p, cx_usize old, cx_usize n, cx_usize keep) {
     if (!p) return cx_ph_lend(n);
+    CX_PROBE_ALLOC(n);
     ph_trying = 1;
     void* q = cx_realloc_keep(p, old, n, keep);
     ph_trying = 0;
@@ -889,10 +903,15 @@ cx_usize cx_alloc_trim_test(int what, cx_usize n) {
 #include <unistd.h>
 #endif
 
-/* Small blocks' pages, and the most of them the reserved range holds: 16 GiB. */
+/* Small blocks' pages, and the most of them the reserved range holds: 16 GiB, or 1 GiB of a 32-bit
+ * program's 3 GiB of addresses. */
 #define PAGE_SHIFT 16
 #define PAGE ((cx_usize)1 << PAGE_SHIFT)
+#if __SIZEOF_POINTER__ == 4
+#define ARENA_PAGES ((cx_u32)1 << 14)
+#else
 #define ARENA_PAGES ((cx_u32)1 << 18)
+#endif
 #define NO_PAGE 0xFFFFFFFFu
 /* Blocks bigger than this aren't rounded up or cached: a quarter more of 64 MiB is too much to
  * commit for nothing, and such blocks are rarely freed and made again. */
@@ -1237,7 +1256,11 @@ static cx_u32 kept_lim[CLASSES] = {
 static __attribute__((noinline, cold)) void share(heap* h, unsigned c) {
     shared_list* s = &shared[c];
     lock(&s->lock);
-    if (!s->b) s->b = (batch*)os_alloc(BATCHES * sizeof(batch));
+    if (!s->b && !(s->b = (batch*)os_try_alloc(BATCHES * sizeof(batch)))) {
+        /* Giving memory back can't fail, so with none for the batches the thread keeps its blocks. */
+        unlock(&s->lock);
+        return;
+    }
     if (s->n < BATCHES) {
         s->b[s->n].head = h->free[c];
         s->b[s->n].last = h->last[c];
@@ -1792,12 +1815,12 @@ static cx_u32 sweep_goes_on(unsigned c) {
  * thread is taking one, or trims the class: that one looks at `trim_again` once it's done. Returns
  * how much it did, out of SWEEP_BLOCKS, which it is too where another thread is taking one. */
 static cx_u32 sweep_step(unsigned c, int pressed) {
-    if (!arena || __atomic_exchange_n(&sweep_busy, 1, __ATOMIC_SEQ_CST)) return SWEEP_BLOCKS;
+    if (!arena || CX_PROBED(LOCKS, __atomic_exchange_n(&sweep_busy, 1, __ATOMIC_SEQ_CST))) return SWEEP_BLOCKS;
     cx_u32 did = 0;
     unsigned under_way = __atomic_load_n(&sweep.cls, __ATOMIC_SEQ_CST);
     if (under_way) c = under_way - 1;
     __atomic_store_n(&trim_again[c], 1, __ATOMIC_SEQ_CST);
-    if (__atomic_exchange_n(&trimming_class[c], 1, __ATOMIC_SEQ_CST)) {
+    if (CX_PROBED(LOCKS, __atomic_exchange_n(&trimming_class[c], 1, __ATOMIC_SEQ_CST))) {
         __atomic_store_n(&sweep_due[c], 0, __ATOMIC_SEQ_CST);
     } else {
         CX_CRIT_ENTER();
@@ -1819,7 +1842,7 @@ static cx_u32 sweep_step(unsigned c, int pressed) {
 /* A thread has run out of blocks of class `c`, and the lists have none: where a sweep has some, it
  * ends, and gives them back. Returns whether it did. */
 static __attribute__((noinline, cold)) int sweep_lets_go(unsigned c) {
-    if (__atomic_exchange_n(&trimming_class[c], 1, __ATOMIC_SEQ_CST)) return 0;
+    if (CX_PROBED(LOCKS, __atomic_exchange_n(&trimming_class[c], 1, __ATOMIC_SEQ_CST))) return 0;
     CX_CRIT_ENTER();
     int has = __atomic_load_n(&sweep.cls, __ATOMIC_SEQ_CST) == c + 1 && sweep.held;
     if (has) sweep_end(c);
@@ -1836,7 +1859,7 @@ static __attribute__((noinline, cold)) int sweep_lets_go(unsigned c) {
  * can't be caught, as the class would stay held (CLX-535). */
 static cx_usize trim_class(unsigned c) {
     if (!arena) return 0;
-    while (__atomic_exchange_n(&trimming_class[c], 1, __ATOMIC_SEQ_CST)) {
+    while (CX_PROBED(LOCKS, __atomic_exchange_n(&trimming_class[c], 1, __ATOMIC_SEQ_CST))) {
 #ifdef _WIN32
         SwitchToThread();
 #else
@@ -1852,7 +1875,7 @@ static cx_usize trim_class(unsigned c) {
         __atomic_store_n(&trimming_class[c], 0, __ATOMIC_SEQ_CST);
         CX_CRIT_LEAVE();
         if (pass == TRIM_PASSES || !__atomic_load_n(&trim_again[c], __ATOMIC_SEQ_CST)) return bytes;
-        if (__atomic_exchange_n(&trimming_class[c], 1, __ATOMIC_SEQ_CST)) return bytes;
+        if (CX_PROBED(LOCKS, __atomic_exchange_n(&trimming_class[c], 1, __ATOMIC_SEQ_CST))) return bytes;
         CX_CRIT_ENTER();
     }
 }
@@ -1889,7 +1912,7 @@ static void new_page(heap* h, unsigned c) {
     cx_u32 taken = __atomic_add_fetch(&taken_since_trim, 1, __ATOMIC_RELAXED);
     if (taken >= TRIM_EVERY) {
         __atomic_store_n(&taken_since_trim, 0, __ATOMIC_RELAXED);
-        if (!__atomic_exchange_n(&trimming_now, 1, __ATOMIC_ACQ_REL)) {
+        if (!CX_PROBED(LOCKS, __atomic_exchange_n(&trimming_now, 1, __ATOMIC_ACQ_REL))) {
             trim_some();
             purge_now();
             __atomic_store_n(&trimming_now, 0, __ATOMIC_RELEASE);
@@ -2203,15 +2226,78 @@ static void* keep_block(void* p, cx_usize span, cx_u64 now) {
     return p;
 }
 
-/* Each cached block that's kept its pages PURGE_MS gives them back. The due ones leave the cache
- * while their pages go, outside the lock, so nothing takes one meanwhile, and come back to it
- * after. Out of line, as it's seldom run. */
+/* Blocks a growing one took from the cache that have a MiB or more past the size asked for, with
+ * that size and when it was asked for. Such a block can be 16 times as big, and one that lives long
+ * would hold all of its pages for as long, whatever was in them: a server's list of 3 MB held the 32
+ * MiB a file had been read into at its start. One that's kept its size for PURGE_MS gives back what's
+ * past it and is a block of that size from then on. In a loop that builds and drops, blocks are
+ * freed long before that, and keep their pages. Under large_lock; where all are in use, a block
+ * keeps its pages, as it did before. */
+#define ROOM_MIN ((cx_usize)1 << 20)
+#define ROOMY 32
+static struct {
+    void* p;
+    cx_usize want;
+    cx_u64 at;
+} roomy[ROOMY];
+static unsigned roomy_n;
+
+static void roomy_note(void* p, cx_usize want, cx_u64 now) {
+    alloc_cfg_init();
+    if (roomy_n == ROOMY) return;
+    roomy[roomy_n].p = p;
+    roomy[roomy_n].want = want;
+    roomy[roomy_n].at = now;
+    roomy_n++;
+    if (now + alloc_purge_ms < purge_due) __atomic_store_n(&purge_due, now + alloc_purge_ms, __ATOMIC_RELAXED);
+}
+
+/* `p` is freed, moves, or asks for more of its room: it's noted again if there's still enough past that. */
+static void roomy_forget(const void* p) {
+    for (unsigned i = 0; i < roomy_n; i++) {
+        if (roomy[i].p == p) {
+            roomy[i] = roomy[--roomy_n];
+            return;
+        }
+    }
+}
+
+/* What's past the first `want` bytes of a block of `span` goes back to the system, in whole pages. */
+static void drop_room(cx_u8* p, cx_usize want, cx_usize span) {
+    cx_usize from = pages(want);
+    if (from >= span) return;
+#ifdef _WIN32
+    /* The addresses stay the block's, so it can grow into them again (`grow_in_place`). */
+    VirtualFree(p + from, span - from, MEM_DECOMMIT);
+#else
+    munmap(p + from, span - from);
+#endif
+}
+
+/* Each cached block that's kept its pages PURGE_MS gives them back, and each block in use what it
+ * has past its size (`roomy`). The due ones leave the cache while their pages go, outside the
+ * lock, so nothing takes one meanwhile, and come back to it after. Out of line, as it's seldom
+ * run. */
 static __attribute__((cold, noinline)) void purge_blocks(cx_u64 now) {
     alloc_cfg_init();
     cache_link* due = NULL;
     cx_u64 next = (cx_u64)-1;
     lock(&large_lock);
     if (now >= purge_due) {
+        /* With the lock held, as its owner may free or grow it at any time. There are few of them, and
+         * each gives back its room once. */
+        for (unsigned i = 0; i < roomy_n;) {
+            if (roomy[i].at + alloc_purge_ms <= now) {
+                void* p = roomy[i].p;
+                cx_usize want = roomy[i].want, span = span_of(p);
+                roomy[i] = roomy[--roomy_n];
+                drop_room((cx_u8*)p, want, span);
+                span_put(p, want);
+            } else {
+                if (roomy[i].at + alloc_purge_ms < next) next = roomy[i].at + alloc_purge_ms;
+                i++;
+            }
+        }
         for (unsigned c = 0; c < LARGE_CLASSES; c++) {
             cache_link** at = &large_free[c];
             while (*at) {
@@ -2373,6 +2459,7 @@ static __attribute__((noinline, cold)) void large_release(void* p, cx_usize n) {
     cx_u64 now = now_ms();
     lock(&large_lock);
     cx_usize span = span_of(p);
+    roomy_forget(p);
     void* gone = keep_block(p, span, now);
     unlock(&large_lock);
     if (gone) os_free(gone, span);
@@ -2398,7 +2485,8 @@ static int grow_in_place(cx_u8* p, cx_usize have, cx_usize want) {
  * - A block whose span already holds `n` stays as it is.
  * - A cached block up to 16 times bigger is taken, and this one goes to the cache: its pages are
  *   there already, so the copy costs less than the system's first touch of new ones, and the
- *   blocks a loop builds and drops go round the same few, which settle at the sizes it needs.
+ *   blocks a loop builds and drops go round the same few, which settle at the sizes it needs. One
+ *   that stays gives back what it has no use for (`roomy`).
  * - Otherwise it grows where it is: Linux moves its pages with mremap, without a copy, and on
  *   Windows it commits more of its reservation, which a block that had to move has room in for
  *   three more doublings. */
@@ -2406,7 +2494,9 @@ static void* large_grow(void* p, cx_usize old, cx_usize n, cx_usize keep) {
     cx_usize want = large_span(n);
     lock(&large_lock);
     cx_usize have = span_of(p);
+    roomy_forget(p);
     if (have >= want) {
+        if (have - want >= ROOM_MIN) roomy_note(p, want, now_ms());
         unlock(&large_lock);
         return p;
     }
@@ -2421,6 +2511,7 @@ static void* large_grow(void* p, cx_usize old, cx_usize n, cx_usize keep) {
         cx_u64 now = now_ms();
         lock(&large_lock);
         void* gone = keep_block(p, have, now);
+        if (got - want >= ROOM_MIN) roomy_note(q, want, now);
         unlock(&large_lock);
         if (gone) os_free(gone, have);
         purge_cache(now);
@@ -2483,7 +2574,12 @@ static cx_usize trim_large(void) {
     }
     cx_usize bytes = cached;
     cached = 0;
-    __atomic_store_n(&purge_due, (cx_u64)-1, __ATOMIC_RELAXED);
+    /* What blocks in use have past their size is still due. */
+    cx_u64 next = (cx_u64)-1;
+    for (unsigned i = 0; i < roomy_n; i++) {
+        if (roomy[i].at + alloc_purge_ms < next) next = roomy[i].at + alloc_purge_ms;
+    }
+    __atomic_store_n(&purge_due, next, __ATOMIC_RELAXED);
     unlock(&large_lock);
     for (unsigned c = 0; c < LARGE_CLASSES; c++) {
         for (cache_link* b = lists[c]; b;) {
@@ -2576,7 +2672,7 @@ int cx_alloc_report(void) { return 0; }
  * for. Returns whether there's more for it to do: another idle thread that has them does the rest. */
 int cx_alloc_idle_step(void) {
     static int idle_sweeps;
-    if (__atomic_exchange_n(&idle_sweeps, 1, __ATOMIC_SEQ_CST)) return 0;
+    if (CX_PROBED(LOCKS, __atomic_exchange_n(&idle_sweeps, 1, __ATOMIC_SEQ_CST))) return 0;
     unsigned c = 0;
     for (cx_u32 did = 0; did < SWEEP_BLOCKS; did += sweep_step(c, 0)) {
         if (__atomic_load_n(&sweep.cls, __ATOMIC_SEQ_CST)) continue;
@@ -2654,4 +2750,28 @@ cx_usize cx_alloc_trim_test(int what, cx_usize n) {
     }
 }
 
+#endif
+
+#ifdef CX_PROBE
+#undef cx_alloc
+#undef cx_realloc
+#undef cx_realloc_keep
+#undef cx_free
+
+void* cx_alloc(cx_usize n) {
+    CX_PROBE_ALLOC(n);
+    return probed_alloc(n);
+}
+void* cx_realloc(void* p, cx_usize old, cx_usize n) {
+    CX_PROBE_ALLOC(n);
+    return probed_realloc(p, old, n);
+}
+void* cx_realloc_keep(void* p, cx_usize old, cx_usize n, cx_usize keep) {
+    CX_PROBE_ALLOC(n);
+    return probed_realloc_keep(p, old, n, keep);
+}
+void cx_free(void* p, cx_usize n) {
+    if (p) cx_probe_counts[CX_PROBE_FREES]++;
+    probed_free(p, n);
+}
 #endif

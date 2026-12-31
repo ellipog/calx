@@ -1,0 +1,102 @@
+// How std.workers ends a group, in the orders its steps can go in, with no limit to any wait: where a
+// worker isn't told what it waits for, the check says that threads wait for something that never comes.
+
+import std.schedule.{Limits, Report, explore, sample}
+import std.stage.{Input, Output, Policy, Sent, Took, stage}
+import std.sync.{FOREVER, Stop}
+import std.workers.{Ending, Group, Work}
+
+// Sends one item more than there's room for, and waits for as long as that takes.
+struct Sends {
+    to: Input<i32>
+}
+
+impl Work for Sends {
+    fn run(own self, stop: Stop) {
+        var to = self.to
+        to.stop_with(stop.share())
+        for n in 1..=2 {
+            match unsafe { to.send_within(n, FOREVER) } {
+                Sent.Kept => {},
+                _ => break,
+            }
+        }
+    }
+}
+
+// Takes what comes, or fails with the taking end, which then stays.
+struct Takes {
+    from: Output<i32>
+    fails: bool
+}
+
+impl Work for Takes {
+    fn run(own self, stop: Stop) {
+        var from = self.from
+        from.stop_with(stop.share())
+        if self.fails {
+            panic("the disk is full")
+        }
+        var got = 0
+        loop {
+            match unsafe { from.take() } {
+                Took.Item(_, _) => got += 1,
+                _ => break,
+            }
+        }
+        assert(got == 2 or unsafe { stop.is_cancelled() })
+    }
+}
+
+fn chain(fails: bool) {
+    let (to, from) = stage<i32>(1, Policy.Refuse)
+    var g = Group.new()
+    let first = unsafe { g.start(String("first"), Sends { to: to }) }!
+    _ = unsafe { g.start(String("last"), Takes { from: from, fails: fails }, after: [first]) }!
+    let r = unsafe { g.finish(Ending.Drain) }
+    assert(r.panics() == if fails { 1 } else { 0 })
+    assert(r.workers[0].name == "first" and r.workers[1].name == "last")
+}
+
+// Ends once it's told to.
+struct Waits {}
+
+impl Work for Waits {
+    fn run(own self, stop: Stop) {
+        _ = unsafe { stop.wait() }
+    }
+}
+
+struct Fails {}
+
+impl Work for Fails {
+    fn run(own self, stop: Stop) {
+        _ = stop.share()
+        panic("the disk is full")
+    }
+}
+
+// Whoever hears of the trouble finds whose it is, and those before it are told to end.
+fn trouble() {
+    var g = Group.new()
+    let first = unsafe { g.start(String("first"), Waits {}) }!
+    _ = unsafe { g.start(String("last"), Fails {}, after: [first]) }!
+    _ = unsafe { g.trouble().wait() }
+    assert(g.panicked().len() == 1)
+    let r = unsafe { g.finish(Ending.Drain) }
+    assert(r.panics() == 1 and r.workers[0].name == "first")
+}
+
+fn say(name: str, r: Report) {
+    let how = match r.outcome {
+        Failed { why, .. } => "Failed: {why}",
+        _ => "no order fails",
+    }
+    println("{name}: {how}")
+}
+
+fn main() {
+    say("a chain", sample(|| chain(false), 1, Limits { runs: 2000 }))    // out: a chain: no order fails
+    say("its last fails", explore(|| chain(true)))                       // out: its last fails: no order fails
+    say("trouble", explore(|| trouble()))                                // out: trouble: no order fails
+}

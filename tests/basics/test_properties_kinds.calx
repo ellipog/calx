@@ -1,0 +1,243 @@
+// What `calx test` says about a property of each kind of type: maps, sets, arrays, tuples in tuples,
+// optionals, trees, a type whose own generator keeps a rule, and a struct with all of them. Each input is
+// as small as the property lets it be, and the report has the input, what failed and where, what it was
+// first, how it was made smaller, and how to run it again.
+// mode: once
+import std.env.{variable}
+import std.fs.{remove_dir_all, temp_dir, write_text}
+import std.process.{Command}
+
+// What `calx` printed in `dir`, without the time and the stack traces, and how it ended.
+fn calx(dir: String, args: List<String>) -> String {
+    let exe = variable("CALX") ?? String("calx")
+    match Command.new(exe).args(args).dir(dir).output() {
+        ok(o) => {
+            var lines = List<String>()
+            for line in o.text().lines() {
+                let cut = if line.ends_with(" s)") { line.find(" (") ?? line.len() } else { line.len() }
+                if not line.starts_with("    \tat ") {
+                    lines.push(line[..cut].copy())
+                }
+            }
+            lines.extend(o.error_text().lines())
+            lines.push("[{o.status}]")
+            return lines.join("\n")
+        },
+        err(e) => return "{e}",
+    }
+}
+
+// The lines that differ in more than which line of p.calx they name.
+fn lines_apart(a: String, b: String) -> List<String> {
+    let (one, other) = (a.lines(), b.lines())
+    var out = List<String>()
+    for i in 0..one.len().max(other.len()) {
+        let x = if i < one.len() { one[i].copy() } else { String("nothing") }
+        let y = if i < other.len() { other[i].copy() } else { String("nothing") }
+        let places = ["is false, at p.calx:", "    panic at p.calx:"]
+        if x != y and not places.any(|p| x.contains(p) and y.contains(p)) {
+            out.push("{x} | {y}")
+        }
+    }
+    return out
+}
+
+// How many of the commands in `report` end with the input and the place that are above them there.
+fn run_again(dir: String, report: String) -> String {
+    let lines = report.lines()
+    let start = "      to run it again: calx "
+    var (same, all) = (0, 0)
+    for i in 0..lines.len() {
+        if not lines[i].starts_with(start) {
+            continue
+        }
+        all += 1
+        var at = i
+        while not lines[at].ends_with("held:") {
+            at -= 1
+        }
+        let again = calx(dir, lines[i][start.len()..].split(" ")).lines()
+        if again.contains(lines[at + 1]) and again.contains(lines[at + 2]) and again.contains("[exited with status 1]") {
+            same += 1
+        }
+    }
+    return "{same} of {all}"
+}
+
+fn main() {
+    let dir = temp_dir()!
+    write_text("{dir}/p.calx", #"
+        import std.check.{Arbitrary, Source, arbitrary, property, same}
+
+        @arbitrary
+        enum Tree {
+            Leaf(i32),
+            Node(Box<Tree>, Box<Tree>),
+            Many(List<Tree>),
+        }
+
+        fn depth(t: Tree) -> i32 {
+            return match t {
+                Leaf(_) => 1,
+                Node(a, b) => 1 + depth(a.value).max(depth(b.value)),
+                Many(ts) => 1 + (ts.map(depth).max() ?? 0),
+            }
+        }
+
+        // A type with a rule, which its own generator keeps to.
+        struct Range {
+            from: i64,
+            to: i64,
+        }
+
+        impl Arbitrary for Range {
+            fn arbitrary(s: mut Source) -> Range {
+                let from = s.int(0, 1000)
+                return Range { from: from, to: s.int(from, 1000) }
+            }
+            fn written(self) -> String {
+                return "Range \{ from: {self.from}, to: {self.to} \}"
+            }
+        }
+
+        @arbitrary
+        struct Booking {
+            id: u64,
+            window: Range,
+            note: String?,
+            spot: (i16, bool),
+        }
+
+        @property
+        fn shallow(t: Tree) -> bool {
+            return depth(t) < 4
+        }
+
+        @property
+        fn few_keys(m: Map<u8, List<bool>>) -> bool {
+            return m.len() < 2
+        }
+
+        @property
+        fn small_set(s: Set<i32>) -> bool {
+            return s.len() < 3
+        }
+
+        @property
+        fn sums_low(xs: [u32; 3]) -> bool {
+            return u64(xs[0]) + u64(xs[1]) + u64(xs[2]) < 7
+        }
+
+        @property
+        fn near(p: (i16, (String, u8))) -> bool {
+            return p.0 < 5 or p.1.0.is_empty()
+        }
+
+        @property
+        fn some_of_list(xs: List<i32?>) {
+            for x in xs {
+                assert((x ?? 0) > -7, "too low")
+            }
+        }
+
+        @property
+        fn narrow(r: Range) {
+            assert(r.from <= r.to, "the rule is broken")
+            assert(r.to - r.from < 10, "too wide")
+        }
+
+        @property
+        fn bookings(o: Booking) {
+            assert(o.window.from <= o.window.to, "the rule is broken")
+            same(o.spot.1 and o.id >= 3 and o.note != none, false)
+        }
+
+        @property
+        fn low_bits(x: f32, y: f64, r: rune, c: char) -> bool {
+            return x.to_bits() < 3 or y >= -0.5 or u32(r) < u32(u16(c)) + 5
+        }
+        "#)!
+    let debug = calx(dir, ["test", "p.calx"])
+    println(debug)
+    // out: FAIL  shallow_holds: exit status 101
+    // out:     shallow_holds fails after 2 inputs that held:
+    // out:         t = Tree.Node(Box(Tree.Leaf(0)), Box(Tree.Node(Box(Tree.Leaf(0)), Box(Tree.Node(Box(Tree.Leaf(0)), Box(Tree.Leaf(0)))))))
+    // out:       `shallow` is false, at p.calx:43
+    // out:       it was first t = Tree.Node(Box(Tree.Many([])), Box(Tree.Node(Box(Tree.Node(Box(Tree.Node(Box(Tree.Many([Tree.Node(Box(Tree.Leaf(-4)), Box(Tree.Leaf(-11)))])), Box(Tree.Leaf(-1)))), Box(Tree.Many([])))), Box(Tree.Many([Tree.Leaf(0)])))))
+    // out:       made smaller 5 times in 320 tries, seed 4968561069359657623
+    // out:       to run it again: calx test p.calx shallow_holds --replay 1-1qj3b25didcp7-2.0.0.2.0.0.2.0.0.0.0
+    // out:     panic at p.calx:43: the property doesn't hold
+    // out: FAIL  few_keys_holds: exit status 101
+    // out:     few_keys_holds fails after 3 inputs that held:
+    // out:         m = Map<u8, List<bool>> [0: [], 1: []]
+    // out:       `few_keys` is false, at p.calx:48
+    // out:       it was first m = Map<u8, List<bool>> [27: [true], 105: [false]]
+    // out:       made smaller 5 times in 162 tries, seed 3657296944284267162
+    // out:       to run it again: calx test p.calx few_keys_holds --replay 1-3gr38ytug1acd-1.0.0.1.1.0.0
+    // out:     panic at p.calx:48: the property doesn't hold
+    // out: FAIL  small_set_holds: exit status 101
+    // out:     small_set_holds fails after 11 inputs that held:
+    // out:         s = Set<i32> [-1, 1, 0]
+    // out:       `small_set` is false, at p.calx:53
+    // out:       it was first s = Set<i32> [0, -134217729, -187, 7, -1519808608, 1557263408, 2147483646, -216641198, -36, -144635778, 8388607, 251, 1, -480722760, -2147483648, 640547463, -115036550, 1851021906, -8193, -17, 937034752]
+    // out:       made smaller 34 times in 242 tries, seed 1345001739825979895
+    // out:       to run it again: calx test p.calx small_set_holds --replay 1-2ghwvnrmpkizi-1.0.1.1.1.2.0
+    // out:     panic at p.calx:53: the property doesn't hold
+    // out: FAIL  sums_low_holds: exit status 101
+    // out:     sums_low_holds fails after 1 input that held:
+    // out:         xs = [0, 0, 7]
+    // out:       `sums_low` is false, at p.calx:58
+    // out:       it was first xs = [920007086, 2, 7]
+    // out:       made smaller 94 times in 265 tries, seed 14714192555792993011
+    // out:       to run it again: calx test p.calx sums_low_holds --replay 1-2g02p4xh9h0ia-0.0.7
+    // out:     panic at p.calx:58: the property doesn't hold
+    // out: FAIL  near_holds: exit status 101
+    // out:     near_holds fails after 9 inputs that held:
+    // out:         p = (5, ("a", 0))
+    // out:       `near` is false, at p.calx:63
+    // out:       it was first p = (228, ("Ǉ૤", 0))
+    // out:       made smaller 9 times in 132 tries, seed 16432136085494751734
+    // out:       to run it again: calx test p.calx near_holds --replay 1-1n8046klbs8t-9.1.0.0.0
+    // out:     panic at p.calx:63: the property doesn't hold
+    // out: FAIL  some_of_list_holds: exit status 101
+    // out:     some_of_list_holds fails after 6 inputs that held:
+    // out:         xs = [some(-7)]
+    // out:       assertion failed: too low, at p.calx:70:9
+    // out:       it was first xs = [some(1), some(-2147483648)]
+    // out:       made smaller 31 times in 247 tries, seed 15236323645960345849
+    // out:       to run it again: calx test p.calx some_of_list_holds --replay 1-16eqz036vqa6b-1.1.e.0
+    // out:     panic at p.calx:68: the property doesn't hold
+    // out: FAIL  narrow_holds: exit status 101
+    // out:     narrow_holds fails after 3 inputs that held:
+    // out:         r = Range { from: 0, to: 10 }
+    // out:       assertion failed: too wide, at p.calx:77:5
+    // out:       it was first r = Range { from: 351, to: 491 }
+    // out:       made smaller 6 times in 42 tries, seed 16602426170246173874
+    // out:       to run it again: calx test p.calx narrow_holds --replay 1-2mvadaxhl976i-0.a
+    // out:     panic at p.calx:75: the property doesn't hold
+    // out: FAIL  bookings_holds: exit status 101
+    // out:     bookings_holds fails after 2 inputs that held:
+    // out:         o = Booking { id: 3, window: Range { from: 0, to: 0 }, note: some(""), spot: (0, true) }
+    // out:       got true, expected false, at p.calx:83:5
+    // out:       it was first o = Booking { id: 3, window: Range { from: 651, to: 653 }, note: some("\u{cee4f}"), spot: (-11, true) }
+    // out:       made smaller 3 times in 173 tries, seed 10021097770456281411
+    // out:       to run it again: calx test p.calx bookings_holds --replay 1-2c3pql223kcdf-3.0.0.1.0.0.1
+    // out:     panic at p.calx:81: the property doesn't hold
+    // out: FAIL  low_bits_holds: exit status 101
+    // out:     low_bits_holds fails after 3 inputs that held:
+    // out:         x = 1.0f32, y = -1.0, r = 'a', c = char.wrap(0)
+    // out:       `low_bits` is false, at p.calx:87
+    // out:       it was first x = -0.002967359f32, y = -436.83521126760564, r = 'q', c = char.wrap(1)
+    // out:       made smaller 75 times in 285 tries, seed 13033890539818177379
+    // out:       to run it again: calx test p.calx low_bits_holds --replay 1-25axouymcs23t-0.1.0.2.0.0
+    // out:     panic at p.calx:87: the property doesn't hold
+    // out: 0 passed, 9 failed
+    // out: [exited with status 1]
+    // Each command it gives, run as it's printed, fails with the same input at the same place.
+    println("{run_again(dir, debug)}")    // out: 9 of 9
+    // Made for release, it finds the same. Where a property starts can be its first statement then.
+    let release = calx(dir, ["test", "p.calx", "--release"]).replace("calx test --release", "calx test")
+    println("{lines_apart(debug, release)}")
+    // out: []
+    remove_dir_all(dir)!
+}

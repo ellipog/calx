@@ -1,0 +1,273 @@
+// std.buffers: aligned buffers, a refusal when there's none, what each state lets a caller do and
+// what it refuses, ids of an earlier taking, and that only the device's number frees what a device
+// has. Everything is counted.
+
+import std.build_info.{build_info}
+import std.buffers.{Borrowed, BufferId, BufferPool, Link, Mapping}
+
+fn write(p: mut BufferPool, id: BufferId, at: usize, bytes: List<u8>) -> String {
+    return match p.write(id, at, bytes) {
+        ok => String("done"),
+        err(e) => "{e}",
+    }
+}
+
+fn read(p: BufferPool, id: BufferId, at: usize, n: usize, out: mut List<u8>) -> String {
+    return match p.read(id, at, n, mut out) {
+        ok => String("done"),
+        err(e) => "{e}",
+    }
+}
+
+fn look(r: Borrowed, at: usize, n: usize, out: mut List<u8>) -> String {
+    return match r.read(at, n, mut out) {
+        ok => String("done"),
+        err(e) => "{e}",
+    }
+}
+
+fn release(p: mut BufferPool, id: BufferId) -> String {
+    return match p.release(id) {
+        ok => String("done"),
+        err(e) => "{e}",
+    }
+}
+
+fn unmap(p: mut BufferPool, m: Mapping) -> String {
+    return match p.unmap(m) {
+        ok => String("done"),
+        err(e) => "{e}",
+    }
+}
+
+fn signal(link: Link, number: u64) -> String {
+    return match link.signal(number) {
+        ok => String("done"),
+        err(e) => "{e}",
+    }
+}
+
+fn withdraw(p: BufferPool, id: BufferId) -> String {
+    return match unsafe { p.withdraw(id) } {
+        ok => String("done"),
+        err(e) => "{e}",
+    }
+}
+
+fn borrow(link: Link, id: BufferId) -> String {
+    return match link.borrow(id) {
+        ok(_) => String("borrowed"),
+        err(e) => "{e}",
+    }
+}
+
+fn submit(p: BufferPool, id: BufferId) -> String {
+    return match p.submit(id) {
+        ok(_) => String("submitted"),
+        err(e) => "{e}",
+    }
+}
+
+fn state(p: BufferPool, id: BufferId) -> String {
+    return match p.state(id) {
+        ok(s) => "{s}",
+        err(e) => "{e}",
+    }
+}
+
+fn aligned() {
+    var good = 0
+    for (count, size, align) in [(1usize, 1usize, 1usize), (3, 100, 16), (4, 4096, 4096), (5, 63, 256), (7, 65, 64)] {
+        var p = BufferPool.new(count, size, align)
+        var at: List<usize> = []
+        while let id = p.take() {
+            at.push(p.address(id)!)
+        }
+        at.sort()
+        var fine = at.len() == count and p.counts().empty == 1
+        for i in 0..count {
+            fine = fine and at[i] % align.max(64) == 0
+            if i > 0 {
+                fine = fine and at[i] - at[i - 1] >= size
+            }
+        }
+        if fine {
+            good += 1
+        }
+        p.lose()
+        _ = unsafe { p.close() }
+    }
+    println("{good} of 5 pools are aligned, and refuse the next")    // out: 5 of 5 pools are aligned, and refuse the next
+}
+
+// The limit belongs to each slot, even if another slot has no mappings at all.
+fn mapping_limit() {
+    var pool = BufferPool.new(2, 8)
+    let a = pool.take()!
+    let b = pool.take()!
+    let first = pool.map(a)!
+    let second = pool.map(a)!
+    let third = pool.map(a)!
+    let fourth = pool.map(a)!
+    match pool.map(a) {
+        ok(_) => panic("a fifth mapping of one slot was accepted"),
+        err(e) => println("{e}"),    // out: the buffer is mapped or borrowed too many times at once
+    }
+    let other = pool.map(b)!
+    pool.unmap(fourth)!
+    let again = pool.map(a)!
+    pool.unmap(other)!
+    pool.unmap(again)!
+    pool.unmap(third)!
+    pool.unmap(second)!
+    pool.unmap(first)!
+    pool.release(a)!
+    pool.release(b)!
+    let report = unsafe { pool.close() }
+    println("{report.counts.refused} {report.counts.freed} {report.leaks.len()}")    // out: 1 2 0
+}
+
+// A reader may still hold a buffer when the device is lost. No bytes are appended.
+fn lost_reader() {
+    var pool = BufferPool.new(1, 8)
+    let link = pool.link()
+    let id = pool.take()!
+    pool.write(id, 0, [1])!
+    let held = link.borrow(id)!
+    var out: List<u8> = []
+    println("{look(held, 0, 1, mut out)} {out}")    // out: done [1]
+    link.lose()
+    println("{look(held, 0, 1, mut out)} {out}")    // out: the device is lost [1]
+    match pool.address(id) {
+        ok(_) => panic("an address was given after device loss"),
+        err(e) => println("{e}"),    // out: the device is lost
+    }
+    pool.release(id)!
+    held.give_back()
+    println("{pool.collect()} {pool.free_count()}")    // out: 1 1
+    let report = unsafe { pool.close() }
+    println("{report.counts.refused} {report.leaks.len()}")    // out: 2 0
+}
+
+fn main() {
+    aligned()
+    mapping_limit()
+    lost_reader()
+
+    var p = BufferPool.new(2, 16)
+    let link = p.link()
+    let a = p.take()!
+    println("{state(p, a)}")    // out: owned
+
+    // Owned: the owner writes and reads.
+    println("{write(mut p, a, 4, [1, 2, 3])} {write(mut p, a, 14, [1, 2, 3])}")    // out: done the bytes go past the buffer's end
+    var out: List<u8> = []
+    println("{read(p, a, 4, 3, mut out)} {out}")    // out: done [1, 2, 3]
+
+    // Mapped: nobody looks, nothing is submitted or released, and the last mapping ends first.
+    let first = p.map(a)!
+    let second = p.map(a)!
+    println("{state(p, a)}")    // out: mapped
+    println("{borrow(link, a)}")    // out: the buffer is mapped
+    println("{submit(p, a)}")    // out: the buffer is mapped
+    println("{release(mut p, a)}")    // out: the buffer is mapped
+    println("{unmap(mut p, first)}")    // out: the buffer was mapped again since, and that mapping ends first
+    println("{unmap(mut p, second)} {state(p, a)} {unmap(mut p, second)}")    // out: done mapped the mapping has ended already
+    println("{unmap(mut p, first)} {state(p, a)} {unmap(mut p, first)}")    // out: done owned the mapping has ended already
+
+    // Borrowed: anybody may look, and nobody may write or give it to a device.
+    let r1 = link.borrow(a)!
+    let r2 = link.borrow(a)!
+    out.clear()
+    println("{look(r2, 4, 2, mut out)} {look(r2, 15, 2, mut out)} {out}")    // out: done the bytes go past the buffer's end [1, 2]
+    println("{state(p, a)}: {write(mut p, a, 0, [9])}")    // out: borrowed: the buffer is borrowed
+    println("{submit(p, a)}")    // out: the buffer is borrowed
+    r1.give_back()
+    println("{state(p, a)}")    // out: borrowed
+    r2.give_back()
+    println("{state(p, a)}")    // out: owned
+
+    // Submitted: it's the device's until its number is signalled, whatever else happens.
+    let n = p.submit(a)!
+    println("{state(p, a)} {p.is_done(n)}: {write(mut p, a, 0, [9])}")    // out: submitted false: the buffer is submitted
+    println("{borrow(link, a)}")    // out: the buffer is submitted
+    println("{signal(link, n + 1)} {p.is_done(n)}")    // out: nothing was submitted with that number false
+    println("{signal(link, n)} {p.is_done(n)} {state(p, a)}")    // out: done true owned
+
+    // Retired: released while the device has it, so its memory isn't given out before the number.
+    let n2 = p.submit(a)!
+    println("{release(mut p, a)} {state(p, a)}")    // out: done retired
+    println("{release(mut p, a)}")    // out: the buffer is retired
+    println("{borrow(link, a)}")    // out: the buffer is retired
+    let b = p.take()!
+    println("{p.address(a)! != p.address(b)!} {p.take() == none} {p.collect()}")    // out: true true 0
+    link.signal(n2)!
+    println("{p.collect()} {state(p, a)}")    // out: 1 the buffer was released since
+
+    // The same memory again is another buffer: the old id is refused everywhere.
+    let again = p.take()!
+    println("{p.address(again)! != p.address(b)!} {state(p, again)}")    // out: true owned
+    println("{release(mut p, a)}, {write(mut p, a, 0, [1])}")    // out: the buffer was released since, the buffer was released since
+    println("{borrow(link, a)}")    // out: the buffer was released since
+    println("{state(p, again)}")    // out: owned
+    p.release(again)!
+    println("{release(mut p, again)}")    // out: the buffer was released since
+
+    // Another pool's id is no better.
+    var other = BufferPool.new(2, 16)
+    let theirs = other.take()!
+    println("{release(mut p, theirs)}")    // out: the buffer was released since
+    other.release(theirs)!
+
+    // The last of two readers is who a released buffer waits for.
+    let r3 = link.borrow(b)!
+    let r4 = link.borrow(b)!
+    p.release(b)!
+    r3.give_back()
+    println("{p.collect()} {p.free_count()}")    // out: 0 1
+    r4.give_back()
+    println("{p.collect()} {p.free_count()}")    // out: 1 2
+
+    // A device that refused the buffer never signals it.
+    let c = p.take()!
+    _ = p.submit(c)!
+    println("{withdraw(p, c)} {state(p, c)} {withdraw(p, c)}")    // out: done owned the buffer is owned
+    p.release(c)!
+
+    // A lost device: nothing works but giving back, and all it had is let go.
+    let d = p.take()!
+    let e = p.take()!
+    _ = p.submit(d)!
+    let m = p.map(e)!
+    link.lose()
+    println("{write(mut p, d, 0, [1])}, {write(mut p, e, 0, [1])}")    // out: the device is lost, the device is lost
+    println("{submit(p, e)}, {borrow(link, d)}")
+    // out: the device is lost, the device is lost
+    println("{release(mut p, d)} {unmap(mut p, m)} {release(mut p, e)} {p.take() == none} {p.free_count()}")    // out: done done done true 2
+    let report = unsafe { p.close() }
+    println("{report.counts.taken} taken, {report.counts.freed} freed, {report.counts.empty} times none, {report.counts.refused} refused, {report.leaks.len()} left")
+    // out: 6 taken, 6 freed, 1 times none, 26 refused, 0 left
+    println("{borrow(link, d)}")    // out: the buffer was released since
+
+    // What's never given back is reported by name.
+    var short = BufferPool.new(4, 8)
+    let far = short.link()
+    let x = short.take()!
+    let y = short.take()!
+    let z = short.take()!
+    let w = short.take()!
+    let reader = far.borrow(y)!
+    short.release(y)!
+    _ = short.submit(z)!
+    short.release(w)!
+    _ = x
+    let end = unsafe { short.close() }
+    for leak in end.leaks {
+        let place = if build_info().release { leak.taken_at.is_empty() } else { leak.taken_at.contains("buffers.calx:") }
+        println("{leak.slot} {leak.state} {leak.readers} {leak.released} {place}")
+    }
+    // out: 0 owned 0 false true
+    // out: 1 borrowed 1 true true
+    // out: 2 submitted 0 false true
+    println("{reader.size()} {borrow(far, x)}")    // out: 8 the pool has closed
+}

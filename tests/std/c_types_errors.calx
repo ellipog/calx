@@ -1,0 +1,8 @@
+// CLX-335: a `CStrs` points into itself, so a copy would point at the first one's strings.
+import std.c.{CStrs}
+
+fn main() {
+    let a = CStrs.new(["first", "second"])!
+    let b = a.copy()    // error: `CStrs` can't be copied; it's `@handle`
+    println("{b.len()}")
+}

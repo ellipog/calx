@@ -1,0 +1,227 @@
+// Every rounding a float does, against whole numbers alone: the reference takes the exact value as a whole
+// number times a power of two and gives the bits of the nearest float, halves to the even one. It's asked
+// about halfway points and their neighbours most of all, for the conversions, for `f32`'s four operators
+// and `sqrt`, for `f64`'s product, and for the roundings to a whole number.
+import std.env.{variable}
+import std.random.{Random}
+
+struct Format {
+    // How many bits a normal number has, and the power of two of the smallest there is.
+    bits: i32
+    least: i32
+    infinity: u64
+}
+
+// A constant initializer must give the same result as the conversion at run time.
+const ABOVE_HALF: f32 = f32.nearest(28678335227756545u64)
+const SINGLE: Format = Format { bits: 24, least: -149, infinity: 0x7F800000 }
+const DOUBLE: Format = Format { bits: 53, least: -1074, infinity: 0x7FF0000000000000 }
+
+// The bits of the float nearest to m times 2 to the e, or a little more than that where `more` is set, for
+// an m with at least two bits more than the format has then.
+fn nearest(m: u64, e: i32, more: bool, f: Format) -> u64 {
+    if m == 0 {
+        return 0
+    }
+    let top = e + 63 - m.leading_zeros()
+    // The power of two of the last bit it has room for.
+    let unit = (top - f.bits + 1).max(f.least)
+    let drop = unit - e
+    var kept: u64 = 0
+    if drop <= 0 {
+        assert(not more)
+        kept = m << (-drop)
+    } else if drop <= 64 {
+        let whole = if drop == 64 { 0u64 } else { m >> drop }
+        let rest = if drop == 64 { m } else { m & ((1u64 << drop) - 1) }
+        let half = 1u64 << (drop - 1)
+        kept = whole
+        if rest > half or (rest == half and (more or whole % 2 == 1)) {
+            kept += 1
+        }
+    }
+    // A number whose first bit is where normal ones have it counts from the next exponent. One that was
+    // rounded up to the next power of two carries over into it by itself.
+    let steps = if kept >> (f.bits - 1) == 0 { 0 } else { unit - f.least }
+    let bits = (u64.wrap(steps) << (f.bits - 1)) + kept
+    return bits.min(f.infinity)
+}
+
+// The m and the e of a finite float that isn't below zero.
+fn parts(bits: u64, f: Format) -> (u64, i32) {
+    let whole = 1u64 << (f.bits - 1)
+    let exponent = i32.wrap(bits >> (f.bits - 1))
+    return if exponent == 0 { (bits, f.least) } else { (bits % whole + whole, f.least + exponent - 1) }
+}
+
+fn parts32(x: f32) -> (u64, i32) {
+    return parts(u64(x.abs().to_bits()), SINGLE)
+}
+
+fn same32(got: f32, below: bool, right: u64, what: String) {
+    let bits = u64(got.to_bits())
+    assert(bits == right + if below { 0x80000000 } else { 0 }, "{what} gave {got}, and {f32.from_bits(u32.wrap(right))} is nearer")
+}
+
+fn same64(got: f64, below: bool, right: u64, what: String) {
+    let bits = got.to_bits()
+    assert(bits == right + if below { 0x8000000000000000 } else { 0 }, "{what} gave {got}, and {f64.from_bits(right)} is nearer")
+}
+
+// Numbers whose bits past the 24th or the 53rd are a half, one more, one less or anything.
+fn number(r: mut Random) -> u64 {
+    let bits = i32.wrap(r.below(64)) + 1
+    let any = r.next_u64() >> (64 - bits)
+    let keep = if r.coin() { 24 } else { 53 }
+    if bits <= keep {
+        return any
+    }
+    let drop = bits - keep
+    let rest = (1u64 << (drop - 1)).wrapping_add(r.below(3)) - 1
+    return ((any >> drop) << drop) | rest % (1u64 << drop)
+}
+
+fn float32(r: mut Random) -> f32 {
+    let x = f32.from_bits(r.next_u32())
+    // Half of them near 1, where sums meet.
+    if r.coin() or x.is_nan() or x.is_infinite() {
+        return f32.from_bits(u32.wrap(r.below(1 << 23) + ((120 + r.below(16)) << 23)) | (r.next_u32() & 0x80000000))
+    }
+    return x
+}
+
+// The root rounded down, and if that's less than it.
+fn root(n: u64) -> (u64, bool) {
+    var at: u64 = 0
+    for i in 0..32 {
+        let more = at + (1u64 << (31 - i))
+        if more <= n / more {
+            at = more
+        }
+    }
+    return (at, at * at != n)
+}
+
+fn from_whole(xs: List<u64>) {
+    let singles = xs.map(|x| f32.nearest(x))
+    let doubles = xs.map(|x| f64.nearest(x))
+    let signed = xs.map(|x| f32.nearest(i64.wrap(x)))
+    let signed_doubles = xs.map(|x| f64.nearest(i64.wrap(x)))
+    let halves = xs.map(|x| f32.nearest(i32.wrap(x)))
+    let unsigned = xs.map(|x| f32.nearest(u32.wrap(x)))
+    for i in 0..xs.len() {
+        let x = xs[i]
+        same32(singles[i], false, nearest(x, 0, false, SINGLE), "f32 of {x}")
+        same64(doubles[i], false, nearest(x, 0, false, DOUBLE), "f64 of {x}")
+        let s = i64.wrap(x)
+        same32(signed[i], s < 0, nearest(u64.wrap(s.abs()), 0, false, SINGLE), "f32 of {s}")
+        same64(signed_doubles[i], s < 0, nearest(u64.wrap(s.abs()), 0, false, DOUBLE), "f64 of {s}")
+        let h = i64(i32.wrap(x))
+        same32(halves[i], h < 0, nearest(u64.wrap(h.abs()), 0, false, SINGLE), "f32 of {h}")
+        let u = u64(u32.wrap(x))
+        same32(unsigned[i], false, nearest(u, 0, false, SINGLE), "f32 of {u}")
+    }
+}
+
+// An `f64` halfway between two `f32`s, or next to that, of any size there is an `f32` of and a little past.
+fn narrowed(r: mut Random) {
+    let bits = (r.below(0x7F800000 + 0x800000) << 29) + (1 << 28) + r.below(3) - 1
+    let exponent = u64.wrap(1023 - 127) << 52
+    let x = f64.from_bits(bits + exponent)
+    let (m, e) = parts(x.to_bits(), DOUBLE)
+    let got = f32.nearest(x)
+    same32(got, false, nearest(m, e, false, SINGLE), "f32 of {x}")
+    same32(f32.nearest(-x), true, nearest(m, e, false, SINGLE), "f32 of {-x}")
+    // One smaller than every normal `f32`, down to nothing.
+    let small = f64.from_bits((u64.wrap(1023 - 127 - i32.wrap(r.below(28))) << 52) + (r.next_u64() >> 12))
+    let (a, b) = parts(small.to_bits(), DOUBLE)
+    same32(f32.nearest(small), false, nearest(a, b, false, SINGLE), "f32 of {small}")
+}
+
+fn operators(a: f32, b: f32) {
+    let (m, e) = parts32(a)
+    let (n, g) = parts32(b)
+    let below = a.to_bits() >> 31 != b.to_bits() >> 31
+    same32(a * b, below, nearest(m * n, e + g, false, SINGLE), "{a} * {b}")
+    if n != 0 and m != 0 {
+        let shift = m.leading_zeros() - 1
+        let up = m << shift
+        same32(a / b, below, nearest(up / n, e - g - shift, up % n != 0, SINGLE), "{a} / {b}")
+    }
+    // As whole numbers of the smaller one's last bit, which there's room for when they're near.
+    if (e - g).abs() <= 36 {
+        let unit = e.min(g)
+        let x = i64.wrap(m << (e - unit)) * if a < 0.0 { -1 } else { 1 }
+        let y = i64.wrap(n << (g - unit)) * if b < 0.0 { -1 } else { 1 }
+        if x + y != 0 {
+            same32(a + b, x + y < 0, nearest(u64.wrap((x + y).abs()), unit, false, SINGLE), "{a} + {b}")
+        }
+        if x != y {
+            same32(a - b, x < y, nearest(u64.wrap((x - y).abs()), unit, false, SINGLE), "{a} - {b}")
+        }
+    }
+    // The root of an even power of two is one, and a root is never halfway.
+    if m != 0 {
+        let most = m.leading_zeros() - 1
+        let shift = if (e - most) % 2 == 0 { most } else { most - 1 }
+        let (s, more) = root(m << shift)
+        same32(a.abs().sqrt(), false, nearest(s, (e - shift) / 2, more, SINGLE), "the root of {a.abs()}")
+    }
+}
+
+fn product(a: f64, b: f64) {
+    let (m, e) = parts(a.to_bits(), DOUBLE)
+    let (n, g) = parts(b.to_bits(), DOUBLE)
+    let (low, high) = m.widening_mul(n)
+    // All of it but the last 43 bits, and if there's anything in those.
+    let top = (high << 21) | (low >> 43)
+    same64(a * b, false, nearest(top, e + g + 43, low % (1u64 << 43) != 0, DOUBLE), "{a} * {b}")
+}
+
+// To whole numbers: down, up, to the nearest with halves to the even one, and with halves up.
+fn to_whole(x: f64) {
+    let (m, e) = parts(x.abs().to_bits(), DOUBLE)
+    if e >= 0 or e < -60 {
+        return
+    }
+    let step = 1i64 << (-e)
+    let n = i64.wrap(m) * if x < 0.0 { -1 } else { 1 }
+    let down = n.floor_div(step)
+    let rest = n.floor_mod(step)
+    let up = if rest == 0 { down } else { down + 1 }
+    let twice = rest * 2
+    let even = if twice > step or (twice == step and down.floor_mod(2) == 1) { down + 1 } else { down }
+    assert(i64.saturate(x.floor()) == down and i64.saturate(x.ceil()) == up, "{x} down is {x.floor()} and up {x.ceil()}")
+    assert(i64.saturate(x) == if x < 0.0 { up } else { down }, "{x} as a whole number is {i64.saturate(x)}")
+    assert(i64.saturate(x.rint()) == even, "{x} to the nearest is {x.rint()}, and {even} is right")
+    assert(i64.round(x) == if twice >= step { down + 1 } else { down }, "{x} with halves up is {i64.round(x)}")
+}
+
+fn main() {
+    assert(ABOVE_HALF.to_bits() == 1523303831)
+    let count = u64.parse(variable("CALX_TEST_INPUTS") ?? String("20000"))!
+    var r = Random.new(11)
+    var xs: List<u64> = [0, 1, 16777215, 16777216, 16777217, 16777219, 33554431, 9007199254740991, 9007199254740993, 9007199254740995, u64.MAX, u64.MAX - 1023, u64.MAX - 1024, 1 << 63]
+    // One above and one below successive f32 midpoints. Going through f64 loses the last bit.
+    for x in [28678335227756545u64, 28678337375240191u64] {
+        xs.push(x)
+        xs.push(0u64.wrapping_sub(x))
+    }
+    for _ in 0..count {
+        xs.push(number(mut r))
+    }
+    from_whole(xs)
+    for _ in 0..count {
+        narrowed(mut r)
+        operators(float32(mut r), float32(mut r))
+        let a = f64.from_bits(((r.below(400) + 800) << 52) + (r.next_u64() >> 12))
+        let b = f64.from_bits(((r.below(400) + 800) << 52) + (r.next_u64() >> 12))
+        product(a, b)
+        let near = f64.nearest(i64.wrap(r.next_u64() >> (20 + r.below(44)))) / 4.0
+        to_whole(near)
+        to_whole(-near)
+        to_whole(f64.from_bits(((1000 + r.below(75)) << 52) + (r.next_u64() >> 12)))
+    }
+    println("{xs.len()} numbers and {count} of each operator")
+    // out: 20018 numbers and 20000 of each operator
+}

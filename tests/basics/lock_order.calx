@@ -1,0 +1,465 @@
+// The locks `calx analyze` finds are taken in both orders, beside what a debug build says when the same
+// code runs. Each case here is some functions under `//: NAME`, the last of which is run.
+// mode: once
+import std.env.{variable}
+import std.fs.{remove_dir_all, temp_dir, write_text}
+import std.json
+import std.json.{Json}
+import std.process.{Command, Output}
+
+const CASES: str = #"
+//: pair
+fn files_first(files: Lock, disk: Lock) {
+    let a = unsafe { files.take() }
+    let b = unsafe { disk.take() }
+    b.give()
+    a.give()
+}
+
+fn disk_first(files: Lock, disk: Lock) {
+    let b = unsafe { disk.take() }
+    let a = unsafe { files.take() }
+    a.give()
+    b.give()
+}
+
+fn pair() {
+    let files = Lock.new("files")
+    let disk = Lock.new("disk")
+    files_first(files, disk)
+    disk_first(files, disk)
+}
+
+//: one_function
+fn one_function() {
+    let a = Lock.new("a")
+    let b = Lock.new("b")
+    unsafe {
+        let x = a.take()
+        let y = b.take()
+        y.give()
+        x.give()
+        let z = b.take()
+        let w = a.take()
+        w.give()
+        z.give()
+    }
+}
+
+//: through_a_call
+fn under(outer: Lock, inner: Lock) {
+    let h = unsafe { outer.take() }
+    deeper(inner)
+    h.give()
+}
+
+fn deeper(l: Lock) {
+    let h = unsafe { l.take() }
+    h.give()
+}
+
+fn through_a_call() {
+    let a = Lock.new("a")
+    let b = Lock.new("b")
+    under(a, b)
+    under(b, a)
+}
+
+//: held_by_a_call
+fn hold(l: Lock) -> Held {
+    return unsafe { l.take() }
+}
+
+fn held_by_a_call() {
+    let a = Lock.new("a")
+    let b = Lock.new("b")
+    let g = hold(a)
+    deeper(b)
+    g.give()
+    let h = hold(b)
+    deeper(a)
+    h.give()
+}
+
+//: three
+fn three() {
+    let a = Lock.new("a")
+    let b = Lock.new("b")
+    let c = Lock.new("c")
+    under(a, b)
+    under(b, c)
+    under(c, a)
+}
+
+//: fields
+struct Store {
+    index: Lock
+    data: Lock
+}
+
+impl Store {
+    fn read(self) {
+        let h = unsafe { self.index.take() }
+        deeper(self.data)
+        h.give()
+    }
+
+    fn write(self) {
+        let h = unsafe { self.data.take() }
+        deeper(self.index)
+        h.give()
+    }
+}
+
+fn read_it(s: Store) {
+    s.read()
+}
+
+fn fields() {
+    let s = Store { data: Lock.new("data"), index: Lock.new("index") }
+    read_it(s)
+    s.write()
+}
+
+//: fields_apart
+struct Door {
+    key: Lock
+    bell: Lock
+}
+
+fn open(d: Door) {
+    under(d.key, d.bell)
+}
+
+fn ring(d: Door) {
+    under(d.bell, d.key)
+}
+
+fn made() -> Door {
+    return Door { key: Lock.new("key"), bell: Lock.new("bell") }
+}
+
+fn fields_apart() {
+    let doors: List<Door> = [made()]
+    open(doors[0])
+    ring(doors[0])
+}
+
+//: globals
+struct World {
+    n: i32
+}
+
+struct Players {
+    n: i32
+}
+
+fn world_first() {
+    let w = unsafe { Global<World>.take() } else return
+    let p = unsafe { Global<Players>.take() } else panic("none")
+    unsafe {
+        Global<Players>.put(p)
+        Global<World>.put(w)
+    }
+}
+
+fn take_players() -> Players {
+    return unsafe { Global<Players>.take() } ?? Players { n: 0 }
+}
+
+fn players_first() {
+    let p = take_players()
+    if let w = unsafe { Global<World>.take() } {
+        unsafe { Global<World>.put(w) }
+    }
+    unsafe { Global<Players>.put(p) }
+}
+
+fn globals() {
+    check_globals()
+    unsafe {
+        Global<World>.put(World { n: 1 })
+        Global<Players>.put(Players { n: 1 })
+    }
+    world_first()
+    players_first()
+}
+
+//: other_thread
+struct Copier {
+    from: Lock
+    to: Lock
+}
+
+impl Task for Copier {
+    fn run(own self) {
+        under(self.from, self.to)
+    }
+}
+
+fn other_thread() {
+    let a = Lock.new("a")
+    let b = Lock.new("b")
+    under(a, b)
+    let t = unsafe { Thread.spawn(Copier { from: b.share(), to: a.share() }) }
+    t.join()
+}
+
+//: calls_itself
+fn swap_and_go_on(a: Lock, b: Lock, left: i32) {
+    under(a, b)
+    if left > 0 {
+        swap_and_go_on(b, a, left - 1)
+    }
+}
+
+fn calls_itself() {
+    let a = Lock.new("a")
+    let b = Lock.new("b")
+    swap_and_go_on(a, b, 1)
+}
+
+//: down_a_tree
+struct Node {
+    lock: Lock
+    below: List<Node>
+}
+
+impl Node {
+    fn visit(self) {
+        let h = unsafe { self.lock.take() }
+        for n in self.below {
+            n.visit()
+        }
+        h.give()
+    }
+}
+
+fn down_a_tree() {
+    let leaf = Node { lock: Lock.new("leaf"), below: [] }
+    let root = Node { lock: Lock.new("root"), below: [leaf] }
+    root.visit()
+}
+
+//: consistent
+fn consistent() {
+    let a = Lock.new("a")
+    let b = Lock.new("b")
+    let c = Lock.new("c")
+    files_first(a, b)
+    under(b, c)
+    under(a, c)
+    let s = Store { index: a.share(), data: b.share() }
+    s.read()
+}
+
+//: given_back
+fn given_back() {
+    let a = Lock.new("a")
+    let b = Lock.new("b")
+    unsafe {
+        let x = a.take()
+        x.give()
+        let y = b.take()
+        y.give()
+        {
+            let z = b.take()
+            look(z)
+        }
+        for i in 0..4 {
+            let v = b.take()
+            if i == 2 {
+                v.give()
+                break
+            }
+            v.give()
+        }
+        let w = a.take()
+        let u = b.take()
+        u.give()
+        w.give()
+    }
+}
+
+fn look(h: Held) {
+    assert(unsafe { not addr_of(h).is_null() })
+}
+
+//: only_tried
+fn only_tried() {
+    let a = Lock.new("a")
+    let b = Lock.new("b")
+    unsafe {
+        let x = a.take()
+        if let y = b.try_take() {
+            y.give()
+        }
+        x.give()
+        let z = b.take()
+        if let w = a.try_take() {
+            w.give()
+        }
+        z.give()
+    }
+}
+
+//: by_number
+struct Account {
+    id: i32
+    lock: Lock
+}
+
+fn move_money(from: Account, to: Account) {
+    if from.id < to.id {
+        under(from.lock, to.lock)
+    } else {
+        under(to.lock, from.lock)
+    }
+}
+
+fn move_early(from: Account, to: Account) {
+    if from.id < to.id {
+        under(from.lock, to.lock)
+        return
+    }
+    under(to.lock, from.lock)
+}
+
+fn by_number() {
+    let a = Account { id: 1, lock: Lock.new("a") }
+    let b = Account { id: 2, lock: Lock.new("b") }
+    move_money(a, b)
+    move_money(b, a)
+    move_early(a, b)
+    move_early(b, a)
+}
+
+//: two_of_a_list
+fn two_of_a_list() {
+    let locks: List<Lock> = [Lock.new("a"), Lock.new("b")]
+    files_first(locks[0], locks[1])
+    disk_first(locks[0], locks[1])
+}
+
+//: by_a_function_value
+fn by_a_function_value() {
+    let a = Lock.new("a")
+    let b = Lock.new("b")
+    let f = under
+    f(a, b)
+    f(b, a)
+}
+
+//: through_dyn
+interface Uses {
+    fn use_it(self, l: Lock)
+}
+
+struct Plain {
+    n: i32
+}
+
+impl Uses for Plain {
+    fn use_it(self, l: Lock) {
+        assert(self.n == 1)
+        deeper(l)
+    }
+}
+
+fn use_under(outer: Lock, inner: Lock, by: dyn Uses) {
+    let h = unsafe { outer.take() }
+    by.use_it(inner)
+    h.give()
+}
+
+fn through_dyn() {
+    let a = Lock.new("a")
+    let b = Lock.new("b")
+    use_under(a, b, Plain { n: 1 })
+    use_under(b, a, Plain { n: 1 })
+}
+"#
+
+fn main() {
+    let dir = temp_dir()!
+    var names = List<String>()
+    var starts = List<i64>()
+    var program = String("import std.env\nimport std.memory.\{Global\}\nimport std.sync.\{Held, Lock, check_globals\}\nimport std.thread.\{Task\}\n")
+    var line = i64.wrap(program.lines().len())
+    for text in CASES.lines() {
+        line += 1
+        if text.starts_with("//: ") {
+            names.push(text[4..])
+            starts.push(line)
+        }
+    }
+    program.push_str(CASES)
+    program.push_str("\nfn main() \{\n    let args = env.args()\n    match args[0] \{\n")
+    for name in names {
+        program.push_str("        \"{name}\" => {name}(),\n")
+    }
+    program.push_str("        _ => panic(\"no such case\"),\n    \}\n\}\n")
+    write_text("{dir}/main.calx", program)!
+
+    let told = calx(dir, ["analyze", "--json", "main.calx"])
+    assert(told.status.success(), "{told.text()}{told.error_text()}")
+    let report = json.parse(told.text())!
+    let found = match report.pointer("/findings")! {
+        Json.Array(a) => a.copy(),
+        _ => panic("no list of findings"),
+    }
+    for i in 0..names.len() {
+        var said = List<String>()
+        for f in found {
+            let at = f.pointer("/range/start/line")!.as_i64()! + 1
+            let past = if i + 1 < starts.len() { starts[i + 1] } else { line }
+            if f.pointer("/kind")!.as_str()! == "lock-order" and at > starts[i] and at <= past {
+                said.push("{f.pointer("/basis")!.as_str()!} in {f.pointer("/name")!.as_str()!}")
+                if names[i] == "pair" or names[i] == "through_a_call" {
+                    println(f.pointer("/message")!.as_str()!)
+                    println("{f.pointer("/values/cycle")!}")
+                }
+            }
+        }
+        let ran = calx(dir, ["run", "main.calx", "--", names[i].copy()])
+        let stops = ran.error_text().contains("each could wait for the other for ever")
+        assert(stops or ran.status.success(), "{names[i]}: {ran.error_text()}")
+        println("{names[i]}: {if said.len() == 0 { String("nothing") } else { said.join(", ") }}; a debug build {if stops { "stops" } else { "goes on" }}")
+    }
+    // out: `files` is taken here with `disk` held since main.calx:14:22, but `disk` is taken at main.calx:8:22 with `files` held since main.calx:7:22: two threads could wait for each other for ever
+    // out: [{"takes":"files","at":"main.calx:15:22","holds":"disk","since":"main.calx:14:22"},{"takes":"disk","at":"main.calx:8:22","holds":"files","since":"main.calx:7:22"}]
+    // out: pair: static in disk_first; a debug build stops
+    // out: one_function: static in one_function; a debug build stops
+    // out: this call takes `a`, at main.calx:51:22, with `b` held since main.calx:45:22, but the call at main.calx:58:5 takes `b`, at main.calx:51:22, with `a` held since main.calx:45:22: two threads could wait for each other for ever
+    // out: [{"takes":"a","at":"main.calx:51:22","holds":"b","since":"main.calx:45:22","call":"main.calx:59:5"},{"takes":"b","at":"main.calx:51:22","holds":"a","since":"main.calx:45:22","call":"main.calx:58:5"}]
+    // out: through_a_call: static in through_a_call; a debug build stops
+    // out: held_by_a_call: static in held_by_a_call; a debug build stops
+    // out: three: static in three; a debug build stops
+    // out: fields: static in Store.write; a debug build stops
+    // out: fields_apart: guess in ring; a debug build stops
+    // out: globals: static in players_first; a debug build stops
+    // out: other_thread: static in other_thread; a debug build stops
+    // out: calls_itself: static in swap_and_go_on; a debug build stops
+    // out: down_a_tree: nothing; a debug build goes on
+    // out: consistent: nothing; a debug build goes on
+    // out: given_back: nothing; a debug build goes on
+    // out: only_tried: nothing; a debug build goes on
+    // out: by_number: nothing; a debug build goes on
+    // What it can't see: which lock of a list it is, and what a function value or an interface runs.
+    // out: two_of_a_list: nothing; a debug build stops
+    // out: by_a_function_value: nothing; a debug build stops
+    // out: through_dyn: nothing; a debug build stops
+
+    for said in calx(dir, ["analyze", "main.calx"]).text().lines() {
+        if said.contains("large stack frames") {
+            var counts = said.split(", ")
+            println(counts.pop()!)
+        }
+    }
+    // out: 10 cycles of locks
+    remove_dir_all(dir)!
+}
+
+fn calx(dir: String, args: List<String>) -> Output {
+    return Command.new(variable("CALX") ?? String("calx")).args(args).dir(dir.copy()).output()!
+}

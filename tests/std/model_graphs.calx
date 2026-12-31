@@ -1,0 +1,439 @@
+// The model checker against answers worked out another way, on small graphs made at random: what's
+// wrong and how near, what lies past a bound, whether what's owed stays possible, comes in so many
+// steps, or comes in the end when some steps are fair, and the same looking depth first with few
+// states kept. The other way knows the whole graph: it goes over all of it until nothing changes, and
+// tries every set of states there is for one that can be gone round for ever.
+// mode: once
+import std.model.{Limits, Machine, Outcome, Report, explore_from}
+import std.env.{variable}
+
+fn mixed(a: u64, b: u64) -> u64 {
+    var x = a ^ b.wrapping_mul(0x9E3779B97F4A7C15)
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58476D1CE4E5B9)
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D049BB133111EB)
+    return x ^ (x >> 31)
+}
+
+// A state of the graph that a seed gives, in which everything follows from the seed.
+struct Place {
+    seed: u64,
+    at: usize,
+}
+
+// What there is to know of one state: where its steps lead and which are fair, and what it says.
+struct Spot {
+    next: List<usize>,
+    fair: List<bool>,
+    bad: bool,
+    finished: bool,
+    owes: bool,
+}
+
+fn size(seed: u64) -> usize {
+    return 2 + usize.wrap(mixed(seed, 1) % 5)
+}
+
+fn spot(seed: u64, at: usize) -> Spot {
+    let h = mixed(seed, 100 + u64(at))
+    // Mostly one or two ways on, now and then none.
+    let ways = [1usize, 1, 2, 2, 2, 3, 3, 0][usize.wrap(h % 8)]
+    var s = Spot { next: [], fair: [], bad: (h >> 8) % 16 == 0, finished: (h >> 16) % 3 != 0, owes: (h >> 24) % 2 == 0 }
+    for k in 0..ways {
+        let w = mixed(h, u64(k))
+        s.next.push(usize.wrap(w % u64(size(seed))))
+        s.fair.push((w >> 32) % 3 == 0)
+    }
+    return s
+}
+
+// The whole of it.
+struct Graph {
+    n: usize,
+    next: List<List<usize>>,
+    fair: List<List<bool>>,
+    bad: List<bool>,
+    finished: List<bool>,
+    owes: List<bool>,
+    starts: List<usize>,
+}
+
+fn graph(seed: u64) -> Graph {
+    var g = Graph { n: size(seed), next: [], fair: [], bad: [], finished: [], owes: [], starts: [0] }
+    for i in 0..g.n {
+        let s = spot(seed, i)
+        g.next.push(s.next.copy())
+        g.fair.push(s.fair.copy())
+        g.bad.push(s.bad)
+        g.finished.push(s.finished)
+        g.owes.push(s.owes)
+    }
+    if mixed(seed, 2) % 4 == 0 {
+        g.starts.push(1)
+    }
+    return g
+}
+
+impl Machine for Place {
+    type Step = usize
+
+    fn steps(self) -> List<usize> {
+        var out = List<usize>()
+        for k in 0..spot(self.seed, self.at).next.len() {
+            out.push(k)
+        }
+        return out
+    }
+
+    fn take(mut self, step: usize) {
+        self.at = spot(self.seed, self.at).next[step]
+    }
+
+    fn holds(self) {
+        assert(not spot(self.seed, self.at).bad, "bad")
+    }
+
+    fn finished(self) -> bool {
+        return spot(self.seed, self.at).finished
+    }
+
+    fn owes(self) -> bool {
+        return spot(self.seed, self.at).owes
+    }
+
+    fn fair(self, step: usize) -> bool {
+        return spot(self.seed, self.at).fair[step]
+    }
+}
+
+const FAR: usize = 1000
+
+// The fewest steps to each state.
+fn distances(g: Graph) -> List<usize> {
+    var far: List<usize> = [FAR; g.n]
+    for s in g.starts {
+        far[s] = 0
+    }
+    for _ in 0..g.n {
+        for i in 0..g.n {
+            for to in g.next[i] {
+                if far[i] < FAR and not g.bad[i] {
+                    far[to] = far[to].min(far[i] + 1)
+                }
+            }
+        }
+    }
+    return far
+}
+
+// What the answer has to be: how many steps to the nearest thing wrong and which kinds there are
+// that near, or how it comes out if there's none.
+struct Answer {
+    wrong: usize?,
+    fails: bool,
+    stops: bool,
+    beyond: bool,
+    unsettled: bool,
+    // Something owed can't come, can take too long, or can be put off for ever.
+    never: bool,
+    late: bool,
+    round: bool,
+    // It can be put off for ever if no step is fair.
+    unfair: bool,
+}
+
+fn answer(g: Graph, limits: Limits) -> Answer {
+    let far = distances(g)
+    let most = limits.depth ?? (FAR - 1)
+    var a = Answer { wrong: none, fails: false, stops: false, beyond: false, unsettled: false, never: false, late: false, round: false, unfair: false }
+    for i in 0..g.n {
+        let stuck = g.next[i].is_empty() and (g.owes[i] or not g.finished[i])
+        if far[i] <= most and (g.bad[i] or stuck) and far[i] <= (a.wrong ?? FAR) {
+            if a.wrong != some(far[i]) {
+                a.fails = false
+                a.stops = false
+            }
+            a.wrong = some(far[i])
+            if g.bad[i] or not g.finished[i] {
+                a.fails = true
+            } else {
+                a.stops = true
+            }
+        }
+        if far[i] < FAR and far[i] > most {
+            a.beyond = true
+        }
+    }
+    if a.wrong != none {
+        return a
+    }
+    // Those from which what comes isn't known.
+    let open = far.map(|d| a.beyond and d == most)
+    var good: List<bool> = [false; g.n]
+    for i in 0..g.n {
+        good[i] = open[i] or not g.owes[i]
+        a.unsettled = a.unsettled or (open[i] and g.owes[i])
+    }
+    for _ in 0..g.n {
+        for i in 0..g.n {
+            for to in g.next[i] {
+                good[i] = good[i] or good[to]
+            }
+        }
+    }
+    // Those at the start of as many states in a row that owe.
+    var row: List<bool> = [false; g.n]
+    for i in 0..g.n {
+        a.never = a.never or (far[i] <= most and not good[i])
+        row[i] = far[i] <= most and g.owes[i]
+    }
+    for _ in 0..limits.within ?? 0 {
+        var longer: List<bool> = [false; g.n]
+        for i in 0..g.n {
+            for to in g.next[i] {
+                longer[i] = longer[i] or (row[to] and far[i] <= most and g.owes[i] and not open[i])
+            }
+        }
+        row = longer
+    }
+    a.late = limits.within != none and row.contains(true)
+    if limits.comes {
+        for set in 1..1u32 << u32.wrap(g.n) {
+            a.round = a.round or goes_round(g, far, most, open, set, true)
+            a.unfair = a.unfair or goes_round(g, far, most, open, set, false)
+        }
+    }
+    return a
+}
+
+fn within(set: u32, i: usize) -> bool {
+    return (set >> u32.wrap(i)) & 1 == 1
+}
+
+// Whether these states can be gone round for ever, each of them again and again, with something owed
+// all the time and without putting off a fair step for ever.
+fn goes_round(g: Graph, far: List<usize>, most: usize, open: List<bool>, set: u32, fairly: bool) -> bool {
+    for i in 0..g.n {
+        if not within(set, i) {
+            continue
+        }
+        if far[i] > most or open[i] or not g.owes[i] {
+            return false
+        }
+        var on = false
+        for (k, to) in g.next[i].enumerate() {
+            on = on or within(set, to)
+            if fairly and g.fair[i][k] and not within(set, to) {
+                return false
+            }
+        }
+        if not on or not all_from(g, set, i) {
+            return false
+        }
+    }
+    return true
+}
+
+fn all_from(g: Graph, set: u32, from: usize) -> bool {
+    var seen = 1u32 << u32.wrap(from)
+    for _ in 0..g.n {
+        for i in 0..g.n {
+            if within(seen, i) {
+                for to in g.next[i] {
+                    if within(set, to) {
+                        seen |= 1u32 << u32.wrap(to)
+                    }
+                }
+            }
+        }
+    }
+    return seen == set
+}
+
+// The states of the path of a report, from its start.
+fn walked(g: Graph, r: Report) -> List<usize> {
+    var at = g.starts[r.start]
+    var out: List<usize> = [at]
+    for k in r.path {
+        at = g.next[at][k]
+        out.push(at)
+    }
+    return out
+}
+
+// Whether the steps of a report show what it says.
+fn shows(g: Graph, r: Report, limits: Limits) -> bool {
+    let way = walked(g, r)
+    let last = way[way.len() - 1]
+    return match r.outcome {
+        Failed { .. } => g.bad[last] or (g.next[last].is_empty() and not g.finished[last]),
+        Owed(why) => {
+            if let from = r.again_from {
+                // Round to where it began, with every fair step of the states come through.
+                var taken = Set<(usize, usize)>()
+                for i in from..r.path.len() {
+                    taken.insert((way[i], r.path[i]))
+                }
+                var right = r.path.len() > from and way[from] == last
+                for i in from..way.len() {
+                    right = right and g.owes[way[i]]
+                    for k in 0..g.next[way[i]].len() {
+                        right = right and (not limits.comes or not g.fair[way[i]][k] or taken.contains((way[i], k)))
+                    }
+                }
+                right
+            } else if why.contains("can take") {
+                // As many in a row that owe as were ruled out, up to where it comes or what's known ends.
+                let end = if g.owes[last] { way.len() } else { way.len() - 1 }
+                var row: usize = 0
+                for i in 0..end {
+                    row = if g.owes[way[i]] { row + 1 } else { 0 }
+                }
+                row > (limits.within ?? 0)
+            } else {
+                g.owes[last]
+            }
+        },
+        _ => false,
+    }
+}
+
+struct Tally {
+    failed: usize,
+    stopped: usize,
+    never: usize,
+    late: usize,
+    round: usize,
+    bounded: usize,
+    verified: usize,
+    // Of those that hold, how many do only because some steps are fair.
+    fairly: usize,
+}
+
+fn check(seed: u64, limits: Limits, t: mut Tally) -> Report {
+    let g = graph(seed)
+    let r = explore_from(g.starts.map(|at| Place { seed: seed, at: at }), limits)
+    let a = answer(g, limits)
+    let says = "seed {seed}, {limits}: {r}, not {a}"
+    if let n = a.wrong {
+        assert(r.path.len() == n and shows(g, r, limits), says)
+        match r.outcome {
+            Failed { .. } => {
+                t.failed += 1
+                assert(a.fails, says)
+            },
+            _ => {
+                t.stopped += 1
+                assert(a.stops, says)
+            },
+        }
+        return r
+    }
+    match r.outcome {
+        Owed(why) => {
+            assert(shows(g, r, limits), says)
+            if a.never {
+                t.never += 1
+                assert(why.contains("can never come"), says)
+            } else if a.late {
+                t.late += 1
+            } else {
+                t.round += 1
+                assert(a.round and r.again_from != none, says)
+            }
+        },
+        Bounded(d) => {
+            t.bounded += 1
+            assert(a.beyond and r.beyond and some(d) == limits.depth, says)
+            assert(r.unsettled == a.unsettled and not (a.never or a.late or a.round), says)
+        },
+        Verified => {
+            t.verified += 1
+            assert(not (a.beyond or r.beyond or a.never or a.late or a.round or r.unsettled), says)
+        },
+        _ => panic(says),
+    }
+    if a.unfair and not (a.never or a.round) {
+        t.fairly += 1
+        assert(not r.fair.is_empty(), says)
+    }
+    return r
+}
+
+// The fewest steps to something wrong, or to as many states in a row that owe as `within` rules out,
+// by ways of at most `depth` steps.
+fn nearest(g: Graph, limits: Limits, depth: usize) -> usize? {
+    // The states a way of so many steps can end in, with how many owe in a row there.
+    var here = Set<(usize, usize)>()
+    for s in g.starts {
+        here.insert((s, if g.owes[s] { 1 } else { 0 }))
+    }
+    for n in 0..depth + 1 {
+        var next = Set<(usize, usize)>()
+        for (i, row) in here {
+            if g.bad[i] or (g.next[i].is_empty() and (g.owes[i] or not g.finished[i])) {
+                return some(n)
+            }
+            if let most = limits.within {
+                if row > most {
+                    return some(n)
+                }
+            }
+            for to in g.next[i] {
+                next.insert((to, if g.owes[to] { (row + 1).min(50) } else { 0 }))
+            }
+        }
+        here = next
+    }
+    return none
+}
+
+// The same graph looked at depth first. The plain search's answer is `full`.
+fn frugal(seed: u64, limits: Limits, full: Report) {
+    let g = graph(seed)
+    let r = explore_from(g.starts.map(|at| Place { seed: seed, at: at }), limits)
+    let says = "seed {seed}, {limits}: {r}, not {full}"
+    if let n = nearest(g, limits, limits.depth ?? 40) {
+        assert(r.path.len() == n, "{says}, {n} steps")
+        match r.outcome {
+            Failed { .. } => assert(shows(g, r, limits), says),
+            Owed(_) => assert(shows(g, r, limits), says),
+            _ => panic(says),
+        }
+        return
+    }
+    match r.outcome {
+        Verified => assert(full.outcome == Outcome.Verified and not r.beyond and not r.unsettled, says),
+        Bounded(_) => {
+            // It says so if there's something it can't tell, and that's so with a bound or without one.
+            assert(r.beyond or r.unsettled, says)
+            assert(r.beyond or not full.beyond, says)
+            assert(limits.depth != none or (r.unsettled and limits.within == none and full.owes), says)
+        },
+        _ => panic(says),
+    }
+}
+
+fn main() {
+    let seeds = u64.parse(variable("CALX_MODEL_GRAPHS") ?? "60")!
+    var t = Tally { failed: 0, stopped: 0, never: 0, late: 0, round: 0, bounded: 0, verified: 0, fairly: 0 }
+    let depths: [usize?; 4] = [none, some(1), some(2), some(3)]
+    for n in 0..seeds + 1 {
+        // The last is one in which the way back to where it goes round from comes through a state with
+        // a fair step of its own.
+        let seed = if n == seeds { 334u64 } else { n }
+        for depth in depths {
+            let plain = check(seed, Limits { depth: depth }, mut t)
+            _ = check(seed, Limits { depth: depth, comes: true }, mut t)
+            let most = usize.wrap(seed % 4)
+            let soon = check(seed, Limits { depth: depth, within: some(most) }, mut t)
+            // Without a bound, it can take many times as long when it keeps nothing.
+            for keep in [0usize, 2, 100] {
+                frugal(seed, Limits { depth: depth, keep: some(keep) }, plain)
+                frugal(seed, Limits { depth: depth, keep: some(keep), within: some(most) }, soon)
+            }
+        }
+    }
+    println("{t}")
+    assert(t.failed.min(t.stopped).min(t.never).min(t.late).min(t.round).min(t.bounded).min(t.verified).min(t.fairly) > 0)
+    // out: Tally { failed: 183, stopped: 108, never: 111, late: 50, round: 20, bounded: 52, verified: 208, fairly: 13 }
+}

@@ -1,0 +1,225 @@
+// No view gets out of the function that's given it: types made at random, of text and lists in lists,
+// optionals, tuples, boxes, structs and enums, are viewed as a parameter, a `mut` one, a field, an element, a
+// loop's element and a pattern's name, and each is returned, put in a struct, a tuple, an optional, an enum,
+// a list or a map, given to an `own` parameter, sent to a queue and handed to a thread. Every one is refused
+// where it's let out. The same functions with `.copy()` there run, and what they give is what the value was
+// even after the value has changed and been freed, and its memory taken by others.
+// CALX_TEST_INPUTS makes it more programs, and CALX_TEST_SEED others.
+// mode: once
+import std.check.{Source, check}
+import std.env.{variable}
+import std.fs.{remove_dir_all, temp_dir, write_text}
+import std.process.{Command}
+
+/// A type, how a value of it is written, twice, and what has to be declared for it.
+struct Shape {
+    ty: String
+    first: String
+    second: String
+    before: String
+}
+
+impl Shape {
+    /// Its own names with `i` in them, so that two of them in one program differ.
+    fn numbered(self, i: usize) -> Shape {
+        let n = "{i}"
+        return Shape {
+            ty: self.ty.replace("@", n),
+            first: self.first.replace("@", n),
+            second: self.second.replace("@", n),
+            before: self.before.replace("@", n),
+        }
+    }
+}
+
+fn shape(s: mut Source, depth: usize, name: String) -> Shape {
+    let what = if depth == 0 { s.pick(2) } else { 2 + s.pick(6) }
+    let n = s.pick(100)
+    if what == 0 {
+        return Shape { ty: "String", first: "String(\"text {n}\")", second: "String(\"other {n}\")", before: "" }
+    }
+    if what == 1 {
+        return Shape { ty: "List<i32>", first: "[{n}, 1, 2]", second: "[3, {n}]", before: "" }
+    }
+    let a = shape(mut s, depth - 1, "{name}a")
+    let (x, y) = (a.first.copy(), a.second.copy())
+    // An optional can't hold another, and some of the ways out go through one.
+    if what == 2 or a.ty.ends_with("?") {
+        return Shape { ty: "List<{a.ty}>", first: "[{x}, {y}]", second: "[{y}]", before: a.before.copy() }
+    }
+    if what == 3 {
+        return Shape { ty: "{a.ty}?", first: "some({x})", second: "some({y})", before: a.before.copy() }
+    }
+    if what == 4 {
+        return Shape { ty: "({a.ty}, i32)", first: "({x}, {n})", second: "({y}, 0)", before: a.before.copy() }
+    }
+    if what == 5 {
+        return Shape { ty: "Box<{a.ty}>", first: "Box({x})", second: "Box({y})", before: a.before.copy() }
+    }
+    let b = shape(mut s, 0, "{name}b")
+    if what == 6 {
+        let ty = "S{name}"
+        return Shape {
+            ty: ty.copy(),
+            first: "{ty} \{ a: {x}, n: {n}, b: {b.first} \}",
+            second: "{ty} \{ a: {y}, n: 0, b: {b.second} \}",
+            before: "{a.before}struct {ty} \{\n    a: {a.ty}\n    n: i32\n    b: {b.ty}\n\}\n\n",
+        }
+    }
+    let ty = "E{name}"
+    return Shape {
+        ty: ty.copy(),
+        first: "{ty}.Both({x}, {b.first})",
+        second: "{ty}.One({b.second})",
+        before: "{a.before}enum {ty} \{\n    Both({a.ty}, {b.ty})\n    One({b.ty})\n\}\n\n",
+    }
+}
+
+const FROM: usize = 6
+const WAYS: usize = 11
+
+struct Case {
+    shape: Shape
+    from: usize
+    way: usize
+}
+
+struct Program {
+    cases: List<Case>
+    copies: bool
+}
+
+const HEAD: str = #"
+import std.thread.{Task}
+
+pub struct Hold<T> {
+    v: T
+    n: i32
+}
+
+pub enum Slot<T> {
+    Full(T)
+    Empty
+}
+
+pub fn through<T>(v: own T) -> T {
+    return v
+}
+
+pub struct Job<T: Send> {
+    v: T
+    out: Sender<T>
+}
+
+impl<T: Send> Task for Job<T> {
+    fn run(own self) {
+        self.out.send(self.v)
+    }
+}
+"#
+
+impl Display for Program {
+    fn show(self) {
+        println(HEAD)
+        var calls = String()
+        for (i, c) in self.cases.enumerate() {
+            let its = c.shape.numbered(i)
+            let ty = its.ty
+            let (param, start, given, end) = match c.from {
+                0 => ("v: {ty}", String(), "v", ""),
+                1 => ("v: mut {ty}", "    v = {its.first}\n", "v", ""),
+                2 => ("h: Hold<{ty}>", String(), "h.v", ""),
+                3 => ("vs: List<{ty}>", String(), "vs[1]", ""),
+                4 => ("vs: List<{ty}>", String("    for v in vs \{\n"), "v", "    \}\n    panic(\"empty\")\n"),
+                _ => ("o: {ty}?", String("    if let v = o \{\n"), "v", "    \}\n    panic(\"none\")\n"),
+            }
+            let v = if self.copies { "{given}.copy()" } else { String(given) }
+            let bad = if self.copies { "" } else { "    // WRONG" }
+            let pad = if end.is_empty() { "    " } else { "        " }
+            let lines: List<String> = match c.way {
+                0 => ["return {v}{bad}"],
+                1 => ["let k: Hold<{ty}> = Hold \{ v: {v}, n: 1 \}{bad}", "return k.v"],
+                2 => ["var k: Hold<{ty}> = Hold \{ v: {its.second}, n: 1 \}", "k.v = {v}{bad}", "return k.v"],
+                3 => ["let k: {ty}? = some({v}){bad}", "return k!"],
+                4 => ["let k: (i32, {ty}) = (1, {v}){bad}", "return k.1"],
+                5 => ["let k: Slot<{ty}> = Slot.Full({v}){bad}", "return match k \{ Full(x) => x, Empty => panic(\"empty\") \}"],
+                6 => ["var k: List<{ty}> = []", "k.push({v}){bad}", "return k.remove(0)"],
+                7 => ["var k = Map<i32, {ty}>()", "k.insert(4, {v}){bad}", "return k.remove(4)!"],
+                8 => ["return through({v}){bad}"],
+                9 => ["var k = Receiver<{ty}>()", "var to = k.sender()", "to.send({v}){bad}", "return k.wait()!"],
+                _ => ["var k = Receiver<{ty}>()", "let job: Job<{ty}> = Job \{ v: {v}, out: k.sender() \}{bad}", "unsafe \{ Thread.spawn(job) \}.join()", "return k.wait()!"],
+            }
+            println("{its.before}fn out{i}({param}) -> {ty} \{\n{start}{pad}{lines.join("\n{pad}")}\n{end}\}\n")
+            let (first, second) = (its.first, its.second)
+            let (make, change, pass) = match c.from {
+                0 => ("var o: {ty} = {first}", "o = {second}", "o"),
+                1 => ("var o: {ty} = {first}", "o = {second}", "mut o"),
+                2 => ("var o: Hold<{ty}> = Hold \{ v: {first}, n: 0 \}", "o.v = {second}", "o"),
+                3 => ("var o: List<{ty}> = [{second}, {first}]", "o.clear()", "o"),
+                4 => ("var o: List<{ty}> = [{first}, {second}]", "o.clear()", "o"),
+                _ => ("var o: {ty}? = some({first})", "o = none", "o"),
+            }
+            println("fn use{i}() \{\n    let was: {ty} = {first}\n    {make}\n    let kept = out{i}({pass})\n    {change}\n    let others: List<{ty}> = [{second}, {second}, {second}]")
+            println("    println(\"{i} \{(\"\{kept\}\" == \"\{was\}\")\} \{others.len()\}\")\n\}\n")
+            calls.push_str("    use{i}()\n")
+        }
+        println("fn main() \{\n{calls}\}")
+    }
+}
+
+fn case(s: mut Source) -> Case {
+    let from = s.pick(FROM)
+    let way = s.pick(WAYS)
+    let depth = s.pick(3)
+    var it = shape(mut s, depth, "@")
+    if it.ty.ends_with("?") {
+        it = Shape { ty: "Box<{it.ty}>", first: "Box({it.first})", second: "Box({it.second})", before: it.before.copy() }
+    }
+    return Case { shape: it, from: from, way: way }
+}
+
+fn right_one(s: mut Source) -> Program {
+    return Program { cases: s.list(1, 60, case), copies: true }
+}
+
+fn wrong_one(s: mut Source) -> Program {
+    return Program { cases: s.list(1, 60, case), copies: false }
+}
+
+/// What calx says of `text`, given `words`.
+fn said(text: String, words: List<String>) -> String {
+    let dir = temp_dir()!
+    write_text("{dir}/p.calx", text)!
+    let out = Command.new(variable("CALX") ?? String("calx")).args(words).arg("{dir}/p.calx").output()!
+    remove_dir_all(dir)!
+    return "{out.text()}{out.error_text()}{if out.status.success() { String() } else { "[{out.status}]\n" }}".replace("\r", "")
+}
+
+fn runs(p: Program) {
+    var right = String()
+    for i in 0..p.cases.len() {
+        right.push_str("{i} true 3\n")
+    }
+    for mode in ["--debug", "--release"] {
+        let words: List<String> = if mode == "--debug" { ["run"] } else { ["run", String(mode)] }
+        let got = said("{p}", words)
+        assert(got == right, "{mode}: {got}")
+    }
+}
+
+fn refused(p: Program) {
+    let text = "{p}"
+    let got = said(text, ["check"])
+    for (i, line) in text.lines().enumerate() {
+        let here = got.lines().filter(|l| l.contains(".calx:{i + 1}:") and l.contains(" error: "))
+        let right = if line.ends_with("// WRONG") { here.len() == 1 and here[0].contains("move") } else { here.is_empty() }
+        assert(right, "line {i + 1}: {line.trim()}: {here}\n{got}")
+    }
+}
+
+fn main() {
+    check(right_one, runs, inputs: 3)
+    println("run")    // out: run
+    check(wrong_one, refused, inputs: 8)
+    println("refused")    // out: refused
+}

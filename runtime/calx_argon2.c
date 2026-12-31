@@ -25,6 +25,7 @@
 #else
 #include <pthread.h>
 #endif
+#include "calx_probe.h"
 
 enum { ARGON2D, ARGON2I, ARGON2ID };
 enum { SLICES = 4, ADDRESSES = 128, MAX_THREADS = 16 };

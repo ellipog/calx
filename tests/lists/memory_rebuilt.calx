@@ -1,0 +1,126 @@
+// Whether a loop keeps a list's or a text's memory is the same in a build that makes only what
+// changed as in a whole one, though the functions the loop gives them to are in files that didn't.
+// mode: once
+import std.env.{variable}
+import std.fs.{make_dir_all, remove_dir_all, separator, set_modified, temp_dir, write_text}
+import std.process.{Command}
+import std.time.{Timestamp}
+
+const LOOKS: str = #"
+    import deeper.{room}
+
+    pub fn text_is_null<T>(x: T, s: String) -> bool {
+        _ = x
+        return unsafe { s.as_ptr().is_null() }
+    }
+
+    pub fn size<T>(xs: List<T>) -> usize {
+        return xs.len()
+    }
+
+    pub fn room_of<T>(xs: List<T>) -> usize {
+        return room(xs)
+    }
+"#
+
+const DEEPER: str = #"
+    pub fn room<T>(xs: List<T>) -> usize {
+        return xs.capacity()
+    }
+"#
+
+const MAIN: str = #"
+    import looks.{room_of, size, text_is_null}
+    import std.probe
+    import std.ring.{ring}
+
+    fn nulls() -> i32 {
+        var n = 0
+        for i in 0..3 {
+            var s = String()
+            if text_is_null(1, s) { n += 1 }
+            s.push_str("abcdefghijklmnopqrstuvwxyz{i}")
+        }
+        return n
+    }
+
+    fn rooms() -> usize {
+        var most: usize = 0
+        for i in 0..3 {
+            var xs = List<i32>()
+            most = most.max(room_of(xs))
+            for k in 0..20 { xs.push(i * k) }
+        }
+        return most
+    }
+
+    fn from_ring() -> usize {
+        let (producer, consumer) = ring<i32>(16)
+        var to = producer
+        var from = consumer
+        var got: usize = 0
+        for i in 0..3 {
+            _ = to.try_push(i)
+            var xs = List<i32>()
+            got += from.try_pop_all(mut xs, 16)
+            for k in 0..20 { xs.push(k) }
+        }
+        return got
+    }
+
+    fn sizes() -> usize {
+        var n: usize = 0
+        for i in 0..100 {
+            var xs = List<i32>()
+            for k in 0..20 { xs.push(i * k) }
+            n += size(xs)
+        }
+        return n
+    }
+
+    fn main() {
+        let before = unsafe { probe.Counts.now() }
+        let n = sizes()
+        let d = unsafe { probe.Counts.now() }.since(before)
+        println("{nulls()} {rooms()} {from_ring()} {n} {d.allocations} {d.frees}")
+    }
+"#
+
+fn age(path: String, minutes: i64) {
+    let now = unsafe { Timestamp.now() }
+    set_modified(path, Timestamp { unix_ms: now.unix_ms - minutes * 60000 })!
+}
+
+fn run(src: String, release: bool) -> String {
+    var cmd = Command.new(variable("CALX") ?? String("calx")).args(["run", "main.calx", "--timings"]).dir(src.copy())
+    if release { cmd = cmd.arg("--release") }
+    let o = cmd.env("CALX_CACHE", "{src}{separator()}cache").env("CALX_TIMINGS_DETAIL", "1").output()!
+    if not o.status.success() {
+        eprintln(o.error_text())
+        return String("failed")
+    }
+    let how = if o.error_text().contains("[incr] plan:") { "incremental" } else { "full" }
+    return "{how} {o.text().trim_end()}"
+}
+
+fn main() {
+    let s = separator()
+    for release in [false, true] {
+        let src = temp_dir()!
+        make_dir_all("{src}{s}cache")!
+        write_text("{src}{s}looks.calx", LOOKS)!
+        write_text("{src}{s}deeper.calx", DEEPER)!
+        write_text("{src}{s}main.calx", MAIN)!
+        for file in ["looks", "deeper", "main"] { age("{src}{s}{file}.calx", 60) }
+        age(src.copy(), 60)
+        println(run(src.copy(), release))
+        write_text("{src}{s}main.calx", "{MAIN}\n// Changed.\n")!
+        age("{src}{s}main.calx", 30)
+        println(run(src.copy(), release))
+        remove_dir_all(src)!
+        // out: full 3 0 0 2000 4 1
+        // out: incremental 3 0 0 2000 4 1
+        // out: full 3 0 0 2000 4 1
+        // out: incremental 3 0 0 2000 4 1
+    }
+}

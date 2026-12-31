@@ -1,0 +1,55 @@
+/// A queue with a fixed amount of room, between two stages. What there's no room for is given back to
+/// the one that brought it, which decides what that means: wait, or drop it and say so.
+
+pub struct Bounded<T> {
+    room: usize
+    items: Deque<T>
+    most: usize = 0
+    refused: u64 = 0
+}
+
+impl<T> Bounded<T> {
+    pub fn new(room: usize) -> Bounded<T> {
+        assert(room > 0)
+        return Bounded<T> { room: room, items: Deque() }
+    }
+
+    /// Adds `item` at the end, or gives it back.
+    pub fn push(mut self, item: own T) -> T? {
+        if self.items.len() >= self.room {
+            self.refused += 1
+            return some(item)
+        }
+        self.items.push_last(item)
+        self.most = self.most.max(self.items.len())
+        return none
+    }
+
+    pub fn is_full(self) -> bool {
+        return self.items.len() >= self.room
+    }
+
+    pub fn pop(mut self) -> T? {
+        return self.items.pop_first()
+    }
+
+    pub fn len(self) -> usize {
+        return self.items.len()
+    }
+
+    /// The most there ever were at once, and how many were given back.
+    pub fn highest(self) -> usize {
+        return self.most
+    }
+
+    pub fn turned_away(self) -> u64 {
+        return self.refused
+    }
+
+    /// Empties it, and gives how many there were.
+    pub fn clear(mut self) -> usize {
+        let n = self.items.len()
+        self.items.clear()
+        return n
+    }
+}

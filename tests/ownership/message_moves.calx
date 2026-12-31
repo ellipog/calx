@@ -1,0 +1,46 @@
+// The message of an `assert` and the text of a `.context` are worked out only when something failed,
+// so what they move is still there when nothing did, and is freed. A debug build counts what isn't.
+
+fn eat(list: own List<i32>) -> String {
+    return "ate {list.len()}"
+}
+
+fn half(n: i32) -> i32 ! Error {
+    if n % 2 != 0 {
+        fail Error.new("{n} is odd")
+    }
+    return n / 2
+}
+
+fn noted(n: i32) -> i32 ! Error {
+    var list: List<i32> = []
+    for i in 0..n {
+        list.push(i)
+    }
+    return try half(n).context(eat(list))
+}
+
+struct Pair {
+    left: List<i32>
+    right: List<i32>
+}
+
+fn main() {
+    let bytes = [104u8, 105].to_list()
+    assert(bytes.len() == 2, "{String.from_utf8(bytes) ?? String("?")}")
+    println("{bytes}")    // out: [104, 105]
+
+    // Each time round, and a part of a value.
+    var pair = Pair { left: [1, 2].to_list(), right: [3].to_list() }
+    for i in 0usize..3 {
+        assert(pair.left.len() == 2 + i, "{eat(pair.left)}")
+        pair.left.push(i32.wrap(i))
+    }
+    println("{pair.left} {pair.right}")    // out: [1, 2, 0, 1, 2] [3]
+
+    println("{noted(4)!}")    // out: 2
+    match noted(5) {
+        ok(n) => println("{n}"),
+        err(e) => println("{e}"),    // out: ate 5: 5 is odd
+    }
+}

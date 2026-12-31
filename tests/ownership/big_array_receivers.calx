@@ -1,0 +1,38 @@
+// An array that a call gives, with one of its methods called on it, takes its room on the stack once, not once
+// for each time the compiler looks at it. And the start of a sorted map's range is what it was when it was
+// worked out, also when the end changes the variable it came from.
+@noinline
+fn numbers(n: i32) -> [i32; 200000] {
+    return [n; 200000]
+}
+
+struct Key {
+    text: String,
+}
+
+impl Order for Key {
+    fn cmp(self, other: Key) -> Ordering {
+        return self.text.cmp(other.text)
+    }
+}
+
+fn key(n: i32) -> Key {
+    return Key { text: "key {n}, long enough for memory of its own" }
+}
+
+fn main() {
+    println("{numbers(1).to_list().len()} {numbers(2).to_list().len()}")    // out: 200000 200000
+    println("{numbers(3).contains(3)} {numbers(4).contains(3)}")            // out: true false
+    var m = SortedMap<Key, i32>()
+    for i in 0..9 {
+        m.insert(key(i), i)
+    }
+    var from = key(2)
+    for (_, v) in m.range(from..{
+        from = key(8)
+        key(6)
+    }) {
+        print("{v} ")
+    }
+    println(from.text)    // out: 2 3 4 5 key 8, long enough for memory of its own
+}

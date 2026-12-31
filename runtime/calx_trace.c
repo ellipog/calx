@@ -30,7 +30,8 @@ static int ends_with(const char* s, const char* end) {
  * is `t__Box__get`, and `std.lz4.compress_into` is `std_lz4__compress_into`. The module comes
  * from the file, std/lz4.calx, where its path matches; a `parallel for` body, `cx_par_t__main_1`,
  * is shown as the function it's in. What follows a '.', which the optimizer adds to a function it
- * moved or split, isn't part of it. 0 for a function that isn't Calx's. */
+ * moved or split, isn't part of it, and neither is the hash a generic instance's name can end with,
+ * '_' and 16 hex digits. 0 for a function that isn't Calx's. */
 static int calx_name(const char* c, const char* file, char* out, size_t cap) {
     char name[256];
     size_t len = strcspn(c, ".");
@@ -77,7 +78,9 @@ static int calx_name(const char* c, const char* file, char* out, size_t cap) {
     }
     size_t j = (size_t)snprintf(out, cap, "%s", module);
     for (const char* p = own; *p && j + 1 < cap; p++) {
-        if (p[0] == '_' && p[1] == '_') {
+        if (p[0] == '_' && strspn(p + 1, "0123456789abcdef") == 16 && (!p[17] || (p[17] == '_' && p[18] == '_'))) {
+            p += 16;
+        } else if (p[0] == '_' && p[1] == '_') {
             out[j++] = '.';
             p++;
         } else {
@@ -752,7 +755,12 @@ void cx_trace_after_unload(void* handle) {
  * the file dsymutil gathers it into beside the program (CLX-278), as its linker leaves it in the
  * objects. The reader is the same; only finding the sections and the load address differ. */
 #include <dlfcn.h>
+#if defined(__arm__)
+#include "calx_rt_internal.h"
+#define backtrace cx_backtrace /* musl has none (calx_armv7.c) */
+#else
 #include <execinfo.h>
+#endif
 #include <fcntl.h>
 #include <pthread.h>
 #include <sys/mman.h>
@@ -1018,8 +1026,10 @@ static void file_path(const line_header* h, cx_u64 number, char* path, size_t ca
     cx_u64 dir = h->files[k].dir;
     const char* folder = (long)dir < h->dir_count ? h->dirs[dir].path : "";
     const char* top = h->version >= 5 && h->dir_count > 0 && dir != 0 ? h->dirs[0].path : "";
-    if (name[0] == '/' || !folder[0]) snprintf(path, cap, "%s", name);
-    else if (folder[0] == '/' || !top[0]) snprintf(path, cap, "%s/%s", folder, name);
+    /* A program built on Windows for another system has paths that start with a drive. */
+#define WHOLE(p) ((p)[0] == '/' || ((p)[0] && (p)[1] == ':'))
+    if (WHOLE(name) || !folder[0]) snprintf(path, cap, "%s", name);
+    else if (WHOLE(folder) || !top[0]) snprintf(path, cap, "%s/%s", folder, name);
     else snprintf(path, cap, "%s/%s/%s", top, folder, name);
 }
 
@@ -1457,7 +1467,7 @@ static int read_unit(const dwarf* d, reader* r, unit* u, abbrevs* ab, reader* c,
     if (version != 5 || fixed(c, 1) != 1) return 0; /* DW_UT_compile */
     u->addr_size = (int)fixed(c, 1);
     cx_u64 abbrev_offset = fixed(c, u->dwarf64 ? 8 : 4);
-    if (c->bad || u->addr_size != 8 || read_abbrevs(d, abbrev_offset, ab) != 0) return 0;
+    if (c->bad || u->addr_size != (int)sizeof(void*) || read_abbrevs(d, abbrev_offset, ab) != 0) return 0;
     if (read_entry(c, u, d, e) != 1 || e->tag != TAG_COMPILE_UNIT) return 0;
     u->str_offsets_base = e->str_base.u;
     u->addr_base = e->addr_base.u;
@@ -1966,7 +1976,7 @@ static int open_object(object* o, const char* path, uintptr_t base) {
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return 0;
     struct stat st;
-    if (fstat(fd, &st) != 0 || (size_t)st.st_size < sizeof(Elf64_Ehdr)) {
+    if (fstat(fd, &st) != 0 || (size_t)st.st_size < sizeof(ElfW(Ehdr))) {
         close(fd);
         return 0;
     }
@@ -1976,15 +1986,15 @@ static int open_object(object* o, const char* path, uintptr_t base) {
     if (image == MAP_FAILED) return 0;
     o->image = image;
     o->size = size;
-    const Elf64_Ehdr* eh = (const Elf64_Ehdr*)image;
-    if (memcmp(eh->e_ident, ELFMAG, SELFMAG) != 0 || eh->e_ident[EI_CLASS] != ELFCLASS64 ||
-        eh->e_shentsize != sizeof(Elf64_Shdr) || eh->e_shoff > size ||
-        (size - eh->e_shoff) / sizeof(Elf64_Shdr) < eh->e_shnum || eh->e_shstrndx >= eh->e_shnum) {
+    const ElfW(Ehdr)* eh = (const ElfW(Ehdr)*)image;
+    if (memcmp(eh->e_ident, ELFMAG, SELFMAG) != 0 || eh->e_ident[EI_CLASS] != (sizeof(void*) == 8 ? ELFCLASS64 : ELFCLASS32) ||
+        eh->e_shentsize != sizeof(ElfW(Shdr)) || eh->e_shoff > size ||
+        (size - eh->e_shoff) / sizeof(ElfW(Shdr)) < eh->e_shnum || eh->e_shstrndx >= eh->e_shnum) {
         return 0;
     }
-    const Elf64_Shdr* sh = (const Elf64_Shdr*)(image + eh->e_shoff);
+    const ElfW(Shdr)* sh = (const ElfW(Shdr)*)(image + eh->e_shoff);
     span names = {NULL, 0};
-    const Elf64_Shdr* sn = &sh[eh->e_shstrndx];
+    const ElfW(Shdr)* sn = &sh[eh->e_shstrndx];
     if (sn->sh_offset > size || sn->sh_size > size - sn->sh_offset) return 0;
     names.p = image + sn->sh_offset;
     names.n = sn->sh_size;
@@ -1998,7 +2008,7 @@ static int open_object(object* o, const char* path, uintptr_t base) {
         if (sh[i].sh_type == SHT_SYMTAB || (sh[i].sh_type == SHT_DYNSYM && !o->symtab.p)) {
             o->symtab = sec;
             if (sh[i].sh_link < eh->e_shnum) {
-                const Elf64_Shdr* l = &sh[sh[i].sh_link];
+                const ElfW(Shdr)* l = &sh[sh[i].sh_link];
                 if (l->sh_offset <= size && l->sh_size <= size - l->sh_offset) {
                     o->strtab.p = image + l->sh_offset;
                     o->strtab.n = l->sh_size;
@@ -2085,8 +2095,8 @@ static void name_frames(found* f, void* const* frames, int n) {
         if (!usable[k]) continue;
         o = &objects[k];
         cx_u64 at = (cx_u64)(ret - o->base);
-        const Elf64_Sym* syms = (const Elf64_Sym*)o->symtab.p;
-        size_t sym_count = o->symtab.n / sizeof(Elf64_Sym);
+        const ElfW(Sym)* syms = (const ElfW(Sym)*)o->symtab.p;
+        size_t sym_count = o->symtab.n / sizeof(ElfW(Sym));
         const char* name = NULL;
         for (size_t s = 0; s < sym_count; s++) {
             if (ELF64_ST_TYPE(syms[s].st_info) != STT_FUNC || syms[s].st_shndx == SHN_UNDEF) continue;

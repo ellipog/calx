@@ -1,0 +1,27 @@
+// A `drop` that makes a handle of a bigger type each time would need another copy of itself forever.
+
+@handle
+struct Grow<T> {
+    on: bool
+    value: T
+}
+
+impl<T: Copy> Grow<T> {
+    fn new(value: T) -> Grow<T> {
+        return Grow { on: true, value: value }
+    }
+}
+
+impl<T> Grow<T> {
+    fn drop(mut self) {                       // error: the instances of `Grow`'s `drop` never end
+        let more: Grow<(T, i32)>? = none
+        if let _more = more {
+            println("{self.on}")
+        }
+    }
+}
+
+fn main() {
+    let g = Grow.new(1)
+    println("{g.value}")
+}

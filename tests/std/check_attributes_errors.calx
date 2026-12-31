@@ -1,0 +1,56 @@
+// `@arbitrary` and `@property` say what they can't make, at the attribute.
+import std.check.{arbitrary, property}
+
+@arbitrary    // error: a `Chain` holds another in `next`, so making one would never end
+struct Chain {
+    next: Box<Chain>
+}
+
+@arbitrary    // error: every variant of `Loop` holds another, so making one would never end
+enum Loop {
+    A(Box<Loop>)
+    B { x: Box<Loop>, y: i32 }
+}
+
+@arbitrary    // error: `@arbitrary` can't make a generic struct yet; write its `Arbitrary`
+struct Pair<T> {
+    a: T
+}
+
+@arbitrary    // error: `@arbitrary` is for a struct or an enum; `@property` is for a function
+fn nothing() {}
+
+@property    // error: `nothing_to_vary` takes nothing, so there's nothing to vary; `@test` is for that
+fn nothing_to_vary() {}
+
+@property    // error: a property needs types it can make values of, so `generic` can't be generic; call it with some from another
+fn generic<T>(x: T) {
+    _ = x
+}
+
+@property    // error: a property gives nothing or a `bool`, which is whether it holds, not `i32`
+fn gives(x: i32) -> i32 {
+    return x
+}
+
+@property    // error: a `str` is a view, which nothing would own here; take a `String`
+fn view(x: str) {
+    _ = x
+}
+
+@property(inputs: 0)    // error: `@property` needs at least one input
+fn none_at_all(x: i32) {
+    _ = x
+}
+
+@property    // error: `fn(i32) -> i32` can't be made here; give a type of your own `Arbitrary`, or call `check` with a function that makes one
+fn function(f: fn(i32) -> i32) {
+    _ = f(1)
+}
+
+@property    // error: `@property` calls `risky`, so it can't be `unsafe`; use `unsafe { }` inside it
+unsafe fn risky(x: i32) {
+    _ = x
+}
+
+fn main() {}

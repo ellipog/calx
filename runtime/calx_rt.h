@@ -102,6 +102,10 @@ typedef struct {
 #define CX_VIEW(p) ((void)__builtin_assume_aligned((p), _Alignof(__typeof__(*(p)))))
 #endif
 
+/* The pointer `p`, to a `T` that may also be read or written as another type, which `cast` in
+ * `unsafe` code gives a way to do. */
+#define CX_ANY(T, p) (__extension__({ typedef T __attribute__((__may_alias__)) cx_any; (cx_any*)(p); }))
+
 /* `String`: UTF-8 bytes. With `cap` 0 it doesn't own them: an empty string, or a string literal,
  * which costs nothing to make. Changing such a string copies it to the heap first. All zero bits
  * is the empty string, so a value that was moved away can be zeroed and dropped again safely. */
@@ -122,6 +126,11 @@ CX_FN(cx_i64, cx_test_start, (int argc, char** argv));
 CX_FN(cx_i64, cx_test_worker_next, (void));
 CX_FN(int, cx_test_worker_done, (int status));
 CX_FN(void, cx_test_dirty, (void));
+CX_FN(void, cx_test_named, (cx_str name));
+/* The test that's running and which of its checks this is, for std.check. */
+CX_FN(const cx_u8*, cx_test_name, (void));
+CX_FN(cx_usize, cx_test_name_len, (void));
+CX_FN(cx_u64, cx_test_part, (void));
 /* What every `@export_c` function starts with: a check that the runtime is running, which ends
  * the process, saying so, when it isn't (CLX-333). And what a program whose functions C can call
  * does as it starts, since C can call them on threads of its own. */
@@ -471,6 +480,9 @@ CX_FN(cx_usize, cx_alloc_live, (void));
  * the program started, writes each one's size and where it was allocated to standard error, and
  * returns 1; otherwise returns 0. Called in the runtime only. */
 int cx_alloc_report(void);
+/* What this thread's done so far, for std.probe: six counts, in the order of its `Counts`. Only in a
+ * runtime built with CX_PROBE, which a program that calls this gets (calx_probe.h). */
+void cx_probe_read(cx_u64* out) __asm__(CX_SYMBOL("cx_probe_read"));
 /* Gives the system back the memory of freed blocks that it can, and returns how many bytes. */
 CX_FN(cx_usize, cx_alloc_trim, (void));
 /* Makes room for `extra` more elements of `size` bytes in a list's buffer of `*cap`, holding
@@ -697,6 +709,18 @@ CX_INLINE cx_str cx_sv(cx_String s) {
     cx_str v = {s.ptr, s.len};
     return v;
 }
+/* The end of a pass of a loop whose body makes a list or a `String` that starts empty: its memory,
+ * room for `*cap` elements of `size` bytes, waits for the next pass to start with. Past
+ * CX_KEEP_BYTES it's freed as before, so a loop never holds on to much. */
+#define CX_KEEP_BYTES 16384
+CX_INLINE void* cx_keep(void* ptr, cx_usize* cap, cx_usize size) {
+    if (__builtin_expect(*cap * size > CX_KEEP_BYTES, 0)) {
+        cx_free(ptr, *cap * size);
+        *cap = 0;
+        return 0;
+    }
+    return ptr;
+}
 /* -1, 0 or 1, as `a` comes before, is the same as, or comes after `b`, byte by byte. For UTF-8
  * that's the order of the code points. */
 CX_INLINE int cx_str_cmp(cx_str a, cx_str b) {
@@ -745,6 +769,16 @@ CX_INLINE cx_String cx_str_view(cx_str s) {
 }
 CX_INLINE void cx_drop_String(cx_String* s) {
     if ((cx_isize)s->cap > 0) cx_free(s->ptr, s->cap);
+}
+/* The end of a pass of a loop for a `String` it starts empty, as `cx_keep` is for a list. One that's
+ * a literal's or a view by then leaves nothing. */
+CX_INLINE void cx_keep_String(cx_String* kept, cx_String* s) {
+    if (s->cap - 1 < CX_KEEP_BYTES) {
+        kept->ptr = s->ptr;
+        kept->cap = s->cap;
+    } else {
+        cx_drop_String(s);
+    }
 }
 CX_FN(cx_String, cx_copy_String, (const cx_String* s));
 /* Inline fast path for `String.copy()`: literals and interned strings (`cap == 0`) copy in 1 cycle
@@ -1618,6 +1652,7 @@ CX_FN(cx_bool, cx_net_signalled, (cx_u64 h));
 CX_FN(cx_u32, cx_net_number, (cx_u64 h));
 CX_FN(cx_bool, cx_net_drain, (cx_u64 h, cx_i64 timeout_ms));
 CX_FN(cx_u32, cx_net_peer, (cx_u64 h, cx_u32 id, cx_u8* out));
+CX_FN(cx_i32, cx_net_local_peer, (cx_u64 h, cx_u32 id, cx_u32* process));
 CX_FN(cx_u32, cx_net_error_kind, (void));
 CX_FN(cx_i32, cx_net_error_code, (void));
 /* UDP sockets in the same `Net` (CLX-412), the machine's interfaces and its name. */
@@ -2058,7 +2093,7 @@ CX_FN(cx_i32, cx_fs_read_link, (const cx_u8* path, cx_usize len));
 CX_FN(cx_i32, cx_fs_real_path, (const cx_u8* path, cx_usize len));
 CX_FN(cx_i32, cx_fs_remove_dir, (const cx_u8* path, cx_usize len));
 CX_FN(cx_i32, cx_fs_remove_file, (const cx_u8* path, cx_usize len));
-CX_FN(cx_i32, cx_fs_rename, (const cx_u8* from, cx_usize from_len, const cx_u8* to, cx_usize to_len, cx_u32 sync));
+CX_FN(cx_i32, cx_fs_rename, (const cx_u8* from, cx_usize from_len, const cx_u8* to, cx_usize to_len, cx_u32 how));
 CX_FN(void, cx_fs_result_copy, (cx_u8* to));
 CX_FN(cx_usize, cx_fs_result_len, (void));
 CX_FN(cx_i32, cx_fs_seek, (cx_i64 h, cx_u64 at));
@@ -2193,6 +2228,40 @@ CX_FN(cx_usize, cx_stacks_names_len, (const cx_u8* names, cx_usize i));
 CX_FN(void, cx_stacks_names_free, (cx_u8* names));
 CX_FN(cx_usize, cx_stacks_place, (cx_u64 at, cx_u8* out, cx_usize cap));
 CX_FN(void, cx_stacks_exit_in, (cx_u32 ms, cx_i32 status));
+/* What threads sleep on and are woken by, and a debug build's check of the order locks are taken in,
+ * in calx_sync.c, behind std.sync and the modules that use it. An event and a lock are given as
+ * their addresses. A wait gives an event's index or 0, -1 once its time is up, and -2 once the
+ * static library its thread works for has stopped. */
+CX_FN(cx_i32, cx_sync_wait, (cx_u32* word, cx_u32 seen, cx_u64 ns));
+CX_FN(void, cx_sync_wake_one, (cx_u32* word));
+CX_FN(void, cx_sync_wake_all, (cx_u32* word));
+CX_FN(cx_bool, cx_sync_in_loop, (void));
+CX_FN(cx_usize, cx_sync_here, (void));
+/* A number no other call in this process gave, from 1. */
+CX_FN(cx_u64, cx_sync_serial, (void));
+CX_FN(cx_usize, cx_sync_event_new, (cx_bool manual));
+CX_FN(cx_usize, cx_sync_event_given, (cx_u64 object));
+CX_FN(cx_u64, cx_sync_event_object, (cx_usize at));
+CX_FN(void, cx_sync_event_share, (cx_usize at));
+CX_FN(void, cx_sync_event_drop, (cx_usize at));
+CX_FN(void, cx_sync_event_set, (cx_usize at));
+CX_FN(cx_bool, cx_sync_event_reset, (cx_usize at));
+CX_FN(cx_usize, cx_sync_events_most, (void));
+CX_FN(cx_i32, cx_sync_wait_any, (const cx_usize* events, cx_usize n, cx_u64 ns));
+CX_FN(cx_usize, cx_sync_lock_new, (const cx_u8* name, cx_usize len));
+CX_FN(void, cx_sync_lock_share, (cx_usize at));
+CX_FN(void, cx_sync_lock_drop, (cx_usize at));
+CX_FN(cx_u64, cx_sync_lock_node, (cx_usize at));
+CX_FN(cx_u32, cx_sync_lock_take, (cx_usize at, cx_u32 wait));
+CX_FN(void, cx_sync_lock_give, (cx_usize at));
+CX_FN(cx_bool, cx_sync_order_checked, (void));
+CX_FN(cx_u64, cx_sync_order_node, (const cx_u8* name, cx_usize len, cx_bool task));
+CX_FN(void, cx_sync_order_forget, (cx_u64 node));
+CX_FN(cx_usize, cx_sync_order_before, (cx_u64 node, const cx_u8* at, cx_usize len));
+CX_FN(const cx_u8*, cx_sync_order_why, (void));
+CX_FN(void, cx_sync_order_held, (cx_u64 node, const cx_u8* at, cx_usize len));
+CX_FN(void, cx_sync_order_given, (cx_u64 node));
+CX_FN(void, cx_sync_order_globals, (void));
 /* A thread's name, which a panic's hook is told, behind std.thread's `set_name` and `name`. */
 CX_FN(void, cx_thread_set_name, (const cx_u8* name, cx_usize len));
 CX_FN(const cx_u8*, cx_thread_name, (void));
@@ -2801,6 +2870,23 @@ CX_FLOOR(i16)
 CX_FLOOR(i32)
 CX_FLOOR(i64)
 
+/* A vectorized Arm64 conversion can round a 64-bit integer to double, then to float.
+ * Above 2^53, keep the high 52 bits and fold the low 12 into a sticky bit. The result
+ * fits exactly in a double, and stays on the same side of every float midpoint. */
+CX_INLINE cx_f32 cx_u64_to_f32(cx_u64 x) {
+#if defined(__aarch64__) || defined(_M_ARM64)
+    if (x >= (1ULL << 53) && (x & 4095ULL)) x = (x & ~4095ULL) | 2048ULL;
+#endif
+    return (cx_f32)x;
+}
+CX_INLINE cx_f32 cx_i64_to_f32(cx_i64 x) {
+#if defined(__aarch64__) || defined(_M_ARM64)
+    return x < 0 ? -cx_u64_to_f32(0ULL - (cx_u64)x) : cx_u64_to_f32((cx_u64)x);
+#else
+    return (cx_f32)x;
+#endif
+}
+
 /* Java's float-to-integer casts: clamp to the range, and NaN gives 0. Kept cold and out of line
  * so hot x86 loops stay cvttsd2si + cmp + je without inlining NaN/Inf range checks everywhere. */
 static __attribute__((cold, noinline, nodebug, const)) cx_i32 cx_f64_to_i32_clamp(cx_f64 d) {
@@ -2913,7 +2999,8 @@ CX_INT_ABS(i64, cx_u64)
 #define CX_FLOAT_MINMAX_BUILTIN 1
 #endif
 #endif
-#ifdef CX_FLOAT_MINMAX_BUILTIN
+/* clang 21 fails to compile them for 32-bit Arm ("Cannot select"), and clang 23 does (CLX-936). */
+#if defined(CX_FLOAT_MINMAX_BUILTIN) && !(defined(__arm__) && __clang_major__ < 23)
 #define CX_FLOAT_MINMAX(T, SIGNBIT)                                                                       \
     CX_INLINE cx_##T cx_min_##T(cx_##T a, cx_##T b) { return __builtin_elementwise_minimum(a, b); } \
     CX_INLINE cx_##T cx_max_##T(cx_##T a, cx_##T b) { return __builtin_elementwise_maximum(a, b); }

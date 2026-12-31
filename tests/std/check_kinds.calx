@@ -1,0 +1,206 @@
+// What std.check makes: every type gives more than its plainest value, and the values that code gets
+// wrong come up within a thousand inputs, whatever the seed.
+import std.check.{Arbitrary, Source, any, find}
+
+// The smallest value of the type that isn't as plain as `plain` says.
+fn reaches<T: Arbitrary, F: Fn(T) -> bool>(name: str, plain: F) {
+    println("{name} {find(any<T>, |x| assert(plain(x)))!.written()}")
+}
+
+// From how many of five seeds a value for which `odd` is true is made.
+fn seeds<T, F: Fn(T) -> bool>(make: fn(mut Source) -> T, odd: F) -> i32 {
+    var n = 0
+    for seed in 0..5u64 {
+        if find(make, |x| assert(not odd(x)), 1000, seed) != none {
+            n += 1
+        }
+    }
+    return n
+}
+
+// What isn't made from all five seeds, for each of `wanted`.
+fn missed<T, F: Fn(T, u64) -> bool>(make: fn(mut Source) -> T, wanted: List<u64>, is: F) -> List<u64> {
+    return wanted.filter(|w| seeds(make, |x| is(x, w)) < 5)
+}
+
+fn is_power(x: u64) -> bool {
+    return x != 0 and (x & x.wrapping_sub(1)) == 0
+}
+
+fn user_range(s: mut Source) -> i64 {
+    return s.int(-123456789, 987654321)
+}
+
+fn high_range(s: mut Source) -> u64 {
+    return s.uint(1000, 18000000000000000000)
+}
+
+fn perhaps(s: mut Source) -> i32? {
+    return s.maybe(any<i32>)
+}
+
+fn text(s: mut Source) -> String {
+    return s.text(0, 16)
+}
+
+fn has_rune<F: Fn(u32) -> bool>(s: String, is: F) -> bool {
+    for r in s.runes() {
+        if is(u32(r)) {
+            return true
+        }
+    }
+    return false
+}
+
+fn broken(s: mut Source) -> List<u8> {
+    return s.broken_text(0, 8)
+}
+
+fn is_continuation(b: u8) -> bool {
+    return (b & 0xC0) == 0x80
+}
+
+// How many bytes the rune that starts with `b` takes, or 0 if none starts with it.
+fn length(b: u8) -> usize {
+    return if b < 0x80 { 1 } else if b >= 0xC0 and b < 0xE0 { 2 } else if b >= 0xE0 and b < 0xF0 { 3 } else if b >= 0xF0 and b < 0xF8 { 4 } else { 0 }
+}
+
+// Whether `b` has a rune of `n` whole bytes for which `bad` is true of what it says.
+fn has<F: Fn(u32) -> bool>(b: List<u8>, n: usize, bad: F) -> bool {
+    for i in 0..b.len() {
+        if length(b[i]) != n or i + n > b.len() {
+            continue
+        }
+        var code = u32(b[i]) & (0x7Fu32 >> i32.wrap(n))
+        var whole = true
+        for k in 1..n {
+            whole = whole and is_continuation(b[i + k])
+            code = (code << 6) | (u32(b[i + k]) & 0x3F)
+        }
+        if whole and bad(code) {
+            return true
+        }
+    }
+    return false
+}
+
+// Whether a rune in `b` has fewer bytes after its first than that says, for one that the end cuts
+// short, or that another byte does.
+fn cut_short(b: List<u8>, at_end: bool) -> bool {
+    for i in 0..b.len() {
+        for k in 1..length(b[i]) {
+            if i + k >= b.len() {
+                return at_end
+            }
+            if not is_continuation(b[i + k]) {
+                if not at_end {
+                    return true
+                }
+                break
+            }
+        }
+    }
+    return false
+}
+
+fn stray(b: List<u8>) -> bool {
+    var room: usize = 0
+    for x in b {
+        if is_continuation(x) {
+            if room == 0 {
+                return true
+            }
+            room -= 1
+        } else {
+            room = length(x).max(1) - 1
+        }
+    }
+    return false
+}
+
+fn is_text(b: List<u8>) -> bool {
+    return String.from_utf8(b.copy()) != none
+}
+
+fn main() {
+    reaches("i8", |x: i8| x < 5)    // out: i8 5
+    reaches("i16", |x: i16| x > -300)    // out: i16 -300
+    reaches("i32", |x: i32| x < 70000)    // out: i32 70000
+    reaches("i64", |x: i64| x > -5000000000)    // out: i64 -5000000000
+    reaches("u8", |x: u8| x < 200)    // out: u8 200
+    reaches("u16", |x: u16| x < 40000)    // out: u16 40000
+    reaches("u32", |x: u32| x < 3000000000)    // out: u32 3000000000
+    reaches("u64", |x: u64| x < 10000000000000000000)    // out: u64 10000000000000000000
+    reaches("usize", |x: usize| x < 5)    // out: usize 5
+    reaches("bool", |x: bool| not x)    // out: bool true
+    reaches("f32", |x: f32| x < 5.0)    // out: f32 5.0f32
+    reaches("f64", |x: f64| x < 5.0)    // out: f64 5.0
+    reaches("rune", |x: rune| x < 'é')    // out: rune 'é'
+    reaches("char", |x: char| u16(x) < 0xD800)    // out: char char.wrap(55296)
+    reaches("String", |x: String| not x.contains("q"))    // out: String "q"
+    reaches("List", |x: List<u16>| x.len() < 2)    // out: List [0, 0]
+
+    // An optional is one or the other.
+    println("{find(perhaps, |x| assert(x == none))!} {find(perhaps, |x| assert(x == none or x == some(0)))!}")    // out: some(0) some(1)
+    println("{seeds(perhaps, |x| x == none)} {seeds(perhaps, |x| x != none)}")    // out: 5 5
+
+    // Zero, one, the ends of a type or of a range and what's next to them, and numbers that are a power of
+    // two, one less and one more.
+    let near: List<u64> = [0, 1, 2, u64.MAX]
+    let i32s: List<u64> = [0x7FFFFFFF, 0x7FFFFFFE, u64.wrap(i64(i32.MIN)), u64.wrap(i64(i32.MIN) + 1)]
+    let i64s: List<u64> = [0x7FFFFFFFFFFFFFFF, 0x7FFFFFFFFFFFFFFE, 0x8000000000000000, 0x8000000000000001]
+    println("{missed(any<i32>, near, |x, w| i64(x) == i64.wrap(w))} {missed(any<i32>, i32s, |x, w| i64(x) == i64.wrap(w))}")    // out: [] []
+    println("{missed(any<i64>, near, |x, w| x == i64.wrap(w))} {missed(any<i64>, i64s, |x, w| x == i64.wrap(w))}")    // out: [] []
+    println("{missed(any<u32>, [0, 1, 0xFFFFFFFF, 0xFFFFFFFE], |x, w| u64(x) == w)}")    // out: []
+    // A `usize` is 32 bits on some targets.
+    let most = u64(usize.wrap(u64.MAX))
+    println("{missed(any<u64>, [0, 1, u64.MAX, u64.MAX - 1], |x, w| x == w)} {missed(any<usize>, [0, 1, most, most - 1], |x, w| u64(x) == w)}")    // out: [] []
+    println("{missed(any<u16>, [0, 1, 65534, 65535], |x, w| u64(x) == w)}")    // out: []
+    println("{missed(any<i8>, [0, 127, 126, u64.wrap(-128i64), u64.wrap(-127i64)], |x, w| i64(x) == i64.wrap(w))}")    // out: []
+    println("{missed(user_range, [0, 1, 987654321, 987654320, u64.wrap(-123456789i64), u64.wrap(-123456788i64)], |x, w| x == i64.wrap(w))}")    // out: []
+    println("{missed(high_range, [1000, 1001, 18000000000000000000, 17999999999999999999], |x, w| x == w)}")    // out: []
+    for by in [0u64, 1, u64.MAX] {
+        println("{seeds(any<i32>, |x| x > 1000 and is_power(u64.wrap(i64(x)) + by))} {seeds(any<i64>, |x| x > 1000 and is_power(u64.wrap(x) + by))} {seeds(any<i64>, |x| x < -1000 and is_power(u64.wrap(-x) + by))} {seeds(any<u64>, |x| x > 1000 and is_power(x + by))} {seeds(any<usize>, |x| x > 1000 and is_power(u64(x) + by))}")
+        // out: 5 5 5 5 5
+        // out: 5 5 5 5 5
+        // out: 5 5 5 5 5
+    }
+
+    // Both zeros, both infinities, NaN, the least and the greatest of each kind, and one, each by its
+    // bits, then any subnormal, and a NaN with other bits.
+    let f64s: List<u64> = [0, 0x8000000000000000, 0x7FF0000000000000, 0xFFF0000000000000, 0x7FF8000000000000, 1,
+        0x8000000000000001, 0x0010000000000000, 0x7FEFFFFFFFFFFFFF, 0xFFEFFFFFFFFFFFFF, 0x3FF0000000000000, 0x3FF0000000000001]
+    println("{missed(any<f64>, f64s, |x, w| x.to_bits() == w)}")    // out: []
+    println("{seeds(any<f64>, |x| x != 0.0 and x.abs() < f64.from_bits(0x0010000000000000) and x.to_bits() != 1)}")    // out: 5
+    println("{seeds(any<f64>, |x| x.is_nan() and x.to_bits() != 0x7FF8000000000000)}")    // out: 5
+    println("{seeds(any<f64>, |x| x.is_finite() and x != 0.0 and x.abs() > 1e200 and x.abs() < 1e300)}")    // out: 5
+    let f32s: List<u64> = [0, 0x80000000, 0x7F800000, 0xFF800000, 0x7FC00000, 1, 0x80000001, 0x00800000, 0x007FFFFF,
+        0x7F7FFFFF, 0xFF7FFFFF, 0x3F800000, 0x3F800001, 0x7F800001]
+    println("{missed(any<f32>, f32s, |x, w| u64(x.to_bits()) == w)}")    // out: []
+    println("{seeds(any<f32>, |x| x != 0.0 and x.abs() < f32.from_bits(0x00800000) and x.to_bits() > 100 and x.to_bits() < 0x7FFFFF)}")    // out: 5
+    println("{seeds(any<f32>, |x| x.is_nan() and x.to_bits() != 0x7FC00000 and x.to_bits() != 0x7F800001 and x.to_bits() != 0xFFC00000)}")    // out: 5
+    println("{seeds(any<f32>, |x| x.is_finite() and x.abs() > 1e30 and x.to_bits() != 0x7F7FFFFF and x.to_bits() != 0xFF7FFFFF)}")    // out: 5
+
+    // Runes that take one byte, two, three and four, and those that code gets wrong.
+    println("{find(text, |s| assert(not has_rune(s, |c| c > 0xFFFF)))!.written()}")    // out: "\u{10000}"
+    println("{find(text, |s| assert(not has_rune(s, |c| c > 0x7F)))!.written()}")    // out: "\u{80}"
+    let runes: List<u64> = [0x00, 0x0A, 0x0D, 0x22, 0x5C, 0x7F, 0x80, 0x301, 0x5D0, 0x202E, 0x7FF, 0x800, 0xD7FF, 0xE000,
+        0xFEFF, 0xFFFF, 0x10000, 0x1F600]
+    println("{missed(text, runes, |s, w| has_rune(s, |c| u64(c) == w))}")    // out: []
+    println("{seeds(text, |s| s.contains("\u{301}") and s.len() > 2)} {seeds(text, |s| s.is_empty())}")    // out: 5 5
+
+    // Bytes that aren't text, and texts broken in each way there is.
+    println("{find(any<List<u8>>, |b| assert(is_text(b)))!}")    // out: [128]
+    println("{find(broken, |b| assert(is_text(b)))!}")    // out: [128]
+    println("{find(broken, |b| assert(not stray(b)))!}")    // out: [128]
+    println("{find(broken, |b| assert(not cut_short(b, true)))!}")    // out: [192]
+    println("{find(broken, |b| assert(not cut_short(b, false)), seed: 5)!}")    // out: [192, 97]
+    println("{find(broken, |b| assert(not has(b, 2, |c| c < 0x80)))!}")    // out: [192, 128]
+    println("{find(broken, |b| assert(not has(b, 3, |c| c < 0x800)))!}")    // out: [224, 128, 128]
+    println("{find(broken, |b| assert(not has(b, 4, |c| c < 0x10000)))!}")    // out: [240, 128, 128, 128]
+    println("{find(broken, |b| assert(not has(b, 3, |c| c >= 0xD800 and c < 0xE000)))!}")    // out: [237, 160, 128]
+    println("{find(broken, |b| assert(not has(b, 4, |c| c > 0x10FFFF)))!}")    // out: [244, 144, 128, 128]
+    println("{seeds(broken, |b| stray(b)) + seeds(broken, |b| cut_short(b, true)) + seeds(broken, |b| cut_short(b, false))}")    // out: 15
+    println("{seeds(broken, |b| has(b, 2, |c| c < 0x80)) + seeds(broken, |b| has(b, 3, |c| c >= 0xD800 and c < 0xE000))}")    // out: 10
+    println("{seeds(broken, |b| b.len() > 6 and is_text(b)) + seeds(broken, |b| b.len() > 12 and not is_text(b))}")    // out: 10
+}

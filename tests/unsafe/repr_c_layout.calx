@@ -1,0 +1,288 @@
+// CLX-335: `@repr(c)` structs and unions without any C: where their fields are, that a copy is its
+// own, and that a field, an array in one and a list of them can be used as any other's.
+// usize: 64
+import std.memory.{uninit}
+
+type Float = f32
+
+const SIDE: usize = 4
+
+@repr(c)
+struct Point {
+    x: i32
+    y: i32
+}
+
+impl Point {
+    fn length(self) -> i32 {
+        return self.x + self.y
+    }
+
+    fn move_by(mut self, dx: i32) {
+        self.x += dx
+    }
+}
+
+@repr(c)
+struct Shape {
+    kind: u8
+    at: Point
+    weights: [Float; SIDE]
+    small: i16 = -1
+    corners: [Point; 2]
+    next: *const u8 = null_ptr()
+    solid: bool = true
+}
+
+@repr(c)
+struct Matrix {
+    rows: [[f32; 3]; 2]
+    tag: i8
+}
+
+@repr(c_union)
+struct Word {
+    number: u32
+    bytes: [u8; 4]
+    float: f32
+    wide: u64
+}
+
+@repr(c)
+struct Tagged {
+    tag: u8
+    of: Word
+}
+
+@repr(c)
+struct Defaults {
+    a: i32 = 7
+    b: f64 = 0.5
+    p: *u8 = null_ptr()
+}
+
+// One with a `@repr(c)` struct in it, which isn't one itself.
+struct Holder {
+    name: String
+    point: Point
+    shape: Shape
+}
+
+fn new_shape(kind: u8) -> Shape {
+    return Shape { kind: kind, at: Point { x: 1, y: 2 }, weights: [0.5, 1.5, 2.5, 3.5], corners: [Point { x: 3, y: 4 }, Point { x: 5, y: 6 }] }
+}
+
+fn bump(n: mut i32) {
+    n += 100
+}
+
+fn halve(f: mut f32) {
+    f *= 0.5
+}
+
+fn reset(p: mut Point) {
+    p = Point { x: 0, y: p.y }
+}
+
+fn clear(row: mut [f32; 4]) {
+    row[0] = 0.0
+    row[3] = -1.0
+}
+
+fn swapped(p: Point) -> Point {
+    return Point { x: p.y, y: p.x }
+}
+
+fn layout() {
+    unsafe {
+        let s = uninit<Shape>()
+        let at = addr_of(s).addr()
+        let size = addr_of(s).add(1).addr() - at
+        println("{size} {addr_of(s.at).addr() - at} {addr_of(s.at.y).addr() - at} {addr_of(s.weights).addr() - at} {addr_of(s.weights[2]).addr() - at}")
+        // out: 64 4 8 12 20
+        println("{addr_of(s.small).addr() - at} {addr_of(s.corners).addr() - at} {addr_of(s.corners[1].y).addr() - at} {addr_of(s.next).addr() - at} {addr_of(s.solid).addr() - at}")
+        // out: 28 32 44 48 56
+        let t = uninit<Tagged>()
+        let from = addr_of(t).addr()
+        println("{addr_of(t).add(1).addr() - from} {addr_of(t.of).addr() - from} {addr_of(t.of.bytes[3]).addr() - from}")    // out: 16 8 11
+    }
+}
+
+fn copies() {
+    var a = Point { x: 1, y: 2 }
+    let b = a
+    a.x = 10
+    println("{b.x} {a.x}")    // out: 1 10
+    var list: List<Point> = []
+    list.push(a)
+    a.x = 20
+    println("{list[0].x} {a.x}")    // out: 10 20
+    var s = new_shape(1)
+    s.at = a
+    a.x = 30
+    println("{s.at.x} {a.x}")    // out: 20 30
+    s.at.x = 21
+    var t = s
+    t.at.x = 22
+    t.weights[1] = 9.0
+    t.corners[0].x = 33
+    println("{s.at.x} {s.weights[1]} {s.corners[0].x} {t.at.x} {t.weights[1]} {t.corners[0].x}")    // out: 21 1.5 3 22 9.0 33
+    let maybe: Point? = some(a)
+    a.x = 40
+    if let p = maybe { println("{p.x} {a.x}") }    // out: 30 40
+    list[0] = a
+    a.x = 50
+    println("{list[0].x} {a.x}")    // out: 40 50
+    let pair = [a, a]
+    a.x = 60
+    println("{pair[0].x} {pair[1].x}")    // out: 50 50
+    let tuple = (a, 1)
+    a.x = 70
+    println("{tuple.0.x} {tuple.1}")    // out: 60 1
+    var many: [Point; 3] = [a; 3]
+    many[1].x = 71
+    println("{many[0].x} {many[1].x} {many[2].x}")    // out: 70 71 70
+    let other = list.copy()
+    list[0].x = 41
+    println("{other[0].x} {list[0].x}")    // out: 40 41
+    var h = Holder { name: "h", point: a, shape: s }
+    a.x = 80
+    h.point.y = 5
+    h.shape.at.y = 6
+    println("{h.name} {h.point.x} {h.point.y} {h.shape.at.y} {s.at.y} {a.y}")    // out: h 70 5 6 2 2
+}
+
+fn changes() {
+    var s = new_shape(2)
+    s.at.x += 4
+    s.small -= 1
+    s.weights[3] *= 2.0
+    s.corners[1].y = s.corners[1].y * 10
+    s.solid = not s.solid
+    println("{s.kind} {s.at.x} {s.small} {s.weights} {s.corners[1].y} {s.solid} {unsafe { s.next.is_null() }}")
+    // out: 2 5 -2 [0.5, 1.5, 2.5, 7.0] 60 false true
+    bump(mut s.at.x)
+    halve(mut s.weights[0])
+    reset(mut s.corners[1])
+    clear(mut s.weights)
+    s.at.move_by(1000)
+    s.corners[0].move_by(-3)
+    println("{s.at.x} {s.weights} {s.corners[0].x} {s.corners[1].x} {s.corners[1].y}")    // out: 1105 [0.0, 1.5, 2.5, -1.0] 0 0 60
+    println("{s.at.length()} {swapped(s.at).x} {s.weights.len()} {s.corners.len()}")    // out: 1107 2 4 2
+    var sum: f32 = 0.0
+    for w in s.weights { sum += w }
+    println("{sum}")    // out: 3.0
+    for c in s.corners { println("{c.x},{c.y}") }
+    // out: 0,4
+    // out: 0,60
+    s.corners = [Point { x: 7, y: 7 }, Point { x: 8, y: 8 }]
+    let kept = s.corners
+    s.corners[0].x = 9
+    println("{kept[0].x} {s.corners[0].x} {s.corners[1].x}")    // out: 7 9 8
+
+    var m = Matrix { rows: [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]], tag: -8 }
+    m.rows[1][2] = 60.5
+    let row = m.rows[1]
+    m.rows[0] = row
+    m.rows[1][0] = 0.0
+    println("{m.rows} {row[0]} {m.tag}")    // out: [[4.0, 5.0, 60.5], [0.0, 5.0, 60.5]] 4.0 -8
+
+    var points = [Point { x: 3, y: 1 }, Point { x: 1, y: 2 }, Point { x: 2, y: 3 }]
+    for p in mut points { p.y += 10 }
+    points.sort()
+    points[0].move_by(5)
+    println("{points[0].x},{points[0].y} {points[1].x},{points[1].y} {points[2].x},{points[2].y}")    // out: 6,12 2,13 3,11
+    let d = Defaults()
+    let e = Defaults { b: 1.5 }
+    println("{d.a} {d.b} {unsafe { d.p.is_null() }} {e.a} {e.b}")    // out: 7 0.5 true 7 1.5
+}
+
+fn generic() {
+    let a = Point { x: 1, y: 2 }
+    let b = Point { x: 1, y: 3 }
+    println("{a == b} {a == a} {a < b} {a}")    // out: false true true Point { x: 1, y: 2 }
+    var seen = Map<i32, Point>()
+    seen.insert(1, a)
+    seen.insert(2, b)
+    println("{seen[2].y} {seen.len()}")    // out: 3 2
+    let Point { x, y } = b
+    println("{x} {y}")    // out: 1 3
+    let word = match a {
+        Point { x: 1, y: at } => "one, {at}",
+        _ => String("other"),
+    }
+    println("{word}")    // out: one, 2
+    let boxed = Box(a)
+    println("{boxed.value.x}")    // out: 1
+}
+
+fn pointers() {
+    unsafe {
+        var u = Word { number: 0x3F800000 }
+        println("{u.float} {u.bytes}")    // out: 1.0 [0, 0, 128, 63]
+        u.bytes[3] = 0x40
+        println("{u.float}")    // out: 4.0
+        u.wide = 0x0102030405060708
+        println("{u.number} {u.bytes[0]}")    // out: 84281096 8
+        let t = Tagged { tag: 1, of: Word { float: -2.0 } }
+        println("{t.of.number}")    // out: 3221225472
+
+        var s = new_shape(3)
+        let p = addr_of(mut s)
+        var copy = p.read()
+        copy.at.x = 99
+        println("{s.at.x} {copy.at.x}")    // out: 1 99
+        p.write(copy)
+        println("{s.at.x} {s.kind}")    // out: 99 3
+        addr_of(mut s.at.y).write(-4)
+        addr_of(mut s.weights[1]).write(8.25)
+        s.weights.as_mut_ptr().add(2).write(-0.5)
+        println("{s.at.y} {s.weights}")    // out: -4 [0.5, 8.25, -0.5, 3.5]
+        let bytes = p.cast<u8>()
+        println("{bytes.read()} {bytes.add(4).read()} {bytes.add(8).cast<i32>().read()}")    // out: 3 99 -4
+        s = new_shape(4)
+        println("{p.read().kind} {p.read().at.x}")    // out: 4 1
+
+        // A list's are next to each other, and what's written through the pointer is in the list.
+        var list: List<Point> = [Point { x: 1, y: 1 }, Point { x: 2, y: 2 }]
+        list.push(Point { x: 3, y: 3 })
+        let q = list.as_mut_ptr()
+        q.add(1).write(Point { x: 20, y: 21 })
+        q.cast<i32>().add(5).write(33)
+        println("{list[1].x} {list[1].y} {list[2].y}")    // out: 20 21 33
+        list[0] = Point { x: -1, y: -2 }
+        println("{q.read().x} {q.read_at(2).x}")    // out: -1 3
+        q.copy_from(q.add(1), 2)
+        q.add(2).zero(1)
+        println("{list[0].x} {list[1].x} {list[2].x}")    // out: 20 3 0
+        list.swap(0, 1)
+        println("{list.as_ptr().read().x} {list.as_ptr().add(1).read().x}")    // out: 3 20
+
+        // Room for C to fill.
+        var room: List<Point> = []
+        room.reserve(4)
+        let r = room.as_mut_ptr()
+        for i in 0usize..4 { r.add(i).write(Point { x: i32.wrap(i), y: 5 }) }
+        room.set_len(4)
+        println("{room.len()} {room[3].x} {room[0].y}")    // out: 4 3 5
+
+        var fixed: [Point; 2] = [Point { x: 1, y: 2 }, Point { x: 3, y: 4 }]
+        fixed.as_mut_ptr().add(1).write(Point { x: 5, y: 6 })
+        println("{fixed[1].y} {addr_of(fixed).cast<i32>().add(2).read()}")    // out: 6 5
+        var filled = uninit<[Point; 3]>()
+        addr_of(mut filled).cast<u8>().zero(24)
+        addr_of(mut filled[2].x).write(12)
+        println("{filled[0].x} {filled[2].x}")    // out: 0 12
+        var buffer: [u8; 4] = [1, 2, 3, 4]
+        addr_of(mut buffer).cast<u8>().add(2).write(30)
+        println("{buffer} {addr_of(buffer).cast<u32>().read()}")    // out: [1, 2, 30, 4] 69075457
+    }
+}
+
+fn main() {
+    layout()
+    copies()
+    changes()
+    generic()
+    pointers()
+}

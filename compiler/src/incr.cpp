@@ -10,6 +10,7 @@
 #include <memory>
 #include <thread>
 
+#include "contracts.h"
 #include "modules.h"
 
 namespace fs = std::filesystem;
@@ -162,12 +163,12 @@ std::string dotted(const Slice<Name>& parts, const Names& names) {
 bool is_builtin_attr(std::string_view n) {
     return n == "test" || n == "export" || n == "export_c" || n == "on_load" || n == "track_caller" ||
            n == "handle" || n == "link" || n == "link_name" || n == "attribute" || n == "packed" || n == "align" ||
-           n == "inline" || n == "noinline" || n == "cold";
+           n == "repr" || n == "inline" || n == "noinline" || n == "cold" || limits_function(n);
 }
 
-// Appends `seg` to `out`, stripping `//` non-doc comments (keeping `///` doc comments) and
+// Appends `seg` to `out`, stripping `//` comments (but `///` ones only without `keep_docs`) and
 // empty/whitespace-only lines while leaving strings, raw strings, and char literals untouched.
-void append_stripped_code(std::string& out, std::string_view seg) {
+void append_stripped_code(std::string& out, std::string_view seg, bool keep_docs = false) {
     std::size_t n = seg.size();
     std::size_t i = 0;
     std::string line;
@@ -198,7 +199,9 @@ void append_stripped_code(std::string& out, std::string_view seg) {
             continue;
         }
         if (c == '/' && i + 1 < n && seg[i + 1] == '/') {
+            std::size_t start = i;
             while (i < n && seg[i] != '\n') i++;
+            if (keep_docs && start + 2 < i && seg[start + 2] == '/') line.append(seg.data() + start, i - start);
             continue;
         }
         if (c == '"') {
@@ -457,7 +460,8 @@ std::string incr_manifest_path(const std::string& cache, const std::vector<std::
     std::vector<std::string_view> all;
     all.reserve(key.size() + 1);
     // v2: stubs cached before CLX-775 lost the newline after a raw string.
-    all.push_back("incr-v2");
+    // v3: ones cached before it lost the docs a library's header has.
+    all.push_back("incr-v3");
     all.insert(all.end(), key.begin(), key.end());
     return (fs::path(cache) / "incr" / (hash_hex(all) + ".inc")).string();
 }
@@ -465,27 +469,58 @@ std::string incr_manifest_path(const std::string& cache, const std::vector<std::
 std::string extract_stub_text(std::string_view src, const std::vector<SkippedBody>& skipped) {
     std::string out;
     out.reserve(src.size() / 4 + 256);
+    // A library's header has the docs of what a module gives C, whether an edit rebuilds the module
+    // or not. Nothing else reads a stub's docs, and most of std's text is docs.
+    bool docs = src.find("@export_c") != std::string_view::npos || src.find("@repr") != std::string_view::npos;
     std::uint32_t cur = 0;
     for (const SkippedBody& b : skipped) {
         if (b.begin < cur || b.end > src.size()) continue;
-        append_stripped_code(out, src.substr(cur, b.begin - cur));
+        append_stripped_code(out, src.substr(cur, b.begin - cur), docs);
         if (!out.empty() && out.back() == '\n') out.pop_back();
         out += " {}\n";
         cur = b.end;
     }
-    if (cur < src.size()) append_stripped_code(out, src.substr(cur));
+    if (cur < src.size()) append_stripped_code(out, src.substr(cur), docs);
     return out;
+}
+
+// Whether a function says what it may do, which only a build of the whole program checks.
+bool module_limits_functions(const Module* m, const Names& names) {
+    auto any = [&](const Item* it) {
+        for (const Attribute& a : it->attributes) {
+            if (a.name.parts.size() == 1 && limits_function(names.text(a.name.parts[0]))) return true;
+        }
+        return false;
+    };
+    for (const Item* it : m->items) {
+        if (any(it)) return true;
+        for (const Item* member : it->members) {
+            if (any(member)) return true;
+        }
+    }
+    return false;
 }
 
 bool module_has_library_attrs(const Module* m, const Names& names) {
     // Like expanded attributes, target selection changes the source-to-body index mapping.
     if (m->has_target) return true;
+    // A library's own attribute named as one of the compiler's, which the module's import picks.
+    auto imports = [&](Name name) {
+        for (const Item* it : m->items) {
+            if (it->kind != ItemKind::import) continue;
+            for (const ImportName& n : it->import_names) {
+                if ((n.alias ? n.alias : n.name) == name) return true;
+            }
+        }
+        return false;
+    };
     auto check_attrs = [&](const Slice<Attribute>& attrs) {
         for (const Attribute& a : attrs) {
             if (a.name.parts.size() != 1) return true;
             std::string_view nm = names.text(a.name.parts[0]);
             if (nm == "attribute") return true;
             if (!is_builtin_attr(nm)) return true;
+            if ((limits_function(nm) || nm == "repr") && imports(a.name.parts[0])) return true;
         }
         return false;
     };
@@ -822,8 +857,13 @@ IncrManifest build_incr_manifest(
     m.expand_answer = expand_answer;
     for (const Module* mod : prog.modules) {
         for (const Item* it : mod->items) {
-            if (!it->require_message.empty()) m.has_requirements = true;
+            // What a function may depend on is found in the whole program's C.
+            bool limits = it->effects_said || it->contracts;
+            for (const Item* member : it->members) limits = limits || member->effects_said || member->contracts;
+            if (!it->require_message.empty() || limits) m.has_requirements = true;
         }
+        // Every module's C is another with std.schedule than without.
+        if (dotted(mod->name.parts, names) == "std.schedule") m.has_requirements = true;
     }
     for (const Item* t : prog.tests) m.tests.emplace_back(names.text(t->name));
     m.missing_files = missing_files;
@@ -1144,6 +1184,7 @@ IncrPlan plan_incremental(const IncrManifest& manifest, bool check_only,
             return fail("syntax error in changed module: " + mod.module_name);
         }
         if (module_has_library_attrs(parsed, tmp_names)) return fail("new library attr in: " + mod.module_name);
+        if (module_limits_functions(parsed, tmp_names)) return fail("new limit on a function in: " + mod.module_name);
         if (!parsed->name.parts.empty() && dotted(parsed->name.parts, tmp_names) != mod.module_name) {
             return fail("module name changed: " + mod.module_name);
         }
@@ -1180,8 +1221,9 @@ IncrPlan plan_incremental(const IncrManifest& manifest, bool check_only,
             }
         } else if (new_local != mod.local_decl_hash) {
             any_decl_changed = true;
-        } else if (!mod.fn_entries.empty() && skipped.size() == mod.fn_entries.size()) {
-            // Tier 2: pure body edit inside a large module (> 256 KB).
+        } else if (text.size() > kLargeModuleBytes && !mod.fn_entries.empty() && skipped.size() == mod.fn_entries.size()) {
+            // Tier 2: pure body edit inside a module that was large and still is. One that no longer
+            // is gets made whole, as the ownership pass looks further in it (`Rooms`).
             const SourceFile& sf = tmp_src.file(fid);
             bool names_match = true;
             std::vector<IncrFnEntry> updated = mod.fn_entries;
@@ -1440,8 +1482,8 @@ bool load_incremental_modules(const IncrManifest& manifest, const IncrPlan& plan
             }
             mods[i] = m;
         }
-        // Ensure module name is set even for files without an explicit `module` line.
-        if (mods[i]->name.parts.empty() && !im.module_name.empty()) {
+        // The whole build's name: a file may have no `module` line, and a package's leaves its name out.
+        if (!im.module_name.empty()) {
             std::vector<Name> parts;
             std::size_t a = 0;
             while (a <= im.module_name.size()) {
@@ -1534,6 +1576,13 @@ bool load_incremental_modules(const IncrManifest& manifest, const IncrPlan& plan
         if (!pi.is_partial) continue;
         out_incr_check.seeded_used_names[mods[idx]] = pi.seeded_used_names;
         out_incr_check.capture_used_refs_for.insert(mods[idx]);
+    }
+    // A large module that's checked whole needs what its functions use too, or the next edit of one of its
+    // bodies would find the others' functions unused.
+    for (std::size_t idx : plan.dirty_indices) {
+        const Module* m = mods[idx];
+        bool is_std = !m->name.parts.empty() && ctx.names.text(m->name.parts[0]) == "std";
+        if (!is_std && ctx.sources.file(m->file).text.size() > kLargeModuleBytes) out_incr_check.capture_used_refs_for.insert(m);
     }
     if (out_incr_emit) {
         out_incr_emit->incremental = true;
@@ -1671,9 +1720,9 @@ bool update_incr_manifest(
             }
             const SourceFile& sf = sources.file(mod->file);
             bool is_std = !mod->name.parts.empty() && names.text(mod->name.parts[0]) == "std";
-        if (!is_std && sf.text.size() > kLargeModuleBytes) {
+            im.fn_entries.clear();  // also of a module that's no longer large, whose functions these were
+            if (!is_std && sf.text.size() > kLargeModuleBytes) {
                 std::vector<SkippedBody> skipped = collect_non_generic_bodies(mod);
-                im.fn_entries.clear();
                 im.fn_entries.reserve(skipped.size());
                 for (const SkippedBody& b : skipped) {
                     IncrFnEntry fe;

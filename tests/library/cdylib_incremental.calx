@@ -1,0 +1,242 @@
+// An incremental build of a C-ABI library gives the header and the library a full one does. After
+// each edit, to a struct or an enum C has, to a function C calls, or to nothing the header shows, the
+// library is built again beside its cached objects, and from nothing in another folder. The headers
+// have to be the same to the byte, docs included, and a C host is compiled with the one and run with
+// both.
+// mode: once
+import std.env.{os, variable}
+import std.fs.{copy, make_dir_all, read_text, remove_dir_all, separator, set_modified, temp_dir, write_text}
+import std.process.{Command}
+import std.time.{Timestamp}
+
+fn run(exe: String, args: List<String>, dir: String, cache: String) -> String {
+    let cmd = Command.new(exe).args(args).dir(dir).env("CALX_CACHE", cache).env("CALX_TIMINGS_DETAIL", "1")
+    match cmd.output() {
+        ok(o) => {
+            if not o.status.success() {
+                return "{o.text()}{o.error_text()}[{o.status}]"
+            }
+            if o.error_text().contains("[incr] plan:") {
+                return String("incremental")
+            }
+            return if o.text().is_empty() { String("full") } else { o.text().trim_end() }
+        },
+        err(e) => return "can't run {exe}: {e}",
+    }
+}
+
+struct File {
+    name: String
+    text: String
+}
+
+struct Project {
+    calx: String
+    clang: String
+    root: String
+    files: List<File>
+    minutes: i64
+}
+
+impl Project {
+    fn write(mut self, dir: String, file: String) {
+        self.minutes -= 1
+        for f in self.files {
+            if file == "" or f.name == file {
+                let path = "{dir}{separator()}{f.name}"
+                write_text(path, f.text)!
+                let now = unsafe { Timestamp.now() }
+                set_modified(path, Timestamp { unix_ms: now.unix_ms - self.minutes * 60000 })!
+            }
+        }
+    }
+
+    fn change(mut self, file: String, from: String, to: String) {
+        for f in mut self.files {
+            if f.name == file {
+                if not f.text.contains(from) {
+                    panic("{file} has no {from}")
+                }
+                f.text = f.text.replace(from, to)
+            }
+        }
+    }
+
+    // Builds the project in `here`, where it may have been built before, and in a new folder.
+    fn build(mut self, what: String, here: String, step: i32) {
+        let s = separator()
+        let windows = os() == "windows"
+        let lib = if windows { "core.dll" } else if os() == "macos" { "libcore.dylib" } else { "libcore.so" }
+        let words: List<String> = ["build", "--cdylib", "core.calx", "-o", String(lib), "--timings"]
+        let cache = "{self.root}{s}cache"
+        let how = run(self.calx.copy(), words.copy(), here.copy(), cache.copy())
+        let clean = "{self.root}{s}clean{step}"
+        make_dir_all(clean.copy())!
+        self.write(clean.copy(), "")
+        let other = run(self.calx.copy(), words, clean.copy(), cache.copy())
+        if how != "full" and how != "incremental" {
+            panic("{what}: {how}")
+        }
+        let header = read_text("{here}{s}core.h")! ?? String("none")
+        let same = header == (read_text("{clean}{s}core.h")! ?? String("no"))
+        println("{what}: {how}, {other}, header the same {same}")
+
+        let host = if windows { "host.exe" } else { "host" }
+        write_text("{here}{s}host.c", c_host)!
+        var cc: List<String> = ["-Wall", "-Wextra", "-Werror", "host.c", "-o", String(host)]
+        if windows {
+            cc.push("core.lib")
+        } else {
+            cc.extend(["-L", ".", "-lcore"])
+            cc.push(if os() == "macos" { "-Wl,-rpath,@loader_path" } else { "-Wl,-rpath,$ORIGIN" })
+        }
+        let built = run(self.clang.copy(), cc, here.copy(), cache.copy())
+        assert(built == "full", "{what}: building the host: {built}")
+        copy("{here}{s}{host}", "{clean}{s}{host}")!
+        let ran = run("{here}{s}{host}", [], here.copy(), cache.copy())
+        let full = run("{clean}{s}{host}", [], clean.copy(), cache)
+        println(if ran == full { "  {ran}" } else { "  {ran}\n  from nothing: {full}" })
+    }
+}
+
+const c_host: str = #"
+#include <stdio.h>
+#include <string.h>
+#include "core.h"
+
+int main(void) {
+    core_config c;
+    memset(&c, 0, sizeof c);
+    c.size = sizeof c;
+    c.threads = 3;
+    calx_init();
+    printf("size %d, start %d, version %d", (int)sizeof c, (int)core_start(&c), (int)core_version());
+#ifdef CORE_MODE_OFF
+    printf(", mode %d in %d bytes, ok %d %d", (int)CORE_MODE_ON, (int)sizeof(core_mode), core_mode_ok(CORE_MODE_ON), core_mode_ok(1));
+#endif
+#ifdef CORE_EXTRA_YES
+    printf(", extra %d", (int)core_given(CORE_EXTRA_YES));
+#endif
+    printf(", status %d\n", calx_shutdown());
+    return 0;
+}
+"#
+
+fn main() {
+    let s = separator()
+    var files: List<File> = []
+    // Enough modules that an edit to one, and what uses it, isn't most of them.
+    var core = String("import calls.\{calls_version\}\n")
+    var sum = String("calls_version()")
+    for i in 0..9 {
+        files.push(File { name: "part{i}.calx", text: "pub fn part{i}() -> i32 \{\n    return 0\n\}\n" })
+        core = "{core}import part{i}.\{part{i}\}\n"
+        sum = "{sum} + part{i}()"
+    }
+    files.push(File { name: String("core.calx"), text: "{core}\n/// Its version,\n///\n///     as a number.\n@export_c\nfn core_version() -> i32 \{\n    return {sum}\n\}\n" })
+    files.push(File { name: String("shapes.calx"), text: String(shapes) })
+    files.push(File { name: String("calls.calx"), text: String(calls) })
+    let root = temp_dir()!
+    let here = "{root}{s}here"
+    make_dir_all(here.copy())!
+    // macOS puts debug information beside the library. Keep that directory in the
+    // first snapshot so its creation doesn't look like a new module on the first edit.
+    if os() == "macos" {
+        make_dir_all("{here}{s}libcore.dylib.dSYM")!
+    }
+    var p = Project {
+        calx: variable("CALX") ?? String("calx"), clang: variable("CALX_CC") ?? String("clang"), root: root.copy(), files: files, minutes: 60,
+    }
+    p.write(here.copy(), "")
+    p.build("first", here.copy(), 0)
+    // out: first: full, full, header the same true
+    // out:   size 8, start 803, version 1, mode 1 in 4 bytes, ok 1 1, status 0
+
+    let edits: List<(String, String, String, String)> = [
+        ("a body", "calls.calx", "    return 1\n", "    return 2\n"),
+        ("a field added", "shapes.calx", "    pub threads: u32\n", "    pub threads: u32\n    /// Added.\n    pub room: u64\n"),
+        ("fields moved", "shapes.calx", "    pub size: u32\n    pub threads: u32\n", "    pub threads: u32\n    pub size: u32\n"),
+        ("a field widened", "shapes.calx", "    pub threads: u32\n", "    pub threads: u64\n"),
+        ("a number", "shapes.calx", "    On\n", "    On = 5\n"),
+        ("", "shapes.calx", "pub enum Mode: u32", "pub enum Mode: u8"),
+        ("a width, and the function that takes it", "calls.calx", "fn core_mode_ok(m: u32)", "fn core_mode_ok(m: u8)"),
+        ("docs", "shapes.calx", "/// How the core is set up.", "/// How the core is\n/// set up."),
+        ("the first function of a module", "part3.calx", "pub fn part3", "/// More.\n@repr(c, \"core_extra\")\nenum Extra: i16 \{ No, Yes = -3 \}\n\n/// Gives it back.\n@export_c\nfn core_given(e: i16) -> i16 \{\n    return if Extra.try_from(e) != none \{ e \} else \{ 0 \}\n\}\n\npub fn part3"),
+        ("a body after that", "core.calx", "return calls_version()", "return 1 + calls_version()"),
+        ("an attribute gone", "shapes.calx", "@repr(c, \"core_mode\")\n", ""),
+    ]
+    var step = 0
+    for (what, file, from, to) in edits {
+        step += 1
+        p.change(file, from, to)
+        p.write(here.copy(), file)
+        if what.is_empty() {
+            continue    // the next edit goes with it
+        }
+        p.build(what, here.copy(), step)
+    }
+    remove_dir_all(root)!
+    // out: a body: incremental, full, header the same true
+    // out:   size 8, start 803, version 2, mode 1 in 4 bytes, ok 1 1, status 0
+    // out: a field added: incremental, full, header the same true
+    // out:   size 16, start 1603, version 2, mode 1 in 4 bytes, ok 1 1, status 0
+    // out: fields moved: incremental, full, header the same true
+    // out:   size 16, start 1603, version 2, mode 1 in 4 bytes, ok 1 1, status 0
+    // out: a field widened: incremental, full, header the same true
+    // out:   size 24, start 2403, version 2, mode 1 in 4 bytes, ok 1 1, status 0
+    // out: a number: incremental, full, header the same true
+    // out:   size 24, start 2403, version 2, mode 5 in 4 bytes, ok 1 0, status 0
+    // out: a width, and the function that takes it: incremental, full, header the same true
+    // out:   size 24, start 2403, version 2, mode 5 in 1 bytes, ok 1 0, status 0
+    // out: docs: incremental, full, header the same true
+    // out:   size 24, start 2403, version 2, mode 5 in 1 bytes, ok 1 0, status 0
+    // out: the first function of a module: incremental, full, header the same true
+    // out:   size 24, start 2403, version 2, mode 5 in 1 bytes, ok 1 0, extra -3, status 0
+    // out: a body after that: incremental, full, header the same true
+    // out:   size 24, start 2403, version 3, mode 5 in 1 bytes, ok 1 0, extra -3, status 0
+    // out: an attribute gone: incremental, full, header the same true
+    // out:   size 24, start 2403, version 3, extra -3, status 0
+}
+
+const shapes: str = #"
+/// How the core is set up.
+@repr(c, "core_config")
+pub struct Config {
+    /// Bytes of this struct.
+    pub size: u32
+    pub threads: u32
+}
+
+/// What the core does.
+@repr(c, "core_mode")
+pub enum Mode: u32 {
+    /// Nothing runs.
+    Off
+    On
+}
+
+/// The size and the threads, in one number.
+pub fn both(c: Config) -> i32 {
+    return i32.wrap(c.size) * 100 + i32.wrap(c.threads)
+}
+"#
+
+const calls: str = #"
+import shapes.{Config, Mode, both}
+
+/// Starts the core.
+@export_c
+fn core_start(c: *const Config) -> i32 {
+    return both(unsafe { c.read() })
+}
+
+/// Whether `m` is a mode.
+@export_c
+fn core_mode_ok(m: u32) -> bool {
+    return Mode.try_from(m) != none
+}
+
+pub fn calls_version() -> i32 {
+    return 1
+}
+"#

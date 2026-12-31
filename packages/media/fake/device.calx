@@ -1,0 +1,234 @@
+/// A made-up device that jobs are given to and come back from later, as an encoder's or a disk's do.
+/// It has no clock of its own and no threads: time passes when it's told to, so everything happens
+/// the same way each time.
+///
+/// Its rules:
+///
+/// - Up to `room` jobs are in it at once. One more is refused with `Full`, and nothing changes.
+/// - A job takes `time` nanoseconds from when it was started, whatever else is in there.
+/// - Jobs that are done come out in the order they were done, those of one moment in the order they
+///   were started. `Finish.Backwards` turns those of one moment round, and `Finish.Mixed` shuffles them.
+/// - A held job isn't done, however long it's been, until it's let go.
+/// - A job told to fail comes out as failed, at the time it would have been done.
+/// - When the device is lost, every job in it is gone and none can be started until `restart`.
+module fake.device
+
+import std.random.{Random}
+
+/// Why a job wasn't taken.
+pub enum DeviceError {
+    Full
+    Lost
+}
+
+/// In which order jobs come out that are done at the same moment.
+pub enum Finish {
+    Forwards
+    Backwards
+    Mixed(u64)
+}
+
+/// A job that came out.
+pub struct Done<T> {
+    /// Which it was, counted from 0 since the device was made. A restart doesn't start over.
+    pub number: u64
+    pub job: T
+    /// The number of the error it failed with, or 0.
+    pub code: i64
+}
+
+struct Running<T> {
+    number: u64
+    job: T
+    /// When it's done.
+    at: u64
+    /// Breaks the tie between those of one moment.
+    turn: u64
+}
+
+/// What has gone through a device.
+pub struct DeviceCounts {
+    pub started: u64 = 0
+    pub done: u64 = 0
+    pub failed: u64 = 0
+    pub refused: u64 = 0
+    pub lost: u64 = 0
+}
+
+pub struct FakeDevice<T> {
+    room: usize
+    time: u64
+    order: Finish
+    random: Random
+    clock: u64 = 0
+    next: u64 = 0
+    running: List<Running<T>> = []
+    held: List<u64> = []
+    delays: List<(u64, u64)> = []
+    failures: List<(u64, i64)> = []
+    is_lost: bool = false
+    /// It's lost when a job of this number is started.
+    lost_at: u64? = none
+    /// How many restarts it stays lost for.
+    gone: u32 = 0
+    done: DeviceCounts = DeviceCounts {}
+}
+
+impl<T> FakeDevice<T> {
+    pub fn new(room: usize, time: u64, order: Finish) -> FakeDevice<T> {
+        assert(room > 0)
+        let seed = match order {
+            Mixed(n) => n,
+            _ => 0,
+        }
+        return FakeDevice { room: room, time: time, order: order, random: Random.new(seed) }
+    }
+
+    /// Gives it a job. The number counts up from 0, whether or not earlier jobs are done.
+    pub fn start(mut self, job: own T) -> u64 ! DeviceError {
+        if self.lost_at == some(self.next) {
+            self.lost_at = none
+            self.lose()
+        }
+        if self.is_lost {
+            self.done.refused += 1
+            fail DeviceError.Lost
+        }
+        if self.running.len() >= self.room {
+            self.done.refused += 1
+            fail DeviceError.Full
+        }
+        let number = self.next
+        self.next += 1
+        self.done.started += 1
+        var time = self.time
+        for (n, more) in self.delays {
+            if n == number {
+                time += more
+            }
+        }
+        let turn = match self.order {
+            Forwards => number,
+            Backwards => u64.MAX - number,
+            Mixed(_) => self.random.next_u64(),
+        }
+        self.running.push(Running { number: number, job: job, at: self.clock + time, turn: turn })
+        return number
+    }
+
+    /// Lets time pass.
+    pub fn advance(mut self, nanos: u64) {
+        self.clock += nanos
+    }
+
+    pub fn now(self) -> u64 {
+        return self.clock
+    }
+
+    /// The next job that's done by now, or `none`.
+    pub fn finished(mut self) -> Done<T>? {
+        var best: usize? = none
+        for i in 0..self.running.len() {
+            if self.running[i].at > self.clock or self.held.contains(self.running[i].number) {
+                continue
+            }
+            let b = best else {
+                best = some(i)
+                continue
+            }
+            if (self.running[i].at, self.running[i].turn) < (self.running[b].at, self.running[b].turn) {
+                best = some(i)
+            }
+        }
+        let i = best else return none
+        let r = self.running.remove(i)
+        var code: i64 = 0
+        for (n, c) in self.failures {
+            if n == r.number {
+                code = c
+            }
+        }
+        if code == 0 {
+            self.done.done += 1
+        } else {
+            self.done.failed += 1
+        }
+        return some(Done { number: r.number, job: r.job, code: code })
+    }
+
+    /// How long until a job is done that isn't held, 0 if one is, or `none` when nothing will be.
+    pub fn wait_time(self) -> u64? {
+        var least: u64? = none
+        for r in self.running {
+            if not self.held.contains(r.number) {
+                let left = r.at.saturating_sub(self.clock)
+                least = some((least ?? left).min(left))
+            }
+        }
+        return least
+    }
+
+    pub fn len(self) -> usize {
+        return self.running.len()
+    }
+
+    /// The number the next job gets.
+    pub fn next_number(self) -> u64 {
+        return self.next
+    }
+
+    /// Keeps job `number` from being done until `release`.
+    pub fn hold(mut self, number: u64) {
+        self.held.push(number)
+    }
+
+    pub fn release(mut self, number: u64) {
+        self.held.retain(|n| n != number)
+    }
+
+    /// Makes job `number` take `nanos` more than the others. It's said before the job is started.
+    pub fn delay(mut self, number: u64, nanos: u64) {
+        self.delays.push((number, nanos))
+    }
+
+    /// Makes job `number` fail with `code`, which isn't 0.
+    pub fn fail_with(mut self, number: u64, code: i64) {
+        assert(code != 0)
+        self.failures.push((number, code))
+    }
+
+    /// Takes the device away, now, or when job `number` is started.
+    pub fn lose(mut self) {
+        self.is_lost = true
+        self.done.lost += u64(self.running.len())
+        self.running.clear()
+    }
+
+    pub fn lose_at(mut self, number: u64) {
+        self.lost_at = some(number)
+    }
+
+    /// Has the next `restarts` restarts find it still gone.
+    pub fn stay_lost(mut self, restarts: u32) {
+        self.gone = restarts
+    }
+
+    pub fn lost(self) -> bool {
+        return self.is_lost
+    }
+
+    /// Brings a lost device back, empty, or empties one that isn't lost. Gives how many jobs it had.
+    /// `lost` says whether it's back, which it isn't after `stay_lost`.
+    pub fn restart(mut self) -> usize {
+        let had = self.running.len()
+        self.done.lost += u64(had)
+        self.running.clear()
+        self.is_lost = self.gone > 0
+        self.gone = self.gone.saturating_sub(1)
+        return had
+    }
+
+    pub fn counts(self) -> DeviceCounts {
+        return self.done
+    }
+}

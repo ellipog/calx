@@ -1,0 +1,68 @@
+// Shows an icon and a notice and takes a hotkey, and says how it went, by a status to end a program
+// with: 0 if the system did all of it, 1 if something failed, and 3 if there's no taskbar to show it on
+// or another program has the hotkey, which shows neither. ui.calx does it on the real desktop, and
+// ../ui.calx on simulated ones.
+module tests.real.showing
+
+import ui.{Desktop, Happened, Held, KEY_TAKEN, Picture}
+import winmedia.{WinError}
+
+const F9: u32 = 0x78
+
+// Whether `d` has the hotkey from now on. If not, something else has it.
+fn takes(d: Desktop) -> bool ! WinError {
+    match d.set_key(1, Held { alt: true, ctrl: true, shift: true }, F9) {
+        ok => return true,
+        err(e) => {
+            if e.code != KEY_TAKEN {
+                fail e
+            }
+            return false
+        },
+    }
+}
+
+// The status, and what there's to say of it.
+fn tries(d: Desktop, other: Desktop, long: u32) -> (u8, str) ! WinError {
+    if not try d.show_icon(Picture.Program, "winmedia: a test") {
+        return (3, "there's no taskbar that takes an icon")
+    }
+    if not try takes(d) {
+        return (3, "another program has the hotkey")
+    }
+    if try takes(other) {
+        return (1, "two have the same hotkey")
+    }
+    try d.notify("A test", "Click this, the icon, or press Ctrl+Alt+Shift+F9.")
+    for _ in 0..long {
+        if let h = unsafe { try d.wait_for(100) } {
+            println("{h}")
+            if h == Happened.Close {
+                break
+            }
+        }
+    }
+    try d.end_notice()
+    try d.hide_icon()
+    try d.clear_key(1)
+    if not try takes(other) {
+        return (1, "the hotkey wasn't given back")
+    }
+    try other.clear_key(1)
+    return (0, "all of it was shown")
+}
+
+/// Shows them from `d` for `long` tenths of a second, with `other` wanting the same hotkey, says what
+/// came of it, and gives the status to end with.
+pub fn shows(d: own Desktop, other: own Desktop, long: u32) -> u8 {
+    match tries(d, other, long) {
+        ok((status, said)) => {
+            println(said)
+            return status
+        },
+        err(e) => {
+            println("it failed: {e}")
+            return 1
+        },
+    }
+}

@@ -1,0 +1,157 @@
+/// A made-up graphics device that counts what's copied, so that the path of a frame can be shown.
+///
+/// Its rules:
+///
+/// - What's in a `Surface` can't be read but through the device: `read_back` brings it to the
+///   computer's own memory, and counts that. So a program that never calls it has shown that its
+///   frames stayed on the device.
+/// - `upload`, `read_back`, `duplicate` and `convert` each count one copy, of the bytes of the picture that
+///   was made, in the direction it went. `draw` makes a picture on the device, as a game does, and
+///   counts none.
+/// - A surface belongs to the device it was made on. Another refuses it, as a real one does.
+/// - What a real driver copies inside isn't known, so it's unknown here too, unless the device is made
+///   to measure it.
+module fake.gpu
+
+import copies.{Copies, Moved}
+import encoder.{Format}
+import picture.{converted, Picture, scene, size_of_picture}
+
+/// A picture on a device.
+pub struct Surface {
+    /// The device it's on.
+    pub adapter: u64
+    pub width: u32
+    pub height: u32
+    pub format: Format
+    content: Picture
+}
+
+pub enum GpuError {
+    /// The surface is on the device with this number.
+    OtherDevice(u64)
+    /// The device can't do that with these formats or sizes.
+    NotSupported
+    /// Every surface of the pool is in use.
+    NoSurface
+}
+
+/// One user's way to a device, such as a capture's or an encoder's, with the copies that one asked for.
+pub struct Gpu {
+    adapter: u64
+    done: Copies = Copies {}
+}
+
+impl Gpu {
+    pub fn new(adapter: u64) -> Gpu {
+        return Gpu { adapter: adapter }
+    }
+
+    /// A device whose driver's own copies are known, and there are none.
+    pub fn measured(adapter: u64) -> Gpu {
+        return Gpu { adapter: adapter, done: Copies { inside_driver: some(Moved {}) } }
+    }
+
+    pub fn number(self) -> u64 {
+        return self.adapter
+    }
+
+    pub fn copies(self) -> Copies {
+        return self.done
+    }
+
+    fn is_here(self, s: Surface) ! GpuError {
+        if s.adapter != self.adapter {
+            fail GpuError.OtherDevice(s.adapter)
+        }
+    }
+
+    fn surface(self, content: own Picture) -> Surface {
+        return Surface {
+            adapter: self.adapter, width: content.width, height: content.height, format: content.format, content: content,
+        }
+    }
+
+    /// Adds what another user of the device copied for this one.
+    pub fn add(mut self, other: Copies) {
+        let driver = self.done.inside_driver
+        self.done.join(other)
+        self.done.inside_driver = driver
+    }
+
+    /// What a program on the processor works on, which is no device's. Nothing is copied.
+    pub fn from_memory(self, p: own Picture) -> Surface {
+        return self.surface(p)
+    }
+
+    /// Draws frame `n` of the made-up scene.
+    pub fn draw(self, n: u64, width: u32, height: u32) -> Surface {
+        return self.surface(scene(n, width, height))
+    }
+
+    pub fn upload(mut self, p: Picture) -> Surface ! GpuError {
+        if not p.is_valid() {
+            fail GpuError.NotSupported
+        }
+        self.done.cpu_to_gpu.add(u64(p.data.len()))
+        return self.surface(p.copy())
+    }
+
+    pub fn read_back(mut self, s: Surface) -> Picture ! GpuError {
+        try self.is_here(s)
+        self.done.gpu_to_cpu.add(u64(s.content.data.len()))
+        return s.content.copy()
+    }
+
+    /// A copy that stays when the surface is given back.
+    pub fn duplicate(mut self, s: Surface) -> Surface ! GpuError {
+        try self.is_here(s)
+        self.done.gpu_to_gpu.add(u64(s.content.data.len()))
+        return self.surface(s.content.copy())
+    }
+
+    pub fn convert(mut self, s: Surface, to: Format) -> Surface ! GpuError {
+        try self.is_here(s)
+        let p = converted(s.content, to) else fail GpuError.NotSupported
+        self.done.gpu_to_gpu.add(u64(size_of_picture(p.width, p.height, p.format)))
+        return self.surface(p)
+    }
+
+    /// Lets the device's own encoder see the surface where it is. `use_it` stands for what the hardware
+    /// does, so nothing is counted, and it's not for a program's own code.
+    pub fn encode<R>(self, s: Surface, use_it: Fn(Picture) -> R) -> R ! GpuError {
+        try self.is_here(s)
+        return use_it(s.content)
+    }
+}
+
+/// The few surfaces that a capture gives its frames in, each of which it needs back.
+pub struct FramePool {
+    room: usize
+    out: usize = 0
+}
+
+impl FramePool {
+    pub fn new(room: usize) -> FramePool {
+        return FramePool { room: room }
+    }
+
+    /// The next frame of the scene, unless every surface is out.
+    pub fn acquire(mut self, gpu: Gpu, n: u64, width: u32, height: u32) -> Surface ! GpuError {
+        if self.out == self.room {
+            fail GpuError.NoSurface
+        }
+        self.out += 1
+        return gpu.draw(n, width, height)
+    }
+
+    /// Gives a surface back.
+    pub fn release(mut self, s: own Surface) {
+        assert(self.out > 0 and s.width > 0)
+        self.out -= 1
+    }
+
+    pub fn in_use(self) -> usize {
+        return self.out
+    }
+}

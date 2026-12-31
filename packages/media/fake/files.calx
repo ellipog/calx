@@ -1,0 +1,353 @@
+/// A disk in memory that fails like a real one, when it's told to.
+///
+/// Its rules:
+///
+/// - It has room for so many bytes. A write that doesn't fit puts down as much as does and fails as a
+///   full disk, and making a file or giving one a name still works.
+/// - Every call that changes something is counted. `fail_at` makes one of them fail, with nothing done
+///   but, for a write, half of its bytes.
+/// - `crash_at` is a power cut during one of them. Nothing works from then on, until `restart` brings
+///   back what was on the disk. All that was synced is. Of what was written after a file's last sync,
+///   some first part is, as the seed has it. Files that were made, named or removed stay so.
+/// - The power cut can be right before the call or right after what it did, as the seed has it.
+/// - A path is only compared, so it's written the same way each time. Its folder has to be there.
+module fake.files
+
+import std.fs.{FsError, Kind}
+import std.random.{Random}
+
+import files.{Files, full}
+
+struct Node {
+    path: String
+    kind: Kind
+    bytes: List<u8> = []
+    /// How much of it is sure to be there after a crash.
+    synced: usize = 0
+}
+
+pub struct FakeFiles {
+    room: usize
+    nodes: List<Node> = []
+    open: List<(u64, String)> = []
+    next: u64 = 1
+    changes: u64 = 0
+    failing: (u64, FsError)? = none
+    crashing: u64? = none
+    random: Random
+    is_down: bool = false
+    most: usize = 0
+    locks: List<String> = []
+}
+
+/// What a change does.
+enum Change {
+    Go
+    Fail(FsError)
+    /// The power goes after it.
+    Last
+}
+
+impl FakeFiles {
+    /// An empty disk of `room` bytes. The seed decides how much of what wasn't synced is there after a
+    /// crash.
+    pub fn new(room: usize, seed: u64) -> FakeFiles {
+        return FakeFiles { room: room, random: Random.new(seed) }
+    }
+
+    /// Makes change number `n`, counted from 0, fail.
+    pub fn fail_at(mut self, n: u64, e: FsError) {
+        self.failing = some((n, e))
+    }
+
+    /// Cuts the power during change number `n`.
+    pub fn crash_at(mut self, n: u64) {
+        self.crashing = some(n)
+    }
+
+    /// How many changes were asked for.
+    pub fn changed(self) -> u64 {
+        return self.changes
+    }
+
+    pub fn down(self) -> bool {
+        return self.is_down
+    }
+
+    pub fn used(self) -> usize {
+        var sum: usize = 0
+        for n in self.nodes {
+            sum += n.bytes.len()
+        }
+        return sum
+    }
+
+    /// The most bytes there ever were at once.
+    pub fn most_used(self) -> usize {
+        return self.most
+    }
+
+    /// The names in a folder, for a test to look at while it holds a view of the disk.
+    pub fn names(self, dir: String) -> List<String> {
+        let start = "{dir}/"
+        var names = List<String>()
+        for n in self.nodes {
+            if n.path.starts_with(start) and not n.path[start.len()..].contains("/") {
+                names.push(n.path[start.len()..])
+            }
+        }
+        names.sort()
+        return names
+    }
+
+    pub fn set_room(mut self, room: usize) {
+        self.room = room
+    }
+
+    /// Ends what was open and gives back what's on the disk.
+    pub fn restart(mut self) {
+        for n in mut self.nodes {
+            if self.is_down and n.bytes.len() > n.synced {
+                let left = n.synced + self.random.index(n.bytes.len() - n.synced + 1)
+                n.bytes.truncate(left)
+            }
+            n.synced = n.bytes.len()
+        }
+        self.open.clear()
+        self.locks.clear()
+        self.is_down = false
+        self.crashing = none
+        self.failing = none
+    }
+
+    /// Puts something there that no store made: a file, a folder or a link.
+    pub fn put(mut self, path: String, kind: Kind, bytes: own List<u8>) {
+        let n = bytes.len()
+        self.nodes.push(Node { path: path.copy(), kind: kind, bytes: bytes, synced: n })
+    }
+
+    /// Changes a byte of a file, as a bad disk does.
+    pub fn damage(mut self, path: String, at: usize) {
+        let i = self.find(path)!
+        self.nodes[i].bytes[at] ^= 85
+    }
+
+    fn find(self, path: String) -> usize? {
+        for i in 0..self.nodes.len() {
+            if self.nodes[i].path == path {
+                return some(i)
+            }
+        }
+        return none
+    }
+
+    fn up(self) ! FsError {
+        if self.is_down {
+            fail FsError.Os(-1)
+        }
+    }
+
+    /// Counts a change, and says what comes of it.
+    fn change(mut self) -> Change {
+        let n = self.changes
+        self.changes += 1
+        if self.is_down {
+            return Change.Fail(FsError.Os(-1))
+        }
+        if self.crashing == some(n) {
+            if self.random.coin() {
+                self.is_down = true
+                return Change.Fail(FsError.Os(-1))
+            }
+            return Change.Last
+        }
+        if let (at, e) = self.failing {
+            if at == n {
+                return Change.Fail(e)
+            }
+        }
+        return Change.Go
+    }
+
+    /// Ends a change that was made.
+    fn made(mut self, c: Change) ! FsError {
+        if c == Change.Last {
+            self.is_down = true
+            fail FsError.Os(-1)
+        }
+    }
+
+    fn parent_is_there(self, path: String) ! FsError {
+        var cut: usize? = none
+        for i in 0..path.len() {
+            if path.byte_at(i) == 47 {
+                cut = some(i)
+            }
+        }
+        let c = cut else return
+        let i = self.find(path[..c]) else fail FsError.NotFound
+        if self.nodes[i].kind != Kind.Dir {
+            fail FsError.NotFound
+        }
+    }
+
+    fn overwrite(mut self, i: usize, at: usize, bytes: List<u8>) {
+        let have = self.nodes[i].bytes.len()
+        assert(at <= have)
+        let over = bytes.len().min(have - at)
+        for k in 0..over {
+            self.nodes[i].bytes[at + k] = bytes[k]
+        }
+        self.nodes[i].bytes.extend(bytes[over..])
+        self.nodes[i].synced = self.nodes[i].synced.min(at)
+        self.most = self.most.max(self.used())
+    }
+
+    fn node_of(self, file: u64) -> usize {
+        for (n, path) in self.open {
+            if n == file {
+                return self.find(path)!
+            }
+        }
+        panic("file {file} isn't open")
+    }
+}
+
+impl Files for FakeFiles {
+    fn kind(mut self, path: String) -> Kind? ! FsError {
+        try self.up()
+        let i = self.find(path) else return none
+        return some(self.nodes[i].kind)
+    }
+
+    fn list(mut self, path: String) -> List<String> ! FsError {
+        try self.up()
+        let i = self.find(path) else fail FsError.NotFound
+        if self.nodes[i].kind != Kind.Dir {
+            fail FsError.NotFound
+        }
+        return self.names(path)
+    }
+
+    fn make_dir(mut self, path: String) ! FsError {
+        let c = self.change()
+        if let Fail(e) = c {
+            fail e
+        }
+        if self.find(path) != none {
+            fail FsError.Exists
+        }
+        try self.parent_is_there(path)
+        self.nodes.push(Node { path: path.copy(), kind: Kind.Dir })
+        try self.made(c)
+    }
+
+    fn create(mut self, path: String) -> u64 ! FsError {
+        let c = self.change()
+        if let Fail(e) = c {
+            fail e
+        }
+        if self.find(path) != none {
+            fail FsError.Exists
+        }
+        try self.parent_is_there(path)
+        self.nodes.push(Node { path: path.copy(), kind: Kind.File })
+        try self.made(c)
+        let number = self.next
+        self.next += 1
+        self.open.push((number, path.copy()))
+        return number
+    }
+
+    fn write(mut self, file: u64, at: u64, bytes: List<u8>) ! FsError {
+        try self.up()
+        let i = self.node_of(file)
+        let c = self.change()
+        let start = usize.wrap(at)
+        let have = self.nodes[i].bytes.len()
+        // It only ever grows, and what's written over is counted once.
+        let free = self.room.saturating_sub(self.used()) + have - start.min(have)
+        let n = match c {
+            Fail(_) => bytes.len() / 2,
+            _ => bytes.len(),
+        }
+        self.overwrite(i, start, bytes[..n.min(free)])
+        if let Fail(e) = c {
+            fail e
+        }
+        if bytes.len() > free {
+            fail full()
+        }
+        try self.made(c)
+    }
+
+    fn sync(mut self, file: u64) ! FsError {
+        try self.up()
+        let i = self.node_of(file)
+        let c = self.change()
+        if let Fail(e) = c {
+            fail e
+        }
+        self.nodes[i].synced = self.nodes[i].bytes.len()
+        try self.made(c)
+    }
+
+    fn close(mut self, file: u64) ! FsError {
+        self.open.retain(|o| o.0 != file)
+        try self.up()
+    }
+
+    fn size(mut self, path: String) -> u64 ! FsError {
+        try self.up()
+        let i = self.find(path) else fail FsError.NotFound
+        return u64(self.nodes[i].bytes.len())
+    }
+
+    fn read(mut self, path: String, from: u64, n: usize) -> List<u8> ! FsError {
+        try self.up()
+        let i = self.find(path) else fail FsError.NotFound
+        let len = self.nodes[i].bytes.len()
+        let a = usize.wrap(from).min(len)
+        return self.nodes[i].bytes[a..a + n.min(len - a)]
+    }
+
+    fn commit(mut self, from: String, to: String) ! FsError {
+        let c = self.change()
+        if let Fail(e) = c {
+            fail e
+        }
+        if self.find(to) != none {
+            fail FsError.Exists
+        }
+        try self.parent_is_there(to)
+        let i = self.find(from) else fail FsError.NotFound
+        self.nodes[i].path = to.copy()
+        try self.made(c)
+    }
+
+    fn remove(mut self, path: String) ! FsError {
+        let c = self.change()
+        if let Fail(e) = c {
+            fail e
+        }
+        let i = self.find(path) else fail FsError.NotFound
+        if self.nodes[i].kind == Kind.Dir {
+            fail FsError.IsDirectory
+        }
+        _ = self.nodes.remove(i)
+        try self.made(c)
+    }
+
+    fn lock(mut self, path: String) -> bool ! FsError {
+        try self.up()
+        if self.locks.contains(path) {
+            return false
+        }
+        if self.find(path) == none {
+            try self.parent_is_there(path)
+            self.nodes.push(Node { path: path.copy(), kind: Kind.File })
+        }
+        self.locks.push(path.copy())
+        return true
+    }
+}

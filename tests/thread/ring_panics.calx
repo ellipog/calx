@@ -1,0 +1,94 @@
+// What a ring refuses with a panic: no room at all, more room than there's memory for, also where its
+// size in bytes would wrap, a batch past the list's end, and use inside a `parallel for`, by either
+// end.
+
+import std.panic.{isolate_unsafe}
+import std.ring
+
+fn say(what: fn()) {
+    match unsafe { isolate_unsafe(what) } {
+        ok => println("fine"),
+        err(p) => println(p.message),
+    }
+}
+
+// For sizes that aren't the same number on a system of 32 bits.
+fn says_too_many(what: fn()) {
+    match unsafe { isolate_unsafe(what) } {
+        ok => println("fine"),
+        err(p) => println("too many: {p.message.ends_with(" items is more than there's memory for")}"),
+    }
+}
+
+fn no_room() {
+    _ = ring.ring<i32>(0)
+}
+
+// The size of these wraps to nothing, or to less than one line, and that of the bytes doesn't, but
+// twice their number would.
+fn all_but_one() {
+    let n = 0usize
+    _ = ring.ring<u64>(n - 1)
+}
+
+fn wraps_to_none() {
+    _ = ring.ring<u64>(~0usize / 8 + 1)
+}
+
+fn half_of_all() {
+    _ = ring.ring<u8>(~0usize / 2)
+}
+
+fn past_the_end() {
+    let (p, _c) = ring.ring<i32>(4)
+    var to = p
+    let three: List<i32> = [1, 2, 3]
+    _ = to.try_push_all(three, 1, 3)
+}
+
+fn push_in_loop() {
+    parallel for i in 0..4 {
+        let (p, _c) = ring.ring<i32>(4)
+        var to = p
+        _ = to.try_push(i)
+    }
+}
+
+fn pop_in_loop() {
+    parallel for _ in 0..4 {
+        let (_p, c) = ring.ring<i32>(4)
+        var from = c
+        _ = from.try_pop()
+    }
+}
+
+// Only looking gives an answer that depends on timing too.
+fn look_in_loop() {
+    let (p, _c) = ring.ring<i32>(4)
+    parallel for _ in 0..4 {
+        _ = p.is_abandoned()
+    }
+}
+
+fn count_in_loop() {
+    let (_p, c) = ring.ring<i32>(4)
+    parallel for _ in 0..4 {
+        _ = c.counts()
+    }
+}
+
+fn main() {
+    say(no_room)    // out: a ring needs room for at least one item
+    says_too_many(all_but_one)    // out: too many: true
+    says_too_many(wraps_to_none)    // out: too many: true
+    says_too_many(half_of_all)    // out: too many: true
+    say(past_the_end)    // out: 3 items from 1 on are more than the list's 3
+    say(push_in_loop)
+    // out: a ring can't be used inside a `parallel for`, since what each iteration found in it would depend on timing
+    say(pop_in_loop)
+    // out: a ring can't be used inside a `parallel for`, since what each iteration found in it would depend on timing
+    say(look_in_loop)
+    // out: a ring can't be used inside a `parallel for`, since what each iteration found in it would depend on timing
+    say(count_in_loop)
+    // out: a ring can't be used inside a `parallel for`, since what each iteration found in it would depend on timing
+}

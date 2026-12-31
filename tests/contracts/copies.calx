@@ -1,0 +1,82 @@
+// What `@no_hidden_copies` takes: views, moves, small values, and a copy the function itself asks for.
+struct Matrix {
+    cells: [f32; 64]
+}
+
+@no_hidden_copies
+fn trace(m: Matrix) -> f32 {
+    return corner(m) + m.cells[63]
+}
+
+@no_hidden_copies
+fn corner(m: Matrix) -> f32 {
+    return m.cells[0]
+}
+
+@no_hidden_copies
+fn set(m: mut Matrix, x: f32) {
+    m.cells[0] = x
+}
+
+@no_hidden_copies
+fn moved(xs: own List<String>) -> List<String> {
+    return xs
+}
+
+@no_hidden_copies
+fn shown(xs: List<i32>) -> List<i32> {
+    return xs.copy()
+}
+
+@no_hidden_copies
+fn letters(words: List<String>) -> usize {
+    var n: usize = 0
+    for w in words {
+        n += w.len()
+    }
+    return n
+}
+
+// What a call has just made is moved to the name that's bound to it.
+fn made(x: f32) -> Matrix? {
+    return if x > 0.0 { some(Matrix { cells: [x; 64] }) } else { none }
+}
+
+@no_hidden_copies
+fn named(x: f32) -> f32 {
+    if let m = made(x) {
+        return m.cells[1]
+    }
+    let m = made(x + 5.0) else return 0.0
+    return match made(x + 9.0) {
+        some(other) => other.cells[2] + m.cells[1],
+        none => 0.0,
+    }
+}
+
+@no_hidden_copies
+fn emptied(ms: mut List<Matrix>) -> f32 {
+    var sum: f32 = 0.0
+    while let m = ms.pop() {
+        sum += m.cells[0]
+    }
+    return sum
+}
+
+// Small values are copied as they are, and big ones in a list are looked at where they are.
+@no_hidden_copies
+fn greatest(ns: List<i64>, ms: List<Matrix>) -> i64 {
+    var most = ns.max() ?? 0
+    for m in ms {
+        most += if m.cells[0] > 3.5 { 4 } else { 3 }
+    }
+    return most
+}
+
+fn main() {
+    var ms: List<Matrix> = [Matrix { cells: [3.0; 64] }, Matrix { cells: [4.0; 64] }]
+    println("{named(1.0)} {named(0.0)} {named(-9.0)} {greatest([5, 6], ms)} {emptied(mut ms)}")    // out: 1.0 14.0 0.0 13 7.0
+    var m = Matrix { cells: [1.0; 64] }
+    set(mut m, 2.0)
+    println("{trace(m)} {moved(["a", "b"])} {shown([1, 2])} {letters(["ab", "c"])}")    // out: 3.0 [a, b] [1, 2] 3
+}

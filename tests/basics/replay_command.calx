@@ -1,0 +1,258 @@
+// `calx replay`: what a log holds, where two of them first differ, and a program or a test run again with
+// the log it wrote, which says whether it still does the same. Each answer has a status of its own.
+// mode: once
+// file: main.calx
+import std.env.{script, variable}
+import std.fs.{read, write}
+import std.json.{parse}
+import std.path.{join, parent_dir}
+import std.process.{Command, output_all}
+import std.text.utf8.{decode_lossy}
+
+// Runs `calx` in `dir` with the words of each line, and the variable GAME as what comes with it, several at
+// once, and prints how each ended and what was said, except by `calx test` and a panic's trace.
+fn calx(dir: String, lines: List<(str, str)>) {
+    var all = List<Command>()
+    for (line, game) in lines {
+        var words = List<String>()
+        for w in line.split(" ") {
+            words.push(w.copy())
+        }
+        all.push(Command.new(variable("CALX") ?? String("calx")).args(words).dir(dir).env("GAME", String(game)))
+    }
+    for (i, o) in output_all(all, 4)!.enumerate() {
+        let (line, game) = lines[i]
+        println("{o.status.code ?? -1} {line}{if game.is_empty() { String() } else { ", when {game}" }}")
+        // `recorded` panics with what its body did, where the program called it. Only the first is shown.
+        var panicked = false
+        for l in "{o.text()}{o.error_text()}".lines() {
+            if l.starts_with("\{") {
+                _ = parse(l)!
+            }
+            let t = l.trim()
+            let passed_on = panicked and t.starts_with("panic at ")
+            panicked = panicked or t.starts_with("panic at ")
+            if not t.starts_with("at ") and not passed_on and not t.contains(" passed, ") and not t.contains("a_game") {
+                println("  {unplaced(t)}")
+            }
+        }
+    }
+}
+
+// A panic's file without its line, which counts from the top of this one.
+fn unplaced(line: String) -> String {
+    if line.starts_with("panic at ") {
+        let (place, what) = line.split_once(": ")!
+        return "{place.split(":")[0]}: {what}"
+    }
+    if let (before, after) = line.split_once("game.calx:") {
+        return "{before}game.calx{after[after.find("\"") ?? 0..]}"
+    }
+    return line.copy()
+}
+
+fn main() {
+    let dir = parent_dir(script()!)!
+    calx(dir, [("run game.calx -- quiet", ""), ("run deaf.calx -- write", ""), ("test tests.calx", "")])
+    calx(dir, [("run game.calx -- lucky", ""), ("run game.calx -- crash", "")])
+    let quiet = read(join(dir.copy(), "quiet.log"))!
+    let kept = decode_lossy(quiet, 0, quiet.len())
+    println("{kept.contains("luck")} {kept.contains("hunter2")}")
+    var bytes = quiet.copy()
+    bytes[bytes.len() - 5] ^= 1
+    write(join(dir.copy(), "damaged.log"), bytes)!
+
+    calx(dir, [
+        // What's in one, and in two.
+        ("replay quiet.log", ""),
+        ("replay --json crash.log", ""),
+        ("replay quiet.log quiet.log", ""),
+        ("replay quiet.log lucky.log", ""),
+        ("replay --json quiet.log quiet.log", ""),
+        ("replay --json quiet.log lucky.log", ""),
+        ("replay quiet.log crash.log", ""),
+        // The program gets the luck of the log, whatever it would have been now, and the rest follows.
+        ("replay quiet.log game.calx", "unlucky"),
+        ("replay --release quiet.log game.calx", ""),
+        ("replay quiet.log game.calx", "miscounting"),
+        ("replay quiet.log game.calx", "asking more"),
+        ("replay quiet.log game.calx", "asking less"),
+        ("replay quiet.log game.calx", "asking otherwise"),
+        ("replay --json quiet.log game.calx", "miscounting"),
+        ("replay crash.log game.calx -- crash", ""),
+        ("replay --json crash.log game.calx -- crash", ""),
+        ("replay crash.log game.calx -- crash", "mended"),
+        // A test's log knows which test it's of.
+        ("replay failed.log tests.calx", ""),
+        ("replay failed.log tests.calx another", ""),
+        // What there's no answer to.
+        ("replay damaged.log", ""),
+        ("replay quiet.log damaged.log", ""),
+        ("replay --json damaged.log game.calx", ""),
+        ("replay game.calx", ""),
+        ("replay quiet.log deaf.calx", ""),
+        ("replay plain.log game.calx", ""),
+        // What isn't asked right.
+        ("replay nowhere.log", ""),
+        ("replay quiet.log nowhere.calx", ""),
+        ("replay quiet.log --fast", ""),
+        ("replay quiet.log --release", ""),
+        ("replay quiet.log crash.log lucky.log", ""),
+    ])
+    // out: 0 run game.calx -- quiet
+    // out:   played: 10
+    // out: 0 run deaf.calx -- write
+    // out: 1 test tests.calx
+    // out:   panic at tests.calx: assertion failed: it's 2
+    // out:   ok    another
+    // out: 0 run game.calx -- lucky
+    // out:   played: 14
+    // out: 101 run game.calx -- crash
+    // out:   panic at game.calx: assertion failed: turn 3 went wrong
+    // out: true false
+    // out: 0 replay quiet.log
+    // out:   quiet.log holds 9 events
+    // out:   password  1
+    // out:   luck      4
+    // out:   sum       4
+    // out:   game: dice
+    // out:   log: quiet.log
+    // out: 0 replay --json crash.log
+    // out:   {"schema":1,"log":"crash.log","first":0,"events":9,"names":{"password":1,"luck":4,"sum":4},"about":{"game":"dice","log":"crash.log","panic":"assertion failed: turn 3 went wrong","panic_at":"game.calx"}}
+    // out: 0 replay quiet.log quiet.log
+    // out:   the same: 9 events
+    // out: 1 replay quiet.log lucky.log
+    // out:   they differ at event 3:
+    // out:   quiet.log: `luck` 2
+    // out:   lucky.log: `luck` 6
+    // out: 0 replay --json quiet.log quiet.log
+    // out:   {"schema":1,"result":"same","events":9}
+    // out: 1 replay --json quiet.log lucky.log
+    // out:   {"schema":1,"result":"differs","event":3,"was":"`luck` 2","is":"`luck` 6"}
+    // out: 1 replay quiet.log crash.log
+    // out:   the same 9 events, and then:
+    // out:   quiet.log: ended without a panic
+    // out:   crash.log: panicked with `assertion failed: turn 3 went wrong`
+    // out: 0 replay quiet.log game.calx, when unlucky
+    // out:   played: 10
+    // out:   the same: 9 events
+    // out: 0 replay --release quiet.log game.calx
+    // out:   played: 10
+    // out:   the same: 9 events
+    // out: 1 replay quiet.log game.calx, when miscounting
+    // out:   it differs: event 4 was `sum` 3, and it's `sum` 4 now
+    // out:   panic at game.calx: event 4 was `sum` 3, and it's `sum` 4 now
+    // out: 1 replay quiet.log game.calx, when asking more
+    // out:   it differs: the log ends after 9 events, and the program goes on to `luck`
+    // out:   panic at game.calx: the log ends after 9 events, and the program goes on to `luck`
+    // out: 1 replay quiet.log game.calx, when asking less
+    // out:   it differs: the program was done before event 7, `luck` 4
+    // out:   panic at game.calx: the program was done before event 7, `luck` 4
+    // out: 1 replay quiet.log game.calx, when asking otherwise
+    // out:   it differs: event 5 was `luck` 3, and the program goes on to `chance`
+    // out:   panic at game.calx: event 5 was `luck` 3, and the program goes on to `chance`
+    // out: 1 replay --json quiet.log game.calx, when miscounting
+    // out:   {"schema":1,"result":"differs","event":4,"why":"event 4 was `sum` 3, and it's `sum` 4 now"}
+    // out: 0 replay crash.log game.calx -- crash
+    // out:   the same: 9 events, and the same panic, `assertion failed: turn 3 went wrong`
+    // out:   panic at game.calx: assertion failed: turn 3 went wrong
+    // out: 0 replay --json crash.log game.calx -- crash
+    // out:   {"schema":1,"result":"same","events":9,"panic":"assertion failed: turn 3 went wrong"}
+    // out: 1 replay crash.log game.calx -- crash, when mended
+    // out:   it differs: it panicked with `assertion failed: turn 3 went wrong` then, and ends without a panic now
+    // out:   panic at game.calx: it panicked with `assertion failed: turn 3 went wrong` then, and ends without a panic now
+    // out: 0 replay failed.log tests.calx
+    // out:   panic at tests.calx: assertion failed: it's 2
+    // out:   the same: 1 event, and the same panic, `assertion failed: it's 2`
+    // out: 3 replay failed.log tests.calx another
+    // out:   ok    another
+    // out:   calx replay: tests.calx didn't play the log: it doesn't build, or it never called std.replay's `recorded` with a path that ends in failed.log
+    // out: 3 replay damaged.log
+    // out:   calx replay: damaged.log is damaged in the part at byte 52
+    // out: 3 replay quiet.log damaged.log
+    // out:   calx replay: damaged.log is damaged in the part at byte 52
+    // out: 3 replay --json damaged.log game.calx
+    // out:   {"schema":1,"result":"unknown","why":"damaged.log is damaged in the part at byte 52"}
+    // out: 3 replay game.calx
+    // out:   calx replay: game.calx is not a log of std.replay
+    // out: 3 replay quiet.log deaf.calx
+    // out:   it plays nothing
+    // out:   calx replay: deaf.calx didn't play the log: it doesn't build, or it never called std.replay's `recorded` with a path that ends in quiet.log
+    // out: 3 replay plain.log game.calx
+    // out:   calx replay: plain.log wasn't written by `recorded`, so a program can't tell it's to play it
+    // out: 2 replay nowhere.log
+    // out:   calx replay: can't read nowhere.log: not found
+    // out: 2 replay quiet.log nowhere.calx
+    // out:   calx replay: can't read nowhere.calx: not found
+    // out: 2 replay quiet.log --fast
+    // out:   calx replay: unknown option --fast
+    // out: 2 replay quiet.log --release
+    // out:   calx replay: --release and arguments after `--` are for a program that plays the log
+    // out: 2 replay quiet.log crash.log lucky.log
+    // out:   calx replay: `lucky.log` is one too many
+}
+
+// file: game.calx
+import std.env.{args, variable}
+import std.replay.{Tape, recorded_value}
+
+fn when(what: str) -> bool {
+    return variable("GAME") == some(String(what))
+}
+
+fn mode() -> String {
+    let a = args()
+    return if a.is_empty() { String("quiet") } else { a[0].copy() }
+}
+
+// A game whose luck comes through a tape.
+fn play(t: mut Tape) -> u64 {
+    var sum = 0u64
+    _ = t.secret("password", || "hunter2".to_bytes())
+    for turn in 0..if when("asking less") { 3u64 } else { 4 } {
+        let name = if turn == 2 and when("asking otherwise") { "chance" } else { "luck" }
+        sum += t.number(name, || if when("unlucky") { 0 } else if mode() == "lucky" and turn == 1 { 6 } else { turn + 1 })
+        t.check("sum", if turn == 1 and when("miscounting") { sum + 1 } else { sum })
+        assert(turn < 3 or mode() != "crash" or when("mended"), "turn {turn} went wrong")
+    }
+    if when("asking more") {
+        _ = t.number("luck", || 3)
+    }
+    return sum
+}
+
+fn main() {
+    println("played: {recorded_value("{mode()}.log", [("game", "dice")], play, always: true)}")
+}
+
+// file: tests.calx
+import std.env.{script}
+import std.path.{join, parent_dir}
+import std.replay.{Tape, recorded}
+
+fn two(t: mut Tape) {
+    let n = t.number("n", || 2)
+    assert(n == 3, "it's {n}")
+}
+
+@test
+fn a_game() {
+    recorded(join(parent_dir(script()!)!, "failed.log"), [], two)
+}
+
+@test
+fn another() {}
+
+// file: deaf.calx
+import std.env.{args}
+import std.replay.{Tape}
+
+fn main() {
+    if args().is_empty() {
+        println("it plays nothing")
+        return
+    }
+    var t = Tape.record([("made", "by hand")])
+    _ = t.number("n", || 1)
+    t.save("plain.log")!
+}

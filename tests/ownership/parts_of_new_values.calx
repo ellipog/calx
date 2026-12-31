@@ -1,0 +1,149 @@
+// A part of a value that a call just gave, unwrapped or not, used where it is: an element, a field, a
+// slice or a method's receiver. The value lasts until its statement ends, and is dropped once.
+@handle
+struct Tag {
+    n: i32,
+}
+
+impl Tag {
+    fn drop(mut self) {
+        println("drop {self.n}")
+    }
+}
+
+struct Found {
+    tag: Tag,
+    xs: List<i32>,
+    names: List<String>,
+    fixed: [i32; 3],
+    text: String,
+    by_name: Map<String, List<i32>>,
+    sorted: SortedMap<i32, String>,
+    line: Deque<String>,
+    boxed: Box<String>,
+    pair: (String, [u8; 2]),
+}
+
+fn make(n: i32) -> Found {
+    var by_name = Map<String, List<i32>>()
+    by_name.insert("k", [n, 7])
+    var sorted = SortedMap<i32, String>()
+    sorted.insert(n, "s{n}")
+    return Found {
+        tag: Tag { n: n }, xs: [n, n + 1, n + 2], names: ["a{n}", "b{n}"], fixed: [n, 20, 30], text: "text of {n}",
+        by_name: by_name, sorted: sorted, line: ["first", "l{n}"], boxed: Box("boxed {n}"),
+        pair: ("p{n}", [u8.wrap(n), 9]),
+    }
+}
+
+fn find(n: i32) -> Found ! String {
+    if n < 0 {
+        fail "none under 0"
+    }
+    return make(n)
+}
+
+fn maybe(n: i32) -> Found? {
+    return if n < 0 { none } else { some(make(n)) }
+}
+
+fn at(i: usize) -> usize {
+    println("index {i}")
+    return i
+}
+
+fn sum(xs: List<i32>) -> i32 {
+    return xs.sum()
+}
+
+fn loud(s: String) -> String {
+    return s.to_upper_root()
+}
+
+fn tries(n: i32) -> String ! String {
+    return (try find(n)).names[1].to_upper_root()
+}
+
+struct Plain {
+    grid: [[i32; 2]; 2],
+    scale: f64,
+}
+
+fn plain(n: i32) -> Plain {
+    println("plain {n}")
+    return Plain { grid: [[n, 2], [3, 4]], scale: 0.5 }
+}
+
+fn three(n: i32) -> [i32; 3] {
+    return [n, n * 2, n * 3]
+}
+
+fn main() {
+    println("{find(1)!.xs[1]} {find(2)!.names[at(1)]} {maybe(3)!.fixed[at(2)]}")
+    // out: index 1
+    // out: index 2
+    // out: 2 b2 30
+    // out: drop 3
+    // out: drop 2
+    // out: drop 1
+    println("{maybe(4)!.names[1].copy()} {maybe(5)!.names[0].len()} {find(6)!.text[5..7]} {make(7).xs[1..]}")
+    // out: b4 2 of [8, 9]
+    // out: drop 7
+    // out: drop 6
+    // out: drop 5
+    // out: drop 4
+    println("{find(8)!.by_name["k"][0]} {find(9)!.sorted[9]} {maybe(10)!.line[1]} {maybe(11)!.boxed.value} {find(12)!.pair.0} {find(13)!.pair.1[1]}")
+    // out: 8 s9 l10 boxed 11 p12 9
+    // out: drop 13
+    // out: drop 12
+    // out: drop 11
+    // out: drop 10
+    // out: drop 9
+    // out: drop 8
+    println("{sum(find(14)!.xs)} {sum(find(15)!.by_name["k"])} {loud(maybe(16)!.names[0])}")
+    // out: 45 22 A16
+    // out: drop 16
+    // out: drop 15
+    // out: drop 14
+
+    // In a condition, a loop's list, an operand, and a value that's kept.
+    if find(17)!.xs[0] == 17 and maybe(18)!.names[0] == "a18" {
+        println("both")
+    }
+    // out: drop 18
+    // out: drop 17
+    // out: both
+    var i = 19
+    while find(i)!.xs[0] < 21 {
+        i += 1
+    }
+    // out: drop 19
+    // out: drop 20
+    // out: drop 21
+    for x in find(22)!.xs {
+        if x == 23 {
+            break
+        }
+        println("{x}")
+    }
+    // out: drop 22
+    // out: 22
+    let kept = find(24)!.names[1].copy()
+    println(kept)
+    // out: drop 24
+    // out: b24
+    println("{tries(25)!} {match tries(-1) { ok(s) => s, err(e) => e }}")
+    // out: drop 25
+    // out: B25 none under 0
+
+    // Those of values that are copied, which nothing drops.
+    println("{plain(1).grid[at(1)][at(0)]} {plain(2).grid[0].to_list()} {plain(3).grid[0][..1]}")
+    // out: plain 1
+    // out: index 1
+    // out: index 0
+    // out: plain 2
+    // out: plain 3
+    // out: 3 [2, 2] [3]
+    println("{[0.5f32; 64].to_list().len()} {three(2).to_list()} {three(3)[1..]} {[three(4)[0], three(5)[1]].to_list()}")
+    // out: 64 [2, 4, 6] [6, 9] [4, 10]
+}

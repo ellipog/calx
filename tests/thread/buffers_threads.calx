@@ -1,0 +1,253 @@
+// std.buffers with other threads: a device that's done later than the program, readers that end in
+// any order, and every way a job can end, after each of which every buffer is free again. A buffer
+// that's taken again never holds what a reader of its last taking still reads. The memory goes on
+// the thread that has the pool.
+
+import std.buffers.{Borrowed, BufferId, BufferPool, Link}
+import std.ring.{Consumer, Producer, ring}
+import std.sync.{Stop}
+import std.thread.{Task, sleep}
+
+struct Job {
+    number: u64
+    ends: u32
+}
+
+// What a device does: takes jobs in order, and signals each when it's done, unless it's told that
+// the job fails for good, in which case the device is lost.
+struct Device {
+    jobs: Receiver<Job>
+    link: Link
+    go: Stop
+}
+
+const DONE: u32 = 0
+const LOST: u32 = 1
+
+impl Task for Device {
+    fn run(own self) {
+        while let job = self.jobs.wait() {
+            _ = unsafe { self.go.wait() }
+            match job.ends {
+                DONE => self.link.signal(job.number)!,
+                _ => self.link.lose(),
+            }
+        }
+    }
+}
+
+// One buffer that a device gets, and how the job ends: with the device done in time, with it done
+// after the program gave up, cancelled before the device was asked, with the device lost, or with the
+// program ending while the device is at it.
+fn run(what: str, ends: u32) -> String {
+    var pool = BufferPool.new(1, 64)
+    let jobs = Receiver<Job>()
+    var to_device = jobs.sender()
+    let go = Stop.new()
+    let t = unsafe { Thread.spawn(Device { jobs: jobs, link: pool.link(), go: go.share() }) }
+    let id = pool.take()!
+    let number = pool.submit(id)!
+    var said = String()
+    match what {
+        "success" => {
+            to_device.send(Job { number: number, ends: ends })
+            go.finish()
+            said = "done {unsafe { pool.wait_done(number) }}"
+            pool.release(id)!
+        },
+        "timeout" => {
+            to_device.send(Job { number: number, ends: ends })
+            let in_time = unsafe { pool.wait_done(number, 1000000) }
+            // Giving up doesn't make the buffer free: the device may still write in it.
+            pool.release(id)!
+            said = "done {in_time}, free {pool.free_count()}"
+            go.finish()
+        },
+        "cancel" => {
+            // The device never got it.
+            unsafe { pool.withdraw(id) }!
+            pool.release(id)!
+            said = "free {pool.free_count()}"
+            go.cancel()
+        },
+        _ => {
+            to_device.send(Job { number: number, ends: ends })
+            pool.release(id)!
+            go.finish()
+        },
+    }
+    to_device.close()
+    let report = unsafe { pool.close(20000000000) }
+    t.join()
+    return "{what}: {said} {report.counts.freed} freed, {report.leaks.len()} left"
+}
+
+// Ends its hold on a buffer, which is the last there is.
+struct Ender {
+    held: Borrowed
+}
+
+impl Task for Ender {
+    fn run(own self) {
+        self.held.give_back()
+    }
+}
+
+// Reads the buffers whose ids come through the ring, and says how many weren't as they were filled.
+struct Reader {
+    ids: Consumer<BufferId>
+    link: Link
+    wrong: Sender<i32>
+    slow: bool
+}
+
+impl Task for Reader {
+    fn run(own self) {
+        var ids = self.ids
+        var wrong = 0
+        var out: List<u8> = []
+        while unsafe { ids.wait() } {
+            while let id = ids.try_pop() {
+                // The writer waits with its release until every reader has its hold.
+                let b = self.link.borrow(id)!
+                self.wrong.send(-1)
+                if self.slow {
+                    unsafe {
+                        sleep(100000)
+                    }
+                }
+                out.clear()
+                b.read(0, b.size(), mut out)!
+                for x in out {
+                    if x != out[0] {
+                        wrong += 1
+                    }
+                }
+            }
+        }
+        self.wrong.send(wrong)
+    }
+}
+
+// The worker holds just a link when its owner first tries to close the pool.
+// It can still borrow from the pool returned to the owner.
+struct LateReader {
+    link: Link
+    ids: Receiver<BufferId>
+    reply: Sender<u8>
+}
+
+impl Task for LateReader {
+    fn run(own self) {
+        var ids = self.ids
+        let id = ids.wait()!
+        let held = self.link.borrow(id)!
+        var bytes: List<u8> = []
+        held.read(0, 1, mut bytes)!
+        var reply = self.reply
+        reply.send(bytes[0])
+    }
+}
+
+fn still_open(pool: own BufferPool) -> BufferPool {
+    return match pool.try_close_on_owner() {
+        ok(_) => panic("closed a pool that was still in use"),
+        err(back) => back,
+    }
+}
+
+fn closed_here(pool: own BufferPool) {
+    match pool.try_close_on_owner() {
+        ok(report) => println("{report.counts.taken} taken, {report.counts.freed} freed, {report.leaks.len()} left"),
+        err(_) => panic("kept a pool that was no longer in use"),
+    }
+}
+
+fn close_here() {
+    let pool = BufferPool.new(1, 8)
+    let ids = Receiver<BufferId>()
+    var to = ids.sender()
+    var said = Receiver<u8>()
+    let worker = unsafe { Thread.spawn(LateReader { link: pool.link(), ids: ids, reply: said.sender() }) }
+    var back = still_open(pool)
+    let id = back.take()!
+    back.write(id, 0, [42])!
+    to.send(id)
+    worker.join()
+    println("{said.next()}")    // out: some(42)
+
+    // No link remains. A live buffer, mapping and borrow each prevent closing.
+    var owned = still_open(back)
+    let mapping = owned.map(id)!
+    var mapped = still_open(owned)
+    mapped.unmap(mapping)!
+    let held = mapped.link().borrow(id)!
+    mapped.release(id)!
+    let retired = still_open(mapped)
+    let last = unsafe { Thread.spawn(Ender { held: held }) }
+    last.join()
+    closed_here(retired)    // out: 1 taken, 1 freed, 0 left
+
+    // A device needs no link to keep a retired buffer busy.
+    var device = BufferPool.new(1, 8)
+    let slot = device.take()!
+    let number = device.submit(slot)!
+    device.release(slot)!
+    let waiting = still_open(device)
+    waiting.signal(number)!
+    closed_here(waiting)    // out: 1 taken, 1 freed, 0 left
+}
+
+fn main() {
+    close_here()
+    println(run("success", DONE))    // out: success: done true 1 freed, 0 left
+    println(run("timeout", DONE))    // out: timeout: done false, free 0 1 freed, 0 left
+    println(run("cancel", DONE))    // out: cancel: free 1 1 freed, 0 left
+    println(run("shutdown", DONE))    // out: shutdown:  1 freed, 0 left
+    println(run("failure", LOST))    // out: failure:  1 freed, 0 left
+
+    // The last hold on a released buffer ends on another thread, and nothing is freed there: the
+    // pool's own thread does it, when it looks.
+    var owner = BufferPool.new(1, 64)
+    let link = owner.link()
+    let kept = owner.take()!
+    let held = link.borrow(kept)!
+    owner.release(kept)!
+    let t = unsafe { Thread.spawn(Ender { held: held }) }
+    t.join()
+    println("{owner.counts().freed} freed, then {owner.collect()}")    // out: 0 freed, then 1
+    _ = unsafe { owner.close() }
+
+    // Two readers of every buffer, one slow, and a writer that takes them again as fast as it can.
+    var pool = BufferPool.new(3, 256)
+    let (p1, c1) = ring<BufferId>(8)
+    let (p2, c2) = ring<BufferId>(8)
+    var to: List<Producer<BufferId>> = [p1, p2]
+    var said = Receiver<i32>()
+    let a = unsafe { Thread.spawn(Reader { ids: c1, link: pool.link(), wrong: said.sender(), slow: false }) }
+    let b = unsafe { Thread.spawn(Reader { ids: c2, link: pool.link(), wrong: said.sender(), slow: true }) }
+    var bytes: List<u8> = [0; 256]
+    for i in 0u32..300 {
+        let id = unsafe { pool.take_within(20000000000) }!
+        for x in mut bytes {
+            x = u8.wrap(i)
+        }
+        pool.write(id, 0, bytes)!
+        for end in mut to {
+            _ = end.try_push(id)
+            end.wake()
+        }
+        _ = said.wait()
+        _ = said.wait()
+        // Released with the readers in the middle of it.
+        pool.release(id)!
+    }
+    while let end = to.pop() {
+        end.close()
+    }
+    println("{said.wait()} {said.wait()} wrong")    // out: some(0) some(0) wrong
+    a.join()
+    b.join()
+    let report = unsafe { pool.close() }
+    println("{report.counts.taken} {report.counts.freed} {report.counts.refused} {report.leaks.len()}")    // out: 300 300 0 0
+}

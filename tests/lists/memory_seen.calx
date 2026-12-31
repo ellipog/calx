@@ -1,0 +1,172 @@
+// What unsafe code sees of lists whose memory is on the stack, waits from the pass before, or is
+// another list's: the same as if each had memory of its own.
+import std.panic.{isolate}
+
+struct Grid {
+    cells: *i64
+}
+
+impl Grid {
+    // Reads `from` after it has written the first cells, which a view of them would show.
+    fn spread(self, from: List<i64>) -> i64 {
+        unsafe {
+            for i in 0usize..4 {
+                self.cells.add(i).write(1111)
+            }
+        }
+        return from[0]
+    }
+}
+
+struct Board {
+    cells: List<i64>
+    fixed: [i64; 4]
+}
+
+fn through_pointers() {
+    var xs: List<i64> = [10, 20, 30, 40, 50]
+    let g = unsafe { Grid { cells: xs.as_mut_ptr() } }
+    println("{g.spread(xs[0..4])} {xs[0]}")    // out: 10 1111
+    var b = Board { cells: [1, 2, 3, 4], fixed: [5, 6, 7, 8] }
+    let first = unsafe { Grid { cells: addr_of(mut b.cells[0]) } }
+    println("{first.spread(b.cells[0..4])} {b.cells[3]}")    // out: 1 1111
+    let fixed = unsafe { Grid { cells: addr_of(mut b.fixed[0]) } }
+    println("{fixed.spread(b.fixed[0..4])} {b.fixed[3]}")    // out: 5 1111
+}
+
+struct Row {
+    cells: List<i64>
+}
+
+// The pointer comes from the list before it moved, or from a view of it.
+fn through_other_names() {
+    var a: List<i64> = [10, 20, 30, 40]
+    let g = unsafe { Grid { cells: a.as_mut_ptr() } }
+    let b = a
+    println("{g.spread(b[0..4])}")    // out: 10
+    var c: List<i64> = [11, 20, 30, 40]
+    let h = unsafe { Grid { cells: c.as_mut_ptr() } }
+    let row = Row { cells: c }
+    println("{h.spread(row.cells[0..4])}")    // out: 11
+    var rows: List<List<i64>> = [[12, 20, 30, 40]]
+    var cells = List<Grid>()
+    for r in mut rows { cells.push(unsafe { Grid { cells: r.as_mut_ptr() } }) }
+    println("{cells[0].spread(rows[0][0..4])}")    // out: 12
+    var d: List<i64> = [13, 20, 30]
+    d.push(40)
+    let k = unsafe { Grid { cells: d.as_ptr().addr().to_ptr<i64>() } }
+    println("{k.spread(d[0..4])}")    // out: 13
+    d.push(50)
+}
+
+fn is_null(xs: List<i32>) -> bool {
+    return unsafe { xs.as_ptr().is_null() }
+}
+
+fn no_bytes(xs: List<u8>) -> bool {
+    return unsafe { xs.as_ptr().is_null() }
+}
+
+fn text_is_null(s: String) -> bool {
+    return unsafe { s.as_ptr().is_null() }
+}
+
+// One that starts empty has no memory on any pass.
+fn on_each_pass() {
+    var lists = 0
+    var direct = 0
+    var texts = 0
+    for i in 0..3 {
+        var xs = List<i32>()
+        if is_null(xs) { lists += 1 }
+        for k in 0..20 { xs.push(i * k) }
+        var ys = List<i32>()
+        if unsafe { ys.as_ptr().is_null() } { direct += 1 }
+        for k in 0..20 { ys.push(i + k) }
+        var s = String()
+        if text_is_null(s) { texts += 1 }
+        for k in 0..20 { s.push_str("{k}") }
+    }
+    println("{lists} {direct} {texts}")    // out: 3 3 3
+}
+
+// The same in a loop of a generic function, and by a function that's only known as a value.
+fn in_generic<T>(x: T, look: fn(String) -> bool) -> i32 {
+    _ = x
+    var nulls = 0
+    for i in 0..3 {
+        var s = String()
+        if text_is_null(s) { nulls += 1 }
+        s.push_str("abcdefghijklmnopqrstuvwxyz{i}")
+        var t = String()
+        if look(t) { nulls += 1 }
+        t.push_str("abcdefghijklmnopqrstuvwxyz{i}")
+    }
+    return nulls
+}
+
+fn call<F: Fn() -> usize>(f: F) -> usize {
+    return f()
+}
+
+// A closure asks for the room of the list its function was given.
+fn room_by_closure(xs: List<i32>) -> usize {
+    return call(|| xs.capacity())
+}
+
+fn asked_by_closure() -> usize {
+    var most: usize = 0
+    for i in 0..3 {
+        var xs = List<i32>()
+        most = most.max(room_by_closure(xs))
+        for k in 0..20 { xs.push(i * k) }
+    }
+    return most
+}
+
+fn empty_parts() {
+    let xs: List<i32> = [1, 2, 3]
+    let s = String("")
+    println("{is_null(xs[1..1])} {is_null(xs[1..2])} {no_bytes(s.to_bytes())}")    // out: true false true
+}
+
+fn off_by(xs: List<u8>) -> usize {
+    return unsafe { xs.as_ptr().addr() } % 8
+}
+
+fn aligned(a: u8) -> usize {
+    let one: List<u8> = [a]
+    let three: List<u8> = [a, a, 3]
+    let five: List<u8> = [1, 2, 3, 4, 5]
+    return off_by(one) + off_by(three) + off_by(five) + off_by([a, 2]) + off_by([9]) + off_by([7, 8, 9])
+}
+
+// A panic in a pass leaves what waits for the next one, and the program goes on.
+fn every(n: usize) -> i32 {
+    var sum = 0
+    for i in 0usize..4 {
+        var xs = List<i32>()
+        for k in 0..20 { xs.push(k) }
+        sum += xs[i * n]
+    }
+    return sum
+}
+
+fn after_a_panic() -> i32 {
+    var caught = 0
+    for n in 0usize..20 {
+        if let err(_) = isolate(|| every(n)) { caught += 1 }
+    }
+    return caught
+}
+
+fn main() {
+    through_pointers()
+    through_other_names()
+    on_each_pass()
+    empty_parts()
+    println("{in_generic(1, text_is_null)}")    // out: 6
+    println("{asked_by_closure()}")    // out: 0
+    println("{aligned(1)}")            // out: 0
+    println("{after_a_panic()}")       // out: 13
+}

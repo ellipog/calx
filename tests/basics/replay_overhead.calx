@@ -1,0 +1,219 @@
+// What a tape costs, in instructions, events and bytes rather than time. A function that asks through a
+// `NoTape` uses the same instructions as one written without a tape, and a release build of a program that
+// has one holds nothing of the log. With a `Tape`, each event has a price in bytes, given here.
+// mode: once
+import std.bytes.{find}
+import std.env.{script, variable}
+import std.fs.{read, read_text, remove_dir_all, temp_dir, write_text}
+import std.path.{parent_dir}
+import std.process.{Command}
+import std.random.{Random}
+import std.regex.{Regex}
+import std.replay.{Tape}
+
+// A turn of a program, which asks for the time and for what came, and tells what it made of them.
+const TICK: str = #"
+fn tick(t: mut Trace, clock: mut u64, state: u64, came: List<u8>) -> u64 {
+    let now = t.number("the clock", || {
+        clock += 16667
+        clock
+    })
+    let b = t.bytes("what came", || came.copy())
+    let next = state.wrapping_mul(31).wrapping_add(now ^ u64(b.len()))
+    if t.is_on() {
+        t.check_bytes("came again", b)
+    }
+    t.check("the state", next)
+    return next
+}
+"#
+
+const BARE: str = #"
+fn tick(clock: mut u64, state: u64, came: List<u8>) -> u64 {
+    clock += 16667
+    let now = clock
+    let b = came.copy()
+    return state.wrapping_mul(31).wrapping_add(now ^ u64(b.len()))
+}
+"#
+
+// The rest of a program that calls `tick` with `more` first, and has what's in `above` as well.
+fn program(tick: str, more: str, above: String) -> String {
+    let made = if more.is_empty() { "" } else { "    var t = Trace.off()\n" }
+    return "{above}\n@noinline\n{tick}\nfn main() \{\n{made}    var clock: u64 = 0\n    var state: u64 = 1\n    for _ in 0..5 \{\n        state = tick({more}mut clock, state, [1, 2, 3])\n    \}\n    println(\"\{state\}\")\n\}\n"
+}
+
+fn ran(cmd: own Command) -> String {
+    let o = cmd.output()!
+    assert(o.status.success(), "{o.text()}{o.error_text()}")
+    return o.text()
+}
+
+fn calx(words: List<String>) -> String {
+    return ran(Command.new(variable("CALX") ?? String("calx")).args(words))
+}
+
+// The machine code of a program of one module, as clang writes it.
+fn code(dir: String, text: String, runtime: String) -> String {
+    write_text("{dir}/p.calx", text)!
+    _ = calx(["emit-c", "--release", "{dir}/p.calx", "-o", "{dir}/p.c"])
+    let clang = variable("CALX_CC") ?? String("clang")
+    _ = ran(Command.new(clang).args(["-std=gnu17", "-fwrapv", "-ffp-contract=off", "-w", "-O3", "-S", "-fno-verbose-asm", "-I", runtime.copy(), "{dir}/p.c", "-o", "{dir}/p.s"]))
+    return read_text("{dir}/p.s")!!
+}
+
+// Number saved registers in order of first use. Two different registers
+// must stay different, including when both occur in one instruction.
+fn numbered(line: String, saved: mut Regex, names: mut List<String>) -> String {
+    return saved.replace_all_with(line, |m| {
+        let reg = m.get(0)!
+        if let n = names.position(|r| r == reg) {
+            "saved{n}"
+        } else {
+            let n = names.len()
+            names.push(reg)
+            "saved{n}"
+        }
+    })
+}
+
+// Clang can swap the registers holding the pointer and length without changing
+// the prologue or the block that clears both. Require a consistent renaming
+// across the instructions that differ, and keep control transfers exact.
+fn same_instructions(a: String, b: String) -> bool {
+    if a == b {
+        return true
+    }
+    let (left, right) = (a.lines(), b.lines())
+    if left.len() != right.len() {
+        return false
+    }
+    var saved = Regex.new(#"(%r(bx|1[2-5])|\bx(19|2[0-8]))\b"#)!
+    var branch = Regex.new(#"^\s*(call\w*|j\w*|ret\w*|b([lr]\w*)?|[ct]bn?z)\b"#)!
+    var before = List<String>()
+    var after = List<String>()
+    for i in 0..left.len() {
+        if left[i] == right[i] {
+            continue
+        }
+        if branch.is_match(left[i]) or numbered(left[i], mut saved, mut before) != numbered(right[i], mut saved, mut after) {
+            return false
+        }
+    }
+    return true
+}
+
+// Which of the names of events, and what a replay says, are in a release build of it.
+fn left_in(dir: String, trace: str, local: String) -> List<String> {
+    write_text("{dir}/q.calx", program(TICK, "mut t, ", "import std.replay.\{{trace}\}\n\ntype Trace = {trace}\n"))!
+    // Inlining NoTape's methods across modules needs the normal release link, even
+    // when the surrounding suite disables link-time optimization.
+    let build = Command.new(variable("CALX") ?? String("calx")).env_remove("CALX_LTO")
+    let args: List<String> = ["build", "--release", "--verbose", "{dir}/q.calx", "-o", "{dir}/q.exe"]
+    let built = build.args(args.copy()).output()!
+    assert(built.status.success(), "{built.text()}{built.error_text()}")
+    // Without lld the linker can't inline across modules. Check the same implementation
+    // in one module in that case, still running the executable and checking its bytes.
+    if trace == "NoTape" and not built.error_text().contains("-flto") {
+        write_text("{dir}/q.calx", local)!
+        _ = calx(args)
+    }
+    println(ran(Command.new("{dir}/q.exe")).trim_end())
+    let exe = read("{dir}/q.exe")!
+    var found = List<String>()
+    for word in ["the clock", "what came", "came again", "the state", "the program goes on to"] {
+        if find(exe, word.to_bytes()) != none {
+            found.push(String(word))
+        }
+    }
+    return found
+}
+
+fn bytes_each(what: str, events: u64, t: Tape, before: usize) {
+    let n = t.log().len() - before
+    println("{what}: {events} events in {n} bytes, {u64(n) * 100 / events} hundredths each")
+}
+
+fn main() {
+    let root = parent_dir(parent_dir(parent_dir(script()!)!)!)!
+    let dir = temp_dir()!
+    // `NoTape` as std.replay has it, in the same module, where the compiler puts it in place as the
+    // link of a release build does.
+    let source = read_text("{root}/std/replay.calx")!!
+    let from = source.find("pub interface Taped \{")!
+    let to = from + source[from..].find("\nimpl Tape \{")!
+    let runtime = "{root}/runtime"
+    let bare = code(dir, program(BARE, "", String()), runtime)
+    let local = program(TICK, "mut t, ", "{source[from..to]}\ntype Trace = NoTape\n")
+    let off = code(dir, local.copy(), runtime)
+    assert(same_instructions("mov x20, x0", "mov x21, x0"))
+    assert(same_instructions("movq %rbx, %rax", "movq %r14, %rax"))
+    assert(not same_instructions("mov x20, x0", "mov x21, x0\nbl record"))
+    assert(not same_instructions("bl cx_alloc", "bl record"))
+    assert(not same_instructions("blr x20", "blr x21"))
+    assert(not same_instructions("callq *%rbx", "callq *%r14"))
+    assert(not same_instructions("eor x8, x20, x21", "eor x8, x20, x20"))
+    assert(not same_instructions("mov x20, x2\nmov x0, x20", "mov x21, x2\nmov x0, x22"))
+    println("same instructions: {same_instructions(off, bare)}, with {bare.contains("p__tick")}")
+    println("left in with NoTape: {left_in(dir, "NoTape", local)}")
+    println("left in with Tape: {left_in(dir, "Tape", String())}")
+    remove_dir_all(dir)!
+
+    let none_yet = Tape.record().log().len()
+    var r = Random.new(1)
+    var clock = Tape.record()
+    for n in 0u64..10000 {
+        _ = clock.number("clock", || 1000000000 + n * 16666667)
+    }
+    bytes_each("a clock", 10000, clock, none_yet)
+    var hashes = Tape.record()
+    for _ in 0..10000 {
+        hashes.check("state", r.next_u64())
+    }
+    bytes_each("a hash", 10000, hashes, none_yet)
+    var small = Tape.record()
+    for n in 0u64..10000 {
+        _ = small.number("choice", || n % 7)
+    }
+    bytes_each("a choice", 10000, small, none_yet)
+    // A packet of 1200 bytes with nothing in common with the last, and one of which 8 changed.
+    var packets = Tape.record()
+    var held: List<u8> = [0; 1200]
+    for _ in 0..1000 {
+        for i in 0..1200 {
+            held[usize.wrap(i)] = u8.wrap(r.next_u64())
+        }
+        _ = packets.bytes("packet", || held.copy())
+    }
+    bytes_each("a packet", 1000, packets, none_yet)
+    var same = Tape.record()
+    for _ in 0..1000 {
+        for i in 40usize..48 {
+            held[i] = u8.wrap(r.next_u64())
+        }
+        _ = same.bytes("packet", || held.copy())
+    }
+    bytes_each("one like the last", 1000, same, none_yet)
+    var frames = Tape.record()
+    for _ in 0..1000 {
+        held[0] = held[0].wrapping_add(1)
+        _ = frames.media("frame", || held.copy())
+    }
+    bytes_each("a frame", 1000, frames, none_yet)
+    var off_tape = Tape.off()
+    _ = off_tape.number("clock", || 1)
+    off_tape.check_bytes("state", held)
+    println("off: {off_tape.events()} events in {off_tape.log().len() - none_yet} bytes")
+    // out: same instructions: true, with true
+    // out: 16461408553
+    // out: left in with NoTape: []
+    // out: 16461408553
+    // out: left in with Tape: [the clock, what came, came again, the state, the program goes on to]
+    // out: a clock: 10000 events in 50021 bytes, 500 hundredths each
+    // out: a hash: 10000 events in 104993 bytes, 1049 hundredths each
+    // out: a choice: 10000 events in 20021 bytes, 200 hundredths each
+    // out: a packet: 1000 events in 1205406 bytes, 120540 hundredths each
+    // out: one like the last: 1000 events in 14203 bytes, 1420 hundredths each
+    // out: a frame: 1000 events in 6018 bytes, 601 hundredths each
+    // out: off: 0 events in 0 bytes
+}

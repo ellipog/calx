@@ -1,0 +1,1001 @@
+// What a capture does as its target changes, goes away or is refused, played by winmedia.scripted on
+// the software adapter. No screen, window or GPU is looked at. tests/packages/winmedia_capture.calx
+// runs these.
+module tests.capture
+
+import capture.{AWAY, Capture, Change, Counts, End, GONE, Mask, Picture, Settings, Shape, fitted}
+import d3d11.{Colours, Format, Moves, Pixels, Rotation}
+import pattern.{Rect, parts, pixel}
+import scripted.{Act, CURSOR, Manner, Script, Scripted}
+import std.math.{pow}
+import std.thread.{Task}
+import winmedia
+import winmedia.{Open, WinError, open_now}
+
+const W: u32 = 64
+const H: u32 = 48
+// Another adapter than the one the tests run on.
+const ELSEWHERE: i64 = 0x7000000012345678
+
+fn assert_nothing_open() {
+    let open = unsafe { open_now() }
+    assert(open == Open { handles: 0, refs: 0, apartments: 0, devices: 0, stranded: 0 }, "still open: {open}")
+}
+
+fn script(manner: Manner, acts: own List<Act>) -> Script {
+    return Script { manner: manner, width: W, height: H, acts: acts, shapes: [], can_hide_cursor: true }
+}
+
+fn begin(s: own Script, settings: own Settings) -> Capture<Scripted> ! WinError {
+    let (source, device) = try Scripted.new(s)
+    return try Capture<Scripted>.start(source, device, settings)
+}
+
+// The source, after checking that every frame went back once and that nothing was asked of it out of
+// order.
+fn finish(c: own Capture<Scripted>) -> Scripted {
+    let counts = c.counts()
+    let s = c.stop()
+    assert(s.mistakes.is_empty(), "{s.mistakes}")
+    assert(counts.taken == counts.given_back, "{counts}")
+    assert(u64(s.asked.taken) == counts.taken and s.asked.given_back == s.asked.taken, "{counts}")
+    return s
+}
+
+// The next step, which is a picture.
+fn picture(c: mut Capture<Scripted>) -> Picture {
+    match c.next(10) {
+        Picture(p) => return p,
+        Quiet => panic("quiet, and not a picture"),
+        Full => panic("full, and not a picture"),
+        Changed(change) => panic("{change}, and not a picture"),
+        Ended(end) => panic("{end}, and not a picture"),
+    }
+}
+
+// What a step that isn't a picture says.
+fn news(c: mut Capture<Scripted>) -> String {
+    return news_within(mut c, 10)
+}
+
+// The same, with a wait that's longer than any between two tries at opening it again.
+fn news_of_a_try(c: mut Capture<Scripted>) -> String {
+    return news_within(mut c, 1000)
+}
+
+fn news_within(c: mut Capture<Scripted>, ms: u32) -> String {
+    return match c.next(ms) {
+        Picture(p) => "Picture({p.number})",
+        Quiet => String("Quiet"),
+        Full => String("Full"),
+        Changed(change) => "{change}",
+        Ended(end) => "Ended({end})",
+    }
+}
+
+// Checks what the next steps say, one after the other.
+fn assert_news(c: mut Capture<Scripted>, want: List<str>) {
+    for w in want {
+        let said = news(mut c)
+        assert(said == w, "{said}, and not {w}")
+    }
+}
+
+fn read(c: Capture<Scripted>, p: Picture) -> Pixels {
+    return c.device()!.read_back(p.texture)!
+}
+
+// Checks the part `at` of a picture against frame `n` of the pattern at `width` by `height`, whose
+// corner is there, to within `off` of each channel.
+fn assert_shows(p: Pixels, n: u32, width: u32, height: u32, at: Rect, off: i32) {
+    let want = parts(i32.wrap(width), i32.wrap(height), n)
+    for y in at.top..at.bottom {
+        for x in at.left..at.right {
+            let got = p.bgra(usize.wrap(x), usize.wrap(y))
+            let right = pixel(want, x - at.left, y - at.top)
+            for i in 0usize..4 {
+                assert((i32(got[i]) - i32(right[i])).abs() <= off, "frame {n} has {got} at {x}, {y}, and not {right}")
+            }
+        }
+    }
+}
+
+fn assert_whole(c: Capture<Scripted>, p: Picture, n: u32) {
+    let pixels = read(c, p)
+    let w = u32.wrap(pixels.width)
+    let h = u32.wrap(pixels.height)
+    assert_shows(pixels, n, w, h, Rect.new(0, 0, i32.wrap(w), i32.wrap(h)), 0)
+}
+
+@test
+fn frames_become_pictures_and_stay_on_the_gpu() ! WinError {
+    {
+        var c = try begin(script(Manner.Window, [Act.Show(1), Act.Quiet, Act.Miss(3), Act.Show(5)]), Settings())
+        assert(c.size() == (W, H))
+        let first = picture(mut c)
+        assert(first.number == 0 and first.missed == 0 and first.device == 1 and not first.protected)
+        assert(news(mut c) == "Quiet")
+        let second = picture(mut c)
+        assert(second.missed == 3 and second.time > first.time)
+        // Two frames were moved once each, by a copy on the GPU, and none by way of the CPU.
+        assert(c.moves() == some(Moves { up: 0, down: 0, across: 2, drawn: 0 }))
+        let counts = c.counts()
+        assert(counts == Counts { pictures: 2, missed: 3, taken: 2, given_back: 2, copied: 2 }, "{counts}")
+        assert_whole(c, first, 1)
+        assert_whole(c, second, 5)
+        _ = finish(c)
+    }
+    assert_nothing_open()
+}
+
+struct Encoder {
+    pictures: Receiver<Picture>
+    done: Sender<u64>
+}
+
+impl Task for Encoder {
+    fn run(own self) {
+        while let p = self.pictures.wait() {
+            self.done.send(p.number)
+        }
+    }
+}
+
+@test
+fn a_picture_goes_back_once() ! WinError {
+    {
+        let acts: List<Act> = [Act.Show(0), Act.Show(1), Act.Show(2), Act.Show(3), Act.Show(4), Act.Show(5)]
+        var c = try begin(script(Manner.Window, acts), Settings { pictures: 2 })
+        let a = picture(mut c)
+        let b = picture(mut c)
+        // Both are held, so a frame is let go rather than waited with, and its surface goes back.
+        assert(news(mut c) == "Full" and news(mut c) == "Full")
+        assert(c.counts().dropped == 2 and c.counts().given_back == 4)
+        // Neither was drawn over meanwhile.
+        assert_whole(c, a, 0)
+        assert_whole(c, b, 1)
+        // One that ends on another thread comes back from there, and only that one.
+        let pictures = Receiver<Picture>()
+        var done = Receiver<u64>()
+        var send = pictures.sender()
+        let t = unsafe { Thread.spawn(Encoder { pictures: pictures, done: done.sender() }) }
+        send.send(a)
+        send.close()
+        t.join()
+        assert(done.next() == some(0))
+        let next = picture(mut c)
+        assert(next.number == 4, "{next.number}")
+        assert(news(mut c) == "Full")
+        assert_whole(c, b, 1)
+        assert_whole(c, next, 4)
+        _ = finish(c)
+        // The two that are still held outlive the capture.
+        assert(b.texture.width() == W and next.texture.width() == W)
+    }
+    assert_nothing_open()
+}
+
+@test
+fn a_picture_of_an_old_ring_frees_nothing_in_the_new() ! WinError {
+    let acts: List<Act> = [Act.Show(0), Act.Resize(80, 40), Act.Show(1), Act.Show(2), Act.Show(3), Act.Show(4)]
+    var c = try begin(script(Manner.Window, acts), Settings { pictures: 2 })
+    {
+        let old = picture(mut c)
+        assert(old.number == 0)
+        let cut = picture(mut c)
+        assert(cut.number == 1)
+        assert(news(mut c) == "Resized(80, 40)")
+        let a = picture(mut c)
+        let b = picture(mut c)
+        assert(a.texture.width() == 80 and b.texture.width() == 80)
+        // If the old one's place were free now, the next would be drawn over `a` or `b`.
+        drop_it(old)
+        assert(news(mut c) == "Full")
+        assert_whole(c, a, 2)
+        assert_whole(c, b, 3)
+    }
+    _ = finish(c)
+}
+
+fn drop_it(p: own Picture) {
+    _ = p.number
+}
+
+@test
+fn a_window_that_changes_size_remakes_the_pool() ! WinError {
+    {
+        let acts: List<Act> = [Act.Show(1), Act.Resize(96, 32), Act.Show(2), Act.Show(3), Act.Resize(33, 71), Act.Show(4), Act.Show(5),
+            Act.Resize(0, 0), Act.Show(6), Act.Resize(33, 71), Act.Show(7)]
+        var c = try begin(script(Manner.Window, acts), Settings())
+        assert_whole(c, picture(mut c), 1)
+        // The frame that brings the news is still in surfaces of the size before: what there is of
+        // it is given, 64 x 32, with black under it.
+        let cut = read(c, picture(mut c))
+        assert(cut.width == 64 and cut.height == 48)
+        assert_shows(cut, 2, 96, 32, Rect.new(0, 0, 64, 32), 0)
+        assert(cut.bgra(5, 32) == [0, 0, 0, 255] and cut.bgra(63, 47) == [0, 0, 0, 255])
+        assert(news(mut c) == "Resized(96, 32)")
+        assert(c.size() == (96, 32))
+        assert_whole(c, picture(mut c), 3)
+        // An odd size gives pictures an encoder can take, without the last row and column.
+        _ = picture(mut c)
+        assert(news(mut c) == "Resized(32, 70)")
+        let even = read(c, picture(mut c))
+        assert(even.width == 32 and even.height == 70)
+        assert_shows(even, 5, 33, 71, Rect.new(0, 0, 32, 70), 0)
+        // A window that's minimized has no size, which isn't a picture, and not an end either.
+        assert(news(mut c) == "Quiet")
+        assert_shows(read(c, picture(mut c)), 7, 33, 71, Rect.new(0, 0, 32, 70), 0)
+        let s = finish(c)
+        assert(s.asked.resizes == 2 and s.asked.opens == 1, "{s.asked}")
+    }
+    assert_nothing_open()
+}
+
+@test
+fn a_display_that_changes_mode_is_opened_again() ! WinError {
+    let acts: List<Act> = [Act.Show(1), Act.Resize(80, 60), Act.Show(2)]
+    var c = try begin(script(Manner.Display, acts), Settings())
+    assert_whole(c, picture(mut c), 1)
+    assert(news(mut c) == "AccessLost({winmedia.ACCESS_LOST})")
+    assert(news(mut c) == "Regained(1)")
+    assert(news(mut c) == "Resized(80, 60)")
+    assert_whole(c, picture(mut c), 2)
+    let s = finish(c)
+    assert(s.asked.opens == 2 and s.asked.closes == 2, "{s.asked}")
+}
+
+@test
+fn pictures_can_keep_one_size() ! WinError {
+    let acts: List<Act> = [Act.Show(1), Act.Resize(128, 48), Act.Show(2), Act.Show(3)]
+    var c = try begin(script(Manner.Window, acts), Settings { size: some((128, 96)) })
+    assert(c.size() == (128, 96))
+    // Twice the size, exactly: the middle of each part keeps its colour.
+    let large = read(c, picture(mut c))
+    assert(large.width == 128 and large.height == 96)
+    let want = parts(64, 48, 1)
+    for at in [(5usize, 5usize), (60, 70), (120, 30), (7, 92)] {
+        let half = pixel(want, i32.wrap(at.0 / 2), i32.wrap(at.1 / 2))
+        assert(large.bgra(at.0, at.1) == half, "{large.bgra(at.0, at.1)} at {at}, and not {half}")
+    }
+    _ = picture(mut c)
+    // A window twice as wide as high is in the middle, with black over and under it, and an encoder
+    // hears nothing of it.
+    let wide = read(c, picture(mut c))
+    assert(wide.width == 128 and wide.height == 96)
+    assert_shows(wide, 3, 128, 48, Rect.new(0, 24, 128, 72), 0)
+    assert(wide.bgra(64, 23) == [0, 0, 0, 255] and wide.bgra(64, 72) == [0, 0, 0, 255])
+    _ = finish(c)
+    assert(fitted(1920, 1080, 1280, 720) == Rect.new(0, 0, 1280, 720))
+    assert(fitted(2560, 1080, 1920, 1080) == Rect.new(0, 135, 1920, 945))
+    assert(fitted(1, 4000, 1920, 1080) == Rect.new(959, 0, 960, 1080))
+    if let ok(_) = begin(script(Manner.Window, []), Settings { size: some((127, 96)) }) {
+        panic("an odd size was taken")
+    }
+}
+
+@test
+fn a_closed_window_ends_it() ! WinError {
+    {
+        var c = try begin(script(Manner.Window, [Act.Show(1), Act.Close, Act.Show(2)]), Settings())
+        let last = picture(mut c)
+        assert(news(mut c) == "Ended(Closed)")
+        let polls = c.counts().taken
+        for _ in 0..5 {
+            assert(news(mut c) == "Ended(Closed)")
+        }
+        assert(c.counts().taken == polls)
+        // What was given before is still good.
+        assert_whole(c, last, 1)
+        let s = finish(c)
+        assert(s.asked.polls == 2 and s.asked.closes == 1, "{s.asked}")
+    }
+    assert_nothing_open()
+}
+
+@test
+fn a_turned_display_is_upright() ! WinError {
+    let acts: List<Act> = [Act.Show(1), Act.Turn(Rotation.Quarter), Act.Show(2), Act.Turn(Rotation.Half), Act.Show(3),
+        Act.Turn(Rotation.ThreeQuarters), Act.Show(4), Act.Turn(Rotation.None), Act.Show(5)]
+    var c = try begin(script(Manner.Display, acts), Settings())
+    assert_whole(c, picture(mut c), 1)
+    var n: u32 = 2
+    for r in ["Quarter", "Half", "ThreeQuarters", "None"] {
+        assert(news(mut c) == "AccessLost({winmedia.ACCESS_LOST})")
+        assert(news(mut c) == "Regained(1)")
+        assert(news(mut c) == "Turned({r})")
+        // The script keeps the picture's own size, so it's the surface that lies on its side.
+        let p = picture(mut c)
+        assert(p.texture.width() == W and p.texture.height() == H)
+        assert_whole(c, p, n)
+        n += 1
+    }
+    let counts = c.counts()
+    assert(counts.drawn == 3 and counts.copied == 2, "only a turned one needs a shader: {counts}")
+    _ = finish(c)
+}
+
+// An arrow's shapes: 8 x 4 with bits, and 2 x 2 with colours.
+fn shapes() -> List<Shape> {
+    // The first pixel clear, then black, white and inverting, and the rest clear.
+    let bits: List<u8> = [0b10011111, 0xff, 0xff, 0xff, 0b00110000, 0, 0, 0]
+    return [
+        Shape { mask: Mask.Monochrome, width: 8, height: 4, pitch: 1, bytes: bits },
+        Shape { mask: Mask.Colour, width: 2, height: 2, pitch: 8, bytes: [10, 20, 30, 255, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255] },
+        Shape { mask: Mask.MaskedColour, width: 2, height: 2, pitch: 8, bytes: [10, 20, 30, 0, 0, 0, 0, 255, 255, 255, 255, 255, 1, 2, 3, 255] },
+    ]
+}
+
+fn zeros(n: usize) -> List<u8> {
+    var bytes: List<u8> = []
+    for _ in 0..n {
+        bytes.push(0)
+    }
+    return bytes
+}
+
+@test
+fn a_cursors_bytes_are_read_as_windows_has_them() ! WinError {
+    let all = shapes()
+    let mono = try all[0].layers()
+    assert(mono.len() == 8 * 8 * 4)
+    assert(mono[..16] == [0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 0, 0, 0, 0], "{mono[..16]}")
+    let flip: usize = 8 * 4 * 4
+    assert(mono[flip..flip + 16] == [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 0], "{mono[flip..flip + 16]}")
+    let colour = try all[1].layers()
+    assert(colour[..16] == all[1].bytes[..] and colour[16..] == zeros(16)[..])
+    let masked = try all[2].layers()
+    assert(masked[..8] == [10, 20, 30, 255, 0, 0, 0, 0] and masked[24..] == [255, 255, 255, 0, 1, 2, 3, 0], "{masked}")
+    for bad in [Shape { mask: Mask.Colour, width: 2, height: 2, pitch: 7, bytes: zeros(16) },
+        Shape { mask: Mask.Colour, width: 2, height: 3, pitch: 8, bytes: zeros(16) },
+        Shape { mask: Mask.Monochrome, width: 9, height: 2, pitch: 2, bytes: zeros(7) },
+        Shape { mask: Mask.Monochrome, width: 0, height: 2, pitch: 2, bytes: zeros(8) },
+        Shape { mask: Mask.Colour, width: 70000, height: 70000, pitch: 280000, bytes: [] }] {
+        if let ok(_) = bad.layers() {
+            panic("read past the end of a cursor's bytes")
+        }
+    }
+}
+
+@test
+fn a_displays_cursor_is_drawn_or_left_out() ! WinError {
+    for cursor in [true, false] {
+        // The pointer over the white bar at 2, 3, then only moved, then hidden.
+        let acts: List<Act> = [Act.Cursor(0), Act.Point(2, 3, true), Act.Show(1), Act.Point(4, 3, true), Act.Cursor(1), Act.Point(4, 3, true),
+            Act.Point(4, 3, false), Act.Show(2)]
+        var s = script(Manner.Display, acts)
+        s.shapes = shapes()
+        var c = try begin(s, Settings { cursor: cursor })
+        if not cursor {
+            // What only the pointer changed isn't a picture, and none has anything of it.
+            assert(news(mut c) == "Quiet")
+            assert_whole(c, picture(mut c), 1)
+            for _ in 0..3 {
+                assert(news(mut c) == "Quiet")
+            }
+            assert_whole(c, picture(mut c), 2)
+            let counts = c.counts()
+            assert(counts.copied == 2 and counts.drawn == 0 and counts.taken == 6, "{counts}")
+            assert(c.moves()!.up == 0)
+            _ = finish(c)
+            continue
+        }
+        assert(news(mut c) == "Quiet", "the cursor moved before anything was shown")
+        let first = read(c, picture(mut c))
+        let white: [u8; 4] = [255, 255, 255, 255]
+        let black: [u8; 4] = [0, 0, 0, 255]
+        assert(first.bgra(2, 3) == white and first.bgra(3, 3) == black and first.bgra(4, 3) == white)
+        assert(first.bgra(5, 3) == black, "an inverted white pixel is black")
+        assert(first.bgra(6, 3) == white and first.bgra(3, 4) == white)
+        let moved = read(c, picture(mut c))
+        assert(moved.bgra(3, 3) == white and moved.bgra(5, 3) == black and moved.bgra(7, 3) == black)
+        let other = read(c, picture(mut c))
+        assert(other.bgra(4, 3) == [10, 20, 30, 255] and other.bgra(5, 3) == white)
+        assert_whole(c, picture(mut c), 1)
+        assert_whole(c, picture(mut c), 2)
+        assert(c.moves()!.up == 2, "each image goes to the GPU once")
+        let counts = c.counts()
+        assert(counts.kept == 2 and counts.pictures == 5 and counts.taken == 6, "{counts}")
+        _ = finish(c)
+    }
+}
+
+// What fails right after a picture was made is told after it. Only a lost device takes it along.
+@test
+fn a_picture_that_is_done_is_given() ! WinError {
+    {
+        var c = try begin(script(Manner.Window, [Act.Show(1), Act.Keep(winmedia.ACCESS_LOST), Act.Show(2), Act.Show(3), Act.Keep(5), Act.Show(4)]), Settings())
+        assert_whole(c, picture(mut c), 1)
+        assert_whole(c, picture(mut c), 2)
+        assert(news(mut c) == "AccessLost({winmedia.ACCESS_LOST})")
+        assert(news_of_a_try(mut c) == "Regained(1)")
+        assert_whole(c, picture(mut c), 3)
+        assert_whole(c, picture(mut c), 4)
+        assert(news(mut c) == "Ended(Failed(5))")
+        assert(c.counts().pictures == 4)
+        _ = finish(c)
+    }
+    {
+        // The window is on a display that can't be opened yet, as none is listed.
+        var c = try begin(script(Manner.Window, [Act.Show(1), Act.Bar(2, AWAY), Act.Move(2, 0), Act.Show(2)]), Settings())
+        assert_whole(c, picture(mut c), 1)
+        assert_whole(c, picture(mut c), 2)
+        assert(news(mut c) == "AccessLost({AWAY})")
+        assert(news_of_a_try(mut c) == "Quiet")
+        assert(news_of_a_try(mut c) == "Regained(2)")
+        assert(news(mut c) == "Moved(1, 2)")
+        _ = finish(c)
+    }
+    {
+        var c = try begin(script(Manner.Window, [Act.Show(1), Act.Keep(winmedia.DEVICE_REMOVED), Act.Show(2), Act.Show(3)]), Settings())
+        _ = picture(mut c)
+        assert(news(mut c) == "DeviceLost({winmedia.DEVICE_REMOVED})")
+        assert(news_of_a_try(mut c) == "Remade(2)")
+        assert_whole(c, picture(mut c), 3)
+        let counts = c.counts()
+        assert(counts.pictures == 2 and counts.copied == 2 and counts.taken == 3, "{counts}")
+        _ = finish(c)
+    }
+    assert_nothing_open()
+}
+
+// What the target showed while no picture was free is still what the cursor is drawn over next.
+@test
+fn a_cursor_is_drawn_over_what_was_shown_last() ! WinError {
+    {
+        var s = script(Manner.Display, [Act.Cursor(0), Act.Show(1), Act.Show(2), Act.Point(0, 0, false), Act.Fail(winmedia.ACCESS_LOST), Act.Point(1, 1, true),
+            Act.Show(3)])
+        s.shapes = shapes()
+        var c = try begin(s, Settings { cursor: true, pictures: 1 })
+        {
+            let held = picture(mut c)
+            assert(news(mut c) == "Full")
+            assert(held.number == 0)
+        }
+        assert_whole(c, picture(mut c), 2)
+        // After it's opened again, nothing was shown until something is.
+        assert(news(mut c).starts_with("AccessLost"))
+        assert(news_of_a_try(mut c) == "Regained(1)")
+        assert(news(mut c) == "Quiet")
+        assert(picture(mut c).number == 4)
+        _ = finish(c)
+    }
+    assert_nothing_open()
+}
+
+@test
+fn a_windows_cursor_is_the_systems_to_draw() ! WinError {
+    let orange: [u8; 4] = [0, 102, 255, 255]
+    for cursor in [true, false] {
+        let acts: List<Act> = [Act.Point(20, 5, true), Act.Show(1)]
+        var c = try begin(script(Manner.Window, acts), Settings { cursor: cursor })
+        if cursor {
+            assert(read(c, picture(mut c)).bgra(22, 7) == orange)
+            assert(read(c, picture(mut c)).bgra(22, 7) == orange)
+        } else {
+            assert_whole(c, picture(mut c), 1)
+        }
+        assert(c.counts().drawn == 0, "nothing is drawn twice")
+        _ = finish(c)
+    }
+    assert(CURSOR[0] == 1.0)
+    // A system that can't leave it out says so, and the capture doesn't go on with it in.
+    var old = script(Manner.Window, [Act.Show(1)])
+    old.can_hide_cursor = false
+    var c = try begin(old, Settings { cursor: false })
+    assert(news(mut c) == "Ended(Failed({winmedia.NO_INTERFACE}))")
+    _ = finish(c)
+}
+
+@test
+fn another_display_is_followed_or_reported() ! WinError {
+    // A window that's moved goes on, and what its new display has is looked at.
+    var c = try begin(script(Manner.Window, [Act.Show(1), Act.Move(2, 0), Act.Show(2), Act.Show(3)]), Settings())
+    _ = picture(mut c)
+    _ = picture(mut c)
+    assert(news(mut c) == "Moved(1, 2)")
+    assert_whole(c, picture(mut c), 3)
+    assert(c.target().output == 2)
+    _ = finish(c)
+    // A window dragged to a display in HDR gets surfaces that can hold it.
+    let acts: List<Act> = [Act.Show(1), Act.Move(3, 0), Act.Light(200.0), Act.Show(2), Act.Show(3)]
+    c = try begin(script(Manner.Window, acts), Settings { knee: 1.0 })
+    _ = picture(mut c)
+    _ = picture(mut c)
+    assert(news(mut c) == "Moved(1, 3)" and news(mut c) == "Light(true)")
+    assert_shows(read(c, picture(mut c)), 3, W, H, Rect.new(0, 0, 64, 48), 1)
+    _ = finish(c)
+    // A display that's unplugged is the end of its capture, and it's said why.
+    c = try begin(script(Manner.Display, [Act.Show(1), Act.Close]), Settings())
+    _ = picture(mut c)
+    assert(news(mut c) == "AccessLost({winmedia.ACCESS_LOST})")
+    assert(news(mut c) == "Ended(OutputGone)" and news(mut c) == "Ended(OutputGone)")
+    let s = finish(c)
+    assert(s.asked.opens == 1 and s.asked.targets == 2, "{s.asked}")
+}
+
+@test
+fn lost_access_is_regained_or_given_up() ! WinError {
+    {
+        // A secure desktop: three tries are denied, and the fourth isn't.
+        let acts: List<Act> = [Act.Show(1), Act.Bar(3, winmedia.ACCESS_DENIED), Act.Fail(winmedia.ACCESS_LOST), Act.Show(2)]
+        var c = try begin(script(Manner.Display, acts), Settings())
+        let before = picture(mut c)
+        assert(news(mut c) == "AccessLost({winmedia.ACCESS_LOST})")
+        for _ in 0..3 {
+            assert(news_of_a_try(mut c) == "Quiet")
+        }
+        assert(news_of_a_try(mut c) == "Regained(4)")
+        let after = picture(mut c)
+        assert(after.time > before.time and after.device == 1)
+        assert_whole(c, after, 2)
+        let s = finish(c)
+        assert(s.asked.opens == 5 and s.asked.closes == 2, "{s.asked}")
+    }
+    {
+        // One that never comes back is given up after the tries, each after a longer rest.
+        let acts: List<Act> = [Act.Bar(1000, winmedia.UNSUPPORTED), Act.Fail(winmedia.ACCESS_LOST)]
+        var c = try begin(script(Manner.Display, acts), Settings { tries: 9 })
+        assert(news(mut c) == "AccessLost({winmedia.ACCESS_LOST})")
+        var tries = 0
+        loop {
+            match c.next(1000) {
+                Quiet => tries += 1,
+                Ended(end) => {
+                    assert(end == End.GaveUp(winmedia.UNSUPPORTED), "{end}")
+                    break
+                },
+                Picture(_) => panic("a picture"),
+                Full => panic("full"),
+                Changed(change) => panic("{change}"),
+            }
+        }
+        assert(tries == 8)
+        for _ in 0..3 {
+            assert(news(mut c) == "Ended(GaveUp({winmedia.UNSUPPORTED}))")
+        }
+        let s = finish(c)
+        assert(s.asked.opens == 10, "{s.asked}")
+        assert(s.asked.rested == 8 + 16 + 32 + 64 + 128 + 256 + 512 + 512 + 512, "{s.asked}")
+    }
+    assert_nothing_open()
+}
+
+@test
+fn how_long_it_tries_does_not_depend_on_the_waits() ! WinError {
+    // Rests of 8, 16, 32 milliseconds and so on up to 512, before each of the 60 tries.
+    let all: i64 = 28152
+    for lost in [false, true] {
+        for ms in [0u32, 1, 5, 16, 100, 1000] {
+            // A lock screen that stays, or a GPU that doesn't come back.
+            let acts: List<Act> = if lost {
+                [Act.LoseDevice(100000)]
+            } else {
+                [Act.Bar(100000, winmedia.ACCESS_DENIED), Act.Fail(winmedia.ACCESS_LOST)]
+            }
+            var c = try begin(script(Manner.Display, acts), Settings())
+            _ = news(mut c)
+            var said = news_within(mut c, ms)
+            while said == "Quiet" {
+                said = news_within(mut c, ms)
+            }
+            let code = if lost { winmedia.DEVICE_REMOVED } else { winmedia.ACCESS_DENIED }
+            assert(said == "Ended(GaveUp({code}))", "{said}")
+            var s = finish(c)
+            let tries = if lost { s.asked.devices } else { s.asked.opens - 1 }
+            assert(tries == 60, "next({ms}) used {tries} tries")
+            let took = s.now() / 10000
+            assert(took >= all and took < all + 100, "next({ms}) gave up after {took} ms")
+        }
+    }
+    assert_nothing_open()
+}
+
+@test
+fn a_window_too_narrow_for_a_picture_is_quiet() ! WinError {
+    {
+        // Pictures have even sides, so of a window with a side of one pixel there's none.
+        let acts: List<Act> = [Act.Show(1), Act.Resize(1, 48), Act.Show(2), Act.Resize(64, 1), Act.Show(3), Act.Resize(64, 48), Act.Show(4),
+            Act.Resize(1, 1), Act.Show(5), Act.Resize(2, 70), Act.Show(6), Act.Show(7)]
+        var c = try begin(script(Manner.Window, acts), Settings())
+        assert_whole(c, picture(mut c), 1)
+        assert_news(mut c, ["Quiet", "Quiet"])
+        assert_whole(c, picture(mut c), 4)
+        assert_news(mut c, ["Quiet"])
+        _ = picture(mut c)
+        assert_news(mut c, ["Resized(2, 70)"])
+        let line = read(c, picture(mut c))
+        assert(line.bgra(0, 0) == [255, 255, 255, 255] and line.bgra(1, 69) == [255, 255, 255, 255])
+        let s = finish(c)
+        assert(s.asked.opens == 1 and s.asked.resizes == 1, "{s.asked}")
+    }
+    // One that starts that small, or without a size, has pictures once it has one.
+    for (width, height) in [(1u32, 48u32), (64, 1), (0, 0)] {
+        var small = script(Manner.Window, [Act.Show(1), Act.Resize(64, 48), Act.Show(2), Act.Show(3)])
+        small.width = width
+        small.height = height
+        var c = try begin(small, Settings())
+        assert(c.size() == (0, 0))
+        assert_news(mut c, ["Quiet", "Quiet", "Resized(64, 48)"])
+        assert_whole(c, picture(mut c), 3)
+        assert(c.counts().dropped == 0 and c.counts().pictures == 1, "{c.counts()}")
+        _ = finish(c)
+    }
+    {
+        // Small when it's opened again, too.
+        let acts: List<Act> = [Act.Show(1), Act.Resize(1, 48), Act.Fail(winmedia.ACCESS_LOST), Act.Show(2), Act.LoseDevice(0), Act.Show(3),
+            Act.Resize(64, 48), Act.Show(4), Act.Show(5)]
+        var c = try begin(script(Manner.Window, acts), Settings())
+        _ = picture(mut c)
+        assert(news(mut c) == "AccessLost({winmedia.ACCESS_LOST})" and news(mut c) == "Regained(1)")
+        assert_news(mut c, ["Quiet"])
+        assert(news(mut c) == "DeviceLost({winmedia.DEVICE_REMOVED})" and news(mut c) == "Remade(2)")
+        assert_news(mut c, ["Quiet", "Quiet"])
+        assert_whole(c, picture(mut c), 5)
+        _ = finish(c)
+    }
+    // In pictures of a size of their own there's room for one pixel, but not for none.
+    let acts: List<Act> = [Act.Show(1), Act.Resize(1, 48), Act.Show(2), Act.Show(3), Act.Resize(0, 48), Act.Show(4)]
+    var c = try begin(script(Manner.Window, acts), Settings { size: some((64, 48)) })
+    _ = picture(mut c)
+    _ = picture(mut c)
+    let line = read(c, picture(mut c))
+    let row = [line.bgra(30, 24), line.bgra(31, 24), line.bgra(32, 24)]
+    assert(row == [[0, 0, 0, 255], [255, 255, 255, 255], [0, 0, 0, 255]], "{row}")
+    assert_news(mut c, ["Quiet"])
+    _ = finish(c)
+    assert_nothing_open()
+}
+
+@test
+fn bytes_on_an_hdr_display_are_taken_as_they_are() ! WinError {
+    // A program that has the whole display shows SDR, and its own surfaces are handed over.
+    let acts: List<Act> = [Act.Light(200.0), Act.Bytes(true), Act.Show(1), Act.Bytes(false), Act.Show(2)]
+    var c = try begin(script(Manner.Display, acts), Settings { knee: 1.0 })
+    assert(news(mut c) == "AccessLost({winmedia.ACCESS_LOST})" and news(mut c) == "Regained(1)" and news(mut c) == "Light(true)")
+    assert(news(mut c) == "AccessLost({winmedia.ACCESS_LOST})" and news(mut c) == "Regained(1)")
+    assert(c.target().hdr and c.target().white == 200.0)
+    assert_whole(c, picture(mut c), 1)
+    // It didn't take a shader's pass either.
+    assert(c.counts().copied == 1 and c.counts().drawn == 0)
+    assert(news(mut c) == "AccessLost({winmedia.ACCESS_LOST})" and news(mut c) == "Regained(1)")
+    assert_shows(read(c, picture(mut c)), 2, W, H, Rect.new(0, 0, 64, 48), 1)
+    assert(c.counts().drawn == 1)
+    _ = finish(c)
+}
+
+@test
+fn hdr_becomes_sdr() ! WinError {
+    // With no roll-off, light made of an SDR picture gives that picture back.
+    var c = try begin(script(Manner.Display, [Act.Show(1), Act.Light(240.0), Act.Show(2), Act.Light(0.0), Act.Show(3)]), Settings { knee: 1.0 })
+    assert_whole(c, picture(mut c), 1)
+    _ = news(mut c)
+    assert(news(mut c) == "Regained(1)" and news(mut c) == "Light(true)")
+    let p = picture(mut c)
+    assert(p.texture.format() == some(Format.Bgra8))
+    assert_shows(read(c, p), 2, W, H, Rect.new(0, 0, 64, 48), 1)
+    _ = news(mut c)
+    assert(news(mut c) == "Regained(1)" and news(mut c) == "Light(false)")
+    assert_whole(c, picture(mut c), 3)
+    assert(c.counts().drawn == 1 and c.counts().copied == 2)
+    _ = finish(c)
+    // With one, SDR's white is at 1 / (1 - knee) of the way up, and greys below the knee stay.
+    let s = script(Manner.Display, [Act.Light(240.0), Act.Show(0)])
+    c = try begin(s, Settings { knee: 0.5 })
+    for _ in 0..3 {
+        _ = news(mut c)
+    }
+    let rolled = read(c, picture(mut c))
+    // knee + (1 - knee) * 1 / 2 = 0.75, which sRGB codes as 225.
+    let white = 255.0 * (1.055 * pow(0.75, 1.0 / 2.4) - 0.055)
+    assert((f64(rolled.bgra(1, 1)[0]) - white).abs() <= 1.0, "{rolled.bgra(1, 1)}, and not {white}")
+    assert(rolled.bgra(1, 20) == [51, 51, 51, 255], "{rolled.bgra(1, 20)}")
+    _ = finish(c)
+}
+
+@test
+fn a_target_of_another_adapter_is_reported() ! WinError {
+    {
+        let (made, device) = try Scripted.new(script(Manner.Display, [Act.Show(1)]))
+        let here = device.adapter()
+        var source = made
+        source.adapter = ELSEWHERE
+        var c = try Capture<Scripted>.start(source, device, Settings())
+        for _ in 0..3 {
+            assert(news(mut c) == "Ended(OtherAdapter({ELSEWHERE}, {here}))")
+        }
+        let s = finish(c)
+        assert(s.asked.opens == 0 and s.asked.targets == 1, "it was never opened: {s.asked}")
+    }
+    // And a window that's moved to one.
+    var c = try begin(script(Manner.Window, [Act.Show(1), Act.Move(2, ELSEWHERE), Act.Show(2), Act.Show(3)]), Settings())
+    let here = c.target().adapter
+    _ = picture(mut c)
+    _ = picture(mut c)
+    assert(news(mut c) == "Ended(OtherAdapter({ELSEWHERE}, {here}))")
+    let s = finish(c)
+    assert(s.asked.opens == 1, "{s.asked}")
+}
+
+@test
+fn a_lost_device_is_remade() ! WinError {
+    {
+        let acts: List<Act> = [Act.Show(1), Act.LoseDevice(2), Act.Show(2), Act.Show(3)]
+        var c = try begin(script(Manner.Window, acts), Settings())
+        {
+            let before = picture(mut c)
+            assert(before.device == 1)
+            assert_whole(c, before, 1)
+            assert(news(mut c) == "DeviceLost({winmedia.DEVICE_REMOVED})")
+            assert(c.device() == none and c.moves() == none)
+            // While something of the old device is held, the adapter gives no other.
+            assert(news_of_a_try(mut c) == "Quiet")
+        }
+        assert(news_of_a_try(mut c) == "Quiet" and news_of_a_try(mut c) == "Remade(2)")
+        let after = picture(mut c)
+        assert(after.device == 2)
+        assert_whole(c, after, 2)
+        assert_whole(c, picture(mut c), 3)
+        assert(unsafe { open_now() }.devices == 1)
+        let s = finish(c)
+        assert(s.asked.devices == 3, "{s.asked}")
+    }
+    assert_nothing_open()
+    // One that never comes back.
+    var c = try begin(script(Manner.Display, [Act.LoseDevice(1000)]), Settings { tries: 4 })
+    assert(news(mut c) == "DeviceLost({winmedia.DEVICE_REMOVED})")
+    for _ in 0..3 {
+        assert(news_of_a_try(mut c) == "Quiet")
+    }
+    assert(news_of_a_try(mut c) == "Ended(GaveUp({winmedia.DEVICE_REMOVED}))")
+    _ = finish(c)
+}
+
+@test
+fn nothing_of_a_lost_device_is_kept() ! WinError {
+    // With a cursor's image and what NV12 is made from on the device, too, another can be made at the
+    // first try, which it can't while anything of the old one is there.
+    var s = script(Manner.Display, [Act.Cursor(1), Act.Point(4, 3, true), Act.Show(1), Act.LoseDevice(0), Act.Show(2)])
+    s.shapes = shapes()
+    var c = try begin(s, Settings { format: Format.Nv12, tries: 1 })
+    assert(news(mut c) == "Quiet")
+    _ = picture(mut c)
+    assert(news(mut c) == "DeviceLost({winmedia.DEVICE_REMOVED})")
+    assert(news(mut c) == "Remade(2)")
+    assert(picture(mut c).device == 2)
+    _ = finish(c)
+}
+
+@test
+fn what_goes_with_the_device_is_told() ! WinError {
+    // DXGI_ERROR_ACCESS_DENIED and DXGI_ERROR_CANNOT_PROTECT_CONTENT are for good.
+    for (code, end) in [(GONE, String("Closed")), (0x887a002bu32, "Refused({0x887a002bu32})"), (0x887a002au32, "Refused({0x887a002au32})")] {
+        var c = try begin(script(Manner.Window, [Act.Show(1), Act.Bar(1, code), Act.LoseDevice(0), Act.Show(2)]), Settings())
+        _ = picture(mut c)
+        assert(news(mut c) == "DeviceLost({winmedia.DEVICE_REMOVED})")
+        assert(news(mut c) == "Ended({end})")
+        _ = finish(c)
+    }
+    assert_nothing_open()
+}
+
+@test
+fn a_refused_capture_is_not_tried_again() ! WinError {
+    for code in [winmedia.ACCESS_DENIED, 0x887a002b, 0x887a002a] {
+        let (made, device) = try Scripted.new(script(Manner.Display, [Act.Show(1)]))
+        var source = made
+        source.barred = (1, code)
+        var c = try Capture<Scripted>.start(source, device, Settings())
+        for _ in 0..5 {
+            assert(news(mut c) == "Ended(Refused({code}))")
+        }
+        let s = finish(c)
+        // It would have been let in at the second try. It isn't asked a second time, nor another way.
+        assert(s.asked.opens == 1 and s.asked.polls == 0 and s.asked.taken == 0 and s.asked.targets == 1, "{s.asked}")
+    }
+    // A refusal while it runs.
+    var c = try begin(script(Manner.Window, [Act.Show(1), Act.Fail(winmedia.ACCESS_DENIED), Act.Show(2)]), Settings())
+    _ = picture(mut c)
+    for _ in 0..3 {
+        assert(news(mut c) == "Ended(Refused({winmedia.ACCESS_DENIED}))")
+    }
+    let s = finish(c)
+    assert(s.asked.opens == 1 and s.asked.polls == 2, "{s.asked}")
+}
+
+@test
+fn protected_content_is_reported() ! WinError {
+    let acts: List<Act> = [Act.Show(1), Act.Protect(true), Act.Show(2), Act.Show(3), Act.Protect(false), Act.Show(4)]
+    var c = try begin(script(Manner.Display, acts), Settings())
+    assert(not picture(mut c).protected)
+    assert(picture(mut c).protected)
+    assert(news(mut c) == "Protected(true)")
+    assert(picture(mut c).protected)
+    assert(not picture(mut c).protected)
+    assert(news(mut c) == "Protected(false)")
+    let s = finish(c)
+    assert(s.asked.opens == 1, "it's only said, and nothing else is tried: {s.asked}")
+}
+
+@test
+fn nv12_pictures_are_the_same_ones() ! WinError {
+    for manner in [Manner.Window, Manner.Display] {
+        let acts: List<Act> = if manner == Manner.Window { [Act.Show(9)] } else { [Act.Turn(Rotation.Half), Act.Show(9)] }
+        var c = try begin(script(manner, acts), Settings { format: Format.Nv12 })
+        if manner == Manner.Display {
+            for _ in 0..3 {
+                _ = news(mut c)
+            }
+        }
+        let p = picture(mut c)
+        assert(p.texture.format() == some(Format.Nv12))
+        let got = read(c, p)
+        // The same picture, drawn and converted by itself.
+        let d = c.device()!
+        let bgra = try d.texture(W, H, Format.Bgra8)
+        try bgra.draw_pattern(9)
+        let nv12 = try d.texture(W, H, Format.Nv12)
+        try nv12.convert(bgra, Colours.Bt709)
+        assert(got.bytes == (try d.read_back(nv12)).bytes)
+        assert(c.counts().drawn == 1)
+        _ = finish(c)
+    }
+}
+
+@test
+fn a_failure_that_is_not_known_ends_it() ! WinError {
+    var c = try begin(script(Manner.Display, [Act.Show(1), Act.Fail(0x80004005), Act.Show(2)]), Settings())
+    _ = picture(mut c)
+    assert(news(mut c) == "Ended(Failed({0x80004005u32}))" and news(mut c) == "Ended(Failed({0x80004005u32}))")
+    _ = finish(c)
+    for bad in [Settings { pictures: 0 }, Settings { pictures: 65 }, Settings { format: Format.Rgba16f }, Settings { knee: 1.5 }] {
+        if let ok(_) = begin(script(Manner.Window, []), bad) {
+            panic("took {bad}")
+        }
+    }
+}
+
+@test
+fn a_frame_that_fails_goes_back_too() ! WinError {
+    {
+        // Access is lost, then the device, each with a frame in hand, and then something unknown.
+        let acts: List<Act> = [Act.Show(1), Act.Spoil(winmedia.ACCESS_LOST), Act.Show(2), Act.Show(3), Act.Spoil(winmedia.DEVICE_RESET),
+            Act.Show(4), Act.Show(5), Act.Spoil(0x8007000e), Act.Show(6), Act.Show(7)]
+        var c = try begin(script(Manner.Display, acts), Settings { pictures: 1 })
+        assert_whole(c, picture(mut c), 1)
+        assert(news(mut c) == "AccessLost({winmedia.ACCESS_LOST})" and news(mut c) == "Regained(1)")
+        // The only picture is free again, though nothing was drawn on it.
+        assert_whole(c, picture(mut c), 3)
+        assert(news(mut c) == "DeviceLost({winmedia.DEVICE_RESET})" and news(mut c) == "Remade(2)")
+        assert_whole(c, picture(mut c), 5)
+        assert(news(mut c) == "Ended(Failed({0x8007000eu32}))")
+        let counts = c.counts()
+        assert(counts.taken == 6 and counts.given_back == 6 and counts.pictures == 3, "{counts}")
+        _ = finish(c)
+    }
+    assert_nothing_open()
+}
+
+@test
+fn a_cursor_that_can_not_be_read_is_left_out() ! WinError {
+    var s = script(Manner.Display, [Act.Cursor(0), Act.Point(4, 3, true), Act.Show(1), Act.Cursor(1), Act.Point(4, 3, true)])
+    s.shapes = [Shape { mask: Mask.Colour, width: 2, height: 2, pitch: 8, bytes: zeros(15) }, shapes()[1].copy()]
+    var c = try begin(s, Settings())
+    assert(news(mut c) == "Quiet")
+    assert_whole(c, picture(mut c), 1)
+    assert(read(c, picture(mut c)).bgra(4, 3) == [10, 20, 30, 255])
+    _ = finish(c)
+}
+
+// Numbers that look like chance and are the same every time.
+struct Dice {
+    state: u64
+}
+
+impl Dice {
+    fn roll(mut self, sides: u32) -> u32 {
+        self.state = self.state * 6364136223846793005 + 1442695040888963407
+        return u32.wrap(self.state >> 33) % sides
+    }
+}
+
+@test
+fn any_script_leaves_nothing_behind() ! WinError {
+    for seed in 1u64..=24 {
+        {
+            var dice = Dice { state: seed }
+            let manner = if dice.roll(2) == 0 { Manner.Window } else { Manner.Display }
+            var acts: List<Act> = []
+            // The size each frame is shown at, for what a whole picture has to be.
+            for n in 0u32..40 {
+                match dice.roll(24) {
+                    0 => acts.push(Act.Quiet),
+                    1 => acts.push(Act.Miss(dice.roll(5))),
+                    2 => acts.push(Act.Point(i32.wrap(dice.roll(90)) - 10, i32.wrap(dice.roll(60)) - 10, dice.roll(3) != 0)),
+                    3 => acts.push(Act.Cursor(usize(dice.roll(3)))),
+                    4 => acts.push(Act.Resize(32 + dice.roll(60), 32 + dice.roll(60))),
+                    5 => acts.push(Act.Turn([Rotation.None, Rotation.Quarter, Rotation.Half, Rotation.ThreeQuarters][usize(dice.roll(4))])),
+                    6 => acts.push(Act.Light(if dice.roll(2) == 0 { 0.0 } else { 200.0 })),
+                    7 => acts.push(Act.Move(u64(dice.roll(3)) + 1, 0)),
+                    8 => {
+                        acts.push(Act.Bar(dice.roll(4), winmedia.ACCESS_DENIED))
+                        acts.push(Act.Fail(winmedia.ACCESS_LOST))
+                    },
+                    9 => acts.push(Act.LoseDevice(dice.roll(3))),
+                    10 => acts.push(Act.Protect(dice.roll(2) == 0)),
+                    11 => acts.push(Act.Spoil(if dice.roll(2) == 0 { winmedia.ACCESS_LOST } else { winmedia.DEVICE_HUNG })),
+                    12 => if dice.roll(8) == 0 {
+                        acts.push(Act.Close)
+                    },
+                    _ => acts.push(Act.Show(n)),
+                }
+            }
+            var s = script(manner, acts)
+            s.shapes = shapes()
+            // A window is never turned: the system gives it upright.
+            if manner == Manner.Window {
+                s.acts.retain(|a| not is_turn(a))
+            }
+            let settings = Settings {
+                pictures: 1 + dice.roll(4),
+                cursor: dice.roll(2) == 0,
+                size: if dice.roll(3) == 0 { some((50, 70)) } else { none },
+                format: if dice.roll(3) == 0 { Format.Nv12 } else { Format.Bgra8 },
+                // More than any act takes, and fewer than the quiet steps that end this.
+                tries: 6,
+            }
+            let most = usize(settings.pictures)
+            var c = try begin(s, settings)
+            var held: List<Picture> = []
+            var last: i64 = -1
+            var shown: u64 = 0
+            var steps = 0
+            var quiet = 0
+            loop {
+                steps += 1
+                assert(steps < 400, "script {seed} never ends")
+                // Long enough for the rest before any try, so each is one step.
+                match c.next(1000) {
+                    Picture(p) => {
+                        assert(p.time > last, "script {seed} went back in time")
+                        last = p.time
+                        assert((p.texture.width(), p.texture.height()) == c.size() or p.device > 0)
+                        shown += 1
+                        held.push(p)
+                    },
+                    Quiet => {
+                        // The script's end is quiet for good. Nothing in it is, for ten steps.
+                        quiet += 1
+                        if quiet == 10 {
+                            break
+                        }
+                        continue
+                    },
+                    Full => assert(held.len() >= most, "script {seed} was full with {held.len()} of {most} held"),
+                    Changed(change) => if let Change.DeviceLost(_) = change {
+                        held.clear()
+                    },
+                    Ended(end) => {
+                        assert(end == End.Closed or end == End.OutputGone, "script {seed} ended with {end}")
+                        break
+                    },
+                }
+                quiet = 0
+                if held.len() > 0 and dice.roll(3) != 0 {
+                    _ = held.swap_remove(usize(dice.roll(u32.wrap(held.len()))))
+                }
+            }
+            let counts = c.counts()
+            assert(counts.pictures == shown and counts.copied + counts.drawn == shown, "{counts}")
+            _ = finish(c)
+        }
+        assert_nothing_open()
+    }
+}
+
+fn is_turn(a: Act) -> bool {
+    return match a {
+        Turn(_) => true,
+        _ => false,
+    }
+}

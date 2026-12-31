@@ -1,0 +1,89 @@
+// `check_globals` has a debug build check the order `Global`s are taken in too: from `take` to `put`
+// one is a lock. Without it, and in a release build, a program that takes them in either order runs
+// as it always has.
+
+import std.build_info.{build_info}
+import std.memory.{Global}
+import std.panic.{isolate_unsafe}
+import std.sync.{check_globals}
+import std.thread.{Task}
+
+struct World {
+    n: i32
+}
+
+struct Players {
+    n: i32
+}
+
+fn world_first() {
+    unsafe {
+        let w = Global<World>.take()!
+        let p = Global<Players>.take()!
+        Global<Players>.put(p)
+        Global<World>.put(w)
+    }
+}
+
+fn players_first() {
+    unsafe {
+        let p = Global<Players>.take()!
+        let w = Global<World>.take()!
+        Global<World>.put(w)
+        Global<Players>.put(p)
+    }
+}
+
+// Puts back what another thread took.
+struct Puts {
+    p: Players
+}
+
+impl Task for Puts {
+    fn run(own self) {
+        unsafe { Global<Players>.put(self.p) }
+    }
+}
+
+// A thread that has one and asks for it again gets none at once, as something it calls may, so nothing
+// waits, whatever else it has.
+fn asks_again() -> bool {
+    unsafe {
+        let w = Global<World>.take()!
+        let p = Global<Players>.take()!
+        let again = Global<World>.take()
+        Global<Players>.put(p)
+        Global<World>.put(w)
+        return again == none
+    }
+}
+
+// What another thread put back this one hasn't got any more, so the world comes first here too.
+fn another_puts_it_back() {
+    unsafe {
+        let p = Global<Players>.take()!
+        Thread.spawn(Puts { p: p }).join()
+    }
+    world_first()
+}
+
+fn main() {
+    unsafe {
+        Global<World>.put(World { n: 1 })
+        Global<Players>.put(Players { n: 2 })
+    }
+    world_first()
+    players_first()
+    println("not checked")    // out: not checked
+
+    check_globals()
+    world_first()
+    println("{asks_again()}")    // out: true
+    another_puts_it_back()
+    let release = build_info().release
+    let said = match unsafe { isolate_unsafe(|| players_first()) } {
+        ok => release,
+        err(p) => not release and p.message.contains("`Global<World>` is taken here with `Global<Players>` held") and p.message.contains(":22:17 with") and p.location.contains(":31:17"),
+    }
+    println("{said}")    // out: true
+}

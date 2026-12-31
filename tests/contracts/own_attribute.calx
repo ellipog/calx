@@ -1,0 +1,25 @@
+// A library can have an attribute of its own called `realtime`, which is then the one the module means,
+// and an attribute that isn't the compiler's says nothing of what a function does.
+// file: main.calx
+import marks.{realtime}
+
+@realtime
+fn grows(xs: mut List<i32>) {
+    xs.push(1)
+}
+
+fn main() {
+    var xs: List<i32> = []
+    grows(mut xs)
+    println("{xs} {grows_mark()}")    // out: [1] marked grows
+}
+
+// file: marks.calx
+import std.meta.{FnDecl, Generated}
+
+@attribute
+pub fn realtime(decl: FnDecl) -> Generated {
+    var g = Generated.new()
+    g.add("fn {decl.name}_mark() -> str \{\n    return \"marked {decl.name}\"\n\}\n")
+    return g
+}

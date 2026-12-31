@@ -1,4 +1,5 @@
 #include "moves.h"
+#include "incr.h"
 #include "jobs.h"
 
 #include <algorithm>
@@ -45,9 +46,190 @@ Local* place_root(const Expr* e) {
     }
 }
 
+// A list or a `String` that a loop would keep from one pass to the next (`Local::kept_in`), and the
+// function or closure the loop is in.
+struct Kept {
+    Item* fn;
+    Local* local;
+};
+
+// Whether anything can tell that a list or a `String` that starts empty has memory: by asking how
+// much room it has, or for a pointer to it, which is null when it has none. That's the code that
+// names it, or a function it's given to, however far down. One given to code that isn't known counts
+// as asked.
+//
+// Each function's body is gone over once, for everything that's named in it, so many loops in one
+// function don't go over it many times.
+class Rooms {
+public:
+    Rooms(const Names& names, const Sources& sources) : names_(names), sources_(sources) {}
+
+    bool asked(const Item* fn, const Local* l) {
+        const Item* in = fn;
+        while (in->closure_in) in = in->closure_in;
+        home_ = !in->origin && sources_.file(in->module->file).text.size() <= kLargeModuleBytes ? in->module : nullptr;
+        std::unordered_map<const Local*, bool>& known = known_[home_];
+        std::vector<Given> todo{{fn, l}};
+        std::unordered_set<const Local*> seen{l};
+        for (std::size_t i = 0; i < todo.size(); i++) {
+            auto [f, name] = todo[i];
+            if (auto it = known.find(name); it != known.end()) {
+                if (it->second) return known[l] = true;
+                continue;
+            }
+            const Body& body = uses(f);
+            auto at = body.find(name);
+            if (at == body.end()) continue;
+            const Uses& u = at->second;
+            // The standard library's functions use a pointer along with the length.
+            bool yes = u.room || u.unknown || (u.pointer && !(f->module && is_std(f->module)));
+            for (const Given& g : u.given) {
+                if (g.fn && tells_nothing(g.fn)) continue;
+                if (g.fn && !can_tell(g.fn)) yes = true;
+                else if (seen.insert(g.local).second) todo.push_back({g.fn ? g.fn : f, g.local});
+            }
+            if (yes) return known[name] = known[l] = true;
+        }
+        for (const Local* s : seen) known.emplace(s, false);
+        return false;
+    }
+
+private:
+    // Another name for the list: a parameter of `fn`, or, where that's null, a name a pattern binds
+    // in the same function.
+    struct Given {
+        const Item* fn;
+        const Local* local;
+    };
+
+    // What a function does with something it names.
+    struct Uses {
+        bool room = false;     // asks how much room it has
+        bool pointer = false;  // asks for a pointer to what it holds
+        bool unknown = false;  // gives it to code that isn't known
+        std::vector<Given> given;
+    };
+    using Body = std::unordered_map<const Local*, Uses>;
+
+    const Body& uses(const Item* f) {
+        auto [it, first] = bodies_.try_emplace(f);
+        if (first) {
+            body_ = &it->second;
+            walk(f->body);
+        }
+        return it->second;
+    }
+
+    // The list or text that `e` names, or null.
+    static const Local* named_by(const Expr* e) {
+        if (!e || !is_local_name(e) || !e->local || !e->local->type) return nullptr;
+        TypeKind k = e->local->type->kind;
+        return k == TypeKind::list || k == TypeKind::string || k == TypeKind::str ? e->local : nullptr;
+    }
+
+    // What `f` does with what it's given counts as known only where a change to its body also makes
+    // the C of the function with the loop again, as an incremental build has it: a generic function's
+    // body is a part of what its module shows, and `home_` is made again whole. It's null for an
+    // instance, whose C isn't its own module's, and in a module so large that only the functions that
+    // changed are made again. It never asks whether the module is one that didn't change
+    // (`Module::is_stub`), as the C would then depend on what was built before.
+    bool can_tell(const Item* f) const {
+        if (!f || !f->body || f->body_skipped || f->isolate || f->is_extern || !f->module) return false;
+        return f->origin || f->module == home_;
+    }
+
+    // A function of the standard library that isn't generic. A build after a change doesn't check
+    // those again, so what they do can't be looked up. They use a list's room and its pointer to
+    // fill it and to read it, and none gives a different result for it. One that does, as
+    // `Consumer.try_pop_all` of `std.ring`, has to be generic.
+    bool tells_nothing(const Item* f) const { return !f->origin && f->module && is_std(f->module) && f->module != home_; }
+
+    bool is_std(const Module* m) const {
+        return m->builtin || (!m->name.parts.empty() && names_.text(m->name.parts[0]) == "std");
+    }
+
+    void walk(Block* b) {
+        if (b) each_child(b, [&](Expr* x) { walk(x); }, [&](Block* c) { walk(c); });
+    }
+
+    void walk(Expr* e) {
+        if (const Local* l = named_by(e); l && e->parts->to_dyn) (*body_)[l].unknown = true;
+        if (e->kind == ExprKind::call) call(e);
+        // A closure names what's around it as the code there does.
+        if (e->kind == ExprKind::closure && e->item && e->item->body) walk(e->item->body);
+        // A name for all of what's matched is another name for it.
+        if (e->kind == ExprKind::match) {
+            if (const Local* l = named_by(e->parts->scrutinee)) {
+                for (const MatchArm& a : e->parts->arms) named(a.pattern, (*body_)[l]);
+            }
+        }
+        each_child(e, [&](Expr* x) { walk(x); }, [&](Block* b) { walk(b); });
+    }
+
+    static void named(const Pattern* p, Uses& u) {
+        if (p->kind == PatternKind::or_) {
+            for (const Pattern* x : p->elems) named(x, u);
+        }
+        if (p->kind == PatternKind::binding && p->local) u.given.push_back({nullptr, p->local});
+    }
+
+    void call(const Expr* e) {
+        const Local* self = e->callee && e->callee->kind == ExprKind::field ? named_by(e->callee->lhs) : nullptr;
+        switch (e->call) {
+            case CallKind::builtin_method:
+                if (!self) return;
+                if (e->bmethod == BMethod::capacity) (*body_)[self].room = true;
+                if (e->bmethod == BMethod::as_ptr || e->bmethod == BMethod::as_mut_ptr) (*body_)[self].pointer = true;
+                return;
+            case CallKind::builtin:
+                if (e->builtin != Builtin::addr_of) return;
+                for (const Arg& a : e->args) {
+                    if (const Local* l = named_by(a.value)) (*body_)[l].room = true;
+                }
+                return;
+            case CallKind::fn:
+            case CallKind::method: {
+                for (std::size_t i = 0; i < e->ordered_args.size(); i++) {
+                    const Local* l = named_by(e->ordered_args[i]);
+                    if (!l) continue;
+                    Uses& u = (*body_)[l];
+                    if (!e->item || i >= e->item->params.size() || !e->item->params[i].local) u.unknown = true;
+                    else u.given.push_back({e->item, e->item->params[i].local});
+                }
+                auto placed = [&](const Local* l) {
+                    return std::any_of(e->ordered_args.begin(), e->ordered_args.end(), [&](const Expr* x) { return named_by(x) == l; });
+                };
+                if (self && !placed(self)) (*body_)[self].unknown = true;
+                for (const Arg& a : e->args) {
+                    if (const Local* l = named_by(a.value); l && !placed(l)) (*body_)[l].unknown = true;
+                }
+                return;
+            }
+            // Which function runs isn't known.
+            case CallKind::value:
+            case CallKind::dyn:
+                if (self) (*body_)[self].unknown = true;
+                for (const Arg& a : e->args) {
+                    if (const Local* l = named_by(a.value)) (*body_)[l].unknown = true;
+                }
+                return;
+            default: return;
+        }
+    }
+
+    const Names& names_;
+    const Sources& sources_;
+    const Module* home_ = nullptr;
+    std::unordered_map<const Module*, std::unordered_map<const Local*, bool>> known_;  // by `home_`
+    std::unordered_map<const Item*, Body> bodies_;
+    Body* body_ = nullptr;  // of the function being gone over
+};
+
 class Pass {
 public:
-    Pass(MoveContext ctx, bool report) : ctx_(ctx), report_(report) {}
+    // `kept` is given each list and `String` that a loop keeps, unless something asks for its room
+    // (`Rooms`). Without it, none are kept.
+    Pass(MoveContext ctx, bool report, std::vector<Kept>* kept) : ctx_(ctx), report_(report), kept_(kept) {}
 
     void run(Item* f) {
         closure_ = f->is_closure;
@@ -116,6 +298,14 @@ private:
         // `over` is an argument, or the receiver, of the call being worked out, which gets a view of
         // it, until the call is done (CLX-572).
         bool arg = false;
+        // Nothing the checker's rules for a loop and a string know of, so a change of it is refused
+        // here: a loop's separator or an end of its range, what a `match` looks at, and a place
+        // reached through a `!`.
+        bool looked = false;
+        // A loop's separator or an end of its range, not what it goes over.
+        bool aside = false;
+        // A `match`'s guard is being worked out, and the arms after it look at `over` too.
+        bool guard = false;
     };
 
     std::string_view text(Name n) const { return ctx_.names.text(n); }
@@ -329,10 +519,8 @@ private:
             } else if (b->by) {
                 error(e->span, "can't move " + name_of(l) + " while " + name_of(b->by) + " is a view into it");
                 note(b->at, name_of(b->by) + " is a view into " + name_of(l) + " here");
-            } else if (b->shown) {
-                error(e->span, "can't move " + name_of(l) + shown_after(b));
             } else {
-                error(e->span, "can't move " + name_of(l) + " while a `for` loop goes over " + looped(b));
+                error(e->span, "can't move " + name_of(l) + still_read(b, b->path.empty() ? "it" : q(place_text(b->over))));
             }
             return;
         }
@@ -356,8 +544,7 @@ private:
                            : b->arg          ? argument_after(b)
                            : b->by && b->arena ? " while " + name_of(b->by) + " holds memory from it"
                            : b->by           ? " while " + name_of(b->by) + " is a view into it"
-                           : b->shown ? shown_after(b)
-                                      : " while a `for` loop goes over " + looped(b)));
+                           : still_read(b, b->path.empty() ? "it" : q(place_text(b->over)))));
             return;
         }
         set(l, moved);
@@ -445,34 +632,80 @@ private:
         return nullptr;
     }
 
-    // What a `for` loop goes over, for a message about its whole root: `it`, or the field.
-    std::string looped(const Borrow* b) const { return b->path.empty() ? "it" : q(place_text(b->over)); }
-    // Why a string's part keeps what's moved, for the end of a message.
-    std::string shown_after(const Borrow* b) const {
-        return " after " + q("{" + place_text(b->over) + "}") +
-               " in the same string, which shows it as it is once every part is worked out; work this part out first, into a variable";
+    // Why a loop, a string or a `match` keeps `it` as it is, for the end of a message.
+    std::string still_read(const Borrow* b, const std::string& it) const {
+        if (b->shown) {
+            return " after " + q("{" + place_text(b->over) + "}") +
+                   " in the same string, which shows it as it is once every part is worked out; work this part out first, into a variable";
+        }
+        if (b->guard) return " in a guard: the `match` still looks at " + it + " for the arms after it";
+        return std::string(" while a `for` loop ") + (b->aside ? "looks at " : "goes over ") + it;
     }
 
     // The fields from a place's root to its first index or `!`, as the checker's loop rule counts them.
     static std::vector<std::uint32_t> field_path(const Expr* e) {
         std::vector<std::uint32_t> path;
         for (; e->kind == ExprKind::field || e->kind == ExprKind::index || e->kind == ExprKind::unwrap; e = e->lhs) {
-            if (e->kind != ExprKind::field) path.clear();
-            else path.push_back(e->field_index);
+            if (e->kind == ExprKind::field) path.push_back(e->field_index);
+            else path.clear();
         }
         std::reverse(path.begin(), path.end());
         return path;
     }
 
-    // A change to the place rooted at `l`. A `for` loop's own rule is the checker's, and so is
-    // `match mut`'s.
-    void check_change(Local* l, Span at) {
+    // Whether a place is reached through a `!`, as `o.x!.names` is.
+    static bool through_unwrap(const Expr* e) {
+        for (; !is_local_name(e); e = e->lhs) {
+            if (e->kind == ExprKind::unwrap) return true;
+        }
+        return false;
+    }
+
+    // A change to the place `e`, at `path` in `l`. A rule for what a `for` loop goes over is the
+    // checker's, and so is `match mut`'s.
+    void check_change(Local* l, const Expr* e, const std::vector<std::uint32_t>& path) {
         for (const Borrow& b : borrows_) {
-            if (b.root != l || !b.by || b.arena || b.part) continue;
-            error(at, name_of(l) + " can't be changed while " + name_of(b.by) + " is a view into it");
-            note(b.at, name_of(b.by) + " is a view into " + name_of(l) + " here");
+            if (b.root != l) continue;
+            if (b.looked) {
+                if (!overlap(b.path, path)) continue;
+                std::string what = place_text(e), over = place_text(b.over);
+                error(e->span, q(what) + " can't be changed" + still_read(&b, over == what ? "it" : q(over)));
+                return;
+            }
+            if (!b.by || b.arena || b.part) continue;
+            viewed(b, l, e->span);
             return;
         }
+    }
+
+    void viewed(const Borrow& b, const Local* l, Span at) {
+        error(at, name_of(l) + " can't be changed while " + name_of(b.by) + " is a view into it");
+        note(b.at, name_of(b.by) + " is a view into " + name_of(l) + " here");
+    }
+
+    // A closure that changes `l`, given to what's being worked out, which may call it at once. It
+    // may read the field a loop looks at while it changes a different field.
+    void closure_changes(Expr* closure, Local* l) {
+        std::vector<std::vector<std::uint32_t>> paths;
+        for (const Borrow& b : borrows_) {
+            if (b.root != l || b.arena || b.part || b.closure || (!b.by && !b.looked)) continue;
+            if (paths.empty()) {
+                for (const Expr* place : closure->item->capture_writes) {
+                    if (place_root(place) == l) paths.push_back(field_path(place));
+                }
+            }
+            bool reaches = paths.empty();
+            for (const auto& p : paths) reaches = reaches || overlap(b.by && b.over ? field_path(b.over) : b.path, p);
+            if (!reaches) continue;
+            if (b.by) {
+                viewed(b, l, closure->span);
+            } else {
+                std::string over = q(place_text(b.over));
+                error(closure->span, name_of(l) + " can't be changed" + still_read(&b, over == name_of(l) ? "it" : over));
+            }
+            break;
+        }
+        changed(l);
     }
 
     // How a place is written, for messages: `p.name`, `xs[...]`.
@@ -491,6 +724,7 @@ private:
     // --- functions and blocks --------------------------------------------------------------------
 
     void body(Item* f) {
+        self_ = f;
         st_ = State{};
         scopes_.clear();
         loops_.clear();
@@ -573,6 +807,7 @@ private:
             case StmtKind::expr: expr(s->value, Use::view); break;
             case StmtKind::return_:
             case StmtKind::fail:
+                if (scan_ && calls_itself(s->value)) turns_.insert(loop_scan_.begin(), loop_scan_.end());
                 if (s->value) leave_with(s->value, 0);
                 s->drops = drops_from(0);
                 st_ = dead_state();
@@ -625,9 +860,17 @@ private:
                 declare(s->local);
                 if (scan_) {
                     given(s->local, s->value);
+                    if (s->is_var && !loop_scan_.empty() && starts_empty(s->value)) {
+                        starts_[loop_scan_.back()].push_back(s->local);
+                    }
                 } else {
                     keep_parts(s->value, p, s->local);
                     split_first(s->value, s->local);
+                    if (list_literal(s->value)) {
+                        // Nothing moves or changes it, so its elements needn't outlive its scope.
+                        s->value->stays = !s->local->is_var && !touched(s->local);
+                        s->local->stack_parts = s->value->stays ? s->value : nullptr;
+                    }
                     var_views(s->local);
                 }
                 // An arena list holds its arena until its scope ends (D114).
@@ -750,6 +993,13 @@ private:
         bool literal = text->kind == ExprKind::string_lit && text->parts->interpolations.empty();
         *lasting = (constant || literal) && text->type && text->type->kind == TypeKind::str;
         return nullptr;
+    }
+
+    // The place `e` reads, where it is, once what comes after it is worked out: itself, or the text
+    // a part is of. Null for a new value, and for what lasts as long as the program.
+    static const Expr* read_later(Expr* e) {
+        while (Expr* b = part_base(e)) e = b;
+        return place_root(e) ? e : nullptr;
     }
 
     // The names a pattern binds, or false when one can change, as a `mut` or a `var` can.
@@ -976,7 +1226,7 @@ private:
                 part_of_[l] = whole;
                 if (place && place->kind == ExprKind::index && place->map_find) found_[l] = place_text(place->lhs);
                 if (root && !scan_) {
-                    Borrow b{root, l, p->span, nullptr, {}, false};
+                    Borrow b{root, l, p->span, place, {}, false};
                     if (why == ViewOf::mut_part && place) {
                         b.path = field_path(place);
                         b.part = true;
@@ -1033,7 +1283,7 @@ private:
                 return;
             }
             changed(l);
-            check_change(l, t->span);
+            check_change(l, t, {});
             if (!copyable(l->type)) {
                 // A `mut` parameter always holds the caller's value.
                 std::uint8_t x = owns_local(l) ? get(l) : live;
@@ -1062,7 +1312,7 @@ private:
         }
         if (!inside && w.fields_only) clear_parts(l, w.path);
         use(t, l, w.path);
-        check_change(l, t->span);
+        check_change(l, t, w.path);
         s->drop_old = !copyable(t->type);
     }
 
@@ -1091,12 +1341,72 @@ private:
         return breaks;
     }
 
+    // --- a list or a `String` made on each pass of a loop -----------------------------------------
+    //
+    // `var line = String()` in a loop's body, filled and dropped on each pass, would allocate and
+    // free on each. Its memory waits in a hidden local of the loop's instead, for the next pass to
+    // start with: a pass still starts with it empty, and leaving the loop, any way, frees it. One
+    // that moves away takes its memory along, so there'd be nothing to keep.
+
+    // A new, empty list or `String`: `List<T>()`, `String()` or `[]`.
+    static bool starts_empty(const Expr* e) {
+        const Type* t = e->type;
+        if (!t || (t->kind != TypeKind::string && t->kind != TypeKind::list)) return false;
+        if (t->boxed || t->shared || t->arena_list) return false;
+        return (e->kind == ExprKind::call && e->call == CallKind::construct && e->args.empty()) ||
+               (e->kind == ExprKind::array_lit && e->parts->elems.empty() && !e->parts->repeat);
+    }
+
+    // Whether the program can't tell that `l` starts with memory, as it can by asking how much room
+    // it has (`Rooms`). A closure's own pass sees what it does with it.
+    bool can_keep(const Local* l) const { return !moved_any_.count(l) && !l->captured && !l->shows_room; }
+
+    // Whether `e`, what a `return` gives back, is a call of the function it's in. A release build
+    // makes that a jump where nothing is left to free after it, so a loop with one keeps nothing.
+    bool calls_itself(const Expr* e) const {
+        if (e && e->kind == ExprKind::try_) e = e->lhs;
+        return e && e->kind == ExprKind::call && e->item && e->item == self_;
+    }
+
+    // At the start of the real walk of the loop `at`: declares what holds its lists' memory, in the
+    // scope around it.
+    Slice<Local*> keep_from_passes(const void* at) {
+        std::vector<Local*> out;
+        if (auto it = starts_.find(at); kept_ && it != starts_.end() && !turns_.count(at)) {
+            for (Local* l : it->second) {
+                if (!can_keep(l)) continue;
+                if (!l->kept_in) {
+                    l->kept_in = ctx_.arena.make<Local>();
+                    l->kept_in->type = l->type;
+                    l->kept_in->span = l->span;
+                    l->kept_in->owns = true;
+                }
+                declare(l->kept_in);
+                out.push_back(l->kept_in);
+                kept_->push_back({self_, l});
+            }
+        }
+        return ctx_.arena.copy(out);
+    }
+
+    // The scan of a loop's body.
+    template <class F>
+    void scan_loop(const void* at, F body) {
+        loop_scan_.push_back(at);
+        body();
+        loop_scan_.pop_back();
+    }
+
     void while_loop(Stmt* s) {
         if (scan_) {
-            condition(s->cond);
-            block(s->body, Use::view);
+            scan_loop(s, [&] {
+                condition(s->cond);
+                block(s->body, Use::view);
+            });
             return;
         }
+        scopes_.emplace_back();
+        s->keeps = keep_from_passes(s);
         State exit;
         State breaks = walk_loop(s->loop_id, scopes_.size(), [&] {
             condition(s->cond);
@@ -1105,6 +1415,7 @@ private:
             return st_;
         }, nullptr);
         st_ = join(exit, breaks);
+        end_scope();
     }
 
     // `for x in it` over an `Iterator` (CLX-101): each pass's `next` changes `it`, or the variable
@@ -1135,8 +1446,9 @@ private:
             return st_;
         };
         if (scan_) {
-            iteration();
+            scan_loop(s, iteration);
         } else {
+            s->keeps = keep_from_passes(s);
             State head;
             State breaks = walk_loop(s->loop_id, scopes_.size(), iteration, &head);
             st_ = join(head, breaks);
@@ -1171,6 +1483,11 @@ private:
                 if (!s->hidden) s->hidden = make_hidden(it);
                 hidden = s->hidden;
                 if (!scan_) declare(hidden);
+                if (list_literal(it) && !s->is_parallel) {
+                    // The loop only looks at its elements.
+                    it->stays = true;
+                    hidden->stack_parts = it;
+                }
             }
         }
         // The separator of `s.split(sep)` is worked out after `s`, before the loop.
@@ -1184,10 +1501,28 @@ private:
             if (s->range_of->lhs) expr(s->range_of->lhs, Use::view);
             if (s->range_of->rhs) expr(s->range_of->rhs, Use::view);
         }
+        // The separator and the ends are read on every pass, where they are.
+        auto look = [&](Expr* x) {
+            const Expr* at = x ? read_later(x) : nullptr;
+            if (!at || copyable(at->type)) return;
+            borrows_.push_back({place_root(at), nullptr, x->span, at, field_path(at)});
+            borrows_.back().looked = borrows_.back().aside = true;
+        };
+        auto over = [&](Local* l, const Expr* x) {
+            if (!l) return;
+            borrows_.push_back({l, nullptr, x->span, x, field_path(x)});
+            borrows_.back().looked = through_unwrap(x);
+        };
         auto iteration = [&] {
             scopes_.emplace_back();
-            if (root) borrows_.push_back({root, nullptr, it->span, it, field_path(it), false});
-            if (zip_root) borrows_.push_back({zip_root, nullptr, s->zip_with->span, s->zip_with, field_path(s->zip_with), false});
+            std::size_t held = borrows_.size();
+            over(root, it);
+            over(zip_root, s->zip_with);
+            look(s->text_sep);
+            if (s->range_of) {
+                look(s->range_of->lhs);
+                look(s->range_of->rhs);
+            }
             if (s->local) {
                 // `for x in mut xs`: a view, even of a number, since a change goes to the element.
                 s->local->owns = !s->iter_mut && copyable(s->local->type);
@@ -1198,14 +1533,15 @@ private:
             }
             block(s->body, Use::view);
             unborrow_scope();
-            if (zip_root) borrows_.pop_back();
-            if (root) borrows_.pop_back();
+            borrows_.resize(held);
             end_scope();
             return st_;
         };
         if (scan_) {
-            iteration();
+            scan_loop(s, iteration);
         } else {
+            // The passes of a `parallel for` run at once, so they share nothing.
+            if (!s->is_parallel) s->keeps = keep_from_passes(s);
             State head;
             State breaks = walk_loop(s->loop_id, scopes_.size(), iteration, &head);
             st_ = join(head, breaks);
@@ -1220,13 +1556,16 @@ private:
 
     void loop_expr(Expr* e) {
         if (scan_) {
-            block(e->block, Use::view);
+            scan_loop(e, [&] { block(e->block, Use::view); });
             return;
         }
+        scopes_.emplace_back();
+        e->block->keeps = keep_from_passes(e);
         st_ = walk_loop(e->parts->loop_id, scopes_.size(), [&] {
             block(e->block, Use::view);
             return st_;
         }, nullptr);
+        end_scope();
     }
 
     // --- expressions ---------------------------------------------------------------------------------
@@ -1241,9 +1580,17 @@ private:
         return u;
     }
 
+    // Whether `e` is a list literal that isn't a `Box`, a `Shared` or an arena's list.
+    static bool list_literal(const Expr* e) {
+        const Type* t = e->type;
+        return e->kind == ExprKind::array_lit && !e->parts->repeat && !e->parts->elems.empty() && t && t->kind == TypeKind::list &&
+               !t->boxed && !t->shared && !t->arena_list;
+    }
+
     void rvalue(Expr* e, Use u) {
         if (!scan_ && u == Use::view && !copyable(e->type)) {
             e->temp = true;
+            e->stays = list_literal(e);
             // A part of text that's only looked at, as an argument a function reads (CLX-293).
             if (e->type->kind == TypeKind::string) temp_part(e);
         }
@@ -1259,7 +1606,10 @@ private:
                 for (Expr* x : e->parts->interpolations) {
                     expr(x, Use::view);
                     Local* root = place_root(x);
-                    if (root && !copyable(x->type)) borrows_.push_back({root, nullptr, x->span, x, field_path(x), true});
+                    if (root && !copyable(x->type)) {
+                        borrows_.push_back({root, nullptr, x->span, x, field_path(x), true});
+                        borrows_.back().looked = through_unwrap(x);
+                    }
                 }
                 borrows_.resize(held);
                 if (!e->parts->interpolations.empty()) rvalue(e, u);
@@ -1336,6 +1686,10 @@ private:
                             kept_whole_.insert(l);
                         }
                         if (!scan_) use(e, l);
+                        if (std::find(e->item->changes.begin(), e->item->changes.end(), l) != e->item->changes.end()) {
+                            if (scan_) touched_.insert(l);
+                            else closure_changes(e, l);
+                        }
                         borrows_.push_back({l, nullptr, e->span, nullptr, {}, false, false, true});
                     }
                 }
@@ -1432,7 +1786,7 @@ private:
         use(e, l, w.path);
         if (u == Use::change) {
             e->changes = true;
-            check_change(l, e->span);
+            check_change(l, e, w.path);
         }
         if (keep || u == Use::change) changed(l);
         if (!keep) return;
@@ -1469,14 +1823,13 @@ private:
                 argument_views(e, b);
                 return;
             }
-            std::string over = b->by || b->path.empty() ? r : place_text(b->over);
-            if (b->shown) {
-                error(e->span, "can't move " + q(place_text(e)) + shown_after(b));
+            if (!b->by) {
+                std::string over = b->path.empty() ? r : place_text(b->over);
+                error(e->span, "can't move " + q(place_text(e)) + still_read(b, over == place_text(e) ? "it" : q(over)));
                 return;
             }
-            error(e->span, "can't move " + q(place_text(e)) + " while " +
-                               (b->by ? name_of(b->by) + (b->arena ? " holds memory from " + q(place_text(b->over)) : " is a view into " + q(r))
-                                      : "a `for` loop goes over " + (over == place_text(e) ? std::string("it") : q(over))));
+            error(e->span, "can't move " + q(place_text(e)) + " while " + name_of(b->by) +
+                               (b->arena ? " holds memory from " + q(place_text(b->over)) : " is a view into " + q(r)));
         } else {
             // A field of a local that owns its value moves out, and is zeroed.
             st_.parts.push_back({id(l), w.path, false, e->span});
@@ -1550,20 +1903,33 @@ private:
             case CallKind::some:
                 for (const Arg& a : e->args) expr(a.value, Use::consume);
                 break;
-            case CallKind::context:
+            case CallKind::context: {
                 // The call's result, then the text, each moved into the `Error` (CLX-95). The text is
-                // worked out only if the call fails, so a place is only read, and copied then.
+                // worked out only if the call fails, so a place is only read, and copied then, and
+                // what the rest of it moves is still there if it doesn't.
                 expr(e->callee->lhs, Use::consume);
+                State before = st_;
                 for (const Arg& a : e->args) {
                     ExprKind k = a.value->kind;
                     bool place = k == ExprKind::name || k == ExprKind::field || k == ExprKind::index || k == ExprKind::self;
                     expr(a.value, place ? Use::view : Use::consume);
                 }
+                st_ = join(before, st_);
                 break;
+            }
             case CallKind::builtin_method: builtin_method(e); break;
             // CLX-717: `addr_of` takes its place's address where it is, and `addr_of(mut x)` may
             // change it through the pointer, as `as_mut_ptr` does.
             case CallKind::builtin:
+                if (e->builtin == Builtin::assert_ && e->args.size() == 2) {
+                    // The message is worked out only when it fails, and then the program ends, so
+                    // what comes after has everything the message moves.
+                    expr(e->args[0].value, Use::view);
+                    State before = st_;
+                    expr(e->args[1].value, Use::view);
+                    st_ = before;
+                    break;
+                }
                 for (const Arg& a : e->args) {
                     bool pointed = e->builtin == Builtin::addr_of && a.is_mut;
                     expr(a.value, pointed ? Use::change : Use::view);
@@ -1841,12 +2207,31 @@ private:
         State out = dead_state();
         for (MatchArm& a : e->parts->arms) {
             st_ = start;
-            scopes_.emplace_back();
             a.consumes = a.consumes && (whole || hidden);
-            if (a.consumes) take(whole ? root : hidden, v);
+            Local* taken = !a.consumes ? nullptr : whole ? root : hidden;
+            if (taken) take(taken, v);
+            if (a.guard) {
+                // The names only look at the value until the guard is true, since the arms after this
+                // one look at it when it isn't. What the guard moved or changed stays so for them.
+                scopes_.emplace_back();
+                bind(a.pattern, false, taken ? nullptr : root, place_text(v), by_mut ? ViewOf::mut_part : ViewOf::part, v);
+                bool looks = root && !copyable(v->type);
+                if (looks) {
+                    borrows_.push_back({root, nullptr, v->span, v, field_path(v)});
+                    borrows_.back().looked = borrows_.back().guard = true;
+                }
+                condition(a.guard);
+                if (looks) borrows_.pop_back();
+                unborrow_scope();
+                end_scope();
+                State then = st_;
+                if (taken) set(taken, live);
+                start = join(start, st_);
+                st_ = then;
+            }
+            scopes_.emplace_back();
             bind(a.pattern, a.consumes, a.consumes || !root ? nullptr : root, place_text(v),
                  by_mut ? ViewOf::mut_part : ViewOf::part, v);
-            if (a.guard) condition(a.guard);
             expr(a.body, bu);
             a.drops = drops_from(scopes_.size() - 1);
             unborrow_scope();
@@ -1886,6 +2271,13 @@ private:
     // any other way, which `split_first` needs whole (CLX-309).
     std::unordered_map<const Local*, std::uint32_t> indexed_;
     std::unordered_set<const Local*> whole_;
+    // From the scan: the lists and `String`s each loop's passes start empty, and the loops around
+    // what's being scanned.
+    Item* self_ = nullptr;
+    std::unordered_map<const void*, std::vector<Local*>> starts_;
+    std::unordered_set<const void*> turns_;  // the loops that `return` a call of the function itself
+    std::vector<const void*> loop_scan_;
+    std::vector<Kept>* kept_ = nullptr;
     // From the scan: the values each `var` String is given, and the locals changed in place, read
     // by a closure or taken apart; then the vars that may hold a view (CLX-310).
     std::unordered_map<const Local*, std::vector<Expr*>> var_values_;
@@ -1904,22 +2296,41 @@ private:
 
 }  // namespace
 
+// Goes over the functions with something in `kept` that something can tell the memory of again, so
+// that each pass of its loop starts with none.
+void give_up_kept(MoveContext ctx, const std::vector<Kept>& kept, const Sources& sources) {
+    if (kept.empty() || ctx.diags.error_count() != 0) return;
+    Rooms rooms(ctx.names, sources);
+    std::vector<Item*> again;
+    std::unordered_set<const Item*> listed;
+    for (const Kept& k : kept) {
+        if (k.local->shows_room || !rooms.asked(k.fn, k.local)) continue;
+        k.local->shows_room = true;
+        k.local->kept_in = nullptr;
+        if (listed.insert(k.fn).second) again.push_back(k.fn);
+    }
+    std::vector<Kept> same;
+    for (Item* f : again) Pass(ctx, false, &same).run(f);
+}
+
 void check_moves(MoveContext ctx, Item* fn, bool report) {
-    if (!fn->body) return;
-    Pass(ctx, report).run(fn);
+    if (fn->body) Pass(ctx, report, nullptr).run(fn);
 }
 
 void check_moves_all(MoveContext ctx, const std::vector<std::pair<Item*, bool>>& fns, const Sources& sources) {
     if (fns.empty()) return;
     unsigned nthreads = fns.size() >= 64 ? std::min<unsigned>(static_cast<unsigned>(fns.size() / 16), job_count()) : 1;
     if (nthreads <= 1) {
+        std::vector<Kept> kept;
         for (auto [fn, report] : fns) {
-            if (fn->body) Pass(ctx, report).run(fn);
+            if (fn->body) Pass(ctx, report, &kept).run(fn);
         }
+        give_up_kept(ctx, kept, sources);
         return;
     }
     struct WorkerOut {
         Arena arena;
+        std::vector<Kept> kept;
         std::vector<std::pair<std::size_t, std::unique_ptr<Diagnostics>>> diags;
     };
     std::vector<std::unique_ptr<WorkerOut>> outs(nthreads);
@@ -1936,7 +2347,7 @@ void check_moves_all(MoveContext ctx, const std::vector<std::pair<Item*, bool>>&
                 Item* fn = fns[i].first;
                 if (!fn->body) continue;
                 auto local_diags = std::make_unique<Diagnostics>(sources);
-                Pass({ctx.names, wo.arena, *local_diags}, fns[i].second).run(fn);
+                Pass({ctx.names, wo.arena, *local_diags}, fns[i].second, &wo.kept).run(fn);
                 if (!local_diags->all().empty()) wo.diags.emplace_back(i, std::move(local_diags));
             }
         });
@@ -1951,6 +2362,9 @@ void check_moves_all(MoveContext ctx, const std::vector<std::pair<Item*, bool>>&
         std::sort(all_diags.begin(), all_diags.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
         for (auto& [idx, d] : all_diags) ctx.diags.adopt(std::move(*d));
     }
+    std::vector<Kept> kept;
+    for (auto& wo : outs) kept.insert(kept.end(), wo->kept.begin(), wo->kept.end());
+    give_up_kept(ctx, kept, sources);
 }
 
 }  // namespace calx

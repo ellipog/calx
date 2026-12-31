@@ -1,0 +1,51 @@
+// The order a group's workers end in: each is told to finish only once those it comes after have ended,
+// not just reported in that order. A worker here looks, as soon as it's told, at whether the ones before
+// it have ended, and each of those takes a while longer to end once it's told.
+import std.sync.{Event, Stop}
+import std.thread.{sleep}
+import std.workers.{Ending, Group, Work, WorkerId}
+
+struct Link {
+    name: str
+    // Set by the workers this one comes after, as the last thing they do.
+    before: List<Event>
+    ended: Event
+    said: Sender<String>
+}
+
+impl Work for Link {
+    fn run(own self, stop: Stop) {
+        _ = unsafe { stop.wait() }
+        let waited = self.before.count(|e| not unsafe { e.wait(0) })
+        self.said.send("{self.name} told with {waited} of {self.before.len()} still there")
+        unsafe { sleep(30000000) }
+        self.ended.set()
+    }
+}
+
+// Starts a worker for each name, after those whose places are given, and says what each saw.
+fn chain(links: List<(str, List<usize>)>, how: Ending) {
+    var g = Group.new()
+    var said = Receiver<String>()
+    let ended = links.map(|_| Event.manual())
+    var ids = List<WorkerId>()
+    for (name, after) in links {
+        let work = Link { name: name, before: after.map(|k| ended[k].share()), ended: ended[ids.len()].share(), said: said.sender() }
+        ids.push(unsafe { g.start(String(name), work, after.map(|k| ids[k])) }!)
+    }
+    let r = unsafe { g.finish(how) }
+    var all = List<String>()
+    for _ in links {
+        all.push(said.next()!)
+    }
+    all.sort()
+    println("{all.join("; ")}: {r.workers[0].name} to {r.workers[links.len() - 1].name}")
+}
+
+fn main() {
+    chain([("a", []), ("b", [0]), ("c", [1])], Ending.Drain)
+    // out: a told with 0 of 0 still there; b told with 0 of 1 still there; c told with 0 of 1 still there: a to c
+    // Two that come after one, and one that comes after both.
+    chain([("a", []), ("b", [0]), ("c", [0]), ("d", [1, 2])], Ending.DrainWithin(60000000000))
+    // out: a told with 0 of 0 still there; b told with 0 of 1 still there; c told with 0 of 1 still there; d told with 0 of 2 still there: a to d
+}

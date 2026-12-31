@@ -22,12 +22,14 @@ Installing Calx, then learning it by building one small program, `stash`, which 
 5. [The stash](guide/stash.md): a sorted map, parameters that own or change what they're given, `try`, the whole program, and modules
 6. [Packages](guide/packages.md): code from another folder or git repository, with `calx.toml`, path and git dependencies, `calx.lock`, builds that work offline, and the C and C++ a package compiles
 7. [Coming from Python](guide/from-python.md): the Python a script reaches for next to the Calx that does the same, from text, lists and files to JSON, CSV, the web and dates, and where Calx differs on purpose
+8. [A library for C and .NET](guide/native-hosts.md): what a C-ABI library should promise its host, with numbers for handles, statuses, structs that can grow and callbacks that stop when they're told to, and hosts in C and C#
+9. [Between two threads](guide/queues.md): a queue with a fixed amount of room between a thread that can't wait and one that may be slow, what goes when it's full, pictures that stay where they are, and ending both without losing anything
 
 ### Reference
 
 What's built, one page per feature:
 
-1. [The calx command](reference/command.md): new, check, build, run, test, eval, fmt, emit-c, what a Windows program carries and signing one, how builds stay fast, packages and calx.lock, cleaning, uninstalling, completions, and errors for editors
+1. [The calx command](reference/command.md): new, check, build, run, test, replay, eval, fmt, emit-c, `calx analyze`, building with a profile, what a Windows program carries and signing one, how builds stay fast, packages and calx.lock, cleaning, uninstalling, completions, and errors for editors
 2. [Editor support](reference/editors.md): VS Code, Zed, Neovim, Vim, Helix, Sublime Text, bat and JetBrains IDEs, and the grammars, error format and formatter other editors can use
 3. [Syntax](reference/syntax.md): files, comments, names, keywords, literals, raw strings and operators
 4. [Types](reference/types.md): the primitive types, arrays, type aliases, `Copy`, and where the other types are
@@ -68,6 +70,7 @@ What's built, one page per feature:
 39. [Parallel loops](reference/parallel.md): `parallel for` over a range or a list's elements, the capture check, and the same result with any number of threads
 40. [SIMD vectors](reference/simd.md): fixed-width 128-bit and 256-bit SIMD vector types, arithmetic, masks, shuffles, loads and stores, and bit-exact floats across x86-64, Arm64 and wasm32
 41. [Strictness](reference/strictness.md): the rules that make the checker stricter than Rust's
+42. [Contracts](reference/contracts.md): `@realtime`, `@no_alloc`, `@no_blocking`, `@no_hidden_copies`, `@bounded` and `@no_panic` checked through every call, `@assume` for C functions, what each function can do, and what none of it proves
 
 ### Standard library
 
@@ -80,7 +83,7 @@ The `std` modules, one page each ([modules](reference/modules.md#the-standard-li
 5. [std.env](std/env.md): the command-line arguments, the environment variables, the system the program runs on, and the user it runs as
 6. [std.pool](std/pool.md): the threads `parallel for` runs on
 7. [std.net](std/net.md): TCP connections and UDP sockets driven by events, on IOCP, epoll and kqueue, with multicast, IP addresses and the machine's interfaces
-8. [std.hint](std/hint.md): `black_box`, `likely`, and `unlikely`, hints to the optimizer for benchmarks and hot branches
+8. [std.hint](std/hint.md): `black_box`, `likely`, and `unlikely`, hints to the optimizer for benchmarks and hot branches, and `spin`, one to the processor for a loop that waits
 9. [std.text.mutf8](std/text-mutf8.md): Java's Modified UTF-8, as `DataOutputStream.writeUTF` writes it
 10. [std.mail](std/mail.md): messages between actors, delivered at the barrier in order of sender, then of sending
 11. [std.hash](std/hash.md): MD5, SHA-1, SHA-256, SHA-384, SHA-512, and HMAC, PBKDF2 and HKDF with any of them, as Java's `MessageDigest` and `Mac` and Python's `hashlib` give them, with SHA-1 and SHA-256 on the processor's SHA instructions, and BLAKE2b and BLAKE2s
@@ -141,7 +144,7 @@ The `std` modules, one page each ([modules](reference/modules.md#the-standard-li
 66. [std.bz2](std/bz2.md): bzip2 files decompressed as Python's `bz2.decompress` reads them, every stream in a file and randomised blocks too, with the same errors, and compressed byte for byte as `bz2.compress` writes them, several blocks at once
 67. [std.net.mdns](std/net-mdns.md): services announced and found on the local network with mDNS and DNS-SD, as Python's `zeroconf` and Bonjour do, beside the system's own responder, so Bonjour, avahi and Windows find what it announces
 68. [std.http.sse](std/http-sse.md): server-sent events read as they come over a `std.http` stream, as a browser's `EventSource` and Python's `httpx_sse` read them, with multi-line data, IDs, retry times, and reconnects that send `Last-Event-ID`
-69. [std.c](std/c.md): C libraries opened while the program runs, by path or by name, and the addresses of their functions, which `to_fn` makes callable, as Python's `ctypes.CDLL` opens them, in programs and static libraries alike
+69. [std.c](std/c.md): C's names for its types, such as `c.int`, C strings, and C libraries opened while the program runs, by path or by name, and the addresses of their functions, which `to_fn` makes callable, as Python's `ctypes.CDLL` opens them, in programs and static libraries alike
 70. [std.panic](std/panic.md): what a thread was doing when it panicked, from frames it pushes around its work, and a program's panic hook, on a thread of its own, which runs before the program ends, crashes such as SIGSEGV included, as Python's `sys.excepthook` and `faulthandler` do, and `isolate`, which catches a panic around code that can't change anything outside it and gives it back as an error
 71. [std.crypto.pkcs12](std/crypto-pkcs12.md): PKCS #12 files, `.p12` and `.pfx`, read with their password as Java's keystore and Python's `cryptography` read them: each private key as PKCS#8 with its certificate chain, under PBES2 with AES or triple DES, or the legacy triple DES, RC2 and RC4
 72. [std.crypto.hpke](std/crypto-hpke.md): hybrid public key encryption (RFC 9180), messages sealed to a public key as MLS seals its secrets, with DHKEM over P-256 or X25519, HKDF-SHA256, -SHA384 or -SHA512, and AES-GCM or ChaCha20-Poly1305, in every mode, and secrets exported from its contexts
@@ -154,6 +157,23 @@ The `std` modules, one page each ([modules](reference/modules.md#the-standard-li
 79. [std.build_info](std/build-info.md): what a program was built from, the commit, branch and Calx version, and when, so it can say which build it is
 80. [std.stacks](std/stacks.md): the calls each of the program's threads is in, read while it runs, for a program that has to say what it's stuck on, as Java's `jstack` and Python's `faulthandler.dump_traceback` give them, and an end to the program that works whatever its threads are doing
 81. [std.net.tls](std/net-tls.md): a client's side of TLS for any protocol, as Python's `ssl` gives one: a connection to a host and port on the system's own TLS, with its certificate checks, whose bytes are the program's own
+82. [std.check](std/check.md): tests that hold for many made-up inputs, `@property` and `@arbitrary`, failing ones made small, and tests made of steps
+83. [std.model](std/model.md): every state a small system can get into, the fewest steps to one that shouldn't be, and the real code taken through the same steps
+84. [std.schedule](std/schedule.md): a program's threads run in every order that can matter, or in many at random, and the order that fails taken again
+85. [std.sim](std/sim.md): a clock, chance, files and a network as interfaces, with ones in memory that a test decides, down to a power cut and a lost packet
+86. [std.replay](std/replay.md): a log of what a program was told by the world outside, which runs it again the same way and says where a run first differs
+87. [std.sync](std/sync.md): events and sets of them, stop tokens, waits on a word in memory, and locks whose order a debug build checks
+88. [std.ring](std/ring.md): a ring one thread puts items in and another takes them from, with no lock, allocation or wait on either side, for threads that can't be late
+89. [std.bounded](std/bounded.md): a list and a deque with room for a fixed number of items, which give back the one past it instead of growing
+90. [std.buffers](std/buffers.md): a pool of aligned buffers that go to other threads and to devices, and come back when the last of them is done
+91. [std.stage](std/stage.md): a queue with room for a fixed number of items between two steps, with a policy for when the second falls behind
+92. [std.workers](std/workers.md): a group of threads that ends before whoever made it goes on, with stopping, draining in order, and panics reported
+93. [std.probe](std/probe.md): what a part of a program makes its thread do, counted as it runs: memory taken and given back, locks, waits and calls to the system, to test a function held to a contract
+94. [std.kernels](std/kernels.md): loops over whole lists that become vector code and give the same bits everywhere: mixing and converting audio, BGRA to NV12 and I420, moving points, finding overlapping boxes, and palettes
+95. [std.layout](std/layout.md): tables of structs laid out as rows, columns or blocks, with the fields a loop seldom reads kept apart, and cells that keep each thread's writes off the others' cache lines
+96. [std.blocks](std/blocks.md): parallel sums, fills and collected lists whose result never depends on the number of threads, and a grain that keeps small jobs where they're called
+97. [std.observe](std/observe.md): counters for what only a running program can say, its slowest turns, how full its queues got, how evenly threads shared work and how much was copied, as text or JSON
+98. [std.text.utf16](std/text-utf16.md): text as UTF-16 units, for Windows' `W` functions and hosts in C#, Java or JavaScript, with a lone surrogate refused or replaced
 
 ### Java compatibility
 
@@ -166,6 +186,7 @@ Hash tables that iterate in exactly the order Java's or fastutil's do, for code 
 
 1. [Roadmap](roadmap.md): what's built, what's being built now, and what comes after
 2. [Calx spec](CALX_SPEC.md): the design of every feature that isn't built yet
+3. [Fewer allocations and copies](design-notes/fewer-allocations.md): what the compiler does so that code allocates and copies less, the generated C for each change and their combined effect on program size, build time and memory
 
 ### Performance
 
@@ -183,6 +204,7 @@ Hash tables that iterate in exactly the order Java's or fastutil's do, for code 
 | Reference | `reference/` | One page per shipped feature: syntax, meaning, examples, errors | Yes |
 | Standard library | `std/` | One page per `std` module | Yes |
 | Spec | `CALX_SPEC.md` | Features that are designed but not built yet | Yes, until the feature ships |
+| Design notes | `design-notes/` | What was measured and decided, and why | No |
 
 A feature lives in exactly one normative place. When it ships, its spec section moves to a reference page, and a link is left behind in the spec.
 

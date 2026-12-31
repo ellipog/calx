@@ -1,0 +1,446 @@
+// The ends of what std.model says: what stops at the last depth asked for, a `canonical` whose state
+// was found by itself first, `reaches`, which looks at each state as it is, and limits of nothing.
+// Then graphs made at random, held to a plain look over the same graph, breadth first and with a few
+// states kept.
+import std.check.{Source, check}
+import std.memory.{Global}
+import std.model.{Beside, Limits, Machine, Outcome, explore, reaches, verify_against}
+import std.panic.{isolate}
+
+// From 0 to 1, which stops with something owed, and to 2, which goes on to 3.
+struct Fork {
+    at: i32,
+    breaks: bool,
+}
+
+impl Machine for Fork {
+    type Step = i32
+
+    fn steps(self) -> List<i32> {
+        return match self.at {
+            0 => [1, 2],
+            2 => [3],
+            _ => [],
+        }
+    }
+
+    fn take(mut self, step: i32) {
+        self.at = step
+    }
+
+    fn holds(self) {
+        assert(not self.breaks or self.at != 3, "3 is wrong")
+    }
+
+    fn finished(self) -> bool {
+        return true
+    }
+
+    fn owes(self) -> bool {
+        return self.at == 1
+    }
+}
+
+// One step, and then nothing.
+struct Once {
+    at: i32,
+    may_stop: bool,
+    in_debt: bool,
+}
+
+impl Machine for Once {
+    type Step = i32
+
+    fn steps(self) -> List<i32> {
+        return if self.at == 0 { [1] } else { [] }
+    }
+
+    fn take(mut self, step: i32) {
+        self.at = step
+    }
+
+    fn finished(self) -> bool {
+        return self.may_stop
+    }
+
+    fn owes(self) -> bool {
+        return self.in_debt and self.at == 1
+    }
+}
+
+// From 0 to 1, which may stop, and to 2, which goes on to 3, which is wrong. `canonical` takes 2 for
+// 1, and which of these is found first is `first`.
+struct Hides {
+    at: i32,
+    first: i32,
+}
+
+impl Machine for Hides {
+    type Step = i32
+
+    fn steps(self) -> List<i32> {
+        return match self.at {
+            0 => [self.first, 3 - self.first],
+            2 => [3],
+            _ => [],
+        }
+    }
+
+    fn take(mut self, step: i32) {
+        self.at = step
+    }
+
+    fn holds(self) {
+        assert(self.at != 3, "3 is wrong")
+    }
+
+    fn finished(self) -> bool {
+        return true
+    }
+
+    fn canonical(self) -> Hides {
+        return if self.at == 2 { Hides { at: 1, first: self.first } } else { self }
+    }
+}
+
+// State 0 first stands for 6 one step past the depth limit. A good ring continues at 1,
+// but a broken one goes on to 7, which breaks the rule.
+struct Ring {
+    at: i32,
+    broken: bool,
+}
+
+impl Machine for Ring {
+    type Step = i32
+
+    fn steps(self) -> List<i32> {
+        return [1]
+    }
+
+    fn take(mut self, step: i32) {
+        if self.at == 6 and not self.broken {
+            self.at = 0
+        }
+        self.at += step
+    }
+
+    fn holds(self) {
+        assert(self.at < 7)
+    }
+
+    fn canonical(self) -> Ring {
+        return Ring { at: self.at % 6, broken: self.broken }
+    }
+}
+
+// Switches that can each be turned on, sorted by `canonical`.
+struct Switches {
+    on: [bool; 6],
+}
+
+impl Machine for Switches {
+    type Step = usize
+
+    fn steps(self) -> List<usize> {
+        var out = List<usize>()
+        for i in 0..self.on.len() {
+            if not self.on[i] {
+                out.push(i)
+            }
+        }
+        return out
+    }
+
+    fn take(mut self, step: usize) {
+        self.on[step] = true
+    }
+
+    fn finished(self) -> bool {
+        return true
+    }
+
+    fn canonical(self) -> Switches {
+        var out = [false; 6]
+        for i in 0..self.on.count(|b| b) {
+            out[i] = true
+        }
+        return Switches { on: out }
+    }
+}
+
+struct Real {
+    on: [bool; 6],
+}
+
+impl Beside<Switches> for Real {
+    fn start(s: Switches) -> Real {
+        return Real { on: s.on }
+    }
+
+    fn take(mut self, step: usize) {
+        self.on[step] = true
+    }
+
+    fn agrees(self, s: Switches) {
+        assert(self.on == s.on)
+    }
+}
+
+// An outcome without the place of a failure.
+fn said(o: Outcome) -> String {
+    return match o {
+        Failed { why, .. } => "Failed: {why}",
+        _ => "{o}",
+    }
+}
+
+fn fails<F: Fn()>(f: F) {
+    match isolate(f) {
+        ok => println("it passed"),
+        err(e) => println("{e.message}"),
+    }
+}
+
+// --- any graph ----------------------------------------------------------------------------------
+
+struct Graph {
+    to: List<List<usize>>,
+    bad: List<bool>,
+    may_stop: List<bool>,
+    owes: List<bool>,
+    within: usize?,
+    depth: usize?,
+}
+
+fn graph(s: mut Source) -> Graph {
+    let n = s.index(1, 6)
+    let bads = s.index(0, 2) == 0
+    var g = Graph { to: [], bad: [], may_stop: [], owes: [],
+        within: if s.index(0, 1) == 0 { some(s.index(1, 4)) } else { none },
+        depth: if s.index(0, 2) == 0 { some(s.index(0, 3)) } else { none } }
+    for _ in 0..n {
+        var to = List<usize>()
+        for _ in 0..s.index(0, 3) {
+            to.push(s.index(0, n - 1))
+        }
+        g.to.push(to)
+        g.bad.push(bads and s.index(0, 5) == 0)
+        g.may_stop.push(s.index(0, 7) != 0)
+        g.owes.push(s.index(0, 2) == 0)
+    }
+    return g
+}
+
+struct At {
+    n: usize,
+    g: Shared<Graph>,
+}
+
+impl Machine for At {
+    type Step = usize
+
+    fn steps(self) -> List<usize> {
+        return self.g.value.to[self.n].copy()
+    }
+
+    fn take(mut self, step: usize) {
+        self.n = step
+    }
+
+    fn holds(self) {
+        assert(not self.g.value.bad[self.n], "bad")
+    }
+
+    fn finished(self) -> bool {
+        return self.g.value.may_stop[self.n]
+    }
+
+    fn owes(self) -> bool {
+        return self.g.value.owes[self.n]
+    }
+}
+
+const FAR: usize = 1000000
+
+// How far each state is from `first`.
+fn distances(g: Graph, first: usize) -> List<usize> {
+    let n = g.to.len()
+    var d: List<usize> = [FAR; n]
+    d[first] = 0
+    for _ in 0..n {
+        for i in 0..n {
+            if d[i] < FAR {
+                for t in g.to[i] {
+                    d[t] = d[t].min(d[i] + 1)
+                }
+            }
+        }
+    }
+    return d
+}
+
+// The most steps from `i` until nothing is owed, counted to `most` at the most.
+fn longest(g: Graph, i: usize, most: usize) -> usize {
+    if not g.owes[i] or most == 0 {
+        return 0
+    }
+    var best: usize = 0
+    for t in g.to[i] {
+        best = best.max(1 + longest(g, t, most - 1))
+    }
+    return best
+}
+
+struct Tally {
+    verified: usize,
+    bounded: usize,
+    failed: usize,
+    owed: usize,
+}
+
+fn count(verified: usize, bounded: usize, failed: usize, owed: usize) {
+    unsafe {
+        let t = Global<Tally>.take() ?? Tally { verified: 0, bounded: 0, failed: 0, owed: 0 }
+        Global<Tally>.put(Tally { verified: t.verified + verified, bounded: t.bounded + bounded, failed: t.failed + failed, owed: t.owed + owed })
+    }
+}
+
+fn same(g: Graph) {
+    let n = g.to.len()
+    let d = distances(g, 0)
+    // How far the first state that breaks a rule is, the last there is, and what's wrong with what's
+    // owed: at a stop, wherever it goes, or for too long.
+    var broken = FAR
+    var last: usize = 0
+    var stops = FAR
+    var late = false
+    for i in 0..n {
+        if d[i] == FAR {
+            continue
+        }
+        last = last.max(d[i])
+        let ends = g.to[i].is_empty()
+        if g.bad[i] or (ends and not g.may_stop[i]) {
+            broken = broken.min(d[i])
+        }
+        if g.owes[i] {
+            if ends {
+                stops = stops.min(d[i])
+            }
+            let on = distances(g, i)
+            var pays = false
+            for t in 0..n {
+                pays = pays or (on[t] < FAR and not g.owes[t])
+            }
+            if let w = g.within {
+                late = late or longest(g, i, w + 1) > w
+            }
+            late = late or not pays
+        }
+    }
+    let start = At { n: 0, g: Shared(g.copy()) }
+    let r = explore(start, Limits { within: g.within, depth: g.depth })
+    let depth = g.depth ?? (FAR - 1)
+    if broken <= depth or stops <= depth {
+        // Whichever of the two is nearer ends it.
+        let owed = said(r.outcome).starts_with("Owed")
+        assert(if owed { stops <= broken } else { broken <= stops and said(r.outcome).starts_with("Failed") },
+            "{r.outcome}, but one {broken} steps on breaks a rule, and one {stops} steps on stops")
+        let near = broken.min(stops)
+        assert(r.path.len() == near, "it gives {r.path.len()} steps to what's {near} away")
+        if owed {
+            count(0, 0, 0, 1)
+        } else {
+            count(0, 0, 1, 0)
+        }
+    } else if last <= depth and late {
+        assert(said(r.outcome).starts_with("Owed"), "{r.outcome}, but what's owed may never come")
+        count(0, 0, 0, 1)
+    } else if last <= depth {
+        assert(r.outcome == Outcome.Verified, "{r.outcome}, but nothing is wrong")
+        count(1, 0, 0, 0)
+    } else if late and said(r.outcome).starts_with("Owed") {
+        // It can be seen to come too late without what's beyond.
+        count(0, 0, 0, 1)
+    } else {
+        assert(r.outcome == Outcome.Bounded(depth), "{r.outcome}, but there's more beyond {depth} steps")
+        count(0, 1, 0, 0)
+    }
+    // With only a few states kept, a broken rule is found all the same, by one of the shortest ways.
+    if broken < FAR and g.depth == none and not g.owes.contains(true) {
+        let few = explore(start, Limits { keep: some(2) })
+        assert(said(few.outcome).starts_with("Failed") and few.path.len() == broken, "{few.outcome} after {few.path}")
+    }
+    // Every state that can be reached is, and no other.
+    var plain = g.copy()
+    plain.bad = [false; n]
+    for goal in 0..n {
+        assert(reaches(At { n: 0, g: Shared(plain.copy()) }, |s| s.n == goal) == (d[goal] < FAR), "whether {goal} can be reached")
+    }
+}
+
+fn main() {
+    println("{said(explore(Fork { at: 0, breaks: false }).outcome)}")    // out: Owed(it stops with something still owed)
+    println("{reaches(Fork { at: 0, breaks: false }, |s| s.at == 3)}")    // out: true
+    println("{reaches(Fork { at: 0, breaks: false }, |s| s.at == 4)}")    // out: false
+    match isolate(|| reaches(Fork { at: 0, breaks: true }, |s| s.at == 4)) {
+        ok(b) => println("{b}"),
+        err(e) => println("{e.message.starts_with("no such state was found before one that breaks a rule")}"),
+    }
+    // out: true
+    // At the last depth asked for, a state that can't go on is a deadlock, and there's more only if
+    // there is.
+    let one = Limits { depth: some(1) }
+    println("{said(explore(Once { at: 0, may_stop: false, in_debt: false }, one).outcome)}")
+    // out: Failed: nothing more can happen, and `finished` doesn't say it may stop
+    println("{said(explore(Once { at: 0, may_stop: true, in_debt: false }, one).outcome)}")    // out: Verified
+    println("{said(explore(Once { at: 0, may_stop: true, in_debt: true }, one).outcome)}")    // out: Owed(it stops with something still owed)
+    println("{said(explore(Fork { at: 2, breaks: true }, Limits { depth: some(0) }).outcome)}")    // out: Bounded(0)
+    // A `canonical` that's wrong is, whichever of the two states comes first.
+    for first in [1, 2] {
+        println("{said(explore(Hides { at: 0, first: first }).outcome)}")
+        println("{said(explore(Hides { at: 0, first: first }, Limits { keep: some(2) }).outcome)}")
+    }
+    // out: Failed: `canonical` gives a state for this one in which other things can happen
+    // out: Failed: `canonical` gives a state for this one in which other things can happen
+    // out: Failed: `canonical` gives a state for this one in which other things can happen
+    // out: Failed: `canonical` gives a state for this one in which other things can happen
+    let keeps: [usize?; 2] = [none, some(100)]
+    for keep in keeps {
+        let edge = Limits { depth: some(5), keep: keep }
+        let good = explore(Ring { at: 0, broken: false }, edge)
+        assert(good.outcome == Outcome.Verified and good.alike == 1)
+        let bad = Ring { at: 0, broken: true }
+        let limited = explore(bad, edge)
+        assert(limited.outcome == Outcome.Bounded(5) and limited.beyond)
+        assert(limited.steps == 5 and limited.alike == 0)
+        println("{said(explore(bad, Limits { depth: some(6), keep: keep }).outcome)}")
+    }
+    // out: Failed: `canonical` gives a state for this one in which other things can happen
+    // out: Failed: `canonical` gives a state for this one in which other things can happen
+    // A goal can tell apart what `canonical` makes one.
+    println("{explore(Switches { on: [false; 6] }).states}")    // out: 7
+    for i in 0usize..6 {
+        assert(reaches(Switches { on: [false; 6] }, |s| s.on[i] and s.on.count(|b| b) == 3))
+        assert(reaches(Switches { on: [false; 6] }, |s| s.on[i] and s.on.count(|b| b) == 3, Limits { keep: some(20) }))
+    }
+    // The limits hold, and for the real code beside it as well.
+    // A terminal start never takes a step at which to notice that the budget ran out.
+    let done = Once { at: 1, may_stop: true, in_debt: false }
+    for keep in keeps {
+        assert(explore(done, Limits { keep: keep, steps: 0 }).outcome == Outcome.Verified)
+        let late = explore(done, Limits { keep: keep, milliseconds: 0 })
+        assert(late.outcome == Outcome.Inconclusive("milliseconds: 0") and late.states == 1)
+        let full = explore(done, Limits { keep: keep, memory: 1 })
+        assert(full.outcome == Outcome.Inconclusive("memory: 1") and full.states == 1)
+    }
+    println("{said(explore(Fork { at: 0, breaks: true }, Limits { states: 0 }).outcome)}")    // out: Inconclusive(states: 0)
+    println("{said(explore(Fork { at: 0, breaks: true }, Limits { milliseconds: 0 }).outcome)}")    // out: Inconclusive(milliseconds: 0)
+    println("{said(explore(Fork { at: 0, breaks: true }, Limits { memory: 1 }).outcome)}")    // out: Inconclusive(memory: 1)
+    fails(|| verify_against<Switches, Real>(Switches { on: [false; 6] }, Limits { states: 20 }))
+    // out: note: verified: all 7 states, 21 steps between them, 6 deep, with those `canonical` makes one taken as one
+    // out: the machine has no answer: it ran out of states: 20, after 26 ways through the real code
+    // out: the check ran out of what it was allowed
+    check(graph, same, 1500)
+    println("{unsafe { Global<Tally>.take() }}")    // out: some(Tally { verified: 769, bounded: 84, failed: 267, owed: 380 })
+}

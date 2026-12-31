@@ -325,4 +325,105 @@ fn main() {
     // out: errors: incremental the last: it's empty, 1, it's empty
     // out: errors: incremental the last: nothing there, 1, nothing there
     // out: errors: incremental saving: no room 3 2
+
+    // `left` and `right` have a type and a closure of the same name each, so `lib` has two instances
+    // of everything they use there. An edit to one module only makes that module's instances again,
+    // and they have to keep the names that the cached objects have them under.
+    let same_names = #"
+        pub interface Counted {
+            fn count(self) -> i32
+        }
+
+        pub struct Pair<T> {
+            pub first: T,
+            pub second: T,
+        }
+
+        impl<T: Counted> Pair<T> {
+            pub fn sum(self, n: i32) -> i32 {
+                let pair = (self.first.count() + self.second.count(), n)
+                return pair.0 + pair.1
+            }
+        }
+
+        pub fn total<T: Counted>(x: T, n: i32) -> i32 {
+            let pair = (x.count(), n)
+            return pair.0 + pair.1
+        }
+
+        pub fn apply(f: Fn(i32) -> i32, n: i32) -> i32 {
+            var pair = (0, n)
+            for i in 0..n {
+                pair.0 = pair.0 + f(i)
+            }
+            return pair.0
+        }
+    "#
+    let left = #"
+        import lib.{Counted, Pair, apply, total}
+
+        pub struct Store {
+            n: i32,
+        }
+
+        impl Counted for Store {
+            fn count(self) -> i32 {
+                return self.n
+            }
+        }
+
+        pub fn made(n: i32) -> Store {
+            return Store { n }
+        }
+
+        pub fn all() -> String {
+            let pairs = [Pair { first: made(1), second: made(2) }].to_list()
+            return "{total(made(1), 0)} {pairs[0].sum(0)} {apply(|x| x, 3)}"
+        }
+    "#
+    let right = #"
+        import lib.{Counted, Pair, apply, total}
+
+        pub struct Store {
+            names: List<String>,
+        }
+
+        impl Counted for Store {
+            fn count(self) -> i32 {
+                return i32.wrap(self.names.len()) * 100
+            }
+        }
+
+        pub fn made(n: i32) -> Store {
+            var names = List<String>()
+            for i in 0..n {
+                names.push("{i}")
+            }
+            return Store { names }
+        }
+
+        pub fn all() -> String {
+            let pairs = [Pair { first: made(1), second: made(2) }].to_list()
+            return "{total(made(1), 0)} {pairs[0].sum(0)} {apply(|x| x * 100, 3)}"
+        }
+    "#
+    let both_main = #"
+        import left
+        import lib.{total}
+        import right
+        import uses_much.{zero}
+
+        fn main() {
+            println("{left.all()}, {right.all()}, {total(left.made(3), zero())} {total(right.made(3), 0)}")
+        }
+    "#
+    project("same names", with_much_generic_code([("lib.calx", String(same_names)), ("left.calx", String(left)), ("right.calx", String(right)), ("main.calx", String(both_main))]), [
+        Edit { file: String("right.calx"), text: right.replace("* 100, 3", "* 200, 3") },
+        Edit { file: String("left.calx"), text: left.replace("|x| x, 3", "|x| x + 1, 3") },
+        Edit { file: String("main.calx"), text: both_main.replace("right.made(3)", "right.made(4)") },
+    ])
+    // out: same names: full 1 3 3, 100 300 300, 3 300
+    // out: same names: incremental 1 3 3, 100 300 600, 3 300
+    // out: same names: incremental 1 3 6, 100 300 600, 3 300
+    // out: same names: incremental 1 3 6, 100 300 600, 3 400
 }

@@ -8,6 +8,7 @@
 #include <string>
 #include <vector>
 
+#include "analyze.h"
 #include "target.h"
 #include "term.h"
 #include "toolchain.h"
@@ -279,6 +280,7 @@ int run_clean(const std::vector<std::string>& args) {
         std::uintmax_t budget = static_cast<std::uintmax_t>(megabytes) << 20;
         Trimmed objects = trim_cache((dir / "obj").string(), static_cast<std::size_t>(-1), budget);
         Trimmed programs = trim_cache((dir / "bin").string(), static_cast<std::size_t>(-1), budget);
+        trim_analyses(dir.string());
         std::printf("Removed %s of builds from %s. %s of compiled files and %s of programs are left.\n",
                     human(objects.freed + programs.freed).c_str(), dir.string().c_str(), human(objects.left).c_str(),
                     human(programs.left).c_str());
@@ -377,9 +379,12 @@ const Command kCommands[] = {
     {"build", "build a program"},
     {"run", "build a program and run it"},
     {"test", "run the @test functions of a file"},
+    {"replay", "say what a log holds, or play it"},
     {"eval", "run code given as one argument"},
     {"emit-c", "print the C a program compiles to"},
     {"expand", "print the code attributes generate"},
+    {"effects", "say what each function depends on"},
+    {"analyze", "list allocations, copies and loops without vectors"},
     {"fmt", "format files in the one Calx format"},
     {"lsp", "tell an editor about a file as it is written"},
     {"serve", "serve a folder over HTTP"},
@@ -392,9 +397,13 @@ const Command kCommands[] = {
     {"help", "list the commands"},
 };
 
-const char* const kBuildOptions = "--release --cpu --target --jobs --lib --staticlib --cdylib --plugin --safe-only --allow-unsafe --allow-unsafe-module --xcframework -o -l -L --timings --verbose --no-line --json --stdin";
+const char* const kBuildOptions = "--release --cpu --target --jobs --lib --staticlib --cdylib --plugin --safe-only --sealed --trust-package --allow-unsafe --allow-unsafe-module --xcframework -o -l -L --timings --verbose --no-line --json --stdin";
+const char* const kTestOptions = "--seed --inputs --replay --save --workers";
+const char* const kEffectsOptions = "--contracts --runtime";
+const char* const kAnalyzeOptions = "--cpu --jobs --all --json";
 const char* const kUpdateOptions = "--check --nightly --stable --to --rollback --force";
 const char* const kServeOptions = "--port --bind";
+const char* const kReplayOptions = "--release --json";
 const char* const kShells = "bash zsh fish powershell";
 
 std::string command_names() {
@@ -432,7 +441,31 @@ std::string bash() {
            "            else\n"
            "                COMPREPLY=($(compgen -d -- \"$cur\"))\n"
            "            fi ;;\n"
+           "        replay)\n"
+           "            if [[ \"$cur\" == -* ]]; then\n"
+           "                COMPREPLY=($(compgen -W \"" + std::string(kReplayOptions) + "\" -- \"$cur\"))\n"
+           "            else\n"
+           "                COMPREPLY=($(compgen -f -- \"$cur\"))\n"
+           "            fi ;;\n"
            "        doctor|version|help) COMPREPLY=() ;;\n"
+           "        test)\n"
+           "            if [[ \"$cur\" == -* ]]; then\n"
+           "                COMPREPLY=($(compgen -W \"" + std::string(kBuildOptions) + " " + kTestOptions + "\" -- \"$cur\"))\n"
+           "            else\n"
+           "                COMPREPLY=($(compgen -f -X '!*.calx' -- \"$cur\") $(compgen -d -- \"$cur\"))\n"
+           "            fi ;;\n"
+           "        effects)\n"
+           "            if [[ \"$cur\" == -* ]]; then\n"
+           "                COMPREPLY=($(compgen -W \"" + std::string(kBuildOptions) + " " + kEffectsOptions + "\" -- \"$cur\"))\n"
+           "            else\n"
+           "                COMPREPLY=($(compgen -f -X '!*.calx' -- \"$cur\") $(compgen -d -- \"$cur\"))\n"
+           "            fi ;;\n"
+           "        analyze)\n"
+           "            if [[ \"$cur\" == -* ]]; then\n"
+           "                COMPREPLY=($(compgen -W \"" + std::string(kAnalyzeOptions) + "\" -- \"$cur\"))\n"
+           "            else\n"
+           "                COMPREPLY=($(compgen -f -X '!*.calx' -- \"$cur\") $(compgen -d -- \"$cur\"))\n"
+           "            fi ;;\n"
            "        *)\n"
            "            if [[ \"$cur\" == -* ]]; then\n"
            "                COMPREPLY=($(compgen -W \"" + std::string(kBuildOptions) + "\" -- \"$cur\"))\n"
@@ -448,10 +481,16 @@ std::string zsh() {
     std::string commands;
     for (const Command& c : kCommands) commands += std::string("        '") + c.name + ":" + c.about + "'\n";
     std::string options;
-    for (const std::string& o : std::vector<std::string>{"--release[optimize]", "--cpu[the processor a release build counts on]:level:", "--target[the system to build for]:target:(" + targets() + ")", "--jobs[how many processors to use at most]:number:", "--lib[build a library]", "--staticlib[build a static library]", "--cdylib[build a C-ABI shared library]", "--plugin[build a standalone C-ABI plugin]", "--safe-only[forbid unsafe and extern]", "--allow-unsafe[permit unsafe in a plugin build]", "--allow-unsafe-module[bless an SDK ABI glue module]:module:", "--xcframework[build an XCFramework for iOS]", "-o[where to write]:file:_files", "-l[a C library to link]:library:", "-L[a folder of C libraries]:folder:_files -/", "--timings[print how long each step took]",
+    for (const std::string& o : std::vector<std::string>{"--release[optimize]", "--cpu[the processor a release build counts on]:level:", "--target[the system to build for]:target:(" + targets() + ")", "--jobs[how many processors to use at most]:number:", "--lib[build a library]", "--staticlib[build a static library]", "--cdylib[build a C-ABI shared library]", "--plugin[build a standalone C-ABI plugin]", "--safe-only[forbid unsafe and extern]", "--sealed[build source nobody trusts]", "--trust-package[with --sealed, trust the package in a folder]:folder:_files -/", "--allow-unsafe[permit unsafe in a plugin build]", "--allow-unsafe-module[bless an SDK ABI glue module]:module:", "--xcframework[build an XCFramework for iOS]", "-o[where to write]:file:_files", "-l[a C library to link]:library:", "-L[a folder of C libraries]:folder:_files -/", "--timings[print how long each step took]",
                           "--verbose[print the clang commands]", "--no-line[leave #line directives out]", "--json[print errors as JSON]",
                           "--stdin[read the text from standard input]"}) {
         options += " '" + o + "'";
+    }
+    std::string tests;
+    for (const char* o : {"--seed[make inputs from another seed]:seed or random:", "--inputs[try each property with this many]:inputs:",
+                          "--replay[run one test with an input a failure printed]:input:", "--save[keep the inputs that fail]",
+                          "--workers[how many workers parallel for has]:workers:"}) {
+        tests += std::string(" '") + o + "'";
     }
     return "#compdef calx\n"
            "# calx completions for zsh: add `eval \"$(calx completions zsh)\"` to ~/.zshrc, after compinit\n"
@@ -469,7 +508,13 @@ std::string zsh() {
            "        uninstall) _values 'option' --yes ;;\n"
            "        clean) _arguments '--keep-mb[how many megabytes of each to keep]:megabytes:' ;;\n"
            "        serve) _arguments '--port[the port]:port:' '--bind[the address to listen on]:address:' '*:folder:_files -/' ;;\n"
+           "        replay) _arguments '--release[build the program optimized]' '--json[print JSON, for tools]' '*:file:_files' ;;\n"
            "        doctor|version|help) ;;\n"
+           "        test) _arguments" + options + tests + " '*:file:_files -g \"*.calx\"' ;;\n"
+           "        effects) _arguments" + options + " '--contracts[say whether each function allocates, waits, copies or panics]' "
+           "'--runtime[say what each function of the runtime can do]' '*:file:_files -g \"*.calx\"' ;;\n"
+           "        analyze) _arguments '--cpu[the processor a release build counts on]:level:' '--jobs[how many processors to use at most]:number:' "
+           "'--all[the standard library too]' '--json[print JSON, for tools]' '*:file:_files -g \"*.calx\"' ;;\n"
            "        *) _arguments" + options + " '*:file:_files -g \"*.calx\"' ;;\n"
            "    esac\n"
            "}\n"
@@ -482,13 +527,14 @@ std::string fish() {
     for (const Command& c : kCommands) {
         out += std::string("complete -c calx -n __fish_use_subcommand -a ") + c.name + " -d '" + c.about + "'\n";
     }
-    const char* builds = "check build run test emit-c expand";
+    const char* builds = "check build run test emit-c expand effects";
     out += std::string("complete -c calx -n '__fish_use_subcommand' -a '(__fish_complete_suffix .calx)'\n");
     out += std::string("complete -c calx -n '__fish_seen_subcommand_from ") + builds + "' -a '(__fish_complete_suffix .calx)'\n";
-    for (const char* o : {"release", "lib", "staticlib", "cdylib", "plugin", "safe-only", "allow-unsafe", "xcframework", "timings", "verbose", "no-line", "json", "stdin"}) {
+    for (const char* o : {"release", "lib", "staticlib", "cdylib", "plugin", "safe-only", "sealed", "allow-unsafe", "xcframework", "timings", "verbose", "no-line", "json", "stdin"}) {
         out += std::string("complete -c calx -n '__fish_seen_subcommand_from ") + builds + "' -l " + o + "\n";
     }
     out += std::string("complete -c calx -n '__fish_seen_subcommand_from ") + builds + "' -l allow-unsafe-module -r -d 'bless an SDK ABI glue module'\n";
+    out += std::string("complete -c calx -n '__fish_seen_subcommand_from ") + builds + "' -l trust-package -r -a '(__fish_complete_directories)' -d 'with --sealed, trust the package in a folder'\n";
     out += std::string("complete -c calx -n '__fish_seen_subcommand_from ") + builds + "' -s o -r -F\n";
     out += std::string("complete -c calx -n '__fish_seen_subcommand_from ") + builds + "' -s l -r -d 'a C library to link'\n";
     out += std::string("complete -c calx -n '__fish_seen_subcommand_from ") + builds + "' -s L -r -a '(__fish_complete_directories)' -d 'a folder of C libraries'\n";
@@ -498,6 +544,21 @@ std::string fish() {
     out += std::string("complete -c calx -n '__fish_seen_subcommand_from ") + builds + "' -l target -r -a '" + targets() + "'\n";
     out += std::string("complete -c calx -n '__fish_seen_subcommand_from ") + builds + "' -l jobs -x -d 'how many processors to use at most'\n";
     out += "complete -c calx -n '__fish_seen_subcommand_from eval' -l release\n";
+    for (const char* o : {"save"}) {
+        out += std::string("complete -c calx -n '__fish_seen_subcommand_from test' -l ") + o + "\n";
+    }
+    for (const char* o : {"seed", "inputs", "replay", "workers"}) {
+        out += std::string("complete -c calx -n '__fish_seen_subcommand_from test' -l ") + o + " -r\n";
+    }
+    for (const char* o : {"contracts", "runtime"}) {
+        out += std::string("complete -c calx -n '__fish_seen_subcommand_from effects' -l ") + o + "\n";
+    }
+    out += "complete -c calx -n '__fish_seen_subcommand_from analyze' -a '(__fish_complete_suffix .calx)'\n";
+    for (const char* o : {"all", "json"}) {
+        out += std::string("complete -c calx -n '__fish_seen_subcommand_from analyze' -l ") + o + "\n";
+    }
+    out += "complete -c calx -n '__fish_seen_subcommand_from analyze' -l cpu -r -a '" + levels + "'\n";
+    out += "complete -c calx -n '__fish_seen_subcommand_from analyze' -l jobs -x -d 'how many processors to use at most'\n";
     for (const char* o : {"check", "nightly", "stable", "to", "rollback", "force"}) {
         out += std::string("complete -c calx -n '__fish_seen_subcommand_from update' -l ") + o + "\n";
     }
@@ -506,6 +567,9 @@ std::string fish() {
     out += "complete -c calx -n '__fish_seen_subcommand_from serve' -a '(__fish_complete_directories)'\n";
     out += "complete -c calx -n '__fish_seen_subcommand_from serve' -s p -l port -r\n";
     out += "complete -c calx -n '__fish_seen_subcommand_from serve' -s b -l bind -r\n";
+    out += "complete -c calx -n '__fish_seen_subcommand_from replay' -F\n";
+    out += "complete -c calx -n '__fish_seen_subcommand_from replay' -l release\n";
+    out += "complete -c calx -n '__fish_seen_subcommand_from replay' -l json\n";
     out += std::string("complete -c calx -n '__fish_seen_subcommand_from completions' -a '") + kShells + "'\n";
     return out;
 }
@@ -522,7 +586,7 @@ std::string powershell() {
            "    $result = { param($text, $tip) [System.Management.Automation.CompletionResult]::new($text, $text, 'ParameterValue', $tip) }\n"
            "    $files = {\n"
            "        Get-ChildItem -Path \"$wordToComplete*\" -ErrorAction SilentlyContinue |\n"
-           "            Where-Object { $_.PSIsContainer -or $_.Extension -eq '.calx' } |\n"
+           "            Where-Object { $_.PSIsContainer -or $_.Extension -eq '.calx' -or $words[1] -eq 'replay' } |\n"
            "            ForEach-Object { $p = Resolve-Path -Relative $_.FullName; & $result $p $p }\n"
            "    }\n"
            "    if ($first) {\n"
@@ -536,7 +600,11 @@ std::string powershell() {
            "        'uninstall' { '--yes' }\n"
            "        'clean' { '--keep-mb' }\n"
            "        'serve' { if ($wordToComplete -like '-*') { '" + std::string(kServeOptions) + "' } else { $null } }\n"
+           "        'replay' { if ($wordToComplete -like '-*') { '" + std::string(kReplayOptions) + "' } else { $null } }\n"
            "        { $_ -in 'doctor', 'version', 'help' } { '' }\n"
+           "        'test' { if ($wordToComplete -like '-*') { '" + std::string(kBuildOptions) + " " + kTestOptions + "' } else { $null } }\n"
+           "        'effects' { if ($wordToComplete -like '-*') { '" + std::string(kBuildOptions) + " " + kEffectsOptions + "' } else { $null } }\n"
+           "        'analyze' { if ($wordToComplete -like '-*') { '" + std::string(kAnalyzeOptions) + "' } else { $null } }\n"
            "        default { if ($wordToComplete -like '-*') { '" + std::string(kBuildOptions) + "' } else { $null } }\n"
            "    }\n"
            "    if ($null -eq $options) { & $files; return }\n"

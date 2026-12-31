@@ -1,0 +1,111 @@
+// The replay window of examples/replay from .NET, and what only .NET gets wrong, such as a handle given
+// back twice or by one thread while others use it. The C host and the .NET one open one library file,
+// and answer the same traces alike, with a call for each packet and with one for many.
+// mode: once
+// needs: dotnet
+// file: main.calx
+import std.env.{os, script, variable}
+import std.fs.{make_dir, make_dir_all, read, read_text, write, write_text}
+import std.path.{join, parent_dir}
+import std.process.{Command}
+
+fn run(exe: String, args: List<String>) -> String {
+    // What dotnet leaves in the home and temporary folders goes in the test's own, which the runner removes.
+    // The first time in a new home it would also make a certificate, in the real one.
+    let kept = join(parent_dir(script()!)!, "dotnet")
+    make_dir_all(kept.copy())!
+    var c = Command.new(exe).args(args).env("DOTNET_CLI_TELEMETRY_OPTOUT", "1").env("DOTNET_GENERATE_ASPNET_CERTIFICATE", "false").env("DOTNET_NOLOGO", "1")
+    for name in ["DOTNET_CLI_HOME", "XDG_DATA_HOME", "TMP", "TEMP", "TMPDIR"] {
+        c = c.env(name, kept.copy())
+    }
+    match c.output() {
+        ok(o) => {
+            let text = "{o.text()}{o.error_text()}".trim_end()
+            return if o.status.success() { text } else { "{text} [{o.status}]" }
+        },
+        err(e) => return "can't run {exe}: {e}",
+    }
+}
+
+fn compare(words: List<String>) -> String {
+    var all: List<String> = ["run", "examples/replay/compare.calx", "--"]
+    all.extend(words)
+    return run(variable("CALX") ?? String("calx"), all)
+}
+
+fn main() {
+    let traces = "examples/replay/traces"
+    let dir = parent_dir(script()!)!
+    let lib = join(dir.copy(), match os() {
+        "windows" => "replay.dll",
+        "macos" => "libreplay.dylib",
+        _ => "libreplay.so",
+    })
+    let calx = variable("CALX") ?? String("calx")
+    print(run(calx, ["build", "--cdylib", "examples/replay/exports.calx", "-o", lib.copy()]))
+
+    let c_host = join(dir.copy(), if os() == "windows" { "host.exe" } else { "c_host" })
+    var words: List<String> = ["-std=c11", "-Wall", "-Wextra", "-Werror", "-I", dir.copy(), "examples/replay/hosts/host.c"]
+    if os() == "windows" {
+        words.push(join(dir.copy(), "replay.lib"))
+    } else {
+        words.extend(["-L", dir.copy(), "-lreplay"])
+        words.push(if os() == "macos" { "-Wl,-rpath,@loader_path" } else { "-Wl,-rpath,$ORIGIN" })
+    }
+    words.extend(["-o", c_host.copy()])
+    print(run(variable("CALX_CC") ?? String("clang"), words))
+
+    // Built outside the checkout, where its `bin` and `obj` don't belong.
+    let project = join(dir.copy(), "host")
+    make_dir(project.copy())!
+    for name in ["Host.cs", "Host.csproj"] {
+        write(join(project.copy(), name), read("examples/replay/hosts/dotnet/{name}")!)!
+    }
+    let host = join(project.copy(), "out")
+    let built = run("dotnet", ["build", "-c", "Release", "-v", "quiet", "-o", host.copy(), "--disable-build-servers", join(project, "Host.csproj")])
+    println("host: {built.contains("0 Error(s)")} {built.contains("0 Warning(s)")}")    // out: host: true true
+    let dll = join(host, "Host.dll")
+
+    println(run("dotnet", [dll.copy(), lib.copy()]))
+    // out: new: 0
+    // out: push: 0
+    // out: cut short: 4
+    // out: one of three cut short: 4, each 0 4 0
+    // out: given back: 1
+    // out: a call with a handle given back is refused
+    // out: its number: 2
+    // out: bad config: 10, True
+    // out: forgotten: 2
+    // out: other answers while it was given back: 0, given back: 3
+
+    // The C host opens the library that's beside it, which is the file the .NET one is given.
+    for name in ["story", "refused_frame"] {
+        let trace = "{traces}/{name}.trace"
+        let right = (read_text("{traces}/{name}.answers")! ?? String()).lines()
+        for most in ["1", "3"] {
+            let from_c = run(c_host.copy(), [trace.copy(), String(most)]).lines()
+            let from_dotnet = run("dotnet", [dll.copy(), lib.copy(), trace.copy(), String(most)]).lines()
+            println("{name}, up to {most} to a call: {from_c == right} {from_dotnet == right}")
+        }
+    }
+    // out: story, up to 1 to a call: true true
+    // out: story, up to 3 to a call: true true
+    // out: refused_frame, up to 1 to a call: true true
+    // out: refused_frame, up to 3 to a call: true true
+    for seed in 2000..2006 {
+        let trace = join(dir.copy(), "{seed}.trace")
+        let found = join(dir.copy(), "{seed}.answers")
+        print(compare(["write", "{seed}", "300", trace.copy()]))
+        let most = "{seed % 2 * 9 + 1}"
+        let from_c = run(c_host.copy(), [trace.copy(), most.copy()])
+        let from_dotnet = run("dotnet", [dll.copy(), lib.copy(), trace.copy(), most])
+        if from_c.lines() != from_dotnet.lines() {
+            println("{seed}: the two hosts got other answers")
+        }
+        write_text(found.copy(), from_dotnet)!
+        let held = compare(["judge", trace, found])
+        if not held.ends_with("no difference") {
+            println("{seed}: {held}")
+        }
+    }
+}

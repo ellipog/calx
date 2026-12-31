@@ -1,0 +1,57 @@
+// A pool's owner submits a buffer to a device while another thread borrows it, in every order there
+// is: never do both have it, and never are both refused, also when the buffer was submitted before.
+import std.buffers.{Borrowed, BufferId, BufferPool, Link}
+import std.schedule.{explore}
+import std.thread.{Task}
+
+struct Borrows {
+    link: Link
+    id: BufferId
+    to: Sender<Borrowed>
+}
+
+impl Task for Borrows {
+    fn run(own self) {
+        var to = self.to
+        match self.link.borrow(self.id) {
+            ok(b) => to.send(b),
+            err(_) => {},
+        }
+    }
+}
+
+fn both(submitted_before: bool) {
+    var pool = BufferPool.new(1, 8)
+    let id = pool.take()!
+    if submitted_before {
+        let first = pool.submit(id)!
+        pool.signal(first)!
+    }
+    var held = Receiver<Borrowed>()
+    let t = unsafe { Thread.spawn(Borrows { link: pool.link(), id: id, to: held.sender() }) }
+    let number = match pool.submit(id) {
+        ok(n) => n,
+        err(_) => 0u64,
+    }
+    t.join()
+    let b = held.next()
+    assert(number == 0 or b == none, "a device and a reader both have it")
+    assert(number != 0 or b != none, "neither has it")
+    if number != 0 {
+        pool.signal(number)!
+    }
+    pool.release(id)!
+}
+
+fn main() {
+    for before in [false, true] {
+        let r = explore(|| both(before))
+        let how = match r.outcome {
+            Failed { why, .. } => "Failed: {why}",
+            _ => "{r.outcome}",
+        }
+        println("submitted before {before}: {how}")
+    }
+    // out: submitted before false: Verified
+    // out: submitted before true: Verified
+}

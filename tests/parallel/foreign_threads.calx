@@ -1,0 +1,90 @@
+// A program whose C calls it back on threads of its own, each of which runs `parallel for` while the main
+// thread does. The workers are the main thread's, so a loop on any other thread runs there alone, whoever
+// started it. Two threads on the same workers would give out each other's chunks or wait for ever.
+// file: main.calx
+extern "C" {
+    fn threads_start(n: i32, times: i32, call: extern "C" fn(u64) -> u64)
+    fn threads_join() -> i32
+}
+
+@export_c
+pub fn squares(n: u64) -> u64 {
+    var out = List<u64>()
+    for i in 0..n {
+        out.push(i)
+    }
+    parallel for i in 0..out.len() {
+        out[i] *= out[i]
+    }
+    var sum: u64 = 0
+    for x in out {
+        sum += x
+    }
+    return sum
+}
+
+fn main() {
+    println("{squares(20000)}")    // out: 2666466670000
+    unsafe { threads_start(4, 200, squares) }
+    var wrong = 0
+    for _ in 0..400 {
+        if squares(20000) != 2666466670000 {
+            wrong += 1
+        }
+    }
+    println("{wrong} wrong here, {unsafe { threads_join() }} there")    // out: 0 wrong here, 0 there
+}
+
+// file: calx.toml
+[package]
+name = "foreign"
+version = "0.1.0"
+
+[c]
+sources = ["threads.c"]
+
+// file: threads.c
+#include <stdint.h>
+
+typedef uint64_t (*call_fn)(uint64_t);
+static call_fn call;
+static int count, times, wrong;
+
+static void work(void) {
+    for (int i = 0; i < times; i++) {
+        if (call(20000) != 2666466670000u) __atomic_fetch_add(&wrong, 1, __ATOMIC_RELAXED);
+    }
+}
+
+#ifdef _WIN32
+#include <windows.h>
+static HANDLE threads[16];
+static DWORD WINAPI run(void* p) {
+    (void)p;
+    work();
+    return 0;
+}
+static void start(int i) { threads[i] = CreateThread(0, 0, run, 0, 0, 0); }
+static void join(int i) { WaitForSingleObject(threads[i], INFINITE); }
+#else
+#include <pthread.h>
+static pthread_t threads[16];
+static void* run(void* p) {
+    work();
+    return p;
+}
+static void start(int i) { pthread_create(&threads[i], 0, run, 0); }
+static void join(int i) { pthread_join(threads[i], 0); }
+#endif
+
+void threads_start(int n, int t, call_fn c) {
+    count = n;
+    times = t;
+    call = c;
+    for (int i = 0; i < n; i++) start(i);
+}
+
+int threads_join(void) {
+    for (int i = 0; i < count; i++) join(i);
+    return wrong;
+}

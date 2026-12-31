@@ -8,7 +8,7 @@
  * step from a table read whole each time, so the time doesn't depend on the private key's bits,
  * and the Chinese remainder theorem for decryption. Contexts are bytes the caller owns, a
  * `List<u8>` in std.crypto, copied in and out here, so they need no alignment. */
-#include "calx_rt.h"
+#include "calx_rt_internal.h"
 
 #include <string.h>
 
@@ -36,6 +36,7 @@ __declspec(dllimport) long __stdcall BCryptGenRandom(void* hAlgorithm, unsigned 
 #include <arm_neon.h>
 #define CX_ARM 1
 #endif
+#include "calx_probe.h"
 
 /* --- random bytes -------------------------------------------------------------------------- */
 
@@ -61,7 +62,7 @@ void cx_crypto_random(cx_u8* p, cx_usize n) {
     }
 #else
     while (n) {
-        ssize_t got = getrandom(p, n, 0);
+        ssize_t got = cx_linux_random(p, n);
         if (got < 0) {
             if (errno == EINTR) continue;
             cx_panic_capacity();

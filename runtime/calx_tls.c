@@ -27,6 +27,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include "calx_probe.h"
 
 CX_COLD void cx_panic_text(const char* at, const char* message);
 

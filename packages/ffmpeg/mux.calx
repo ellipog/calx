@@ -1,0 +1,540 @@
+/// Puts encoded packets in a file, as they are, with the times and keyframes they came with.
+///
+/// ```text
+/// let tools = find()!
+/// var m = Muxer.open(tools, "clip.mp4", Clip { container: Container.Mp4, video: some(VideoTrack {}), audio: [], tags: [] })!
+/// for p in packets {
+///     m.write(p)!
+/// }
+/// let done = m.finish()!
+/// ```
+///
+/// The packets go to `ffmpeg` one at a time, so a long clip takes no more memory than a short one. The
+/// file is written beside its place as `NAME.part`, and takes its name once it's whole, on the disk and
+/// read back. Whatever stops it before then leaves nothing under that name.
+import aac.{SAMPLES}
+import carrier
+import carrier.{Entry, Piece}
+import h264
+import h264.{Sets}
+import media.packet.{Packet}
+import media.time.{rescale, Round, TICKS}
+import part.{Part}
+import probe.{Info, Kind, probe, Tag}
+import std.process.{Child, Stdio}
+import tools.{file_url, last_lines, MediaError, started, Tools}
+
+pub enum Container {
+    /// Every player opens it. What's written before it's finished can't be read, so a crash loses it all.
+    Mp4
+    /// Matroska. What's written can be read up to where it stops. It counts in whole milliseconds, and
+    /// times are rounded to the nearest one.
+    Matroska
+    /// MP4 in pieces, one from each keyframe, which can be read up to where it stops, as Matroska can.
+    Pieces
+}
+
+/// What the packets of a sound track are.
+pub enum Sound {
+    /// AAC without headers, and its `AudioSpecificConfig`, which `aac.config` makes for the usual kind.
+    Aac(List<u8>)
+    /// Samples as they are, one of each channel after another, low byte first.
+    Int16
+    Float32
+}
+
+pub struct VideoTrack {
+    /// H.264's parameter sets, as `Encoder.header` gives them, or nothing when keyframes have them.
+    pub header: List<u8> = []
+    /// How many units of the file's times there are in a second. The default is exact for every whole
+    /// frame rate up to 60 and a few above it. For 60000/1001 frames a second it's 60000.
+    ///
+    /// MP4 can't have two pictures more than 2,147,483,647 units apart: 6.6 hours with the default, and 2.1
+    /// seconds in nanoseconds, so a screen that stands still for longer is refused there. Matroska can.
+    pub scale: u32 = 90000
+    pub title: String = ""
+}
+
+pub struct AudioTrack {
+    pub sound: Sound
+    pub rate: u32
+    pub channels: u32
+    /// Encode samples as AAC with this many bits a second, or 0 to keep them as they are.
+    pub aac_bits: u32 = 0
+    pub title: String = ""
+    /// Three letters, as `eng`, or nothing.
+    pub language: String = ""
+}
+
+/// What goes in the file. A packet's `track` is 0 for the video, and from 1 for `audio` in order.
+pub struct Clip {
+    pub container: Container
+    pub video: VideoTrack?
+    pub audio: List<AudioTrack>
+    /// The file's own tags, such as `title` and `comment`. MP4 has a fixed set of names, and `Written`
+    /// says which weren't kept.
+    pub tags: List<Tag>
+    /// The time that becomes 0, in ticks. Without one it's the first packet's. No packet is shown or
+    /// heard before it, though pictures can be decoded earlier.
+    pub start: i64? = none
+}
+
+/// What's in the finished file. A track of sound that got no packets can be missing from it.
+pub struct Written {
+    pub info: Info
+    pub video_packets: u64
+    pub audio_packets: u64
+    /// Times that weren't a whole number of the track's units, and were rounded to the nearest. Each is
+    /// worked out from the start, so the error never adds up.
+    pub rounded: u64
+    /// Samples of silence put in where a track of samples had none.
+    pub filled: u64
+    /// Tags the container has no place for.
+    pub lost_tags: List<String>
+}
+
+// Pictures are decoded ahead of the ones shown before them, so the first can be decoded before 0, and
+// the carrier has no times below 0. So it's all this many seconds later there, and ffmpeg takes them off.
+const AHEAD: i64 = 10
+// The longest silence that's put in, in seconds. A longer one is a mistake in the times.
+const MOST_SILENCE: i64 = 3600
+// The most sound that's kept back until the video's first packet says how it's encoded, in bytes.
+const MOST_KEPT: usize = 64 << 20
+// The most sizes and rates that fit where they're kept.
+const MAX_SCALE: u32 = 1000000000
+
+struct Heard {
+    next: i64? = none
+}
+
+// How far apart two times in a row can be in MP4, in units. FFmpeg reads a longer step as one back.
+const MOST_STEP: i64 = 0x7FFFFFFF
+
+@handle
+pub struct Muxer {
+    tools: Tools
+    part: Part
+    clip: Clip
+    sets: Sets
+    child: Child? = none
+    // The start in ticks, once it's known.
+    zero: i64? = none
+    pieces: u32 = 0
+    last_dts: i64? = none
+    heard: List<Heard>
+    // What came before the video's first packet, and how many bytes that is.
+    kept: List<(Piece, List<u8>)>? = none
+    kept_bytes: usize = 0
+    video_packets: u64 = 0
+    audio_packets: u64 = 0
+    rounded: u64 = 0
+    filled: u64 = 0
+    // `ffmpeg` has written all of the file and said nothing is wrong.
+    is_closed: bool = false
+    ended: bool = false
+}
+
+impl Muxer {
+    /// Gets ready to write the file `at`. Fails with `Exists` if there's one, and never replaces it.
+    pub fn open(tools: Tools, at: String, clip: own Clip) -> Muxer ! MediaError {
+        try check(clip)
+        let part = try Part.new(at)
+        var sets = Sets {}
+        if let v = clip.video {
+            sets = h264.content(v.header).sets
+        }
+        var heard = List<Heard>()
+        for _ in clip.audio {
+            heard.push(Heard {})
+        }
+        return Muxer { tools: tools.copy(), part: part, zero: clip.start, clip: clip, sets: sets, heard: heard }
+    }
+
+    /// Adds a packet. Those of one track come in the order they're decoded, and those of different tracks
+    /// roughly by their times. After an error the file can't be finished.
+    ///
+    /// It waits until `ffmpeg` has taken the packet, for as long as that takes, so a disk that stands still
+    /// holds up whoever calls this. A recorder calls it from a thread of its own.
+    pub fn write(mut self, p: Packet) ! MediaError {
+        if self.ended {
+            fail MediaError.BadInput("the file has ended")
+        }
+        if let err(e) = self.add(p) {
+            self.cancel()
+            fail e
+        }
+    }
+
+    fn add(mut self, p: Packet) ! MediaError {
+        let zero = self.zero ?? p.pts
+        self.zero = some(zero)
+        if p.pts < zero {
+            fail MediaError.BadInput("packet {p.id} of track {p.track} starts before the clip does")
+        }
+        if p.data.len() > 0x7FFFFFFF {
+            fail MediaError.BadInput("packet {p.id} has {p.data.len()} bytes")
+        }
+        if p.track == 0 {
+            try self.add_video(p, zero)
+        } else {
+            try self.add_audio(p, zero)
+        }
+    }
+
+    // A time as a whole number of a track's units from the start.
+    fn units(mut self, t: i64, zero: i64, scale: u32) -> i64 ! MediaError {
+        let since = t.checked_sub(zero) else fail MediaError.BadInput("the time {t} is too far from {zero}")
+        let near = rescale(since, i64(scale), TICKS, Round.Near)
+        let u = near else fail MediaError.BadInput("the time {t} is too far from {zero}")
+        if rescale(since, i64(scale), TICKS, Round.Down) != rescale(since, i64(scale), TICKS, Round.Up) {
+            self.rounded += 1
+        }
+        return u
+    }
+
+    fn add_video(mut self, p: Packet, zero: i64) ! MediaError {
+        let v = self.clip.video?.scale else fail MediaError.BadInput("packet {p.id} is video, and the clip has none")
+        let c = h264.content(p.data)
+        if not c.picture {
+            fail MediaError.BadInput("packet {p.id} has no picture of H.264 with start codes in it")
+        }
+        if c.idr != p.key {
+            fail MediaError.BadInput("packet {p.id} {if p.key { "says it's a keyframe and isn't" } else { "is a keyframe and doesn't say so" }}")
+        }
+        if self.video_packets == 0 and not p.key {
+            fail MediaError.BadInput("the video starts with packet {p.id}, which isn't a keyframe")
+        }
+        if not self.sets.is_whole() and self.child == none {
+            self.sets = c.sets.copy()
+        }
+        // A file has one description of its video, so what comes after another can't be decoded with it.
+        if (not c.sets.sps.is_empty() and c.sets.sps != self.sets.sps) or (not c.sets.pps.is_empty() and c.sets.pps != self.sets.pps) {
+            fail MediaError.Incompatible(["the video's parameter sets change at packet {p.id}"])
+        }
+        let dts = try self.units(p.dts, zero, v)
+        let pts = try self.units(p.pts, zero, v)
+        let end = try self.units(p.end(), zero, v)
+        if p.pts < p.dts {
+            fail MediaError.BadInput("packet {p.id} is decoded after it's shown")
+        }
+        if dts < 0 - AHEAD * i64(v) {
+            fail MediaError.BadInput("packet {p.id} is decoded over {AHEAD} seconds before the clip starts")
+        }
+        if let last = self.last_dts {
+            if dts <= last {
+                fail MediaError.BadInput("packet {p.id} is decoded at {dts} and the one before it at {last}, in units of 1/{v} of a second")
+            }
+            try self.check_step(p, dts - last, v)
+        }
+        if pts - dts > i64(i32.MAX) or end - pts > i64(i32.MAX) or end < pts {
+            fail MediaError.BadInput("packet {p.id} lasts too long, or is shown too long after it's decoded")
+        }
+        self.last_dts = some(dts)
+        self.video_packets += 1
+        let piece = Piece { track: 0, dts: u64.wrap(dts + AHEAD * i64(v)), later: i32.wrap(pts - dts), duration: u32.wrap(end - pts), key: p.key }
+        try self.send(piece, h264.with_lengths(p.data))
+    }
+
+    // Refuses what comes so long after the one before it that the file couldn't say when.
+    fn check_step(self, p: Packet, step: i64, scale: u32) ! MediaError {
+        if self.clip.container != Container.Matroska and step > MOST_STEP {
+            fail MediaError.BadInput("nothing for {step / i64(scale)} seconds before packet {p.id} of track {p.track}, more than MP4 can say in units of 1/{scale} of a second")
+        }
+    }
+
+    fn add_audio(mut self, p: Packet, zero: i64) ! MediaError {
+        let i = usize(p.track) - 1
+        if i >= self.clip.audio.len() {
+            fail MediaError.BadInput("packet {p.id} is of track {p.track}, and the clip has {self.clip.audio.len()} of sound")
+        }
+        let rate = self.clip.audio[i].rate
+        // The bytes of one moment, or 0 for AAC.
+        let step = usize(self.clip.audio[i].channels) * match self.clip.audio[i].sound {
+            Aac(_) => 0,
+            Int16 => 2,
+            Float32 => 4,
+        }
+        if p.data.is_empty() or (step > 0 and p.data.len() % step != 0) {
+            fail MediaError.BadInput("packet {p.id} has {p.data.len()} bytes, which isn't a number of samples")
+        }
+        let count = if step == 0 { i64(SAMPLES) } else { i64.wrap(p.data.len() / step) }
+        var at = try self.units(p.pts, zero, rate)
+        // Times are read from a clock, and a sample or two early or late is how it was read. The track goes
+        // on from its last sample then. It never goes further from its times than this.
+        let slack = i64(rate) / 1000
+        if let next = self.heard[i].next {
+            let gap = at - next
+            if gap < 0 - slack {
+                fail MediaError.BadInput("packet {p.id} of track {p.track} starts {0 - gap} samples before the one before it ends")
+            }
+            if gap <= slack {
+                at = next
+            } else if step == 0 {
+                try self.check_step(p, gap + count, rate)
+            } else {
+                if gap > MOST_SILENCE * i64(rate) {
+                    fail MediaError.BadInput("nothing for {gap / i64(rate)} seconds before packet {p.id} of track {p.track}")
+                }
+                // MP4 has no holes in a track of samples: they'd all be heard early after one.
+                var from = next
+                while from < at {
+                    let n = (at - from).min(i64(rate))
+                    let quiet = self.sound_piece(i, from, n)
+                    try self.send(quiet, [0; usize.wrap(n) * step])
+                    from += n
+                }
+                self.filled += u64.wrap(gap)
+            }
+        }
+        self.heard[i].next = some(at + count)
+        self.audio_packets += 1
+        let piece = self.sound_piece(i, at, count)
+        try self.send(piece, p.data.copy())
+    }
+
+    fn sound_piece(self, i: usize, at: i64, count: i64) -> Piece {
+        let before: usize = if self.clip.video == none { 0 } else { 1 }
+        let ahead = AHEAD * i64(self.clip.audio[i].rate)
+        return Piece { track: before + i, dts: u64.wrap(at + ahead), later: 0, duration: u32.wrap(count), key: true }
+    }
+
+    fn send(mut self, p: Piece, data: own List<u8>) ! MediaError {
+        if self.child == none {
+            if self.clip.video != none and self.video_packets == 0 and not self.sets.is_whole() {
+                self.kept_bytes += data.len()
+                if self.kept_bytes > MOST_KEPT {
+                    fail MediaError.BadInput("there are {self.kept_bytes} bytes of sound before the first picture")
+                }
+                var kept: List<(Piece, List<u8>)> = self.kept.take() ?? []
+                kept.push((p, data))
+                self.kept = some(kept)
+                return
+            }
+            try self.start()
+            if let kept = self.kept.take() {
+                for (piece, bytes) in kept {
+                    try self.pass(piece, bytes)
+                }
+            }
+        }
+        try self.pass(p, data)
+    }
+
+    fn pass(mut self, p: Piece, data: List<u8>) ! MediaError {
+        let number = self.pieces.checked_add(1) else fail MediaError.BadInput("there are over {u32.MAX} packets")
+        self.pieces = number
+        var out = List<u8>()
+        out.reserve(data.len() + 160)
+        carrier.put_piece(mut out, self.pieces, p, data)
+        if let c = self.child {
+            if let err(_) = c.write(out) {
+                fail self.why()
+            }
+        }
+    }
+
+    // Why ffmpeg stopped, which it says as it ends.
+    fn why(mut self) -> MediaError {
+        var c = self.child.take() else return MediaError.Failed("it isn't running")
+        if c.wait_timeout(5000) == none {
+            c.kill()
+        }
+        return MediaError.Failed(last_lines(c.wait().error_text()))
+    }
+
+    // Starts ffmpeg, once the video's parameter sets are known.
+    fn start(mut self) ! MediaError {
+        var tracks = List<carrier.Track>()
+        var args: List<String> = ["-copyts", "-itsoffset", "-{AHEAD}", "-f", "mp4", "-i", "pipe:0", "-map", "0", "-map_metadata", "-1", "-c", "copy"]
+        var movie: u64 = 1
+        if let v = self.clip.video {
+            let s = h264.shape(self.sets.sps)
+            if not self.sets.is_whole() or s == none {
+                fail MediaError.BadInput("the video has no parameter sets, in its header or its first packet")
+            }
+            // What describes them has 16 bits for each size and 8 for how many there are.
+            if s!.width > 65535 or s!.height > 65535 or self.sets.sps.len() > 65535 or self.sets.pps.len() > 255 or self.sets.pps.any(|p| p.len() > 65535) {
+                fail MediaError.BadInput("the video's parameter sets are too large, or too many")
+            }
+            tracks.push(carrier.Track { scale: v.scale, entry: Entry.Avc { width: s!.width, height: s!.height, config: h264.config(self.sets) } })
+            args.extend(["-video_track_timescale", "{v.scale}"])
+            movie = common(movie, u64(v.scale))
+            name(mut args, "v:0", v.title, "")
+        }
+        for i in 0..self.clip.audio.len() {
+            let a = self.clip.audio[i].copy()
+            tracks.push(carrier.Track {
+                scale: a.rate,
+                entry: match a.sound {
+                    Aac(config) => Entry.Aac { rate: a.rate, channels: a.channels, config: config.copy() },
+                    Int16 => Entry.Pcm { rate: a.rate, channels: a.channels, float: false },
+                    Float32 => Entry.Pcm { rate: a.rate, channels: a.channels, float: true },
+                },
+            })
+            if a.aac_bits > 0 {
+                args.extend(["-c:a:{i}", "aac", "-b:a:{i}", "{a.aac_bits}"])
+            }
+            movie = common(movie, u64(a.rate))
+            name(mut args, "a:{i}", a.title, a.language)
+        }
+        for t in self.clip.tags {
+            args.extend(["-metadata", "{t.name}={t.value}"])
+        }
+        // Where a track starts is kept in units of the whole file's, which are milliseconds unless it's told.
+        match self.clip.container {
+            Mp4 => args.extend(["-f", "mp4", "-movie_timescale", "{movie}"]),
+            Pieces => args.extend(["-f", "mp4", "-movie_timescale", "{movie}", "-movflags", "+frag_keyframe+delay_moov+default_base_moof"]),
+            Matroska => args.extend(["-f", "matroska"]),
+        }
+        args.extend(["-y", file_url(self.part.path())])
+        let command = self.tools.ffmpeg_command(args).stdin(Stdio.Pipe).stdout(Stdio.Null).stderr(Stdio.Pipe)
+        match command.spawn() {
+            ok(c) => self.child = some(c),
+            err(e) => fail started(e),
+        }
+        if let c = self.child {
+            if let err(_) = c.write(carrier.header(tracks)) {
+                fail self.why()
+            }
+        }
+    }
+
+    /// Ends the file, checks that it can be read and holds what it was given, and gives it its name. If that
+    /// fails once `ffmpeg` has ended the file, as when another file took the name meanwhile, it stays as
+    /// `NAME.part`.
+    pub fn finish(mut self) -> Written ! MediaError {
+        if self.ended {
+            fail MediaError.BadInput("the file has ended")
+        }
+        return match self.end() {
+            ok(w) => w,
+            err(e) => {
+                if self.is_closed {
+                    self.part.keep()
+                }
+                self.cancel()
+                fail e
+            }
+        }
+    }
+
+    fn end(mut self) -> Written ! MediaError {
+        if self.clip.video != none and self.video_packets == 0 and self.audio_packets > 0 {
+            fail MediaError.BadInput("no picture was written")
+        }
+        var c = self.child else fail MediaError.BadInput("no packet was written")
+        c.close_input()
+        if c.wait_timeout(self.tools.limit_ms) == none {
+            fail MediaError.TooLong("ending the file")
+        }
+        self.child = none
+        let o = c.wait()
+        let said = o.error_text()
+        if not o.status.success() or not said.trim().is_empty() {
+            fail MediaError.Failed(last_lines(said))
+        }
+        self.is_closed = true
+        let info = try probe(self.tools, self.part.path())
+        let video = info.of(Kind.Video)
+        let pictures: usize = if self.clip.video == none { 0 } else { 1 }
+        // MP4 leaves out a track that nothing came for, as from a microphone that's off.
+        let sounds = info.of(Kind.Audio).len()
+        if video.len() != pictures or (sounds != self.clip.audio.len() and sounds != self.heard.count(|h| h.next != none)) {
+            fail MediaError.Failed("the file has {info.streams.len()} streams, not what it was given")
+        }
+        if pictures == 1 and (video[0].packets ?? self.video_packets) != self.video_packets {
+            fail MediaError.Failed("the file has {video[0].packets} pictures of {self.video_packets}")
+        }
+        var lost = List<String>()
+        for t in self.clip.tags {
+            if info.tag(t.name) != some(t.value.copy()) {
+                lost.push(t.name.copy())
+            }
+        }
+        try self.part.settle()
+        self.ended = true
+        return Written {
+            info: info, video_packets: self.video_packets, audio_packets: self.audio_packets, rounded: self.rounded,
+            filled: self.filled, lost_tags: lost,
+        }
+    }
+
+    /// Stops and leaves nothing behind. Also what happens to one that's never finished.
+    pub fn cancel(mut self) {
+        self.ended = true
+        if let c = self.child.take() {
+            var running = c
+            running.kill()
+            _ = running.wait()
+        }
+        self.part.discard()
+    }
+
+    fn drop(mut self) {
+        if not self.ended {
+            self.cancel()
+        }
+    }
+}
+
+// Checks what can be told before any packet comes.
+fn check(clip: Clip) ! MediaError {
+    if clip.video == none and clip.audio.is_empty() {
+        fail MediaError.BadInput("the clip has no tracks")
+    }
+    if let v = clip.video {
+        if v.scale == 0 or v.scale > MAX_SCALE {
+            fail MediaError.BadInput("the video can't count in 1/{v.scale} of a second")
+        }
+        if not v.header.is_empty() and not h264.content(v.header).sets.is_whole() {
+            fail MediaError.BadInput("the video's header isn't H.264's parameter sets")
+        }
+    }
+    if clip.audio.len() > 255 {
+        fail MediaError.BadInput("the clip has {clip.audio.len()} tracks of sound")
+    }
+    for a in clip.audio {
+        if a.rate < 1000 or a.rate > 768000 or a.channels == 0 or a.channels > 64 {
+            fail MediaError.BadInput("sound with {a.channels} channels at {a.rate} samples a second")
+        }
+        if let Aac(config) = a.sound {
+            if config.len() < 2 or config.len() > 64 {
+                fail MediaError.BadInput("AAC needs its AudioSpecificConfig, of 2 bytes or more")
+            }
+            if a.aac_bits > 0 {
+                fail MediaError.BadInput("the sound is AAC already")
+            }
+        }
+        if not a.language.is_empty() and a.language.len() != 3 {
+            fail MediaError.BadInput("a language has three letters, as `eng`, not `{a.language}`")
+        }
+    }
+    for t in clip.tags {
+        if t.name.is_empty() or t.name.contains("=") {
+            fail MediaError.BadInput("a tag can't be called `{t.name}`")
+        }
+    }
+}
+
+// A track's title is where each container has it: MP4 has only what its handler is called.
+fn name(args: mut List<String>, stream: String, title: String, language: String) {
+    if not title.is_empty() {
+        args.extend(["-metadata:s:{stream}", "title={title}", "-metadata:s:{stream}", "handler_name={title}"])
+    }
+    if not language.is_empty() {
+        args.extend(["-metadata:s:{stream}", "language={language}"])
+    }
+}
+
+// The least units that both divide, or microseconds when there's none that's small enough.
+fn common(a: u64, b: u64) -> u64 {
+    var x = a
+    var y = b
+    while y != 0 {
+        let rest = x % y
+        x = y
+        y = rest
+    }
+    let all = a / x * b
+    return if all > 100000000 { 1000000 } else { all }
+}

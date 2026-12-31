@@ -103,6 +103,12 @@ bool append_utf8(std::string& out, std::uint32_t cp) {
 }
 
 bool format_float_exact(double d, bool is_f32, std::string& out) {
+#if defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__) && __ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__ < 130300
+    // macOS has std::to_chars for floats since 13.3, and the released compiler runs on 11, so the
+    // program formats the number as it runs (CLX-957).
+    (void)d, (void)is_f32, (void)out;
+    return false;
+#else
     if (std::isnan(d) || std::isinf(d)) return false;  // let native runtime handle NaN/Infinity formatting
     // Avoid scientific notation edge cases where Calx's Java-style float printer differs from std::to_chars.
     double ad = std::fabs(d);
@@ -116,6 +122,7 @@ bool format_float_exact(double d, bool is_f32, std::string& out) {
     out.append(sv);
     if (sv.find('.') == std::string_view::npos) out.append(".0");
     return true;
+#endif
 }
 
 bool format_val(const Val& v, std::string& out, bool quoted_str = false) {
@@ -953,8 +960,14 @@ private:
                         }
                     }
                     if (e->type->kind == TypeKind::float_ && a.kind == Val::Kind::int_) {
-                        double d = a.type->is_signed ? static_cast<double>(as_i64(a)) : static_cast<double>(as_u64(a));
-                        out = make_float(d, e->type);
+                        // Round to the requested precision before storing the result in a double.
+                        if (e->type->bits == 32) {
+                            float f = a.type->is_signed ? static_cast<float>(as_i64(a)) : static_cast<float>(as_u64(a));
+                            out = make_float(f, e->type);
+                        } else {
+                            double d = a.type->is_signed ? static_cast<double>(as_i64(a)) : static_cast<double>(as_u64(a));
+                            out = make_float(d, e->type);
+                        }
                         return Flow::normal;
                     }
                     if (e->type->kind == TypeKind::float_ && a.kind == Val::Kind::float_) {

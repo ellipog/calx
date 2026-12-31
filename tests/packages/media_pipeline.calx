@@ -1,0 +1,16 @@
+// The example examples/pipeline, a recorder with everything around it made up: its tests, in debug and
+// release, but for those that media_pipeline_faults.calx has, as one test may not take long.
+// mode: once
+import std.env.{variable}
+import std.process.{Command}
+
+fn main() {
+    let args: List<String> = [
+        "run", "tests/run.calx", "--", "-j", "2", "--modes", "debug,release", "examples/pipeline/tests/commands.calx", "examples/pipeline/tests/end_to_end.calx", "examples/pipeline/tests/on_disk.calx", "examples/pipeline/tests/scope.calx",
+    ]
+    let o = Command.new(variable("CALX") ?? String("calx")).args(args).output()!
+    let said = "{o.text()}{o.error_text()}".trim_end()
+    let last = said[(said.find_last("\n") ?? 0)..].trim()
+    println(if last.starts_with("8 passed, 0 failed (") { String("all passed") } else { said })
+    // out: all passed
+}

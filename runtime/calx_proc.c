@@ -104,6 +104,7 @@ extern char** environ;
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include "calx_probe.h"
 
 CX_COLD void cx_panic_text(const char* at, const char* message);
 
@@ -1748,7 +1749,7 @@ static DWORD setup_elevated(int undo) {
     info.lpFile = exe;
     info.lpParameters = undo ? SETUP_ARG L" undo" : SETUP_ARG L" do";
     info.nShow = SW_HIDE;
-    if (!run(&info)) return GetLastError();
+    if (!CX_PROBED(SYSTEM, run(&info))) return GetLastError();
     DWORD code = ERROR_GEN_FAILURE;
     if (info.hProcess) {
         WaitForSingleObject(info.hProcess, INFINITE);
@@ -1878,7 +1879,7 @@ static HANDLE pipe_link(PSID container) {
     ustr n = {(USHORT)(wcslen(at) * 2), (USHORT)(wcslen(at) * 2 + 2), at};
     oattrs oa = {sizeof oa, NULL, &n, 0x40 /* OBJ_CASE_INSENSITIVE */, sd, NULL};
     HANDLE link = NULL;
-    LONG st = make(&link, 0xF0001 /* SYMBOLIC_LINK_ALL_ACCESS */, &oa, &t);
+    LONG st = CX_PROBED(SYSTEM, make(&link, 0xF0001 /* SYMBOLIC_LINK_ALL_ACCESS */, &oa, &t));
     LocalFree(sd);
     w_free(&target);
     return st < 0 ? NULL : link;
@@ -2406,7 +2407,8 @@ static void pump(proc** ps, size_t n, cx_u64 until) {
             q->exit_seen = 1;
             saw_exit(q);
         } else {
-            stream* s = CONTAINING_RECORD(e[k].lpOverlapped, stream, ov);
+            /* As CONTAINING_RECORD, which takes the field's address in a struct at null. */
+            stream* s = (stream*)((char*)e[k].lpOverlapped - offsetof(stream, ov));
             io_done(s, e[k].dwNumberOfBytesTransferred);
             if (s->index == 1) {
                 pump_heard(s->owner);
@@ -5429,12 +5431,15 @@ void cx_proc_machine_memory(cx_u64* out) {
     FILE* f = fopen("/proc/meminfo", "re");
     if (!f) return;
     char line[256];
-    unsigned long long kb;
+    unsigned long long kb, spare = 0;
     while (fgets(line, sizeof line, f)) {
         if (sscanf(line, "MemTotal: %llu", &kb) == 1) out[0] = (cx_u64)kb * 1024;
         else if (sscanf(line, "MemAvailable: %llu", &kb) == 1) out[1] = (cx_u64)kb * 1024;
+        else if (sscanf(line, "MemFree: %llu", &kb) == 1 || sscanf(line, "Cached: %llu", &kb) == 1) spare += kb;
     }
     fclose(f);
+    /* Before Linux 3.14, which has no estimate: what's free, and the files it keeps in memory. */
+    if (!out[1]) out[1] = (cx_u64)spare * 1024;
 #endif
 }
 

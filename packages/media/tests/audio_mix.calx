@@ -1,0 +1,162 @@
+// Mixing in media.audio: a mix is the exact sum of its tracks at their gains, held against the same in
+// integers with no limit. It's rounded once and cut off once, it doesn't depend on the order, and a
+// track is never changed by another.
+module tests.audio_mix
+
+import audio.{Gain, Mixer, MOST_TRACKS}
+import std.bigint.{BigInt}
+import std.random.{Random}
+
+struct Track {
+    samples: List<i32>
+    gain: Gain
+}
+
+// Sample `i` of a mix with `bits` bits, from integers of any size.
+fn slow_mix(tracks: List<Track>, i: usize, bits: u64) -> i64 {
+    var sum = BigInt.zero()
+    for t in tracks {
+        if i < t.samples.len() {
+            sum = sum + BigInt.from(t.samples[i]) * BigInt.from(t.gain.in_steps())
+        }
+    }
+    // Full scale is 2^31 for a sample and 2^16 for a gain of 1.
+    let by = BigInt.from(1i64).shl(48 - bits)
+    let below = sum.floor_div(by)
+    let twice = sum.floor_mod(by).shl(1)
+    var n = if twice > by or (twice == by and not below.is_even()) { below + 1 } else { below }
+    let high = BigInt.from(1i64).shl(bits - 1)
+    if n < -high {
+        n = -high
+    }
+    if n > high - 1 {
+        n = high - 1
+    }
+    return n.to_i64()!
+}
+
+fn main() {
+    // 05-AUD-MIX, 08-SIMD-MIX: against the exact sum, for lengths on both sides of a vector's.
+    var random = Random.new(48000)
+    var bad = 0
+    var cut: usize = 0
+    var total = 0
+    for round in 0..300 {
+        let n = random.index(70)
+        var tracks = List<Track>()
+        for _ in 0..random.below(6) {
+            var samples: List<i32> = []
+            for _ in 0usize..n {
+                samples.push(match random.below(6) {
+                    0 => i32.MIN,
+                    1 => i32.MAX,
+                    // In the middle between two 16-bit samples, on both sides of 0.
+                    2 => (i32.wrap(random.next_u32()) & -65536) | 32768,
+                    _ => i32.wrap(random.next_u32()) >> i32.wrap(random.below(20)),
+                })
+            }
+            let gain = match random.below(4) {
+                0 => Gain.one(),
+                1 => Gain.times(16.0),
+                2 => Gain.times(0.5),
+                _ => Gain.times(random.uniform(0.0, 2.0)),
+            }
+            tracks.push(Track { samples: samples, gain: gain })
+        }
+        var m = Mixer.new(70)
+        m.start(n)
+        for t in tracks {
+            m.add(t.samples, t.gain)
+        }
+        var wide: List<i32> = [0; n]
+        var narrow: List<i16> = [0; n]
+        var floats: List<f32> = [0.0; n]
+        cut += m.finish(mut wide)
+        _ = m.finish(mut narrow)
+        _ = m.finish(mut floats)
+        for i in 0usize..n {
+            total += 1
+            if i64(wide[i]) != slow_mix(tracks, i, 32) or i64(narrow[i]) != slow_mix(tracks, i, 16) {
+                bad += 1
+            }
+            // The float is the nearest one to the sum, so to 32 bits it's off by what it can't hold.
+            if (f64(floats[i]) * 2147483648.0 - f64(wide[i])).abs() > 64.5 {
+                bad += 1
+            }
+        }
+        // The other way round, the tracks add up to the same.
+        var other = Mixer.new(n)
+        other.start(n)
+        for k in 0usize..tracks.len() {
+            let t = tracks.len() - 1 - k
+            other.add(tracks[t].samples, tracks[t].gain)
+        }
+        var again: List<i32> = [0; n]
+        _ = other.finish(mut again)
+        if again != wide {
+            println("round {round}: the order mattered")
+        }
+    }
+    println("{bad} wrong of {total}, some cut off: {cut > 100}")    // out: 0 wrong of 10067, some cut off: true
+
+    // Two loud ones and one that takes them back: what's between isn't lost, as it is when each
+    // addition is cut off.
+    var m = Mixer.new(4)
+    m.start(3)
+    m.add<i16>([30000, -30000, 32767], Gain.one())
+    m.add<i16>([30000, -30000, 1], Gain.one())
+    var out: List<i16> = [9; 4]
+    println("{m.finish(mut out)} {out}")    // out: 2 [32767, -32768, 32767, 9]
+    m.add<i16>([-30000, 30000], Gain.one())
+    println("{m.finish(mut out)} {out}")    // out: 0 [30000, -30000, 32767, 9]
+
+    // Halves go to the even one, on both sides of 0.
+    m.start(4)
+    m.add<i16>([1, 3, -1, -3], Gain.times(0.5))
+    _ = m.finish(mut out)
+    println("{out}")    // out: [0, 2, 0, -2]
+
+    // Floats louder than full scale are cut off and counted, and one that isn't a number is silence.
+    m.start(4)
+    m.add<f32>([2.0, -2.0, f32.NAN, 0.25], Gain.one())
+    var loud: List<f32> = [0.0; 4]
+    println("{m.finish(mut loud)} {loud}")    // out: 2 [1.0, -1.0, 0.0, 0.25]
+    m.add<f32>([2.0, -2.0, f32.NAN, 0.25], Gain.times(4.0))
+    println("{m.finish(mut loud)} {loud}")    // out: 3 [1.0, -1.0, 0.0, 1.0]
+
+    // They're only cut off at the end: a gain or another track that brings them back loses nothing.
+    m.start(4)
+    m.add<f32>([2.0, -3.0, 1.5, 0.25], Gain.times(0.25))
+    println("{m.finish(mut loud)} {loud}")    // out: 0 [0.5, -0.75, 0.375, 0.0625]
+    m.start(4)
+    m.add<f32>([1.5, 2.0, -1.5, 15.0], Gain.one())
+    m.add<f32>([-0.75, -1.0, 0.25, -14.5], Gain.one())
+    println("{m.finish(mut loud)} {loud}")    // out: 1 [0.75, 1.0, -1.0, 0.5]
+
+    // Gains: the nearest step, and no further than silence and 16.
+    let steps = [Gain.db(0.0), Gain.db(-6.0), Gain.db(20.0), Gain.times(0.000008), Gain.times(-1.0), Gain.times(99.0), Gain.times(f64.NAN)]
+    var said = List<String>()
+    for g in steps {
+        said.push("{g.in_steps()}")
+    }
+    println(said.join(" "))    // out: 65536 32846 655360 1 0 1048576 0
+
+    // As many tracks as there may be, all as loud as they get, still add up. Floats have no loudest one, and
+    // are as loud as integers get at most.
+    var floats = Mixer.new(4)
+    floats.start(4)
+    for i in 0u32..MOST_TRACKS {
+        floats.add<f32>([f32.MAX, -f32.MAX, 1.0 / 0.0, if i % 2 == 0 { 1000.0 } else { -1000.0 }], Gain.times(16.0))
+    }
+    println("{floats.finish(mut loud)} {loud}")    // out: 3 [1.0, -1.0, 1.0, 0.0]
+    var most = Mixer.new(2)
+    most.start(2)
+    for _ in 0u32..MOST_TRACKS - 1 {
+        most.add<i32>([i32.MIN, i32.MAX], Gain.times(16.0))
+    }
+    var ends: List<i32> = [0, 0]
+    print("{most.finish(mut ends)} {ends} ")
+    most.add<i32>([i32.MIN, i32.MAX], Gain.times(16.0))
+    println("{most.finish(mut ends)} {ends}")    // out: 2 [-2147483648, 2147483647] 2 [-2147483648, 2147483647]
+    most.add<i32>([1], Gain.one())    // panic: a mix has room for 4096 tracks
+}

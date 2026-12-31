@@ -1,6 +1,6 @@
 ---
 title: The calx command
-description: Starting, checking, building, running, testing and formatting Calx programs, running code from the command line, serving a folder, the build modes, packages and calx.lock, and the object cache.
+description: Starting, checking, building, running, testing, replaying and formatting Calx programs, running code from the command line, serving a folder, the build modes, packages and calx.lock, and the object cache.
 ---
 
 # The `calx` command
@@ -20,14 +20,20 @@ calx build --cdylib core.calx     # build a C-ABI shared library (.so, .dll + .l
 calx build --plugin mod.calx      # build a standalone C-ABI plugin (--safe-only by default, always with --fuel) with metadata
 calx build --staticlib --target aarch64-ios core.calx  # the same for an iPhone, from a Mac
 calx build --target wasm32 plugin.calx  # build a freestanding WebAssembly module (plugin.wasm)
+calx build --target wasm32 --sealed --trust-package sdk plugin.calx  # the same, of source nobody has looked at
 calx build --xcframework core.calx  # for an iPhone and the simulator, in an XCFramework Xcode links
 calx test tool.calx           # run its @test functions, each in a process of its own
+calx replay crash.log         # say what a log holds
+calx replay crash.log tool.calx  # run the program as it went when it wrote the log
 calx eval "1 << 20"           # run code given on the command line, and print its value
 calx fmt                       # format the .calx files here, in Calx's one format
 calx serve                     # serve this folder's files at http://127.0.0.1:8000/
 calx lsp                       # answer an editor: errors, completion and the rest
 calx emit-c hello.calx         # print the C it compiles to
 calx expand hello.calx         # print the code its attributes generate
+calx effects hello.calx        # say what each function depends on, such as the clock or files
+calx effects --contracts hello.calx  # say what each function can do: allocate, wait, copy, panic and so on
+calx analyze hello.calx        # say where it takes memory, and which loops aren't vector code
 calx version                   # print the version, the commit and the date
 calx update                    # install the newest release
 calx doctor                    # check that programs build and run, and say how to fix what doesn't
@@ -47,7 +53,7 @@ Before it checks a program, each command runs the [attributes](attributes.md) th
 | --- | --- |
 | `--release` | Optimize. Without it, programs build in debug mode, which builds fastest |
 | `--cpu LEVEL` | The processor a release build counts on: `x86-64-v2` for one without AVX2, and the others [below](#processor-levels). `--cpu=LEVEL` is the same |
-| `--target TARGET` | The system to build for: the machine calx runs on by default, `wasm32`, or from a Mac `aarch64-ios` for an iPhone and `aarch64-ios-sim` for the simulator, and the others [below](#targets). `--target=TARGET` is the same |
+| `--target TARGET` | The system to build for: the machine calx runs on by default, `wasm32`, `armv7-linux` for 32-bit Arm, or from a Mac `aarch64-ios` for an iPhone and `aarch64-ios-sim` for the simulator, and the others [below](#targets). `--target=TARGET` is the same |
 | `--jobs N` | Use at most N processors, a number from 1 up: calx's own threads, the clangs a build runs at once, lld's threads and ThinLTO jobs, and the tests `calx test` runs at once. Otherwise all this process may use, which `taskset` on Linux and `start /affinity` on Windows limit. Fewer take less memory too. What it makes is the same either way. `--jobs=N` is the same, and so is [`CALX_JOBS`](#environment), which it sets for the programs calx runs |
 | `-o PATH` | Where `build` writes the executable, or `emit-c` the C: a file for one module, a folder for several. Folders on the way are made if they aren't there. `build` defaults to the file's name in the current folder |
 | `-l NAME` | Link the C library NAME, as an [`@link`](unsafe.md#linking-a-c-library) does: `-l mpv` for libmpv. `-lNAME` is the same |
@@ -57,6 +63,8 @@ Before it checks a program, each command runs the [attributes](attributes.md) th
 | `--cdylib` | Build or check a [C-ABI shared library](embedding.md#shared-libraries-cdylib): a `.so` on Linux, `.dll` and `.lib` import library on Windows, or `.dylib` on macOS, with its own runtime, `@export_c` exports and a C header beside it. Only `build`, `check` and `emit-c` take it |
 | `--plugin` | Build or check a [standalone C-ABI plugin](embedding.md#standalone-plugins-plugin) on top of `--cdylib`: enforces `--safe-only` by default, builds with `--fuel`, and exports `calx_plugin_info` metadata (`abi_version`, `trusted_required`, `fuel`, `calx_version`, symbol table, and the `bind` a host [gives its runtime through](../std/plugin.md#plugin-libraries)). Only `build`, `check` and `emit-c` take it |
 | `--safe-only` | Forbid `unsafe` blocks, `unsafe fn`, `unsafe impl`, `extern`, raw pointer types and `extern "C" fn` / `unsafe fn` types outside `std` and blessed SDK glue modules |
+| `--sealed` | Build source nobody has looked at, such as a plugin a player uploaded, without running any of it or reading files outside it. It has `--safe-only`'s rules, and refuses the source's own `@attribute` functions, `embed`, `[c]` table and git dependencies ([sealed builds](unsafe.md#sealed-builds-sealed)). Only `build`, `check`, `emit-c`, `effects`, `analyze` and `expand` take it |
+| `--trust-package DIR` | With `--sealed`, trust the package in the folder DIR, the one its calx.toml is in, with what `--sealed` refuses. Repeatable; `--trust-package=DIR` is the same |
 | `--allow-unsafe` | Permit `unsafe` and `extern` in a `--plugin` build, stamping `trusted_required = true` into `calx_plugin_info` when non-`std`, non-blessed code uses them |
 | `--allow-unsafe-module MOD` | Bless module `MOD` (or any submodule `MOD.*`) as SDK ABI glue allowed to use `unsafe` and `extern` under `--safe-only`. Repeatable; `--allow-unsafe-module=MOD` is the same. A package's `calx.toml` can list the same under `[package]` as `allow_unsafe_modules = [...]` |
 | `--fuel` | Count a tick at the end of each pass of a loop and the start of each function, so a [plugin's call](../std/plugin.md#fuel) stops when its budget runs out, and check the stack inside one. A build without it counts nothing. `--plugin` builds with it whether it's given or not, and its ticks count against the host's budget once the host [binds it](../std/plugin.md#plugin-libraries). `--lib`, `--staticlib`, `--cdylib` and `--target wasm32` don't take it |
@@ -66,7 +74,9 @@ Before it checks a program, each command runs the [attributes](attributes.md) th
 | `--timings` | Print how long the front end, the C emitter, clang and the linker took, or that nothing had changed, so none of them ran ([fast builds](#fast-builds)) |
 | `--verbose` | Print the clang and linker commands |
 | `--no-line` | Leave `#line` directives out of the C |
-| `--json` | Print errors as JSON lines on standard output, [for editors](#errors-for-editors) |
+| `--json` | Print errors as JSON lines on standard output, [for editors](#errors-for-editors). `calx effects` gives its results that way too |
+| `--contracts` | With `calx effects`, say what each of the file's functions can do and through which calls, and what of its [contracts](contracts.md#what-was-checked-and-what-wasnt) was checked and what was assumed. `--json` gives a line of JSON for each |
+| `--runtime` | With `calx effects` and no file, print what the compiler takes each of the runtime's functions to do |
 | `--stdin` | Read the file's text from standard input, with the path naming it |
 
 ## Starting a program
@@ -179,6 +189,62 @@ That's what it prints to a pipe or a file. In a terminal, each test starts with 
 - `--release` builds the tests optimized, for tests that do a lot of work.
 - Each test is the built program run with a first argument naming it, which the runtime takes out, so `args()` in a test is empty. Run alone, the built program lists its tests.
 
+| Option of `calx test` | Does |
+| --- | --- |
+| `--seed N` | Makes the inputs of [`std.check`](../std/check.md) and the random orders of [`std.schedule`](../std/schedule.md) from another seed. `--seed random` takes one from the system, and a failure says which |
+| `--inputs N` | Tries each property with N inputs, and N random orders |
+| `--replay INPUT` | Runs one test with the input, the steps or the order that a failure printed. The test is named after the file |
+| `--save` | Keeps what fails in `FILE.cases` beside the file, a line for each. It's tried first from then on, with or without `--save` |
+| `--workers N` | Runs each test's `parallel for` loops on N workers |
+
+## Playing a log
+
+A program that asks for the time, its input and the rest of the outside through a [`Tape`](../std/replay.md) can write down what it was told, and be run again as it went. `calx replay` says what such a log holds, and where two of them first differ:
+
+```text
+$ calx replay crash.log
+crash.log holds 9 events
+  password  1
+  luck      4
+  sum       4
+game: dice
+log: crash.log
+panic: assertion failed: turn 3 went wrong
+panic_at: game.calx:21:9
+$ calx replay crash.log yesterday.log
+they differ at event 3:
+  crash.log: `luck` 2
+  yesterday.log: `luck` 6
+```
+
+With a program after the log, it runs the program, which plays the log if it was written by [`recorded`](../std/replay.md#from-the-command-line), and says whether it still does the same:
+
+```text
+$ calx replay crash.log game.calx
+panic at game.calx:21:9: assertion failed: turn 3 went wrong
+...
+the same: 9 events, and the same panic, `assertion failed: turn 3 went wrong`
+```
+
+A log that a test wrote knows its name, so `calx replay failed.log tests.calx` runs that test, and a name after the file runs another, which then plays the log. It takes the whole name. Nothing is written over the log that's played. `--release` builds the program optimized, and arguments after `--` go to it. `--json` prints the answer as a line of JSON.
+
+It exits with 0 if everything was the same, the panic and where it was with it, 1 if something differs, as when two logs were given and their `about` does, 2 if it was asked wrong or can't read a file, and 3 if it can't tell: the log is damaged or of another version, or the program doesn't build or never asked for it. Ctrl+C stops the program too. In a terminal, a signal sent to `calx replay` alone ends `calx test` but can leave the test it runs going.
+
+## What a function depends on
+
+`calx effects` lists what each function of a file can depend on besides its arguments, and the calls that lead there:
+
+```text
+$ calx effects tool.calx
+tick  files: size > std.fs.read_text
+size  files: std.fs.read_text
+main  files: tick > size > std.fs.read_text
+```
+
+With `--json` each is an object, `{"schema":1,"function":"tick","line":4,"known":true,"effects":[{"effect":"files","through":"size > std.fs.read_text"}]}`. `known` is false for a generic function that nothing in the program uses.
+
+[`@deterministic`](attributes.md#effects) makes such a line an error for a function that should have none.
+
 ## Running code from the command line
 
 `calx eval` runs code given as one argument, as `python -c` does, and prints the value of its last statement, if it has one:
@@ -251,6 +317,71 @@ Serving HTTP on 127.0.0.1 port 8000 (http://127.0.0.1:8000/) ...
 - The program that serves is built the first time, optimized, and reused after that, so it starts at once.
 - `calx serve` exits with status 2 for arguments it can't use, and 1 for a folder that isn't there or a port it can't listen on.
 
+## Finding what costs time
+
+`calx analyze` says what a program's code will cost before it runs: where it takes memory, where a large struct is copied without a `.copy()` in sight, which loops didn't become vector code and why, waits between threads that could go, locks that are taken in two orders, and functions with large stack frames. It builds nothing and changes nothing.
+
+```sh
+calx analyze frame.calx            # the program's own code
+calx analyze --all frame.calx      # std's, its packages' and what its attributes generate too
+calx analyze --cpu x86-64-v2 frame.calx
+calx analyze --json frame.calx     # one JSON object, for other tools
+```
+
+```calx
+// frame.calx: how bright each pixel of a picture of 4 bytes a pixel is.
+fn brightness(px: List<u8>) -> List<u8> {
+    var out: List<u8> = []
+    for i in 0usize..px.len() / 4 {
+        let at = i * 4
+        out.push(px[at + 1])
+    }
+    return out
+}
+
+fn main() {
+    let px: List<u8> = [90; 64]
+    println("{brightness(px).len()}")    // out: 16
+}
+```
+
+```text
+frame.calx:4:5: loop: no vectors: each pass calls a function that isn't inlined [static]
+frame.calx:6:9: allocation: takes more memory as it grows; `reserve` room first where the number is known, on each pass of a loop [static]
+frame.calx:12:24: allocation: makes a list [static]
+
+2 allocations, 0 implicit copies, 1 loop without vectors, 0 waits that could go, 0 large stack frames
+Of 1 loop with no loop inside, 0 became vectors, 0 use them already and 0 left no loop behind.
+The largest stack frame is 120 bytes. Loops and frames are clang's for x86-64-v3 without ThinLTO, which may do better.
+```
+
+| Finding | Is |
+| --- | --- |
+| `allocation` | What takes memory: a list or a string made, one that grows, a value put into text, a value copied as asked, a box. It says so when it's in a loop, or in a function a loop calls |
+| `copy` | A value of 64 bytes or more that's copied whole, as when it's passed to an `own` parameter, returned, or put into a list or a struct: moving one copies its bytes too. And a `str`, or a part of text or a list, that's kept, whose copy takes memory |
+| `loop` | A loop with no loop inside it that clang left without vectors, with clang's reason in Calx's words. A loop that's written with [vector types](simd.md) isn't one |
+| `synchronization` | A queue whose ends are both used by one thread, a thread that's joined as soon as it's started, a `parallel for` over a few turns, or an atomic number changed on each pass of a loop that doesn't use what it was |
+| `lock-order` | [Locks](../std/sync.md#locks), or [`Global`](../std/memory.md)s, that are taken in one order in one place and in another order in another, so two threads could wait for each other for ever |
+| `lock-limit` | The search reached a limit. There may be more lock orders or longer cycles |
+| `stack` | A function whose frame is 4 KB or more |
+
+- **Each finding says what it's based on.** `static` is read from the code: the C has the call, clang said so, or both orders of two locks are there. It doesn't say that a run ever gets to it. `guess` is a rule of thumb, as all of `synchronization` is, since the program knows more than the compiler.
+- **It isn't a list of mistakes.** Most allocations are what a program needs. Look at those on each pass of a loop that runs often. What isn't listed is memory the runtime keeps for itself: what `println` puts text together in, and what a `parallel for` starts its threads with.
+- **Loops and frames are those of a release build** for the processor `--cpu` says, compiled a file at a time. A release build's [ThinLTO](#build-modes) can still inline a call from another module and make vectors of a loop that has none here, and so can a profile given with `CALX_PGO`, which isn't used here. How large a frame is depends on the version of clang too.
+- **The order of locks goes through calls**, to what each function takes while its caller holds something, and into a task that `Thread.spawn` is given. The finding names every place in the cycle:
+
+  ```text
+  main.calx:13:22: lock-order: `files` is taken here with `disk` held since main.calx:12:22, but `disk` is taken at main.calx:6:22 with `files` held since main.calx:5:22: two threads could wait for each other for ever [static]
+  ```
+
+  It's `static` where one function has both orders, itself or through its calls, or where they're of `Global`s. It's a `guess` where all it knows is that two functions take the same two fields of a type, since each may be given another value of it.
+  The search follows an iterator's `next`, a local guard's `drop` at scope exit, and a `Held` passed to an `own` parameter. For a call unwrapped with `!`, `try`, or `let ... else`, it looks at locks kept on success. An explicit `fail` or `return none` cannot reach that point.
+- **The search has limits.** It keeps up to 1,000 acquisitions and 1,000 orders per function, 4,096 orders across functions for globals and another 4,096 for fields. It looks for cycles of up to 16 locks. A `lock-limit` finding in text and JSON says if it cut the search short. Through a function that calls itself, or functions that call each other, it goes round once, and gives no `lock-limit` for what a later time round would add.
+- **Two locks that are only ever taken with a third one held** can't wait for each other, but are a cycle here, as they are in a debug build.
+- **It says nothing about a lock it can't name**, so no finding doesn't mean no cycle. It knows a lock by the variable or the parameter it's in and the fields to it, and past `share()`. It can't tell which one it is in a list or a map, or in what a function gives back, and it doesn't see what a `dyn` value, a function value, or a function of std or a package runs, or that a lock is held when its `Held` isn't in a variable of its own. Where an `if` or a `match` decides which of two values' locks comes first, it takes that to be on purpose. It knows that a `try_take` got nothing where the code compares it with `none` or takes it apart, but not by a `bool` kept from that. A [debug build](../std/sync.md#locks) doesn't have to know: it looks at the locks that are taken as the program runs, and at `Global`s after `check_globals()`, but only on the ways a run goes.
+- `--json` gives one object: `schema`, which is 1 and changes if a field's meaning does; `tool`; `input`; `cpu`; `lto`, which is `false`; `loops`, how many there are with no loop inside, and how many of those became vectors, use them already or left no loop; `most_stack`; and `findings`. Each finding has `kind`, `basis`, `name`, the function it's in, `message`, `file` and `range`, as [an error's](#errors-for-editors) are, and `values`: `bytes`, `elements`, `loops`, how many loops it's in, `cycle`, or clang's own `reason` and text. `cycle` has an object for each lock in a `lock-order`: `takes`, the lock, `at`, where, `holds`, the one that's held then, `since`, where that was taken, and `call`, the call that comes to `at`, if there's one between.
+- It exits with status 0 whatever it finds, 1 if the program has errors, and 2 for options it doesn't take, such as `--lib`, `-o` or another system's `--target`.
+
 ## Exit status
 
 | Status | When |
@@ -259,6 +390,7 @@ Serving HTTP on 127.0.0.1 port 8000 (http://127.0.0.1:8000/) ...
 | 1 | The program has errors, or building it failed |
 | 2 | The command line is wrong, such as a name that's neither a command nor a file to run |
 | 1 | `calx test`: a test failed, no test's name held one of the names given, or the file has no tests |
+| 3 | [`calx replay`](#playing-a-log): it can't tell whether it's the same |
 | *the code's* | `calx eval` exits with the status of the program its code became, or 1 if the code has errors |
 | *the program's* | `calx run`, and `calx file.calx`, exit with the program's status: 0, 101 after a [panic](printing.md#panics), or 102 when a debug build finds memory that was never freed |
 
@@ -332,11 +464,28 @@ calx build --release --cpu x86-64-v2 server.calx
 | Arm Linux and Windows | `armv8-a`, any Arm64 processor, the Raspberry Pi 4's too; and `armv8.2-a`, the default |
 | macOS, and the iOS simulator | `apple-m1`, the default |
 | iOS | `apple-a12`, the default, which every iPhone that runs iOS 18 has |
+| 32-bit Arm Linux (`armv7-linux`) | `armv7-a`, the default, with NEON |
 | WebAssembly (`wasm32`) | `generic` (the default) or `mvp` |
 
 The program gives the same output at every level. Where the runtime has AVX2 code, either it asks the processor as the program runs, as the hashes, Adler-32 and the CRCs do, so a build for an older level still takes it on a processor that has it, or it has SSE2 code that a build without AVX2 takes, as `find`, zstd's encoder and JPEG's writer do, which are slower there. A level is part of every key in the [object cache](#fast-builds), so builds for two levels never share a compiled file. A level another target has, such as `x86-64-v2` on Arm64, is an error, as is one that isn't a level, and so is either in `CALX_CPU`. A debug build counts on nothing past the architecture, whatever the level, but still checks it. `--verbose` shows the `-march` the build passes, and `calx doctor` the level release builds count on.
 
 A program built for `x86-64-v4` runs only on processors with AVX-512. The runtime has no AVX-512 code of its own, so only the loops clang vectorizes can gain from it.
+
+## Building with a profile
+
+A release build can be told how often each branch of the program goes each way, which clang uses to lay out code and to decide what to inline. Build it to count, run it on work like the real thing, merge what the runs counted, and build it again (profile-guided optimization):
+
+```sh
+CALX_PGO=generate calx build --release app.calx -o app-counting
+LLVM_PROFILE_FILE=app-%p.profraw ./app-counting        # its usual work
+llvm-profdata merge -o app.profdata app-*.profraw
+CALX_PGO=app.profdata calx build --release app.calx -o app
+```
+
+- **A profile goes out of date.** clang matches a function to its counts by its name and the shape of its branches, and builds one that doesn't match as if there were no profile, without a word. Calx says how many functions of the program changed since the profile was made, or that the profile has nothing of the program's `main`, as when it's another program's, was made by `calx test`, or the file has another name now. The build still succeeds. It can't say which functions are new, since a profile has nothing of functions the program never calls either. It says nothing of changes in a package's C, or that a profile is another program's for a library or `calx test`, which have no `main`.
+- **Counting takes a part of clang that not every toolchain has**, its profile runtime, and `llvm-profdata` comes with LLVM. The toolchain Calx carries on Windows has neither, so there `CALX_PGO=generate` is an error that says which file is missing. A clang that has it can be named in `CALX_CC`. Building with a profile takes nothing more, but it must be one the same major version of LLVM or an older one merged.
+- **It's for releases alone.** A debug build takes no notice of `CALX_PGO`.
+- **Without a profile, say it in the code**: [`@cold`, `@inline` and `@noinline`](attributes.md) mark what seldom runs and what belongs where it's called. Panics are cold already.
 
 ## Targets
 
@@ -347,6 +496,7 @@ calx build --target wasm32 plugin.calx                     # freestanding .wasm 
 calx check --target wasm32 plugin.calx                     # check against wasm32 rules without linking
 calx build --staticlib --target aarch64-ios core.calx      # for an iPhone, from a Mac
 calx build --staticlib --target aarch64-ios-sim core.calx  # for the iOS simulator
+calx build --release --target armv7-linux server.calx      # a static program for 32-bit Arm Linux
 ```
 
 | Target | Also named | Built from |
@@ -358,11 +508,12 @@ calx build --staticlib --target aarch64-ios-sim core.calx  # for the iOS simulat
 | `aarch64-macos` | `aarch64-apple-darwin`, `arm64-apple-macos` | a Mac with Apple Silicon |
 | `aarch64-ios` | `aarch64-apple-ios`, `arm64-apple-ios` | a Mac with Xcode |
 | `aarch64-ios-sim` | `aarch64-apple-ios-sim`, `arm64-apple-ios-simulator` | a Mac with Xcode |
+| `armv7-linux` | `armv7-unknown-linux-musleabihf` | any host with [musl for it](#32-bit-arm-linux-armv7-linux) |
 | `wasm32` | `wasm32-unknown-unknown` | any host with clang and `wasm-ld` |
 
-Every calx builds for the machine it runs on and for `wasm32`, and a Mac builds for iOS too, an iPhone or the simulator, with the SDKs Xcode installs, which `xcrun` finds. A build for any other native system needs that system's C library and SDK, which nothing gives calx yet, so it's an error that says where to build instead: build for Linux on Arm64 on an Arm64 Linux machine, for one. A name that isn't a target is an error too.
+Every calx builds for the machine it runs on, for `wasm32`, and for `armv7-linux` given a C library for it, and a Mac builds for iOS too, an iPhone or the simulator, with the SDKs Xcode installs, which `xcrun` finds. A build for any other native system needs that system's C library and SDK, which nothing gives calx yet, so it's an error that says where to build instead: build for Linux on Arm64 on an Arm64 Linux machine, for one. A name that isn't a target is an error too.
 
-What's built for another system runs there, so with another target `run`, `test` and `eval` are errors, and `build`, `check` and `emit-c` work. iOS lets an app open no library it didn't come with, so `--lib` is an error for it, and an app links Calx as a [static library](embedding.md#ios-and-swift), which `--xcframework` builds for both. A build for iOS runs on iOS 18 and later, which runs on the iPhone XS and XR and every iPhone since, and the runtime there leaves out what iOS doesn't let an app do, such as starting programs. The target is part of every key in the [object cache](#fast-builds), with the SDK's path for iOS, so builds for two targets, or against two Xcodes, never share a compiled file, and `--verbose` shows the `--target` and `-isysroot` clang gets.
+What's built for another system runs there, so with another target `run`, `test` and `eval` are errors, and `build`, `check` and `emit-c` work. `run` works too where [`CALX_RUNNER`](#environment) names a program that starts it, such as an emulator. iOS lets an app open no library it didn't come with, so `--lib` is an error for it, and an app links Calx as a [static library](embedding.md#ios-and-swift), which `--xcframework` builds for both. A build for iOS runs on iOS 18 and later, which runs on the iPhone XS and XR and every iPhone since, and the runtime there leaves out what iOS doesn't let an app do, such as starting programs. The target is part of every key in the [object cache](#fast-builds), with the SDK's path for iOS, so builds for two targets, or against two Xcodes, never share a compiled file, and `--verbose` shows the `--target` and `-isysroot` clang gets.
 
 ### Target-specific functions
 
@@ -395,6 +546,23 @@ The WebAssembly call still needs `unsafe`. For a safe native `--plugin`, put the
 
 An imported library attribute named or aliased `target` takes precedence over `@target`. An ordinary function imported as `target` does not. Calx selects attribute functions for the program's target but runs them on the machine compiling it.
 
+### 32-bit Arm Linux (`armv7-linux`)
+
+`calx build --target armv7-linux` builds a program for Linux on ARMv7-A processors with NEON, as most phones and boards from 2011 to 2015 have (CLX-936). The program is linked statically with [musl](https://musl.libc.org), so it runs whatever C library the system has, and on kernels as old as Linux 3.0, which glibc no longer does.
+
+It takes a folder with musl, compiler-rt and libcurl for the target, which `CALX_SYSROOT` names. [tools/sysroot/armv7.calx](https://github.com/ellipog/calx/blob/main/tools/sysroot/armv7.calx) makes one, on any system, from Alpine Linux's packages and curl's source:
+
+```sh
+calx run tools/sysroot/armv7.calx -- armv7
+CALX_SYSROOT=armv7 calx build --release --target armv7-linux server.calx
+```
+
+`usize` and pointers are 32 bits, and a program has 3 GiB of addresses at most. The standard library works as on other Linux systems, apart from what a static program can't do:
+
+- It opens no libraries, so `Library` and std.c's `CLibrary` fail, and `--lib`, `--staticlib`, `--cdylib` and `--plugin` are errors.
+- std.http's client and std.net's TLS client use the libcurl in `CALX_SYSROOT`, linked into the program. It has no HTTP/2, and trusts the certificates in `/etc/ssl/certs/ca-certificates.crt`, so without that file every `https://` request fails with `Tls` unless it has its own `trust`. Built with a folder that has no libcurl, a program has no HTTP client.
+- A [look at a thread](../std/stacks.md) that's inside one of musl's functions may show only that function.
+
 ### WebAssembly (`wasm32`)
 
 `calx build --target wasm32` compiles C with `clang --target=wasm32-unknown-unknown -ffreestanding` and links with `wasm-ld` (`--no-entry`, `--gc-sections`, `--stack-first`) into a standalone `.wasm` module. Leave out `--lib` and `--staticlib`: the `.wasm` file is the module itself.
@@ -402,7 +570,7 @@ An imported library attribute named or aliased `target` takes precedence over `@
 - **Entry points and exports.** A `wasm32` build needs `fn main()`, at least one function marked `@export_c`, or both. Each `@export_c("name")` function is exported under that name, and `fn main()` is exported as `main() -> i32`. Linear memory is exported as `memory`.
 - **Host imports from the same source.** `@import_module("calcite_v1")` on an `extern "C"` block or function sets the WebAssembly import module; on an individual function, a second string sets the import symbol name (`@import_module("calcite_v1", "log")`). An `extern "C"` function without `@import_module` imports from `"env"` under its own name. On native targets `@import_module` is ignored, so the same plugin source compiles to both native C-ABI (`--staticlib`) and `wasm32`.
 - **Runtime and standard library.** `usize` and pointers are 32 bits. A freestanding linear-memory runtime (`memory.grow` with segregated free lists) supports strings, formatting, `Arena`, `List`, `Deque`, `PriorityQueue`, `Map`, `SortedMap`, `LinkedMap`, `SlotMap`, `JavaHashMap`, `OpenHashMap`, `std.nbt`, `std.json`, `std.toml`, `std.math`, `std.java.math`, `std.hash`, `std.bytes`, `std.random`, `std.regex`, `std.zlib`, `std.lz4` and `std.env` (`os()` is `"wasm"`, `arch()` is `"wasm32"`). `parallel for` runs sequentially.
-- **Unsupported modules.** `std.fs`, `std.net`, `std.process`, `std.thread`, `std.http`, `std.signal`, `std.keyring`, `std.c`, `std.sqlite`, `std.nbt.region`, `std.term`, `std.log`, `std.crypto`, `std.zstd`, `std.xz`, `std.bz2`, `std.image.jpeg`, `std.opus`, `std.panic`, `std.plugin` and built-in OS types (`Thread`, `Library`, `Sender`, `Receiver`) are rejected at compile time when targeting `wasm32`, including transitive calls such as `std.nbt.NbtFile.open`, `std.hash.file_digest` or `std.io.Lines.next`.
+- **Unsupported modules.** `std.fs`, `std.net`, `std.process`, `std.thread`, `std.http`, `std.signal`, `std.keyring`, `std.c`, `std.sqlite`, `std.nbt.region`, `std.term`, `std.log`, `std.crypto`, `std.opus`, `std.panic`, `std.model`, `std.plugin`, `std.sync`, `std.ring`, `std.buffers`, `std.stage`, `std.workers`, `std.probe` and built-in OS types (`Thread`, `Library`, `Sender`, `Receiver`) are rejected at compile time when targeting `wasm32`, including transitive calls such as `std.nbt.NbtFile.open`, `std.hash.file_digest` or `std.io.Lines.next`. `std.zstd`, `std.xz`, `std.bz2` and `std.image.jpeg` work there as natively, on the one thread there is, and only a module that uses one has its code.
 - **Panics and optional host hooks.** Panics trap with WebAssembly `unreachable`. If the module declares `extern "C" fn calx_panic(msg: *const u8, msg_len: usize, loc: *const u8, loc_len: usize)` (with or without `@import_module`), the runtime calls it with the UTF-8 message and source location immediately before trapping. Optional `calx_write(stream: u32, ptr: *const u8, len: usize)` receives `print`/`eprint` output, and optional `calx_random(ptr: *u8, len: usize)` backs `std.random.Random.system()`. Modules that declare none of them carry zero extra imports.
 
 ## Windows programs
@@ -484,7 +652,7 @@ Windows Defender scans every new executable the first time it starts, which cost
 
 ## Packages
 
-`check`, `build`, `run`, `test`, `emit-c` and `expand` look for the `calx.toml` nearest the main file, in its folder and then each folder above it, and load the [packages](../guide/packages.md) it lists, as Cargo finds `Cargo.toml`. With none, a program is its own modules, as it always was. `calx eval` and `calx serve` use no packages.
+`check`, `build`, `run`, `test`, `analyze`, `emit-c` and `expand` look for the `calx.toml` nearest the main file, in its folder and then each folder above it, and load the [packages](../guide/packages.md) it lists, as Cargo finds `Cargo.toml`. With none, a program is its own modules, as it always was. `calx eval` and `calx serve` use no packages.
 
 - **Path dependencies** are read where they are, so an edit to one is in the next build, as `pip install -e` does.
 - **Git dependencies** are fetched with `git`, which has to be on `PATH` for that. Each repository is cloned once into the cache, at `git/NAME-HASH/db`, a bare clone, and each commit a build uses is checked out beside it, at `git/NAME-HASH/checkouts/COMMIT`, with its files exactly as they were committed, whatever git's line-end settings are. While it fetches, calx says `Fetching NAME from URL` on standard error. calx turns off git's prompts for a name and a password, which would wait for an answer nobody sees, so a private repository is reached as git reaches one without asking: by SSH keys or a credential helper.
@@ -501,6 +669,8 @@ Windows Defender scans every new executable the first time it starts, which cost
 | `CALX_CC` | The clang to use. Otherwise the one the installation carries in `toolchain/bin`, or else `clang` on `PATH` |
 | `CALX_HOME` | Where the runtime and the [standard library](modules.md#the-standard-library) are. Otherwise, the installation `calx` is in: the folder above its `bin`, which holds `runtime` and `std`. A compiler built from source that isn't in one uses the checkout it was built from |
 | `CALX_CACHE` | The object cache, which holds the git [packages](#packages) fetched too. Otherwise `%LOCALAPPDATA%\calx\cache` on Windows, `$XDG_CACHE_HOME/calx`, or else `~/.cache/calx` on Linux and `~/Library/Caches/calx` on macOS. On Windows it can be at any length: past 100 characters, calx names what's under it in the `\\?\` form, which Windows, clang and lld take past the usual 260 |
+| `CALX_SYSROOT` | The folder with musl, compiler-rt and libcurl that builds for [`armv7-linux`](#32-bit-arm-linux-armv7-linux) use. Otherwise `toolchain/armv7-linux-musleabihf` in the installation |
+| `CALX_RUNNER` | A program that `calx run` starts another target's program with, given its path and then its arguments, such as QEMU's `qemu-arm`. Without it, `calx run` with another target is an error |
 | `CALX_CACHE_MB` | How many megabytes the cache keeps of compiled files, and of programs, however many files that is. Otherwise the limits below hold. For a CI job that builds more than they hold and keeps the cache for its next run. `calx clean --keep-mb N` trims it the same way without a build |
 | `CALX_CPU` | The [processor level](#processor-levels) a release build counts on when `--cpu` doesn't say, such as `x86-64-v2`. Otherwise x86-64-v3 on x86, the M1's on macOS and the iOS simulator, the A12's on iOS, and ARMv8.2 on Arm Linux and Windows |
 | `CALX_LEAKS` | Set to `1`, a program built in debug keeps where each block of memory was allocated, so if it ends with blocks still allocated, it says where each came from ([build modes](#build-modes)). The program reads it, not `calx` |
@@ -508,7 +678,7 @@ Windows Defender scans every new executable the first time it starts, which cost
 | `CALX_LTO` | Set to `0`, release builds leave out ThinLTO and optimize each file alone, as they do without lld. Each file's machine code is then kept in the object cache, so a build that finds all its files there only links, where ThinLTO makes the machine code again in every link. That suits a test run that builds many programs and keeps its cache. Their code can be slower, since a call to another module no longer inlines. Set to `all`, ThinLTO also takes the files of over 2 MB of C, which are otherwise compiled alone to keep links short ([Fast builds](#fast-builds)). It's for a build you ship: the largest modules of a program can be its hottest, but every link then optimizes them again. Set to `2` (or `full`), release builds use whole-program Full LTO (`-flto=full`) across all modules and runtime units instead of ThinLTO; `1` selects ThinLTO |
 | `CALX_JOBS` | How many processors calx uses at most, a number from 1 up, when [`--jobs`](#options) doesn't say: its own threads, the clangs a build runs at once, lld's threads, and ThinLTO jobs unless `CALX_LTO_JOBS` is set. Otherwise one for each logical processor this process may use. Fewer take less memory, for a machine doing other things, and longer. The program is the same either way |
 | `CALX_LTO_JOBS` | How many ThinLTO jobs a release link runs, a number from 1 up. Otherwise as many as `--jobs` or `CALX_JOBS` says, or else one for each logical processor, as the build runs clang. The program is the same either way, so changing it links nothing again |
-| `CALX_PGO` | Set to `generate` to instrument a release build with `-fprofile-generate`, or to a `.profdata` file path to optimize with `-fprofile-use=<path>`. clang finds a function's counts by its name and the C in it, so a profile still fits the functions that didn't change since it was made. The same source and profile make the same program each time |
+| `CALX_PGO` | Set to `generate`, a release build counts how often each branch is taken as it runs (`-fprofile-generate`). Set to the path of a `.profdata` file, it's optimized with those counts (`-fprofile-use`), and says so if they're out of date ([building with a profile](#building-with-a-profile)). The same source and profile make the same program each time |
 | `CALX_ALLOC_LOW_MEM` | Set to `1`, the program's allocator trims large-block caches (16 MiB cap, 10 ms purge delay) and lowers per-thread small-block retention to trade throughput for lower resident memory. The program reads it, not `calx` |
 | `CALX_HUGEPAGES` | Set to `1`, the program's allocator requests huge pages: on Linux for small blocks and for allocations of 2 MiB and up (`MADV_HUGEPAGE`), on Windows for allocations over 64 MiB (`MEM_LARGE_PAGES`), falling back silently when unavailable. A program that uses a lot of memory can be faster with it, and takes a little more. The program reads it, not `calx` |
 | `CALX_NO_UPDATE_CHECK` | Set to anything, turns off the [daily check](#updating) for a newer release |

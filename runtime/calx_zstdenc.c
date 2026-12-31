@@ -51,8 +51,10 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#ifndef __wasm__
 #include <stdlib.h>
 #include <string.h>
+#endif
 #ifdef _WIN32
 #if defined(__x86_64__) || defined(_M_X64)
 #include "calx_win32_min.h"
@@ -60,7 +62,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #endif
-#else
+#elif !defined(__wasm__)
 #include <unistd.h>
 #endif
 
@@ -82,6 +84,36 @@ static cx_u64 zse_cycles[8];
 #include <immintrin.h>
 #elif defined(__aarch64__) || defined(_M_ARM64)
 #include <arm_neon.h>
+#endif
+#include "calx_probe.h"
+
+#ifdef __wasm__
+/* The runtime's heap frees by size, so what malloc gives here has its size before it, in 16 bytes that
+ * keep it aligned. It never gives none: a program out of memory panics. */
+static void* zse_malloc(cx_usize n) {
+    if (n > (cx_usize)-1 - 16) cx_panic_capacity();
+    cx_u64* const p = (cx_u64*)cx_alloc(n + 16);
+    p[0] = n;
+    return p + 2;
+}
+
+static void* zse_calloc(cx_usize count, cx_usize size) {
+    cx_usize n;
+    if (__builtin_mul_overflow(count, size, &n)) cx_panic_capacity();
+    void* const p = zse_malloc(n);
+    memset(p, 0, n);
+    return p;
+}
+
+static void zse_free(void* p) {
+    if (!p) return;
+    cx_u64* const q = (cx_u64*)p - 2;
+    cx_free(q, (cx_usize)q[0] + 16);
+}
+
+#define malloc zse_malloc
+#define calloc zse_calloc
+#define free zse_free
 #endif
 
 #define BLOCK_MAX ((cx_u32)1 << 17)
@@ -4088,8 +4120,8 @@ static cx_usize digest_total, digest_count;
 static char digest_busy;
 
 static void digest_lock(void) {
-    while (__atomic_test_and_set(&digest_busy, __ATOMIC_ACQUIRE))
-        while (__atomic_load_n(&digest_busy, __ATOMIC_RELAXED)) {}
+    while (CX_PROBED(LOCKS, __atomic_test_and_set(&digest_busy, __ATOMIC_ACQUIRE)))
+        while (__atomic_load_n(&digest_busy, __ATOMIC_RELAXED)) CX_PROBE_COUNT(WAITS);
 }
 
 static void digest_unlock(void) { __atomic_clear(&digest_busy, __ATOMIC_RELEASE); }
@@ -4581,6 +4613,9 @@ static cx_u64 phys_memory(void) {
     m.dwLength = sizeof m;
     if (GlobalMemoryStatusEx(&m)) return m.ullTotalPhys;
     return (cx_u64)8 << 30;
+#elif defined(__wasm__)
+    /* All it can address. It has one thread, so nobody asks. */
+    return (cx_u64)4 << 30;
 #else
     const long pages = sysconf(_SC_PHYS_PAGES), size = sysconf(_SC_PAGE_SIZE);
     if (pages > 0 && size > 0) return (cx_u64)pages * (cx_u64)size;
@@ -4747,7 +4782,7 @@ static cx_u64 frame_write(const cx_u8* in, cx_u64 n, cx_u8* out, cx_i32 level, c
     if (!__atomic_load_n(&tables_ready, __ATOMIC_ACQUIRE)) tables_init();
     frame_t F;
     memset(&F, 0, sizeof F);
-    F.in = in;
+    F.in = in ? in : (const cx_u8*)"";  /* positions count from before it, which null has nothing of */
     F.n = n;
     /* With a dictionary the window and tables are for it and the input together, so the window
      * takes in what it can of both. The level's settings come from the table for the two as well,
@@ -4891,7 +4926,7 @@ cx_u64 cx_zse_stream_job(cx_i32 level, const cx_u8* text, cx_u64 pre, cx_u64 n, 
     J->p = p;
     J->start = START_OF(p);
     J->wsize = (cx_u32)1 << p.wlog;
-    J->base = text - J->start;
+    J->base = (text ? text : (const cx_u8*)"") - J->start;
     J->from = J->start + (cx_u32)pre;
     J->to = J->from + (cx_u32)n;
     J->last = (int)last;

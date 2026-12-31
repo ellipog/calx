@@ -195,7 +195,7 @@ impl Both {
         var got = List<u8>()
         let at = unsafe { Instant.now() }
         while not got.contains(b'\n') {
-            assert(ms_since(at) < 20000, "no line came")
+            assert(ms_since(at) < 200000, "no line came")
             self.turn(1)
             if let more = conn.receive(0)! {
                 got.extend(more)

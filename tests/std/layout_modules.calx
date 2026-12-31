@@ -1,0 +1,28 @@
+// A table that's public is used from another module, with what's public in it.
+// file: main.calx
+import world.{Body, BodyTable}
+
+fn main() {
+    var t = BodyTable.new()
+    t.push(Body.at(1.5))
+    t.push(Body.at(2.5))
+    t.set_x_at(0, 4.0)
+    println("{t.len()} {t.x} {t.get(1).x}")    // out: 2 [4.0, 2.5] 2.5
+    println("{t.swap_remove(0).x}")            // out: 4.0
+    println("{t.len()} {t.x_at(0)}")           // out: 1 2.5
+}
+
+// file: world.calx
+import std.layout.{table}
+
+@table
+pub struct Body {
+    pub x: f32
+    id: u32
+}
+
+impl Body {
+    pub fn at(x: f32) -> Body {
+        return Body { x: x, id: 7 }
+    }
+}

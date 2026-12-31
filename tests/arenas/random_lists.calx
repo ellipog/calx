@@ -1,0 +1,237 @@
+// Lists that take their memory from one arena hold what ordinary lists do, whatever is done to them and in
+// whatever order, so none reaches into another's memory: lists of elements of 1, 8 and 12 bytes grow, side by
+// side and past the arena's chunk, shrink and change, and every element of each is compared after every step.
+// Then the arena is reset, or another is put in its place, and the next round's lists take the same memory.
+import std.check.{Source, check}
+
+struct Pos {
+    x: i32
+    y: i32
+    z: i32
+}
+
+/// One thing done to list `list` of the round's three, with a place in it and a number of elements.
+struct Step {
+    list: usize
+    what: usize
+    at: usize
+    n: usize
+    value: i64
+}
+
+struct Round {
+    room: usize
+    fresh: bool
+    steps: List<Step>
+}
+
+fn step(s: mut Source) -> Step {
+    let list = s.pick(3)
+    let what = s.pick(12)
+    let at = s.pick(40)
+    // Mostly a few, and now and then more than the arena's chunk has room for.
+    let n = if s.pick(8) == 7 { s.pick(3000) } else { s.pick(12) }
+    return Step { list: list, what: what, at: at, n: n, value: s.int(i64.MIN, i64.MAX) }
+}
+
+fn round(s: mut Source) -> Round {
+    let room = s.pick(3) * 100
+    let fresh = s.pick(4) == 3
+    return Round { room: room, fresh: fresh, steps: s.list(1, 30, step) }
+}
+
+fn rounds(s: mut Source) -> List<Round> {
+    return s.list(1, 4, round)
+}
+
+fn byte(v: i64, i: usize) -> u8 {
+    return u8.wrap(v + i64.wrap(i))
+}
+
+fn long(v: i64, i: usize) -> i64 {
+    return v ^ i64.wrap(i)
+}
+
+fn pos(v: i64, i: usize) -> Pos {
+    return Pos { x: i32.wrap(v), y: i32.wrap(v >> 32), z: i32.wrap(i) }
+}
+
+fn bytes(xs: mut ArenaList<u8>, ys: mut List<u8>, s: Step) {
+    let size = ys.len()
+    let at = if size == 0 { 0usize } else { s.at % size }
+    match s.what {
+        0 | 1 | 2 | 3 => {
+            for i in 0..s.n {
+                xs.push(byte(s.value, i))
+                ys.push(byte(s.value, i))
+            }
+        },
+        4 => assert(xs.pop() == ys.pop()),
+        5 => {
+            xs.insert(at, byte(s.value, 0))
+            ys.insert(at, byte(s.value, 0))
+        },
+        6 => {
+            xs.truncate(at)
+            ys.truncate(at)
+        },
+        7 => {
+            if size > 0 {
+                assert(xs.swap_remove(at) == ys.swap_remove(at))
+            }
+        },
+        8 => {
+            var more: List<u8> = []
+            for i in 0..s.n {
+                more.push(byte(s.value, i))
+            }
+            xs.extend(more)
+            ys.extend(more)
+        },
+        9 => {
+            xs.clear()
+            ys.clear()
+        },
+        _ => {
+            if size > 0 {
+                if s.what == 10 {
+                    assert(xs.remove(at) == ys.remove(at))
+                } else {
+                    xs[at] = byte(s.value, 7)
+                    ys[at] = byte(s.value, 7)
+                }
+            }
+        },
+    }
+}
+
+fn longs(xs: mut ArenaList<i64>, ys: mut List<i64>, s: Step) {
+    let size = ys.len()
+    let at = if size == 0 { 0usize } else { s.at % size }
+    match s.what {
+        0 | 1 | 2 | 3 => {
+            for i in 0..s.n {
+                xs.push(long(s.value, i))
+                ys.push(long(s.value, i))
+            }
+        },
+        4 => assert(xs.pop() == ys.pop()),
+        5 => {
+            xs.insert(at, long(s.value, 0))
+            ys.insert(at, long(s.value, 0))
+        },
+        6 => {
+            xs.truncate(at)
+            ys.truncate(at)
+        },
+        7 => {
+            if size > 0 {
+                assert(xs.swap_remove(at) == ys.swap_remove(at))
+            }
+        },
+        8 => {
+            var more: List<i64> = []
+            for i in 0..s.n {
+                more.push(long(s.value, i))
+            }
+            xs.extend(more)
+            ys.extend(more)
+        },
+        9 => {
+            xs.clear()
+            ys.clear()
+        },
+        _ => {
+            if size > 0 {
+                if s.what == 10 {
+                    assert(xs.remove(at) == ys.remove(at))
+                } else {
+                    xs[at] = long(s.value, 7)
+                    ys[at] = long(s.value, 7)
+                }
+            }
+        },
+    }
+}
+
+fn poss(xs: mut ArenaList<Pos>, ys: mut List<Pos>, s: Step) {
+    let size = ys.len()
+    let at = if size == 0 { 0usize } else { s.at % size }
+    match s.what {
+        0 | 1 | 2 | 3 => {
+            for i in 0..s.n {
+                xs.push(pos(s.value, i))
+                ys.push(pos(s.value, i))
+            }
+        },
+        4 => assert(xs.pop() == ys.pop()),
+        5 => {
+            xs.insert(at, pos(s.value, 0))
+            ys.insert(at, pos(s.value, 0))
+        },
+        6 => {
+            xs.truncate(at)
+            ys.truncate(at)
+        },
+        7 => {
+            if size > 0 {
+                assert(xs.swap_remove(at) == ys.swap_remove(at))
+            }
+        },
+        8 => {
+            var more: List<Pos> = []
+            for i in 0..s.n {
+                more.push(pos(s.value, i))
+            }
+            xs.extend(more)
+            ys.extend(more)
+        },
+        9 => {
+            xs.clear()
+            ys.clear()
+        },
+        _ => {
+            if size > 0 {
+                if s.what == 10 {
+                    assert(xs.remove(at) == ys.remove(at))
+                } else {
+                    xs[at] = pos(s.value, 7)
+                    ys[at] = pos(s.value, 7)
+                }
+            }
+        },
+    }
+}
+
+fn holds(all: List<Round>) {
+    var a = Arena()
+    for r in all {
+        if r.fresh {
+            a = Arena(r.room)
+        } else {
+            a.reset()
+        }
+        assert(a.used() == 0)
+        var b = a.list<u8>(r.room)
+        var l = a.list<i64>()
+        var p = a.list<Pos>()
+        var bs: List<u8> = []
+        var ls: List<i64> = []
+        var ps: List<Pos> = []
+        for s in r.steps {
+            match s.list {
+                0 => bytes(mut b, mut bs, s),
+                1 => longs(mut l, mut ls, s),
+                _ => poss(mut p, mut ps, s),
+            }
+            assert(b.to_list() == bs, "{b} isn't {bs}")
+            assert(l.to_list() == ls, "{l} isn't {ls}")
+            assert(p.to_list() == ps, "{p} isn't {ps}")
+        }
+    }
+}
+
+fn main() {
+    check(rounds, holds, inputs: 300)
+    println("the same")    // out: the same
+}

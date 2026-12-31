@@ -1,0 +1,96 @@
+// What a test prints itself isn't taken for what std.check tells `calx test`, and the inputs kept are
+// found from another folder too.
+// mode: once
+import std.env.{variable}
+import std.fs.{exists, make_dir, remove_dir_all, temp_dir, write_text}
+import std.process.{Command}
+
+fn calx(dir: String, args: List<String>) -> String {
+    let exe = variable("CALX") ?? String("calx")
+    match Command.new(exe).args(args).dir(dir).output() {
+        ok(o) => {
+            var lines = List<String>()
+            for line in o.text().lines() {
+                let cut = if line.ends_with(" s)") { line.find(" (") ?? line.len() } else { line.len() }
+                if not line.starts_with("    \tat ") {
+                    lines.push(line[..cut].copy())
+                }
+            }
+            lines.extend(o.error_text().lines())
+            lines.push("[{o.status}]")
+            return lines.join("\n")
+        },
+        err(e) => return "{e}",
+    }
+}
+
+fn main() {
+    let dir = temp_dir()!
+    make_dir("{dir}/other")!
+    write_text("{dir}/o.calx", #"
+        import std.check.{Source, check}
+        import std.fs.{set_current_dir}
+
+        fn small(s: mut Source) -> i64 {
+            return s.int(0, 1000)
+        }
+
+        @test
+        fn says() {
+            println("note: from the test")
+            println("replay: held")
+        }
+
+        @test
+        fn fails() {
+            println("save: fails 1-2-3  # mine")
+            panic("no")
+        }
+
+        @test
+        fn moves() {
+            set_current_dir("other")!
+            check(small, |n| assert(n < 500, "too big"))
+        }
+        "#)!
+    println(calx(dir, ["test", "o.calx", "says"]))
+    // out: ok    says
+    // out: 1 passed, 0 failed
+    // out: [exited with status 0]
+    println(calx(dir, ["test", "o.calx", "says", "--replay", "1-2mvadaxhl976i-0.8c"]))
+    // out: FAIL  says: exit status 1
+    // out:     note: from the test
+    // out:     replay: held
+    // out:     nothing in it took the input of --replay, so it tested nothing
+    // out: 0 passed, 1 failed
+    // out: [exited with status 1]
+    println(calx(dir, ["test", "o.calx", "fails", "--save"]))
+    // out: FAIL  fails: exit status 101
+    // out:     save: fails 1-2-3  # mine
+    // out:     panic at o.calx:17:5: no
+    // out: 0 passed, 1 failed
+    // out: [exited with status 1]
+    println("{exists("{dir}/o.cases")}")
+    // out: false
+    println(calx(dir, ["test", "o.calx", "moves", "--save"]))
+    // out: FAIL  moves: exit status 101
+    // out:     moves fails after 1 input that held:
+    // out:         500
+    // out:       assertion failed: too big, at o.calx:23:22
+    // out:       it was first 885
+    // out:       made smaller 8 times in 113 tries, seed 3946590980947648294
+    // out:       to run it again: calx test o.calx moves --replay 1-l6yhvr2wtaza-dw
+    // out:       saved in o.cases
+    // out:     panic at o.calx:23:5: the property doesn't hold
+    // out: 0 passed, 1 failed
+    // out: [exited with status 1]
+    println(calx(dir, ["test", "o.calx", "moves"]))
+    // out: FAIL  moves: exit status 101
+    // out:     moves fails again with an input saved in o.cases:
+    // out:         500
+    // out:       assertion failed: too big, at o.calx:23:22
+    // out:     panic at o.calx:23:5: the property doesn't hold
+    // out: 0 passed, 1 failed
+    // out: [exited with status 1]
+    remove_dir_all(dir)!
+}

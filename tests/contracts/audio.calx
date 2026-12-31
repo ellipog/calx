@@ -1,0 +1,102 @@
+// A sound callback held to `@realtime`: it mixes what's playing into the buffer it's given, which C calls
+// it with, and std.probe counts nothing while it runs.
+// file: main.calx
+import mixer.{Mixer, fill}
+import std.probe.{Counts}
+
+fn main() {
+    var m = Mixer.new()
+    // Setting up isn't held to anything: it makes the sounds, which allocates.
+    let before_setup = unsafe { Counts.now() }
+    var tone: List<f32> = []
+    for i in 0..1000 {
+        tone.push(f32.nearest(i % 8) * 0.125 - 0.5)
+    }
+    m.load(tone)
+    println("{unsafe { Counts.now() }.since(before_setup).allocations > 0}")    // out: true
+    assert(m.play(0, 1.0) and m.play(0, 0.5))
+
+    var out: [f32; 256] = [9.0; 256]
+    let before = unsafe { Counts.now() }
+    var loudest: f32 = 0.0
+    for _ in 0..50 {
+        unsafe { fill(mut m, out.as_mut_ptr(), 128, 2) }
+        for x in out {
+            loudest = loudest.max(x.abs())
+        }
+    }
+    println("{unsafe { Counts.now() }.since(before).is_quiet()}")    // out: true
+    // Both play from the start, so they add up, and one sound's end leaves silence.
+    println("{loudest} {out[0]} {m.playing()}")    // out: 0.75 0.0 0
+}
+
+// file: mixer.calx
+struct Voice {
+    sound: usize
+    at: usize
+    gain: f32
+    on: bool = false
+}
+
+pub struct Mixer {
+    sounds: List<List<f32>>
+    voices: [Voice; 16]
+}
+
+impl Mixer {
+    pub fn new() -> Mixer {
+        return Mixer { sounds: [], voices: [Voice { sound: 0, at: 0, gain: 0.0 }; 16] }
+    }
+
+    pub fn load(mut self, sound: own List<f32>) {
+        self.sounds.push(sound)
+    }
+
+    // Starts a sound, unless as many as there's room for are playing. The callback's thread may do it.
+    @realtime
+    pub fn play(mut self, sound: usize, gain: f32) -> bool {
+        for v in mut self.voices {
+            if not v.on {
+                v = Voice { sound: sound, at: 0, gain: gain, on: true }
+                return true
+            }
+        }
+        return false
+    }
+
+    pub fn playing(self) -> i32 {
+        var n = 0
+        for v in self.voices {
+            if v.on {
+                n += 1
+            }
+        }
+        return n
+    }
+}
+
+// Fills `frames` frames of `channels` samples each.
+@realtime
+@no_hidden_copies
+pub unsafe fn fill(m: mut Mixer, out: *f32, frames: usize, channels: usize) {
+    for i in 0..frames * channels {
+        unsafe { out.write_at(i, 0.0) }
+    }
+    for v in mut m.voices {
+        if not v.on {
+            continue
+        }
+        for frame in 0..frames {
+            if v.at >= m.sounds[v.sound].len() {
+                v.on = false
+                break
+            }
+            let x = m.sounds[v.sound][v.at] * v.gain
+            v.at += 1
+            for c in 0..channels {
+                let i = frame * channels + c
+                unsafe { out.write_at(i, (out.read_at(i) + x).max(-1.0).min(1.0)) }
+            }
+        }
+    }
+}

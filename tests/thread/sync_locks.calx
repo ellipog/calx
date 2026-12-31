@@ -1,0 +1,128 @@
+// std.sync's `Lock`: one thread at a time has it, it's given back where the `Held` ends, and two
+// threads that hammer it lose no turn. Taking one it has already panics rather than wait for ever, and
+// only then: one whose thread has ended with it isn't a later thread's, which may have the same memory.
+
+import std.panic.{isolate_unsafe}
+import std.sync.{Lock}
+import std.thread.{Task}
+
+struct Adder {
+    lock: Lock
+    at: usize
+    n: usize
+}
+
+impl Task for Adder {
+    fn run(own self) {
+        for _ in 0..self.n {
+            unsafe {
+                let held = self.lock.take()
+                let sum = self.at.to_ptr<u64>()
+                sum.write(sum.read() + 1)
+                held.give()
+            }
+        }
+    }
+}
+
+struct Holds {
+    lock: Lock
+    has: Sender<bool>
+    until: Receiver<bool>
+}
+
+impl Task for Holds {
+    fn run(own self) {
+        let held = unsafe { self.lock.take() }
+        self.has.send(true)
+        _ = self.until.wait()
+        held.give()
+    }
+}
+
+// Ends with the lock, as one that panics in the middle of its work does.
+struct Keeps {
+    lock: Lock
+}
+
+impl Task for Keeps {
+    fn run(own self) {
+        match unsafe {
+            isolate_unsafe(|| {
+                let held = self.lock.take()
+                if self.lock.try_take() == none {
+                    panic("it ends with the lock")
+                }
+                held.give()
+            })
+        } {
+            ok => println("no panic"),
+            err(_) => {},
+        }
+    }
+}
+
+// Says what taking the lock gave, if that ever ends.
+struct Later {
+    lock: Lock
+    about: Sender<bool>
+    said: Sender<String>
+}
+
+impl Task for Later {
+    fn run(own self) {
+        self.about.send(true)
+        let how = match unsafe { isolate_unsafe(|| self.lock.take().give()) } {
+            ok => String("it has the lock"),
+            err(p) => p.message,
+        }
+        self.said.send(how)
+    }
+}
+
+fn main() {
+    let lock = Lock.new("sum")
+    var sum: List<u64> = [0]
+    let at = unsafe { sum.as_mut_ptr().addr() }
+    var threads: List<Thread> = []
+    for _ in 0..3 {
+        threads.push(unsafe { Thread.spawn(Adder { lock: lock.share(), at: at, n: 10000 }) })
+    }
+    while let t = threads.pop() {
+        t.join()
+    }
+    println("{sum[0]}")    // out: 30000
+
+    // Another thread has it: `try_take` says so at once, and it's free once that thread gives it.
+    var has = Receiver<bool>()
+    let until = Receiver<bool>()
+    var go = until.sender()
+    let holder = unsafe { Thread.spawn(Holds { lock: lock.share(), has: has.sender(), until: until }) }
+    _ = has.wait()
+    println("{unsafe { lock.try_take() } == none}")    // out: true
+    go.send(true)
+    holder.join()
+    {
+        let mine = unsafe { lock.try_take() }
+        println("{mine != none}")    // out: true
+        // This thread has it, so it isn't free, and waiting for it would never end.
+        println("{unsafe { lock.try_take() } == none}")    // out: true
+        unsafe {
+            if let err(p) = isolate_unsafe(|| lock.take().give()) {
+                println(p.message)    // out: this thread has the lock already, so it would wait for itself for ever
+            }
+        }
+    }
+    println("{unsafe { lock.try_take() } != none}")    // out: true
+
+    // The threads after one that ended with the lock wait for it, as they would for any other's.
+    let lost = Lock.new("lost")
+    unsafe { Thread.spawn(Keeps { lock: lost.share() }) }.join()
+    var about = Receiver<bool>()
+    var said = Receiver<String>()
+    for _ in 0..4 {
+        _ = unsafe { Thread.spawn(Later { lock: lost.share(), about: about.sender(), said: said.sender() }) }
+        _ = about.wait()
+    }
+    println("{unsafe { said.wait_for(200000000) }}")    // out: none
+}

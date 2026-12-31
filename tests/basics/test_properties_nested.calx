@@ -1,0 +1,65 @@
+// A `calx test` that a test runs goes by its own command line, not by that of the one outside.
+// mode: once
+import std.env.{variable}
+import std.fs.{exists, remove_dir_all, temp_dir, write_text}
+import std.process.{Command}
+
+fn main() {
+    let dir = temp_dir()!
+    write_text("{dir}/inner.calx", #"
+        import std.check.{Source, check}
+
+        fn n(s: mut Source) -> i64 {
+            return s.int(0, 1000)
+        }
+
+        @test
+        fn small() {
+            check(n, |x| assert(x < 500, "big"))
+        }
+        "#)!
+    write_text("{dir}/outer.calx", #"
+        import std.check.{Source, check}
+        import std.env.{variable}
+        import std.process.{Command}
+
+        fn n(s: mut Source) -> i64 {
+            return s.int(0, 1000)
+        }
+
+        @test
+        fn outer() {
+            let out = Command.new(variable("CALX") ?? String("calx")).args(["test", "inner.calx"]).output()!
+            for line in out.text().lines() {
+                println("inner: {line[..line.find(" (") ?? line.len()]}")
+            }
+            check(n, |x| assert(x > 2, "small"))
+        }
+        "#)!
+    // The input given to the outer one, 2, would hold in the inner one.
+    let args: List<String> = ["test", "outer.calx", "outer", "--inputs", "1", "--save", "--replay", "1-l6yhvr2wtaza-2"]
+    let out = Command.new(variable("CALX") ?? String("calx")).args(args).dir(dir).output()!
+    for line in out.text().lines() {
+        if not line.contains("\tat ") {
+            println("{line[..line.find(" (") ?? line.len()]}")
+        }
+    }
+    println("{exists("{dir}/inner.cases")}")
+    // out: FAIL  outer: exit status 101
+    // out:     inner: FAIL  small: exit status 101
+    // out:     inner:     small fails after 1 input that held:
+    // out:     inner:         500
+    // out:     inner:       assertion failed: big, at inner.calx:9:18
+    // out:     inner:       it was first 972
+    // out:     inner:       made smaller 6 times in 112 tries, seed 1992111718516924007
+    // out:     inner:       to run it again: calx test inner.calx small --replay 1-l6yhvr2wtaza-dw
+    // out:     inner:     panic at inner.calx:9:5: the property doesn't hold
+    // out:     inner: 0 passed, 1 failed
+    // out:     outer fails with the input it was given:
+    // out:         2
+    // out:       assertion failed: small, at outer.calx:15:18
+    // out:     panic at outer.calx:15:5: the property doesn't hold
+    // out: 0 passed, 1 failed
+    // out: false
+    remove_dir_all(dir)!
+}

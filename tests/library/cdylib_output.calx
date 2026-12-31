@@ -1,0 +1,26 @@
+// `calx build --cdylib -o NAME` writes the library where it's told, also under a name without a suffix.
+// mode: once
+// file: main.calx
+import std.env.{os, script, variable}
+import std.fs.{exists}
+import std.path.{join, parent_dir}
+import std.process.{Command}
+
+fn main() {
+    let dir = parent_dir(script()!)!.copy()
+    for name in ["part", "out/other.bin", "third.dll"] {
+        let o = Command.new(variable("CALX") ?? String("calx")).args(["build", "--cdylib", "one.calx", "-o", String(name)]).dir(dir.copy()).output()!
+        let stem = match name.split_once(".") { some((a, _)) => a, none => String(name) }
+        let lib = os() != "windows" or exists(join(dir.copy(), "{stem}.lib"))
+        println("{o.status.code ?? -1} {o.error_text().trim_end()}{exists(join(dir.copy(), name))} {exists(join(dir.copy(), "{stem}.h"))} {lib}")
+    }
+    // out: 0 true true true
+    // out: 0 true true true
+    // out: 0 true true true
+}
+
+// file: one.calx
+@export_c("one")
+pub fn one() -> i32 {
+    return 1
+}

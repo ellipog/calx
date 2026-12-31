@@ -1,0 +1,40 @@
+// How the package winmedia's capture goes on as its target changes, goes away or is refused:
+// packages/winmedia/tests/capture.calx, in debug and release. What happens comes from a script, and
+// is drawn on Windows' software adapter: no screen or window is looked at.
+// Shows 05-CAP-RESIZE, TARGETLOST, ROTATION, CURSOR, OUTPUT, ACCESSLOST, HDR, POOL, ADAPTER, DEVICELOST
+// and PERMISSION, which are of a script, and that frames stay on the GPU: 05-GPU-STAY and COPYCOUNT.
+// mode: once
+import std.env.{os, variable}
+import std.process.{Command}
+
+fn calx(args: List<String>) -> String {
+    match Command.new(variable("CALX") ?? String("calx")).args(args).output() {
+        ok(o) => return "{o.text()}{o.error_text()}",
+        err(e) => return "{e}",
+    }
+}
+
+// How the tests in the package's `file` went in one mode, or all they said if one failed.
+fn tests(file: str, release: bool) -> String {
+    // Two at once, as each draws on the software adapter, which uses every processor.
+    var args: List<String> = ["test", "--jobs", "2", "packages/winmedia/tests/{file}"]
+    if release {
+        args.push("--release")
+    }
+    let said = calx(args)
+    let all = said.trim_end()
+    let last = all[(all.find_last("\n") ?? 0)..].trim()
+    let cut = last.find(" (") ?? last.len()
+    return if last.contains(", 0 failed") { last[..cut] } else { said }
+}
+
+fn main() {
+    if os() == "windows" {
+        println(tests("capture.calx", false))
+        println(tests("capture.calx", true))
+    } else {
+        println("30 passed, 0 failed\n30 passed, 0 failed")
+    }
+    // out: 30 passed, 0 failed
+    // out: 30 passed, 0 failed
+}

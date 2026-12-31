@@ -8,6 +8,26 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#if defined(__arm__)
+/* Walking the stack on 32-bit Arm Linux (calx_armv7.c). */
+extern _Thread_local uintptr_t cx_stopped_at;
+void cx_stack_bounds(uintptr_t* low, uintptr_t* high);
+int cx_walk_frames(const uintptr_t* fp, uintptr_t low, uintptr_t high, void** frames, int cap);
+int cx_backtrace(void** frames, int cap);
+#endif
+
+#if defined(__linux__)
+/* `getrandom`, or on Linux before 3.17, which hasn't got it, `/dev/urandom` (calx_rt_sys.c). */
+long cx_linux_random(void* to, size_t n);
+#endif
+
+#ifndef _WIN32
+/* Whether `uid`, as the system gave it, is one user's, and 0 if `dir` is a folder of this program's
+ * user that others can't use, or else what's wrong, as errno has it (calx_rt_sys.c). */
+int cx_is_one_user(unsigned uid);
+int cx_own_folder(const char* dir);
+#endif
+
 #define CTX_FRAMES 16
 #define CTX_TEXT 64
 #define CTX_VALUES 4
@@ -77,6 +97,7 @@ extern _Thread_local int cx_rt_out_held;
 extern _Thread_local panic_capture* cx_rt_panic_cap;
 extern _Thread_local char cx_rt_thread_name[NAME_CAP];
 extern _Thread_local int cx_rt_par_service;
+extern _Thread_local int cx_rt_main_thread;
 extern _Thread_local ctx_stack cx_rt_my_ctx;
 extern int cx_rt_rt_state;
 extern int cx_rt_catch_ever;
@@ -96,6 +117,11 @@ extern cx_u32 cx_rt_lib_stopped;
 extern _Thread_local cx_u32 cx_rt_lib_my_run;
 extern int cx_rt_lib_ever_panicked;
 void cx_rt_lib_tell_threads(void);
+void cx_rt_term_disarm(void);
+void cx_rt_par_end_main(void);
+#ifdef _WIN32
+int cx_rt_os_ending(void);
+#endif
 #endif
 
 int cx_rt_flush_out(void);

@@ -1,0 +1,451 @@
+/// What a thread sleeps on until another wakes it, a token that tells threads to stop, and a lock.
+///
+/// Threads share no memory in Calx (std.thread), and most programs need only queues. This is for
+/// the code under them, such as a ring that a callback of the system's fills, and for a thread that
+/// waits for several things at once, such as a frame that's ready, or the program's end.
+///
+/// - An `Event` is something that happens, which a thread waits for: `set` it, and the threads that
+///   wait go on. It's an object of the system's, so a library's or the system's own, such as the
+///   event an audio stream sets, can be waited for too, and a `WaitSet` waits for the first of
+///   several.
+/// - A `Stop` tells the threads that hold it to finish or to end now.
+/// - `wait_word`, `wake_one` and `wake_all` sleep on a number in memory, as Linux's futex does.
+/// - A `Lock` lets one thread at a time use something outside the program's memory. A debug build
+///   finds two that are taken in opposite orders, before they stop the program for good.
+///
+/// A thread that waits here sleeps in the system until it's woken or its time is up. Nothing looks
+/// again after a while, so a wait costs no processor time however long it is.
+///
+/// What a wait gives depends on timing, so waiting takes `unsafe` (D88), and waiting inside a
+/// `parallel for` panics. In a static library, a thread that waits is woken as the library stops,
+/// and its wait gives what it gives when the time is up, at once from then on; std.thread's
+/// `stopping` tells the two apart.
+module std.sync
+
+extern "C" {
+    fn cx_alloc(size: usize) -> *u8
+    fn cx_free(p: *u8, size: usize)
+    fn cx_sync_wait(word: *u32, seen: u32, ns: u64) -> i32
+    fn cx_sync_wake_one(word: *u32)
+    fn cx_sync_wake_all(word: *u32)
+    fn cx_sync_event_new(manual: bool) -> usize
+    fn cx_sync_event_given(object: u64) -> usize
+    fn cx_sync_event_object(at: usize) -> u64
+    fn cx_sync_event_share(at: usize)
+    fn cx_sync_event_drop(at: usize)
+    fn cx_sync_event_set(at: usize)
+    fn cx_sync_event_reset(at: usize) -> bool
+    fn cx_sync_events_most() -> usize
+    fn cx_sync_in_loop() -> bool
+    fn cx_sync_wait_any(events: *const usize, n: usize, ns: u64) -> i32
+    fn cx_sync_lock_new(name: *const u8, len: usize) -> usize
+    fn cx_sync_lock_share(at: usize)
+    fn cx_sync_lock_drop(at: usize)
+    fn cx_sync_lock_node(at: usize) -> u64
+    fn cx_sync_lock_take(at: usize, wait: u32) -> u32
+    fn cx_sync_lock_give(at: usize)
+    fn cx_sync_order_checked() -> bool
+    fn cx_sync_order_before(node: u64, at: *const u8, len: usize) -> usize
+    fn cx_sync_order_why() -> *const u8
+    fn cx_sync_order_held(node: u64, at: *const u8, len: usize)
+    fn cx_sync_order_given(node: u64)
+    fn cx_sync_order_globals()
+    fn memcpy(to: *u8, from: *const u8, n: usize) -> *u8
+}
+
+/// How long a wait is that has no limit.
+pub const FOREVER: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+/// Sleeps while the number at `word` is `seen`, for `ns` nanoseconds at most. Gives whether it was
+/// woken, or found another number there, rather than its time running out. It can wake for no
+/// reason, so a caller looks at the number again and goes round.
+///
+/// The number is read with acquire as the wait begins and before it ends, so what another thread
+/// did before it stored a new one with release is done by the time this gives true for it. The
+/// thread that stores it then calls `wake_one` or `wake_all`: a store without a wake may never be
+/// noticed. The number has to stay where it is until every wait on it has ended.
+pub unsafe fn wait_word(word: *u32, seen: u32, ns: u64 = FOREVER) -> bool {
+    return unsafe { cx_sync_wait(word, seen, ns) } == 0
+}
+
+/// Wakes one thread that sleeps on `word`, if there is one. It never waits, but it's a call to the
+/// system, so a thread in a hurry keeps a flag that says whether anyone sleeps, as std.ring does.
+pub unsafe fn wake_one(word: *u32) {
+    unsafe {
+        cx_sync_wake_one(word)
+    }
+}
+
+/// Wakes every thread that sleeps on `word`.
+pub unsafe fn wake_all(word: *u32) {
+    unsafe {
+        cx_sync_wake_all(word)
+    }
+}
+
+/// Something that happens, which threads wait for. It's an object of the system's: a HANDLE on
+/// Windows, an eventfd on Linux, and a pipe on macOS and iOS.
+///
+/// What a thread did before `set` is done by the time a wait that found the event set gives true.
+@handle
+pub struct Event {
+    at: usize,
+}
+
+impl Event {
+    /// An event that stays set until `reset`, and lets every thread through until then.
+    pub fn manual() -> Event {
+        return Event { at: unsafe { cx_sync_event_new(true) } }
+    }
+
+    /// An event that lets one thread through each time it's set. Setting one that's set already
+    /// changes nothing, so a thread it wakes looks for all there is to do, not for one thing.
+    pub fn auto() -> Event {
+        return Event { at: unsafe { cx_sync_event_new(false) } }
+    }
+
+    /// An object that something else made and sets, to wait for only: on Windows a HANDLE, such as
+    /// an audio stream's event, and elsewhere a file descriptor, which counts as set while it can be
+    /// read. It isn't closed here, and has to stay open while anything waits for it.
+    pub unsafe fn given(object: u64) -> Event {
+        return Event { at: unsafe { cx_sync_event_given(object) } }
+    }
+
+    /// Another end of the same event, for another thread or a `WaitSet`.
+    pub fn share(self) -> Event {
+        unsafe {
+            cx_sync_event_share(self.at)
+        }
+        return Event { at: self.at }
+    }
+
+    /// Says that it has happened. It never waits, but it's a call to the system. It does nothing to
+    /// one `given` gave.
+    pub fn set(self) {
+        unsafe {
+            cx_sync_event_set(self.at)
+        }
+    }
+
+    /// Takes that back, so waits sleep again until the next `set`.
+    pub fn reset(self) {
+        _ = unsafe { cx_sync_event_reset(self.at) }
+    }
+
+    /// Waits until it's set, for `ns` nanoseconds at most, and gives whether it was. With 0 it
+    /// only looks.
+    pub unsafe fn wait(self, ns: u64 = FOREVER) -> bool {
+        unsafe {
+            let at = self.at
+            return cx_sync_wait_any(addr_of(at), 1, ns) >= 0
+        }
+    }
+
+    /// The system's object, for a library that sets it or waits for it: the HANDLE, or the file
+    /// descriptor a poll reads. It's closed once the last end is gone.
+    pub fn object(self) -> u64 {
+        return unsafe { cx_sync_event_object(self.at) }
+    }
+
+    fn drop(mut self) {
+        unsafe {
+            cx_sync_event_drop(self.at)
+        }
+    }
+}
+
+/// Events a thread waits for together. It's made once, and waiting on it allocates nothing.
+pub struct WaitSet {
+    events: List<Event>,
+    ats: List<usize>,
+}
+
+impl WaitSet {
+    /// A set of `events`, up to 63 of them, as many as Windows can wait for. Put first the one that
+    /// matters most, such as a stop.
+    @track_caller
+    pub fn new(events: own List<Event>) -> WaitSet {
+        let most = unsafe { cx_sync_events_most() }
+        if events.is_empty() or events.len() > most {
+            panic("a wait is for 1 to {most} events, not {events.len()}")
+        }
+        var ats: List<usize> = []
+        for e in events {
+            ats.push(e.at)
+        }
+        return WaitSet { events: events, ats: ats }
+    }
+
+    /// How many events it has.
+    pub fn len(self) -> usize {
+        return self.events.len()
+    }
+
+    /// Waits until one of them is set, for `ns` nanoseconds at most, and gives its place in the
+    /// list. With several set it's the first of them, and the others stay set for the next wait.
+    pub unsafe fn wait(self, ns: u64 = FOREVER) -> usize? {
+        unsafe {
+            let i = cx_sync_wait_any(self.ats.as_ptr(), self.ats.len(), ns)
+            return if i >= 0 { some(usize.wrap(i)) } else { none }
+        }
+    }
+}
+
+// A `Stop`'s memory: how many ends there are, what it says, and the addresses of its two events, for
+// anything it says and for `cancel` alone.
+const STOP_BYTES: usize = 24
+const TOLD: u32 = 1
+const CANCELLED: u32 = 2
+
+/// Tells threads to stop. Each end says the same: once one has said `finish` or `cancel`, every
+/// one knows, and a thread that waits is woken. It can't be taken back.
+///
+/// What a thread did before it said so is done by the time another thread's end tells it.
+@handle
+pub struct Stop {
+    at: usize,
+}
+
+impl Stop {
+    /// One that hasn't said anything.
+    pub fn new() -> Stop {
+        unsafe {
+            let p = cx_alloc(STOP_BYTES)
+            p.cast<u32>().write_at(0, 1)
+            p.cast<u32>().write_at(1, 0)
+            p.add(8).cast<u64>().write(u64(cx_sync_event_new(true)))
+            p.add(16).cast<u64>().write(u64(cx_sync_event_new(true)))
+            return Stop { at: p.addr() }
+        }
+    }
+
+    /// Another end, for another thread.
+    pub fn share(self) -> Stop {
+        unsafe {
+            _ = self.at.to_ptr<u32>().atomic_fetch_add_relaxed(1)
+        }
+        return Stop { at: self.at }
+    }
+
+    /// Asks the threads that hold it to finish what they've taken on, and then end.
+    pub fn finish(self) {
+        self.say(TOLD)
+    }
+
+    /// Asks them to end now. It counts after `finish` too.
+    pub fn cancel(self) {
+        self.say(TOLD | CANCELLED)
+    }
+
+    /// Whether it says to finish or to end. It's one load, so a loop can ask on every turn. The answer
+    /// depends on timing, so it's `unsafe`, and it can't be asked inside a `parallel for`.
+    @track_caller
+    pub unsafe fn is_told(self) -> bool {
+        return unsafe { self.told() } != 0
+    }
+
+    /// Whether it says to end now, which depends on timing too.
+    @track_caller
+    pub unsafe fn is_cancelled(self) -> bool {
+        return unsafe { self.told() } & CANCELLED != 0
+    }
+
+    /// Waits until it says to finish or to end, for `ns` nanoseconds at most, and gives whether it
+    /// did. A thread that does something every so often waits here instead of sleeping.
+    pub unsafe fn wait(self, ns: u64 = FOREVER) -> bool {
+        unsafe {
+            let event = self.event_at(1)
+            _ = cx_sync_wait_any(addr_of(event), 1, ns)
+            return self.told() != 0
+        }
+    }
+
+    /// The event that's set once it says something, for a `WaitSet`.
+    pub fn event(self) -> Event {
+        return self.shared(1)
+    }
+
+    /// The event that's set once it says to end now, for a thread that goes on waiting for something
+    /// else after `finish`.
+    pub fn cancel_event(self) -> Event {
+        return self.shared(2)
+    }
+
+    fn shared(self, which: usize) -> Event {
+        unsafe {
+            let event = self.event_at(which)
+            cx_sync_event_share(event)
+            return Event { at: event }
+        }
+    }
+
+    fn event_at(self, which: usize) -> usize {
+        return usize.wrap(unsafe { self.at.to_ptr<u64>().add(which).read() })
+    }
+
+    @track_caller
+    unsafe fn told(self) -> u32 {
+        unsafe {
+            if cx_sync_in_loop() {
+                panic("a `Stop` can't be asked inside a `parallel for`, since what each iteration saw would depend on timing")
+            }
+            return self.at.to_ptr<u32>().add(1).atomic_load_acquire()
+        }
+    }
+
+    fn say(self, what: u32) {
+        unsafe {
+            _ = self.at.to_ptr<u32>().add(1).atomic_fetch_or_acq_rel(what)
+            cx_sync_event_set(self.event_at(1))
+            if what & CANCELLED != 0 {
+                cx_sync_event_set(self.event_at(2))
+            }
+        }
+    }
+
+    fn drop(mut self) {
+        unsafe {
+            if self.at.to_ptr<u32>().atomic_fetch_sub_acq_rel(1) == 1 {
+                cx_sync_event_drop(self.event_at(1))
+                cx_sync_event_drop(self.event_at(2))
+                cx_free(self.at.to_ptr<u8>(), STOP_BYTES)
+            }
+        }
+    }
+}
+
+/// A lock, which one thread at a time has. Calx's threads share no memory, so there's nothing in
+/// it: it's for what's outside, such as a device, a file two threads write to, or a C library that
+/// only one thread at a time may call.
+///
+/// What a thread did while it had the lock is done by the time the next one has it.
+@handle
+pub struct Lock {
+    at: usize,
+}
+
+impl Lock {
+    /// A lock that's free. A debug build's messages call it `name`.
+    pub fn new(name: str) -> Lock {
+        return Lock { at: unsafe { cx_sync_lock_new(name.as_ptr(), name.len()) } }
+    }
+
+    /// Another end of the same lock, for another thread.
+    pub fn share(self) -> Lock {
+        unsafe {
+            cx_sync_lock_share(self.at)
+        }
+        return Lock { at: self.at }
+    }
+
+    /// Waits until no thread has the lock, and takes it, until the `Held` this gives ends. Panics if
+    /// this thread has it already, since it would wait for itself, and, in a debug build, if taking
+    /// it goes against the order it was taken in before. In a static library a thread of which has
+    /// panicked, it panics rather than wait, since that thread may be the one that has the lock.
+    @track_caller
+    pub unsafe fn take(self) -> Held {
+        return unsafe { self.wait_for(1) }
+    }
+
+    /// The same as `take`, for a lock that no thread can panic with, since it's never held for more
+    /// than a few steps that can't. So it's always given back, and in a static library a thread of
+    /// which has panicked this waits for it all the same.
+    @track_caller
+    pub unsafe fn take_brief(self) -> Held {
+        return unsafe { self.wait_for(2) }
+    }
+
+    @track_caller
+    unsafe fn wait_for(self, how: u32) -> Held {
+        unsafe {
+            let checked = cx_sync_order_checked()
+            let node = cx_sync_lock_node(self.at)
+            if checked {
+                before(node, "{caller()}")
+            }
+            match cx_sync_lock_take(self.at, how) {
+                2 => panic("this thread has the lock already, so it would wait for itself for ever"),
+                3 => panic("a thread of the library has panicked, so the lock may never be given back"),
+                _ => {},
+            }
+            if checked {
+                held(node, "{caller()}")
+            }
+            cx_sync_lock_share(self.at)
+            return Held { lock: self.at.to_ptr<u8>() }
+        }
+    }
+
+    /// Takes the lock if no thread has it. It never waits, so any order is fine.
+    @track_caller
+    pub unsafe fn try_take(self) -> Held? {
+        unsafe {
+            if cx_sync_lock_take(self.at, 0) != 1 {
+                return none
+            }
+            if cx_sync_order_checked() {
+                held(cx_sync_lock_node(self.at), "{caller()}")
+            }
+            cx_sync_lock_share(self.at)
+            return some(Held { lock: self.at.to_ptr<u8>() })
+        }
+    }
+
+    fn drop(mut self) {
+        unsafe {
+            cx_sync_lock_drop(self.at)
+        }
+    }
+}
+
+/// A lock that this thread has. It's given back where this ends, or by `give`. It holds a pointer,
+/// so it can't go to another thread.
+@handle
+pub struct Held {
+    lock: *u8,
+}
+
+impl Held {
+    /// Gives the lock back now.
+    pub fn give(own self) {
+        _ = self
+    }
+
+    fn drop(mut self) {
+        unsafe {
+            let at = self.lock.addr()
+            cx_sync_order_given(cx_sync_lock_node(at))
+            cx_sync_lock_give(at)
+            cx_sync_lock_drop(at)
+        }
+    }
+}
+
+/// Has a debug build check the order that std.memory's `Global`s are taken in, as it checks a
+/// `Lock`'s, from here on: a `Global` is a lock from `take` to `put`. A release build does nothing.
+pub fn check_globals() {
+    unsafe {
+        cx_sync_order_globals()
+    }
+}
+
+// In a debug build, before this thread waits for `node` at `at`: panics if another order was used.
+@track_caller
+unsafe fn before(node: u64, at: String) {
+    unsafe {
+        let n = cx_sync_order_before(node, at.as_ptr(), at.len())
+        if n > 0 {
+            var bytes = List<u8>()
+            bytes.reserve(n)
+            _ = memcpy(bytes.as_mut_ptr(), cx_sync_order_why(), n)
+            bytes.set_len(n)
+            panic(String.from_utf8(bytes) ?? String("a cycle of locks"))
+        }
+    }
+}
+
+unsafe fn held(node: u64, at: String) {
+    unsafe {
+        cx_sync_order_held(node, at.as_ptr(), at.len())
+    }
+}

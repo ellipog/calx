@@ -1,0 +1,32 @@
+// An impl for `String` can't have a function or a method of a name `String` has itself.
+interface Long {
+    fn len(self) -> usize
+}
+
+interface Read {
+    fn from_utf8(x: i32) -> Self
+}
+
+impl Long for String {    // error: the impl of `Long` for `String` is missing `len`
+    fn len(self) -> usize {    // error: `String` has a method `len` of its own
+        return 1
+    }
+}
+
+impl Read for String {    // error: the impl of `Read` for `String` is missing `from_utf8`
+    fn from_utf8(x: i32) -> String {    // error: `String` has a function `from_utf8` of its own
+        return "{x}"
+    }
+}
+
+interface Push {
+    fn push(mut self, x: i32)
+}
+
+impl Push for String {    // error: the impl of `Push` for `String` is missing `push`
+    fn push(mut self, x: i32) {    // error: `String` has a method `push` of its own
+        self.push_str("{x}")
+    }
+}
+
+fn main() {}

@@ -1,0 +1,124 @@
+// A type with two impls of one generic interface: a function whose bound names one, as `Beside<S>`
+// does, calls that one, whatever its arguments say or leave open.
+interface Steps {
+    type Step
+    fn next(self) -> Self.Step
+}
+
+struct Counts {
+}
+
+struct Spells {
+}
+
+impl Steps for Counts {
+    type Step = u64
+    fn next(self) -> u64 {
+        return 7
+    }
+}
+
+impl Steps for Spells {
+    type Step = String
+    fn next(self) -> String {
+        return "seven"
+    }
+}
+
+interface Beside<S: Steps> {
+    const NAME: str
+    fn start(s: S) -> Self
+    fn take(mut self, step: S.Step) -> i32
+    fn times(self) -> i32
+
+    fn twice(mut self, s: S) -> i32 {
+        return self.take(s.next()) + self.take(s.next())
+    }
+}
+
+struct Both {
+    n: i32
+}
+
+impl Beside<Counts> for Both {
+    const NAME: str = "counts"
+    fn start(s: Counts) -> Both {
+        return Both { n: i32.wrap(s.next()) }
+    }
+    fn take(mut self, step: u64) -> i32 {
+        self.n += 1
+        return 100 + i32.wrap(step)
+    }
+    fn times(self) -> i32 {
+        return self.n
+    }
+}
+
+impl Beside<Spells> for Both {
+    const NAME: str = "spells"
+    fn start(s: Spells) -> Both {
+        return Both { n: i32.wrap(s.next().len()) }
+    }
+    fn take(mut self, step: String) -> i32 {
+        self.n += 10
+        return 200 + i32.wrap(step.len())
+    }
+    fn times(self) -> i32 {
+        return -self.n
+    }
+}
+
+fn ask<S: Steps, B: Beside<S>>(s: S) {
+    var b: B = B.start(s)
+    println("{B.NAME}: {b.take(s.next())}, {b.twice(s)}, {b.times()}")
+}
+
+// A list of the interface's own parameter, and a bound that names a type outright.
+interface Sink<T> {
+    fn put(mut self, x: T)
+    fn size(self) -> usize
+}
+
+struct Log {
+    lines: List<String>
+}
+
+impl Sink<i32> for Log {
+    fn put(mut self, x: i32) {
+        self.lines.push("number {x}")
+    }
+    fn size(self) -> usize {
+        return self.lines.len()
+    }
+}
+
+impl Sink<bool> for Log {
+    fn put(mut self, x: bool) {
+        self.lines.push("flag {x}")
+    }
+    fn size(self) -> usize {
+        return 1000
+    }
+}
+
+fn fill<T: Copy, L: Sink<T>>(log: mut L, xs: List<T>) -> usize {
+    for x in xs {
+        log.put(x)
+    }
+    return log.size()
+}
+
+fn flags<L: Sink<bool>>(log: mut L) -> usize {
+    log.put(true)
+    return log.size()
+}
+
+fn main() {
+    ask<Counts, Both>(Counts {})
+    ask<Spells, Both>(Spells {})
+    // out: counts: 107, 214, 10
+    // out: spells: 205, 410, -35
+    var log = Log { lines: [] }
+    println("{fill<i32, Log>(mut log, [1, 2])} {fill<bool, Log>(mut log, [true])} {flags(mut log)}")    // out: 2 1000 1000
+    println(log.lines.join(", "))    // out: number 1, number 2, flag true, flag true
+}

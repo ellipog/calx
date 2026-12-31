@@ -1,0 +1,37 @@
+// A generic instance's name in C can end with a hash of its types, which a trace leaves out.
+interface Counted {
+    fn count(self) -> i32
+}
+
+struct Store {
+    n: i32
+}
+
+impl Counted for Store {
+    fn count(self) -> i32 {
+        return self.n
+    }
+}
+
+struct Pair<T> {
+    first: T
+    second: T
+}
+
+impl<T: Counted> Pair<T> {
+    fn sum(self) -> i32 {
+        let n = self.first.count() + self.second.count()
+        if n > 2 { panic("too many: {n}") }    // panic: too many: 3
+        // trace: trace_generic.Pair_Store.sum:24
+        return n
+    }
+}
+
+fn total<T: Counted>(x: T, pair: Pair<T>) -> i32 {
+    return x.count() + pair.sum()    // trace: trace_generic.total.Store:31
+}
+
+fn main() {
+    let pair = Pair { first: Store { n: 1 }, second: Store { n: 2 } }
+    println("{total(Store { n: 1 }, pair)}")    // trace: trace_generic.main:36
+}

@@ -1,0 +1,212 @@
+// The headers of two Calx libraries and a plugin in one C file, in any order, alone and twice, as
+// C99, C11 and C++. Each library has a struct and an enum of the same names as the other's in Calx,
+// and of its own in C. The host opens both libraries as it runs and hears of a panic in each, with
+// the one `calx_panic` both headers have. Headers whose types differ are refused rather than mixed up.
+// mode: once
+// file: main.calx
+import std.env.{os, script, variable}
+import std.path.{join, parent_dir}
+import std.process.{Command}
+
+fn run(exe: String, args: List<String>, dir: String) -> String {
+    match Command.new(exe).args(args).dir(dir).output() {
+        ok(o) => {
+            let text = "{o.text()}{o.error_text()}".trim_end()
+            if not o.status.success() {
+                return "{text} [{o.status}]"
+            }
+            return if text == "" { String("ok") } else { text }
+        },
+        err(e) => return "can't run {exe}: {e}",
+    }
+}
+
+fn main() {
+    let calx = variable("CALX") ?? String("calx")
+    let clang = variable("CALX_CC") ?? String("clang")
+    let dir = parent_dir(script()!)!
+    let end = match os() {
+        "windows" => ".dll",
+        "macos" => ".dylib",
+        _ => ".so",
+    }
+    for (name, kind) in [("red", "--cdylib"), ("blue", "--cdylib"), ("green", "--plugin")] {
+        let words: List<String> = ["build", String(kind), "{name}.calx", "-o", "{name}{end}"]
+        println("{name}: {run(calx.copy(), words, dir.copy())}")
+    }
+    // out: red: ok
+    // out: blue: ok
+    // out: green: ok
+
+    let orders = ["red", "green", "red red", "red blue", "blue red", "red green blue", "green blue red green"]
+    for (name, options) in [("c99", "-std=c99"), ("c11", "-std=c11"), ("c++", "-xc++ -std=c++11")] {
+        var clean = 0
+        for headers in orders {
+            var words: List<String> = ["-fsyntax-only", "-pedantic", "-Wall", "-Wextra", "-Werror", "-I."]
+            for o in options.split(" ") {
+                words.push(o.copy())
+            }
+            for h in headers.split(" ") {
+                words.extend(["-include", "{h}.h"])
+            }
+            words.push("nothing.c")
+            let said = run(clang.copy(), words, dir.copy())
+            if said == "ok" {
+                clean += 1
+            } else {
+                println("{name} {headers}: {said}")
+            }
+        }
+        println("{name}: {clean} of {orders.len()}")
+    }
+    // out: c99: 7 of 7
+    // out: c11: 7 of 7
+    // out: c++: 7 of 7
+
+    for types in ["CALX_PANIC_TYPES", "CALX_PLUGIN_TYPES"] {
+        let said = run(clang.copy(), ["-fsyntax-only", "-I.", "-D{types}=0", "-include", "green.h", "nothing.c"], dir.copy())
+        println("{said.contains("made by different versions of Calx can't be in one file")}")
+    }
+    // out: true
+    // out: true
+
+    let host = join(dir.copy(), if os() == "windows" { "host.exe" } else { "host" })
+    var words: List<String> = ["host.c", "-Wall", "-Wextra", "-Werror", "-o", host.copy()]
+    if os() == "linux" {
+        words.push("-ldl")
+    }
+    println("host: {run(clang, words, dir.copy())}")
+    println(run(host, [join(dir.copy(), "red{end}"), join(dir.copy(), "blue{end}")], dir))
+    // out: host: ok
+    // out: red 7, blue 9, modes 1 2, sizes 8 1
+    // out: heard red.calx division by zero
+    // out: heard blue.calx index 5 is out of bounds for length 2
+    // out: red gives 0 and has stopped 1, blue gives 9 and has stopped 0
+}
+
+// file: red.calx
+@repr(c, "red_mode")
+enum Mode: u32 {
+    Off
+    On
+}
+
+@repr(c, "red_config")
+struct Config {
+    mode: u32
+    size: u32
+}
+
+/// Whether `c` has a mode this library knows.
+@export_c
+fn red_known(c: *const Config) -> bool {
+    let given = unsafe { c.read() }
+    return given.size > 0 and Mode.try_from(given.mode) != none
+}
+
+/// Divides 7.
+@export_c
+fn red_over(n: i32) -> i32 {
+    return 7 / n
+}
+
+// file: blue.calx
+@repr(c, "blue_mode")
+enum Mode: u8 {
+    Off
+    On = 2
+}
+
+@repr(c, "blue_config")
+struct Config {
+    mode: u8
+}
+
+/// Whether `c` has a mode this library knows.
+@export_c
+fn blue_known(c: *const Config) -> bool {
+    return Mode.try_from(unsafe { c.read() }.mode) != none
+}
+
+/// Looks one of two numbers up.
+@export_c(on_panic: -1)
+fn blue_at(i: usize) -> i32 {
+    let xs = [9, 10]
+    return xs[i]
+}
+
+// file: green.calx
+@export_c
+fn green_twice(n: i32) -> i32 {
+    return n * 2
+}
+
+// file: nothing.c
+extern int nothing;
+
+// file: host.c
+#include <stdio.h>
+#include <string.h>
+#include "red.h"
+#include "blue.h"
+
+#ifdef _WIN32
+#include <windows.h>
+#define FIND(to, lib, name) (*(void**)(void*)&(to) = (void*)GetProcAddress(lib, name))
+typedef HMODULE library;
+static library load(const char* p) { return LoadLibraryA(p); }
+#else
+#include <dlfcn.h>
+#define FIND(to, lib, name) (*(void**)(void*)&(to) = dlsym(lib, name))
+typedef void* library;
+static library load(const char* p) { return dlopen(p, RTLD_NOW | RTLD_LOCAL); }
+#endif
+
+typedef struct {
+    void (*init)(void);
+    int (*shutdown)(void);
+    void (*on_panic)(void (*hook)(void*, const calx_panic*), void*);
+    const calx_panic* (*panicked)(void);
+} runtime;
+
+static runtime of(library lib) {
+    runtime r;
+    FIND(r.init, lib, "calx_init");
+    FIND(r.shutdown, lib, "calx_shutdown");
+    FIND(r.on_panic, lib, "calx_on_panic");
+    FIND(r.panicked, lib, "calx_panicked");
+    return r;
+}
+
+static void heard(void* ctx, const calx_panic* p) {
+    (void)ctx;
+    printf("heard %.*s %s\n", (int)strcspn(p->location, ":"), p->location, p->message);
+}
+
+int main(int argc, char** argv) {
+    if (argc != 3) return 2;
+    library a = load(argv[1]), b = load(argv[2]);
+    if (!a || !b) return 3;
+    runtime red = of(a), blue = of(b);
+    int32_t (*over)(int32_t);
+    int32_t (*at)(size_t);
+    FIND(over, a, "red_over");
+    FIND(at, b, "blue_at");
+    red.init();
+    blue.init();
+    red.on_panic(heard, NULL);
+    blue.on_panic(heard, NULL);
+    printf("red %d, blue %d, modes %d %d, sizes %d %d\n", over(1), at(0), (int)RED_MODE_ON, (int)BLUE_MODE_ON,
+           (int)sizeof(red_config), (int)sizeof(blue_config));
+    over(0);
+    at(5);
+    /* Each library has a runtime of its own, so one starting again leaves the other as it is. */
+    blue.shutdown();
+    blue.init();
+    int32_t x = over(1), y = at(0);
+    printf("red gives %d and has stopped %d, blue gives %d and has stopped %d\n", x, red.panicked() != NULL, y,
+           blue.panicked() != NULL);
+    red.shutdown();
+    blue.shutdown();
+    return 0;
+}

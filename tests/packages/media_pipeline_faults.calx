@@ -1,0 +1,24 @@
+// The longer tests of the example examples/pipeline, in debug and release: what fails, everything at
+// once, and its stages on threads. media_pipeline.calx has the others, and between them they have all.
+// mode: once
+import std.env.{variable}
+import std.fs.{list}
+import std.process.{Command}
+
+const HERE: [str; 3] = ["faults.calx", "storm.calx", "threads.calx"]
+const OTHERS: [str; 4] = ["commands.calx", "end_to_end.calx", "on_disk.calx", "scope.calx"]
+
+fn main() {
+    for name in list("examples/pipeline/tests")! {
+        assert(HERE.any(|t| t == name) or OTHERS.any(|t| t == name), "{name} isn't run")
+    }
+    var args: List<String> = ["run", "tests/run.calx", "--", "-j", "2", "--modes", "debug,release"]
+    for t in HERE {
+        args.push("examples/pipeline/tests/{t}")
+    }
+    let o = Command.new(variable("CALX") ?? String("calx")).args(args).output()!
+    let said = "{o.text()}{o.error_text()}".trim_end()
+    let last = said[(said.find_last("\n") ?? 0)..].trim()
+    println(if last.starts_with("6 passed, 0 failed (") { String("all passed") } else { said })
+    // out: all passed
+}

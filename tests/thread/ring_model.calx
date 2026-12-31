@@ -1,0 +1,452 @@
+// A model of std.ring that goes through every order in which its two threads' steps can happen,
+// with everything the memory model lets each of them see, and shows that no item is lost, taken
+// twice or read half-written, and that a consumer never sleeps on with an item there. Then the same
+// with one thing changed at a time, such as a store that isn't `release`: each goes wrong, so the
+// model would have found it.
+//
+// Memory is as C11 has it, without its values out of thin air. A place has every value stored in it
+// so far, in order. Each thread has a view: how far along each place it has seen, and how many of
+// the other's accesses to the items it knows are over. A load gives any value from the thread's view
+// on, so also an old one that another processor hasn't heard is gone. A release store keeps the
+// thread's view with the value, and an acquire load that gives that value takes the view over. A
+// sequentially consistent fence joins the thread's view with the one all such fences share. Reading
+// or writing an item that the other may still be at is a race.
+//
+// The steps are std/ring.calx's, one for each access to what's shared: `try_push` and `wake`, the
+// producer's end, `try_pop`, and `wait`.
+
+const TAIL: usize = 0
+const HEAD: usize = 1
+const ASLEEP: usize = 2
+const ENDED: usize = 3
+const PLACES: usize = 4
+// The view's bytes 0 to 3 are how far along each place it is, 4 how many items the producer has
+// written, and 5 how many the consumer has read.
+const WRITES: usize = 4
+const READS: usize = 5
+
+// What's changed from the ring as it is.
+enum Change {
+    Nothing,
+    TailStoreRelaxed,
+    TailLoadRelaxed,
+    HeadStoreRelaxed,
+    HeadLoadRelaxed,
+    EndedLoadRelaxed,
+    TailBeforeItem,
+    HeadBeforeItem,
+    NoFenceInWake,
+    NoFenceInWait,
+    NoSecondLook,
+    PositionsToCapacity,
+}
+
+struct Value {
+    n: u8
+    view: u64
+}
+
+struct Side {
+    step: u8
+    view: u64
+    // What a relaxed store after a fence gives, and what an acquire fence would take over.
+    at_fence: u64
+    unseen: u64
+    // Its own position, and the other's as it last read it.
+    at: u8
+    theirs: u8
+    // How many items it has put in, or taken out.
+    n: u8
+    // Whether the producer has ended, as far as this thread knows.
+    ended: bool
+}
+
+struct State {
+    p: Side
+    c: Side
+    asleep: bool
+    fences: u64
+    places: [List<Value>; 4]
+    // What's in the ring, and how many items each thread had written or read once it was at each.
+    items: [u8; 3]
+    written: [u8; 3]
+    read: [u8; 3]
+}
+
+fn byte(view: u64, i: usize) -> u8 {
+    return u8.wrap(view >> (8 * i))
+}
+
+fn with_byte(view: u64, i: usize, n: u8) -> u64 {
+    return (view & ~(0xFFu64 << (8 * i))) | (u64(n) << (8 * i))
+}
+
+fn join(a: u64, b: u64) -> u64 {
+    var out: u64 = 0
+    for i in 0usize..6 {
+        out = with_byte(out, i, byte(a, i).max(byte(b, i)))
+    }
+    return out
+}
+
+struct Model {
+    capacity: u8
+    items: u8
+    // Whether the producer ends after its last item, or only has nothing more to put in.
+    ends: bool
+    change: Change
+    // States to go on from, and all there have been.
+    open: List<State>
+    seen: Set<State>
+    wrong: String
+}
+
+impl Model {
+    fn wrap(self) -> u8 {
+        return if self.change == Change.PositionsToCapacity { self.capacity } else { 2 * self.capacity }
+    }
+
+    fn between(self, head: u8, tail: u8) -> u8 {
+        return if tail >= head { tail - head } else { tail + self.wrap() - head }
+    }
+
+    fn ahead(self, position: u8) -> u8 {
+        return if position + 1 >= self.wrap() { position + 1 - self.wrap() } else { position + 1 }
+    }
+
+    fn place(self, position: u8) -> usize {
+        return usize(if position >= self.capacity { position - self.capacity } else { position })
+    }
+
+    fn says(mut self, what: str) {
+        if self.wrong.is_empty() {
+            self.wrong = String(what)
+        }
+    }
+
+    // Keeps a state, unless there was one like it.
+    fn keep(mut self, state: own State) {
+        var s = state
+        // The producer is between two calls, so it has woken whoever needed it.
+        let idle = s.p.step <= 1 or s.p.step == 9
+        let tail = newest(s.places[TAIL])
+        let head = newest(s.places[HEAD])
+        if s.asleep and idle and tail != head {
+            self.says("the consumer sleeps with an item there")
+        }
+        if s.asleep and s.p.step == 9 and self.ends {
+            self.says("the consumer sleeps after the end")
+        }
+        // Values neither thread can see any more are dropped, so that states that differ only in how
+        // long they took are one.
+        for i in 0..PLACES {
+            let old = byte(s.p.view, i).min(byte(s.c.view, i))
+            if old == 0 {
+                continue
+            }
+            for _ in 0..old {
+                _ = s.places[i].remove(0)
+            }
+            for place in mut s.places {
+                for v in mut place {
+                    v.view = lower(v.view, i, old)
+                }
+            }
+            s.p.view = lower(s.p.view, i, old)
+            s.p.at_fence = lower(s.p.at_fence, i, old)
+            s.p.unseen = lower(s.p.unseen, i, old)
+            s.c.view = lower(s.c.view, i, old)
+            s.c.at_fence = lower(s.c.at_fence, i, old)
+            s.c.unseen = lower(s.c.unseen, i, old)
+            s.fences = lower(s.fences, i, old)
+        }
+        if not self.seen.contains(s) {
+            self.seen.insert(s.copy())
+            self.open.push(s)
+        }
+    }
+
+    fn explore(mut self) {
+        let nobody = Side { step: 0, view: 0, at_fence: 0, unseen: 0, at: 0, theirs: 0, n: 0, ended: false }
+        let zero = Value { n: 0, view: 0 }
+        self.keep(State { p: nobody, c: nobody, asleep: false, fences: 0, places: [[zero], [zero], [zero], [zero]], items: [0xFF; 3], written: [0; 3], read: [0; 3] })
+        while let s = self.open.pop() {
+            if not self.wrong.is_empty() {
+                return
+            }
+            self.producer(s)
+            if not s.asleep {
+                self.consumer(s)
+            }
+        }
+    }
+
+    // Every state after the producer's next step.
+    fn producer(mut self, s: State) {
+        match s.p.step {
+            // Has it anything left to put in, and is there room by what it read last?
+            0 => {
+                var t = s.copy()
+                t.p.step = if s.p.n == self.items {
+                    if self.ends and not s.p.ended { 8 } else { 9 }
+                } else if self.between(s.p.theirs, s.p.at) < self.capacity {
+                    2
+                } else {
+                    1
+                }
+                self.keep(t)
+            },
+            1 => {
+                for i in usize(byte(s.p.view, HEAD))..s.places[HEAD].len() {
+                    var t = s.copy()
+                    t.p.theirs = load(mut t.p, s.places[HEAD], HEAD, i, self.change != Change.HeadLoadRelaxed)
+                    t.p.step = if self.between(t.p.theirs, t.p.at) < self.capacity { 2 } else { 1 }
+                    self.keep(t)
+                }
+            },
+            2 | 3 => {
+                var t = s.copy()
+                if (s.p.step == 2) == (self.change != Change.TailBeforeItem) {
+                    // The item.
+                    let at = self.place(s.p.at)
+                    if byte(s.p.view, READS) < s.read[at] {
+                        self.says("a race: the item there may still be being read")
+                    }
+                    t.items[at] = s.p.n
+                    t.written[at] = s.p.n + 1
+                    t.p.view = with_byte(t.p.view, WRITES, s.p.n + 1)
+                } else {
+                    // The position.
+                    let release = self.change != Change.TailStoreRelaxed
+                    store(mut t.p, mut t.places[TAIL], TAIL, self.ahead(s.p.at), release)
+                }
+                if s.p.step == 3 {
+                    t.p.at = self.ahead(s.p.at)
+                    t.p.n += 1
+                }
+                t.p.step += 1
+                self.keep(t)
+            },
+            4 => {
+                var t = s.copy()
+                if self.change != Change.NoFenceInWake {
+                    t.fences = fence(mut t.p, s.fences)
+                }
+                t.p.step = 5
+                self.keep(t)
+            },
+            5 => {
+                for i in usize(byte(s.p.view, ASLEEP))..s.places[ASLEEP].len() {
+                    var t = s.copy()
+                    t.p.step = if load(mut t.p, s.places[ASLEEP], ASLEEP, i, false) != 0 { 6 } else { 0 }
+                    self.keep(t)
+                }
+            },
+            6 => {
+                var t = s.copy()
+                t.p.step = if exchange(mut t.p, mut t.places[ASLEEP], ASLEEP, 0) != 0 { 7 } else { 0 }
+                self.keep(t)
+            },
+            // The system wakes it if it sleeps.
+            7 => {
+                var t = s.copy()
+                t.asleep = false
+                t.p.step = 0
+                self.keep(t)
+            },
+            // Its end, which wakes too.
+            8 => {
+                var t = s.copy()
+                _ = exchange(mut t.p, mut t.places[ENDED], ENDED, 1)
+                t.p.ended = true
+                t.p.step = 4
+                self.keep(t)
+            },
+            _ => {},
+        }
+    }
+
+    // Every state after the consumer's next step.
+    fn consumer(mut self, s: State) {
+        match s.c.step {
+            // Is there an item by what it read last?
+            0 => {
+                var t = s.copy()
+                t.c.step = if s.c.at != s.c.theirs { 2 } else { 1 }
+                self.keep(t)
+            },
+            // `has`, at the start of `wait`, in its second look, and once more after the end.
+            1 | 6 | 9 => {
+                for i in usize(byte(s.c.view, TAIL))..s.places[TAIL].len() {
+                    var t = s.copy()
+                    t.c.theirs = load(mut t.c, s.places[TAIL], TAIL, i, self.change != Change.TailLoadRelaxed)
+                    let any = t.c.at != t.c.theirs
+                    t.c.step = match s.c.step {
+                        1 => if any { 2 } else { 4 },
+                        6 => if any or s.c.ended { 7 } else { 8 },
+                        _ => if any { 2 } else { 11 },
+                    }
+                    if t.c.step == 11 and t.c.n != self.items {
+                        self.says("the consumer ended with items left")
+                    }
+                    self.keep(t)
+                }
+            },
+            2 | 3 => {
+                var t = s.copy()
+                if (s.c.step == 2) == (self.change != Change.HeadBeforeItem) {
+                    let at = self.place(s.c.at)
+                    if byte(s.c.view, WRITES) < s.written[at] {
+                        self.says("a race: the item there may still be being written")
+                    } else if s.items[at] != s.c.n {
+                        self.says("the wrong item")
+                    }
+                    t.read[at] = s.c.n + 1
+                    t.c.view = with_byte(t.c.view, READS, s.c.n + 1)
+                } else {
+                    let release = self.change != Change.HeadStoreRelaxed
+                    store(mut t.c, mut t.places[HEAD], HEAD, self.ahead(s.c.at), release)
+                }
+                if s.c.step == 3 {
+                    t.c.at = self.ahead(s.c.at)
+                    t.c.n += 1
+                    t.c.step = 0
+                } else {
+                    t.c.step = 3
+                }
+                self.keep(t)
+            },
+            // It says that it's going to sleep.
+            4 => {
+                var t = s.copy()
+                store(mut t.c, mut t.places[ASLEEP], ASLEEP, 1, false)
+                t.c.step = 5
+                self.keep(t)
+            },
+            5 => {
+                var t = s.copy()
+                if self.change != Change.NoFenceInWait {
+                    t.fences = fence(mut t.c, s.fences)
+                }
+                t.c.step = if self.change == Change.NoSecondLook { 8 } else { 10 }
+                self.keep(t)
+            },
+            10 => {
+                for i in usize(byte(s.c.view, ENDED))..s.places[ENDED].len() {
+                    var t = s.copy()
+                    t.c.ended = load(mut t.c, s.places[ENDED], ENDED, i, self.change != Change.EndedLoadRelaxed) != 0
+                    t.c.step = 6
+                    self.keep(t)
+                }
+            },
+            7 => {
+                var t = s.copy()
+                store(mut t.c, mut t.places[ASLEEP], ASLEEP, 0, false)
+                t.c.step = if s.c.at != s.c.theirs { 2 } else { 9 }
+                self.keep(t)
+            },
+            // The system looks at the word itself, with no wake able to come in between.
+            8 => {
+                var t = s.copy()
+                t.asleep = newest(s.places[ASLEEP]) == 1
+                t.c.step = 12
+                self.keep(t)
+            },
+            12 => {
+                var t = s.copy()
+                store(mut t.c, mut t.places[ASLEEP], ASLEEP, 0, false)
+                t.c.step = 0
+                self.keep(t)
+            },
+            _ => {},
+        }
+    }
+}
+
+fn newest(place: List<Value>) -> u8 {
+    return place[place.len() - 1].n
+}
+
+fn lower(view: u64, i: usize, by: u8) -> u64 {
+    let n = byte(view, i)
+    return with_byte(view, i, if n > by { n - by } else { 0 })
+}
+
+fn load(t: mut Side, place: List<Value>, which: usize, i: usize, acquire: bool) -> u8 {
+    let v = place[i]
+    t.view = with_byte(t.view, which, u8.wrap(i))
+    if acquire {
+        t.view = join(t.view, v.view)
+    } else {
+        t.unseen = join(t.unseen, v.view)
+    }
+    return v.n
+}
+
+fn store(t: mut Side, place: mut List<Value>, which: usize, n: u8, release: bool) {
+    let at = u8.wrap(place.len())
+    t.view = with_byte(t.view, which, at)
+    place.push(Value { n: n, view: if release { t.view } else { with_byte(t.at_fence, which, at) } })
+}
+
+// Takes the last value and puts another right after it, with acquire and release.
+fn exchange(t: mut Side, place: mut List<Value>, which: usize, n: u8) -> u8 {
+    let was = place[place.len() - 1]
+    t.view = join(t.view, was.view)
+    store(mut t, mut place, which, n, true)
+    return was.n
+}
+
+fn fence(t: mut Side, all: u64) -> u64 {
+    t.view = join(join(t.view, all), t.unseen)
+    t.at_fence = t.view
+    return t.view
+}
+
+// What goes wrong in a ring with this change, at any of these sizes.
+fn first_wrong(change: Change) -> String {
+    for (capacity, items) in [(1u8, 3u8), (2, 5), (3, 4)] {
+        for ends in [true, false] {
+            var m = Model { capacity: capacity, items: items, ends: ends, change: change, open: [], seen: Set<State>(), wrong: String() }
+            m.explore()
+            if not m.wrong.is_empty() {
+                return "{m.wrong}, at capacity {capacity}"
+            }
+            if m.seen.len() < 100 {
+                return "only {m.seen.len()} states"
+            }
+        }
+    }
+    return String("nothing")
+}
+
+fn main() {
+    for change in [
+        Change.Nothing,
+        Change.TailStoreRelaxed,
+        Change.TailLoadRelaxed,
+        Change.HeadStoreRelaxed,
+        Change.HeadLoadRelaxed,
+        Change.EndedLoadRelaxed,
+        Change.TailBeforeItem,
+        Change.HeadBeforeItem,
+        Change.NoFenceInWake,
+        Change.NoFenceInWait,
+        Change.NoSecondLook,
+        Change.PositionsToCapacity,
+    ] {
+        println("{change}: {first_wrong(change)}")
+    }
+    // out: Nothing: nothing
+    // out: TailStoreRelaxed: a race: the item there may still be being written, at capacity 1
+    // out: TailLoadRelaxed: a race: the item there may still be being written, at capacity 1
+    // out: HeadStoreRelaxed: a race: the item there may still be being read, at capacity 1
+    // out: HeadLoadRelaxed: a race: the item there may still be being read, at capacity 1
+    // out: EndedLoadRelaxed: the consumer ended with items left, at capacity 1
+    // out: TailBeforeItem: a race: the item there may still be being written, at capacity 1
+    // out: HeadBeforeItem: a race: the item there may still be being read, at capacity 1
+    // out: NoFenceInWake: the consumer sleeps with an item there, at capacity 1
+    // out: NoFenceInWait: the consumer sleeps with an item there, at capacity 1
+    // out: NoSecondLook: the consumer sleeps after the end, at capacity 1
+    // out: PositionsToCapacity: the consumer ended with items left, at capacity 1
+}

@@ -15,6 +15,7 @@
 
 #ifdef _WIN32
 #if defined(__x86_64__) || defined(_M_X64)
+#define CALX_WIN32_FS
 #include "calx_win32_min.h"
 #else
 #define WIN32_LEAN_AND_MEAN
@@ -24,6 +25,7 @@
 #include <dlfcn.h>
 #include <sys/stat.h>
 #endif
+#include "calx_probe.h"
 
 static void add(cx_String* s, const char* text) { cx_string_push_bytes(s, (const cx_u8*)text, strlen(text)); }
 
@@ -60,6 +62,45 @@ static void system_words(DWORD code, cx_String* why) {
     if (msg) LocalFree(msg);
 }
 
+/* The processor a DLL's or a program's header says it's for, or NULL for a file that's neither. */
+static const char* made_for(const wchar_t* path) {
+    HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
+    if (f == INVALID_HANDLE_VALUE) return NULL;
+    IMAGE_DOS_HEADER dos;
+    struct { DWORD signature; WORD machine; } pe;
+    DWORD got = 0;
+    const char* is = NULL;
+    if (ReadFile(f, &dos, sizeof dos, &got, NULL) && got == sizeof dos && dos.e_magic == IMAGE_DOS_SIGNATURE &&
+        SetFilePointerEx(f, (LARGE_INTEGER){.QuadPart = dos.e_lfanew}, NULL, FILE_BEGIN) &&
+        ReadFile(f, &pe, sizeof pe, &got, NULL) && got == sizeof pe && pe.signature == IMAGE_NT_SIGNATURE) {
+        is = pe.machine == IMAGE_FILE_MACHINE_AMD64 ? "x64" : pe.machine == IMAGE_FILE_MACHINE_ARM64 ? "Arm64"
+           : pe.machine == IMAGE_FILE_MACHINE_I386 ? "32-bit x86" : "another processor";
+    }
+    CloseHandle(f);
+    return is;
+}
+
+/* Why Windows says a file isn't one it can load, whose own words are "%1 is not a valid Win32
+ * application" whatever the reason. */
+static void bad_format_words(const wchar_t* path, cx_String* why) {
+#if defined(__aarch64__) || defined(_M_ARM64)
+    const char* here = "Arm64";
+#else
+    const char* here = "x64";
+#endif
+    const char* is = made_for(path);
+    if (!is) {
+        add(why, "it isn't a library");
+    } else if (!strcmp(is, here)) {
+        add(why, "it's damaged, or a library it needs is for another processor");
+    } else {
+        add(why, "it's built for ");
+        add(why, is);
+        add(why, ", and this program for ");
+        add(why, here);
+    }
+}
+
 void* cx_dl_load(const cx_u8* path, cx_usize len, cx_bool search, cx_String* why) {
     cx_i32 n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, (const char*)path, (int)len, NULL, 0);
     if ((n <= 0 && len) || memchr(path, 0, len)) {
@@ -71,11 +112,13 @@ void* cx_dl_load(const cx_u8* path, cx_usize len, cx_bool search, cx_String* why
     w[n] = 0;
     HMODULE h = NULL;
     DWORD code = ERROR_BAD_PATHNAME;
+    cx_usize had = why->len;
     if (search && !has_slash(path, len)) {
         /* A name, such as kernel32.dll, from the program's folder or the system's, as ctypes
          * finds one, and never from the current folder or PATH. */
         h = LoadLibraryExW(w, NULL, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
         code = h ? 0 : GetLastError();
+        if (code == ERROR_BAD_EXE_FORMAT) add(why, "it isn't one this program can load, such as one for another processor");
     } else {
         /* A path, from the current folder as on Linux, rather than a name Windows looks for in its
          * own folders. The DLLs it needs come from its folder, then the system's. */
@@ -84,11 +127,12 @@ void* cx_dl_load(const cx_u8* path, cx_usize len, cx_bool search, cx_String* why
         if (full && GetFullPathNameW(w, full_len, full, NULL)) {
             h = LoadLibraryExW(full, NULL, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
             code = h ? 0 : GetLastError();
+            if (code == ERROR_BAD_EXE_FORMAT) bad_format_words(full, why);
         }
         if (full) cx_free(full, (cx_usize)full_len * sizeof(wchar_t));
     }
     cx_free(w, ((cx_usize)n + 1) * sizeof(wchar_t));
-    if (!h) system_words(code, why);
+    if (!h && why->len == had) system_words(code, why);
     return h;
 }
 

@@ -220,6 +220,8 @@ jobs:
           extra=()
           if command -v ccache > /dev/null; then extra+=(-DCMAKE_CXX_COMPILER_LAUNCHER=ccache); fi
           if [ "$RUNNER_OS" = Linux ]; then extra+=(-DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=lld); fi
+          # As in the package job, which doesn't run on pull requests for macOS (CLX-957).
+          if [ "$RUNNER_OS" = macOS ]; then extra+=(-DCMAKE_OSX_DEPLOYMENT_TARGET=11.0); fi
           cmake -S compiler -B "$dir" -G Ninja -DCMAKE_CXX_COMPILER=clang++ "${extra[@]}" > /dev/null
           ninja -C "$dir"
           if command -v ccache > /dev/null; then ccache -s; fi
@@ -550,6 +552,17 @@ jobs:
       # its TXT record. On Windows the tests run beside Windows' own responder already. On macOS
       # it runs as root, since the runner's programs haven't the permission for the local network
       # that macOS asks for (TN3179), and root needs none.
+      # No runner image has FFmpeg, so the shards skip the tests of packages/ffmpeg that need it. They
+      # run here, on one of them.
+      - name: The ffmpeg package with FFmpeg
+        if: matrix.shard == matrix.shards && runner.os == 'Linux' && runner.arch == 'X64'
+        shell: bash
+        run: |
+          set -eu
+          sudo apt-get update -qq > /dev/null
+          sudo apt-get install -y -qq --no-install-recommends ffmpeg > /dev/null
+          ffmpeg -version | head -1
+          "$CALX_BIN" run --release tests/run.calx -- --modes debug,release --work-dir "$PWD/build/test-work" tests/packages/ffmpeg_files.calx tests/packages/ffmpeg_mux.calx tests/packages/ffmpeg_saved.calx
       - name: mDNS with avahi and Bonjour
         if: matrix.shard == matrix.shards && ((runner.os == 'Linux' && runner.arch == 'X64') || runner.os == 'macOS')
         shell: bash
@@ -682,6 +695,44 @@ jobs:
   # The iOS simulator tests (CLX-408, CLX-410), on their own macOS runner slot so they boot the
   # simulator from the start of the run in parallel with the macOS test shards instead of holding
   # them up. Swift's iOS SDK module cache is cached per Xcode version so swiftc doesn't rebuild it.
+  # The tests that are only a program, built for 32-bit Arm Linux and run under QEMU (CLX-936), with
+  # the C library and libcurl tools/sysroot/armv7.calx makes.
+  armv7:
+    name: tests (armv7-linux, ${{ matrix.mode }}, ${{ matrix.shard }}/2)
+    needs: [changes, build-compiler]
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.outputs.code == 'true') }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [debug, release]
+        shard: [1, 2]
+    runs-on: ubuntu-26.04
+    env:
+      CALX_BIN: build/compiler/linux/calx
+      CALX_CACHE_MB: 4096
+      CALX_LTO: 0
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: calx-bin-ubuntu-26.04
+          path: ${{ runner.temp }}/calx-bin
+      - name: Toolchain, C library and QEMU
+        run: |
+          mkdir -p "$(dirname "$CALX_BIN")"
+          cp "$RUNNER_TEMP/calx-bin/calx" "$CALX_BIN"
+          chmod +x "$CALX_BIN"
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang lld qemu-user
+          "$CALX_BIN" run tools/sysroot/armv7.calx -- "$RUNNER_TEMP/armv7"
+          echo "CALX_SYSROOT=$RUNNER_TEMP/armv7" >> "$GITHUB_ENV"
+          echo "CALX_RUNNER=$(command -v qemu-arm)" >> "$GITHUB_ENV"
+          echo "CALX_CACHE=$RUNNER_TEMP/calx-cache" >> "$GITHUB_ENV"
+      - name: Tests
+        timeout-minutes: 35
+        run: '"$CALX_BIN" run --release tests/run.calx -- --target armv7-linux --modes ${{ matrix.mode }} --shard ${{ matrix.shard }}/2 --retry tests'
+
   ios:
     name: tests (ios-simulator)
     needs: [changes, build-compiler]
@@ -1395,7 +1446,7 @@ jobs:
   ci:
     name: ci
     if: always()
-    needs: [changes, build-compiler, test, ios, vscode, package]
+    needs: [changes, build-compiler, test, armv7, ios, vscode, package]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

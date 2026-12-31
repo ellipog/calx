@@ -1,0 +1,165 @@
+// What stays out of a log unless the program puts it there: what a camera or a microphone gave, a
+// password, the folders the log and the program's files are in, and the name in them.
+import std.bytes.{find}
+import std.env.{variable}
+import std.fs.{make_dir, read, remove_dir_all, temp_dir}
+import std.panic.{isolate}
+import std.replay.{Tape, save_on_panic}
+
+fn says<T, F: Fn() -> T>(f: F) {
+    match isolate(f) {
+        ok(_) => println("nothing went wrong"),
+        err(e) => println("{e.message}"),
+    }
+}
+
+fn holds(log: List<u8>, text: str) -> bool {
+    return find(log, text.to_bytes()) != none
+}
+
+// What a log says of a panic that said `said`.
+fn as_kept(dir: String, said: String) -> String {
+    let path = "{dir}/said.log"
+    match isolate(|| save_on_panic(path, Tape.record([("said", said.copy())]), say)) {
+        ok(_) => println("it didn't panic"),
+        err(e) => assert(e.message == said),
+    }
+    let log = read(path)!
+    return Tape.play(log)!.about("panic")!
+}
+
+fn say(t: mut Tape) -> u64 {
+    t.check("x", 1)
+    panic(t.about("said")!)
+}
+
+fn frame(shade: u8) -> List<u8> {
+    var f: List<u8> = [shade; 8000]
+    f.extend("a face in the picture".to_bytes())
+    return f
+}
+
+fn looks(t: mut Tape, shade: u8) {
+    for n in 0u8..3 {
+        let seen = t.media("camera", || frame(shade + n))
+        t.check("shade", u64(seen[0]))
+    }
+}
+
+fn no_such_file(t: mut Tape) -> u64 {
+    t.check("opened", 0)
+    panic("can't read C:/Users/Ann/private-folder/letter.txt: not found")
+}
+
+fn main() {
+    // A picture leaves its size and a checksum. A replay takes it again, and it has to be the same.
+    var t = Tape.record()
+    looks(mut t, 7)
+    let log = t.log()
+    println("{log.len() < 200} {holds(log, "a face")} {holds(log, "camera")}")
+    var same = Tape.play(log)!
+    looks(mut same, 7)
+    same.ended()
+    says(|| {
+        var other = Tape.play(log)!
+        looks(mut other, 8)
+        0
+    })
+    says(|| {
+        var other = Tape.play(log)!
+        other.bytes("camera", || [])
+    })
+    // One that asks for all of it gets that, and a secret isn't kept either way.
+    var all = Tape.record()
+    _ = all.bytes("camera", || frame(7))
+    _ = all.secret("key", || "hunter2".to_bytes())
+    println("{holds(all.log(), "a face")} {holds(all.log(), "hunter2")}")
+
+    // The folder a log is in isn't in it, nor is the one a panic names.
+    let dir = temp_dir()!
+    let inside = "{dir}/private-folder"
+    make_dir(inside)!
+    says(|| save_on_panic("{inside}/failed.log", Tape.record(), no_such_file))
+    let failed = read("{inside}/failed.log")!
+    println("{holds(failed, "private-folder")} {holds(failed, "Ann")} {holds(failed, "letter")}")
+    println("{Tape.play(failed)!.about("panic")}")
+
+    let home = (variable("USERPROFILE") ?? variable("HOME") ?? "/home/ann").copy()
+    let all_said: List<String> = [
+        "can't copy C:/Users/Ann Smith/a.txt to D:\\backup\\old files\\a.txt: denied",
+        "`/home/ann/x.txt` isn't there, nor \"/home/ann/y z.txt\"",
+        "open(~/notes/one.txt), then open('/srv/ann/x').",
+        "file:///home/ann/x.txt, but https://example.com/a/b",
+        "\\\\server\\ann\\x and //server/ann/y",
+        "in /home/ann/",
+        "{home} isn't a folder",
+        "{home}/x.txt isn't one",
+        "1/2 and/or 3 / 4, /quiet, C:/x.txt, C:, text/html",
+        "line 1\n/home/ann/x: gone\n",
+        "",
+        "/",
+        "/a /b /c /d /e /f /g /h /i /j /k /l /m /n /o /p /q /r /s /t /u /v /w /x /y /z /a /b /c /d /e /f /g /h /i /j",
+        "é /é/ann/é: ñ",
+        "clang -I/home/ann/include -L/home/ann/lib failed",
+        "no \u{201C}/home/ann/x.txt\u{201D} here, nor \u{201C}/home/ann/y z\u{201D}",
+        "a\u{2192}/home/ann/x, src>/home/ann/x, @/home/ann/args.txt",
+        "can't open ~ann/notes/x, C:Users\\ann\\x or ../../home/ann/x",
+        "open file:///C:/Users/Ann%20Smith/x.txt or vscode://file/home/ann/x, not wss://example.com/a/b",
+        "at /home/ann/a:b/c/d.txt",
+        "PATH=/usr/bin:/home/ann/bin",
+        "/home/ann/x.calx:3:5: no",
+        "at C:/Users/Bjørn Ås/å.txt: no",
+        "read /srv/data/x and got 5/7 parts",
+        "read /srv/ann/x.txt or 6/7 of a/b",
+        "/srv/Ann Marie Smith/x: no",
+        "got /srv/in:5/7 parts, wanted /srv/ann n=6/7",
+        "can't open '/home/ann/tax 2025/Ann's y.txt', '/srv/a b' or \u{2018}/home/ann/My tax.txt\u{2019} or \u{AB}/home/ann/My tax.txt\u{BB}",
+        "loading.../home/ann/x.txt -L../../home/ann/lib -L~ann/x/y \u{1B}[1;31m/home/ann/x.txt",
+        "blå/grå/x, 日本/x/y",
+    ]
+    for said in all_said {
+        println("{as_kept(dir, said).replace("\u{1B}", "ESC")}")
+    }
+    println("[{as_kept(dir, "ends with /srv/ann/x ")}]")
+    remove_dir_all(dir)!
+    // out: true false true
+    // out: event 0 was `camera` 8021 bytes with the CRC-32 e2c742e5, and it's `camera` 8021 bytes with the CRC-32 e5314292 now
+    // out: event 0 was `camera` 8021 bytes with the CRC-32 e2c742e5, and the program goes on to `camera` in another way
+    // out: true false
+    // out: can't read C:/Users/Ann/private-folder/letter.txt: not found
+    // out: false false false
+    // out: some(can't read <path>: not found)
+    // out: can't copy <path> to <path>: denied
+    // out: `<path>` isn't there, nor "<path>"
+    // out: open(<path>), then open('<path>').
+    // out: file:<path>, but https://example.com/a/b
+    // out: <path> and <path>
+    // out: in <path>
+    // out: <path> isn't a folder
+    // out: <path> isn't one
+    // out: 1/2 and/or 3 / 4, /quiet, C:/x.txt, C:, text/html
+    // out: line 1
+    // out: <path>: gone
+    // out:
+    // out:
+    // out: /
+    // out: /a /b /c /d /e /f /g /h /i /j /k /l /m /n /o /p /q /r /s /t /u /v /w /x /y /z /a /b /c /d /e /f /g /h /i /j
+    // out: é <path>: ñ
+    // out: clang -I<path> -L<path> failed
+    // out: no “<path>” here, nor “<path>”
+    // out: a→<path>, src><path>, @<path>
+    // out: can't open <path>, <path> or <path>
+    // out: open file:<path> or vscode:<path>, not wss://example.com/a/b
+    // out: at <path>
+    // out: PATH=<path>
+    // out: <path>:3:5: no
+    // out: at <path>: no
+    // out: read <path> and got 5/7 parts
+    // out: read <path> or 6/7 of a/b
+    // out: <path>: no
+    // out: got <path>:5/7 parts, wanted <path> n=6/7
+    // out: can't open '<path>', '<path>' or ‘<path>’ or «<path>»
+    // out: loading...<path> -L<path> -L<path> ESC[1;31m<path>
+    // out: blå/grå/x, 日本/x/y
+    // out: [ends with <path> ]
+}

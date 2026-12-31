@@ -41,6 +41,12 @@ struct Toolchain {
     // passed as -isysroot, which LLVM's own clang needs and Apple's finds itself; "" if there's none.
     // For iOS, Xcode's SDK for an iPhone or the simulator, which xcrun names (CLX-408).
     std::string sdk;
+    // For armv7-linux, the folder that has musl for it, passed as --sysroot, and in it compiler-rt's
+    // library of what the processor has no instructions for (CLX-936).
+    std::string sysroot;
+    std::string builtins;
+    // And whether it has libcurl, for std.http, as a static library (CLX-943).
+    bool static_curl = false;
     std::string identity; // what changes when clang does: its path, size and modification time
     std::string home;     // the Calx installation: runtime/ and std/ are under it
     std::string cache;    // the object cache
@@ -67,6 +73,11 @@ std::string find_sdk();
 // --show-sdk-path` names it, which DEVELOPER_DIR and `xcode-select` choose between; "" with the
 // reason in `error` if there's none (CLX-408).
 std::string find_ios_sdk(bool simulator, std::string& error);
+
+// Finds the C library a build for armv7-linux links: CALX_SYSROOT, or the folder
+// `armv7-linux-musleabihf` in the installation's toolchain. Returns false, with the reason in
+// `error`, if there's none or it lacks a file (CLX-936).
+bool find_armv7_sysroot(Toolchain& tc, std::string& error);
 
 // The program `name` (with `.exe` on Windows) in the first folder on PATH that has it, or "".
 std::string which(const std::string& name);
@@ -108,6 +119,10 @@ int run_last(const std::vector<std::string>& argv, const std::string& name, RunP
 // couldn't: on Windows, that an antivirus stopped it or took it from the cache, and what to do
 // (CLX-414). "" otherwise.
 std::string why_not_started();
+
+// Sets a variable the programs calx starts see.
+void set_environment(const char* name, const std::string& value);
+void unset_environment(const char* name);
 
 // Sets this process's environment for the program `calx run` starts next: CALX, this compiler's
 // path, for a script that builds or checks with the compiler that ran it, as Python's
@@ -172,6 +187,7 @@ struct BuildResult {
     std::vector<std::string> inputs;  // the runtime's files it read, whose text is in the keys
     std::vector<PrebuiltUnit> units;  // compiled units parallel to `c_sources` (for incremental cache)
     std::string checkout;  // `checkout_of` as the program has it, if it asks for `build_info`
+    bool stale_profile = false;  // it said the profile doesn't fit, which each build says again
 };
 
 // CLX-331: the C libraries a build links besides the runtime's, from the program's `@link`s and
@@ -230,6 +246,11 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
                           const std::string& soname = "",
                           const std::function<void(const BuildResult&)>& before_compile = {},
                           const BuiltFrom& from = {});
+
+// The command that compiles the C file `c` to the object `o` as a release build of a program does with
+// ThinLTO off, for the processor `cpu` names, clang's flag for it, or the default with "": for
+// `calx analyze`, which adds what makes clang say what its optimizer did.
+std::vector<std::string> object_command(const Toolchain& tc, const std::string& cpu, const std::string& c, const std::string& o);
 
 // A hash of the compiler's own bytes, as 32 hex digits, kept in the cache under its size and time
 // so it's worked out once per build of the compiler.

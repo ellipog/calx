@@ -1,0 +1,85 @@
+// std.kernels gives the same bits in a debug build and in a release build for each processor level
+// this target has: tools/kernels/check.calx compares each kernel with a plain loop on random values
+// and prints a hash of every result. And the code for a level uses nothing above it: what clang
+// makes of the kernels for x86-64 holds none of AVX's registers, which it does for x86-64-v3.
+// mode: once
+import std.env.{arch, os, script, variable}
+import std.fs.{glob, read_text, remove_dir_all, temp_dir, write_text}
+import std.path.{join, parent_dir}
+import std.process.{Command, output_all}
+
+const PROGRAM: str = #"
+    import std.kernels
+    import std.kernels.{Box3, Boxes, Colors, Matrix, Range, Rows}
+
+    fn main() {
+        var a: List<i16> = [1; 100]
+        var f: List<f32> = [0.5; 100]
+        kernels.mix_i16(mut a, [2; 100])
+        kernels.mix_f32(mut f, [0.25; 100], 0.5)
+        kernels.f32_to_i16(mut a, f)
+        var y: List<u8> = [0; 64]
+        var uv: List<u8> = [0; 32]
+        let c = Colors.new(Matrix.Bt709, Range.Limited)
+        kernels.bgra_to_nv12(mut y, Rows { at: 0, stride: 8 }, mut uv, Rows { at: 0, stride: 8 }, [9; 256], Rows { at: 0, stride: 32 }, 8, 8, c)
+        var ids = List<u32>()
+        kernels.overlap_ids(mut ids, Boxes.new(), Box3 { min_x: 0.0, min_y: 0.0, min_z: 0.0, max_x: 1.0, max_y: 1.0, max_z: 1.0 })
+        println("{a[0]} {y[0]} {uv[0]} {ids.len()} {kernels.sum_f32(f)}")
+    }
+    "#
+
+fn main() {
+    let calx = variable("CALX") ?? String("calx")
+    let root = parent_dir(parent_dir(parent_dir(script() ?? String()) ?? String()) ?? String()) ?? String()
+    let check = join(root, "tools/kernels/check.calx")
+    let x86 = arch() == "x86_64"
+    let levels: List<String> = if x86 { ["x86-64", "x86-64-v2", "x86-64-v3"] } else if os() == "macos" { ["apple-m1"] } else { ["armv8-a", "armv8.2-a"] }
+    var runs: List<Command> = [Command.new(calx.copy()).args(["run", check.copy(), "--", "--count", "60"])]
+    for level in levels {
+        runs.push(Command.new(calx.copy()).args(["run", "--release", "--cpu", level.copy(), check.copy(), "--", "--count", "60"]).env("CALX_LTO", "0"))
+    }
+    let outs = output_all(runs, 2)!
+    let want = outs[0].text()
+    println("{want.lines()[0]}")    // out: 1440 lists compared: 0 wrong
+    var same = true
+    for i in 0..outs.len() {
+        if outs[i].text() != want {
+            println("{i}: {outs[i].status} {outs[i].text()} {outs[i].error_text()}")
+            same = false
+        }
+    }
+    println("{same}")    // out: true
+
+    // The assembly, without the runtime's own functions, which ask the processor first.
+    let dir = temp_dir()!
+    var wide = [false, true]
+    if x86 {
+        write_text("{dir}/k.calx", PROGRAM)!
+        let made = Command.new(calx).args(["emit-c", "--release", "{dir}/k.calx", "-o", "{dir}/c"]).output()!
+        if made.error_text() != "" {
+            println(made.error_text())
+        }
+        let clang = variable("CALX_CC") ?? String("clang")
+        for i in 0usize..2 {
+            wide[i] = false
+            for f in glob("{dir}/c/*kernels*.c")! {
+                let level = if i == 0 { "x86-64" } else { "x86-64-v3" }
+                let got = Command.new(clang.copy()).args(["-S", "-O3", "-w", "-fwrapv", "-ffp-contract=off", "-march={level}", "-I{root}/runtime",
+                    f.copy(), "-o", "{dir}/k.s"]).output()!
+                if got.error_text() != "" {
+                    println(got.error_text())
+                }
+                let text = read_text("{dir}/k.s")! ?? String()
+                wide[i] = wide[i] or text.contains("ymm")
+                println("{text.contains("paddsw") or text.contains("vpaddsw")}")
+            }
+        }
+    } else {
+        println("true\ntrue")
+    }
+    println("{wide}")
+    // out: true
+    // out: true
+    // out: [false, true]
+    remove_dir_all(dir)!
+}
