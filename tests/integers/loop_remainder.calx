@@ -24,6 +24,16 @@ fn skipped(d: u32, count: u32) -> u32 {
     return total
 }
 
+// A contract knows what the division does. It's only in a release build that it isn't the plain one.
+@realtime
+fn in_time(d: u32) -> u32 {
+    var total = 0u32
+    for i in 0u32..100 {
+        total += i % d
+    }
+    return total
+}
+
 fn main() {
     for d in [1u32, 2, 3, 7, 255, 256, 257, 65535, 65536, 65537, 2147483647,
         2147483648, 2147483649, 3000000001, 4294967294, u32.MAX] {
@@ -34,4 +44,5 @@ fn main() {
     assert(skipped(black_box(0), 0) == 0)
     assert(skipped(black_box(0), 1) == 0)
     println("{skipped(black_box(3), 6)}")    // out: 6
+    println("{in_time(black_box(7))}")    // out: 295
 }

@@ -104,7 +104,7 @@ const std::vector<RuntimeRow>& runtime_rows() {
          "cx_oh_reserve_size cx_string_truncate cx_str_slice cx_slice_end cx_index "
          "CX_DIV_SMALL CX_DIV_SIGNED CX_DIV_UNSIGNED cx_div_i8 "
          "cx_rem_i8 cx_div_i16 cx_rem_i16 cx_div_i32 cx_rem_i32 cx_div_i64 cx_rem_i64 cx_div_u8 cx_rem_u8 "
-         "cx_div_u16 cx_rem_u16 cx_div_u32 cx_rem_u32 cx_div_u64 cx_rem_u64 cx_div_usize cx_rem_usize "
+         "cx_div_u16 cx_rem_u16 cx_div_u32 cx_rem_u32 cx_rem_loop_u32 cx_div_u64 cx_rem_u64 cx_div_usize cx_rem_usize "
          "cx_floor_div_i8 cx_floor_mod_i8 cx_floor_div_i16 cx_floor_mod_i16 cx_floor_div_i32 cx_floor_mod_i32 "
          "cx_floor_div_i64 cx_floor_mod_i64"},
         {"s",
