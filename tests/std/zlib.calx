@@ -49,6 +49,30 @@ fn chunkish(n: usize) -> List<u8> {
     return out
 }
 
+// Bytes whose counts are Fibonacci's numbers, in a mixed order, so the codes get as long as they can.
+fn skewed() -> List<u8> {
+    var out: List<u8> = []
+    var a: usize = 1
+    var b: usize = 1
+    for byte in 0..22 {
+        for _ in 0..a {
+            out.push(u8.wrap(byte * 11))
+        }
+        let next = a + b
+        a = b
+        b = next
+    }
+    var x: u32 = 7
+    for i in 1..out.len() {
+        x = x * 1103515245 + 12345
+        let j = usize(x >> 8) % (i + 1)
+        let held = out[i]
+        out[i] = out[j]
+        out[j] = held
+    }
+    return out
+}
+
 fn main() {
     println("{crc32("123456789".to_bytes())} {adler32("Wikipedia".to_bytes())}")    // out: 3421780262 300286872
     println("{crc32([])} {adler32([])}")    // out: 0 1
@@ -90,6 +114,15 @@ fn main() {
     }
     // Level 0 is the bytes in four stored blocks of at most 65535, 5 bytes of header each.
     println(sizes)    // out: 200026 true true true true true true true true true
+
+    // Long codes, and many short blocks, each with codes of its own.
+    let long = skewed()
+    var shorts: List<u8> = []
+    for i in 0usize..60 {
+        compress_into(long, i * 700, i * 700 + 700, Format.Gzip, 6, mut shorts)
+    }
+    println("{decompress(compress(long, Format.Zlib, 9), Format.Zlib, long.len())! == long}")    // out: true
+    println("{decompress(shorts, Format.Gzip, 42000)! == long[0..42000]}")    // out: true
 
     // Broken streams.
     let good = compress(data, Format.Zlib, 6)

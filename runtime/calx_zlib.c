@@ -452,8 +452,9 @@ static inline cx_u32 dist_code(cx_u32 d) { return d <= 256 ? dist_codes[d - 1] :
 /* --- inflating ------------------------------------------------------------------------------ */
 
 #define LBITS 11       /* with pairs of literals and whole matches */
-#define LBITS_SMALL 10   /* for a stream with less than SMALL_IN left, where filling a table takes longer */
+#define LBITS_SMALL 10   /* where filling a table takes longer: with less than SMALL_IN left, or after a block under SHORT_BLOCK */
 #define SMALL_IN 3072
+#define SHORT_BLOCK 1024
 #define DBITS 8
 /* Enough for any code zlib accepts. A code with a second table is complete, and so is what each
  * second table has of it, so a table of 2^b entries, which is as long as its longest code needs,
@@ -694,6 +695,8 @@ typedef struct {
     cx_u32 overrun;     /* zero bytes put in `bits` past the end of the input */
     cx_u32 format, stage, last, fixed;
     cx_u32 root;        /* the bits `lt` is looked up with */
+    cx_u32 blocks;      /* dynamic blocks so far */
+    cx_usize block;     /* where the codes of the last of them started */
     cx_u32 check;       /* the Adler-32 or CRC-32 of the output so far */
     cx_u32 members;     /* gzip members finished */
 } inflater;
@@ -709,7 +712,7 @@ void cx_inflate_start(cx_u8* ctx, cx_u32 format, cx_usize start) {
     z->stored = 0;
     z->format = format, z->stage = S_HEADER, z->last = 0, z->fixed = 0;
     z->check = format == F_ZLIB ? 1 : 0;
-    z->members = 0;
+    z->members = 0, z->blocks = 0, z->block = 0;
 }
 
 cx_usize cx_inflate_len(const cx_u8* ctx) { return ((const inflater*)ctx)->len; }
@@ -1059,7 +1062,9 @@ cx_i32 cx_inflate(cx_u8* ctx, const cx_u8* in, cx_usize n, cx_u8* out, cx_usize 
                         i += rep;
                     }
                     if (lens[256] == 0) FAIL(-1);
-                    z->root = n - at < SMALL_IN ? LBITS_SMALL : LBITS;
+                    /* After a short block the next is likely short too, and the large table wouldn't pay. */
+                    z->root = n - at < SMALL_IN || (z->blocks++ && at - z->block < SHORT_BLOCK) ? LBITS_SMALL : LBITS;
+                    z->block = at;
                     if (!build(z->lt, (int)z->root, lens, (int)nlen, K_LENS, pattern) || !build(z->dt, DBITS, lens + nlen, (int)ndist, K_DISTS, dpattern)) FAIL(-1);
                     if (z->root == LBITS) join(z->lt, lens, pattern, (int)nlen, z->dt);
                     z->fixed = 0;
