@@ -1265,10 +1265,16 @@ std::vector<std::string> package_headers(const Linking& linking) {
         work.pop_back();
         if (!read_file(from, text)) continue;
         for (const std::string& name : quoted_includes(text)) {
-            fs::path at = (to_path(from).parent_path() / to_path(name)).lexically_normal();
-            if (!fs::is_regular_file(long_path(from_path(at)), ec)) continue;
-            std::string found = from_path(at);
-            if (headers.insert(found).second) work.push_back(found);
+            // Beside the file, or in a folder the C compiler looks in: each that's there, as which of
+            // them it takes depends on the directive.
+            std::vector<fs::path> folders = {to_path(from).parent_path()};
+            for (const std::string& d : linking.include_folders) folders.push_back(to_path(d));
+            for (const fs::path& folder : folders) {
+                fs::path at = (folder / to_path(name)).lexically_normal();
+                if (!fs::is_regular_file(long_path(from_path(at)), ec)) continue;
+                std::string found = from_path(at);
+                if (headers.insert(found).second) work.push_back(found);
+            }
         }
     }
     return {headers.begin(), headers.end()};

@@ -4,6 +4,7 @@
 // function that came out of a queue, a value the whole program shares, or a library opened as it runs.
 // Those that only look like it are left out.
 // mode: once
+// needs: git
 import std.env.{variable}
 import std.fs.{make_dir_all, remove_dir_all, temp_dir, write_text}
 import std.process.{Command}

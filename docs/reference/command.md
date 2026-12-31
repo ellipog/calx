@@ -252,7 +252,7 @@ DIFF  times_itself: line 1
 1 passed, 0 failed, 1 differ
 ```
 
-A test that prints the time differs, as it should. One that doesn't, and differs, has found a mistake: in `unsafe` code, in C it calls, or in Calx. The calls that led to a panic aren't compared, since a release build has inlined some of them. A [property](../std/check.md) gets the same inputs each way. The comparison ignores the build and worker options in a command that reruns a failure.
+A test that prints the time differs, as it should. One that doesn't, and differs, has found a mistake: in `unsafe` code, in C it calls, or in Calx. The calls that led to a panic aren't compared, since a release build has inlined some of them, and neither is a place in a failure that has a line but no column, which comes from those calls. A [property](../std/check.md) gets the same inputs each way. The comparison ignores the build and worker options in a command that reruns a failure.
 
 ### Results as JSON
 

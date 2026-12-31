@@ -1062,15 +1062,13 @@ void end_timed_tests() {
 #endif
 
 int run_test_to_file(const std::vector<std::string>& argv, const std::string& output, unsigned seconds, bool& late) {
-#ifdef _WIN32
-    static const std::string nothing = "NUL";
-#else
-    static const std::string nothing = "/dev/null";
-#endif
     Redirect r;
     r.output = &output;
+#ifndef _WIN32
     // In a group of its own, one that read the terminal would be stopped until its time was up.
-    if (seconds) r.input = &nothing;
+    static const std::string nothing = "/dev/null";
+    if (seconds && isatty(0)) r.input = &nothing;
+#endif
     late = false;
 #ifdef _WIN32
     HANDLE job = kill_on_close_job();
@@ -2475,6 +2473,14 @@ std::vector<std::string> library_files(Target t, const Linking& linking) {
     return out;
 }
 
+std::vector<std::string> linked_libraries(const Linking& linking) {
+    std::vector<std::string> all = linking.libraries;
+    for (const char* lib : {"c", "m", "pthread", "dl", "rt"}) {
+        if (std::find(all.begin(), all.end(), lib) == all.end()) all.push_back(lib);
+    }
+    return all;
+}
+
 void add_library_folders(const std::vector<std::string>& folders) {
     if (folders.empty()) return;
 #ifdef _WIN32
@@ -3827,7 +3833,10 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
         for (const std::string& dir : linking.folders) link_flags.push_back("-L" + dir);
         for (const std::string& name : linking.libraries) link_flags.push_back("-l" + name);
         link_flags.insert(link_flags.end(), linking.link_options.begin(), linking.link_options.end());
-        for (const std::string& f : library_files(tc.target, linking)) {
+        Linking looked;
+        looked.libraries = linked_libraries(linking);
+        looked.folders = linking.folders;
+        for (const std::string& f : library_files(tc.target, looked)) {
             std::error_code ec;
             auto size = fs::file_size(long_path(f), ec);
             auto time = ec ? 0LL : static_cast<long long>(fs::last_write_time(long_path(f), ec).time_since_epoch().count());
@@ -3937,7 +3946,10 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
         if (linking.any() && apple(tc.target)) link_flags.push_back("-Wl,-rpath,@loader_path");
         else if (linking.any() && tc.target.os == Os::linux) link_flags.push_back("-Wl,-rpath,$ORIGIN");
         // A library built again links again: the files the linker could take are in the key.
-        for (const std::string& f : library_files(tc.target, linking)) {
+        Linking looked;
+        looked.libraries = linked_libraries(linking);
+        looked.folders = linking.folders;
+        for (const std::string& f : library_files(tc.target, looked)) {
             std::error_code ec;
             auto size = fs::file_size(long_path(f), ec);
             auto time = ec ? 0LL : static_cast<long long>(fs::last_write_time(long_path(f), ec).time_since_epoch().count());

@@ -1,6 +1,6 @@
 // `calx test --affected` runs a test for what only a place or a name says: which method of an interface has
-// which place in a `dyn`'s table, which function C calls by a name, a header that's brought in with `#import`,
-// and a library that's named as one of the system's is.
+// which place in a `dyn`'s table, which function C calls by a name, a header that's brought in with `#import`
+// or found in a folder of `include`, and a library that's named as one of the system's is.
 // mode: once
 import std.env.{os, variable}
 import std.fs.{copy, make_dir_all, remove_dir_all, temp_dir, write_text}
@@ -71,13 +71,19 @@ fn affected(dir: String, what: str, folder: str) {
     }
 }
 
+// What the tests in `linked` give.
+fn linked(dir: String) -> String {
+    let cmd = Command.new(variable("CALX") ?? String("calx")).dir("{dir}/linked").env("CALX_CACHE", "{dir}/cache")
+    return cmd.args(["test", "t.calx", "--affected", "-L", "../out"]).output()!.text()
+}
+
 // Makes `out/librt.a`, or the like, from C.
-fn library(dir: String, text: str) {
+fn library(dir: String, text: str, name: str = "rt") {
     write_text("{dir}/lib.c", text)!
     let made = Command.new(variable("CALX_CC") ?? String("clang")).dir(dir.copy()).args(["-c", "lib.c", "-o", "lib.o"]).output()!
     assert(made.status.success(), made.error_text())
     // An object is a library of one, to every linker.
-    copy("{dir}/lib.o", "{dir}/out/{if os() == "windows" { "rt.lib" } else { "librt.a" }}")!
+    copy("{dir}/lib.o", "{dir}/out/{if os() == "windows" { "{name}.lib" } else { "lib{name}.a" }}")!
 }
 
 fn main() {
@@ -102,8 +108,10 @@ fn main() {
     // out: FAIL  asks: exit status 101
     // out: 0 passed, 1 failed, 1 unchanged
 
-    write_text("{dir}/exports/calx.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[c]\nsources = [\"x.c\"]\n")!
-    let c = "#import \"plus.h\"\nint cb_one(void);\nint cb_two(void);\nint ask_back(void) \{ return cb_one() + PLUS; \}\n"
+    write_text("{dir}/exports/calx.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[c]\nsources = [\"x.c\"]\ninclude = [\"found\"]\n")!
+    make_dir_all("{dir}/exports/found")!
+    write_text("{dir}/exports/found/more.def", "#define MORE 0\n")!
+    let c = "#import \"plus.h\"\n#include \"more.def\"\nint cb_one(void);\nint cb_two(void);\nint ask_back(void) \{ return cb_one() + PLUS + MORE; \}\n"
     write_text("{dir}/exports/x.c", c)!
     // One the package's folder doesn't have as a header, so only the `#import` says it's used.
     write_text("{dir}/exports/plus.h", "#import \"more/plus.inc\"\n")!
@@ -132,6 +140,17 @@ fn main() {
     // out: FAIL  calls_back: exit status 101
     // out: 0 passed, 1 failed, 1 unchanged
 
+    write_text("{dir}/exports/more/plus.inc", "#define PLUS 0\n")!
+    affected(dir.copy(), "back", "exports")
+    // out: -- back
+    // out: 0 passed, 0 failed, 2 unchanged
+    write_text("{dir}/exports/found/more.def", "#define MORE 1\n")!
+    affected(dir.copy(), "a file in a folder of include", "exports")
+    // out: -- a file in a folder of include
+    // out: run   calls_back: `ask_back` changed
+    // out: FAIL  calls_back: exit status 101
+    // out: 0 passed, 1 failed, 1 unchanged
+
     write_text("{dir}/linked/t.calx", LINKED)!
     library(dir.copy(), "int extra(int x) \{ return x + 1; \}\n")
     affected(dir.copy(), "a library named as the system's", "linked")
@@ -145,5 +164,13 @@ fn main() {
     // out: run   calls_c: `extra` changed
     // out: FAIL  calls_c: exit status 101
     // out: 0 passed, 1 failed, 1 unchanged
+    if os() == "linux" {
+        // One the linker takes without being asked for it, for which the cached program is no longer right.
+        write_text("{dir}/linked/t.calx", LINKED.replace("@link(\"rt\")\n", ""))!
+        library(dir.copy(), "int extra(int x) \{ return x + 1; \}\n", name: "m")
+        assert(linked(dir.copy()).contains("2 passed, 0 failed ("))
+        library(dir.copy(), "int extra(int x) \{ return x + 7; \}\n", name: "m")
+        assert(linked(dir.copy()).contains("0 passed, 1 failed, 1 unchanged ("))
+    }
     remove_dir_all(dir)!
 }

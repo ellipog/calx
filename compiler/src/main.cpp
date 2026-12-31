@@ -2149,18 +2149,20 @@ std::string json_field(const std::string& line, std::string_view key) {
     return out;
 }
 
-// A line a failed test wrote, without the place it names: `panic at t.calx:3:5: ...`, `..., at t.calx:3`.
+// A line a failed test wrote, without a place it names by its line alone: `panic at t.calx:3: ...`,
+// `..., at t.calx:3`. That's one std.check found by the calls that led there. One with a column is exact.
 std::string without_place(std::string l) {
+    // The end of the `:3` at `at`, or none if there isn't one or a column follows.
     auto digits = [&](std::size_t at) {
-        while (at + 1 < l.size() && l[at] == ':' && l[at + 1] >= '0' && l[at + 1] <= '9') {
-            at++;
-            while (at < l.size() && l[at] >= '0' && l[at] <= '9') at++;
-        }
-        return at;
+        std::size_t end = at + 1;
+        while (end < l.size() && l[end] >= '0' && l[end] <= '9') end++;
+        bool column = end + 1 < l.size() && l[end] == ':' && l[end + 1] >= '0' && l[end + 1] <= '9';
+        return end == at + 1 || column ? std::string::npos : end;
     };
     if (l.rfind("panic at ", 0) == 0) {
         std::size_t file = l.find(".calx:");
-        if (file != std::string::npos) l.erase(5, digits(file + 5) - 5);
+        std::size_t end = file == std::string::npos ? file : digits(file + 5);
+        if (end != std::string::npos) l.erase(5, end - 5);
         return l;
     }
     std::size_t at = l.rfind(", at ");

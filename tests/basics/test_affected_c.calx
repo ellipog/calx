@@ -87,7 +87,7 @@ impl Project {
             } else if line.contains("_missing_one") and line.contains("referenced from") {
                 // Apple's linker puts the unresolved symbol on a line of its own.
                 shown = "error: ... missing_one ..."
-            } else if line.contains("error: ") {
+            } else if line.contains("error: ") and not line.contains("linker command failed") {
                 shown = reason(line)
             }
             if not shown.is_empty() {
@@ -127,7 +127,8 @@ fn shared_library(p: Project, text: String) {
     match os() {
         "windows" => {
             args.extend(["-o", "shared/extra.dll"])
-            if clang(p, ["-dumpmachine"]).contains("mingw") {
+            let target = clang(p, ["-dumpmachine"])
+            if target.contains("mingw") or target.contains("windows-gnu") {
                 args.push("-Wl,--out-implib,shared/libextra.dll.a")
             }
         },

@@ -154,8 +154,9 @@ bool timed_tests_interrupted();
 void end_timed_tests();
 #endif
 
-// Runs a `calx test` so, for `--compare`. It ends with this process: on Windows through a job, and elsewhere,
-// between `begin_timed_tests` and `end_timed_tests`, it's passed the signal that interrupts this one.
+// Runs a `calx test` so, for `--compare`. On Windows it ends with this process, through a job. Elsewhere,
+// between `begin_timed_tests` and `end_timed_tests`, it's passed the signal that interrupts this one, but
+// it goes on if this one is killed with SIGKILL.
 int run_tests_to_file(const std::vector<std::string>& argv, const std::string& output);
 
 // Runs a program with its standard input read from the file `input`, and its standard output and
@@ -246,6 +247,10 @@ struct Linking {
 // `libmpv.a`, `mpv.lib` and the like, which a build's keys and record hold, so a library built
 // again links again.
 std::vector<std::string> library_files(Target t, const Linking& linking);
+
+// The libraries it names, and the C library's own, which the linker takes from a folder that has them
+// without being asked for them.
+std::vector<std::string> linked_libraries(const Linking& linking);
 
 // CLX-331: puts `folders` first in where the system finds a program's shared libraries as it
 // starts, for `calx run` and `calx test`: PATH on Windows, LD_LIBRARY_PATH on Linux, and

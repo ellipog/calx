@@ -202,7 +202,7 @@ ForeignCode foreign_code(Target target, const Linking& linking) {
             loaded.insert(loaded.end(), here.begin(), here.end());
         }
     }
-    for (const std::string& lib : linking.libraries) {
+    for (const std::string& lib : linked_libraries(linking)) {
         Linking one;
         one.libraries = {lib};
         one.folders = linking.folders;
@@ -219,7 +219,8 @@ ForeignCode foreign_code(Target target, const Linking& linking) {
             }
             seen = seen || !stub;
         }
-        if (!seen && out.unseen.empty()) out.unseen = lib;
+        bool named = std::find(linking.libraries.begin(), linking.libraries.end(), lib) != linking.libraries.end();
+        if (!seen && named && out.unseen.empty()) out.unseen = lib;
     }
     if (!linking.frameworks.empty() && out.unseen.empty()) out.unseen = linking.frameworks[0];
     std::vector<std::string_view> views(parts.begin(), parts.end());
