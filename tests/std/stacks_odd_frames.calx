@@ -3,9 +3,13 @@
 // them reads memory that isn't there, twice in one look on Linux, and one that has moved the stack
 // pointer far down and used none of it, where Windows has no memory yet and the page that makes the
 // stack grow, which a read would use up. The third has no tables, and what calls it has none either,
-// as the kernel's clock_gettime on Arm Linux, where a frame pointer still leads out. Each look says at
-// least where the thread was, and the thread goes on, with all of its stack to use.
+// as the kernel's clock_gettime on Arm Linux, where a frame pointer still leads out. The fourth's
+// tables say on Arm Linux that where it returns to is signed, and it isn't, which the unwinder ends in
+// an illegal instruction at on processors that check (CLX-1075). It's looked at again once the program
+// has a panic hook, which gets that signal too. Each look says at least where the thread was, and the
+// thread goes on, with all of its stack to use.
 // file: main.calx
+import std.panic.{on_panic, Panic, PanicHook}
 import std.stacks
 import std.thread
 import std.thread.{Task}
@@ -18,6 +22,14 @@ extern "C" {
 }
 
 const LONG: u64 = 20000000000
+
+struct Hook {}
+
+impl PanicHook for Hook {
+    fn run(own self, p: Panic) {
+        println("the hook got {p.message}")
+    }
+}
 
 struct Odd {
     which: i32
@@ -37,7 +49,8 @@ impl Task for Odd {
 
 fn main() {
     var ids = Receiver<u64>()
-    for which in 0..3 {
+    var hooked = false
+    for which in [0, 1, 2, 3, 3] {
         unsafe {
             let t = Thread.spawn(Odd { which: which, ids: ids.sender() })
             let id = ids.wait() ?? 0
@@ -55,11 +68,15 @@ fn main() {
                     named += 1
                 }
             }
-            // Where the frame leads nowhere, what called it can't be known.
-            println("{which}: read {read}, with its caller {if which == 0 { 50 } else { named }}")
+            // Where the frame leads nowhere, or the signature is wrong, what called it can't be known.
+            println("{which}: read {read}, with its caller {if which == 0 or which == 3 { 50 } else { named }}")
             odd_let_go()
             println("used {ids.wait() ?? 0} pages of stack")
             t.join()
+            if which == 3 and not hooked {
+                on_panic(Hook {})
+                hooked = true
+            }
         }
     }
 }
@@ -68,6 +85,10 @@ fn main() {
 // out: 1: read 50, with its caller 50
 // out: used 700 pages of stack
 // out: 2: read 50, with its caller 50
+// out: used 700 pages of stack
+// out: 3: read 50, with its caller 50
+// out: used 700 pages of stack
+// out: 3: read 50, with its caller 50
 // out: used 700 pages of stack
 
 // file: calx.toml
@@ -83,6 +104,7 @@ sources = ["odd.c"]
 void odd_bad_frame(volatile int* stop, volatile int* there);
 void odd_unused(volatile int* stop, volatile int* there);
 void odd_no_tables(volatile int* stop, volatile int* there);
+void odd_unsigned(volatile int* stop, volatile int* there);
 
 #ifdef __APPLE__
 #define FUNCTION(name) ".text\n.globl _" name "\n.p2align 2\n_" name ":\n.cfi_startproc\n"
@@ -127,6 +149,10 @@ __asm__(FUNCTION("odd_unused") ENTER "sub sp, sp, #64, lsl #12\n" ROUND "mov sp,
 /* `hint #25` signs where it returns to, and `hint #29` takes the signature off, on processors that do. */
 __asm__(BARE("odd_no_tables") "hint #25\nstp x29, x30, [sp, #-16]!\nmov x29, sp\nbl 2f\nldp x29, x30, [sp], #16\nhint #29\nret\n2: " ROUND "ret\n");
 #define NO_TABLES
+#ifdef __linux__
+__asm__(FUNCTION("odd_unsigned") ENTER ".cfi_negate_ra_state\n" ROUND ".cfi_negate_ra_state\n" LEAVE END);
+#define UNSIGNED
+#endif
 #else
 void odd_bad_frame(volatile int* stop, volatile int* there) {
     *there = 1;
@@ -141,11 +167,15 @@ void odd_unused(volatile int* stop, volatile int* there) { odd_bad_frame(stop, t
 void odd_no_tables(volatile int* stop, volatile int* there) { odd_unused(stop, there); }
 #endif
 
+#ifndef UNSIGNED
+void odd_unsigned(volatile int* stop, volatile int* there) { odd_unused(stop, there); }
+#endif
+
 static volatile int stop, there;
 
 void odd_run(int which) {
     stop = 0;
-    (which == 0 ? odd_bad_frame : which == 1 ? odd_unused : odd_no_tables)(&stop, &there);
+    (which == 0 ? odd_bad_frame : which == 1 ? odd_unused : which == 2 ? odd_no_tables : odd_unsigned)(&stop, &there);
 }
 
 int odd_is_there(void) { return there; }

@@ -420,6 +420,12 @@ void cx_out_give_up(void);
 /* Set while this thread reads another's stack, or its own from a signal handler: a bad memory access
  * then goes back there, a `sigjmp_buf` on Linux and a `CONTEXT` on Windows, and ends the reading. */
 extern _Thread_local void* cx_fault_to;
+/* On 64-bit Arm a return address can be signed. The unwinder checks the signature where the tables say
+ * there is one, and a wrong one is an illegal instruction on newer processors. A thread stopped in the
+ * dynamic linker, as it looks up a function, can lead the unwinder to that. */
+#if defined(__linux__) && defined(__aarch64__)
+#define CX_WALK_ILL
+#endif
 #endif
 #ifndef _WIN32
 /* The instruction a signal stopped, from the context its handler is given, or 0. */

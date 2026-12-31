@@ -695,7 +695,7 @@ void cx_stack_bounds(uintptr_t* low, uintptr_t* high) {
 
 static void overflow_handler(int sig, siginfo_t* info, void* context) {
 #ifndef __APPLE__
-    /* A look at a stack read memory that isn't there (calx_stacks.c). */
+    /* A look at a stack read memory that isn't there, or a signature that's wrong (calx_stacks.c). */
     if (cx_fault_to && info->si_code > 0) {
         sigjmp_buf* to = (sigjmp_buf*)cx_fault_to;
         cx_fault_to = 0;
@@ -779,6 +779,9 @@ static void overflow_start(void) {
     sigemptyset(&a.sa_mask);
     sigaction(SIGSEGV, &a, NULL);
     sigaction(SIGBUS, &a, NULL);
+#ifdef CX_WALK_ILL
+    sigaction(SIGILL, &a, NULL);
+#endif
     overflow_thread_begin();
 }
 #endif
@@ -2532,13 +2535,16 @@ void cx_panic_hook_arm(cx_u32 deadline_ms) {
     pthread_t t;
     if (cx_os_thread(&t, hook_deadline_main, NULL)) cx_panic_text("std.panic", "can't start the hook's deadline thread");
     pthread_detach(t);
-    /* SIGSEGV and SIGBUS go to the stack overflow's handler, which passes on what isn't one. */
+    /* SIGSEGV and SIGBUS go to the stack overflow's handler, which passes on what isn't one, and so
+     * does SIGILL where a look's walk can end in one. */
     struct sigaction a;
     memset(&a, 0, sizeof a);
     a.sa_sigaction = hook_signal;
     a.sa_flags = SA_SIGINFO | SA_ONSTACK;
     sigemptyset(&a.sa_mask);
+#ifndef CX_WALK_ILL
     sigaction(SIGILL, &a, NULL);
+#endif
     sigaction(SIGFPE, &a, NULL);
     sigaction(SIGABRT, &a, NULL);
 #endif
