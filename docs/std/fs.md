@@ -341,6 +341,8 @@ To keep a file whole through a power cut, write the new bytes with `write_parts`
 
 A file system without such a move, as NFS on Linux, gives the file its new name beside the old one and then removes the old. An error of the network between the two can leave both. It can't move a directory that way, and one that can't give a file two names either fails.
 
+Windows doesn't count the file itself as being there: moving a file to the name it has succeeds, and one that differs only in upper and lower case changes to that. On Linux the first is `Exists`.
+
 ### A file for a secret
 
 Every other way `std.fs` makes a file gives it the permission bits `0o666` less the umask, usually `0o644`, so anyone on the machine may read it, follows a link at the path, and takes a file that's already there. For a token or a key that's wrong three ways: another user can open the file before `set_mode` narrows it and keep reading it after, and someone who can write the folder can put a link there that sends the secret somewhere else, between a check with `kind` and the write.
