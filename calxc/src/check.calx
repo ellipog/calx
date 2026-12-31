@@ -13599,13 +13599,17 @@ fn check_expr_method_call(pool: AstPool, t: CheckTables, c: mut Checker, e: Expr
     }
 
     // Static SIMD type methods (`f32x4.zero`, `from_halves`, `shuffle`, `load`)
-    if not static_type.is_empty() and (static_type.len() == 5 or static_type.len() == 6) and static_type.byte_at(static_type.len() - 2) == b'x' and (static_type == "f32x4" or static_type == "i32x4" or static_type == "u32x4" or static_type == "f64x2" or static_type == "i64x2" or static_type == "u64x2" or static_type == "i16x8" or static_type == "u16x8" or static_type == "i8x16" or static_type == "u8x16" or static_type == "f32x8" or static_type == "i32x8" or static_type == "u32x8" or static_type == "f64x4" or static_type == "i64x4" or static_type == "u64x4" or static_type == "i16x16" or static_type == "u16x16" or static_type == "i8x32" or static_type == "u8x32") {
+    if not static_type.is_empty() and (static_type.len() == 5 or static_type.len() == 6) and (static_type == "f32x4" or static_type == "i32x4" or static_type == "u32x4" or static_type == "f64x2" or static_type == "i64x2" or static_type == "u64x2" or static_type == "i16x8" or static_type == "u16x8" or static_type == "i8x16" or static_type == "u8x16" or static_type == "f32x8" or static_type == "i32x8" or static_type == "u32x8" or static_type == "f64x4" or static_type == "i64x4" or static_type == "u64x4" or static_type == "i16x16" or static_type == "u16x16" or static_type == "i8x32" or static_type == "u8x32") {
         for ai in 0usize..e.args.len() { _ = check_expr(pool, t, mut c, e.args[ai], false) }
         let is_256 = static_type == "f32x8" or static_type == "i32x8" or static_type == "u32x8" or static_type == "f64x4" or static_type == "i64x4" or static_type == "u64x4" or static_type == "i16x16" or static_type == "u16x16" or static_type == "i8x32" or static_type == "u8x32"
         let lanes: i64 = if static_type.ends_with("x2") { 2 } else if static_type.ends_with("x4") { 4 } else if static_type.ends_with("x8") { 8 } else if static_type.ends_with("x32") { 32 } else { 16 }
         if e.text == "from_halves" and not is_256 {
             emit(mut c, e.line, e.col, "`from_halves` is for 256-bit SIMD vectors, not `{static_type}`")
-        } else if e.text == "shuffle" and e.args.len() > 2 {
+        } else if e.text == "permute" {
+            emit(mut c, e.line, e.col, "`permute` needs a vector value")
+        } else if e.text == "shuffle" and e.args.len() != usize.wrap(lanes + 2) {
+            emit(mut c, e.line, e.col, "`shuffle` needs two vectors and {lanes} indices")
+        } else if e.text == "shuffle" {
             let max_idx = lanes * 2 - 1
             for ai in 2usize..e.args.len() {
                 let sae = __calxc_borrow_expr(pool.exprs, usize.wrap(e.args[ai]))
@@ -13627,14 +13631,38 @@ fn check_expr_method_call(pool: AstPool, t: CheckTables, c: mut Checker, e: Expr
     }
 
     // Instance SIMD methods (`bitcast`, `select`, `lo`, `hi`, comparisons)
-    if static_type.is_empty() and (recv_res.len() == 5 or recv_res.len() == 6) and recv_res.byte_at(recv_res.len() - 2) == b'x' and (recv_res == "f32x4" or recv_res == "i32x4" or recv_res == "u32x4" or recv_res == "f64x2" or recv_res == "i64x2" or recv_res == "u64x2" or recv_res == "i16x8" or recv_res == "u16x8" or recv_res == "i8x16" or recv_res == "u8x16" or recv_res == "f32x8" or recv_res == "i32x8" or recv_res == "u32x8" or recv_res == "f64x4" or recv_res == "i64x4" or recv_res == "u64x4" or recv_res == "i16x16" or recv_res == "u16x16" or recv_res == "i8x32" or recv_res == "u8x32") {
+    if static_type.is_empty() and (recv_res.len() == 5 or recv_res.len() == 6) and (recv_res == "f32x4" or recv_res == "i32x4" or recv_res == "u32x4" or recv_res == "f64x2" or recv_res == "i64x2" or recv_res == "u64x2" or recv_res == "i16x8" or recv_res == "u16x8" or recv_res == "i8x16" or recv_res == "u8x16" or recv_res == "f32x8" or recv_res == "i32x8" or recv_res == "u32x8" or recv_res == "f64x4" or recv_res == "i64x4" or recv_res == "u64x4" or recv_res == "i16x16" or recv_res == "u16x16" or recv_res == "i8x32" or recv_res == "u8x32") {
         var simd_a0 = s_any(t)
         for ai in 0usize..e.args.len() {
             let sat = resolve_alias(pool, t, c, check_expr(pool, t, mut c, e.args[ai], false), 0)
             if ai == 0 { simd_a0 = sat }
         }
         let r_bytes: i32 = if recv_res == "f32x8" or recv_res == "i32x8" or recv_res == "u32x8" or recv_res == "f64x4" or recv_res == "i64x4" or recv_res == "u64x4" or recv_res == "i16x16" or recv_res == "u16x16" or recv_res == "i8x32" or recv_res == "u8x32" { 32 } else { 16 }
-        if e.text == "bitcast" and not e.type_arg.is_empty() {
+        if e.text == "permute" {
+            if recv_res != "i32x8" and recv_res != "u32x8" and recv_res != "f32x8" {
+                emit(mut c, e.line, e.col, "`{recv_res}` has no method `permute`")
+            } else if e.args.len() != 1 or not e.field_names.is_empty() or expr_arg_mut(e, 0) {
+                emit(mut c, e.line, e.col, "`permute` needs one positional `i32x8` argument")
+            } else if simd_a0 != "i32x8" and simd_a0 != "__any" and not simd_a0.is_empty() {
+                emit(mut c, e.line, e.col, "`permute` needs an `i32x8` selector")
+            }
+            return recv_res
+        } else if e.text == "trunc_i32x8" and recv_res == "f32x8" {
+            return String("i32x8")
+        } else if e.text == "madd" and recv_res == "i16x16" {
+            return String("i32x8")
+        } else if e.text == "madd" and recv_res == "i16x8" {
+            return String("i32x4")
+        } else if e.text == "to_f32x4" or e.text == "to_f32x8" or e.text == "to_f64x2" or e.text == "to_f64x4" {
+            return e.text[3..].copy()
+        } else if e.text == "trunc_i32x4" {
+            return String("i32x4")
+        } else if e.text == "to_bits" and recv_res.starts_with("f") {
+            return "u{recv_res[1..]}"
+        } else if e.text == "to_array" {
+            let pieces = recv_res.split("x")
+            return "[{pieces[0]}; {pieces[1]}]"
+        } else if e.text == "bitcast" and not e.type_arg.is_empty() {
             let ta_b = trim_s(e.type_arg.copy())
             let t_bytes: i32 = if ta_b == "f32x8" or ta_b == "i32x8" or ta_b == "u32x8" or ta_b == "f64x4" or ta_b == "i64x4" or ta_b == "u64x4" or ta_b == "i16x16" or ta_b == "u16x16" or ta_b == "i8x32" or ta_b == "u8x32" { 32 } else if ta_b == "f32x4" or ta_b == "i32x4" or ta_b == "u32x4" or ta_b == "f64x2" or ta_b == "i64x2" or ta_b == "u64x2" or ta_b == "i16x8" or ta_b == "u16x8" or ta_b == "i8x16" or ta_b == "u8x16" { 16 } else { 0 }
             if t_bytes != r_bytes {
@@ -13659,10 +13687,8 @@ fn check_expr_method_call(pool: AstPool, t: CheckTables, c: mut Checker, e: Expr
             if recv_res == "i8x32" { return String("i8x16") }
             if recv_res == "u8x32" { return String("u8x16") }
         } else if e.text == "lt" or e.text == "le" or e.text == "gt" or e.text == "ge" or e.text == "eq" or e.text == "ne" {
-            if recv_res == "f32x4" { return String("i32x4") }
-            if recv_res == "f64x2" { return String("i64x2") }
-            if recv_res == "f32x8" { return String("i32x8") }
-            if recv_res == "f64x4" { return String("i64x4") }
+            // Comparisons produce a signed mask of the same width and lane count.
+            return "i{recv_res[1..]}"
         } else if e.text == "movemask" {
             return String("u32")
         } else if e.text == "store" {
