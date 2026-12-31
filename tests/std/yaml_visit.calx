@@ -33,6 +33,20 @@ fn tell(text: String) {
     }
 }
 
+// `visit` and `parse_all` both read `text`, or fail with the same error.
+fn alike(text: String) {
+    var t = Told {}
+    let walked = match visit(text, mut t) {
+        ok => String("ok"),
+        err(e) => "{e}",
+    }
+    let read = match parse_all(text) {
+        ok(_) => String("ok"),
+        err(e) => "{e}",
+    }
+    assert(walked == read, "{text}: {walked} against {read}")
+}
+
 fn main() {
     tell("")    // out:
     tell("a: 1\nb: [x, 'y', \"z\\n\"]\nc:\n- d\n- e: f\n")    // out: --- { (a) (1) (b) [ (x) 'y' 'z
@@ -49,21 +63,15 @@ fn main() {
     // An alias with no anchor and a key twice are the reader's to look at.
     tell("\{a: *nothing, a: 2\}")    // out: --- { (a) *nothing (a) (2) } ...
 
-    // What's wrong with how text is written is found alike.
-    for text in ["a: b: c", "a:\n\t- b", "[a, b", "\{a: b", "'open", "- a\nb", "%YAML 1.1\na", "a: @b", "- \"\\q\"", "k: [\n", "...\n---\na"] {
-        var t = Told {}
-        let walked = match visit(text, mut t) {
-            ok => String("ok"),
-            err(e) => "{e}",
-        }
-        let read = match parse_all(text) {
-            ok(_) => String("ok"),
-            err(e) => "{e}",
-        }
-        assert(walked == read, "{text}: {walked} against {read}")
+    // What's wrong with how text is written is found alike, also after a note on a line of its own.
+    for text in ["a: b: c", "a:\n\t- b", "[a, b", "\{a: b", "'open", "- a\nb", "%YAML 1.1\na", "a: @b", "- \"\\q\"", "k: [\n", "...\n---\na", "&x\na: 1\n- b", "!!seq\n- a\nb"] {
+        alike(text)
     }
 
-    // And nesting has the same limit.
+    // And nesting has the same limit, for a scalar too.
+    for depth in [511usize, 512] {
+        alike("{"[".repeat(depth)}a{"]".repeat(depth)}")
+    }
     var t = Told {}
     match visit("[".repeat(600), mut t) {
         ok => println("read"),

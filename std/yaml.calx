@@ -2278,6 +2278,15 @@ pub fn visit<E: Events>(text: String, events: mut E) ! YamlError {
 // A node, as `node` reads it.
 fn walk<E: Events>(t: String, p: mut Parser, events: mut E, block: bool, indentless: bool) ! YamlError {
     var kind = try peek(t, mut p)
+    var start = p.s.toks[p.s.head].at
+    if kind == T_ALIAS {
+        let i = try take(t, mut p)
+        events.alias(token_text(t, mut p, i))
+        return
+    }
+    if p.depth >= MAX_DEPTH {
+        fail error_at(t, start, "collections nested more than {MAX_DEPTH} deep")
+    }
     if kind == T_SCALAR {
         let i = try take(t, mut p)
         let plain = p.s.toks[i].style == PLAIN
@@ -2287,15 +2296,6 @@ fn walk<E: Events>(t: String, p: mut Parser, events: mut E, block: bool, indentl
             events.scalar(t[p.s.toks[i].from..p.s.toks[i].to], plain)
         }
         return
-    }
-    let start = p.s.toks[p.s.head].at
-    if kind == T_ALIAS {
-        let i = try take(t, mut p)
-        events.alias(token_text(t, mut p, i))
-        return
-    }
-    if p.depth >= MAX_DEPTH {
-        fail error_at(t, start, "collections nested more than {MAX_DEPTH} deep")
     }
     var noted = false
     if kind == T_ANCHOR or kind == T_TAG {
@@ -2313,6 +2313,7 @@ fn walk<E: Events>(t: String, p: mut Parser, events: mut E, block: bool, indentl
         events.note(anchor, tag)
         noted = true
         kind = try peek(t, mut p)
+        start = p.s.toks[p.s.head].at
     }
     p.depth += 1
     if indentless and kind == T_BLOCK_ENTRY {
