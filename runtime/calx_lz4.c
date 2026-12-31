@@ -379,10 +379,40 @@ cx_i64 cx_lz4_decode_block(const cx_u8* in, cx_usize n, cx_u8* dst, cx_usize roo
     const cx_u8* end = in + n;
     cx_usize pos = 0, last = 0;
     int matched = 0;
+#ifndef __wasm__
+    /* Extra stores must never touch unread input. Compare distances instead
+     * of adding lengths to addresses, which could wrap. */
+    __UINTPTR_TYPE__ src = (__UINTPTR_TYPE__)in, out = (__UINTPTR_TYPE__)dst;
+    int separate = out < src ? room <= src - out : n <= out - src;
+#endif
     for (;;) {
         if (ip == end) return -2;
         cx_u32 token = *ip++;
         cx_usize ll = token >> 4;
+#ifndef __wasm__
+        /* A short sequence needs at most 14 literals and two offset bytes,
+         * then produces at most 14 + 18 bytes. This cannot be the final
+         * literal run. The regular path handles extensions and small offsets. */
+        if (separate && ll < 15 && (token & 15) < 15 && end - ip >= 16 && room - pos >= 32) {
+            cx_usize dist = (cx_usize)ip[ll] | (cx_usize)ip[ll + 1] << 8;
+            if (dist >= 16) {
+                cx_usize start = pos + ll;
+                if (dist > start && dist - start > history) return -1;
+                copy16(dst + pos, ip);
+                cx_u8* op = dst + start;
+                const cx_u8* from = op - dist;
+                /* Keep these copies separate. The last two bytes can come
+                 * from the first copy when the distance is 16 or 17. */
+                copy16(op, from);
+                memcpy(op + 16, from + 16, 2);
+                ip += ll + 2;
+                last = start;
+                matched = 1;
+                pos = start + (token & 15) + MIN_MATCH;
+                continue;
+            }
+        }
+#endif
         if (ll == 15) {
             int error = block_length(&ip, end, &ll);
             if (error) return error;

@@ -34,6 +34,44 @@ pub unsafe fn uninit<T: Copy>() -> T {
     panic("std.memory.uninit is lowered by the compiler")
 }
 
+/// Swaps the values at `a` and `b` where they are. Only their own bytes move, as in a move: what a list,
+/// a string or a box holds stays where it is, and nothing is copied deeply, dropped or allocated.
+/// It's how a value moves out of a field of a `mut` view, which has to get another for it.
+pub fn swap<T>(a: mut T, b: mut T) {
+    unsafe {
+        let from = addr_of(mut a)
+        let size = from.add(1).addr() - from.addr()
+        // As bytes, since a `T` may be aligned to one alone. Each instance knows its size, so nothing is left of the loops for a small one.
+        let x = from.cast<u8>()
+        let y = addr_of(mut b).cast<u8>()
+        // Ranges, whose ends show, so that `@bounded` and `@realtime` functions can swap too.
+        for k in 0..size / 64 {
+            let i = k * 64
+            let held = x.add(i).cast<[u8; 64]>().read()
+            x.add(i).cast<[u8; 64]>().write(y.add(i).cast<[u8; 64]>().read())
+            y.add(i).cast<[u8; 64]>().write(held)
+        }
+        for k in size / 64 * 8..size / 8 {
+            let i = k * 8
+            let held = x.add(i).cast<[u8; 8]>().read()
+            x.add(i).cast<[u8; 8]>().write(y.add(i).cast<[u8; 8]>().read())
+            y.add(i).cast<[u8; 8]>().write(held)
+        }
+        for i in size / 8 * 8..size {
+            let held = x.add(i).read()
+            x.add(i).write(y.add(i).read())
+            y.add(i).write(held)
+        }
+    }
+}
+
+/// Puts `value` at `place`, and gives what was there, which moves out.
+pub fn replace<T>(place: mut T, value: own T) -> T {
+    var other = value
+    swap(mut place, mut other)
+    return other
+}
+
 /// The one cell the process has for a `T`, which holds a value of it or none (CLX-738). `put`
 /// moves a value in, and `take` moves it out, until it's put back, so only one thread at a time
 /// has it, as with a lock. It's for a library whose functions C calls with nothing of the

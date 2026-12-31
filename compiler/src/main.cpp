@@ -2985,8 +2985,8 @@ int main(int argc, char** argv) {
                     bool sig_flipped = opt.command != "check" && !front->diags.has_errors() &&
                                        ((!front->program.c_exports.empty()) != incr_manifest.had_c_exports ||
                                         exports_sig_hash(front->program) != incr_manifest.exports_sig_hash);
-                    // The C is made here, as only that finds a call to a function a cached object has
-                    // `static`, which takes a full build to link.
+                    // Emitting C finds calls to functions that cached objects kept private or omitted.
+                    // Those calls need a full build to link.
                     bool emits = opt.command != "check" && !front->diags.has_errors() && !sig_flipped;
                     if (emits) {
                         auto ti3 = std::chrono::steady_clock::now();
@@ -2995,7 +2995,7 @@ int main(int argc, char** argv) {
                     }
                     if (sig_flipped || !incr_emit.out_needs_full.empty()) {
                         if (detail && !sig_flipped) {
-                            std::fprintf(stderr, "  [incr] fallback: a cached object has its own %s\n", incr_emit.out_needs_full.c_str());
+                            std::fprintf(stderr, "  [incr] fallback: cached objects do not export %s\n", incr_emit.out_needs_full.c_str());
                         }
                         front = std::make_unique<Front>();
                         incr_emit = IncrementalEmit{};

@@ -1,0 +1,57 @@
+// Using std.process.exit alone shouldn't link the process launcher. An edit can make
+// another function of the same cached module necessary without changing the imports.
+// mode: once
+import std.env.{variable}
+import std.fs.{make_dir_all, remove_dir_all, set_modified, temp_dir, write_text}
+import std.path.{join}
+import std.process.{Command}
+import std.time.{Timestamp}
+
+fn age(path: String, minutes: i64) {
+    let now = unsafe { Timestamp.now() }
+    set_modified(path, Timestamp { unix_ms: now.unix_ms - minutes * 60000 })!
+}
+
+fn program(message: String) -> String {
+    return "import extra\nimport std.process\n\nfn main() \{\n    println({message})\n    process.exit(extra.code())\n\}\n"
+}
+
+fn run(calx: Command) {
+    let o = calx.copy().args(["run", "--release", "main.calx", "--timings"]).output()!
+    let log = o.error_text()
+    let how = if log.contains("[incr] plan:") { "incremental" } else if log.contains("[incr] fallback:") { "fallback" } else { "full" }
+    println("{how} {o.status.code ?? -1} {o.text().trim_end()}")
+}
+
+fn main() {
+    // Two application modules make this build eligible for incremental compilation.
+    let dir = temp_dir()!
+    let cache = join(dir, "cache")
+    make_dir_all(cache)!
+    let helper = join(dir, "extra.calx")
+    write_text(helper, "pub fn code() -> u8 \{\n    return 3\n\}\n")!
+    age(helper, 60)
+    let src = join(dir, "main.calx")
+    write_text(src, program("\"first\""))!
+    age(src, 60)
+    age(dir, 60)
+    let calx = Command.new(variable("CALX")!).dir(dir.copy()).env("CALX_CACHE", cache).env("CALX_TIMINGS_DETAIL", "1")
+    let c = calx.copy().args(["emit-c", "--no-line", "--release", "main.calx"]).output()!
+    println("{c.status.success()} {c.text().contains("cx_process_exit")} {c.text().contains("cx_proc_spawn")}")    // out: true true false
+    run(calx)    // out: full 3 first
+    write_text(src, program("\"second\""))!
+    age(src, 59)
+    run(calx)    // out: incremental 3 second
+    write_text(src, program("\"empty \{process.current_exe().is_empty()\}\""))!
+    age(src, 58)
+    run(calx)    // out: fallback 3 empty false
+    write_text(src, program("\"set \{not process.current_exe().is_empty()\}\""))!
+    age(src, 57)
+    run(calx)    // out: incremental 3 set true
+    // The build ID is based on the generated C, including unused std.hint definitions.
+    write_text(src, "import std.build.\{build_id\}\nimport std.hint.\{spin\}\n\nfn main() \{\n    spin()\n    println(build_id())\n\}\n")!
+    let debug = calx.copy().args(["run", "main.calx"]).output()!
+    let release = calx.copy().args(["run", "--release", "main.calx"]).output()!
+    println("{debug.status.success() and release.status.success() and debug.text().trim().len() == 32 and debug.text() == release.text()}")    // out: true
+    remove_dir_all(dir)!
+}

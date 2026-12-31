@@ -1,0 +1,53 @@
+// The runtime's thread variables are a shared library's own, so on x86-64 Linux all that a function
+// uses share one call of `__tls_get_addr`. Where the compiler takes them for another library's, each
+// has a call of its own in every function that ticks, and the library a relocation for each.
+// mode: once
+// file: main.calx
+import std.env.{script, variable}
+import std.fs.{read}
+import std.path.{join, parent_dir}
+import std.process.{Command}
+
+fn number(b: List<u8>, at: usize, bytes: usize) -> usize {
+    var n = 0usize
+    for i in 0..bytes { n |= usize(b[at + i]) << (8 * i) }
+    return n
+}
+
+/// How many thread variables, or blocks of them, the library asks the system's loader for by name:
+/// its `R_X86_64_DTPMOD64` relocations. None for a library of another system or processor.
+fn asked_for(b: List<u8>) -> usize {
+    let elf: [u8; 5] = [0x7f, 0x45, 0x4c, 0x46, 2]
+    if b.len() < 64 or b[0..5] != elf[..] or number(b, 18, 2) != 62 { return 0 }
+    let (sections, size, count) = (number(b, 40, 8), number(b, 58, 2), number(b, 60, 2))
+    var found = 0usize
+    for i in 0..count {
+        let s = sections + i * size
+        if number(b, s + 4, 4) != 4 { continue }
+        let (at, len) = (number(b, s + 24, 8), number(b, s + 32, 8))
+        for r in 0..len / 24 {
+            if number(b, at + r * 24 + 8, 4) == 16 { found += 1 }
+        }
+    }
+    return found
+}
+
+fn main() {
+    let dir = parent_dir(script()!)!.copy()
+    for mode in ["", " --release"] {
+        let args = "build --plugin --plugin-interrupt{mode} part.calx -o part".split(" ")
+        let o = Command.new(variable("CALX") ?? String("calx")).args(args).dir(dir.copy()).output()!
+        let asked = asked_for(read(join(dir.copy(), "part"))!)
+        println("{o.status.code ?? -1} {o.error_text().trim_end()}{if asked < 2 { String("one for all") } else { "one for each of {asked}" }}")
+    }
+    // out: 0 one for all
+    // out: 0 one for all
+}
+
+// file: part.calx
+@export_c("count")
+pub fn count(n: i32) -> i32 {
+    var sum = 0i32
+    for i in 0..n { sum += i % 7 }
+    return sum
+}

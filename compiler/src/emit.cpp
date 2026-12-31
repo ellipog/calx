@@ -406,17 +406,23 @@ public:
         double const_ms = since(t1);
         auto t2 = now();
 
-        // Group each non-builtin module's own written functions (excluding generic instances and closures).
-        // On wasm32, keep only functions reachable from entry points (`main` and `@export_c`) so
-        // unused OS-backed helpers in dual-purpose std modules (such as `std.nbt.read_file` or
-        // `std.hash.sha256_file`) aren't emitted and don't pull in OS runtime parts.
-        std::unordered_set<const Item*> wasm_reachable;
-        if (opt_.wasm32) {
+        // Unused standard library functions can pull in runtime parts even when the linker
+        // discards those functions. For example, std.process.exit needs no process launchers.
+        // A partial build can't see calls in cached files, so it keeps whole dirty modules.
+        // std.build hashes the emitted C. Keep the same set of definitions in both modes.
+        const bool trim_std = opt_.release && !opt_.wasm32 && !opt_.tests && !opt_.library &&
+                              !opt_.staticlib && !opt_.plugin && !build_id_;
+        auto from_std = [&](const Item* f) {
+            return !f->module->name.parts.empty() && text(f->module->name.parts[0]) == "std";
+        };
+        const bool trace_calls = opt_.wasm32 || (trim_std && !inc && prog_.main);
+        std::unordered_set<const Item*> reachable;
+        if (trace_calls) {
             std::vector<Item*> work;
             std::unordered_set<const Type*> seen_types;
             auto mark_fn = [&](Item* g) {
                 if (!g || g->is_extern) return;
-                if (fns_.count(g) && wasm_reachable.insert(g).second) work.push_back(g);
+                if (fns_.count(g) && reachable.insert(g).second) work.push_back(g);
             };
             auto mark_type = [&](auto& self, const Type* t) -> void {
                 if (!t || !seen_types.insert(t).second) return;
@@ -442,6 +448,13 @@ public:
             };
             if (prog_.main) mark_fn(prog_.main);
             for (Item* f : prog_.c_exports) mark_fn(f);
+            // WebAssembly starts at the entry points alone. Native builds also keep all
+            // written application functions, including their references into std.
+            if (trim_std) {
+                for (Item* f : to_emit) {
+                    if (!f->origin && !f->is_closure && !f->module->builtin && !from_std(f)) mark_fn(f);
+                }
+            }
             for (std::size_t wi = 0; wi < work.size(); wi++) {
                 const Uses& u = fns_.at(work[wi]).uses;
                 for (Item* g : u.fns) mark_fn(g);
@@ -454,7 +467,7 @@ public:
         }
         std::unordered_map<Module*, std::vector<Item*>> mod_fns;
         for (Item* f : to_emit) {
-            if (opt_.wasm32 && !wasm_reachable.count(f)) continue;
+            if (trace_calls && !reachable.count(f)) continue;
             if (!f->origin && !f->is_closure && !f->module->builtin) mod_fns[f->module].push_back(f);
         }
 
@@ -1097,7 +1110,10 @@ public:
                 for (const Item* g : plans[uid].externs) {
                     if (g->origin || g->is_closure || g->module->builtin) continue;
                     if (g->module == plans[uid].module && !opt_.release) continue;
-                    if (always_external(g, false, g->module == main_module) || !noted.insert(g).second) continue;
+                    // A public std function may have been omitted on the last full build.
+                    // A first cross-file call then needs the same fallback as a static function.
+                    if (!(trim_std && from_std(g)) && always_external(g, false, g->module == main_module)) continue;
+                    if (!noted.insert(g).second) continue;
                     std::string name(g->c_name);
                     if (inc && incr->external_fns.count(name)) continue;
                     if (inc && !owner_unit.count(g) && (opt_.release || !incr->sharded_modules.count(g->module))) {
@@ -13201,7 +13217,9 @@ $dropall    m->len = 0;
           parallel_(shared.parallel) {
         for (const Module* m : prog_.modules) {
             const auto& parts = m->name.parts;
-            if (parts.size() == 2 && text(parts[0]) == "std" && text(parts[1]) == "schedule") sched_ = true;
+            if (parts.size() != 2 || text(parts[0]) != "std") continue;
+            if (text(parts[1]) == "schedule") sched_ = true;
+            if (text(parts[1]) == "build") build_id_ = true;
         }
     }
 
@@ -13211,6 +13229,7 @@ $dropall    m->len = 0;
     EmitOptions opt_;
     bool sched_ = false;  // the program uses std.schedule
     bool lowering_ = false;  // for `lower`, whose C nothing compiles
+    bool build_id_ = false;  // the program uses std.build
     std::unique_ptr<SharedEmit> owned_shared_;
     SharedEmit* shared_;
     std::string out_;

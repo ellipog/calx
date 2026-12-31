@@ -1,0 +1,86 @@
+// On Linux leave room for no slots, then two. A failed reservation can be
+// retried, and the range reported to bound libraries must cover just those slots.
+// usize: 64
+// file: main.calx
+import std.plugin.{Heap, memory}
+
+extern "C" {
+    fn allow_slots(slots: usize) -> i32
+    fn reserved_bytes() -> usize
+    fn cx_plugin_heap_new(limit: usize) -> u64
+}
+
+fn main() {
+    let limited = unsafe { allow_slots(0) }
+    assert(limited >= 0)
+    if limited == 1 {
+        assert(unsafe { cx_plugin_heap_new(0) } == 0)
+        assert(unsafe { reserved_bytes() } == 0)
+        assert(unsafe { allow_slots(2) } == 1)
+        let first = Heap.new(1048576)
+        assert(unsafe { reserved_bytes() } == 2usize << 30)
+        {
+            let last = Heap.new()
+            assert(last.limit() == 1usize << 30)
+            assert(unsafe { cx_plugin_heap_new(0) } == 0)
+            let copied = last.run(|| {
+                var values = List<i32>()
+                for i in 0..100 {
+                    values.push(i)
+                }
+                values
+            })!
+            assert(copied[99] == 99 and last.peak() > 0)
+            assert(last.used() == 0)
+        }
+        let reused = Heap.new()
+        assert(reused.run(|| String("again"))! == "again")
+        assert(first.limit() == 1048576)
+    }
+    assert(memory().1 == 0)
+    println("ok")    // out: ok
+}
+
+// file: calx.toml
+[package]
+name = "reservation"
+version = "0.1.0"
+
+[c]
+sources = ["limit.c"]
+
+// file: limit.c
+#include <stddef.h>
+#ifdef __linux__
+#include <stdio.h>
+#include <sys/resource.h>
+#include <unistd.h>
+
+/* Leave half a GiB free beyond the requested slots and the program's existing
+ * mappings, including the release allocator's arena. Never raise the inherited limit. */
+int allow_slots(size_t slots) {
+    struct rlimit r;
+    if (getrlimit(RLIMIT_AS, &r)) return -1;
+    FILE* f = fopen("/proc/self/statm", "r");
+    if (!f) return -1;
+    size_t pages;
+    int ok = fscanf(f, "%zu", &pages);
+    fclose(f);
+    long page = sysconf(_SC_PAGESIZE);
+    if (ok != 1 || page <= 0) return -1;
+    size_t base = pages * page + ((size_t)1 << 29);
+    if (!slots && base + ((size_t)2 << 30) > r.rlim_cur) return 0;
+    r.rlim_cur = base + (slots << 30);
+    return setrlimit(RLIMIT_AS, &r) == 0 ? 1 : -1;
+}
+
+void cx_ph_range(size_t* lo, size_t* span, size_t* limit);
+size_t reserved_bytes(void) {
+    size_t lo, span, limit;
+    cx_ph_range(&lo, &span, &limit);
+    return span;
+}
+#else
+int allow_slots(size_t slots) { (void)slots; return 0; }
+size_t reserved_bytes(void) { return 0; }
+#endif

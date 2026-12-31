@@ -511,9 +511,13 @@ pub fn seal_trusts_dir(dir: String) -> bool {
     return false
 }
 
-// calxc's own file, as it was started or, in a sealed build, as the system has it.
+// Keep an explicit launch path outside sealed builds. A bare name found on
+// PATH says nothing about which directory contains the compiler.
 pub fn this_exe() -> String {
-    return if seal_on() { real_exe() } else { started_as() }
+    if seal_on() { return real_exe() }
+    let name = started_as()
+    if name.contains("/") or (os() == "windows" and name.contains("\\")) { return name }
+    return real_exe()
 }
 
 // Refuses each `@attribute` function of an untrusted module, used or not: it would run while the

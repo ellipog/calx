@@ -158,6 +158,11 @@ extern const char cx_on_load_name[];
 #else
 #define CX_EXPORT_C __attribute__((visibility("default")))
 #endif
+/* A thread's variable of the runtime's, where it's only declared. `-fvisibility=hidden` is about
+ * definitions, so without this clang takes such a variable to be another library's, and on x86-64
+ * Linux code in a shared library calls `__tls_get_addr` for each one it uses. Hidden, they're this
+ * library's own, and one call in a function does for all of them. */
+#define CX_THREAD_LOCAL __attribute__((visibility("hidden"))) _Thread_local
 
 /* The command line, in UTF-8, behind std.env. */
 CX_FN(cx_usize, cx_arg_count, (void));
@@ -241,7 +246,7 @@ void cx_panic_trace_before_unload(void* handle);
 void cx_panic_trace_purge_heap(void* heap);
 /* How many of the runtime's locks this thread holds: `isolate` can't catch a panic then, since the
  * lock would stay held, so the panic ends the program (CLX-535). Called in the runtime only. */
-extern _Thread_local int cx_crit_depth;
+extern CX_THREAD_LOCAL int cx_crit_depth;
 #define CX_CRIT_ENTER() ((void)cx_crit_depth++)
 #define CX_CRIT_LEAVE() ((void)cx_crit_depth--)
 /* Out of memory with one of those locks held, which ends the program even inside `isolate`. The
@@ -303,7 +308,7 @@ extern void (*cx_host_free)(void* p, cx_usize n);
 extern void* (*cx_host_realloc)(void* p, cx_usize old, cx_usize n, cx_usize keep);
 extern __UINTPTR_TYPE__ cx_host_lo;
 extern cx_usize cx_host_span;
-extern _Thread_local cx_usize cx_host_limit;
+extern CX_THREAD_LOCAL cx_usize cx_host_limit;
 #endif
 /* A function built with `--plugin-stack` or `--fuel` checks the stack as it starts: inside a plugin's call,
  * `cx_stack_floor` is 512 KiB above the end of the thread's stack, and a call below it panics at
@@ -312,7 +317,7 @@ extern _Thread_local cx_usize cx_host_limit;
 CX_COLD CX_FN(void, cx_stack_out, (void));
 #define CX_FUEL_NONE ((cx_i64)0x7FFFFFFFFFFFFFFF)
 #ifndef CX_LIBRARY
-extern _Thread_local cx_i64 cx_fuel;
+extern CX_THREAD_LOCAL cx_i64 cx_fuel;
 void cx_fuel_disarm(void);
 void cx_fuel_restore(void);
 #define CX_FUEL_TICK() (__builtin_expect(--cx_fuel < 0, 0) ? cx_fuel_out() : (void)0)
@@ -320,7 +325,7 @@ void cx_fuel_restore(void);
  * ticks one by one would be. `cx_fuel` is never below 0 outside `cx_fuel_out`. */
 #define CX_FUEL_CHARGE(n) \
     (__builtin_expect((cx_u64)(n) > (cx_u64)cx_fuel, 0) ? cx_fuel_out() : (void)(cx_fuel -= (cx_i64)(n)))
-extern _Thread_local cx_usize cx_stack_floor;
+extern CX_THREAD_LOCAL cx_usize cx_stack_floor;
 #define CX_STACK_ENTER() \
     (__builtin_expect((cx_usize)__builtin_frame_address(0) < cx_stack_floor, 0) ? cx_stack_out() : (void)0)
 #define CX_FUEL_ENTER() (CX_FUEL_TICK(), CX_STACK_ENTER())
@@ -330,7 +335,7 @@ extern _Thread_local cx_usize cx_stack_floor;
  * below 0, so one comparison finds both a look that's due and fuel that's gone. The looks are so many
  * ticks from the call's start, whatever its budget, so a replay stops at the same one. */
 #define CX_POLL_TICKS 256
-extern _Thread_local cx_i64 cx_plugin_poll_at;
+extern CX_THREAD_LOCAL cx_i64 cx_plugin_poll_at;
 __attribute__((cold, noinline)) void cx_plugin_ticked(void);
 __attribute__((cold, noinline)) void cx_plugin_charged(cx_u64 n);
 __attribute__((cold, noinline)) void cx_plugin_poll(void);
@@ -420,7 +425,7 @@ void cx_out_give_up(void);
 /* Set while this thread reads another's stack, or its own from a signal handler: a bad memory access,
  * or a wrong signature (`CX_WALK_ILL`), then goes back there, a `sigjmp_buf` on Linux and a `CONTEXT`
  * on Windows, and ends the reading. */
-extern _Thread_local void* cx_fault_to;
+extern CX_THREAD_LOCAL void* cx_fault_to;
 /* On 64-bit Arm a return address can be signed. The unwinder checks the signature where the tables say
  * there is one, and a wrong one is an illegal instruction on newer processors. A thread stopped in the
  * dynamic linker, as it looks up a function, can lead the unwinder to that. */
@@ -788,6 +793,39 @@ CX_INLINE void cx_keep_String(cx_String* kept, cx_String* s) {
     }
 }
 CX_FN(cx_String, cx_copy_String, (const cx_String* s));
+/* Copies `n` bytes. Most text is short, and memcpy is a call into another library, on Windows
+ * through a pointer, that works out how to copy each time. Up to 32 bytes are read before any is
+ * written, in two parts that overlap. A constant `n` is left to the compiler. */
+static __attribute__((noinline, unused)) void cx_copy_bytes(cx_u8* to, const cx_u8* from, cx_usize n) {
+    if (n > 32) {
+        __builtin_memcpy(to, from, n);
+    } else if (n >= 16) {
+        cx_u64 a[2], b[2];
+        __builtin_memcpy(a, from, 16);
+        __builtin_memcpy(b, from + n - 16, 16);
+        __builtin_memcpy(to, a, 16);
+        __builtin_memcpy(to + n - 16, b, 16);
+    } else if (n >= 8) {
+        cx_u64 a, b;
+        __builtin_memcpy(&a, from, 8);
+        __builtin_memcpy(&b, from + n - 8, 8);
+        __builtin_memcpy(to, &a, 8);
+        __builtin_memcpy(to + n - 8, &b, 8);
+    } else if (n >= 4) {
+        cx_u32 a, b;
+        __builtin_memcpy(&a, from, 4);
+        __builtin_memcpy(&b, from + n - 4, 4);
+        __builtin_memcpy(to, &a, 4);
+        __builtin_memcpy(to + n - 4, &b, 4);
+    } else if (n) {
+        cx_u8 a = from[0], b = from[n / 2], c = from[n - 1];
+        to[0] = a, to[n / 2] = b, to[n - 1] = c;
+    }
+}
+CX_INLINE void cx_copy(cx_u8* to, const cx_u8* from, cx_usize n) {
+    if (__builtin_constant_p(n)) __builtin_memcpy(to, from, n);
+    else cx_copy_bytes(to, from, n);
+}
 /* Inline fast path for `String.copy()`: literals and interned strings (`cap == 0`) copy in 1 cycle
  * without a function call; owned strings allocate and memcpy inline. */
 CX_INLINE cx_String cx_copy_String_fast(const cx_String* s) {
@@ -797,7 +835,7 @@ CX_INLINE cx_String cx_copy_String_fast(const cx_String* s) {
         return z;
     }
     cx_u8* p = (cx_u8*)cx_alloc(s->len);
-    __builtin_memcpy(p, s->ptr, s->len);
+    cx_copy(p, s->ptr, s->len);
     cx_String r = {p, s->len, s->len};
     return r;
 }
@@ -950,7 +988,7 @@ CX_INLINE void cx_string_push_bytes(cx_String* s, const cx_u8* p, cx_usize n) {
         s->ptr = ptr;
         s->cap = cap;
     }
-    __builtin_memcpy(ptr + len, p, n);
+    cx_copy(ptr + len, p, n);
     s->len = len + n;
 }
 CX_INLINE void cx_string_push_rune(cx_String* s, cx_rune r) {

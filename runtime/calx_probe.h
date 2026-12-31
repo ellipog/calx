@@ -67,7 +67,7 @@ enum {
     CX_PROBE_SYSTEM,
     CX_PROBE_COUNTS
 };
-extern _Thread_local cx_u64 cx_probe_counts[CX_PROBE_COUNTS];
+extern CX_THREAD_LOCAL cx_u64 cx_probe_counts[CX_PROBE_COUNTS];
 #define CX_PROBED(what, ...) (cx_probe_counts[CX_PROBE_##what]++, __VA_ARGS__)
 #define CX_PROBE_COUNT(what) ((void)cx_probe_counts[CX_PROBE_##what]++)
 

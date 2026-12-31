@@ -1,0 +1,21 @@
+// Keep the method reached through a dynamic interface, the call made only by a
+// closure and the handle drops inside a list when trimming library functions.
+import std.process.{Command}
+import std.sync.{Event}
+
+fn print_command(c: dyn Display) {
+    c.show()
+    println("")
+}
+
+fn probe(f: Fn() -> bool) -> bool {
+    return f()
+}
+
+fn main() {
+    let cmd = Command.new("sample").arg("two words")
+    print_command(cmd)    // out: sample "two words"
+    let events = [Event.manual(), Event.auto()]
+    events[1].set()
+    println("{probe(|| unsafe { events[1].wait(0) })}")    // out: true
+}
