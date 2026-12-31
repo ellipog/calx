@@ -14,6 +14,10 @@
 #define ENC_OLD_LIBRARY ((HRESULT)0xA0E00004u)
 #define ENC_NO_ENCODER ((HRESULT)0xA0E00005u) /* the GPU has none, or none for H.264 */
 #define ENC_ELSEWHERE ((HRESULT)0xA0E00006u)  /* the texture is another device's */
+#define ENC_UNUSABLE ((HRESULT)0xA0E00007u)   /* it's mapped, or keyed and not acquired */
+#define ENC_KILOBITS ((HRESULT)0xA0E00008u)   /* oneVPL's bitrate isn't of whole kilobits */
+#define ENC_KEYFRAMES ((HRESULT)0xA0E00009u)  /* oneVPL can't count that far to a keyframe */
+#define ENC_CHANGED ((HRESULT)0xA0E0000Au)    /* the driver would use other settings */
 
 enum { ENC_BGRA = 1, ENC_NV12 = 2 };                   /* bits of formats */
 enum { ENC_CONSTANT = 1, ENC_VARIABLE = 2, ENC_QUALITY = 4 }; /* bits of modes */

@@ -328,7 +328,8 @@ pub interface Encoder {
     fn flush(mut self) ! EncodeError
 
     /// Starts again with the same settings after `Lost` or `Failed`, or to drop what's inside. The
-    /// next packet is a keyframe, whose time may be any. Gives how many frames were inside.
+    /// next packet is a keyframe, whose time may be any. Gives how many frames were inside. One that
+    /// fails has dropped them too, and only `counts` says how many.
     fn reset(mut self) -> u32 ! EncodeError
 
     /// Ends it and gives back what it held. What's inside is dropped. Closing twice does nothing.

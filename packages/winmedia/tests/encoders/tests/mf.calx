@@ -34,6 +34,7 @@ fn b_frames_come_in_the_order_to_decode_them() {
         println("{vendor:#x}")
         let device = gpu(vendor)!
         let caps = HardwareEncoder.new(Maker.MediaFoundation, device).capabilities()!
+        println("up to {caps.codecs[0].max_b_frames} B-frames")
         for count in 1..caps.codecs[0].max_b_frames + 1 {
             var s = settings(Format.Nv12)
             s.b_frames = count

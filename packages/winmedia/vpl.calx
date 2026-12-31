@@ -1,5 +1,6 @@
 /// Intel oneVPL's hardware H.264 encoder. See encoding.md for the SDK and runtime requirements.
-/// The adapter accepts NV12 on the selected Intel Direct3D 11 device, in Balanced CBR mode.
+/// The adapter accepts NV12 on the selected Intel Direct3D 11 device, in Balanced CBR mode. It has been
+/// compiled, but never run on an Intel GPU.
 import d3d11.{Device}
 import encoding.{HardwareEncoder, Maker}
 

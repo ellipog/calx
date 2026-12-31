@@ -31,8 +31,8 @@ static HRESULT code(AMF_RESULT r) {
 static HRESULT amd_load(Enc* e, uint64_t* version) {
     AMFQueryVersion_Fn ask = (AMFQueryVersion_Fn)(void*)GetProcAddress(e->dll, AMF_QUERY_VERSION_FUNCTION_NAME);
     if (!ask || !GetProcAddress(e->dll, AMF_INIT_FUNCTION_NAME) || ask(version)) return ENC_NO_LIBRARY;
-    /* The first whose H.264 encoder has all that's used here. */
-    return *version < AMF_MAKE_FULL_VERSION(1, 4, 0, 0) ? ENC_OLD_LIBRARY : S_OK;
+    /* The first whose headers have all the settings used here. MaxConsecutiveBPictures came last. */
+    return *version < AMF_MAKE_FULL_VERSION(1, 4, 24, 0) ? ENC_OLD_LIBRARY : S_OK;
 }
 
 static HRESULT begin(Enc* e, Amd* a) {

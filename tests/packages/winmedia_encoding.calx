@@ -33,10 +33,11 @@ const PROGRAM: str = #"
     import winmedia.d3d11.{Device}
     import winmedia.mf
     import winmedia.nvenc
+    import winmedia.vpl
 
     fn main() {
         let device = Device.software()!
-        for e in [nvenc.encoder(device), amf.encoder(device), mf.encoder(device)] {
+        for e in [nvenc.encoder(device), amf.encoder(device), mf.encoder(device), vpl.encoder(device)] {
             if let ok(c) = e.capabilities() {
                 println(c.name)
             }
@@ -81,7 +82,7 @@ fn has(program: List<u8>, name: String) -> bool {
     return false
 }
 
-// Which of these DLLs a program with all three encoders imports, by the names in its import table, and
+// Which of these DLLs a program with all four encoders imports, by the names in its import table, and
 // what it says with the planted one beside it, which is the folder it runs in too.
 fn with_encoders(names: List<String>) -> (List<String>, String) {
     let dir = temp_dir()!
@@ -113,15 +114,15 @@ fn main() {
         println(tests("nvidia/tests.calx", false))
         println(tests("nvidia/tests.calx", true))
     } else {
-        println("5 passed, 0 failed\n5 passed, 0 failed\n5 passed, 0 failed\n5 passed, 0 failed")
+        println("5 passed, 0 failed\n5 passed, 0 failed\n8 passed, 0 failed\n8 passed, 0 failed")
     }
     // out: 5 passed, 0 failed
     // out: 5 passed, 0 failed
-    // out: 5 passed, 0 failed
-    // out: 5 passed, 0 failed
+    // out: 8 passed, 0 failed
+    // out: 8 passed, 0 failed
     if os() == "windows" {
         // The program has the encoders' names too, but as Windows' wide text.
-        let (imported, said) = with_encoders(["d3d11.dll", "nvencodeapi64.dll", "amfrt64.dll", "mfplat.dll"])
+        let (imported, said) = with_encoders(["d3d11.dll", "nvencodeapi64.dll", "amfrt64.dll", "mfplat.dll", "libvpl.dll"])
         println("{imported}")
         println(if said.contains("nvEncodeAPI64.dll") and not said.contains("older one") { String("it isn't taken") } else { said })
     } else {

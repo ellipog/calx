@@ -1,6 +1,6 @@
 /// AMD's encoder, through the driver's own library.
 ///
-/// It needs AMF 1.4 or newer. The device has to be on the AMD GPU: find it with `d3d11.adapters`.
+/// It needs AMF 1.4.24 or newer. The device has to be on the AMD GPU: find it with `d3d11.adapters`.
 ///
 /// - `Fast`, `Balanced` and `Best` are its quality presets Speed, Balanced and Quality.
 /// - `Constant` keeps within a second's worth of bits, `Variable` within a second at the peak, and

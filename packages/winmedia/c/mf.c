@@ -1,6 +1,6 @@
-/* The H.264 encoder a graphics driver gives Media Foundation: NVIDIA's, AMD's and Intel's alike, and
- * the only way here to Intel's. mfplat.dll is Windows' own, but an edition without its media
- * features has none, so everything's looked up as the program runs. */
+/* The H.264 encoder a graphics driver gives Media Foundation: NVIDIA's, AMD's and Intel's alike.
+ * mfplat.dll is Windows' own, but an edition without its media features has none, so everything's looked
+ * up as the program runs. */
 #include "encode.h"
 #include <mfapi.h>
 #include <mferror.h>
@@ -49,6 +49,7 @@ typedef struct Mf {
     uint32_t wants;     /* frames it has asked for and not got */
     uint32_t has;       /* packets it has said are there */
     int drained, begun; /* it said everything's out; it was told a stream starts */
+    int draining;       /* it was told the stream ends, and no other has started */
     int64_t span;       /* what one frame is, in units of 100 ns */
     IMFMediaBuffer* packet;
 } Mf;
@@ -265,7 +266,7 @@ static HRESULT start_stream(Mf* m) {
     HRESULT hr = S_OK;
     if (!m->begun) hr = IMFTransform_ProcessMessage(m->t, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
     m->begun = 1;
-    m->drained = 0;
+    m->drained = m->draining = 0;
     m->wants = 0;
     return FAILED(hr) ? hr : IMFTransform_ProcessMessage(m->t, MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
 }
@@ -328,10 +329,14 @@ static HRESULT listen(Mf* m) {
 
 static HRESULT mf_put(Enc* e, uint32_t at, int key) {
     Mf* m = e->own;
-    HRESULT hr = S_OK;
-    if (m->drained) hr = start_stream(m);
-    if (SUCCEEDED(hr)) hr = listen(m);
+    HRESULT hr = listen(m);
+    if (SUCCEEDED(hr) && m->drained) {
+        hr = start_stream(m);
+        if (SUCCEEDED(hr)) hr = listen(m);
+    }
     if (FAILED(hr)) return hr;
+    /* What it asked for before the end isn't for the next stream. */
+    if (m->draining) return ENC_FULL;
     if (!m->wants) return ENC_FULL;
     IMFMediaBuffer* b = NULL;
     IMF2DBuffer* flat = NULL;
@@ -405,6 +410,7 @@ static void mf_read(Enc* e) {
 
 static HRESULT mf_end(Enc* e) {
     Mf* m = e->own;
+    m->draining = 1;
     HRESULT hr = IMFTransform_ProcessMessage(m->t, MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
     return FAILED(hr) ? hr : IMFTransform_ProcessMessage(m->t, MFT_MESSAGE_COMMAND_DRAIN, 0);
 }
@@ -412,11 +418,13 @@ static HRESULT mf_end(Enc* e) {
 /* A transform that's let go while it's at work isn't safe: NVIDIA's has work in a system queue that
  * then uses what's freed, and that ended one program in three. So everything comes out of it first.
  * Its last piece of work is what says so, and goes on for a moment after that, which nothing tells
- * the end of. Half a millisecond was enough, and this is a hundred times that. */
+ * the end of. Half a millisecond was enough, and this is a hundred times that. One whose GPU is gone may
+ * never answer, so it isn't asked. */
 static void settle(Enc* e, Mf* m) {
     ULONGLONG until = GetTickCount64() + 2000;
-    HRESULT hr = m->begun && !m->drained && !e->ended ? mf_end(e) : S_OK;
-    while (m->begun && !m->drained && SUCCEEDED(hr) && GetTickCount64() < until) {
+    HRESULT hr = wm11_device_status(e->dev);
+    if (SUCCEEDED(hr) && m->begun && !m->drained && !e->ended) hr = mf_end(e);
+    while (m->begun && !m->drained && SUCCEEDED(hr) && SUCCEEDED(wm11_device_status(e->dev)) && GetTickCount64() < until) {
         EncOut out;
         hr = mf_next(e, 0, &out);
         if (hr == S_OK) mf_read(e);

@@ -143,8 +143,13 @@ int32_t wm11_device_new(int32_t kind, int64_t luid, Dev11** out) {
         D3D_DRIVER_TYPE type = kind == 0   ? D3D_DRIVER_TYPE_WARP
                                : kind == 1 ? D3D_DRIVER_TYPE_UNKNOWN
                                            : D3D_DRIVER_TYPE_HARDWARE;
-        hr = D3D11CreateDevice((IDXGIAdapter*)adapter, type, NULL, flags, levels, 2, D3D11_SDK_VERSION, &d->dev, NULL,
-                               &ctx);
+        /* Media Foundation wants a device made for video. A GPU whose driver has none refuses that. */
+        hr = kind == 0 ? E_NOTIMPL
+                       : D3D11CreateDevice((IDXGIAdapter*)adapter, type, NULL, flags | D3D11_CREATE_DEVICE_VIDEO_SUPPORT, levels, 2,
+                                           D3D11_SDK_VERSION, &d->dev, NULL, &ctx);
+        if (FAILED(hr))
+            hr = D3D11CreateDevice((IDXGIAdapter*)adapter, type, NULL, flags, levels, 2, D3D11_SDK_VERSION, &d->dev, NULL,
+                                   &ctx);
     }
     WM_RELEASE(adapter);
     if (SUCCEEDED(hr)) hr = ID3D11DeviceContext_QueryInterface(ctx, &IID_ID3D11DeviceContext1, (void**)&d->ctx);

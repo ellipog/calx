@@ -5,6 +5,13 @@
 #if __has_include(<vpl/mfxvideo.h>) && __has_include(<vpl/mfxdispatcher.h>)
 #include <vpl/mfxdispatcher.h>
 #include <vpl/mfxvideo.h>
+/* The ones it's compiled with here. Older ones lack some of the names. */
+#if MFX_VERSION_MAJOR == 2 && MFX_VERSION_MINOR >= 15
+#define HAS_VPL 1
+#endif
+#endif
+
+#ifdef HAS_VPL
 /* One outstanding asynchronous operation. Other input surfaces stay in encode.c's bounded queue.
  * GetNativeHandle lets the application's copy go straight to an encoder surface, including when
  * its allocation is taller than the visible picture. No pixel mapping or second copy is needed. */
@@ -32,6 +39,7 @@ static HRESULT status(mfxStatus s) {
     if (s == MFX_ERR_NONE) return S_OK;
     if (s == MFX_ERR_DEVICE_LOST || s == MFX_ERR_DEVICE_FAILED || s == MFX_ERR_GPU_HANG) return DXGI_ERROR_DEVICE_REMOVED;
     if (s == MFX_ERR_UNSUPPORTED || s == MFX_WRN_PARTIAL_ACCELERATION) return ENC_NO_ENCODER;
+    if (s == MFX_WRN_INCOMPATIBLE_VIDEO_PARAM) return ENC_CHANGED;
     if (s == MFX_ERR_MEMORY_ALLOC) return E_OUTOFMEMORY;
     return (HRESULT)(0xa0e30000u | ((uint32_t)s & 0xffff));
 }
@@ -94,9 +102,10 @@ static HRESULT start(Enc* e, Vpl* v) {
 
 static HRESULT parameters(Vpl* v, const EncAsk* ask, mfxVideoParam* par) {
     if (ask->format != ENC_NV12 || ask->mode != ENC_CONSTANT || ask->preset != ENC_BALANCED ||
-        ask->b_frames || ask->keyframe_every > UINT16_MAX || !ask->bitrate ||
-        ask->bitrate % 1000 || ask->bitrate > 60000000 || ask->width > 1920 || ask->height > 1080)
+        ask->b_frames || !ask->bitrate || ask->bitrate > 60000000 || ask->width > 1920 || ask->height > 1080)
         return E_INVALIDARG;
+    if (ask->bitrate % 1000) return ENC_KILOBITS;
+    if (ask->keyframe_every > UINT16_MAX) return ENC_KEYFRAMES;
     mfxVideoParam in = {0};
     in.AsyncDepth = 1;
     in.IOPattern = MFX_IOPATTERN_IN_VIDEO_MEMORY;
@@ -163,12 +172,28 @@ static HRESULT vpl_open(Enc* e) {
         (uint64_t)m->FrameInfo.FrameRateExtN * e->ask.rate_den != (uint64_t)e->ask.rate_num * m->FrameInfo.FrameRateExtD ||
         m->GopRefDist != 1 || m->GopPicSize != e->ask.keyframe_every || m->RateControlMethod != MFX_RATECONTROL_CBR ||
         (uint64_t)m->TargetKbps * multiplier * 1000 != e->ask.bitrate || m->TargetUsage != MFX_TARGETUSAGE_BALANCED)
-        return ENC_NO_ENCODER;
+        return ENC_CHANGED;
     uint64_t bytes = (uint64_t)m->BufferSizeInKB * multiplier * 1000;
     if (!bytes || bytes > 64 * 1024 * 1024) return E_OUTOFMEMORY;
     v->bits.MaxLength = (mfxU32)bytes;
     v->bits.Data = wm_alloc(v->bits.MaxLength);
     return v->bits.Data ? S_OK : E_OUTOFMEMORY;
+}
+
+/* The encoder reads whole macroblocks, and what's outside the picture is the caller's to fill. So its
+ * last two columns and rows go on into the padding: two, as NV12 has a pixel of colour for each. */
+static void pad(Enc* e, Tex11* from, ID3D11Texture2D* into, UINT width, UINT height) {
+    UINT w = e->ask.width, h = e->ask.height;
+    UINT wide = (w + 15) & ~15u, high = (h + 15) & ~15u;
+    if (wide > width) wide = width;
+    if (high > height) high = height;
+    for (UINT y = 0; y < high; y = y ? y + 2 : h) {
+        for (UINT x = y ? 0 : w; x < wide; x = x ? x + 2 : w) {
+            D3D11_BOX box = {.left = x ? w - 2 : 0, .top = y ? h - 2 : 0, .right = w, .bottom = h, .back = 1};
+            ID3D11DeviceContext1_CopySubresourceRegion(e->dev->ctx, (ID3D11Resource*)into, 0, x, y, 0, (ID3D11Resource*)from->tex, 0,
+                                                       &box);
+        }
+    }
 }
 
 static HRESULT vpl_copy(Enc* e, uint32_t at, Tex11* from) {
@@ -194,7 +219,9 @@ static HRESULT vpl_copy(Enc* e, uint32_t at, Tex11* from) {
     ID3D11Texture2D_GetDesc(tex, &desc);
     if (desc.ArraySize != 1 || desc.Format != DXGI_FORMAT_NV12) return ENC_NO_ENCODER;
     Tex11 into = {.dev = e->dev, .tex = tex, .width = desc.Width, .height = desc.Height, .format = desc.Format, .kind = WM11_GPU};
-    return wm11_copy_corner(from, &into, e->ask.width, e->ask.height);
+    HRESULT hr = wm11_copy_corner(from, &into, e->ask.width, e->ask.height);
+    if (SUCCEEDED(hr)) pad(e, from, tex, desc.Width, desc.Height);
+    return hr;
 }
 
 static HRESULT submit(Vpl* v, mfxFrameSurface1* surface, int key) {
@@ -261,10 +288,10 @@ static void vpl_close(Enc* e) {
     e->own = NULL;
 }
 
-const EncApi enc_vpl = {.library = L"vpl.dll", .load = vpl_load, .can = vpl_can, .open = vpl_open,
+const EncApi enc_vpl = {.library = L"libvpl.dll", .load = vpl_load, .can = vpl_can, .open = vpl_open,
                         .copy = vpl_copy, .put = vpl_put, .next = vpl_next, .read = vpl_read,
                         .end = vpl_end, .close = vpl_close, .header = vpl_header};
 #else
 static HRESULT unavailable(Enc* e, uint64_t* version) { return ENC_NO_LIBRARY; }
-const EncApi enc_vpl = {.library = L"vpl.dll", .load = unavailable};
+const EncApi enc_vpl = {.library = L"libvpl.dll", .load = unavailable};
 #endif

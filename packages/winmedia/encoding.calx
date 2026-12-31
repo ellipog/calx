@@ -22,7 +22,8 @@
 /// - After `Lost`, the GPU went away or was reset. `reset` starts again on the same device if that's
 ///   still there, and after `move_to` on another.
 /// - The library is opened when it's first needed, from Windows' own folder only. Without it
-///   `capabilities` and `open` say `MissingRuntime`.
+///   `capabilities` and `open` say `MissingRuntime`. oneVPL's then looks for Intel's runtime by itself,
+///   in other folders too.
 import d3d11
 import d3d11.{Device, Texture}
 import media.copies.{Copies}
@@ -101,8 +102,8 @@ impl Maker {
     fn source(self) -> str {
         return match self {
             Nvenc => "nvEncodeAPI64.dll, which NVIDIA's driver brings, from version 570",
-            Amf => "amfrt64.dll, which AMD's driver brings, from AMF 1.4",
-            Vpl => "vpl.dll, the Intel oneVPL dispatcher, a hardware runtime and a build with the oneVPL headers",
+            Amf => "amfrt64.dll, which AMD's driver brings, from AMF 1.4.24",
+            Vpl => "libvpl.dll, the Intel oneVPL dispatcher, a hardware runtime and a build with the oneVPL headers",
             MediaFoundation => "mfplat.dll, a part of Windows that its N editions have only with the Media Feature Pack",
         }
     }
@@ -148,6 +149,8 @@ pub struct HardwareEncoder {
     known: Can? = none
     session: Session? = none
     settings: Settings? = none
+    /// A call failed, and it wasn't reset since. What the driver still has is unknown then.
+    has_failed: bool = false
     /// What's submitted and not taken, in the order it was submitted.
     inside: List<Inside> = []
     times: DecodeTimes
@@ -291,6 +294,7 @@ impl HardwareEncoder {
         let had = self.waiting()
         self.done.lost += u64(had)
         self.session = none
+        self.has_failed = false
         self.inside.clear()
         self.ready = none
         return had
@@ -301,7 +305,20 @@ impl HardwareEncoder {
         let s = self.session else {
             fail if self.settings == none { EncodeError.NotOpen } else { EncodeError.Lost("it was reset, and that failed") }
         }
+        if self.has_failed {
+            fail EncodeError.Lost("a call failed, and it wasn't reset since")
+        }
         return unsafe { s.e.addr() }
+    }
+
+    // `check` for a call on an open session, which is of no use after it failed.
+    fn did(mut self, hr: i32, doing: str) ! EncodeError {
+        if let err(e) = self.check(hr, doing, String("")) {
+            if let Failed(_, _) = e {
+                self.has_failed = true
+            }
+            fail e
+        }
     }
 
     // The error an HRESULT is, if it's one.
@@ -323,6 +340,10 @@ impl HardwareEncoder {
             0xa0e00004 => EncodeError.MissingRuntime("{name} needs {self.maker.source()}, and here it's an older one, {version}"),
             0xa0e00005 => EncodeError.Unsupported("this GPU has no H.264 encoder for {name}"),
             0xa0e00006 => EncodeError.BadFrame("the texture is another device's"),
+            0xa0e00007 => EncodeError.BadFrame("the texture is mapped, or it's shared and wasn't acquired"),
+            0xa0e00008 => EncodeError.Unsupported("{name} takes a bitrate of whole kilobits a second only"),
+            0xa0e00009 => EncodeError.Unsupported("{name} takes a keyframe_every of up to 65535 only"),
+            0xa0e0000a => EncodeError.Unsupported("the driver would use other settings than these for {name}"),
             _ => if code & 0xffff0000 == 0xa0e10000 {
                 EncodeError.Failed(i64(theirs), "{doing}: {nvenc_name(theirs)}")
             } else if code & 0xffff0000 == 0xa0e20000 {
@@ -445,7 +466,7 @@ impl Encoder for HardwareEncoder {
             let pixels = u64(s.width) * u64(s.height)
             self.copied.gpu_to_gpu.add(if s.format == Format.Nv12 { pixels * 3 / 2 } else { pixels * 4 })
         }
-        try self.check(hr, "giving it a frame", String(""))
+        try self.did(hr, "giving it a frame")
         self.inside.push(Inside { number: self.next, frame: frame })
         self.next += 1
         self.since_key = if key { 1 } else { self.since_key + 1 }
@@ -463,7 +484,7 @@ impl Encoder for HardwareEncoder {
             // Rounded up, or a wait of less than a millisecond would be none.
             let ms = u32.wrap((wait / 1000000 + if wait % 1000000 == 0 { 0 } else { 1 }).min(u64(u32.MAX - 1)))
             let hr = unsafe { wm_enc_next(e, ms, addr_of(mut size), addr_of(mut number), addr_of(mut key)) }
-            try self.check(hr, "waiting for a packet", String(""))
+            try self.did(hr, "waiting for a packet")
             if hr != 0 {
                 return none
             }
@@ -474,14 +495,17 @@ impl Encoder for HardwareEncoder {
                 data.set_len(if code == 0 { size } else { 0 })
                 code
             }
-            try self.check(read, "reading a packet", String(""))
+            try self.did(read, "reading a packet")
             var at: usize? = none
             for i in 0..self.inside.len() {
                 if self.inside[i].number == number {
                     at = some(i)
                 }
             }
-            let i = at else fail EncodeError.Failed(i64.wrap(number), "a packet is of a frame that isn't inside")
+            let i = at else {
+                self.has_failed = true
+                fail EncodeError.Failed(i64.wrap(number), "a packet is of a frame that isn't inside")
+            }
             let f = self.inside.remove(i).frame
             self.ready = some(Packet { id: f.id, track: 0, key: key != 0, pts: f.pts, dts: 0, duration: f.duration, data: data })
         }
@@ -502,7 +526,7 @@ impl Encoder for HardwareEncoder {
         if not self.flushing {
             // An encoder that has nothing inside has nothing to end.
             if not self.inside.is_empty() {
-                try self.check(unsafe { wm_enc_end(e) }, "ending the stream", String(""))
+                try self.did(unsafe { wm_enc_end(e) }, "ending the stream")
             }
             self.times.end()
             self.flushing = true
@@ -519,6 +543,8 @@ impl Encoder for HardwareEncoder {
         try self.describe(can).check(asked)
         try self.start(session, s)
         self.known = some(can)
+        self.last_pts = none
+        self.last_dts = none
         return had
     }
 

@@ -1,11 +1,7 @@
 /// The H.264 encoder that a graphics driver gives Windows' Media Foundation: NVIDIA's, AMD's,
-/// Intel's or another's. It's the way to Intel's Quick Sync here, and the one to try after `nvenc`
-/// and `amf`.
-///
-/// Intel's own library, oneVPL, isn't here. A program would need its dispatcher, which is C++ and
-/// finds the driver's part, and which Intel's releases have only as source, so a program couldn't
-/// count on it being there. The Media Foundation encoder of Intel's driver is the same hardware with
-/// fewer settings. It hasn't been tried here: the tests ran on NVIDIA's and AMD's.
+/// Intel's or another's. It's the one to try after `nvenc` and `amf`, and the way to Intel's Quick Sync
+/// that needs nothing but the driver: `vpl` needs a dispatcher too, which few computers have. It hasn't
+/// been tried on Intel's.
 ///
 /// - It takes NV12 only, in BT.709: draw to one with `Texture.convert`.
 /// - Only hardware encoders on the device's own GPU count. Microsoft's software one is never what
@@ -16,6 +12,8 @@
 ///   That takes from a third of a second to more than one, and the first `open` asks too.
 /// - It says nothing of its limits on pixels and bits a second, so `max_pixel_rate` is 0, and
 ///   `max_bitrate` is H.264's own.
+/// - Closing it, which `reset`, `open` and dropping do too, waits for the frames inside to come out:
+///   50 milliseconds at the least, and up to two seconds for a driver that doesn't answer.
 /// - `version` is the graphics driver's.
 import d3d11.{Device}
 import encoding.{HardwareEncoder, Maker}

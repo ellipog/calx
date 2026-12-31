@@ -5,6 +5,8 @@ module tests.no_kit
 
 import std.fs.{exists, read, read_text, walk}
 import std.path.{parent_dir}
+import std.toml
+import std.toml.{Toml}
 
 /// Names that are in the headers and libraries of the kits there are: NVIDIA's, AMD's, Intel's,
 /// Khronos's and Microsoft's own beyond the Windows SDK.
@@ -21,6 +23,29 @@ fn is_kit(name: String) -> bool {
         }
     }
     return false
+}
+
+/// Their libraries by the names a linker takes, which are shorter.
+fn is_kit_library(name: String) -> bool {
+    let n = name.to_lower_root()
+    return is_kit(name) or ["amf", "vpl", "mfx"].any(|k| n.contains(k))
+}
+
+/// The libraries that a `calx.toml` links, for all systems and for one: `libraries` of `[c]` and of the
+/// tables in it.
+fn linked(t: Toml) -> List<String> {
+    var out = List<String>()
+    for key in t.keys() {
+        let value = t.get(key)!
+        if key == "libraries" {
+            for i in 0..value.len() {
+                out.push(value.at(i)!.as_str()!)
+            }
+        } else if value.kind() == "a table" {
+            out.extend(linked(value))
+        }
+    }
+    return out
 }
 
 /// The text of a file, with `?` for what isn't ASCII.
@@ -58,9 +83,15 @@ fn main() {
                         wrong.push("{e.path}: {l}")
                     }
                 }
-                let links = l.starts_with("link") or l.starts_with("libs") or l.contains("#pragma comment(lib")
-                if links and is_kit(l) {
+                if l.contains("#pragma comment(lib") and is_kit_library(l) {
                     wrong.push("{e.path}: {l}")
+                }
+            }
+            if e.path.ends_with("calx.toml") {
+                for name in linked(toml.parse(text)!) {
+                    if is_kit_library(name) {
+                        wrong.push("{e.path} links {name}")
+                    }
                 }
             }
         }
@@ -73,11 +104,13 @@ fn main() {
     }
     println("{files > 100} {kits > 0} {wrong}")    // out: true true []
     for p in ["packages/media/calx.toml", "examples/replay/calx.toml"] {
-        println("{read_text(p)!!.contains("[c]")}")
+        println("{toml.parse(read_text(p)!!)!.get("c") != none}")
     }
     // out: false
     // out: false
 
     // The check finds what it looks for.
     println("{is_kit("#include <nvEncodeAPI.h>")} {is_kit("#include <vulkan/vulkan.h>")} {is_kit("#include <d3d11.h>")}")    // out: true true false
+    let names = linked(toml.parse("[c]\nlibraries = [\"m\"]\n[c.windows]\nlibraries = [\n  \"d3d11\",\n  \"vpl\",\n]\n")!)
+    println("{names} {names.filter(|n| is_kit_library(n))}")    // out: [m, d3d11, vpl] [vpl]
 }

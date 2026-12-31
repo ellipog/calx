@@ -58,6 +58,7 @@ import winmedia.mf
 import winmedia.nvenc
 import winmedia.screen
 import winmedia.ui
+import winmedia.vpl
 import winmedia.wasapi
 import winmedia.winmedia.{WinError}
 
@@ -67,7 +68,7 @@ fn encoders(link_only: bool) -> i32 ! WinError {
     let twelve = try d3d12.Device.software()
     _ = twelve
     var can: i32 = 0
-    for e in [mf.encoder(eleven), nvenc.encoder(eleven), amf.encoder(eleven)] {
+    for e in [mf.encoder(eleven), nvenc.encoder(eleven), amf.encoder(eleven), vpl.encoder(eleven)] {
         match e.capabilities() {
             ok(_) => can += 1,
             err(_) => continue,

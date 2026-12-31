@@ -5,7 +5,7 @@ module tests.amf
 import media.encoder.{Format}
 import trial
 import trial.{gpu, settings}
-import winmedia.encoding.{Maker}
+import winmedia.encoding.{HardwareEncoder, Maker}
 
 const VENDOR: u32 = 0x1002
 
@@ -22,7 +22,9 @@ fn bgra_decodes_to_what_was_drawn() {
 
 @test
 fn b_frames_come_in_the_order_to_decode_them() {
-    for count in [1u32, 2] {
+    let most = HardwareEncoder.new(Maker.Amf, gpu(VENDOR)!).capabilities()!.codecs[0].max_b_frames
+    println("up to {most} B-frames")
+    for count in 1..most + 1 {
         var s = settings(Format.Nv12)
         s.b_frames = count
         trial.encodes(Maker.Amf, gpu(VENDOR)!, s)

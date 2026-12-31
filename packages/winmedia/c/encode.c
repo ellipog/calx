@@ -73,8 +73,12 @@ int32_t wm_enc_new(uint32_t maker, Dev11* dev, const uint8_t* name, size_t n, En
     uint64_t version = 0;
     HRESULT hr = load(e, name, n, &version);
     if (can) can->version = version;
-    if (SUCCEEDED(hr)) hr = wm11_device_status(dev);
-    if (SUCCEEDED(hr) && can) hr = e->api->can(e, can);
+    if (SUCCEEDED(hr)) {
+        hr = wm11_device_status(dev);
+        if (SUCCEEDED(hr) && can) hr = e->api->can(e, can);
+        /* The library has other names for a device that went meanwhile. */
+        if (FAILED(hr) && FAILED(wm11_device_status(dev))) hr = DXGI_ERROR_DEVICE_REMOVED;
+    }
     if (FAILED(hr)) {
         wm_enc_drop(e);
         return hr;
@@ -102,7 +106,10 @@ int32_t wm_enc_open(Enc* e, const EncAsk* ask) {
         e->open = 1;
         hr = e->api->open(e);
     }
-    if (FAILED(hr)) close(e);
+    if (FAILED(hr)) {
+        if (FAILED(wm11_device_status(e->dev))) hr = DXGI_ERROR_DEVICE_REMOVED;
+        close(e);
+    }
     return hr;
 }
 
@@ -146,6 +153,7 @@ int32_t wm_enc_submit(Enc* e, Tex11* from, uint64_t number, uint32_t key) {
     uint32_t at = 0;
     while (e->used[at]) at++;
     HRESULT hr = e->api->copy ? e->api->copy(e, at, from) : wm11_copy(from, e->in[at]);
+    if (hr == DXGI_ERROR_INVALID_CALL && SUCCEEDED(wm11_device_status(e->dev))) return ENC_UNUSABLE;
     if (FAILED(hr)) return gone(e, hr);
     e->copied++;
     e->used[at] = 1;
