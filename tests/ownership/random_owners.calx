@@ -1,0 +1,953 @@
+// Programs written at random that move, lend and drop values do what the ownership rules say, in debug
+// and in release: each value is dropped once, where its owner ends, and never read after. The values
+// go through variables, fields, optionals, lists, boxes, `Shared`, generic functions, closures, loops,
+// `parallel for` and early exits. `judge` follows the same programs by the rules alone and knows which
+// use a value that's gone, or that may be: the compiler has to refuse each variable used so, where it's
+// used, and nothing else. Arenas and C functions aren't among what they use. std.check makes a program that fails smaller. CALX_TEST_INPUTS makes it more
+// programs, and CALX_TEST_SEED others.
+// mode: once
+import std.check.{Source, check}
+import std.env.{variable}
+import std.fs.{remove_dir_all, temp_dir, write_text}
+import std.process.{Command}
+
+// Where a value comes from.
+enum Origin {
+    New
+    Move
+    // Through a generic function.
+    Pass
+    // The place if a bit of `n` is set, or a new one.
+    Choose
+}
+
+struct Src {
+    from: Origin
+    place: usize
+    id: i32
+}
+
+enum Do {
+    // Each of these takes the value.
+    Eat
+    Hold
+    Share
+    Put
+    Keep
+    Push
+    Wrap
+    Pair
+    Split
+    Open
+    // These look at it.
+    See
+    Ask
+    Both
+    Look
+    Bump
+    // These take one out of what holds it.
+    Take
+    Pop
+    When
+    Loop
+    Break
+    Next
+    Leave
+}
+
+struct Stmt {
+    what: Do
+    // Its line's number in the program, for an error to be found by.
+    line: i32
+    place: usize
+    // Its value, its bit of `n` or how many passes. An exit below 0 always happens.
+    id: i32
+    from: List<Src>
+    body: List<Stmt>
+    other: List<Stmt>
+}
+
+struct Program {
+    fns: List<List<Stmt>>
+}
+
+// The places: three variables, the fields of a pair, an optional, the pair as a whole, whose fields
+// can't be set once it's gone, and then what `let` makes.
+const NAMES: [str; 7] = ["m0", "m1", "m2", "p.a", "p.b", "o", "p"]
+const FIELD: usize = 3
+const OPTIONAL: usize = 5
+const WHOLE: usize = 6
+const LETS: usize = 7
+
+fn name(place: usize) -> String {
+    return if place < LETS { String(NAMES[place]) } else { "t{place - LETS}" }
+}
+
+// Making one.
+
+struct Maker {
+    s: Source
+    line: i32
+    lets: usize
+    // The places of `let`s that can be seen here.
+    seen: List<usize>
+    loops: usize
+}
+
+impl Maker {
+    fn any_place(mut self) -> usize {
+        let k = self.s.pick(5 + self.seen.len())
+        return if k < 5 { k } else { self.seen[k - 5] }
+    }
+
+    fn src(mut self) -> Src {
+        let from = [Origin.New, Origin.Move, Origin.Move, Origin.Pass, Origin.Choose][self.s.pick(5)]
+        return Src { from: from, place: self.any_place(), id: i32.wrap(self.s.int(1, 9)) }
+    }
+
+    fn block(mut self, depth: usize) -> List<Stmt> {
+        let had = self.seen.len()
+        var out = List<Stmt>()
+        for _ in 0..self.s.pick(4 + 2 * depth) {
+            out.push(self.stmt(depth))
+        }
+        self.seen.truncate(had)
+        return out
+    }
+
+    fn stmt(mut self, depth: usize) -> Stmt {
+        let all = [
+            Do.Eat, Do.See, Do.Put, Do.Keep, Do.When, Do.Loop, Do.When, Do.Loop, Do.Push, Do.Pop, Do.Wrap, Do.Open, Do.Look, Do.Take,
+            Do.Pair, Do.Both, Do.Split, Do.Ask, Do.Bump, Do.Hold, Do.Share, Do.Break, Do.Next, Do.Leave,
+        ]
+        var what = all[self.s.pick(24)]
+        if self.loops > 0 {
+            // Ways out of a loop are where the rules are easiest to get wrong.
+            let way = self.s.pick(8)
+            what = if way == 7 { [Do.Next, Do.Break, Do.Leave][self.s.pick(3)] } else if way > 4 { Do.When } else { what }
+        }
+        if (depth == 0 and (what == Do.When or what == Do.Loop)) or (self.loops == 0 and (what == Do.Break or what == Do.Next)) {
+            what = Do.See
+        }
+        self.line += 1
+        var out = Stmt { what: what, line: self.line, place: self.any_place(), id: i32.wrap(self.s.int(0, 3)), from: [], body: [], other: [] }
+        for _ in 0..sources(what) {
+            out.from.push(self.src())
+        }
+        if what == Do.Put and out.place >= LETS {
+            // A `let` doesn't change.
+            out.place = 0
+        }
+        if what == Do.Keep {
+            out.place = LETS + self.lets
+            self.lets += 1
+            self.seen.push(out.place)
+        }
+        if what == Do.When {
+            out.body = self.block(depth - 1)
+            if self.s.bool() {
+                // A value given away on the path that leaves, and still there on the other.
+                self.line += 1
+                let last = Src { from: Origin.Move, place: self.any_place(), id: 1 }
+                out.body.push(Stmt { what: Do.Eat, line: self.line, place: 0, id: 0, from: [last], body: [], other: [] })
+                let exit = if self.loops == 0 { Do.Leave } else { [Do.Next, Do.Next, Do.Break, Do.Leave][self.s.pick(4)] }
+                self.line += 1
+                out.body.push(Stmt { what: exit, line: self.line, place: 0, id: -1, from: [], body: [], other: [] })
+            }
+            out.other = self.block(depth - 1)
+        }
+        if what == Do.Loop {
+            self.loops += 1
+            out.body = self.block(depth - 1)
+            self.loops -= 1
+        }
+        return out
+    }
+}
+
+fn sources(what: Do) -> usize {
+    return match what {
+        Eat | Hold | Share | Put | Keep | Push | Wrap => 1,
+        Pair => 2,
+        _ => 0,
+    }
+}
+
+fn program(s: mut Source) -> Program {
+    var m = Maker { s: s.copy(), line: 0, lets: 0, seen: [], loops: 0 }
+    var fns = List<List<Stmt>>()
+    for _ in 0..1 + m.s.pick(24) {
+        let body = m.block(3)
+        // Half are made right: what they use and don't have, they make.
+        fns.push(if m.s.bool() { body } else { mended(body) })
+    }
+    s = m.s
+    return Program { fns: fns }
+}
+
+fn mended(body: own List<Stmt>) -> List<Stmt> {
+    var now = body
+    loop {
+        let bad = judge(now)
+        if bad.is_empty() {
+            return now
+        }
+        mend(mut now, bad)
+    }
+}
+
+fn mend(body: mut List<Stmt>, bad: List<Bad>) {
+    for s in mut body {
+        if bad.any(|b| b.line == s.line) {
+            for f in mut s.from {
+                f.from = Origin.New
+            }
+            if s.what == Do.Put {
+                // A field can't be set when the pair it's in is gone.
+                s.place = 0
+            }
+            if s.from.is_empty() {
+                // Nothing to look at, so it makes one instead.
+                s.what = Do.Eat
+                s.from.push(Src { from: Origin.New, place: 0, id: s.id + 1 })
+            }
+        }
+        mend(mut s.body, bad)
+        mend(mut s.other, bad)
+    }
+}
+
+// The rules.
+
+enum Has {
+    Yes
+    No
+    Maybe
+}
+
+struct Way {
+    // Whether anything gets here.
+    open: bool
+    has: List<Has>
+}
+
+impl Way {
+    fn join(mut self, other: Way) {
+        if not other.open {
+            return
+        }
+        if not self.open {
+            self = other.copy()
+            return
+        }
+        for i in 0..self.has.len() {
+            if self.has[i] != other.has[i] {
+                self.has[i] = Has.Maybe
+            }
+        }
+    }
+}
+
+// A line that uses what isn't there, or may not be, and the variable it's in.
+struct Bad {
+    line: i32
+    root: usize
+}
+
+struct Judge {
+    bad: List<Bad>
+    // For the loops it's in, what gets to the end by `break`, and to the next pass.
+    breaks: List<Way>
+    nexts: List<Way>
+}
+
+impl Judge {
+    fn need(mut self, w: Way, place: usize, line: i32) {
+        let root = if place == FIELD or place == FIELD + 1 { WHOLE } else { place }
+        if w.open and w.has[place] != Has.Yes and not self.bad.any(|b| b.line == line and b.root == root) {
+            self.bad.push(Bad { line: line, root: root })
+        }
+    }
+
+    fn take(mut self, w: mut Way, f: Src, line: i32) {
+        if f.from == Origin.New {
+            return
+        }
+        self.need(w, f.place, line)
+        w.has[f.place] = if f.from == Origin.Choose { Has.Maybe } else { Has.No }
+    }
+
+    fn block(mut self, body: List<Stmt>, w: mut Way) {
+        for s in body {
+            for f in s.from {
+                self.take(mut w, f, s.line)
+            }
+            match s.what {
+                Eat | Hold | Share | Push | Pop => {},
+                Put | Keep => {
+                    if s.place == FIELD or s.place == FIELD + 1 {
+                        self.need(w, WHOLE, s.line)
+                    }
+                    w.has[s.place] = Has.Yes
+                },
+                Wrap => w.has[OPTIONAL] = Has.Yes,
+                Pair => {
+                    w.has[FIELD] = Has.Yes
+                    w.has[FIELD + 1] = Has.Yes
+                    w.has[WHOLE] = Has.Yes
+                },
+                Split | Both => {
+                    self.need(w, FIELD, s.line)
+                    self.need(w, FIELD + 1, s.line)
+                    if s.what == Do.Split {
+                        w.has[FIELD] = Has.No
+                        w.has[FIELD + 1] = Has.No
+                        w.has[WHOLE] = Has.No
+                    }
+                },
+                Open => {
+                    self.need(w, OPTIONAL, s.line)
+                    w.has[OPTIONAL] = Has.No
+                },
+                Look | Take => self.need(w, OPTIONAL, s.line),
+                See | Bump => self.need(w, s.place, s.line),
+                Ask => {
+                    self.need(w, s.place, s.line)
+                    // A closure reads the variable it names, not one field of it.
+                    if s.place == FIELD or s.place == FIELD + 1 {
+                        self.need(w, FIELD, s.line)
+                        self.need(w, FIELD + 1, s.line)
+                    }
+                },
+                When => {
+                    var other = w.copy()
+                    self.block(s.body, mut w)
+                    self.block(s.other, mut other)
+                    w.join(other)
+                },
+                Loop => self.around(s.body, mut w),
+                Break | Next | Leave => {
+                    if s.what == Do.Break {
+                        self.breaks[self.breaks.len() - 1].join(w)
+                    }
+                    if s.what == Do.Next {
+                        self.nexts[self.nexts.len() - 1].join(w)
+                    }
+                    if s.id < 0 {
+                        w.open = false
+                    }
+                },
+            }
+        }
+    }
+
+    // A pass can start with whatever the one before it left, and there may be none.
+    fn around(mut self, body: List<Stmt>, w: mut Way) {
+        loop {
+            var start = w.copy()
+            self.breaks.push(Way { open: false, has: [] })
+            self.nexts.push(Way { open: false, has: [] })
+            self.block(body, mut start)
+            start.join(self.nexts.pop()!)
+            let out = self.breaks.pop()!
+            var again = w.copy()
+            again.join(start)
+            if again.has == w.has {
+                w.join(out)
+                return
+            }
+            w = again
+        }
+    }
+}
+
+fn judge(body: List<Stmt>) -> List<Bad> {
+    var most = LETS
+    count(body, mut most)
+    var has = List<Has>()
+    for _ in 0..most {
+        has.push(Has.Yes)
+    }
+    var j = Judge { bad: [], breaks: [], nexts: [] }
+    var w = Way { open: true, has: has }
+    j.block(body, mut w)
+    return j.bad
+}
+
+fn count(body: List<Stmt>, most: mut usize) {
+    for s in body {
+        most = most.max(s.place + 1)
+        for f in s.from {
+            most = most.max(f.place + 1)
+        }
+        count(s.body, mut most)
+        count(s.other, mut most)
+    }
+}
+
+// Writing it. What a program may not use is `pub`, since what nothing uses is a mistake.
+
+const HEAD: str = #"
+    @handle
+    pub struct Mark {
+        id: i32
+        text: String
+    }
+
+    impl Mark {
+        fn drop(mut self) {
+            println("drop {self.id} {self.text}")
+        }
+    }
+
+    pub struct Pair {
+        a: Mark
+        b: Mark
+    }
+
+    pub fn mark(id: i32) -> Mark {
+        println("new {id}")
+        return Mark { id: id, text: "m{id}" }
+    }
+
+    pub fn eat(m: own Mark) {
+        println("eat {m.id} {m.text}")
+    }
+
+    pub fn hold(b: own Box<Mark>) {
+        println("hold {b.value.id} {b.value.text}")
+    }
+
+    pub fn share(m: own Mark) {
+        let s = Shared(m)
+        let t = s.copy()
+        println("share {s.value.id} {t.value.text}")
+    }
+
+    pub fn see(m: Mark) {
+        println("see {m.id} {m.text}")
+    }
+
+    pub fn both(p: Pair) {
+        println("both {p.a.id} {p.b.text}")
+    }
+
+    pub fn split(p: own Pair) {
+        let Pair { a, b } = p
+        eat(b)
+        eat(a)
+    }
+
+    pub fn pass<T>(x: own T) -> T {
+        println("pass")
+        return x
+    }
+
+    pub fn ask<F: Fn() -> i32>(f: F) -> i32 {
+        return f()
+    }
+
+    pub fn bit(n: i32, k: i32) -> bool {
+        return (n >> k) & 1 == 1
+    }
+
+    "#
+
+impl Src {
+    fn text(self, n: String) -> String {
+        let place = name(self.place)
+        return match self.from {
+            New => "mark({self.id})",
+            Move => place,
+            Pass => "pass({place})",
+            Choose => "if bit({n}, {self.id % 4}) \{ {place} \} else \{ mark({self.id}) \}",
+        }
+    }
+}
+
+// `n` is what a condition asks: a loop's passes don't all go the same way.
+fn write_block(body: List<Stmt>, indent: String, n: String, loops: usize, out: mut String) {
+    let more = "{indent}    "
+    for s in body {
+        let a = if s.from.is_empty() { String() } else { s.from[0].text(n) }
+        let place = name(s.place)
+        let when = "if bit({n}, {s.id})"
+        // A `let` that nothing reads is a mistake, so each is read once.
+        let text = match s.what {
+            Eat => "eat({a})",
+            Hold => "hold(Box({a}))",
+            Share => "share({a})",
+            Put => "{place} = {if s.from[0].from == Origin.Move and s.from[0].place == s.place { "pass({a})" } else { a.copy() }}",
+            Keep => "let {place} = {a}",
+            Push => "l.push({a})",
+            Wrap => "o = some({a})",
+            Pair => "p = Pair \{ a: {a}, b: {s.from[1].text(n)} \}",
+            Split => String("split(p)"),
+            Open => String("if let x = o \{ eat(x) \}"),
+            See => "see({place})",
+            Ask => "println(\"ask \{ask(|| {place}.id)\}\")",
+            Both => String("both(p)"),
+            Look => String("if let x = o \{ see(x) \}"),
+            Bump => "parallel for x in mut l \{ x.id += {place}.id \}",
+            Take => String("if let x = o.take() \{ eat(x) \}"),
+            Pop => String("if let x = l.pop() \{ eat(x) \}"),
+            When => "{when} \{",
+            Loop => "for i{loops} in 0..{s.id} \{",
+            Break => if s.id < 0 { String("break") } else { "{when} \{ break \}" },
+            Next => if s.id < 0 { String("continue") } else { "{when} \{ continue \}" },
+            Leave => if s.id < 0 { String("return") } else { "{when} \{ return \}" },
+        }
+        out.push_str("{indent}{text}    // line {s.line}.\n")
+        if s.what == Do.Keep {
+            out.push_str("{indent}println(\"kept \{{place}.id\}\")\n")
+        }
+        if s.what == Do.When {
+            write_block(s.body, more, n, loops, mut out)
+            out.push_str("{indent}\} else \{\n{more}println(\"else\")\n")
+            write_block(s.other, more, n, loops, mut out)
+            out.push_str("{indent}\}\n{indent}println(\"after\")\n")
+        }
+        if s.what == Do.Loop {
+            out.push_str("{more}println(\"turn \{i{loops}\}\")\n")
+            write_block(s.body, more, "n + i{loops}", loops + 1, mut out)
+            out.push_str("{indent}\}\n{indent}println(\"after\")\n")
+        }
+    }
+}
+
+// Every place is set again at the end, whatever has become of it, and read, so none is a mistake.
+fn function(body: List<Stmt>, k: usize) -> String {
+    var t = "fn f{k}(n: i32) \{\n    println(\"f{k} \{n\}\")\n    var m0 = mark(90)\n    var m1 = mark(91)\n    var m2 = mark(92)\n"
+    t.push_str("    var p = Pair \{ a: mark(93), b: mark(94) \}\n    var o = some(mark(95))\n    var l: List<Mark> = [mark(96)]\n")
+    write_block(body, String("    "), String("n"), 0, mut t)
+    t.push_str("    m0 = mark(80)\n    m1 = mark(81)\n    m2 = mark(82)\n    p = Pair \{ a: mark(83), b: mark(84) \}\n    o = some(mark(85))\n")
+    t.push_str("    l.push(mark(86))\n    see(m0)\n    see(m1)\n    see(m2)\n    both(p)\n    if let x = o \{ see(x) \}\n    for x in l \{ see(x) \}\n\}\n\n")
+    return t
+}
+
+const ASKED: [i32; 4] = [0, 15, 5, 10]
+
+fn written(p: Program, only: List<usize>) -> String {
+    var t = String(HEAD)
+    for k in only {
+        t.push_str(function(p.fns[k], k))
+    }
+    t.push_str("fn main() \{\n")
+    for k in only {
+        t.push_str("    for n in [0, 15, 5, 10] \{ f{k}(n) \}\n")
+    }
+    t.push_str("\}\n")
+    return t
+}
+
+impl Display for Program {
+    fn show(self) {
+        for k in 0..self.fns.len() {
+            print("{function(self.fns[k], k)}")
+        }
+    }
+}
+
+// Running it here.
+
+struct Mark {
+    id: i32
+    text: i32
+}
+
+enum Goes {
+    On
+    Break
+    Next
+    Leave
+}
+
+struct Run {
+    n: i32
+    said: List<String>
+    has: List<Mark?>
+    list: List<Mark>
+}
+
+fn bit(n: i32, k: i32) -> bool {
+    return (n >> k) & 1 == 1
+}
+
+impl Run {
+    fn say(mut self, what: str, m: Mark) {
+        self.said.push("{what} {m.id} m{m.text}")
+    }
+
+    fn make(mut self, id: i32) -> Mark {
+        self.said.push("new {id}")
+        return Mark { id: id, text: id }
+    }
+
+    // What's in a place, which is then empty. It's there: `judge` said so.
+    fn out_of(mut self, place: usize) -> Mark {
+        return self.has[place].take() ?? panic("nothing in {name(place)}")
+    }
+
+    fn at(self, place: usize) -> Mark {
+        return self.has[place] ?? panic("nothing in {name(place)}")
+    }
+
+    fn put(mut self, place: usize, m: Mark) {
+        self.end(place)
+        self.has[place] = some(m)
+    }
+
+    fn end(mut self, place: usize) {
+        if let was = self.has[place].take() {
+            self.say("drop", was)
+        }
+    }
+
+    fn eat(mut self, m: Mark) {
+        self.say("eat", m)
+        self.say("drop", m)
+    }
+
+    fn get(mut self, f: Src, n: i32) -> Mark {
+        return match f.from {
+            New => self.make(f.id),
+            Move => self.out_of(f.place),
+            Pass => {
+                self.said.push(String("pass"))
+                self.out_of(f.place)
+            },
+            Choose => if bit(n, f.id % 4) { self.out_of(f.place) } else { self.make(f.id) },
+        }
+    }
+
+    fn block(mut self, body: List<Stmt>, n: i32) -> Goes {
+        let goes = self.steps(body, n)
+        for s in body {
+            if s.what == Do.Keep {
+                self.end(s.place)
+            }
+        }
+        return goes
+    }
+
+    fn steps(mut self, body: List<Stmt>, n: i32) -> Goes {
+        for s in body {
+            let goes = self.stmt(s, n)
+            if goes != Goes.On {
+                return goes
+            }
+        }
+        return Goes.On
+    }
+
+    fn stmt(mut self, s: Stmt, n: i32) -> Goes {
+        var got = List<Mark>()
+        for f in s.from {
+            got.push(self.get(f, n))
+        }
+        match s.what {
+            Eat => self.eat(got[0]),
+            Hold | Share => {
+                self.say(if s.what == Do.Hold { "hold" } else { "share" }, got[0])
+                self.say("drop", got[0])
+            },
+            Put => {
+                // It went through `pass` so as not to be given to itself.
+                if s.from[0].from == Origin.Move and s.from[0].place == s.place {
+                    self.said.push(String("pass"))
+                }
+                self.put(s.place, got[0])
+            },
+            Keep => {
+                self.put(s.place, got[0])
+                self.said.push("kept {got[0].id}")
+            },
+            Push => self.list.push(got[0]),
+            Wrap => self.put(OPTIONAL, got[0]),
+            Pair => {
+                self.put(FIELD, got[0])
+                self.put(FIELD + 1, got[1])
+            },
+            Split => {
+                let a = self.out_of(FIELD)
+                let b = self.out_of(FIELD + 1)
+                self.eat(b)
+                self.eat(a)
+            },
+            See => {
+                let m = self.at(s.place)
+                self.say("see", m)
+            },
+            Ask => self.said.push("ask {self.at(s.place).id}"),
+            Both => self.said.push("both {self.at(FIELD).id} m{self.at(FIELD + 1).text}"),
+            Look => {
+                if let m = self.has[OPTIONAL] {
+                    self.say("see", m)
+                }
+            },
+            Open | Take => {
+                if let m = self.has[OPTIONAL].take() {
+                    self.eat(m)
+                }
+            },
+            Bump => {
+                let by = self.at(s.place).id
+                for m in mut self.list {
+                    m.id += by
+                }
+            },
+            Pop => {
+                if let m = self.list.pop() {
+                    self.eat(m)
+                }
+            },
+            When => {
+                let goes = if bit(n, s.id) {
+                    self.block(s.body, n)
+                } else {
+                    self.said.push(String("else"))
+                    self.block(s.other, n)
+                }
+                if goes != Goes.On {
+                    return goes
+                }
+                self.said.push(String("after"))
+            },
+            Loop => {
+                for i in 0..s.id {
+                    self.said.push("turn {i}")
+                    let again = self.n + i
+                    let goes = self.block(s.body, again)
+                    if goes == Goes.Leave {
+                        return goes
+                    }
+                    if goes == Goes.Break {
+                        break
+                    }
+                }
+                self.said.push(String("after"))
+            },
+            Break => if s.id < 0 or bit(n, s.id) { return Goes.Break },
+            Next => if s.id < 0 or bit(n, s.id) { return Goes.Next },
+            Leave => if s.id < 0 or bit(n, s.id) { return Goes.Leave },
+        }
+        return Goes.On
+    }
+}
+
+fn run(body: List<Stmt>, k: usize, n: i32) -> List<String> {
+    var most = LETS
+    count(body, mut most)
+    var r = Run { n: n, said: ["f{k} {n}"], has: [], list: [] }
+    for i in 0..most {
+        let m = if i <= OPTIONAL { some(r.make(90 + i32.wrap(i))) } else { none }
+        r.has.push(m)
+    }
+    let first = r.make(96)
+    r.list.push(first)
+    // What the function's own `let`s hold ends with it.
+    if r.steps(body, n) != Goes.Leave {
+        var made = List<Mark>()
+        for i in 0..OPTIONAL + 1 {
+            made.push(r.make(80 + i32.wrap(i)))
+            // The pair's two are made before it's set.
+            if i != FIELD {
+                for j in 0..made.len() {
+                    r.put(i + 1 + j - made.len(), made[j])
+                }
+                made.clear()
+            }
+        }
+        let last = r.make(86)
+        r.list.push(last)
+        for i in 0usize..3 {
+            let m = r.at(i)
+            r.say("see", m)
+        }
+        r.said.push("both {r.at(FIELD).id} m{r.at(FIELD + 1).text}")
+        let held = r.at(OPTIONAL)
+        r.say("see", held)
+        for m in r.list.copy() {
+            r.say("see", m)
+        }
+    }
+    for i in 0..most {
+        r.end(i)
+    }
+    for m in r.list.copy() {
+        r.say("drop", m)
+    }
+    return r.said
+}
+
+// What's dropped at the same place is dropped in an order the language doesn't say.
+fn sorted_drops(lines: List<String>) -> String {
+    var out = List<String>()
+    var drops = List<String>()
+    for line in lines {
+        if line.starts_with("drop ") {
+            drops.push(line.copy())
+            continue
+        }
+        drops.sort()
+        out.extend(drops)
+        drops = []
+        out.push(line.copy())
+    }
+    drops.sort()
+    out.extend(drops)
+    return out.join("\n")
+}
+
+fn first_other(got: String, expected: String) -> String {
+    let a = got.split("\n")
+    let b = expected.split("\n")
+    var at = 0usize
+    while at < a.len() and at < b.len() and a[at] == b[at] {
+        at += 1
+    }
+    var call = String()
+    for i in 0..at.min(b.len()) {
+        if b[i].starts_with("f") {
+            call = b[i].copy()
+        }
+    }
+    let was = if at < a.len() { a[at].copy() } else { String("nothing") }
+    let should = if at < b.len() { b[at].copy() } else { String("nothing") }
+    return "in {call}, after {at} lines: expected `{should}`, got `{was}`"
+}
+
+// How a reference can be wrong on purpose.
+enum Slip {
+    None
+    // It takes every function for one that uses nothing that's gone.
+    Blind
+    // It sees a mistake at a line that has none.
+    Strict
+    // It has the last value of each function dropped once less.
+    Leaks
+}
+
+// What the compiler does other than the reference says, or nothing.
+fn faults(p: Program, slip: Slip) -> String {
+    let exe = variable("CALX") ?? String("calx")
+    let dir = temp_dir()!
+    let path = "{dir}/p.calx"
+    var right = List<usize>()
+    var wrong = List<List<Bad>>()
+    var all = List<usize>()
+    for k in 0..p.fns.len() {
+        var bad = if slip == Slip.Blind { List<Bad>() } else { judge(p.fns[k]) }
+        if slip == Slip.Strict and k == 0 {
+            bad = [Bad { line: 100000, root: 0 }]
+        }
+        all.push(k)
+        if bad.is_empty() {
+            right.push(k)
+        }
+        wrong.push(bad)
+    }
+    var why = String()
+
+    // The ones that use what's gone, with the others beside them, which get no error.
+    if right.len() < all.len() {
+        write_text(path, written(p, all))!
+        let out = Command.new(exe.copy()).args(["check", path.copy()]).output()!
+        let said = "{out.text()}{out.error_text()}"
+        if out.status.code != some(1) {
+            why.push_str("the check of programs that use what's gone {out.status}\n")
+        }
+        var blamed = List<i32>()
+        var error = String()
+        for line in said.lines() {
+            if line.contains(": error: ") {
+                error = line.copy()
+                if not line.contains("moved") {
+                    why.push_str("another error: {line}\n")
+                }
+            }
+            if line.contains(": note: ") {
+                error = String()
+            }
+            if let at = line.find("// line ") {
+                if not error.is_empty() {
+                    blamed.push(i32.parse(line[at + 8..line.len() - 1])!)
+                    error = String()
+                }
+            }
+        }
+        for bad in wrong {
+            // A variable's first misuse gets an error, and those after it may not.
+            for b in bad {
+                if not bad.any(|c| c.root == b.root and blamed.contains(c.line)) {
+                    why.push_str("no error for {name(b.root)} at line {b.line}, which uses what's gone\n")
+                }
+            }
+        }
+        for line in blamed {
+            if not wrong.any(|bad| bad.any(|b| b.line == line)) {
+                why.push_str("an error at line {line}, which does nothing wrong\n")
+            }
+        }
+        if not why.is_empty() {
+            why.push_str(said)
+        }
+    }
+
+    if why.is_empty() and not right.is_empty() {
+        write_text(path, written(p, right))!
+        var expected = List<String>()
+        for k in right {
+            if slip == Slip.Blind and not judge(p.fns[k]).is_empty() {
+                continue    // The reference can't run one that uses what's gone.
+            }
+            for n in ASKED {
+                var lines = run(p.fns[k], k, n)
+                if slip == Slip.Leaks {
+                    _ = lines.pop()
+                }
+                expected.extend(lines)
+            }
+        }
+        for mode in ["--debug", "--release"] {
+            var cmd = Command.new(exe.copy()).arg("run")
+            if mode == "--release" {
+                cmd = cmd.arg(mode)
+            }
+            let out = cmd.arg(path).output()!
+            // With the debug build's word on memory never freed, if it has one.
+            let got = sorted_drops("{out.text()}{out.error_text()}".lines().map(|l| l.copy()))
+            let should = sorted_drops(expected)
+            if got != should or not out.status.success() {
+                why.push_str("{mode} {out.status}: {first_other(got, should)}\n")
+            }
+        }
+    }
+    remove_dir_all(dir)!
+    return why
+}
+
+fn holds(p: Program) {
+    let why = faults(p, Slip.None)
+    if not why.is_empty() {
+        panic(why)
+    }
+}
+
+// Whether a reference with that slip is found out by one of the first programs.
+fn noticed(slip: Slip) -> bool {
+    var s = Source.new(1)
+    for _ in 0..20 {
+        if not faults(program(mut s), slip).is_empty() {
+            return true
+        }
+    }
+    return false
+}
+
+fn main() {
+    check(program, holds, inputs: 8)
+    println("held")    // out: held
+    // If the reference were wrong, or the compiler were, it would be noticed.
+    println("{noticed(Slip.Blind)} {noticed(Slip.Strict)} {noticed(Slip.Leaks)}")    // out: true true true
+}
