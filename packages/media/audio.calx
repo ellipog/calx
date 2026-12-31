@@ -1,0 +1,309 @@
+/// Sound as numbers: how samples are stored, changing one way into another, gains, and mixing.
+///
+/// Full scale is the same power of two in every format, so changing one into another says nothing
+/// new about the sound: 1.0 as an `f32` is 2^15 as an `i16`, 2^23 as 24 bits and 2^31 as an `i32`.
+/// The integers stop one step short of it at the top.
+///
+/// - **Integers to floats** are exact from 16 and 24 bits. 32 bits have more than an `f32` keeps, so
+///   they give the nearest one, halves to even.
+/// - **Anything to fewer bits** gives the nearest value, halves to even, and the format's loudest one
+///   for what's louder. NaN is silence. No noise is added (dither).
+/// - So 16 and 24 bits that become floats and go back are what they were, bit for bit.
+///
+/// Nothing here allocates, but for `Mixer.new`.
+import std.math.{pow}
+
+/// How a sample is stored, from the lowest byte up.
+pub enum SampleFormat {
+    I16
+    /// 24 bits in three bytes. 24 bits at the top of four, as Windows gives them, are an `I32` whose
+    /// lowest byte is 0.
+    I24
+    I32
+    F32
+}
+
+impl SampleFormat {
+    /// How many bytes a sample takes.
+    pub fn bytes(self) -> usize {
+        return match self {
+            I16 => 2,
+            I24 => 3,
+            I32 | F32 => 4,
+        }
+    }
+}
+
+/// What a stretch of sound is made of. A frame is one sample for each channel, side by side.
+pub struct SoundFormat {
+    /// Frames a second.
+    pub rate: u32
+    pub channels: u32
+    pub sample: SampleFormat
+}
+
+impl SoundFormat {
+    pub fn frame_bytes(self) -> usize {
+        return usize(self.channels) * self.sample.bytes()
+    }
+}
+
+/// A sample that can be mixed.
+pub interface Sample {
+    /// It at a gain, with full scale at 2^47. What's louder than 16 times that is cut off there, which
+    /// no integer is.
+    fn at_gain(self, gain: Gain) -> i64
+
+    /// The nearest sample to `sum`, whose full scale is at 2^47, or the loudest one if it's louder.
+    fn from_sum(sum: i64) -> Self
+}
+
+impl Sample for i16 {
+    @inline
+    fn at_gain(self, gain: Gain) -> i64 {
+        return i64(i32(self) << 16) * i64(gain.steps)
+    }
+
+    @inline
+    fn from_sum(sum: i64) -> i16 {
+        return i16.wrap(shifted(sum, 32).max(-32768).min(32767))
+    }
+}
+
+impl Sample for i32 {
+    @inline
+    fn at_gain(self, gain: Gain) -> i64 {
+        return i64(self) * i64(gain.steps)
+    }
+
+    @inline
+    fn from_sum(sum: i64) -> i32 {
+        return i32.wrap(shifted(sum, 16).max(i64(i32.MIN)).min(i64(i32.MAX)))
+    }
+}
+
+impl Sample for f32 {
+    @inline
+    fn at_gain(self, gain: Gain) -> i64 {
+        // The nearest number with full scale at 2^31. An `f64` holds both products exactly, so it's
+        // rounded once.
+        let sum = (f64(self) * 2147483648.0).rint() * f64(gain.steps)
+        return i64.saturate(sum.max(-MOST).min(MOST))
+    }
+
+    @inline
+    fn from_sum(sum: i64) -> f32 {
+        // 2^-47, which only moves the point.
+        return (f32.nearest(sum) * 7.105427357601002e-15).max(-1.0).min(1.0)
+    }
+}
+
+// As loud as `i32.MAX` at the largest gain, so that as many of these add up as of any other samples.
+const MOST: f64 = 2251799812636672.0
+
+// `n / 2^bits`, rounded to the nearest integer, halves to the even one.
+@inline
+fn shifted(n: i64, bits: i32) -> i64 {
+    return (n + (1i64 << (bits - 1)) - 1 + ((n >> bits) & 1)) >> bits
+}
+
+/// `n` samples of `format` in `src`, from byte `from`, as floats at the start of `out`. Panics if
+/// either list is too short.
+@track_caller
+pub fn unpack(out: mut List<f32>, src: List<u8>, format: SampleFormat, n: usize, from: usize = 0) {
+    let size = format.bytes()
+    if from > src.len() or n > (src.len() - from) / size or n > out.len() {
+        panic("{n} samples of {size} bytes from {from} don't fit in {src.len()} bytes and {out.len()} floats")
+    }
+    match format {
+        I16 => {
+            for i in 0usize..n {
+                let at = from + i * 2
+                out[i] = f32(i16.wrap(u32(src[at]) | (u32(src[at + 1]) << 8))) * 0.000030517578125
+            }
+        },
+        I24 => {
+            for i in 0usize..n {
+                let at = from + i * 3
+                let bits = (u32(src[at]) << 8) | (u32(src[at + 1]) << 16) | (u32(src[at + 2]) << 24)
+                out[i] = f32.nearest(i32.wrap(bits) >> 8) * 0.00000011920928955078125
+            }
+        },
+        I32 => {
+            for i in 0usize..n {
+                out[i] = f32.nearest(i32.wrap(word(src, from + i * 4))) * 0.0000000004656612873077393
+            }
+        },
+        F32 => {
+            for i in 0usize..n {
+                out[i] = f32.from_bits(word(src, from + i * 4))
+            }
+        },
+    }
+}
+
+@inline
+fn word(src: List<u8>, at: usize) -> u32 {
+    return u32(src[at]) | (u32(src[at + 1]) << 8) | (u32(src[at + 2]) << 16) | (u32(src[at + 3]) << 24)
+}
+
+/// The first `n` floats of `src` as `format`, at the start of `out`. Floats stay as they are, louder
+/// than full scale and NaN included. Panics if either list is too short.
+@track_caller
+pub fn pack(out: mut List<u8>, src: List<f32>, format: SampleFormat, n: usize) {
+    let size = format.bytes()
+    if n > src.len() or n > out.len() / size {
+        panic("{n} samples of {size} bytes don't fit in {out.len()} bytes and {src.len()} floats")
+    }
+    match format {
+        I16 => {
+            for i in 0usize..n {
+                let v = u32.wrap(steps(src[i], 32768.0))
+                out[i * 2] = u8.wrap(v)
+                out[i * 2 + 1] = u8.wrap(v >> 8)
+            }
+        },
+        I24 => {
+            for i in 0usize..n {
+                let v = u32.wrap(steps(src[i], 8388608.0))
+                out[i * 3] = u8.wrap(v)
+                out[i * 3 + 1] = u8.wrap(v >> 8)
+                out[i * 3 + 2] = u8.wrap(v >> 16)
+            }
+        },
+        I32 => {
+            for i in 0usize..n {
+                put_word(mut out, i * 4, u32.wrap(steps(src[i], 2147483648.0)))
+            }
+        },
+        F32 => {
+            for i in 0usize..n {
+                put_word(mut out, i * 4, src[i].to_bits())
+            }
+        },
+    }
+}
+
+// `x` in steps of 1 / `full`, the nearest one there is.
+@inline
+fn steps(x: f32, full: f64) -> i32 {
+    return i32.saturate((f64(x) * full).rint().max(-full).min(full - 1.0))
+}
+
+@inline
+fn put_word(out: mut List<u8>, at: usize, v: u32) {
+    out[at] = u8.wrap(v)
+    out[at + 1] = u8.wrap(v >> 8)
+    out[at + 2] = u8.wrap(v >> 16)
+    out[at + 3] = u8.wrap(v >> 24)
+}
+
+/// How loud a track is in a mix: from 0 to 16 times as loud, in steps of 1/65536.
+pub struct Gain {
+    steps: i32
+}
+
+/// What a gain of 1 is.
+const ONE: i32 = 65536
+const LOUDEST: i32 = 16 * ONE
+
+impl Gain {
+    /// As loud as it is.
+    pub fn one() -> Gain {
+        return Gain { steps: ONE }
+    }
+
+    /// `x` times as loud, by the nearest step. Under 0 and NaN are silence, and over 16 is 16.
+    pub fn times(x: f64) -> Gain {
+        return Gain { steps: i32.saturate((x * 65536.0).rint()).max(0).min(LOUDEST) }
+    }
+
+    /// Louder by `x` decibels, or quieter below 0. 20 dB is 10 times.
+    pub fn db(x: f64) -> Gain {
+        return Gain.times(pow(10.0, x / 20.0))
+    }
+
+    /// How many 65,536ths of the track's own loudness it is.
+    pub fn in_steps(self) -> i32 {
+        return self.steps
+    }
+}
+
+/// How many tracks may go in one mix.
+pub const MOST_TRACKS: u32 = 4096
+
+/// Adds tracks up, each at its own gain, and gives what a wide enough integer would: the exact sum,
+/// rounded once and cut off at full scale once. So it's the same whatever order they come in, and a
+/// track that's too loud and one that takes it back give what's between them. Floats that are louder
+/// than full scale are taken as they are, up to 16 times full scale after the gain.
+///
+/// Each sum is 64 bits with full scale at 2^47. 4,096 tracks of the loudest sample at the largest
+/// gain are 2^63, which is as far as it goes.
+pub struct Mixer {
+    sums: List<i64>
+    len: usize = 0
+    tracks: u32 = 0
+}
+
+impl Mixer {
+    /// A mixer for up to `most` samples at a time.
+    pub fn new(most: usize) -> Mixer {
+        return Mixer { sums: [0; most] }
+    }
+
+    /// Starts a mix of `n` samples, which are silent until a track is added. Panics if it's more than
+    /// it was made for.
+    @track_caller
+    pub fn start(mut self, n: usize) {
+        if n > self.sums.len() {
+            panic("a mixer made for {self.sums.len()} samples can't mix {n}")
+        }
+        for i in 0usize..n {
+            self.sums[i] = 0
+        }
+        self.len = n
+        self.tracks = 0
+    }
+
+    /// Adds a track's samples. A track that's shorter than the mix is silent after its end. Panics if
+    /// it's longer, or the 4,097th.
+    @track_caller
+    pub fn add<S: Sample + Copy>(mut self, track: List<S>, gain: Gain) {
+        self.add_part(track, track.len(), gain)
+    }
+
+    /// The same with a track's first `n` samples.
+    @track_caller
+    pub fn add_part<S: Sample + Copy>(mut self, track: List<S>, n: usize, gain: Gain) {
+        if n > self.len or n > track.len() {
+            panic("{n} samples of a track of {track.len()} don't fit in a mix of {self.len}")
+        }
+        if self.tracks == MOST_TRACKS {
+            panic("a mix has room for {MOST_TRACKS} tracks")
+        }
+        self.tracks += 1
+        for i in 0usize..n {
+            self.sums[i] += track[i].at_gain(gain)
+        }
+    }
+
+    /// Writes the mix to the start of `out`, and gives how many of its samples were louder than full
+    /// scale and were cut off. The mix stays, and more tracks can be added to it.
+    @track_caller
+    pub fn finish<S: Sample + Copy>(self, out: mut List<S>) -> usize {
+        if out.len() < self.len {
+            panic("a mix of {self.len} samples doesn't fit in {out.len()}")
+        }
+        var over: usize = 0
+        for i in 0usize..self.len {
+            let sum = self.sums[i]
+            if sum > FULL or sum < -FULL {
+                over += 1
+            }
+            out[i] = S.from_sum(sum)
+        }
+        return over
+    }
+}
+
+const FULL: i64 = 1 << 47

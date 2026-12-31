@@ -1,0 +1,585 @@
+/// A made-up codec, and an encoder for it that can be slow, full, lost and out of order when it's told
+/// to. With these a recorder is tested to the last byte with no graphics card.
+///
+/// Nothing is lost in this codec: decoding gives the pictures that went in. Its packets depend on each
+/// other as H.264's do. A keyframe has a whole picture. A P-frame has what's different from the frame
+/// before it that others are made from. A B-frame has what's different from the average of the two such
+/// frames it's shown between, and is decoded after both. Nothing before a keyframe is needed after it.
+///
+/// The same pictures, times and settings give the same packets, whatever goes wrong around them.
+///
+/// ```text
+/// at    size
+/// 0     4     "CSYN"
+/// 4     1     1, the version
+/// 5     1     0 keyframe, 1 P-frame, 2 B-frame
+/// 6     1     the format: 0 Bgra8, 1 Nv12, 2 P010
+/// 7     1     0
+/// 8     8     the caller's number for the frame
+/// 16    8     its place among all frames, in the order they're shown
+/// 24    8     the place of the frame it's made from
+/// 32    8     the place of the other one of a B-frame
+/// 40    4     width
+/// 44    4     height
+/// 48    4     the picture's `mark`
+/// 52    4     N, the bytes of what follows that aren't filler
+/// 56    N     pairs of a count, from 1 to 255, and a byte that's there so many times
+/// 56+N        filler, zeros, up to the bitrate
+/// end-4 4     the `mark` of all before it
+/// ```
+import copies.{Copies}
+import encoder.{Capabilities, Codec, CodecCaps, EncodeCounts, EncodeError, Encoder, Format, Frame, Opened, Preset, RateMode, Settings}
+import fake.device.{DeviceError, Done, FakeDevice, Finish}
+import fake.gpu.{Gpu, GpuError, Surface}
+import packet.{Packet}
+import picture.{mark, Picture, size_of_picture}
+import time.{rescale, Round}
+import timeline.{DecodeTimes, InOrder}
+
+const HEADER: usize = 56
+
+/// What kind of frame a packet has.
+pub enum Kind: u8 {
+    Key = 0
+    P = 1
+    B = 2
+}
+
+fn put32(out: mut List<u8>, x: u32) {
+    for i in 0..4 {
+        out.push(u8.wrap(x >> (i * 8)))
+    }
+}
+
+fn put64(out: mut List<u8>, x: u64) {
+    for i in 0..8 {
+        out.push(u8.wrap(x >> (i * 8)))
+    }
+}
+
+fn get(data: List<u8>, at: usize, size: usize) -> u64 {
+    var x: u64 = 0
+    for i in 0..size {
+        x |= u64(data[at + i]) << (i32.wrap(i) * 8)
+    }
+    return x
+}
+
+fn format_number(f: Format) -> u8 {
+    return match f {
+        Bgra8 => 0,
+        Nv12 => 1,
+        P010 => 2,
+    }
+}
+
+/// Adds `x` to a run at the end of `out`, or starts another.
+fn run(out: mut List<u8>, x: u8) {
+    let n = out.len()
+    if n > HEADER and out[n - 1] == x and out[n - 2] < 255 {
+        out[n - 2] += 1
+    } else {
+        out.push(1)
+        out.push(x)
+    }
+}
+
+/// A frame that others are made from.
+struct Reference {
+    place: u64
+    picture: Picture
+}
+
+/// What a byte is before the difference is added, from the frames it's made from.
+fn guess(kind: Kind, from: List<Picture>, i: usize) -> u8 {
+    return match kind {
+        Key => 0,
+        P => from[0].data[i],
+        B => u8.wrap((u32(from[0].data[i]) + u32(from[1].data[i])) / 2),
+    }
+}
+
+/// Writes a frame, made from `from`, with filler up to `least` bytes.
+fn write(kind: Kind, id: u64, place: u64, places: (u64, u64), p: Picture, from: List<Picture>, least: usize) -> List<u8> {
+    var out = List<u8>()
+    out.extend("CSYN".to_bytes())
+    out.extend([1, u8(kind), format_number(p.format), 0])
+    put64(mut out, id)
+    put64(mut out, place)
+    put64(mut out, places.0)
+    put64(mut out, places.1)
+    put32(mut out, p.width)
+    put32(mut out, p.height)
+    put32(mut out, p.mark())
+    put32(mut out, 0)
+    for i in 0..p.data.len() {
+        run(mut out, p.data[i].wrapping_sub(guess(kind, from, i)))
+    }
+    let size = u32.wrap(out.len() - HEADER)
+    for i in 0usize..4 {
+        out[HEADER - 4 + i] = u8.wrap(size >> (i32.wrap(i) * 8))
+    }
+    if out.len() + 4 < least {
+        let filler = least - out.len() - 4
+        out.extend([0; filler])
+    }
+    let check = mark(out)
+    put32(mut out, check)
+    return out
+}
+
+/// Why a packet wasn't decoded.
+pub enum DecodeError {
+    /// It isn't one of these.
+    NotSynthetic
+    /// It's cut short, or some of its bytes were changed.
+    Damaged
+    /// The frame it's made from, at this place, hasn't been decoded since the last keyframe.
+    NeedsFrame(u64)
+}
+
+/// A frame that was decoded.
+pub struct Decoded {
+    pub kind: Kind
+    pub id: u64
+    /// Its place among all frames of the encoder, in the order they're shown.
+    pub place: u64
+    pub picture: Picture
+}
+
+/// Decodes packets, given in the order they were encoded in.
+pub struct Decoder {
+    /// The last two frames that others can be made from.
+    refs: List<Reference> = []
+}
+
+impl Decoder {
+    pub fn new() -> Decoder {
+        return Decoder {}
+    }
+
+    fn find(self, place: u64) -> Picture ! DecodeError {
+        for r in self.refs {
+            if r.place == place {
+                return r.picture.copy()
+            }
+        }
+        fail DecodeError.NeedsFrame(place)
+    }
+
+    pub fn decode(mut self, data: List<u8>) -> Decoded ! DecodeError {
+        if data.len() < 4 or data[..4] != "CSYN".to_bytes() {
+            fail DecodeError.NotSynthetic
+        }
+        if data.len() < HEADER + 4 or data[4] != 1 {
+            fail DecodeError.Damaged
+        }
+        let end = data.len() - 4
+        if u64(mark(data[..end])) != get(data, end, 4) {
+            fail DecodeError.Damaged
+        }
+        let kind = Kind.try_from(data[5]) else fail DecodeError.Damaged
+        let formats: [Format; 3] = [Format.Bgra8, Format.Nv12, Format.P010]
+        if data[6] > 2 {
+            fail DecodeError.Damaged
+        }
+        let format = formats[usize(data[6])]
+        let (id, place) = (get(data, 8, 8), get(data, 16, 8))
+        let (width, height) = (u32.wrap(get(data, 40, 4)), u32.wrap(get(data, 44, 4)))
+        // The mark says it's as it was written, so its numbers are ones an encoder gave.
+        let last = HEADER + usize.wrap(get(data, 52, 4))
+        let size = size_of_picture(width, height, format)
+        if last > end or (last - HEADER) % 2 != 0 or size > (last - HEADER) / 2 * 255 {
+            fail DecodeError.Damaged
+        }
+        var from = List<Picture>()
+        if kind != Kind.Key {
+            from.push(try self.find(get(data, 24, 8)))
+        }
+        if kind == Kind.B {
+            from.push(try self.find(get(data, 32, 8)))
+        }
+        for f in from {
+            if f.data.len() != size {
+                fail DecodeError.Damaged
+            }
+        }
+        var pixels = List<u8>()
+        pixels.reserve(size)
+        var at = HEADER
+        while at < last {
+            for _ in 0..data[at] {
+                if pixels.len() == size {
+                    fail DecodeError.Damaged
+                }
+                pixels.push(data[at + 1].wrapping_add(guess(kind, from, pixels.len())))
+            }
+            at += 2
+        }
+        let picture = Picture { width: width, height: height, format: format, data: pixels }
+        if picture.data.len() != size or u64(picture.mark()) != get(data, 48, 4) {
+            fail DecodeError.Damaged
+        }
+        if kind == Kind.Key {
+            self.refs.clear()
+        }
+        if kind != Kind.B {
+            if self.refs.len() == 2 {
+                _ = self.refs.remove(0)
+            }
+            self.refs.push(Reference { place: place, picture: picture.copy() })
+        }
+        return Decoded { kind: kind, id: id, place: place, picture: picture }
+    }
+}
+
+/// What a `SyntheticEncoder` is like. Its device, `jobs`, is told the rest: which frames are slow, which
+/// fail, and when it's lost.
+pub struct Rules {
+    /// What it calls itself, and whether it says it's in hardware. One that isn't reads each image
+    /// back to the computer's own memory first.
+    pub name: String = "synthetic"
+    pub hardware: bool = true
+    pub adapter: u64 = 1
+    /// The most frames inside at once, from 2.
+    pub room: u32 = 8
+    /// Nanoseconds from when a frame is given to the device until its packet is done.
+    pub time: u64 = 0
+    /// The order in which packets of one moment are done, forwards without one. They're always given in
+    /// decode order.
+    pub finish: Finish? = none
+    /// There's no driver for it here.
+    pub missing: bool = false
+    /// Says how much its driver copies inside, which is nothing. Otherwise that's unknown.
+    pub measured: bool = false
+}
+
+/// A frame that waits for the one it's made from.
+struct Waiting {
+    surface: Surface
+    frame: Frame
+}
+
+pub struct SyntheticEncoder {
+    rules: Rules
+    gpu: Gpu
+    /// The device that does the work. Tests make it slow, lose it or make it fail.
+    pub jobs: FakeDevice<Packet>
+    settings: Settings? = none
+    is_lost: bool = false
+    /// A frame failed, and it wasn't reset since.
+    has_failed: bool = false
+    flushing: bool = false
+    /// Frames that become B-frames when the one after them comes.
+    held: List<Waiting> = []
+    refs: List<Reference> = []
+    order: InOrder<Done<Packet>>
+    times: DecodeTimes
+    /// The next packet, which waits for its decode time.
+    ready: Packet? = none
+    /// Frames since the last keyframe, and frames in all, which goes on after a reset.
+    since_key: u32 = 0
+    place: u64 = 0
+    last_pts: i64? = none
+    last_dts: i64? = none
+    /// Packets and bytes since it was opened, to share out the bitrate by.
+    written: u64 = 0
+    bytes: u64 = 0
+    inside: u32 = 0
+    done: EncodeCounts = EncodeCounts {}
+}
+
+impl SyntheticEncoder {
+    pub fn new(rules: own Rules) -> SyntheticEncoder {
+        assert(rules.room >= 2)
+        return SyntheticEncoder {
+            gpu: if rules.measured { Gpu.measured(rules.adapter) } else { Gpu.new(rules.adapter) },
+            jobs: FakeDevice.new(usize(rules.room), rules.time, rules.finish ?? Finish.Forwards), order: InOrder.new(usize(rules.room)),
+            times: DecodeTimes.new(0), rules: rules,
+        }
+    }
+
+    /// Forgets what's inside, and starts at a keyframe, whose time may be any.
+    fn restart(mut self) {
+        self.held.clear()
+        self.refs.clear()
+        self.order = InOrder.new(usize(self.rules.room), self.jobs.next_number())
+        self.ready = none
+        self.since_key = 0
+        self.inside = 0
+        self.has_failed = false
+        self.flushing = false
+        self.last_pts = none
+        self.last_dts = none
+        self.fresh_times()
+    }
+
+    fn fresh_times(mut self) {
+        let has_b = (self.settings?.b_frames ?? 0) > 0
+        self.times = DecodeTimes.new(if has_b { 1 } else { 0 })
+    }
+
+    /// How many bytes the next packet has at least, so that all of them come to the bitrate.
+    fn least(self, s: Settings) -> usize {
+        if s.mode != RateMode.Constant {
+            return 0
+        }
+        // From the first packet each time, so what's rounded doesn't add up.
+        let all = rescale(i64.wrap(self.written + 1), i64.wrap(s.bitrate / 8) * i64(s.rate_den), i64(s.rate_num), Round.Down) ?? 0
+        return usize.wrap(u64.wrap(all).saturating_sub(self.bytes))
+    }
+
+    fn encode(mut self, kind: Kind, w: Waiting, place: u64, s: Settings) ! EncodeError {
+        var from = List<Picture>()
+        var places = (0u64, 0u64)
+        if kind == Kind.P {
+            let r = self.refs.len() - 1
+            places = (self.refs[r].place, 0)
+            from.push(self.refs[r].picture.copy())
+        } else if kind == Kind.B {
+            places = (self.refs[0].place, self.refs[1].place)
+            from.push(self.refs[0].picture.copy())
+            from.push(self.refs[1].picture.copy())
+        }
+        let least = self.least(s)
+        let (data, picture) = match self.gpu.encode(w.surface, |p| {
+            (write(kind, w.frame.id, place, places, p, from, least), p.copy())
+        }) {
+            ok(made) => made,
+            err(e) => fail EncodeError.BadFrame("the image can't be read: {e}"),
+        }
+        if kind != Kind.B {
+            if self.refs.len() == 2 {
+                _ = self.refs.remove(0)
+            }
+            self.refs.push(Reference { place: place, picture: picture })
+        }
+        self.written += 1
+        self.bytes += u64(data.len())
+        let p = Packet {
+            id: w.frame.id, track: 0, key: kind == Kind.Key, pts: w.frame.pts, dts: 0, duration: w.frame.duration, data: data,
+        }
+        if let err(e) = self.jobs.start(p) {
+            fail self.lost(e)
+        }
+    }
+
+    fn lost(mut self, e: DeviceError) -> EncodeError {
+        self.is_lost = true
+        return EncodeError.Lost("the device is gone: {e}")
+    }
+
+    /// Encodes the frames that wait: the last from the one before them all, and the rest between.
+    fn encode_held(mut self, s: Settings) ! EncodeError {
+        let end = self.place
+        var i = end - u64(self.held.len())
+        let last = self.held.pop() else return
+        try self.encode(Kind.P, last, end - 1, s)
+        while not self.held.is_empty() {
+            let w = self.held.remove(0)
+            try self.encode(Kind.B, w, i, s)
+            i += 1
+        }
+    }
+
+    /// The settings, if a frame or a call to take one is in place now.
+    fn opened(self) -> Settings ! EncodeError {
+        let s = self.settings else fail EncodeError.NotOpen
+        if self.is_lost or self.jobs.lost() {
+            fail EncodeError.Lost("the device is gone")
+        }
+        if self.has_failed {
+            fail EncodeError.Lost("a frame failed, and it wasn't reset since")
+        }
+        return s
+    }
+
+    /// Encodes a frame that was taken, or keeps it until those it's made from are there.
+    fn put(mut self, w: own Waiting, s: Settings) ! EncodeError {
+        if w.frame.key or self.since_key == 0 or self.since_key == s.keyframe_every {
+            try self.encode_held(s)
+            let place = self.place
+            self.place += 1
+            self.since_key = 1
+            try self.encode(Kind.Key, w, place, s)
+            return
+        }
+        self.since_key += 1
+        self.place += 1
+        self.held.push(w)
+        if self.held.len() > usize(s.b_frames) {
+            try self.encode_held(s)
+        }
+    }
+}
+
+impl Encoder for SyntheticEncoder {
+    type Image = Surface
+
+    fn capabilities(self) -> Capabilities ! EncodeError {
+        let r = self.rules.copy()
+        if r.missing {
+            fail EncodeError.MissingRuntime("there's no driver for {r.name}")
+        }
+        return Capabilities {
+            name: r.name, hardware: r.hardware, adapter: if r.hardware { some(r.adapter) } else { none }, device: "made up", version: "1",
+            max_waiting: r.room, codecs: [CodecCaps {
+                codec: Codec.Synthetic, formats: [Format.Bgra8, Format.Nv12, Format.P010], modes: [RateMode.Constant, RateMode.Quality],
+                presets: [Preset.Fast, Preset.Balanced], min_width: 16, min_height: 16, max_width: 1920, max_height: 1088,
+                max_pixel_rate: 1920 * 1088 * 120, max_bitrate: 200000000, max_b_frames: (r.room - 2).min(4),
+            }],
+        }
+    }
+
+    fn open(mut self, settings: Settings) -> Opened ! EncodeError {
+        let caps = try self.capabilities()
+        try caps.check(settings)
+        self.close()
+        // Opening looks for the device again, as `reset` does.
+        if self.jobs.lost() {
+            _ = self.jobs.restart()
+        }
+        if self.jobs.lost() {
+            fail EncodeError.Lost("the device is gone")
+        }
+        self.settings = some(settings)
+        self.restart()
+        self.written = 0
+        self.bytes = 0
+        return Opened { name: caps.name.copy(), hardware: caps.hardware, adapter: caps.adapter, settings: settings }
+    }
+
+    fn submit(mut self, image: Surface, frame: Frame) ! EncodeError {
+        let s = try self.opened()
+        if self.flushing {
+            if self.inside > 0 {
+                fail EncodeError.NotOpen
+            }
+            self.flushing = false
+            self.since_key = 0
+            self.fresh_times()
+        }
+        if image.width != s.width or image.height != s.height or image.format != s.format {
+            let got = "{image.format} of {image.width}x{image.height}"
+            fail EncodeError.BadFrame("the image is {got}, and it was opened for {s.format} of {s.width}x{s.height}")
+        }
+        if frame.duration <= 0 or frame.pts <= (self.last_pts ?? i64.MIN) {
+            fail EncodeError.BadFrame("its time isn't after the one before, or it lasts no time")
+        }
+        if self.inside >= self.rules.room {
+            self.done.refused += 1
+            fail EncodeError.Busy
+        }
+        // The image may be drawn over when this returns, and may be read after that.
+        var mine: Surface? = none
+        if self.rules.hardware {
+            match self.gpu.duplicate(image) {
+                ok(copy) => mine = some(copy),
+                err(GpuError.OtherDevice(n)) => fail EncodeError.BadFrame("the image is on device {n}, not {self.rules.adapter}"),
+                err(_) => fail EncodeError.BadFrame("the image can't be copied"),
+            }
+        } else {
+            // Software reads any device's images, through the computer's own memory.
+            var other = Gpu.new(image.adapter)
+            let p = other.read_back(image)!
+            self.gpu.add(other.copies())
+            mine = some(self.gpu.from_memory(p))
+        }
+        self.last_pts = some(frame.pts)
+        self.times.add(frame.pts)
+        try self.put(Waiting { surface: mine!, frame: frame }, s)
+        self.done.submitted += 1
+        self.inside += 1
+    }
+
+    fn take(mut self, wait: u64) -> Packet? ! EncodeError {
+        _ = try self.opened()
+        var left = wait
+        loop {
+            while let d = self.jobs.finished() {
+                let number = d.number
+                if let err(e) = self.order.put(number, d) {
+                    panic("job {number} came out {e}")
+                }
+            }
+            if self.ready == none {
+                if let d = self.order.take() {
+                    if d.code != 0 {
+                        self.has_failed = true
+                        fail EncodeError.Failed(d.code, "frame {d.job.id} wasn't encoded")
+                    }
+                    self.ready = some(d.job)
+                }
+            }
+            if self.ready != none {
+                if let dts = self.times.next() {
+                    var p = self.ready.take()!
+                    // The first decode times after a flush may be before the last one's.
+                    p.dts = dts.max((self.last_dts ?? (i64.MIN)).saturating_add(1))
+                    self.last_dts = some(p.dts)
+                    self.inside -= 1
+                    self.done.packets += 1
+                    return some(p)
+                }
+            }
+            let next = self.jobs.wait_time()
+            if left == 0 or next == none or next! > left {
+                self.jobs.advance(left)
+                return none
+            }
+            self.jobs.advance(next!)
+            left -= next!
+        }
+    }
+
+    fn flush(mut self) ! EncodeError {
+        let s = try self.opened()
+        if not self.flushing {
+            try self.encode_held(s)
+            self.times.end()
+            self.flushing = true
+        }
+    }
+
+    fn reset(mut self) -> u32 ! EncodeError {
+        if self.settings == none {
+            fail EncodeError.NotOpen
+        }
+        let had = self.inside
+        self.done.lost += u64(had)
+        _ = self.jobs.restart()
+        self.is_lost = false
+        self.restart()
+        if self.jobs.lost() {
+            fail EncodeError.Lost("the device is still gone")
+        }
+        return had
+    }
+
+    fn close(mut self) {
+        if self.settings == none {
+            return
+        }
+        self.done.lost += u64(self.inside)
+        _ = self.jobs.restart()
+        self.is_lost = false
+        self.restart()
+        self.settings = none
+    }
+
+    fn waiting(self) -> u32 {
+        return self.inside
+    }
+
+    fn header(self) -> List<u8> {
+        return []
+    }
+
+    fn counts(self) -> EncodeCounts {
+        return self.done
+    }
+
+    fn copies(self) -> Copies {
+        return self.gpu.copies()
+    }
+}

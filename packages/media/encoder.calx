@@ -1,0 +1,431 @@
+/// What every video encoder does, one in hardware and the synthetic one alike, so that a recorder is
+/// written once and tested without a graphics card.
+///
+/// An encoder is one struct that implements `Encoder`. It's used by one thread at a time, and may move
+/// from one to another between two calls. So a struct that holds pointers of a driver says
+/// `unsafe impl Send for ... {}` and does what the driver asks for when the thread changes.
+///
+/// The order of calls is `open`, then `submit` and `take` as often as there are frames, then `flush`
+/// and `take` until it gives nothing, then `close`. A call that comes at the wrong time fails with
+/// `EncodeError.NotOpen` and changes nothing.
+import copies.{Copies}
+import packet.{Packet}
+
+/// What the packets are encoded as.
+pub enum Codec {
+    /// The made-up one of `media.synthetic`, which anything can decode.
+    Synthetic
+    H264
+    Hevc
+    Av1
+}
+
+/// How the pixels of an image lie in memory.
+pub enum Format {
+    /// Blue, green, red and a byte that isn't used, 8 bits each. `DXGI_FORMAT_B8G8R8A8_UNORM`.
+    Bgra8
+    /// 8 bits of brightness for each pixel, then colour at half the width and height.
+    Nv12
+    /// The same with 10 bits, at the top of 16.
+    P010
+}
+
+/// What the encoder holds steady.
+pub enum RateMode {
+    /// The same bits every second.
+    Constant
+    /// `bitrate` on average, and up to `peak`.
+    Variable
+    /// The same quality, `quality`, whatever it takes.
+    Quality
+}
+
+/// How much work goes into each frame.
+pub enum Preset {
+    Fast
+    Balanced
+    Best
+}
+
+/// What to encode, and how.
+pub struct Settings {
+    pub codec: Codec
+    /// The size of the images, in pixels.
+    pub width: u32
+    pub height: u32
+    /// What the images given to `submit` are.
+    pub format: Format
+    /// Frames a second as a fraction, such as 60000/1001. It's what the encoder shares its bits out
+    /// by: the times of frames are the ones given to `submit`, and needn't be steady.
+    pub rate_num: u32
+    pub rate_den: u32 = 1
+    pub mode: RateMode = RateMode.Constant
+    /// Bits a second to aim for, and the most there may be in a second. A target isn't a limit: a
+    /// frame can still come out larger. `peak` is for `Variable`, and 0 for the others.
+    pub bitrate: u64 = 0
+    pub peak: u64 = 0
+    /// For `Quality`, from 1, the best, to 51.
+    pub quality: u32 = 0
+    pub preset: Preset = Preset.Fast
+    /// Frames from one keyframe to the next, itself counted.
+    pub keyframe_every: u32
+    /// The most B-frames in a row.
+    pub b_frames: u32 = 0
+    /// The device the images are on, by its LUID as one number, or `none` for whichever.
+    pub adapter: u64? = none
+}
+
+impl Settings {
+    /// Fails with `BadSetting` for what no encoder could do.
+    pub fn check(self) ! EncodeError {
+        if self.width == 0 or self.height == 0 {
+            fail EncodeError.BadSetting("an image of {self.width}x{self.height} has no pixels")
+        }
+        if self.rate_num == 0 or self.rate_den == 0 {
+            fail EncodeError.BadSetting("{self.rate_num}/{self.rate_den} isn't a number of frames a second")
+        }
+        if self.keyframe_every == 0 {
+            fail EncodeError.BadSetting("keyframe_every is 0, and the first frame is always one")
+        }
+        if self.b_frames >= self.keyframe_every and self.b_frames > 0 {
+            fail EncodeError.BadSetting("{self.b_frames} B-frames in a row don't fit between keyframes {self.keyframe_every} apart")
+        }
+        match self.mode {
+            Constant => if self.bitrate == 0 or self.peak != 0 or self.quality != 0 {
+                fail EncodeError.BadSetting("Constant has a bitrate and nothing else")
+            },
+            Variable => if self.bitrate == 0 or self.peak < self.bitrate or self.quality != 0 {
+                fail EncodeError.BadSetting("Variable has a bitrate, and a peak that isn't below it")
+            },
+            Quality => if self.quality == 0 or self.quality > 51 or self.bitrate != 0 or self.peak != 0 {
+                fail EncodeError.BadSetting("Quality has a quality from 1 to 51 and nothing else")
+            },
+        }
+    }
+
+    /// What's different in `other`, each as "the setting, what it is here, what it is there".
+    pub fn changes(self, other: Settings) -> List<String> {
+        var out = List<String>()
+        if self.codec != other.codec {
+            out.push("codec {self.codec} became {other.codec}")
+        }
+        if self.width != other.width or self.height != other.height {
+            out.push("size {self.width}x{self.height} became {other.width}x{other.height}")
+        }
+        if self.format != other.format {
+            out.push("format {self.format} became {other.format}")
+        }
+        // 60/1 and 120/2 are the same rate.
+        if u64(self.rate_num) * u64(other.rate_den) != u64(other.rate_num) * u64(self.rate_den) {
+            out.push("frame rate {self.rate_num}/{self.rate_den} became {other.rate_num}/{other.rate_den}")
+        }
+        if self.mode != other.mode {
+            out.push("rate control {self.mode} became {other.mode}")
+        }
+        if self.bitrate != other.bitrate {
+            out.push("bitrate {self.bitrate} became {other.bitrate}")
+        }
+        if self.peak != other.peak {
+            out.push("peak {self.peak} became {other.peak}")
+        }
+        if self.quality != other.quality {
+            out.push("quality {self.quality} became {other.quality}")
+        }
+        if self.preset != other.preset {
+            out.push("preset {self.preset} became {other.preset}")
+        }
+        if self.keyframe_every != other.keyframe_every {
+            out.push("keyframes every {self.keyframe_every} became every {other.keyframe_every}")
+        }
+        if self.b_frames != other.b_frames {
+            out.push("B-frames {self.b_frames} became {other.b_frames}")
+        }
+        if self.adapter != none and self.adapter != other.adapter {
+            out.push("adapter {self.adapter} became {other.adapter}")
+        }
+        return out
+    }
+}
+
+/// What an encoder can do with one codec.
+pub struct CodecCaps {
+    pub codec: Codec
+    pub formats: List<Format>
+    pub modes: List<RateMode>
+    pub presets: List<Preset>
+    pub min_width: u32
+    pub min_height: u32
+    pub max_width: u32
+    pub max_height: u32
+    /// The width and height are multiples of this.
+    pub size_step: u32 = 2
+    /// The most pixels a second, or 0 when nothing says.
+    pub max_pixel_rate: u64 = 0
+    pub max_bitrate: u64
+    pub max_b_frames: u32 = 0
+}
+
+/// What an encoder is and can do, as its driver answers when it's asked.
+pub struct Capabilities {
+    /// What it's called, such as "NVENC".
+    pub name: String
+    /// It's a part of a graphics device, not a program on the processor.
+    pub hardware: bool
+    /// The device it's on, by its LUID as one number, and what that's called.
+    pub adapter: u64? = none
+    pub device: String = ""
+    /// The version of the driver or library behind it.
+    pub version: String = ""
+    pub codecs: List<CodecCaps>
+    /// The most frames that can be inside at once.
+    pub max_waiting: u32
+}
+
+impl Capabilities {
+    /// Fails for settings this encoder can't have: with `BadSetting` when none could, and with
+    /// `Unsupported` and what there is instead when it's only this one.
+    pub fn check(self, s: Settings) ! EncodeError {
+        try s.check()
+        var found: usize? = none
+        var codecs = List<Codec>()
+        for i in 0..self.codecs.len() {
+            codecs.push(self.codecs[i].codec)
+            if self.codecs[i].codec == s.codec {
+                found = some(i)
+            }
+        }
+        let at = found else fail EncodeError.Unsupported("codec {s.codec}, only {codecs}")
+        let c = self.codecs[at].copy()
+        if not c.formats.contains(s.format) {
+            fail EncodeError.Unsupported("format {s.format}, only {c.formats}")
+        }
+        if not c.modes.contains(s.mode) {
+            fail EncodeError.Unsupported("rate control {s.mode}, only {c.modes}")
+        }
+        if not c.presets.contains(s.preset) {
+            fail EncodeError.Unsupported("preset {s.preset}, only {c.presets}")
+        }
+        if s.width < c.min_width or s.height < c.min_height or s.width > c.max_width or s.height > c.max_height {
+            let sizes = "{c.min_width}x{c.min_height} to {c.max_width}x{c.max_height}"
+            fail EncodeError.Unsupported("size {s.width}x{s.height}, only {sizes}")
+        }
+        if s.width % c.size_step != 0 or s.height % c.size_step != 0 {
+            fail EncodeError.Unsupported("size {s.width}x{s.height}, only multiples of {c.size_step}")
+        }
+        // Pixels a second times `rate_den`, on both sides. A product too large for a `u64` is over any
+        // limit, and a limit that's too large isn't one.
+        let pixels = (u64(s.width) * u64(s.height)).checked_mul(u64(s.rate_num)) ?? u64.MAX
+        let most = c.max_pixel_rate.checked_mul(u64(s.rate_den)) ?? u64.MAX
+        if c.max_pixel_rate != 0 and pixels > most {
+            fail EncodeError.Unsupported("{s.width}x{s.height} at {s.rate_num}/{s.rate_den}, only {c.max_pixel_rate} pixels a second")
+        }
+        if s.bitrate.max(s.peak) > c.max_bitrate {
+            fail EncodeError.Unsupported("{s.bitrate.max(s.peak)} bits a second, only {c.max_bitrate}")
+        }
+        if s.b_frames > c.max_b_frames {
+            fail EncodeError.Unsupported("{s.b_frames} B-frames in a row, only {c.max_b_frames}")
+        }
+        if s.adapter != none and self.adapter != none and s.adapter != self.adapter {
+            fail EncodeError.Unsupported("images on adapter {s.adapter}, only {self.adapter}")
+        }
+    }
+}
+
+/// Why an encoder didn't do what it was asked to.
+pub enum EncodeError {
+    /// It's full. The frame wasn't taken: `take` a packet and submit it again, or drop it.
+    Busy
+    /// The device or the driver's session is gone, and so are the frames inside. `reset` starts
+    /// again.
+    Lost(String)
+    /// The setting can't be right for any encoder, such as a width of 0.
+    BadSetting(String)
+    /// This encoder doesn't have it. The text names the setting, and what there is instead.
+    Unsupported(String)
+    /// The library or driver behind the encoder isn't on this computer.
+    MissingRuntime(String)
+    /// `open` hasn't succeeded, or `flush` has been called and there's more to take, or it's closed.
+    NotOpen
+    /// The image or its times can't be right, such as a time that isn't after the one before.
+    BadFrame(String)
+    /// Anything else, with the number the system or the driver gave.
+    Failed(i64, String)
+}
+
+impl EncodeError {
+    pub fn text(self) -> String {
+        return match self {
+            Busy => "the encoder is full",
+            Lost(why) => "the encoder was lost: {why}",
+            BadSetting(why) => "a setting is wrong: {why}",
+            Unsupported(why) => "the encoder doesn't have it: {why}",
+            MissingRuntime(why) => "the encoder isn't on this computer: {why}",
+            NotOpen => "the encoder isn't open",
+            BadFrame(why) => "the frame is wrong: {why}",
+            Failed(code, why) => "the encoder failed with {code}: {why}",
+        }
+    }
+}
+
+/// A frame as it's submitted, beside its image.
+pub struct Frame {
+    /// The caller's own number for it, which its packet has too.
+    pub id: u64
+    /// When it's shown and for how long, in ticks. Each is shown after the one before it.
+    pub pts: i64
+    pub duration: i64
+    /// Make it a keyframe, whatever its turn.
+    pub key: bool = false
+}
+
+/// How an encoder was opened, which is what it does and not what was asked for.
+pub struct Opened {
+    /// What's running, as in its `Capabilities`.
+    pub name: String
+    pub hardware: bool
+    pub adapter: u64? = none
+    /// The settings in use. Anything the driver changed is as it is, not as it was asked for.
+    pub settings: Settings
+}
+
+/// What's inside an encoder, and what has gone through it.
+pub struct EncodeCounts {
+    pub submitted: u64 = 0
+    pub packets: u64 = 0
+    /// Frames turned away with `Busy`.
+    pub refused: u64 = 0
+    /// Frames that were inside when it was lost or reset.
+    pub lost: u64 = 0
+}
+
+pub interface Encoder {
+    /// What it takes images as: a picture in memory, or a texture on a device.
+    type Image
+
+    /// Asks the driver what it can do. It needs no `open`, and fails with `MissingRuntime` where
+    /// there's no driver to ask.
+    fn capabilities(self) -> Capabilities ! EncodeError
+
+    /// Checks `settings` against what the driver can do, and starts. Nothing is changed quietly: a
+    /// setting it doesn't have is an error, and what `Opened` says is what's in use. Opening one
+    /// that's open closes it first.
+    fn open(mut self, settings: Settings) -> Opened ! EncodeError
+
+    /// Gives it a frame. The image is the caller's again when this returns, whatever it returns: an
+    /// encoder that's still to read it makes a copy, and counts that in `copies`.
+    ///
+    /// Any error means that this frame wasn't taken: no packet of it follows, and neither `waiting` nor
+    /// `counts` has it as submitted or lost. After `Lost` and `Failed` those that were inside are gone
+    /// too, and `reset` says how many.
+    fn submit(mut self, image: Self.Image, frame: Frame) ! EncodeError
+
+    /// The next packet, in the order to decode them, or `none` when there's none within `wait`
+    /// nanoseconds. 0 doesn't wait.
+    fn take(mut self, wait: u64) -> Packet? ! EncodeError
+
+    /// Says that no frame follows for now. The packets of those inside are then given by `take`,
+    /// until it gives `none` with `waiting` 0. A frame submitted after that starts at a keyframe.
+    fn flush(mut self) ! EncodeError
+
+    /// Starts again with the same settings after `Lost` or `Failed`, or to drop what's inside. The
+    /// next packet is a keyframe, whose time may be any. Gives how many frames were inside.
+    fn reset(mut self) -> u32 ! EncodeError
+
+    /// Ends it and gives back what it held. What's inside is dropped. Closing twice does nothing.
+    fn close(mut self)
+
+    /// How many frames are inside: submitted, and their packets not taken.
+    fn waiting(self) -> u32
+
+    /// What a decoder needs before the first packet, such as H.264's SPS and PPS. Empty while it
+    /// isn't open, and when every keyframe has it.
+    fn header(self) -> List<u8>
+
+    fn counts(self) -> EncodeCounts
+    fn copies(self) -> Copies
+}
+
+/// An encoder that was tried, and why it isn't the one in use.
+pub struct Refusal {
+    pub name: String
+    pub settings: Settings
+    pub why: EncodeError
+}
+
+/// What came of trying to open an encoder, for whoever reports it. It says what was asked for and
+/// what's running apart, so that nothing else passes for what was asked for.
+pub struct Outcome {
+    pub asked: Settings
+    /// Whether an encoder in hardware was asked for.
+    pub asked_hardware: bool
+    pub got: Opened
+    /// Those tried before it, in order.
+    pub refused: List<Refusal>
+}
+
+impl Outcome {
+    /// How what's running differs from what was asked for.
+    pub fn changes(self) -> List<String> {
+        var out = self.asked.changes(self.got.settings)
+        if self.asked_hardware and not self.got.hardware {
+            out.insert(0, "hardware became software")
+        }
+        return out
+    }
+
+    /// It's the first encoder tried, with all as it was asked for.
+    pub fn is_as_asked(self) -> bool {
+        return self.refused.is_empty() and self.changes().is_empty()
+    }
+
+    pub fn text(self) -> String {
+        let kind = if self.got.hardware { "hardware" } else { "software" }
+        let s = self.got.settings
+        let running = "{self.got.name}, {kind}, {s.codec} {s.width}x{s.height} at {s.rate_num}/{s.rate_den}"
+        if self.is_as_asked() {
+            return running
+        }
+        var out = "FALLBACK to {running}"
+        for c in self.changes() {
+            out.push_str("; {c}")
+        }
+        for r in self.refused {
+            out.push_str("; {r.name} refused: {r.why.text()}")
+        }
+        return out
+    }
+}
+
+/// Opens the first encoder that will, of ones that may be of different types:
+///
+/// ```text
+/// var attempt = Attempt.new(settings, true)
+/// if let outcome = attempt.open("NVENC", mut nvenc, settings) { ... }
+/// else if let outcome = attempt.open("software", mut software, smaller) { ... }
+/// else { report(attempt.refused) }
+/// ```
+pub struct Attempt {
+    asked: Settings
+    asked_hardware: bool
+    pub refused: List<Refusal> = []
+}
+
+impl Attempt {
+    pub fn new(asked: Settings, hardware: bool) -> Attempt {
+        return Attempt { asked: asked, asked_hardware: hardware }
+    }
+
+    /// Opens `e` with `settings`, which may ask for less than was wanted. `none` when it refuses,
+    /// and then `refused` has why.
+    pub fn open<E: Encoder>(mut self, name: String, e: mut E, settings: Settings) -> Outcome? {
+        match e.open(settings) {
+            ok(o) => return some(Outcome {
+                asked: self.asked, asked_hardware: self.asked_hardware, got: o, refused: self.refused.copy(),
+            }),
+            err(why) => {
+                self.refused.push(Refusal { name: name.copy(), settings: settings, why: why })
+                return none
+            }
+        }
+    }
+}

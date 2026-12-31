@@ -1,0 +1,249 @@
+// The streaming resampler in media.audio_resample: the length is exact, the pieces a sound comes in
+// change no bit, and what comes out is held against the same formula worked out frame by frame with no
+// table, and against tones that are known.
+module tests.audio_resample
+
+import audio_resample.{HIGHEST_RATE, LOWEST_RATE, MOST_DOWN, Resampler}
+import std.math.{exp, log10, PI, sin}
+import std.random.{Random}
+
+// Everything a resampler gives for `sound`, pushed and pulled in pieces of up to `piece` frames that
+// `random` picks, or in one if there's none. Each piece may be 0 frames.
+fn stream(r: mut Resampler, sound: List<f32>, channels: usize, piece: usize, seed: u64) -> List<f32> {
+    var random = Random.new(seed)
+    let n = sound.len() / channels
+    var out: List<f32> = []
+    var block: List<f32> = [0.0; (piece + 1) * channels]
+    var at: usize = 0
+    var ended = false
+    loop {
+        let push = random.index(piece + 1).min(n - at).min(r.space())
+        r.push(sound, at, push)
+        at += push
+        if at == n and not ended {
+            r.finish()
+            ended = true
+        }
+        let want = random.index(piece + 1)
+        let got = r.pull(mut block, 0, want)
+        for i in 0usize..got * channels {
+            out.push(block[i])
+        }
+        if ended and got == 0 and want > 0 {
+            return out
+        }
+    }
+}
+
+// The modified Bessel function of order 0, from its integral: the mean of `exp(x cos t)`.
+fn bessel(x: f64) -> f64 {
+    var sum = 0.0
+    for k in 0..200 {
+        // cosh, since the integral over the other half is the same with the sign turned.
+        let y = x * sin((f64(k) + 0.5) * PI / 400.0)
+        sum += (exp(y) + exp(-y)) / 2.0
+    }
+    return sum / 200.0
+}
+
+// Frame `n` out of a sound with one channel, from the formula in the docs: a sinc cut at the lower of
+// the two half rates, in a Kaiser window of 24 of its zeros each way, adding up to 1.
+fn slow_frame(sound: List<f32>, from: u32, to: u32, reach: usize, n: usize) -> f64 {
+    let place = u64(n) * u64(from)
+    let i = i64.wrap(place / u64(to))
+    let after = f64.nearest(place % u64(to)) / f64(to)
+    let cut = if from > to { f64(to) / f64(from) } else { 1.0 }
+    let first = i - i64.wrap(u64(reach)) + 1
+    var sum = 0.0
+    var weight = 0.0
+    for k in 0..i64.wrap(u64(2 * reach)) {
+        let j = first + k
+        let t = f64.nearest(j - i) - after
+        let x = t / f64.nearest(reach)
+        if x.abs() >= 1.0 {
+            continue
+        }
+        let s = if t == 0.0 { 1.0 } else { sin(PI * cut * t) / (PI * cut * t) }
+        let w = s * bessel(7.857 * (1.0 - x * x).sqrt())
+        weight += w
+        if j >= 0 and j < i64.wrap(u64(sound.len())) {
+            sum += w * f64(sound[usize.wrap(j)])
+        }
+    }
+    return sum / weight
+}
+
+fn tone(rate: u32, pitch: f64, n: usize) -> List<f32> {
+    var out: List<f32> = []
+    for i in 0usize..n {
+        out.push(f32.nearest(0.5 * sin(2.0 * PI * pitch * f64.nearest(i) / f64(rate))))
+    }
+    return out
+}
+
+// How far `out` is from `pitch` at `rate`, in decibels below the tone, leaving out both ends.
+fn noise(out: List<f32>, rate: u32, pitch: f64) -> f64 {
+    let ideal = tone(rate, pitch, out.len())
+    var error = 0.0
+    var signal = 0.0
+    for i in 200usize..out.len() - 200 {
+        let d = f64(out[i]) - f64(ideal[i])
+        error += d * d
+        signal += f64(ideal[i]) * f64(ideal[i])
+    }
+    return 10.0 * log10(error / signal)
+}
+
+fn main() {
+    // 05-AUD-RESAMPLE: the length is the frames whose time is before the end, whatever the pieces.
+    var random = Random.new(44100)
+    let rates: List<u32> = [8000, 11025, 16000, 22050, 32000, 44100, 48000, 88200, 96000, 192000, 384000, 44099]
+    var tried = 0
+    var wrong = 0
+    for from in rates {
+        for to in rates {
+            if from > to * MOST_DOWN {
+                continue
+            }
+            for n in [0usize, 1, random.index(500), 1000] {
+                var r = Resampler.new(from, to, 1, 300)!
+                var sound: List<f32> = []
+                for _ in 0usize..n {
+                    sound.push(f32.nearest(random.uniform(-1.0, 1.0)))
+                }
+                let out = stream(mut r, sound, 1, 300, random.next_u64())
+                let expected = (u64(n) * u64(to) + u64(from) - 1) / u64(from)
+                tried += 1
+                if u64(out.len()) != expected or r.pulled_frames() != expected or r.pushed_frames() != u64(n) {
+                    wrong += 1
+                }
+            }
+        }
+    }
+    println("{tried} lengths, {wrong} wrong")    // out: 552 lengths, 0 wrong
+
+    // Hours of it: silence costs little, and 5,000,000 frames are still exact.
+    var long = Resampler.new(44100, 48000, 2, 4096)!
+    var block: List<f32> = [1.0; 2 * 8192]
+    var pushed: u64 = 0
+    var pulled: u64 = 0
+    while pushed < 5000000 {
+        let n = long.space().min(usize.wrap(5000000 - pushed))
+        long.push_silence(n)
+        pushed += u64(n)
+        if pushed == 5000000 {
+            long.finish()
+        }
+        loop {
+            let n_out = long.pull(mut block, 0, 8192)
+            pulled += u64(n_out)
+            if n_out == 0 {
+                break
+            }
+        }
+    }
+    println("{pulled} {(5000000u64 * 48000 + 44099) / 44100} {block[0]}")    // out: 5442177 5442177 0.0
+
+    var said = List<String>()
+    // The pieces change no bit, and neither does what was in the resampler before it was cleared.
+    for (from, to) in [(44100u32, 48000u32), (48000, 44100), (48000, 48000), (96000, 16000), (8000, 384000), (44099, 48000)] {
+        var sound: List<f32> = []
+        for _ in 0..2 * 900 {
+            sound.push(f32.nearest(random.uniform(-1.0, 1.0)))
+        }
+        var once = Resampler.new(from, to, 2, 900)!
+        let whole = stream(mut once, sound, 2, 40000, 1)
+        var differ = 0
+        var pieces = Resampler.new(from, to, 2, 64)!
+        for (piece, seed) in [(1usize, 2u64), (7, 3), (64, 4), (500, 5)] {
+            pieces.clear()
+            if stream(mut pieces, sound, 2, piece, seed) != whole {
+                differ += 1
+            }
+        }
+        said.push("{from} to {to}: {differ}")
+    }
+    println(said.join("; "))
+    // out: 44100 to 48000: 0; 48000 to 44100: 0; 48000 to 48000: 0; 96000 to 16000: 0; 8000 to 384000: 0; 44099 to 48000: 0
+    said.clear()
+
+    // Against the formula, with noise as loud as it gets.
+    for (from, to, reach) in [(44100u32, 48000u32, 24usize), (48000, 44100, 28), (96000, 48000, 48), (44099, 48000, 24), (8000, 48000, 24)] {
+        var sound: List<f32> = []
+        for _ in 0..600 {
+            sound.push(f32.nearest(random.uniform(-1.0, 1.0)))
+        }
+        var r = Resampler.new(from, to, 1, 600)!
+        let out = stream(mut r, sound, 1, 100, 9)
+        var most = 0.0
+        for n in 0usize..out.len() {
+            most = most.max((f64(out[n]) - slow_frame(sound, from, to, reach, n)).abs())
+        }
+        // 2^-15 is one step of 16 bits.
+        said.push("{r.reach_frames()} {most < 1.0 / 65536.0}")
+    }
+    println(said.join(" "))    // out: 24 true 28 true 48 true 24 true 24 true
+    said.clear()
+
+    // Known tones come out as themselves, and what the lower rate can't hold doesn't come back as
+    // another.
+    for (from, to, pitch) in [(44100u32, 48000u32, 997.0), (48000, 44100, 10007.0), (44100, 48000, 18000.0), (96000, 48000, 997.0), (48000, 192000, 15000.0)] {
+        var r = Resampler.new(from, to, 1, 4800)!
+        let out = stream(mut r, tone(from, pitch, 4800), 1, 1000, 6)
+        said.push("{noise(out, to, pitch) < -80.0}")
+    }
+    println(said.join(" "))    // out: true true true true true
+    var down = Resampler.new(96000, 48000, 1, 4800)!
+    let gone = stream(mut down, tone(96000, 27000.0, 4800), 1, 1000, 6)
+    var loudest = 0.0f32
+    for x in gone[100..2300] {
+        loudest = loudest.max(x.abs())
+    }
+    println("{loudest < 0.5 * 0.0001}")    // out: true
+
+    // At the same rate a sample stays what it is, and a sound with one channel goes to both.
+    var same = Resampler.new(48000, 48000, 2, 10)!
+    same.push_mono([0.1, -0.2, 0.3], 1, 2)
+    same.push([0.5, 0.6, 0.7, 0.8], 1, 1)
+    same.push_silence(1)
+    same.finish()
+    var few: List<f32> = [9.0; 10]
+    println("{same.pull(mut few, 1, 4)} {few}")    // out: 4 [9.0, 9.0, -0.2, -0.2, 0.3, 0.3, 0.7, 0.8, 0.0, 0.0]
+    println("{same.pull(mut few, 0, 5)} {same.space()}")    // out: 0 0
+
+    // A clock that's 0.05% fast: a second of its frames is less than a second, by just that, and it
+    // can change on the way without a jump.
+    var off = Resampler.new(48000, 48000, 1, 48048)!
+    off.set_off(1000000)
+    off.push(tone(48000, 440.0, 48048), 0, 48048)
+    off.finish()
+    var second: List<f32> = [0.0; 48200]
+    let half = off.pull(mut second, 0, 24000)
+    off.set_off(0)
+    let rest = off.pull(mut second, half, 24100)
+    // 24,000 frames were 24,024 of its own.
+    println("{half} {rest} {off.ahead()}")    // out: 24000 24024 0.0
+    var step = 0.0f32
+    for i in 1usize..48024 {
+        step = step.max((second[i] - second[i - 1]).abs())
+    }
+    println("{step < 0.5 * 0.0577}")    // out: true
+
+    for (from, to, channels, most) in [(7999u32, 48000u32, 1u32, 1usize), (48000, 384001, 1, 1), (384000, 8000, 1, 1), (8000, 8000, 0, 1), (8000, 8000, 9, 1), (8000, 8000, 1, 0)] {
+        match Resampler.new(from, to, channels, most) {
+            ok(_) => println("made"),
+            err(e) => println(e),
+        }
+    }
+    // out: 7999 frames a second isn't from 8000 to 384000
+    // out: 384001 frames a second isn't from 8000 to 384000
+    // out: 384000 to 8000 frames a second is over 16 times down
+    // out: 0 channels isn't from 1 to 8
+    // out: 9 channels isn't from 1 to 8
+    // out: it has to have room for at least 1 frame
+    println("{LOWEST_RATE} {HIGHEST_RATE}")    // out: 8000 384000
+    var full = Resampler.new(8000, 8000, 1, 100)!
+    let space = full.space()
+    full.push_silence(space)
+    full.push_silence(1)    // panic: there's room for 0 frames, not 1
+}

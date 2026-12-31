@@ -1,0 +1,121 @@
+// The whole recorder with nothing going wrong: frames and sound are made up, encoded and retained, a
+// stretch is picked and saved, and the clip is decoded and held against the one that the plain recorder
+// makes, picture by picture.
+module tests.end_to_end
+
+import media.fake.files.{FakeFiles}
+import media.picture.{converted, scene}
+import media.time.{TICKS}
+import replay.reference.{Reference}
+import std.random.{Random}
+
+import clip.{Clip, difference, Input, play, sequential}
+import pipeline.{Pipeline, SOUND, sound_of, STATUS, STOP}
+import rig.{config, disk, encoder, plan, recorder, Rig, settings}
+
+/// Frames and sound of the first `seconds`, in the order of their times, as they're recorded when
+/// nothing is dropped.
+fn everything(seconds: i64) -> List<Input> {
+    var out = List<Input>()
+    var (frame, sound) = (0i64, 0i64)
+    while frame < seconds * 60 {
+        if (sound + 1) * SOUND <= frame * (TICKS / 60) {
+            out.push(Input.Sound(u64.wrap(sound)))
+            sound += 1
+        } else {
+            out.push(Input.Video(u64.wrap(frame)))
+            frame += 1
+        }
+    }
+    return out
+}
+
+/// Holds each picture and sound against what was made up, with no encoder in between.
+fn is_true(c: Clip) -> bool {
+    let format = settings().format
+    for s in c.shown {
+        if s.pts != i64.wrap(s.id) * (TICKS / 60) or s.duration != TICKS / 60 or s.picture != converted(scene(s.id, 64, 32), format)! {
+            return false
+        }
+    }
+    return c.heard.all(|p| p == sound_of(p.id))
+}
+
+fn main() {
+    // 06-E2E-GENERATE, RETAIN, SELECT and SAVE, and 05-WIN-SYNTH.
+    var r = Rig.new(recorder(plan(1)))
+    println("{r.p.state()} {r.p.start(0)} {r.p.state()}")    // out: Stopped true Running
+    r.run(8000)
+    let first = r.save(3000, "one")
+    println(r.wait(first))    // out: done clips/one
+    println("{r.said(r.ask(STATUS, []))}")    // out:
+    r.turn()
+    let t = r.p.tally
+    println("{t.frames} {t.dropped} {r.p.lost()} {t.video} {t.sound} {t.refused} {t.silent}")    // out: 482 0 0 478 375 0 0
+    println("{r.begun[0].video} {r.begun[0].sound} {r.p.highest()}")    // out: 478 374 [1, 1, 3, 1, 1, 2, 2]
+
+    // The frames stay on the device all the way: no copy to the computer's memory, two for each frame.
+    let c = r.p.copies()
+    println("{c.avoided_readback()} {c.gpu_to_gpu.times} {c.text()}")    // out: true 962 CPU to GPU 0 of 0 bytes, GPU to CPU 0 of 0 bytes, GPU to GPU 962 of 2955264 bytes, inside the driver unknown: no readback to the CPU, not zero copy
+
+    // 06-E2E-DECODE and 06-CTL-CONTENT: what's shown and heard, when and for how long, on how many tracks.
+    let clip = play(mut r.p.files, "clips/one")!
+    println("{clip.tracks} tracks, {clip.shown.len()} pictures from {clip.shown[0].id}, {clip.heard.len()} sounds, {clip.duration() * 1000 / TICKS} ms")
+    // out: 2 tracks, 208 pictures from 270, 164 sounds, 3466 ms
+    let all = everything(20)
+    let plain = sequential(settings(), all, r.begun[0].video, r.begun[0].sound, config(), 3 * TICKS)!
+    println("{difference(clip, plain)} {is_true(clip)}")    // out: none true
+
+    // What's compared is what's in it: a picture, a sound, a time or a track that's another is found.
+    var other = plain.copy()
+    other.shown[7].picture.data[100] ^= 1
+    println("{difference(clip, other)}")    // out: some(frame 277 looks different)
+    other = plain.copy()
+    other.shown[7].pts += 1
+    println("{difference(clip, other)}")    // out: some(picture 7 is frame 277 at 3257520000 and frame 277 at 3257520001)
+    other = plain.copy()
+    other.heard[3].data[0] ^= 1
+    println("{difference(clip, other)}")    // out: some(sound 3 is 213 at 3206246400 and 213 at 3206246400, or sounds different)
+    other = plain.copy()
+    other.tracks = 1
+    println("{difference(clip, other)}")    // out: some(2 tracks and 1)
+
+    // The last of it is saved after it has stopped, when all that was inside has come out.
+    println(r.said(r.ask(STOP, [])))    // out:
+    r.run(500)
+    let last = r.save(2000, "two")
+    println("{r.wait(last)} {r.p.state()} {r.p.surfaces()} {r.p.encoder.waiting()}")    // out: done clips/two Stopped 0 0
+    let end = play(mut r.p.files, "clips/two")!
+    let (videos, sounds) = (r.p.tally.video, r.p.tally.sound)
+    println("{videos == r.p.tally.frames} {end.shown[end.shown.len() - 1].id + 1 == r.p.tally.frames}")    // out: true true
+    println("{difference(end, sequential(settings(), all[..usize.wrap(videos + sounds)].copy(), videos, sounds, config(), 2 * TICKS)!)} {is_true(end)}")
+    // out: none true
+    println("{r.p.machine.path()}")    // out: Stopped Startup Running Draining Stopped
+
+    // The same with turns of any length, slow and mixed-up encoders and other lengths, at 40 moments.
+    var random = Random.new(5)
+    var saved = 0
+    for round in 0..8u64 {
+        let p = Pipeline.new(plan(round + 1), encoder(), Reference.new(config(), 2), disk())
+        var q: Rig<Reference, FakeFiles> = Rig.new(p)
+        _ = q.p.start(0)
+        for n in 0..5 {
+            q.step = 1000000 * (1 + random.next_u64() % 12)
+            q.run(300 + random.next_u64() % 2500)
+            let ms = 1 + i64.wrap(random.next_u64() % 6000)
+            let number = q.save(ms, "{n}")
+            let said = q.wait(number)
+            assert(said == "done clips/{n}", said)
+            let begun = q.begun[usize.wrap(n)]
+            let made = play(mut q.p.files, "clips/{n}")!
+            let same = sequential(settings(), all, begun.video, begun.sound, config(), ms * (TICKS / 1000))!
+            if let d = difference(made, same) {
+                println("round {round}, save {n}: {d}")
+            }
+            assert(is_true(made))
+            saved += 1
+        }
+        assert(q.p.tally.dropped == 0 and q.p.lost() == 0)
+    }
+    println("{saved}")    // out: 40
+}

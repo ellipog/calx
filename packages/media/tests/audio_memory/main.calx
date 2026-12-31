@@ -1,0 +1,79 @@
+// Once a track is made, sound goes through it with no more memory asked for: packets, silence, gaps,
+// overlaps, a clock that's off and mixing. Only opening another device makes something. The synthetic
+// input and mixer run on this thread, so its runtime counters see every Calx allocation along the way.
+// mode: once
+import media.audio.{Gain, Mixer, pack, SampleFormat, unpack}
+import media.audio_input.{Listener}
+import media.audio_synthetic.{Act, Synthetic, SyntheticDevice}
+import media.audio_track.{TrackOptions}
+import media.time.{TICKS}
+import std.probe.{Counts}
+
+fn asked() -> u64 {
+    return unsafe { Counts.now() }.allocations
+}
+
+fn main() {
+    let first = asked()
+    var block: List<f32> = [0.0; 960]
+    assert(asked() > first, "the counter missed the sample buffer")
+    let ms = TICKS / 1000
+    let acts: List<Act> = [
+        Act.Shake(ms), Act.Play(200), Act.Lose(333), Act.Play(20), Act.Mute(20), Act.Rest(700 * ms), Act.Play(20),
+        Act.Delay(300 * ms), Act.Play(60), Act.Rest(60 * TICKS), Act.Play(200), Act.Unplug,
+    ]
+    let devices: List<SyntheticDevice> = [
+        SyntheticDevice { ppb: 300000, acts: acts },
+        SyntheticDevice { rate: 44100, packet: 441, channels: 1, acts: [Act.Play(200), Act.Rest(TICKS), Act.Play(200)] },
+    ]
+    var l = Listener.new(Synthetic.new(devices, 0), TrackOptions { most: 480, start: 0 })!
+    var mixer = Mixer.new(960)
+    var mixed: List<i16> = [0; 960]
+    var bytes: List<u8> = [0; 960 * 3]
+    var frames: usize = 0
+    var steps = 0
+    var opened: List<u64> = [0; 8]
+    var opens: usize = 0
+    var start = asked()
+    var running: u64 = 0
+    while not l.input.is_over() {
+        let before = asked()
+        var is_opened = false
+        // Once, in the minute's rest, nobody looks for so long that the gap isn't filled.
+        let wait = if steps == 400 { 20 * TICKS } else { 100 * ms }
+        match l.step(wait)! {
+            Opened(_) => is_opened = true,
+            _ => steps += 1,
+        }
+        if is_opened {
+            opened[opens] = asked() - before
+            opens += 1
+        } else {
+            running += asked() - before
+        }
+        start = asked()
+        loop {
+            let b = l.pull(mut block, 0, 480)
+            if b.frames == 0 {
+                break
+            }
+            frames += b.frames
+            let n = b.frames * 2
+            mixer.start(n)
+            mixer.add_part(block, n, Gain.times(0.7))
+            mixer.add_part(mixed, n, Gain.times(0.2))
+            _ = mixer.finish(mut mixed)
+            pack(mut bytes, block, SampleFormat.I24, n)
+            unpack(mut block, bytes, SampleFormat.I24, n)
+        }
+        running += asked() - start
+    }
+    let c = l.counts()
+    println("{steps > 1000} {frames > 1000000} {c.broken} {c.skips} {c.dropped > 0} {c.filled > 0}")    // out: true true 1 1 true true
+    println("{running} {opens} {opened[0] > 0 and opened[1] > 0}")    // out: 0 2 true
+
+    // The counter does see one.
+    let before = asked()
+    block = [1.0; 1000]
+    println("{asked() - before} {block.len()}")    // out: 1 1000
+}
