@@ -609,7 +609,8 @@ std::string fish() {
     for (const Option& o : options()) {
         std::string name = o.name, value = o.value;
         out += after(o.commands) + (name[1] == '-' ? " -l " + name.substr(2) : " -s " + name.substr(1));
-        if (!value.empty()) out += " -r";
+        // With -x fish offers no files of its own after it.
+        if (!value.empty()) out += value == "file" ? " -r" : " -x";
         if (value == "target") out += " -a '" + targets() + "'";
         if (value == "level") out += " -a '" + cpu_names() + "'";
         if (value == "file") out += " -F";
