@@ -21,6 +21,13 @@ int cx_backtrace(void** frames, int cap);
 long cx_linux_random(void* to, size_t n);
 #endif
 
+#ifndef _WIN32
+/* Whether `uid`, as the system gave it, is one user's, and 0 if `dir` is a folder of this program's
+ * user that others can't use, or else what's wrong, as errno has it (calx_rt_sys.c). */
+int cx_is_one_user(unsigned uid);
+int cx_own_folder(const char* dir);
+#endif
+
 #define CTX_FRAMES 16
 #define CTX_TEXT 64
 #define CTX_VALUES 4

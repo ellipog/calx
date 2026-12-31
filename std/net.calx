@@ -780,7 +780,8 @@ impl Net {
     /// `Confine` may only if its confinement's name is in `allow`, since an AppContainer opens
     /// nothing it isn't given; on Linux and macOS any of this user's programs may, confined or
     /// not. A name another listener has fails with `AddressInUse`; a Unix socket a program that
-    /// has ended left behind is taken over.
+    /// has ended left behind is taken over. Fails with `Os` on Linux and macOS if the folder the
+    /// names are in is another user's or open to others.
     pub fn listen_local(self, name: String, allow: List<String> = []) ! NetError {
         var list = String()
         for a in allow {
@@ -796,7 +797,8 @@ impl Net {
 
     /// Opens a connection to the local socket `name`, as `listen_local` names them. A poll reports
     /// `Connected`, and what's written before then waits. Fails with `Refused` if nothing listens
-    /// there, and `BadAddress` if it can't be a name.
+    /// there, `BadAddress` if it can't be a name, and `Os` on Linux and macOS if the folder the
+    /// names are in is another user's or open to others (CLX-1041).
     pub fn connect_local(self, name: String) -> Conn ! NetError {
         let id = unsafe { cx_net_connect_local(self.handle, name.as_ptr(), name.len()) }
         if id == 0xFFFFFFFF {
@@ -1026,9 +1028,10 @@ impl Net {
 
     /// Who's at the other end of a local connection, one of `listen_local`, `connect_local` or
     /// `pair`, as the system knows it and not as the other program says. A client asks before it
-    /// trusts what answers, since another user's program can take a listener's name before the one
-    /// that's meant to have it. `BadAddress` for a connection that isn't local or isn't open, so ask
-    /// at `Accepted` or `Connected`: a program that says something and ends is soon gone.
+    /// trusts what answers, since on Windows, or at a path in a folder others may write to, another
+    /// user's program can take a listener's place before the one that's meant to have it.
+    /// `BadAddress` for a connection that isn't local or isn't open, so ask at `Accepted` or
+    /// `Connected`: a program that says something and ends is soon gone.
     @track_caller
     pub fn local_peer(self, conn: Conn) -> LocalPeer ! NetError {
         let id = self.id_of(conn)
