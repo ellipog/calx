@@ -4,14 +4,17 @@
 /// thread, which calls `poll`. The rules of the messages are in `media.control`, and what's added here
 /// is the connection:
 ///
-/// - **Who may connect.** The system lets only this user's programs open the socket, or a confined one
-///   that's named. Both ends then ask it who's at the other, and close at once if that's another user:
-///   a name can be taken by someone else's program before the host has it.
+/// - **Who may connect.** The system lets only this user's programs open the socket. Both ends then ask
+///   it who's at the other, and close at once unless it says that this is one of them: on Windows
+///   someone else's program can take a name before the host has it. There it can't say so of a
+///   socket at a path, for a client that's confined, nor of a host with more rights than its client, so
+///   those don't work. `std.net`'s `local_peer` has the details.
 /// - **When it breaks**, the remote connects again by itself, up to ten times a second, and sends every
 ///   request again whose time isn't over. The host does each once all the same.
 /// - **An answer** goes to the connection its client was last heard from on. If there's none now, the
 ///   client gets it when it's back and asks again.
-/// - **What isn't a message** ends its connection.
+/// - **What isn't a message** ends its connection, as does a client that asks on and doesn't read the
+///   answers.
 import std.net.{Conn, Event as Happening, LocalPeer, Net, NetError, Waker}
 import std.random.{Random}
 import std.time.{Instant}
@@ -41,7 +44,8 @@ struct Peer {
 
 pub struct HostCounts {
     pub accepted: u64 = 0
-    /// Connections that were closed for being another user's, one too many, or not making sense.
+    /// Connections that were closed for being another user's, one too many, or not making sense, which
+    /// not reading the answers is too.
     pub others: u64 = 0
     pub crowded: u64 = 0
     pub broken: u64 = 0
@@ -52,6 +56,8 @@ pub struct Host {
     net: Net
     server: Server
     most: usize
+    /// How many bytes may wait for one client to read them.
+    room: usize
     start: Instant
     peers: List<Peer> = []
     happened: List<Happening> = []
@@ -72,7 +78,10 @@ impl Host {
             err(NetError.BadAddress) => fail LinkError.BadName,
             err(e) => fail LinkError.Net(e),
         }
-        return Host { net: net, server: Server.new(session, limits), most: most, start: clock() }
+        let server = Server.new(session, limits)
+        // Enough for all the answers that are kept for a client.
+        let room = server.largest().saturating_mul(limits.answers).max(1 << 20)
+        return Host { net: net, server: server, most: most, room: room, start: clock() }
     }
 
     fn now(self) -> u64 {
@@ -154,12 +163,28 @@ impl Host {
                     let now = self.now()
                     match self.server.receive(m, now) {
                         Do(command) => commands.push(command),
-                        Send(answer) => self.net.write(c, answer),
+                        Send(answer) => {
+                            if not self.tell(c, answer) {
+                                return
+                            }
+                        }
                         Wait => {}
                     }
                 }
             }
         }
+    }
+
+    /// Sends an answer, or ends the connection if too many wait there already.
+    fn tell(mut self, c: Conn, answer: List<u8>) -> bool {
+        if self.net.queued(c) > self.room {
+            self.counts.broken += 1
+            self.net.abort(c)
+            self.peers.retain(|p| p.conn != c)
+            return false
+        }
+        self.net.write(c, answer)
+        return true
     }
 
     /// Whether a command may still be started. If not, its client has been told so.
@@ -177,7 +202,7 @@ impl Host {
         }
     }
 
-    fn send(self, client: u64, answer: List<u8>) {
+    fn send(mut self, client: u64, answer: List<u8>) {
         // The newest connection comes last.
         var to: Conn? = none
         for p in self.peers {
@@ -186,7 +211,7 @@ impl Host {
             }
         }
         if let c = to {
-            self.net.write(c, answer)
+            _ = self.tell(c, answer)
         }
     }
 
@@ -205,13 +230,15 @@ impl Host {
 pub enum LinkState {
     /// Nobody listens under the name, or the connection broke. It goes on trying.
     Away
-    /// A program of another user has the name. Nothing was sent to it, and nothing is tried again.
+    /// What has the name can't be told to be this user's program: it's another's, or one that was just
+    /// ending. Nothing was sent to it. It's looked at again once a second.
     OtherUser
     Connected
 }
 
-/// How long it waits before it tries to connect again.
+/// How long it waits before it tries to connect again, and after it found another user's program.
 const AGAIN: u64 = 100000000
+const AGAIN_OTHER: u64 = 1000000000
 
 /// The end that tells the other what to do.
 pub struct Remote {
@@ -275,18 +302,18 @@ impl Remote {
 
     fn connect(mut self) {
         let now = self.now()
-        if self.state == LinkState.OtherUser {
-            return
-        }
         if let t = self.tried {
-            if now - t < AGAIN {
+            if now - t < (if self.state == LinkState.OtherUser { AGAIN_OTHER } else { AGAIN }) {
                 return
             }
         }
         self.tried = some(now)
         let c = match self.net.connect_local(self.name) {
             ok(c) => c,
-            err(_) => return,
+            err(_) => {
+                self.state = LinkState.Away
+                return
+            }
         }
         self.conn = some(c)
         self.pieces = Pieces.new(self.pieces.largest())
@@ -299,7 +326,9 @@ impl Remote {
         if self.conn == none {
             self.connect()
         }
-        let wait = if self.conn == none and self.state != LinkState.OtherUser { timeout_ms.min(i64.wrap(AGAIN / 1000000)) } else { timeout_ms }
+        // Without an end, or with one that's far, it still has to try again.
+        let step = i64.wrap(AGAIN / 1000000)
+        let wait = if self.conn == none and (timeout_ms < 0 or timeout_ms > step) { step } else { timeout_ms }
         self.net.poll(wait, mut self.happened)
         let happened = self.happened.copy()
         for e in happened {
@@ -360,6 +389,67 @@ impl Remote {
         self.state = LinkState.Away
         _ = self.net.drain(1000)
     }
+}
+
+/// A client that asks again and again and never reads what it's told doesn't fill the host's memory.
+@test
+fn a_client_that_does_not_read_is_let_go() ! NetError {
+    var r = Random.system()
+    let name = "calx-link-{r.next_u64()}"
+    var h = Host.open(name, 1, Limits { size: 1000 }, 2)!
+    let other = try Net.new()
+    let mine = try other.connect_local(name)
+    var client = Client.new(5, 1000)
+    other.write(mine, client.hello(0, 1000000000).1)
+    var events = List<Happening>()
+    while client.session() == 0 {
+        other.poll(1, mut events)
+        _ = h.poll(1)
+        var got = List<u8>()
+        if other.read(mine, mut got) > 0 {
+            _ = client.receive(got)
+        }
+    }
+    let one = client.request(1, [], 0, 4000000000)!.1
+    var many = List<u8>()
+    for _ in 0..20000 {
+        many.extend(one)
+    }
+    other.write(mine, many)
+    for _ in 0..5000 {
+        _ = other.drain(1)
+        for c in h.poll(1) {
+            h.finish(c, Answer.Done([7; 1000]))
+        }
+        for p in h.peers {
+            // One poll's worth of answers may come on top.
+            assert(h.net.queued(p.conn) <= h.room + 2000)
+        }
+        if h.counts.broken > 0 {
+            break
+        }
+    }
+    assert(h.counts.broken == 1 and h.peers.is_empty())
+}
+
+/// What was another's a moment ago can be the host again.
+@test
+fn another_users_name_is_looked_at_again() {
+    var r = Random.system()
+    let name = "calx-link-{r.next_u64()}"
+    var remote = Remote.new(name, 5, 1000)!
+    // With nobody there it comes back, as it has to try again.
+    assert(remote.poll(-1).is_empty() and remote.is() == LinkState.Away)
+    var h = Host.open(name, 9, Limits { size: 1000 }, 2)!
+    remote.state = LinkState.OtherUser
+    remote.tried = some(remote.now())
+    _ = remote.hello(20000)
+    assert(remote.poll(1).is_empty() and remote.is() == LinkState.OtherUser)
+    while remote.session() == 0 and remote.now() < 20000000000 {
+        _ = h.poll(1)
+        _ = remote.poll(1)
+    }
+    assert(remote.is() == LinkState.Connected and remote.session() == 9)
 }
 
 // Another user's program can't be had in a test, so what the system says of one is made up here. The

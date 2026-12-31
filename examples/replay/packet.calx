@@ -100,7 +100,7 @@ pub struct Config {
 
 impl Config {
     pub fn is_valid(self) -> bool {
-        return self.packets > 0 and self.packets <= 1 << 24 and self.bytes > 0 and self.bytes <= 1 << 40 and
+        return self.packets > 0 and self.packets <= 1 << 24 and self.bytes > 0 and u64(self.bytes) <= 1 << 40 and
             self.keep > 0 and self.keep < FURTHEST and self.tolerance >= 0 and self.tolerance < FURTHEST and
             self.tracks > 0 and self.tracks <= TRACKS
     }

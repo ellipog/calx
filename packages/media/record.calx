@@ -159,7 +159,7 @@ impl Scanner {
     pub fn open<F: Files>(files: mut F, path: String, holds: Holds) -> Scanner? ! FsError {
         let size = try files.size(path)
         var s = Scanner { path: path.copy(), size: size, at: u64(START), counted: Writer.new(holds) }
-        let begin = try s.bytes(mut files, 0, START.min(usize.wrap(size)))
+        let begin = try s.bytes(mut files, 0, usize.wrap(size.min(u64(START))))
         if begin != begins(holds)[..begin.len()] {
             return none
         }
@@ -245,6 +245,11 @@ impl Scanner {
             id: get(body, 0, 8), pts: i64.wrap(get(body, 8, 8)), dts: i64.wrap(get(body, 16, 8)), duration: i64.wrap(get(body, 24, 8)),
             track: body[32], key: body[33] == 1, data: body[BODY..],
         })
+    }
+
+    /// How many bytes the file has.
+    pub fn whole_size(self) -> u64 {
+        return self.size
     }
 
     /// How many bytes of the file have been read as whole records.

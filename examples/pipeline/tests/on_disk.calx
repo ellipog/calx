@@ -102,7 +102,7 @@ fn main() {
     let found = recover(mut files, state, 502)!
     println("{found.finished} {found.strange} {found.failed} {found.unfinished.len()} {found.leftovers.len()}")    // out: [] [] [] 1 1
     let u = found.unfinished[0].copy()
-    let l = found.leftovers[0]
+    let l = found.leftovers[0].copy()
     println("{u.name} {u.id} {u.left != none} {l.session} {l.segments > 5} {l.left != none}")    // out: half SaveId { session: 501, id: 1 } true 501 true true
 
     // The save that wasn't done becomes a clip of what there is of it, which is how the whole one starts.

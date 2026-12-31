@@ -1,0 +1,23 @@
+// The package media and its pipeline example compile for a 32-bit computer too. The other tests of the
+// package run it only on the computer they're on, whatever target the suite was given.
+// mode: once
+import std.env.{variable}
+import std.fs.{list}
+import std.process.{Command}
+
+fn main() {
+    var files: List<String> = ["examples/pipeline/main.calx"]
+    for name in list("packages/media/tests")! {
+        if name.ends_with(".calx") {
+            files.push("packages/media/tests/{name}")
+        }
+    }
+    // They were found.
+    assert(files.len() > 15)
+    for file in files {
+        let o = Command.new(variable("CALX") ?? String("calx")).args(["check", "--target", "armv7-linux", file.copy()]).output()!
+        if not o.status.success() {
+            println("{file}: {o.text()}{o.error_text()}")
+        }
+    }
+}

@@ -58,8 +58,73 @@ fn retirement_limit() {
     }
 }
 
+/// Asks for something and has it done, and gives what the client hears.
+fn do_one(s: mut Server, c: mut Client, now: u64) -> String {
+    return match s.receive(c.request(1, [], now, MS)!.1, now) {
+        Do(x) => "{c.receive(s.finish(x, Answer.Done([]))!)}",
+        Wait => "wait",
+        Send(m) => "{c.receive(m)}",
+    }
+}
+
+// A client that stays, and more others than are kept, one after another. It's let go meanwhile, and
+// whatever it asks for next is still done, but nothing it asked for before is done again.
+fn many_clients() {
+    var s = Server.new(5, Limits { size: 100, clients: 4 })
+    var stays = Client.new(100000, 100)
+    greet(mut s, mut stays)
+    let old = stays.request(1, [], 0, MS)!.1
+    let done = command(mut s, old, 0)
+    _ = s.finish(done, Answer.Done([]))
+    for id in 1u64..3000 {
+        let now = id * 2 * MS
+        var c = Client.new(id, 100)
+        greet(mut s, mut c)
+        let heard = do_one(mut s, mut c, now)
+        assert(heard == "[Answered(2, Done([]))]", heard)
+        if id == 20 {
+            let again = say(mut s, mut stays, old, now)
+            assert(again == "[Answered(2, Refused(Forgotten))]", again)
+            let next = do_one(mut s, mut stays, now)
+            assert(next == "[Answered(3, Done([]))]", next)
+        }
+    }
+
+    // Asking for the session counts as being there.
+    var t = Server.new(5, Limits { size: 100, clients: 2 })
+    var (a, b, c) = (Client.new(1, 100), Client.new(2, 100), Client.new(3, 100))
+    greet(mut t, mut a)
+    greet(mut t, mut b)
+    greet(mut t, mut c)
+    let kept = a.request(1, [], 0, MS)!.1
+    let seven = command(mut t, kept, 0)
+    _ = t.finish(seven, Answer.Done([7]))
+    _ = do_one(mut t, mut b, 0)
+    greet(mut t, mut a)
+    _ = do_one(mut t, mut c, 0)
+    match t.receive(kept, 0) {
+        Send(_) => {}
+        _ => panic("it was done twice"),
+    }
+    assert(t.counts().repeated == 1)
+}
+
+// An answer that the client wouldn't read is told as a failure, and what fits is sent.
+fn large_answers() {
+    var s = Server.new(5, Limits { size: 100 })
+    var c = Client.new(1, 100)
+    greet(mut s, mut c)
+    for (size, want) in [(100usize, 1), (101usize, 2)] {
+        let x = command(mut s, c.request(1, [], 0, MS)!.1, 0)
+        let m = s.finish(x, Answer.Done([7u8; 101][..size]))!
+        assert(m.len() <= s.largest() and i32(m[6]) == want)
+    }
+}
+
 fn main() {
     retirement_limit()
+    many_clients()
+    large_answers()
     let limits = Limits { size: 100, running: 3, answers: 4, clients: 2 }
     var s = Server.new(1000, limits)
     var c = Client.new(7, 100)

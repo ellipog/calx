@@ -39,7 +39,7 @@ A packet that can't be taken is refused: one the store has no room for while sav
 
 | | In memory | On a disk |
 | --- | --- | --- |
-| The program's memory | All of it, from the start | `buffer`, and some 56 bytes for each packet |
+| The program's memory | All of it, from the start | `buffer`, and some 72 bytes for each packet |
 | Written to the disk | Only what's saved | Everything that's recorded, saved or not |
 | 20 megabits a second for a day | Nothing | 216 GB, of the few hundred TB that an SSD takes |
 | The system's file cache | Only while saving | Has much of it, which looks like used memory, and gives it up when a program needs it |
@@ -60,6 +60,10 @@ The plan has to say the store's `segment`, and `packets` is a limit of its own, 
 A save holds on to what it needs from the moment it's begun, while recording goes on. `SaveJob.step` writes a little at a time, so it can take turns with something else.
 
 A clip is written as `.NAME.ID.part`, synced, and then given its name in one step that never replaces a file. If anything goes wrong on the way, a full disk too, the `.part` is removed and `step` fails: there's a whole clip under that name, or none. When the program itself is ended, a note in the store's folder says what was being written. `recover` finds it the next time, and reports it with what can still be played of it. Nothing of it is gone until `rescue` or `discard` is called.
+
+The store's folder is for one program at a time. Call `store.claim` on it before the first save and before `recover`, also when the recording itself is kept in memory. Without it, a second copy of the program takes a save that's still being written for one that was left, and can remove it.
+
+`recover` reports each stretch of a session that can be played in `Leftover.stretches`. There's more than one after a cut, and where a segment is damaged or can't be read. `rescue_session` saves the newest, or the one that's asked for. `rescue` can give a clip another name, for when its own is taken by now. While the folder of a clip isn't there, as with a drive that was unplugged, its note is in `Found.failed` with `NotFound`, and `discard` leaves it.
 
 Use a different save ID for each job. A collision leaves the earlier job and its files alone. After a crash, a draft note, a part without a matching save ID or a segment without a matching session and number appears in `Found.strange`. Keep these files for inspection. If a part cannot be identified, `discard` leaves both it and its note and reports `Denied`.
 
@@ -122,7 +126,9 @@ Only files of the package's own are ever removed: plain files with a name of its
 
 `control` has the rules, and touches neither a clock nor a connection: a version in front, a size limit, a number for each request, one outcome for each however often it's sent, time limits, answers that come late, and a session number that tells a restarted program from the one before, and never leads back to that. `link` carries them over a local socket that only programs of the same user can open, checks who's at the other end, and connects again when it breaks.
 
-When the program that controls goes away, nothing else changes. What it asked for is done, and it hears of it when it's back.
+When the program that controls goes away, nothing else changes. What it asked for is done. The same `Remote` hears of it once it's connected again. A program that was started again has a new client number, and has to ask how things are.
+
+The server keeps the last answers of `Limits.clients` clients. One that others pushed out can go on asking for new things, but a repeat of an old request is `Forgotten`. It also remembers the numbers of 1024 clients that were pushed out. A new client gets `Busy` only when all of those still have a request whose time isn't over.
 
 ## Made-up devices
 

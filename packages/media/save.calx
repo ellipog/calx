@@ -14,6 +14,11 @@
 /// **What's left.** `recover` looks for what earlier sessions left and changes only what's sure: it
 /// removes the note of a clip that's whole. The rest it reports, and nothing of it is gone until
 /// `rescue` or `discard` is called.
+///
+/// **One program at a time.** All of this is for the program that has the store's folder, which
+/// `store.claim` sees to. To another one, a save that's still being written looks like one that was
+/// left, and it could remove it. So claim the folder before the first save and before `recover`, also
+/// when the recording itself is kept in memory.
 import replay.packet.{Config, FURTHEST, Replay, Selection, Status}
 import std.fs.{FsError, Kind}
 
@@ -171,7 +176,14 @@ impl Part {
         try files.sync(draft)
         self.file = none
         try files.close(draft)
-        try files.commit("{note}.new", note)
+        if let err(e) = files.commit("{note}.new", note) {
+            // It can have its name though the wait for the disk failed. Another job's is `Exists`.
+            match files.kind("{note}.new") {
+                ok(none) if e != FsError.Exists => self.owned = Owned.Note,
+                _ => {}
+            }
+            fail e
+        }
         self.owned = Owned.Note
         self.file = some(try files.create(self.place.part()))
         self.owned = Owned.NoteAndPart
@@ -209,16 +221,19 @@ impl Part {
     }
 
     /// Gives the clip its name. When that fails there's nothing left of it, unless the disk doesn't
-    /// let go of it, and then the note stays too.
+    /// let go of it, or doesn't say whether it has its name, and then the note stays too.
     fn finish<F: Files>(mut self, files: mut F) ! SaveError {
         if let err(e) = self.end(mut files) {
-            if self.has_name(mut files) {
-                // Only the last wait for the disk failed. The note stays, so the next session looks at
-                // the clip again.
-                self.owned = Owned.Nothing
-                return
+            match self.has_name(mut files) {
+                ok(true) => {
+                    // Only the last wait for the disk failed. The note stays, so the next session looks
+                    // at the clip again.
+                    self.owned = Owned.Nothing
+                    return
+                }
+                ok(false) => self.discard(mut files),
+                err(_) => self.owned = Owned.Nothing,
             }
-            self.discard(mut files)
             fail if e == FsError.Exists { SaveError.Taken } else { why(e) }
         }
         // The clip is there. If its note can't be removed, `recover` does that.
@@ -227,15 +242,12 @@ impl Part {
     }
 
     /// Whether the clip has its name, though the step that gave it failed.
-    fn has_name<F: Files>(self, files: mut F) -> bool {
-        match files.kind(self.place.part()) {
-            ok(none) => {}
-            _ => return false,
+    fn has_name<F: Files>(self, files: mut F) -> bool ! FsError {
+        if (try files.kind(self.place.part())) != none {
+            return false
         }
-        match open_ours(mut files, self.place.clip(), Holds.Clip) {
-            ok(some(s)) => return said(s.about, "save") == some(self.place.id.text()),
-            _ => return false,
-        }
+        let s = (try open_ours(mut files, self.place.clip(), Holds.Clip)) else return false
+        return said(s.about, "save") == some(self.place.id.text())
     }
 
     /// Removes what there is of it, the note last.
@@ -278,6 +290,9 @@ pub struct Saved {
     pub selection: Selection
     /// It's what was left of a save, or of a recording, that didn't end.
     pub rescued: bool
+    /// Why the old part or its note is still there after `rescue`, if it is. The clip is whole all the
+    /// same, and `recover` reports the rest again.
+    pub not_removed: FsError? = none
 }
 
 /// One save that's being written, a step at a time.
@@ -290,7 +305,9 @@ pub struct SaveJob {
 
 impl SaveJob {
     /// Takes hold of the last `length` ticks in `from`, and starts to write them to `name` in `folder`.
-    /// `state` is the store's own folder, where the note goes.
+    /// `state` is the store's own folder, where the note goes, and this program has `claim`ed it. The
+    /// note says `folder` as it's given here, so a path that isn't whole is only found again from the
+    /// same current folder.
     pub fn begin<F: Files, R: Replay>(
         files: mut F, from: mut R, state: String, id: SaveId, folder: String, name: String, length: i64,
     ) -> SaveJob ! SaveError {
@@ -323,7 +340,8 @@ impl SaveJob {
     }
 
     /// Writes about `most` bytes more. Gives the clip once it has its name, and `none` until then. When
-    /// it fails there's no clip, what there was of it is removed, and nothing more is to be done.
+    /// it fails there's no clip, what there was of it is removed, and nothing more is to be done. Only
+    /// when the disk stops answering at the very end can't it be told, and then `recover` finds out.
     pub fn step<F: Files, R: Replay>(mut self, files: mut F, from: mut R, most: usize) -> Saved? ! SaveError {
         if self.part.owned != Owned.NoteAndPart {
             fail SaveError.Store(Status.Stale)
@@ -381,6 +399,9 @@ pub struct Leftover {
     pub bytes: u64
     /// The newest stretch of it that can be played, if any.
     pub left: Selection?
+    /// Every stretch that can, the newest last. There's more than one after a cut, and where a segment
+    /// is damaged or can't be read.
+    pub stretches: List<Selection> = []
 }
 
 /// What `recover` found.
@@ -391,7 +412,8 @@ pub struct Found {
     pub leftovers: List<Leftover> = []
     /// What has a name of the store's and isn't a file of its own, or is damaged. It was left alone.
     pub strange: List<String> = []
-    /// What couldn't be looked at, and why.
+    /// What couldn't be looked at, and why. For a save's note that's `NotFound` while the folder of its
+    /// clip isn't there, as when it's on a drive that was unplugged.
     pub failed: List<(String, FsError)> = []
 }
 
@@ -403,12 +425,14 @@ struct Remains {
 
 /// As much as an index can be asked to keep, which is all of it.
 fn everything() -> Config {
-    return Config { packets: 1 << 24, bytes: 1 << 40, keep: FURTHEST - 1, tolerance: 0, tracks: 5 }
+    let bytes = usize.wrap((1u64 << 40).min(u64(usize.wrap(u64.MAX))))
+    return Config { packets: 1 << 24, bytes: bytes, keep: FURTHEST - 1, tolerance: 0, tracks: 5 }
 }
 
 impl Remains {
-    fn new() -> Remains {
-        return Remains { index: Index.new(everything()) }
+    /// `epoch` counts the cuts before it.
+    fn new(epoch: u32 = 0) -> Remains {
+        return Remains { index: Index.new(everything(), epoch) }
     }
 
     /// Adds what's whole in a file, and gives how many packets that is.
@@ -506,23 +530,57 @@ fn number_said(about: String, name: str) -> u64? {
     return u64.parse(text)
 }
 
-fn remains_of<F: Files>(files: mut F, state: String, session: u64) -> Remains ! FsError {
+/// What a session left that can be played.
+struct Stretches {
+    /// Each by itself, the newest last.
+    all: List<Remains> = []
+    /// Segments that couldn't be read, or not to their end.
+    failed: List<(String, FsError)> = []
+}
+
+fn stretches_of<F: Files>(files: mut F, state: String, session: u64) -> Stretches ! FsError {
+    var out = Stretches {}
     var r = Remains.new()
+    var cuts: u32 = 0
     var epoch: u64? = none
     var next: u64? = none
     for number in try segments_of(mut files, state, session) {
         let path = "{state}/{segment_name(session, number)}"
-        var s = (try open_segment(mut files, path, session, number)) else continue
+        var s = match open_segment(mut files, path, session, number) {
+            ok(some(s)) => s,
+            ok(none) => continue,
+            err(e) => {
+                out.failed.push((path, e))
+                continue
+            }
+        }
         let first = number_said(s.about, "first")
         // Nothing plays across a cut, nor across packets that are missing.
-        if next != first or epoch != number_said(s.about, "epoch") {
-            r.index.cut()
+        if first == none or next != first or epoch != number_said(s.about, "epoch") {
+            cuts += 1
+            out.keep(r)
+            r = Remains.new(cuts)
         }
         epoch = number_said(s.about, "epoch")
-        let count = try r.add(mut files, path, mut s)
-        next = if let f = first { some(f + count) } else { none }
+        match r.add(mut files, path, mut s) {
+            ok(count) => next = if let f = first { some(f.wrapping_add(count)) } else { none },
+            err(e) => {
+                // What was read of it is as good as the rest.
+                out.failed.push((path, e))
+                next = none
+            }
+        }
     }
-    return r
+    out.keep(r)
+    return out
+}
+
+impl Stretches {
+    fn keep(mut self, r: own Remains) {
+        if r.left() != none {
+            self.all.push(r)
+        }
+    }
 }
 
 /// The save a note is of, by its name.
@@ -550,10 +608,10 @@ fn read_note<F: Files>(files: mut F, state: String, id: SaveId) -> Place? ! FsEr
     return Place.parse(id, text)
 }
 
-/// Looks for what sessions other than `session` left in `state`, and at the clips they were writing.
-/// Only the notes of clips that turn out to be whole are removed. A draft note could be an
-/// unrelated file and is reported in 'strange'. This reads all that's left, so a program does
-/// this beside its other work.
+/// Looks for what sessions other than `session` left in `state`, which this program has `claim`ed, and
+/// at the clips they were writing. Only the notes of clips that turn out to be whole are removed. A
+/// draft note could be an unrelated file and is reported in `strange`. This reads all that's left, so a
+/// program does this beside its other work.
 pub fn recover<F: Files>(files: mut F, state: String, session: u64) -> Found ! FsError {
     var found = Found {}
     var sessions = List<u64>()
@@ -590,6 +648,10 @@ fn look_at<F: Files>(files: mut F, state: String, id: SaveId, found: mut Found) 
         found.strange.push("{state}/{id.text()}.save")
         return
     }
+    if (try files.kind(place.folder)) == none {
+        // Nothing can be said of what's in it.
+        fail FsError.NotFound
+    }
     var clip = try open_ours(mut files, place.clip(), Holds.Clip)
     if let s = mut clip {
         if said(s.about, "save") == some(id.text()) {
@@ -621,15 +683,23 @@ fn look_at_session<F: Files>(files: mut F, state: String, session: u64, found: m
     var l = Leftover { session: session, segments: 0, bytes: 0, left: none }
     for number in try segments_of(mut files, state, session) {
         let path = "{state}/{segment_name(session, number)}"
-        if (try open_segment(mut files, path, session, number)) == none {
-            found.strange.push(path)
-            continue
+        match open_segment(mut files, path, session, number) {
+            ok(some(s)) => {
+                l.segments += 1
+                l.bytes += s.whole_size()
+            }
+            ok(none) => found.strange.push(path),
+            // It's told below.
+            err(_) => {}
         }
-        l.segments += 1
-        l.bytes += try files.size(path)
     }
+    let s = try stretches_of(mut files, state, session)
+    found.failed.extend(s.failed)
     if l.segments > 0 {
-        l.left = (try remains_of(mut files, state, session)).left()
+        for r in s.all {
+            l.left = r.left()
+            l.stretches.push(l.left!)
+        }
         found.leftovers.push(l)
     }
 }
@@ -640,10 +710,15 @@ fn matching_note<F: Files>(files: mut F, state: String, old: Place) -> bool ! Fs
     return recorded.folder == old.folder and recorded.name == old.name
 }
 
-/// Finishes a save that didn't end, with what there is of it, under the name it was to have. `id` is
-/// this session's own for it. What was left is only removed once the clip is there.
-pub fn rescue<F: Files>(files: mut F, state: String, u: Unfinished, id: SaveId) -> Saved ! SaveError {
+/// Finishes a save that didn't end, with what there is of it, under the name it was to have, or under
+/// `name`, for when something else has that by now. `id` is this session's own for it. What was left is
+/// only removed once the clip is there.
+pub fn rescue<F: Files>(files: mut F, state: String, u: Unfinished, id: SaveId, name: String? = none) -> Saved ! SaveError {
     let old = Place { id: u.id, folder: u.folder.copy(), name: u.name.copy() }
+    let to = if let n = name { n.copy() } else { u.name.copy() }
+    if not is_name(to) {
+        fail SaveError.BadName
+    }
     var r = Remains.new()
     match matching_note(mut files, state, old) {
         ok(true) => {}
@@ -660,16 +735,16 @@ pub fn rescue<F: Files>(files: mut F, state: String, u: Unfinished, id: SaveId) 
         ok(none) => fail SaveError.Nothing,
         err(e) => fail why(e),
     }
-    let place = Place { id: id, folder: u.folder.copy(), name: u.name.copy() }
-    let saved = try r.write(mut files, state, place, FURTHEST - 1)
+    let place = Place { id: id, folder: u.folder.copy(), name: to }
+    var saved = try r.write(mut files, state, place, FURTHEST - 1)
     if let err(e) = discard(mut files, state, u) {
-        fail why(e)
+        saved.not_removed = some(e)
     }
     return saved
 }
 
 /// Removes what's left of a save that didn't end. What isn't a file of its own stays, and so does the
-/// note, with `Denied`.
+/// note, with `Denied`. While the clip's folder isn't there the note stays too, with `NotFound`.
 pub fn discard<F: Files>(files: mut F, state: String, u: Unfinished) ! FsError {
     let old = Place { id: u.id, folder: u.folder.copy(), name: u.name.copy() }
     let has_part = (try files.kind(old.part())) != none
@@ -678,6 +753,9 @@ pub fn discard<F: Files>(files: mut F, state: String, u: Unfinished) ! FsError {
     }
     if not (try matching_note(mut files, state, old)) {
         fail FsError.Denied
+    }
+    if (try files.kind(old.folder)) == none {
+        fail FsError.NotFound
     }
     if has_part {
         if (try open_part(mut files, old)) == none {
@@ -688,30 +766,45 @@ pub fn discard<F: Files>(files: mut F, state: String, u: Unfinished) ! FsError {
     try files.remove(old.note(state))
 }
 
-/// Saves the last `length` ticks of what a session left to a clip. The segments stay until
-/// `discard_session`.
+/// Saves the last `length` ticks of what a session left to a clip: of its newest stretch, or of
+/// `stretch`, a place in `Leftover.stretches`. The segments stay until `discard_session`.
 pub fn rescue_session<F: Files>(
-    files: mut F, state: String, l: Leftover, id: SaveId, folder: String, name: String, length: i64,
+    files: mut F, state: String, l: Leftover, id: SaveId, folder: String, name: String, length: i64, stretch: usize? = none,
 ) -> Saved ! SaveError {
     if not is_name(name) or not is_folder(folder) {
         fail SaveError.BadName
     }
-    match remains_of(mut files, state, l.session) {
-        ok(r) => return try r.write(mut files, state, Place { id: id, folder: folder.copy(), name: name.copy() }, length),
+    match stretches_of(mut files, state, l.session) {
+        ok(s) => {
+            let i = stretch ?? s.all.len().saturating_sub(1)
+            if i >= s.all.len() {
+                fail SaveError.Nothing
+            }
+            return try s.all[i].write(mut files, state, Place { id: id, folder: folder.copy(), name: name.copy() }, length)
+        }
         err(e) => fail why(e),
     }
 }
 
 /// Removes the segments a session left, and gives how many. What isn't a segment stays, whatever it's
-/// called.
+/// called. If one can't be read or removed, the others go all the same, and it fails with the first
+/// error.
 pub fn discard_session<F: Files>(files: mut F, state: String, session: u64) -> usize ! FsError {
     var removed: usize = 0
+    var first: FsError? = none
     for number in try segments_of(mut files, state, session) {
         let path = "{state}/{segment_name(session, number)}"
-        if (try open_segment(mut files, path, session, number)) != none {
-            try files.remove(path)
-            removed += 1
+        match open_segment(mut files, path, session, number) {
+            ok(none) => {}
+            err(e) => first = first ?? some(e),
+            ok(some(_)) => match files.remove(path) {
+                ok => removed += 1,
+                err(e) => first = first ?? some(e),
+            },
         }
+    }
+    if let e = first {
+        fail e
     }
     return removed
 }

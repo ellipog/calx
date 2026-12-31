@@ -49,9 +49,10 @@ pub struct Index {
 }
 
 impl Index {
-    pub fn new(config: Config) -> Index {
+    /// `epoch` counts the cuts before it.
+    pub fn new(config: Config, epoch: u32 = 0) -> Index {
         assert(config.is_valid())
-        return Index { config: config, entries: Deque(), keys: Deque() }
+        return Index { config: config, entries: Deque(), epoch: epoch, keys: Deque() }
     }
 
     fn has_key(self) -> bool {
@@ -154,15 +155,21 @@ impl Index {
 
     /// The last keyframe that's early enough for `length` ticks, or else the first there is.
     fn key(self, length: i64) -> u64? {
-        let from = self.follow(self.whole) - length
-        var found: u64? = none
-        for k in self.keys {
-            if found != none and self.entry(k).packet.pts > from {
-                break
-            }
-            found = some(k)
+        if self.keys.is_empty() {
+            return none
         }
-        return found
+        let from = self.follow(self.whole) - length
+        // Each keyframe is shown after the one before it.
+        var (low, high) = (0usize, self.keys.len())
+        while high - low > 1 {
+            let middle = low + (high - low) / 2
+            if self.entry(self.keys[middle]).packet.pts > from {
+                high = middle
+            } else {
+                low = middle
+            }
+        }
+        return some(self.keys[low])
     }
 
     /// How many cuts there have been.

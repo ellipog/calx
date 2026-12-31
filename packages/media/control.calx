@@ -15,8 +15,9 @@
 ///   same one. A repeat that comes while the first is still being done gets no answer of its own; the
 ///   one that's coming is for both. One that's so old that its answer was thrown away is refused with
 ///   `Forgotten` rather than done twice, and one with a number that was used for something else with
-///   `Changed`. A session remembers up to 1024 retired clients. Once those slots are
-///   full, a new client that would evict another gets `Busy` until a new session starts.
+///   `Changed`. Of a client that others have pushed out, the server still knows its last number, so what
+///   it asks next is done as before. It knows 1024 of those, and forgets one whole when it needs the
+///   room and all the client asked for is past its time. If there's none, a new client gets `Busy`.
 /// - **A time limit** is the client's. Once it's over, the client says so, and an answer that still
 ///   comes is given as `Late`, since the command was done. A request that the server has had for so long
 ///   without starting it isn't started.
@@ -156,7 +157,8 @@ pub fn size_of(start: List<u8>) -> usize? {
     if start.len() < HEAD {
         return none
     }
-    return some(HEAD + usize.wrap(get(start, 40, 4)))
+    // The most there can be, where that and the head don't fit a `usize`.
+    return some(usize.wrap(get(start, 40, 4)).saturating_add(HEAD))
 }
 
 /// The kind of a request that only asks which session it is. The server answers it itself.
@@ -219,12 +221,14 @@ fn answer_of(m: Message) -> Answer? {
 
 /// How much a server takes on.
 pub struct Limits {
-    /// The most bytes a request, or an answer, carries.
+    /// The most bytes a request, or an answer, carries. A larger answer is sent as `Failed` with nothing
+    /// in it, as the client wouldn't read it.
     pub size: usize = 1 << 16
     /// The most requests that are being done or wait at once.
     pub running: usize = 32
     /// How many answers it keeps for each client, and for how many clients. The client that was heard
-    /// from longest ago goes first, unless something of its is still being done.
+    /// from longest ago goes first, unless something of its is still being done. It can still ask for
+    /// something new, but its last answers are gone.
     pub answers: usize = 64
     pub clients: usize = 16
 }
@@ -264,7 +268,19 @@ struct Known {
     kept: List<Kept> = []
     /// Requests up to this one are forgotten.
     forgotten: u64 = 0
+    /// When the time of all it asked for is over.
+    until: u64 = 0
 }
+
+/// A client that was let go: requests up to its `last` may have been done.
+struct Gone {
+    client: u64
+    last: u64
+    until: u64
+}
+
+/// How many clients that were let go a server knows.
+const GONE: usize = 1024
 
 pub struct ServerCounts {
     pub done: u64 = 0
@@ -279,8 +295,8 @@ pub struct Server {
     known: List<Known> = []
     running: usize = 0
     heard: u64 = 0
-    /// Clients that were let go: one of these names isn't believed to be new.
-    gone: Deque<u64>
+    /// Clients that were let go, the first of them first.
+    gone: List<Gone> = []
     tally: ServerCounts = ServerCounts {}
 }
 
@@ -288,7 +304,7 @@ impl Server {
     /// `session` is a new random number each time the program starts, and not 0.
     pub fn new(session: u64, limits: Limits) -> Server {
         assert(session != 0 and limits.running > 0 and limits.answers > 0 and limits.clients > 0 and limits.size <= 1 << 28)
-        return Server { current: session, limits: limits, gone: Deque() }
+        return Server { current: session, limits: limits }
     }
 
     pub fn session(self) -> u64 {
@@ -342,6 +358,10 @@ impl Server {
         if m.body.len() > most {
             return self.refuse(m, Refusal.TooLarge(u32.wrap(most)))
         }
+        self.heard += 1
+        if let i = self.known.position(|k| k.client == m.client) {
+            self.known[i].heard = self.heard
+        }
         if m.kind == HELLO {
             var body = List<u8>()
             put(mut body, u64(most), 4)
@@ -350,11 +370,11 @@ impl Server {
         if m.session != current {
             return self.refuse(m, Refusal.Restarted(current))
         }
-        self.heard += 1
         let asked = sum(data[32..36], m.body)
-        let is_gone = self.gone.contains(m.client)
-        let i = self.find(m.client) else return self.refuse(m, if is_gone { Refusal.Forgotten } else { Refusal.Busy })
-        self.known[i].heard = self.heard
+        let i = match self.find(m.client, m.number, now) {
+            ok(i) => i,
+            err(why) => return self.refuse(m, why),
+        }
         if let j = self.known[i].kept.position(|k| k.number == m.number) {
             if self.known[i].kept[j].asked != asked {
                 return self.refuse(m, Refusal.Changed)
@@ -374,25 +394,30 @@ impl Server {
         }
         self.known[i].kept.push(Kept { number: m.number, asked: asked, answer: none })
         self.running += 1
-        return Next.Do(Command {
-            client: m.client, number: m.number, kind: m.kind, body: m.body, until: now.saturating_add(u64(m.wait) * 1000000),
-        })
+        let until = now.saturating_add(u64(m.wait) * 1000000)
+        self.known[i].until = self.known[i].until.max(until)
+        return Next.Do(Command { client: m.client, number: m.number, kind: m.kind, body: m.body, until: until })
     }
 
-    /// Where a client is kept, which is made room for if it's new.
-    fn find(mut self, client: u64) -> usize? {
-        for i in 0..self.known.len() {
-            if self.known[i].client == client {
-                return some(i)
+    /// Where a client is kept, which is made room for if it's new or was let go.
+    fn find(mut self, client: u64, number: u64, now: u64) -> usize ! Refusal {
+        if let i = self.known.position(|k| k.client == client) {
+            return i
+        }
+        var forgotten: u64 = 0
+        let back = self.gone.position(|g| g.client == client)
+        if let g = back {
+            // What it asked for before may have been done. What it never asked for can't have been.
+            forgotten = self.gone[g].last
+            if number <= forgotten {
+                fail Refusal.Forgotten
             }
         }
-        if self.gone.contains(client) {
-            return none
-        }
         if self.known.len() >= self.limits.clients {
-            // Reusing a retired ID could execute a completed command twice.
-            if self.gone.len() >= 1024 {
-                return none
+            if back == none and self.gone.len() >= GONE {
+                // Only one whose requests nobody sends again can be forgotten, or they'd be done twice.
+                let over = self.gone.position(|g| now > g.until) else fail Refusal.Busy
+                _ = self.gone.remove(over)
             }
             var oldest: usize? = none
             for i in 0..self.known.len() {
@@ -401,11 +426,19 @@ impl Server {
                     oldest = some(i)
                 }
             }
-            let o = oldest else return none
-            self.gone.push_last(self.known.remove(o).client)
+            let o = oldest else fail Refusal.Busy
+            let let_go = self.known.remove(o)
+            var last = let_go.forgotten
+            for k in let_go.kept {
+                last = last.max(k.number)
+            }
+            self.gone.push(Gone { client: let_go.client, last: last, until: let_go.until })
         }
-        self.known.push(Known { client: client, heard: self.heard })
-        return some(self.known.len() - 1)
+        if let g = self.gone.position(|g| g.client == client) {
+            _ = self.gone.remove(g)
+        }
+        self.known.push(Known { client: client, heard: self.heard, forgotten: forgotten })
+        return self.known.len() - 1
     }
 
     /// Throws away a client's oldest answers until there's room for one more.
@@ -443,7 +476,11 @@ impl Server {
             for j in 0..self.known[i].kept.len() {
                 if self.known[i].kept[j].number == c.number and self.known[i].kept[j].answer == none {
                     let m = Message { what: REQUEST, client: c.client, number: c.number, session: 0 }
-                    let bytes = answering(m, self.current, a).bytes()
+                    var said = answering(m, self.current, a)
+                    if said.body.len() > self.limits.size {
+                        said = answering(m, self.current, Answer.Failed([]))
+                    }
+                    let bytes = said.bytes()
                     self.known[i].kept[j].answer = some(bytes.copy())
                     self.running -= 1
                     self.tally.done += 1
@@ -582,6 +619,8 @@ impl Client {
 pub struct Pieces {
     most: usize
     held: List<u8> = []
+    /// How many of them have been given out.
+    from: usize = 0
     broken: bool = false
 }
 
@@ -616,18 +655,29 @@ impl Pieces {
         if self.broken {
             return Piece.More
         }
-        let size = size_of(self.held) else return Piece.More
+        let left = self.held.len() - self.from
+        let start = self.held[self.from..self.from + HEAD.min(left)]
+        let size = size_of(start) else return self.more()
         if size == 0 or size > self.most {
             self.broken = true
-            let start = self.held[..HEAD.min(self.held.len())]
             self.held.clear()
+            self.from = 0
             return Piece.Bad(start)
         }
-        if self.held.len() < size {
-            return Piece.More
+        if left < size {
+            return self.more()
         }
-        let message = self.held[..size]
-        self.held = self.held[size..]
+        let message = self.held[self.from..self.from + size]
+        self.from += size
         return Piece.Whole(message)
+    }
+
+    /// Lets go of what was given out, once for all the messages that came together.
+    fn more(mut self) -> Piece {
+        if self.from > 0 {
+            self.held = self.held[self.from..]
+            self.from = 0
+        }
+        return Piece.More
     }
 }

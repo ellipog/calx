@@ -9,7 +9,7 @@ import std.thread.{sleep}
 import std.time.{Instant}
 import std.uuid.{Uuid}
 
-import control.{Answer, Limits, Refusal}
+import control.{Answer, Command, Limits, Refusal}
 import link.{Host, LinkError, LinkState, Remote}
 
 /// What the host is asked.
@@ -17,12 +17,15 @@ const ADD: u32 = 1
 const SLOW: u32 = 2
 const AGE: u32 = 3
 const LEAVE: u32 = 4
+/// Ends the last `SLOW`, so that it takes until the test says so and not a time.
+const GO: u32 = 5
 
 /// A host that adds up what it's told to, and counts its own turns whether or not anyone is there.
 fn host(name: String, session: u64) {
     var h = Host.open(name, session, Limits { size: 1000 }, 2)!
     var sum = 0
     var turns = 0
+    var slow = List<Command>()
     loop {
         turns += 1
         for c in h.poll(5) {
@@ -34,10 +37,13 @@ fn host(name: String, session: u64) {
                     sum += i32(c.body[0])
                     h.finish(c, Answer.Done("{sum}".to_bytes()))
                 }
-                2 => {
-                    unsafe { sleep(200000000) }
-                    sum += 1000
-                    h.finish(c, Answer.Done("slow".to_bytes()))
+                2 => slow.push(c.copy()),
+                5 => {
+                    while let s = slow.pop() {
+                        sum += 1000
+                        h.finish(s, Answer.Done("slow".to_bytes()))
+                    }
+                    h.finish(c, Answer.Done("went".to_bytes()))
                 }
                 3 => h.finish(c, Answer.Done("{turns}".to_bytes())),
                 4 => {
@@ -126,9 +132,11 @@ fn main() {
     // out: [gave up 1] OtherUser
 
     // 06-CTL-LATEACK: the time is over before the host is done.
-    _ = r.request(SLOW, [], 60)!
-    println("{hear(mut r, 2)}")    // out: [gave up 4, late 4 slow]
-    println("{ask(mut r, ADD, [1])}")    // out: 5 1006
+    _ = r.request(SLOW, [], 500)!
+    println("{hear(mut r, 1)}")    // out: [gave up 4]
+    _ = r.request(GO, [], 5000)!
+    println("{hear(mut r, 2)}")    // out: [late 4 slow, 5 went]
+    println("{ask(mut r, ADD, [1])}")    // out: 6 1006
 
     // Two at once, and a third that's one too many.
     var second = Remote.new(name, 13, 1000)!
@@ -141,7 +149,7 @@ fn main() {
 
     // What isn't a message ends its connection, and no other.
     second.close()
-    println("{junk(name)} {ask(mut r, ADD, [1])}")    // out: closed 6 1007
+    println("{junk(name)} {ask(mut r, ADD, [1])}")    // out: closed 7 1007
 
     // 06-CTL-EXIT and 06-CTL-RECONNECT: the remote goes. The host does what it was asked, goes on by
     // itself, and takes the next one, which finds everything as it was left.

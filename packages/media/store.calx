@@ -8,7 +8,7 @@
 /// **What it costs.** In memory, a recording takes its whole size in RAM and writes nothing. On a disk,
 /// this writes every byte of it, whether or not anything is ever saved: 20 megabits a second is 9 GB
 /// an hour, and 216 GB a day, which counts against what an SSD can take. The program's own memory is
-/// then `buffer` and 56 bytes or so for each packet. The system also keeps what was just written in its
+/// then `buffer` and 72 bytes or so for each packet. The system also keeps what was just written in its
 /// file cache, which is RAM it gives up when a program needs it, so reading a save back is mostly from
 /// there. `sync` waits for the disk at the end of each segment, and without it a power cut can lose
 /// more than the last segment, where a program that ends loses no more than `buffer`.
@@ -107,7 +107,7 @@ pub struct Usage {
 pub enum StoreError {
     /// Another program, or another store of this one, has the folder.
     InUse
-    /// The path is a link or a junction to somewhere else, or isn't a folder.
+    /// The path is a link or a junction to somewhere else, or isn't a folder, or its lock isn't a file.
     NotAFolder
     Disk(FsError)
 }
@@ -154,6 +154,11 @@ pub fn claim<F: Files>(files: mut F, dir: String) ! StoreError {
     match try files.kind(dir) {
         none => try files.make_dir(dir),
         some(Kind.Dir) => {},
+        some(_) => fail StoreError.NotAFolder,
+    }
+    match try files.kind("{dir}/{OWNER}") {
+        none => {}
+        some(Kind.File) => {}
         some(_) => fail StoreError.NotAFolder,
     }
     if not (try files.lock("{dir}/{OWNER}")) {

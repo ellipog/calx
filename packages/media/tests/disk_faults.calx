@@ -1,0 +1,282 @@
+// Saves and recovery on a disk that does what it was told and says it didn't, can't be read in one place,
+// or has a drive taken away: what's said to be there is, and nothing that could be saved is given up.
+module tests.disk_faults
+
+import replay.packet.{Config, KEY, Packet, Status}
+import replay.reference.{Reference}
+import replay.trace.{payload}
+import std.fs.{FsError, Kind}
+
+import fake.files.{FakeFiles}
+import files.{Files}
+import record.{Ending, Holds, read_all}
+import save.{discard, discard_session, Leftover, recover, rescue, rescue_session, SaveError, SaveId, SaveJob, Saved, Unfinished}
+import store.{claim, DiskConfig, DiskWindow, OWNER, segment_name, StoreError}
+import time.{TICKS}
+
+const FRAME: i64 = TICKS / 60
+
+/// The made-up disk, with these faults besides.
+struct Odd {
+    f: FakeFiles
+    /// The number of a `commit`, from 0, that gives the file its name and then fails, as when only the
+    /// wait for the folder does.
+    late: i32 = -1
+    commits: i32 = 0
+    /// After that one, nothing can be looked at.
+    blind: bool = false
+    is_blind: bool = false
+    /// Files that can't be read past their first block, and can't be removed.
+    bad_read: String = ""
+    bad_remove: String = ""
+}
+
+impl Files for Odd {
+    fn kind(mut self, path: String) -> Kind? ! FsError {
+        if self.is_blind {
+            fail FsError.Os(5)
+        }
+        return try self.f.kind(path)
+    }
+
+    fn list(mut self, path: String) -> List<String> ! FsError {
+        return try self.f.list(path)
+    }
+
+    fn make_dir(mut self, path: String) ! FsError {
+        try self.f.make_dir(path)
+    }
+
+    fn create(mut self, path: String) -> u64 ! FsError {
+        return try self.f.create(path)
+    }
+
+    fn write(mut self, file: u64, at: u64, bytes: List<u8>) ! FsError {
+        try self.f.write(file, at, bytes)
+    }
+
+    fn sync(mut self, file: u64) ! FsError {
+        try self.f.sync(file)
+    }
+
+    fn close(mut self, file: u64) ! FsError {
+        try self.f.close(file)
+    }
+
+    fn size(mut self, path: String) -> u64 ! FsError {
+        return try self.f.size(path)
+    }
+
+    fn read(mut self, path: String, from: u64, n: usize) -> List<u8> ! FsError {
+        if path == self.bad_read {
+            fail FsError.Os(5)
+        }
+        return try self.f.read(path, from, n)
+    }
+
+    fn commit(mut self, from: String, to: String) ! FsError {
+        try self.f.commit(from, to)
+        self.commits += 1
+        if self.commits - 1 == self.late {
+            self.is_blind = self.blind
+            fail FsError.Os(5)
+        }
+    }
+
+    fn remove(mut self, path: String) ! FsError {
+        if path == self.bad_remove {
+            fail FsError.Os(5)
+        }
+        try self.f.remove(path)
+    }
+
+    fn lock(mut self, path: String) -> bool ! FsError {
+        return try self.f.lock(path)
+    }
+}
+
+fn frame(n: u64) -> Packet {
+    let at = i64.wrap(n) * FRAME
+    return Packet { id: n, pts: at, dts: at, duration: FRAME, size: 100, track: 0, flags: if n % 10 == 0 { KEY } else { 0 }, reserved: 0 }
+}
+
+fn settings() -> Config {
+    return Config { packets: 1000, bytes: 1 << 20, keep: 3 * TICKS, tolerance: 0, tracks: 1 }
+}
+
+fn recording() -> Reference {
+    var r = Reference.new(settings(), 2)
+    for n in 0..180u64 {
+        let p = frame(n)
+        assert(r.push(p, payload(p)) == Status.Ok)
+    }
+    return r
+}
+
+fn disk() -> Odd {
+    var f = FakeFiles.new(1 << 24, 5)
+    f.put("state", Kind.Dir, [])
+    f.put("clips", Kind.Dir, [])
+    return Odd { f: f }
+}
+
+fn save(d: mut Odd) -> Saved ! SaveError {
+    var from = recording()
+    var job = try SaveJob.begin(mut d, mut from, "state", SaveId { session: 1, id: 1 }, "clips", "a", TICKS)
+    loop {
+        if let done = try job.step(mut d, mut from, 500) {
+            return done
+        }
+    }
+}
+
+/// A disk with a save that was cut off in the middle.
+fn cut() -> Odd {
+    var d = disk()
+    var from = recording()
+    var job = SaveJob.begin(mut d, mut from, "state", SaveId { session: 1, id: 1 }, "clips", "a", TICKS)!
+    assert(job.step(mut d, mut from, 3000)! == none)
+    d.f.restart()
+    return d
+}
+
+fn words(d: mut Odd, s: Saved) -> String {
+    let c = read_all(mut d, s.path, Holds.Clip)!!
+    assert(c.ending == Ending.Whole and c.packets.len() == usize(s.selection.packets))
+    let kept = if let e = s.not_removed { ", but {e}" } else { String("") }
+    return "{s.path}, {c.packets[0].id} to {c.packets[c.packets.len() - 1].id}{kept}"
+}
+
+fn try_save(d: mut Odd) -> String {
+    return match save(mut d) {
+        ok(s) => words(mut d, s),
+        err(e) => "{e}",
+    }
+}
+
+fn try_rescue(d: mut Odd, u: Unfinished, id: u64, name: String? = none) -> String {
+    return match rescue(mut d, "state", u, second(id), name) {
+        ok(s) => words(mut d, s),
+        err(e) => "{e}",
+    }
+}
+
+fn try_session(d: mut Odd, l: Leftover, id: u64, name: String, stretch: usize? = none) -> String {
+    return match rescue_session(mut d, "state", l, second(id), "clips", name, 100 * TICKS, stretch) {
+        ok(s) => words(mut d, s),
+        err(e) => "{e}",
+    }
+}
+
+fn found(d: mut Odd) -> Unfinished {
+    return recover(mut d, "state", 2)!.unfinished[0].copy()
+}
+
+fn drop(d: mut Odd, u: Unfinished) -> String {
+    return match discard(mut d, "state", u) {
+        ok => "removed",
+        err(e) => "{e}",
+    }
+}
+
+fn second(id: u64) -> SaveId {
+    return SaveId { session: 2, id: id }
+}
+
+/// A session of 200 frames in several segments.
+fn session() -> Odd {
+    var w = DiskWindow.new(disk(), "state", 1, DiskConfig { window: settings(), segment: 4000, buffer: 700 })
+    for n in 0..200u64 {
+        let p = frame(n)
+        assert(w.push(p, payload(p)) == Status.Ok)
+    }
+    w.flush()!
+    return w.files
+}
+
+fn stretches(l: Leftover) -> List<String> {
+    return l.stretches.map(|s| "{s.start / FRAME} to {s.end / FRAME}")
+}
+
+fn main() {
+    // The note has its name, and the wait for the disk fails. Nothing is left.
+    var d = disk()
+    d.late = 0
+    println("{try_save(mut d)} {d.f.names("state")} {d.f.names("clips")}")    // out: Disk(system error 5) [] []
+
+    // The same with the clip. It's there, and the next session finds that it is.
+    d = disk()
+    d.late = 1
+    println("{try_save(mut d)} {d.f.names("state")}")    // out: clips/a, 120 to 179 [0000000000000001-1.save]
+    println("{recover(mut d, "state", 2)!.finished} {d.f.names("state")}")    // out: [clips/a] []
+
+    // Nobody can say whether it is. The note stays, and says so to the next session.
+    d = disk()
+    d.late = 1
+    d.blind = true
+    println("{try_save(mut d)} {d.f.names("state")} {d.f.names("clips")}")    // out: Disk(system error 5) [0000000000000001-1.save] [a]
+    d.is_blind = false
+    println("{recover(mut d, "state", 2)!.finished} {d.f.names("state")}")    // out: [clips/a] []
+
+    // A clip is rescued, and what it's from can't be removed: that's told, and reported again.
+    d = cut()
+    var u = found(mut d)
+    d.bad_remove = "clips/.a.{u.id.text()}.part"
+    println("{try_rescue(mut d, u, 1)}")    // out: clips/a, 120 to 149, but system error 5
+    d.bad_remove = ""
+    u = found(mut d)
+    println("{drop(mut d, u)} {d.f.names("state")} {d.f.names("clips")}")    // out: removed [] [a]
+
+    // Its name was given to something else since.
+    d = cut()
+    d.f.put("clips/a", Kind.File, [1])
+    u = found(mut d)
+    println("{try_rescue(mut d, u, 1)}")    // out: Taken
+    println("{try_rescue(mut d, u, 2, some("a/b"))}")    // out: BadName
+    println("{try_rescue(mut d, u, 3, some("b"))}")    // out: clips/b, 120 to 149
+    println("{d.f.names("state")} {d.f.names("clips")} {d.f.read("clips/a", 0, 9)!}")    // out: [] [a, b] [1]
+
+    // The drive with the clips is unplugged. Nothing is said of what's on it, or removed, until it's back.
+    d = cut()
+    u = found(mut d)
+    var without = FakeFiles.new(1 << 20, 1)
+    without.put("state", Kind.Dir, [])
+    let note = "state/{u.id.text()}.save"
+    without.put(note, Kind.File, d.f.read(note, 0, 10000)!)
+    var away = Odd { f: without }
+    let r = recover(mut away, "state", 2)!
+    println("{r.unfinished.len()} {r.failed} {drop(mut away, u)} {away.f.names("state")}")
+    // out: 0 [(state/0000000000000001-1.save, not found)] not found [0000000000000001-1.save]
+
+    // One segment of a session can't be read. The rest can still be saved, all of it.
+    d = session()
+    println("{stretches(recover(mut d, "state", 2)!.leftovers[0])}")    // out: [0 to 200]
+    d.bad_read = "state/{segment_name(1, 2)}"
+    let some_left = recover(mut d, "state", 2)!
+    let l = some_left.leftovers[0].copy()
+    println("{stretches(l)} {some_left.failed}")
+    // out: [0 to 60, 90 to 200] [(state/0000000000000001-00000002.segment, system error 5)]
+    println("{try_session(mut d, l, 1, "x")}")    // out: clips/x, 90 to 199
+    println("{try_session(mut d, l, 2, "y", some(0usize))}")    // out: clips/y, 0 to 59
+    println("{try_session(mut d, l, 3, "z", some(2usize))}")    // out: Nothing
+    match discard_session(mut d, "state", 1) {
+        ok(n) => println("removed {n}"),
+        err(e) => println("{e} {d.f.names("state")}"),
+    }
+    // out: system error 5 [0000000000000001-00000002.segment]
+
+    // Damage near the end leaves what was before it too.
+    d = session()
+    let names = d.f.names("state")
+    d.f.damage("state/{names[names.len() - 2]}", 300)
+    println("{stretches(recover(mut d, "state", 2)!.leftovers[0])}")    // out: [0 to 151, 180 to 200]
+
+    // A lock that leads somewhere else isn't opened.
+    d = disk()
+    d.f.put("state/{OWNER}", Kind.Link, [])
+    match claim(mut d, "state") {
+        err(StoreError.NotAFolder) => println("not claimed"),
+        _ => println("claimed"),
+    }
+    // out: not claimed
+}
