@@ -29,12 +29,25 @@ struct Odd {
     /// Files that can't be read past their first block, and can't be removed.
     bad_read: String = ""
     bad_remove: String = ""
+    /// The drive that `clips` is on isn't there.
+    away: bool = false
+}
+
+impl Odd {
+    fn check(self, path: String) ! FsError {
+        if self.away and path.starts_with("clips") {
+            fail FsError.NotFound
+        }
+    }
 }
 
 impl Files for Odd {
     fn kind(mut self, path: String) -> Kind? ! FsError {
         if self.is_blind {
             fail FsError.Os(5)
+        }
+        if self.away and path.starts_with("clips") {
+            return none
         }
         return try self.f.kind(path)
     }
@@ -52,6 +65,9 @@ impl Files for Odd {
     }
 
     fn write(mut self, file: u64, at: u64, bytes: List<u8>) ! FsError {
+        if self.away {
+            fail FsError.Os(5)
+        }
         try self.f.write(file, at, bytes)
     }
 
@@ -84,6 +100,7 @@ impl Files for Odd {
     }
 
     fn remove(mut self, path: String) ! FsError {
+        try self.check(path)
         if path == self.bad_remove {
             fail FsError.Os(5)
         }
@@ -247,6 +264,24 @@ fn main() {
     let r = recover(mut away, "state", 2)!
     println("{r.unfinished.len()} {r.failed} {drop(mut away, u)} {away.f.names("state")}")
     // out: 0 [(state/0000000000000001-1.save, not found)] not found [0000000000000001-1.save]
+
+    // The same while a save is running. It fails, and the next session finds what there is of it.
+    d = disk()
+    var from = recording()
+    var job = SaveJob.begin(mut d, mut from, "state", SaveId { session: 1, id: 1 }, "clips", "a", TICKS)!
+    assert(job.step(mut d, mut from, 3000)! == none)
+    d.away = true
+    loop {
+        match job.step(mut d, mut from, 3000) {
+            ok(none) => continue,
+            ok(some(_)) => println("saved"),
+            err(e) => println("{e} {d.f.names("state")}"),
+        }
+        break
+    }
+    // out: Disk(system error 5) [0000000000000001-1.save]
+    d.away = false
+    println("{recover(mut d, "state", 2)!.unfinished.len()} {d.f.names("clips")}")    // out: 1 [.a.0000000000000001-1.part]
 
     // One segment of a session can't be read. The rest can still be saved, all of it.
     d = session()

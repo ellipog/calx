@@ -250,7 +250,8 @@ impl Part {
         return said(s.about, "save") == some(self.place.id.text())
     }
 
-    /// Removes what there is of it, the note last.
+    /// Removes what there is of it, the note last. While the clip's folder isn't there, as when its drive
+    /// was unplugged, the part may still be in it, and the note stays.
     fn discard<F: Files>(mut self, files: mut F) {
         if let file = self.file {
             self.file = none
@@ -262,9 +263,16 @@ impl Part {
         self.owned = Owned.Nothing
         if owned == Owned.Draft {
             _ = remove(mut files, "{note}.new")
-        } else if owned == Owned.Note or (owned == Owned.NoteAndPart and remove(mut files, self.place.part())) {
+        } else if owned == Owned.Note or (owned == Owned.NoteAndPart and remove(mut files, self.place.part()) and is_there(mut files, self.place.folder)) {
             _ = remove(mut files, note)
         }
+    }
+}
+
+fn is_there<F: Files>(files: mut F, path: String) -> bool {
+    return match files.kind(path) {
+        ok(k) => k != none,
+        err(_) => false,
     }
 }
 
@@ -767,7 +775,8 @@ pub fn discard<F: Files>(files: mut F, state: String, u: Unfinished) ! FsError {
 }
 
 /// Saves the last `length` ticks of what a session left to a clip: of its newest stretch, or of
-/// `stretch`, a place in `Leftover.stretches`. The segments stay until `discard_session`.
+/// `stretch`, a place in `Leftover.stretches`. If that one isn't there as it was, as when a segment can't
+/// be read any more, it's `Nothing`. The segments stay until `discard_session`.
 pub fn rescue_session<F: Files>(
     files: mut F, state: String, l: Leftover, id: SaveId, folder: String, name: String, length: i64, stretch: usize? = none,
 ) -> Saved ! SaveError {
@@ -776,7 +785,14 @@ pub fn rescue_session<F: Files>(
     }
     match stretches_of(mut files, state, l.session) {
         ok(s) => {
-            let i = stretch ?? s.all.len().saturating_sub(1)
+            var i = s.all.len()
+            if let n = stretch {
+                if n < l.stretches.len() {
+                    i = s.all.position(|r| r.left() == some(l.stretches[n])) ?? i
+                }
+            } else if i > 0 {
+                i -= 1
+            }
             if i >= s.all.len() {
                 fail SaveError.Nothing
             }

@@ -128,7 +128,7 @@ Only files of the package's own are ever removed: plain files with a name of its
 
 When the program that controls goes away, nothing else changes. What it asked for is done. The same `Remote` hears of it once it's connected again. A program that was started again has a new client number, and has to ask how things are.
 
-The server keeps the last answers of `Limits.clients` clients. One that others pushed out can go on asking for new things, but a repeat of an old request is `Forgotten`. It also remembers the numbers of 1024 clients that were pushed out. A new client gets `Busy` only when all of those still have a request whose time isn't over.
+The server keeps the last answers of `Limits.clients` clients. One that others pushed out can go on asking for new things, but a repeat of an old request is `Forgotten`. It also remembers the numbers of 1024 clients that were pushed out. A new client gets `Busy` only when each of those has a request whose time isn't over, or was within the last minute.
 
 ## Made-up devices
 

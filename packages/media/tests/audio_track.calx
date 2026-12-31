@@ -210,7 +210,7 @@ fn main() {
 
     // A clock that's set back: every packet is there, one after another, whether it's by less than the
     // longest gap or by more. What was heard then says another time than its place in the track does.
-    for by in [TICKS, 30 * TICKS] {
+    for by in [TICKS / 5, TICKS, 30 * TICKS] {
         var l = Listener.new(one([Act.Play(100), Act.SetBack(by + 7 * FRAME), Act.Play(100), Act.Rest(TICKS), Act.Play(1)]), o)!
         var buffer: List<f32> = [0.0; 960]
         var frames: i64 = 0
@@ -235,8 +235,51 @@ fn main() {
         }
         println("{frames} {set_back / FRAME} {l.counts().set_back} {l.counts().dropped}")
     }
+    // out: 144480 -9607 1 0
     // out: 144480 -48007 1 0
     // out: 144480 -1440007 1 0
+
+    // A packet without a time that can be used is no sign of that. Before the track's start it's left
+    // out, and the track is where it should be.
+    for ahead in [0i64, 105, 300, 1000] {
+        for act in [Act.Untimed, Act.Misstamp(50 * MS), Act.Misstamp(5 * TICKS), Act.Misstamp(i64.MIN / 2), Act.Misstamp(i64.MIN)] {
+            var l = Listener.new(one([Act.Play(3), act, Act.Play(150)]), TrackOptions { most: 480, start: (100 + ahead) * MS })!
+            var buffer: List<f32> = [0.0; 960]
+            var end: i64 = 0
+            var is_over = false
+            while not is_over {
+                _ = l.step(20 * MS)!
+                is_over = l.input.is_over()
+                if is_over {
+                    l.finish()
+                }
+                loop {
+                    let b = l.pull(mut buffer, 0, 480)
+                    if b.frames == 0 {
+                        break
+                    }
+                    end = b.at + i64.wrap(u64(b.frames))
+                }
+            }
+            assert(end == (1530 - ahead) * 48 and l.counts().set_back == 0, "{ahead} {act}: {end}")
+        }
+    }
+    // A second of sound without times that comes at once, after silence was put there for most of it:
+    // what's over is left out, but for up to `jump`, which the first packet with a time gives back.
+    var burst = Track.new(o, 48000, 2)!
+    var buffer: List<f32> = [0.0; 960]
+    let sound: List<f32> = [0.25; 960]
+    let later = o.start + TICKS
+    var filled = burst.advance(later)
+    for i in 0..101u64 {
+        while burst.pull(mut buffer, 0, 480).frames > 0 {
+        }
+        let is_last = i == 100
+        let p = SoundPacket { frames: 480, position: i * 480, time: if is_last { later } else { 0 }, untimed: not is_last }
+        let placed = burst.push(p, sound, some(if is_last { later + 10 * MS } else { later }))!
+        filled += if is_last { u64.wrap(placed.at) } else { 0 }
+    }
+    println("{filled} {burst.counts().set_back} {burst.counts().dropped}")    // out: 86880 0 38400
 
     // Late events: up to `late` they cost nothing. After that there's silence, and what comes for it
     // is left out.

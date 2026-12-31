@@ -77,7 +77,7 @@ fn many_clients() {
     let done = command(mut s, old, 0)
     _ = s.finish(done, Answer.Done([]))
     for id in 1u64..3000 {
-        let now = id * 2 * MS
+        let now = id * 200 * MS
         var c = Client.new(id, 100)
         greet(mut s, mut c)
         let heard = do_one(mut s, mut c, now)
@@ -109,6 +109,44 @@ fn many_clients() {
     assert(t.counts().repeated == 1)
 }
 
+// A client that comes back can still repeat what it asked for before it was let go, for as long as that
+// request lasts and a little after, however many others come meanwhile.
+fn long_requests() {
+    for is_busy in [false, true] {
+        var s = Server.new(5, Limits { size: 100, clients: 2, running: 1 })
+        var a = Client.new(100000, 100)
+        greet(mut s, mut a)
+        let long = a.request(1, [7], 0, 3600000 * MS)!.1
+        let job = command(mut s, long, 0)
+        _ = s.finish(job, Answer.Done([]))
+        for id in 1u64..5 {
+            var c = Client.new(id, 100)
+            greet(mut s, mut c)
+            _ = do_one(mut s, mut c, 0)
+        }
+        // It's back for something short, which may be refused as another is being done.
+        var b = Client.new(99999, 100)
+        greet(mut s, mut b)
+        var holding: Command? = none
+        if is_busy {
+            holding = some(command(mut s, b.request(1, [], 0, MS)!.1, 0))
+        }
+        let said = do_one(mut s, mut a, 0)
+        assert(said == (if is_busy { "[Answered(3, Refused(Busy))]" } else { "[Answered(3, Done([]))]" }), said)
+        if let c = holding {
+            _ = s.finish(c, Answer.Done([]))
+        }
+        for id in 5u64..3000 {
+            let now = id * 1000 * MS
+            var c = Client.new(id, 100)
+            greet(mut s, mut c)
+            let heard = do_one(mut s, mut c, now)
+            assert(heard == "[Answered(2, Done([]))]", heard)
+        }
+        assert(say(mut s, mut a, long, 3000000 * MS) == "[Answered(2, Refused(Forgotten))]")
+    }
+}
+
 // An answer that the client wouldn't read is told as a failure, and what fits is sent.
 fn large_answers() {
     var s = Server.new(5, Limits { size: 100 })
@@ -124,6 +162,7 @@ fn large_answers() {
 fn main() {
     retirement_limit()
     many_clients()
+    long_requests()
     large_answers()
     let limits = Limits { size: 100, running: 3, answers: 4, clients: 2 }
     var s = Server.new(1000, limits)

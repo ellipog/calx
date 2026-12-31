@@ -333,7 +333,12 @@ impl Remote {
         let happened = self.happened.copy()
         for e in happened {
             match e {
-                Connected(c) if some(c) == self.conn => self.opened(c),
+                Connected(c) if some(c) == self.conn => {
+                    // What's over isn't sent, as the host would take it for new.
+                    let over = self.client.expired(self.now())
+                    events.extend(over)
+                    self.opened(c)
+                }
                 Received(c) if some(c) == self.conn => self.received(c, mut events),
                 Closed(c) if some(c) == self.conn => {
                     self.conn = none
