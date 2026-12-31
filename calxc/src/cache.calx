@@ -890,18 +890,27 @@ pub fn cache_allowed() -> bool {
     return true
 }
 
+// Text that isn't UTF-8 is in the Windows code page: a compiler built by itself reads the environment in
+// it, such as a cache folder below a user's name.
 pub fn win_utf8_to_utf16z(mbtwc: extern "C" fn(u32, u32, *const u8, i32, *u8, i32) -> i32, s: String) -> List<u8> {
     if s.is_empty() {
         return [0u8, 0u8]
     }
     let slen = i32.wrap(s.len())
     var dummy: List<u8> = [0u8, 0u8]
-    let wn = unsafe { mbtwc(65001u32, 0u32, s.as_ptr(), slen, dummy.as_mut_ptr(), 0) }
+    var page = 65001u32
+    var strict = 8u32    // MB_ERR_INVALID_CHARS
+    var wn = unsafe { mbtwc(page, strict, s.as_ptr(), slen, dummy.as_mut_ptr(), 0) }
+    if wn <= 0 {
+        page = 0u32
+        strict = 0u32
+        wn = unsafe { mbtwc(page, strict, s.as_ptr(), slen, dummy.as_mut_ptr(), 0) }
+    }
     if wn <= 0 {
         return [0u8, 0u8]
     }
     var wbuf: List<u8> = [0u8; usize.wrap(wn + 1) * 2]
-    if unsafe { mbtwc(65001u32, 0u32, s.as_ptr(), slen, wbuf.as_mut_ptr(), wn) } != wn {
+    if unsafe { mbtwc(page, strict, s.as_ptr(), slen, wbuf.as_mut_ptr(), wn) } != wn {
         return [0u8, 0u8]
     }
     return wbuf
