@@ -1,0 +1,139 @@
+// A module over 64 KB is checked a function at a time after an edit of a body, by what each of the others was
+// found to use before. What an edit leaves unused is an error, and what the others still use isn't, whatever
+// kind of edit came first: a line above it all, a new function, another parameter. After each edit, `check` and
+// `build` say what they do in a cache with nothing in it.
+// mode: once
+import std.fs.{make_dir, make_dir_all, remove_dir_all, temp_dir, write_text}
+import std.env.{variable}
+import std.process.{Command, Output, output_all}
+
+// What an edit changes, in a module of about 90 KB: its functions call each other in tens, and one of them
+// alone uses an import, a constant, a method, a struct and a C function.
+struct Program {
+    top: str = "",
+    five: str = "x * 5",
+    // What the function that alone uses the import and the rest does.
+    user: str = "abs(i32(SCALE)) + Side \{ n: x \}.twice() + o()",
+    more: str = "",
+    parameter: str = "",
+}
+
+fn large(p: Program) -> String {
+    var t = "module large\n{p.top}import other.\{o\}\nconst SCALE: i64 = 3\nextern \"C\" fn abs(n: i32) -> i32\n"
+    t.push_str("struct Side \{ n: i64 \}\nimpl Side \{ fn twice(self) -> i64 \{ return self.n * 2 \} \}\n{p.more}")
+    t.push_str("fn user(x: i64) -> i64 \{ return {p.user.replace("abs(i32(SCALE))", "i64(unsafe \{ abs(i32.wrap(SCALE)) \})")} \}\n")
+    for i in 0..600 {
+        let calls = if i % 10 == 0 { String("user(x)") } else { "b{i - 1}(x)" }
+        let first = if i == 5 { String(p.five) } else { "x * {i}" }
+        let extra = if i == 7 { p.parameter } else { "" }
+        t.push_str("fn b{i}(x: i64{extra}) -> i64 \{\n    var t = List<i64>()\n    for q in 0..3 \{ t.push(i64(q) + {first}) \}\n")
+        t.push_str("    // {i} of them, and a line that's here to make it longer, as a real one would be.\n    return t.sum() ^ {i} + {calls}\n\}\n")
+    }
+    t.push_str("pub fn all(x: i64) -> i64 \{\n    var t = x\n")
+    for i in 0..60 {
+        t.push_str("    t += b{i * 10 + 9}(x)\n")
+    }
+    t.push_str("    return t\n\}\n")
+    return t
+}
+
+fn calx(dir: String, cache: str, args: List<String>) -> Command {
+    return Command.new(variable("CALX") ?? String("calx")).dir("{dir}/src").env("CALX_CACHE", "{dir}/{cache}").env("CALX_TIMINGS_DETAIL", "1").args(args)
+}
+
+// What it says but for how long it took.
+fn said(o: Output) -> String {
+    var t = "status {o.status.code ?? -1}\n"
+    for l in o.error_text().lines() {
+        if not l.starts_with("  [") and not l.starts_with("check: ") and not l.starts_with("front end: ") {
+            t.push_str("{l}\n")
+        }
+    }
+    return t
+}
+
+fn main() {
+    let dir = temp_dir()!
+    make_dir("{dir}/src")!
+    write_text("{dir}/src/other.calx", "module other\npub fn o() -> i64 \{ return 1 \}\n")!
+    write_text("{dir}/src/main.calx", "import large.\{all\}\nimport other.\{o\}\nfn main() \{ println(\"\{all(3) + o()\}\") \}\n")!
+    let edits: List<(str, Program)> = [
+        ("as it is", Program {}),
+        ("a body", Program { five: "x * 6" }),
+        ("a line above", Program { five: "x * 6", top: "// one\n" }),
+        ("a body after it", Program { five: "x * 7", top: "// one\n" }),
+        ("another", Program { five: "x * 8", top: "// one\n" }),
+        ("no import used", Program { five: "x * 8", top: "// one\n", user: "abs(i32(SCALE)) + Side \{ n: x \}.twice()" }),
+        ("used again", Program { five: "x * 8", top: "// one\n" }),
+        ("a new function", Program { five: "x * 8", top: "// one\n", more: "pub fn more() \{\}\n" }),
+        ("a body after it", Program { five: "x * 9", top: "// one\n", more: "pub fn more() \{\}\n" }),
+        ("one that's never used", Program { five: "x * 9", top: "// one\n", more: "fn more() \{\}\n" }),
+        ("used in a body", Program { five: "x * 9 + more()", top: "// one\n", more: "fn more() -> i64 \{ return 1 \}\n" }),
+        ("a parameter", Program { five: "x * 9 + more()", parameter: ", _y: i64 = 1", more: "fn more() -> i64 \{ return 1 \}\n" }),
+        ("no method, struct or constant used", Program { five: "x * 9 + more()", parameter: ", _y: i64 = 1", more: "fn more() -> i64 \{ return 1 \}\n", user: "o()" }),
+        ("a mistake in a body", Program { five: "x * more", parameter: ", _y: i64 = 1", more: "fn more() -> i64 \{ return 1 \}\n" }),
+        ("a body after it all", Program { five: "x * 3 + more()", parameter: ", _y: i64 = 1", more: "fn more() -> i64 \{ return 1 \}\n" }),
+    ]
+    for (what, p) in edits {
+        write_text("{dir}/src/large.calx", large(p))!
+        let ran = output_all([
+            calx(dir.copy(), "check", ["check", "--timings", "main.calx"]),
+            calx(dir.copy(), "build", ["build", "--timings", "main.calx", "-o", "{dir}/a.exe"]),
+            calx(dir.copy(), "none", ["run", "--timings", "main.calx"]),
+        ], 3)!
+        // It has none after an error.
+        make_dir_all("{dir}/none")!
+        remove_dir_all("{dir}/none")!
+        let whole = said(ran[2])
+        for i in 0usize..2 {
+            if said(ran[i]) != whole {
+                println("{if i == 0 { "check" } else { "build" }} after {what} says\n{said(ran[i])}and with nothing kept\n{whole}")
+            }
+        }
+        // Built from what changed, and all of it.
+        var gives = String("nothing")
+        if ran[2].status.success() {
+            gives = ran[2].text().trim().copy()
+            let built = Command.new("{dir}/a.exe").output()!.text()
+            assert(built.trim() == gives, "{what}: {built} and {gives}")
+        }
+        println("{what}: check {how(ran[0])}, build {how(ran[1])}: {gives}")
+        for l in whole.lines() {
+            if l.contains(": error: ") {
+                println("    {l}")
+            }
+        }
+    }
+    remove_dir_all(dir)!
+    // out: as it is: check everything, build everything: 366508
+    // out: a body: check in part, build in part: 366505
+    // out: a line above: check its module, build its module: 366505
+    // out: a body after it: check in part, build in part: 366554
+    // out: another: check in part, build in part: 366567
+    // out: no import used: check in part, build in part: nothing
+    // out:     large.calx:3:15: error: `o` is imported but never used
+    // out: used again: check everything, build everything: 366567
+    // out: a new function: check everything, build everything: 366567
+    // out: a body after it: check in part, build in part: 366664
+    // out: one that's never used: check everything, build everything: nothing
+    // out:     large.calx:8:4: error: function `more` is never used
+    // out: used in a body: check everything, build everything: 366667
+    // out: a parameter: check its module, build its module: 366667
+    // out: no method, struct or constant used: check in part, build in part: nothing
+    // out:     large.calx:3:7: error: constant `SCALE` is never used
+    // out:     large.calx:4:15: error: function `abs` is never used
+    // out:     large.calx:6:16: error: function `twice` is never used
+    // out:     large.calx:8:9: error: parameter `x` is never used; name it `_x` if that's intended
+    // out: a mistake in a body: check in part, build in part: nothing
+    // out:     large.calx:41:41: error: expected `i64`, found `fn() -> i64`
+    // out: a body after it all: check in part, build in part: 366657
+}
+
+// How much of the large module was checked.
+fn how(o: Output) -> str {
+    let text = o.error_text()
+    if not text.contains("[incr] plan: ") {
+        return "everything"
+    }
+    return if text.contains(" 0 partial ") { "its module" } else { "in part" }
+}

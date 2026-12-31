@@ -1,0 +1,108 @@
+/// The last seconds of a sound, kept in memory and saved when asked. Built with
+///
+///     calx build --cdylib examples/sound/sound.calx -o sound.dll
+///
+/// which writes `sound.h` beside it.
+///
+/// - The sound device's thread calls `sound_data`, which never waits.
+/// - One other thread calls the rest.
+/// - The program does the writing. The library calls `write` with samples to write, and `sound_written`
+///   tells it that all of a save is on the disk. Until then the samples stay where they are.
+import past.{Piece}
+import recorder.{Disk, Recorder, Source, recorder}
+
+/// The program's side of the disk.
+struct HostDisk {
+    call: extern "C" fn(*u8, u32, u64, *const f32, u64)
+    context: *u8
+}
+
+impl Disk for HostDisk {
+    fn write(mut self, save: u32, at: u64, samples: Piece) {
+        unsafe { (self.call)(self.context, save, at, samples.at, u64(samples.n)) }
+    }
+}
+
+/// Makes a recorder of the last `size` samples, with room for `blocks` blocks of 64 between the two
+/// threads. 0, or 1 if a number or a pointer can't be right.
+@export_c(on_panic: 9)
+fn sound_open(
+    size: u32, blocks: u32, write: extern "C" fn(*u8, u32, u64, *const f32, u64), context: *u8, source: **u8,
+    sound: **u8,
+) -> i32 {
+    unsafe {
+        if size < 64 or blocks == 0 or source.is_null() or sound.is_null() {
+            return 1
+        }
+        let (s, r) = recorder(usize(size), usize(blocks), HostDisk { call: write, context: context })
+        source.write(Box(s).into_ptr().cast<u8>())
+        sound.write(Box(r).into_ptr().cast<u8>())
+    }
+    return 0
+}
+
+/// Takes `n` samples from the device, the first of them number `at`. It doesn't wait, lock or allocate.
+@export_c
+@realtime
+fn sound_data(source: *u8, at: u64, samples: *const f32, n: u64) {
+    unsafe {
+        var s = source.cast<Source>().to_box()
+        s.value.take(at, samples, usize.wrap(n))
+        _ = s.into_ptr()
+    }
+}
+
+/// Puts what has come where it's kept. Call it more often than the blocks run out.
+@export_c
+fn sound_turn(sound: *u8) {
+    unsafe {
+        var r = sound.cast<Recorder<HostDisk>>().to_box()
+        r.value.turn()
+        _ = r.into_ptr()
+    }
+}
+
+/// Starts to save what's kept, and gives the save's number, or 0 if there's nothing to save or too many
+/// saves are under way. The number of its first sample goes to `first`. It calls `write` before it
+/// returns, once, or twice for samples that go over the end of the memory.
+@export_c
+fn sound_save(sound: *u8, first: *u64) -> u32 {
+    unsafe {
+        var r = sound.cast<Recorder<HostDisk>>().to_box()
+        let save = r.value.save()
+        first.write(r.value.first())
+        _ = r.into_ptr()
+        return save ?? 0
+    }
+}
+
+/// All of a save is written. 0, or 1 if it wasn't under way.
+@export_c(on_panic: 9)
+fn sound_written(sound: *u8, save: u32) -> i32 {
+    unsafe {
+        var r = sound.cast<Recorder<HostDisk>>().to_box()
+        let was = r.value.written(save)
+        _ = r.into_ptr()
+        return if was { 0 } else { 1 }
+    }
+}
+
+/// How many samples were dropped on the way, and are silence.
+@export_c
+fn sound_missed(sound: *u8) -> u64 {
+    unsafe {
+        let r = sound.cast<Recorder<HostDisk>>().to_box()
+        let missed = r.value.missed()
+        _ = r.into_ptr()
+        return missed
+    }
+}
+
+/// Ends the recorder. The device has stopped calling, and every save is written.
+@export_c
+fn sound_close(source: *u8, sound: *u8) {
+    unsafe {
+        _ = source.cast<Source>().to_box()
+        _ = sound.cast<Recorder<HostDisk>>().to_box()
+    }
+}

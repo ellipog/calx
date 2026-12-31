@@ -1,0 +1,149 @@
+// What a decoder may be off by is decided before anything is compared, and written here with its reason.
+// Sound and pictures are then held against what other decoders made of the same files, times and whatever
+// is said to be exact against a tolerance of 0, and the comparison itself is tried at its limit and one
+// past it. The files under tolerance/ are from ffmpeg 8: voice.bin is three runs of 640 samples of
+// opus/voice.opus, from 0, 35680 and 71360, by its float libopus, picture.bin is a JPEG that Pillow wrote
+// at quality 85 with a quarter of the color, and pixels.bin is that by ffmpeg's own decoder.
+import std.image.{Image}
+import std.math
+import std.opus.{OggOpus, packet_samples}
+
+// A sample: 8 of 32768, 72 dB below the loudest, since one libopus works in fixed point and the other in
+// floats, and both round to 16 bits.
+const SAMPLE: i64 = 8
+// All samples together: noise 55 dB below the sound, which is under what 24 kb/s leaves by itself.
+const SOUND_DB: f64 = 55.0
+// A color of a pixel: T.83 lets an inverse transform be off by 1 in each plane, and blue is Y and 1.772
+// times Cb, so 2.772, and what's rounded on the way.
+const PIXEL: i64 = 3
+// All pixels together, as decoders that keep to that come out.
+const PICTURE_DB: f64 = 45.0
+// A time or a count is a whole number, and there's one right one.
+const EXACT: i64 = 0
+
+const VOICE: [u8; 6124] = embed("opus/voice.opus")
+const VOICE_OUT: [i16; 1920] = embed("tolerance/voice.bin")
+const PICTURE: [u8; 1386] = embed("tolerance/picture.bin")
+const PICTURE_OUT: [u8; 5760] = embed("tolerance/pixels.bin")
+
+// `none` if each number is within `tolerance` of the right one, or else the first that isn't.
+fn beyond(got: List<i64>, right: List<i64>, tolerance: i64) -> String? {
+    if got.len() != right.len() {
+        return some("{got.len()} of them, and {right.len()} is right")
+    }
+    for i in 0..got.len() {
+        if (got[i] - right[i]).abs() > tolerance {
+            return some("number {i} is {got[i]}, and {right[i]} give or take {tolerance} is right")
+        }
+    }
+    return none
+}
+
+// The signal to noise in dB, against the loudest there can be or, with none, what's in `right`.
+fn decibels(got: List<i64>, right: List<i64>, loudest: f64?) -> f64 {
+    var signal = 0.0
+    var noise = 0.0
+    for i in 0..right.len() {
+        let r = f64.nearest(right[i])
+        let d = f64.nearest(got[i]) - r
+        signal += if let most = loudest { most * most } else { r * r }
+        noise += d * d
+    }
+    return if noise == 0.0 { f64.INFINITY } else { 10.0 * math.log10(signal / noise) }
+}
+
+fn sound() {
+    let f = OggOpus.decode(VOICE[..])!
+    let all = f.samples()!
+    var got = List<i64>()
+    var right = List<i64>()
+    for start in [0usize, 35680, 71360] {
+        for s in all[start..start + 640] {
+            got.push(i64(s))
+        }
+    }
+    for s in VOICE_OUT {
+        right.push(i64(s))
+    }
+    println("samples: {beyond(got, right, SAMPLE)}, noise {decibels(got, right, none) >= SOUND_DB}")
+
+    // Times, in 48 kHz ticks from the first sample that's heard: ffprobe has the first packet at -312, the
+    // last but one at 70728, the last at 71688, and 72000 as the end of it.
+    var at = -i64(f.head.pre_skip)
+    var times = List<i64>()
+    for p in f.packets {
+        times.push(at)
+        at += i64.wrap(packet_samples(p)!)
+    }
+    let few: List<i64> = [times[0], times[1], times[2], times[74], times[75], i64.wrap(all.len())]
+    println("times: {beyond(few, [-312, 648, 1608, 70728, 71688, 72000], EXACT)}")
+    // Taken apart and put together, the packets are the same bytes.
+    let again = OggOpus.decode(f.encode())!
+    var exact = again.packets.len() == f.packets.len()
+    for i in 0..f.packets.len() {
+        exact = exact and beyond(numbers(again.packets[i]), numbers(f.packets[i]), EXACT) == none
+    }
+    println("packets: {exact}")
+}
+
+fn numbers(bytes: List<u8>) -> List<i64> {
+    return bytes.map(|b| i64(b))
+}
+
+fn colors(im: Image) -> List<i64> {
+    var out = List<i64>()
+    for y in 0..im.height() {
+        for x in 0..im.width() {
+            let c = im.get(x, y)
+            out.push(i64(c.r))
+            out.push(i64(c.g))
+            out.push(i64(c.b))
+        }
+    }
+    return out
+}
+
+fn picture() {
+    let im = Image.decode(PICTURE[..])!
+    let got = colors(im)
+    let right = numbers(PICTURE_OUT[..])
+    println("pixels: {im.width()}x{im.height()} {beyond(got, right, PIXEL)}, noise {decibels(got, right, some(255.0)) >= PICTURE_DB}")
+    // The two decoders do differ, or the tolerance would be for nothing.
+    println("the same: {got == right}")
+    // PNG keeps every bit.
+    println("as PNG: {beyond(colors(Image.decode(im.encode_png())!), got, EXACT)}")
+
+    // One color of one pixel at the limit is let through, and one past it is found, in either direction.
+    for by in [PIXEL, PIXEL + 1, -PIXEL, -PIXEL - 1] {
+        var off = right.copy()
+        off[1000] += by
+        println("{by}: {beyond(off, right, PIXEL)}")
+    }
+    // With a tolerance of 0 there's no such room.
+    var off = right.copy()
+    off[5759] += 1
+    println("exact: {beyond(off, right, EXACT)}")
+    off.push(0)
+    println("longer: {beyond(off, right, PIXEL)}")
+    // Every number within its own limit can still be too much noise together.
+    let shifted = right.map(|n| n + PIXEL)
+    println("all by {PIXEL}: {beyond(shifted, right, PIXEL)}, noise {decibels(shifted, right, some(255.0)) >= PICTURE_DB}")
+}
+
+fn main() {
+    sound()
+    picture()
+    // out: samples: none, noise true
+    // out: times: none
+    // out: packets: true
+    // out: pixels: 48x40 none, noise true
+    // out: the same: false
+    // out: as PNG: none
+    // out: 3: none
+    // out: 4: some(number 1000 is 33, and 29 give or take 3 is right)
+    // out: -3: none
+    // out: -4: some(number 1000 is 25, and 29 give or take 3 is right)
+    // out: exact: some(number 5759 is 234, and 233 give or take 0 is right)
+    // out: longer: some(5761 of them, and 5760 is right)
+    // out: all by 3: none, noise false
+}
