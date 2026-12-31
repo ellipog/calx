@@ -17,7 +17,7 @@ What a program that records needs between its devices and its files: times that 
 | `picture` | A picture in the computer's memory, in another format too, a number to know bytes by, and a made-up scene |
 | `synthetic`, `audio_synthetic`, `fake.*` | Encoders, sound, devices, disks and networks that are [made up](#made-up-devices), for tests |
 
-`examples/pipeline` puts them together to a recorder from end to end.
+`examples/pipeline` puts them together to a recorder from end to end. The package [ffmpeg](../ffmpeg) writes MP4 and Matroska.
 
 ## Times
 
