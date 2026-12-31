@@ -1826,6 +1826,7 @@ public:
             r.fns.push_back(f);
         };
         if (t->kind == TypeKind::struct_ && t->item) {
+            own.push_back(t->item->c_union ? "a C union" : t->item->repr_c ? "as C has it" : "");
             own.push_back(t->item->is_handle ? "handle" : "");
             for (const FieldDecl& f : t->item->fields) {
                 own.push_back(std::string(text(f.name)));
@@ -1833,6 +1834,7 @@ public:
             }
             call(t->item->drop_fn);
         } else if (t->kind == TypeKind::enum_ && t->item) {
+            own.push_back(t->repr ? ctype(t->repr) : std::string());
             for (const VariantDecl& v : t->item->variants) {
                 own.push_back(std::string(text(v.name)) + "=" + std::to_string(v.tag) + " " + std::to_string(v.types.size()));
                 for (const FieldDecl& f : v.fields) own.push_back(std::string(text(f.name)));

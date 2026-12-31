@@ -261,6 +261,7 @@ std::vector<TestPlan> plan_tests(const Program& program, const Sources& sources,
         };
         std::vector<Part> all;
         std::unordered_set<const void*> seen;
+        std::unordered_set<const Type*> shown;
         std::vector<const Reached*> work;
         bool calls_c = false;
         auto add = [&](const Reached& r, std::string key, const Item* item, const Type* type = nullptr) {
@@ -290,6 +291,11 @@ std::vector<TestPlan> plan_tests(const Program& program, const Sources& sources,
                 if (!seen.insert(t).second) continue;
                 const Reached& of_type = reach.type(t);
                 add(of_type, "type " + of_type.c_name, nullptr, t);
+            }
+            for (const Type* t : r->shown) {
+                if (!shown.insert(t).second) continue;
+                const Reached& of_shown = reach.shown(t);
+                add(of_shown, "shown " + of_shown.c_name, nullptr, t);
             }
         }
         bool dead;
