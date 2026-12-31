@@ -207,8 +207,11 @@ static cx_u8 ph_slots[PH_SLOTS];
 static cx_usize ph_heaps, ph_bytes; /* heaps not yet freed, and the bytes they have committed */
 
 static inline int ph_owns(const void* p) {
-    cx_usize span = __atomic_load_n(&ph_reserved, __ATOMIC_ACQUIRE);
-    return span && (uintptr_t)p - ph_lo < span;
+    /* Every free asks, so the barrier that ph_lo needs on Arm waits until there's a heap. */
+    cx_usize span = __atomic_load_n(&ph_reserved, __ATOMIC_RELAXED);
+    if (__builtin_expect(!span, 1)) return 0;
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    return (uintptr_t)p - ph_lo < span;
 }
 
 static inline cx_ph* ph_of(const void* p) {
