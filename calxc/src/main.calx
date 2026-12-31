@@ -23,7 +23,7 @@ import crt.{NO_SOURCE, find_system_lib, libc_has, linux_runtime, needed_libs, ne
 import cheader.{CExportSig, emit_c_header_full}
 import sealed.{open_seal, seal_on, seal_takes_c, seal_trusts_dir, this_exe}
 import wasm.{emit_wasm32}
-import cache.{CacheKeyInput, cache_dir, cache_dir_raw, cache_enabled, complete_artifact_cache_hit, current_fs_timestamp, default_compiler_sig, ensure_cache_obj_dir, fast_stat_size_mtime, fast_write_bytes_mut, hash_bytes_64_mut, hash_deps_parallel_for_store, hash_file_64, hash_str_64, hex64, incr_check_plan, incr_save_state, probe_artifact_manifest, store_artifact_cache_ex, store_artifact_cache_v2, store_cached_pdb, store_cdll_cache_ex, try_artifact_cache_run_path, try_cached_pdb_restore_probe, try_cdll_cache_ex, verify_manifest_deps_fast, win_long_path}
+import cache.{CacheKeyInput, cache_dir, cache_dir_raw, cache_enabled, complete_artifact_cache_hit, current_fs_timestamp, default_compiler_sig, ensure_cache_obj_dir, ensure_parent_dir, fast_stat_size_mtime, fast_write_bytes_mut, hash_bytes_64_mut, hash_deps_parallel_for_store, hash_file_64, hash_str_64, hex64, incr_check_plan, incr_save_state, probe_artifact_manifest, store_artifact_cache_ex, store_artifact_cache_v2, store_cached_pdb, store_cdll_cache_ex, try_artifact_cache_run_path, try_cached_pdb_restore_probe, try_cdll_cache_ex, verify_manifest_deps_fast, win_long_path, win_utf8_to_utf16z}
 
 fn __calxc_bytes_append(dst: mut List<u8>, src: List<u8>) {
     dst.reserve(dst.len() + src.len())
@@ -1080,33 +1080,6 @@ fn compile_c_sources_dll(c_sources: List<String>, c_flags: List<String>, dll_pat
     }
     match remove_file(shim_path) { ok => {}, err(_) => {} }
     return ok_build
-}
-
-fn ensure_parent_dir(out_path_in: String) {
-    let out_path = win_long_path(out_path_in)
-    if let dir_raw = path.parent_dir(out_path) {
-        let dir = win_long_path(dir_raw)
-        if dir.is_empty() or dir == "." { return }
-        let start_i: usize = if dir.starts_with("\\\\?\\") { 7 } else { 1 }
-        if start_i < dir.len() {
-            for i in start_i..dir.len() {
-                let b = dir.byte_at(i)
-                if b == b'/' or b == b'\\' {
-                    let sub = dir[0..i].copy()
-                    if not sub.is_empty() and not sub.ends_with(":") {
-                        match make_dir_all(sub) {
-                            ok => {},
-                            err(_) => {},
-                        }
-                    }
-                }
-            }
-        }
-        match make_dir_all(dir) {
-            ok => {},
-            err(_) => {},
-        }
-    }
 }
 
 fn is_c_source_ext(p: String) -> bool {
@@ -3217,10 +3190,13 @@ fn compile_file_ex(
     var pdb_sz_saved: i64 = -1
     var pdb_mt_saved: i64 = 0
     if write_pdb and match ct { WinX64 => true, _ => false } {
-        let pdb_bytes = make_minimal_pdb(pdb_hash, pe_pdb_name)
+        var pdb_bytes = make_minimal_pdb(pdb_hash, pe_pdb_name)
         let pdb_dst_raw = "{strip_file_ext(output_in.copy())}.pdb"
         let pdb_dst = win_long_path(pdb_dst_raw.copy())
-        match write(pdb_dst.copy(), pdb_bytes.copy()) { ok => {}, err(_) => {} }
+        if not fast_write_bytes_mut(pdb_dst, mut pdb_bytes) {
+            eprintln("calxc: writing `{pdb_dst_raw}` failed")
+            return empty_stats(false)
+        }
         if need_cache_store {
             store_cached_pdb(ckey.copy(), pdb_bytes)
             let (ok_ps, psz, pmt) = fast_stat_size_mtime(pdb_dst_raw.copy())
@@ -4053,21 +4029,6 @@ fn win_quote_arg(s: String) -> String {
     for _ in 0usize..(bs * 2) { out.push(b'\\') }
     out.push(b'"')
     return String.from_utf8(out) ?? s.copy()
-}
-
-fn win_utf8_to_utf16z(mbtwc: extern "C" fn(u32, u32, *const u8, i32, *u8, i32) -> i32, s: String) -> List<u8> {
-    if s.is_empty() {
-        return [0u8, 0u8]
-    }
-    let slen = i32.wrap(s.len())
-    var dummy: List<u8> = [0u8, 0u8]
-    let wn = unsafe { mbtwc(65001u32, 0u32, s.as_ptr(), slen, dummy.as_mut_ptr(), 0) }
-    if wn <= 0 {
-        return [0u8, 0u8]
-    }
-    var wbuf: List<u8> = [0u8; usize.wrap(wn + 1) * 2]
-    _ = unsafe { mbtwc(65001u32, 0u32, s.as_ptr(), slen, wbuf.as_mut_ptr(), wn) }
-    return wbuf
 }
 
 fn win_spawn_inherit_wait(exe_path: String, run_args: List<String>, env_k: List<String>, env_v: List<String>) -> (bool, i32) {
