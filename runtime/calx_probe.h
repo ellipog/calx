@@ -422,6 +422,7 @@ static inline void cx_probe_pause(void) { CX_SPIN_PAUSE(); }
 #define mkdir(...) CX_PROBED(SYSTEM, mkdir(__VA_ARGS__))
 #define rmdir(...) CX_PROBED(SYSTEM, rmdir(__VA_ARGS__))
 #define link(...) CX_PROBED(SYSTEM, link(__VA_ARGS__))
+#define linkat(...) CX_PROBED(SYSTEM, linkat(__VA_ARGS__))
 #define unlink(...) CX_PROBED(SYSTEM, unlink(__VA_ARGS__))
 #define rename(...) CX_PROBED(SYSTEM, rename(__VA_ARGS__))
 #define ftruncate(...) CX_PROBED(SYSTEM, ftruncate(__VA_ARGS__))
