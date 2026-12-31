@@ -1,0 +1,81 @@
+// `@deterministic` sees what an operator, a comparison, a map's hashing and an index come to, and what
+// a sort calls.
+import std.time.{Timestamp}
+
+struct Late {
+    n: i64
+}
+
+impl Add<Late> for Late {
+    fn add(self, other: Late) -> Late {
+        return Late { n: self.n + other.n + stamp() }
+    }
+}
+
+impl Index<i64> for Late {
+    type Value = i64
+
+    fn index(self, key: i64) -> i64 {
+        return self.n + key + stamp()
+    }
+}
+
+impl Equal for Late {
+    fn eq(self, other: Self) -> bool {
+        return self.n == other.n and stamp() > 0
+    }
+}
+
+impl Hash for Late {
+    fn hash(self, h: mut Hasher) {
+        h.add(self.n + stamp())
+    }
+}
+
+fn stamp() -> i64 {
+    return unsafe { Timestamp.now() }.unix_ms
+}
+
+fn by_stamp(a: i64, b: i64) -> Ordering {
+    return (a + stamp()).cmp(b)
+}
+
+@deterministic
+fn adds(n: i64) -> i64 {    // error: `adds` is `@deterministic`, but it can read the clock or wait
+    return (Late { n } + Late { n: 1 }).n
+}
+
+@deterministic
+fn indexes(n: i64) -> i64 {    // error: `indexes` is `@deterministic`, but it can read the clock or wait
+    return (Late { n })[2]
+}
+
+// What a list is compared with is its elements' own.
+@deterministic
+fn compares(n: i64) -> bool {    // error: `compares` is `@deterministic`, but it can read the clock or wait
+    return [Late { n }] == [Late { n: 1 }]
+}
+
+@deterministic
+fn hashes(n: i64) -> usize {    // error: `hashes` is `@deterministic`, but it can read the clock or wait
+    var seen = Map<Late, i64>()
+    seen[Late { n }] = 1
+    return seen.len()
+}
+
+@deterministic
+fn sorts_by_closure(xs: mut List<i64>) {    // error: `sorts_by_closure` is `@deterministic`, but it can read the clock or wait
+    xs.sort_by(|a, b| (a + stamp()).cmp(b))
+}
+
+@deterministic
+fn sorts_by_name(xs: mut List<i64>) {    // error: `sorts_by_name` is `@deterministic`, but it can read the clock or wait
+    xs.sort_by(by_stamp)
+}
+
+fn main() {
+    var xs: List<i64> = [3, 1, 2]
+    sorts_by_closure(mut xs)
+    sorts_by_name(mut xs)
+    println("{adds(1)} {indexes(1)} {compares(1)} {hashes(1)}")
+}

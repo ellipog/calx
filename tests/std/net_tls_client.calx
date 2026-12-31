@@ -7,6 +7,7 @@
 // there.
 
 import std.crypto.{P256Key, X509Builder, X509Certificate, X509Name}
+import std.env.{arch}
 import std.net.{Certificate, Conn, Event, Ip, Net}
 import std.net.tls.{Error, TlsConn, connect, open}
 import std.time.{Instant, Timestamp}
@@ -219,8 +220,9 @@ fn main() {
     assert(agreed.version == 0x0304 or agreed.version == 0, "std.net's servers speak TLS 1.3, not {agreed.version:x}")
     assert((agreed.cipher >= 0x1301 and agreed.cipher <= 0x1303) or agreed.cipher == 0, "a cipher of TLS 1.3's, not {agreed.cipher:x}")
 
-    // Far more than is read ahead: the server's bytes wait until the program takes them.
-    let most: usize = 48 << 20
+    // Far more than is read ahead: the server's bytes wait until the program takes them. CI emulates 32-bit
+    // Arm, which takes four minutes for 48 MiB.
+    let most: usize = if arch() == "armv7" { 24 << 20 } else { 48 << 20 }
     conn.send("send {most}\n".to_bytes())!
     let start = unsafe { Instant.now() }
     while ms_since(start) < 400 {

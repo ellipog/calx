@@ -1,0 +1,18 @@
+[package]
+name = "wasapi_test"
+version = "0.1.0"
+
+[dependencies]
+winmedia = { path = "../.." }
+media = { path = "../../../media" }
+
+[c.windows]
+sources = ["fake.c"]
+define = [
+    "WIN32_LEAN_AND_MEAN",
+    "NOMINMAX",
+    "COBJMACROS",
+    "_WIN32_WINNT=0x0A00",
+    "WINVER=0x0A00",
+    "NTDDI_VERSION=0x0A000010",
+]

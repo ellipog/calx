@@ -1,0 +1,569 @@
+/// Keeps the last stretch of a recording on a disk, for one that's too long for memory.
+///
+/// It does what `replay.window` does in memory, through the same `Replay` interface: packets go in, and
+/// a save gives back the last so many seconds from a keyframe on. The packets are in segments, files of
+/// a few megabytes each. The oldest segment is removed once nothing in it is needed, and a save that's
+/// still reading keeps the ones it needs.
+///
+/// **What it costs.** In memory, a recording takes its whole size in RAM and writes nothing. On a disk,
+/// this writes every byte of it, whether or not anything is ever saved: 20 megabits a second is 9 GB
+/// an hour, and 216 GB a day, which counts against what an SSD can take. The program's own memory is
+/// then `buffer` and 72 bytes or so for each packet. The system also keeps what was just written in its
+/// file cache, which is RAM it gives up when a program needs it, so reading a save back is mostly from
+/// there. `sync` waits for the disk at the end of each segment, and without it a power cut can lose
+/// more than the last segment, where a program that ends loses no more than `buffer`.
+import replay.packet.{Config, Counts, FURTHEST, Opened, Packet, Replay, Status}
+import std.fs.{FsError, Kind}
+
+import files.{Files, is_full}
+import index.{Entry, Index}
+import packet
+import record.{Holds, OVERHEAD, Writer}
+
+/// The file that says a folder is in use.
+pub const OWNER: str = "store.lock"
+
+/// How large a segment is unless a store is told otherwise.
+pub const SEGMENT: usize = 4 << 20
+
+/// The most bytes a segment has before its first packet.
+pub const SEGMENT_START: usize = 160
+
+/// How many segments a store has room for at least. The oldest is there for as long as anything in it is
+/// needed, so with fewer of them most of the room would be for what isn't.
+const FEWEST: usize = 8
+
+/// What a segment is called.
+pub fn segment_name(session: u64, number: u64) -> String {
+    return "{session:016x}-{number:08}.segment"
+}
+
+/// The session and number of a segment by its name, or `none` for any other name.
+pub fn parse_segment(name: String) -> (u64, u64)? {
+    if name.len() < 33 or not name.ends_with(".segment") or name.byte_at(16) != 45 {
+        return none
+    }
+    let session = u64.parse_radix(name[..16], 16) else return none
+    let number = u64.parse(name[17..name.len() - 8]) else return none
+    return if segment_name(session, number) == name { some((session, number)) } else { none }
+}
+
+/// How a store on a disk is set up.
+pub struct DiskConfig {
+    /// `bytes` is the most that all segments have together, with what's written beside the packets'
+    /// data. `media.budget` works out how many it takes to always have the length asked for. `packets`
+    /// is the most packets.
+    pub window: Config
+    /// A new segment starts at the first keyframe once one has so many bytes. Room is given back a
+    /// segment at a time, so a small one needs less of it for the same length, and a large one makes
+    /// fewer files. An eighth of `bytes` is the most, and a larger one is taken as that.
+    pub segment: usize = SEGMENT
+    /// How many bytes may wait in memory to be written together.
+    pub buffer: usize = 256 << 10
+    /// Wait for the disk at the end of each segment.
+    pub sync: bool = false
+    /// The most saves open at once.
+    pub saves: usize = 4
+}
+
+struct Segment {
+    number: u64
+    size: u64
+    /// Its name belongs to this store only after exclusive creation succeeds.
+    created: bool = false
+    /// Packets in it that are still needed.
+    packets: usize = 0
+}
+
+struct Save {
+    generation: u32 = 1
+    entries: List<Entry> = []
+    /// The next one to read.
+    at: usize = 0
+    is_open: bool = false
+    /// A piece of a segment that was read ahead.
+    block: List<u8> = []
+    block_segment: u64 = 0
+    block_at: u64 = 0
+}
+
+/// What a store on a disk has and has done.
+pub struct Usage {
+    /// Bytes in its segments now, and the most there were.
+    pub bytes: u64 = 0
+    pub most: u64 = 0
+    pub segments: usize = 0
+    /// Bytes given to the disk since the store was opened.
+    pub written: u64 = 0
+    pub removed: u64 = 0
+    /// How long a save could be now, in ticks. It's less than was asked for when a cap was reached.
+    pub kept: i64 = 0
+    /// Calls to the disk that failed, and the last one's error.
+    pub errors: u64 = 0
+    pub last_error: FsError? = none
+}
+
+/// Why a store wasn't opened.
+pub enum StoreError {
+    /// Another program, or another store of this one, has the folder.
+    InUse
+    /// The path is a link or a junction to somewhere else, or isn't a folder, or its lock isn't a file.
+    NotAFolder
+    Disk(FsError)
+}
+
+impl From<FsError> for StoreError {
+    fn from(value: own FsError) -> StoreError {
+        return StoreError.Disk(value)
+    }
+}
+
+/// How much is read from a segment at once.
+const BLOCK: usize = 256 << 10
+
+pub struct DiskWindow<F: Files> {
+    pub files: F
+    dir: String
+    session: u64
+    config: DiskConfig
+    index: Index
+    segments: Deque<Segment>
+    /// The number of the next segment.
+    coming: u64 = 0
+    /// The last segment, while it's written to.
+    file: u64? = none
+    writer: Writer
+    /// The end of the last segment, which isn't on the disk yet, and where it goes.
+    tail: List<u8> = []
+    tail_at: u64 = 0
+    /// Segments that couldn't be removed yet.
+    doomed: List<Segment> = []
+    /// A cut came, so the next packet starts a segment.
+    fresh: bool = true
+    /// The last segment's file is closed, and what comes next goes into another.
+    ended: bool = false
+    saves: List<Save>
+    done: Counts = Counts {}
+    stats: Usage = Usage {}
+    stopped: bool = false
+}
+
+/// Opens a folder for one store alone. The folder is made if its parent is there, and is never one
+/// reached through a link.
+pub fn claim<F: Files>(files: mut F, dir: String) ! StoreError {
+    match try files.kind(dir) {
+        none => try files.make_dir(dir),
+        some(Kind.Dir) => {},
+        some(_) => fail StoreError.NotAFolder,
+    }
+    match try files.kind("{dir}/{OWNER}") {
+        none => {}
+        some(Kind.File) => {}
+        some(_) => fail StoreError.NotAFolder,
+    }
+    if not (try files.lock("{dir}/{OWNER}")) {
+        fail StoreError.InUse
+    }
+}
+
+impl<F: Files> DiskWindow<F> {
+    /// Starts a store in a folder that was `claim`ed. `session` tells its files from those of earlier
+    /// ones, so it's a new random number each time. What an earlier session left isn't touched:
+    /// `media.save` finds it.
+    pub fn new(files: own F, dir: String, session: u64, config: DiskConfig) -> DiskWindow<F> {
+        assert(config.window.is_valid() and config.saves > 0 and config.saves <= 64)
+        var c = config
+        c.segment = c.segment.min(c.window.bytes / FEWEST)
+        var saves = List<Save>()
+        for _ in 0..config.saves {
+            saves.push(Save {})
+        }
+        return DiskWindow {
+            files: files, dir: dir.copy(), session: session, config: c, index: Index.new(c.window), segments: Deque(),
+            writer: Writer.new(Holds.Segment), saves: saves,
+        }
+    }
+
+    fn path(self, number: u64) -> String {
+        return "{self.dir}/{segment_name(self.session, number)}"
+    }
+
+    fn failed(mut self, e: FsError) {
+        self.stats.errors += 1
+        self.stats.last_error = some(e)
+    }
+
+    /// The oldest packet that a save still has to read.
+    fn pin(self) -> u64 {
+        var pin = u64.MAX
+        for s in self.saves {
+            if s.is_open and s.at < s.entries.len() {
+                pin = pin.min(s.entries[s.at].number)
+            }
+        }
+        return pin
+    }
+
+    /// Lets the oldest packet go, and its segment if that was the last one in it.
+    fn drop_oldest(mut self) {
+        let e = self.index.drop_oldest()
+        self.done.let_go += 1
+        self.segments[0].packets -= 1
+        // Packets are let go in the order they came, so theirs is always the first segment.
+        assert(self.segments[0].number == e.segment)
+        self.remove_empty()
+    }
+
+    /// Removes the first segments while nothing in them is needed, but for the one that's written to.
+    fn remove_empty(mut self) {
+        while not self.segments.is_empty() and self.segments[0].packets == 0 and (self.segments.len() > 1 or self.ended) {
+            if let s = self.segments.pop_first() {
+                self.doomed.push(s)
+            }
+        }
+        self.remove_doomed()
+    }
+
+    fn remove_doomed(mut self) {
+        var i: usize = 0
+        while i < self.doomed.len() {
+            if not self.doomed[i].created {
+                self.stats.bytes -= self.doomed.remove(i).size
+                continue
+            }
+            let path = self.path(self.doomed[i].number)
+            match self.files.remove(path) {
+                ok => {}
+                err(FsError.NotFound) => {}
+                err(e) => {
+                    // Another program may be looking at it. It counts as there until it's gone.
+                    self.failed(e)
+                    i += 1
+                    continue
+                }
+            }
+            self.stats.bytes -= self.doomed.remove(i).size
+            self.stats.removed += 1
+        }
+    }
+
+    /// Writes what waits in memory. It stays there when that fails, for the next time.
+    fn write_tail(mut self) ! FsError {
+        if self.tail.is_empty() {
+            return
+        }
+        let last = self.segments.len() - 1
+        let path = self.path(self.segments[last].number)
+        let file = self.file ?? try self.files.create(path)
+        self.segments[last].created = true
+        self.file = some(file)
+        try self.files.write(file, self.tail_at, self.tail)
+        self.stats.written += u64(self.tail.len())
+        self.tail_at += u64(self.tail.len())
+        self.tail.clear()
+    }
+
+    /// Writes what waits, and gives up old segments for room if the disk is full.
+    fn write_out(mut self) -> bool {
+        loop {
+            match self.write_tail() {
+                ok => return true,
+                err(e) => {
+                    self.failed(e)
+                    if not is_full(e) or not self.give_up_segment() {
+                        return false
+                    }
+                }
+            }
+        }
+    }
+
+    /// Lets the oldest segment go though a save could want it, unless one is reading it.
+    fn give_up_segment(mut self) -> bool {
+        if self.segments.len() < 2 {
+            return false
+        }
+        let had = self.stats.removed
+        let first = self.segments[0].number
+        while self.segments[0].number == first {
+            if self.index.oldest() >= self.pin() {
+                return false
+            }
+            self.drop_oldest()
+        }
+        return self.stats.removed > had
+    }
+
+    /// Ends the last segment, whose file is then only read. `false` when it can't be written.
+    fn end_segment(mut self) -> bool {
+        if self.segments.is_empty() or self.ended {
+            return true
+        }
+        if not self.write_out() {
+            return false
+        }
+        if let file = self.file {
+            self.file = none
+            if self.config.sync {
+                if let err(e) = self.files.sync(file) {
+                    self.failed(e)
+                }
+            }
+            if let err(e) = self.files.close(file) {
+                self.failed(e)
+            }
+        }
+        self.ended = true
+        self.remove_empty()
+        return true
+    }
+
+    /// How many bytes a segment that starts with `p` has before its first packet.
+    fn start_size(self, p: Packet) -> u64 {
+        var w = Writer.new(Holds.Segment)
+        return u64(w.start(self.about(p)).len())
+    }
+
+    fn about(self, p: Packet) -> String {
+        return "session {self.session}\nsegment {self.coming}\nepoch {self.index.part()}\nfirst {self.index.coming()}\nfrom {p.pts}\n"
+    }
+
+    fn start_segment(mut self, p: Packet) {
+        self.writer = Writer.new(Holds.Segment)
+        let about = self.about(p)
+        self.tail = self.writer.start(about)
+        assert(self.tail.len() <= SEGMENT_START)
+        self.tail_at = 0
+        self.segments.push_last(Segment { number: self.coming, size: u64(self.tail.len()) })
+        self.stats.bytes += u64(self.tail.len())
+        self.coming += 1
+        self.fresh = false
+        self.ended = false
+    }
+
+    /// Drops a packet that there's no room for.
+    fn full(mut self, p: Packet) -> Status {
+        self.done.full += 1
+        self.index.refused(p)
+        return Status.Full
+    }
+
+    /// Gives up every segment there is, the one that's written to as well.
+    fn drop_all(mut self) {
+        self.tail.clear()
+        if let file = self.file {
+            self.file = none
+            if let err(e) = self.files.close(file) {
+                self.failed(e)
+            }
+        }
+        while let s = self.segments.pop_first() {
+            self.doomed.push(s)
+        }
+        self.ended = false
+        self.remove_doomed()
+    }
+
+    /// The bytes of a packet, from memory if they aren't on the disk yet.
+    fn read(mut self, save: usize, e: Entry) -> List<u8> ! FsError {
+        let size = usize(e.packet.size)
+        let is_last = not self.segments.is_empty() and self.segments[self.segments.len() - 1].number == e.segment
+        if is_last and e.at >= self.tail_at {
+            let from = usize.wrap(e.at - self.tail_at)
+            return self.tail[from..from + size]
+        }
+        let have = self.saves[save].block_segment == e.segment and e.at >= self.saves[save].block_at and
+            e.at + u64(size) <= self.saves[save].block_at + u64(self.saves[save].block.len())
+        if not have {
+            let path = self.path(e.segment)
+            self.saves[save].block = try self.files.read(path, e.at, size.max(BLOCK))
+            self.saves[save].block_segment = e.segment
+            self.saves[save].block_at = e.at
+        }
+        let from = usize.wrap(e.at - self.saves[save].block_at)
+        if from + size > self.saves[save].block.len() {
+            // The file is shorter than what was written to it.
+            fail FsError.Os(-1)
+        }
+        return self.saves[save].block[from..from + size]
+    }
+
+    /// The place a save's number is for.
+    fn find(self, save: u64) -> usize ! Status {
+        let (index, generation) = (usize(u32.wrap(save)), u32.wrap(save >> 32))
+        if index >= self.saves.len() or generation == 0 or generation > self.saves[index].generation {
+            fail Status.BadHandle
+        }
+        if generation < self.saves[index].generation or not self.saves[index].is_open {
+            fail Status.Stale
+        }
+        return index
+    }
+
+    pub fn usage(self) -> Usage {
+        var u = self.stats
+        u.segments = self.segments.len() + self.doomed.len()
+        u.kept = self.index.kept()
+        return u
+    }
+
+    /// Puts all that waits in memory on the disk, and waits until it's there.
+    pub fn flush(mut self) ! FsError {
+        try self.write_tail()
+        if let file = self.file {
+            try self.files.sync(file)
+        }
+    }
+
+    /// Ends the store and removes its segments, for a program that ends as it should. What can't be
+    /// removed is said by its error, and is left for the next session to find.
+    pub fn remove_all(mut self) ! FsError {
+        self.stopped = true
+        self.drop_all()
+        if not self.doomed.is_empty() {
+            fail self.stats.last_error ?? FsError.Os(-1)
+        }
+    }
+}
+
+impl<F: Files> Replay for DiskWindow<F> {
+    fn push(mut self, p: Packet, bytes: List<u8>) -> Status {
+        if self.stopped {
+            return Status.Stopped
+        }
+        let size = u64(bytes.len() + OVERHEAD)
+        if usize(p.size) != bytes.len() or size + 256 > u64(self.config.window.bytes) {
+            self.done.refused += 1
+            self.index.refused(p)
+            return Status.BadPacket
+        }
+        match self.index.check(p) {
+            Ok => {}
+            NeedsKey => {
+                self.done.undecodable += 1
+                return Status.NeedsKey
+            }
+            other => {
+                self.done.refused += 1
+                self.index.refused(p)
+                return other
+            }
+        }
+        let is_key = p.is_video() and p.is_key()
+        let last = self.segments.len()
+        var starts = last == 0 or self.fresh or self.ended or (is_key and self.segments[last - 1].size >= u64(self.config.segment))
+        if starts and not self.end_segment() {
+            return self.full(p)
+        }
+        self.remove_doomed()
+        let pin = self.pin()
+        // Room is made for the packet, and for the start of its segment, before either is there.
+        loop {
+            let need = size + if starts { self.start_size(p) } else { 0 }
+            if self.index.len() < self.config.window.packets and self.stats.bytes + need <= u64(self.config.window.bytes) {
+                break
+            }
+            if self.index.len() > 0 {
+                if self.index.oldest() >= pin {
+                    return self.full(p)
+                }
+                self.drop_oldest()
+                continue
+            }
+            if starts {
+                // What's left are files that can't be removed yet.
+                return self.full(p)
+            }
+            // One segment alone has reached the most there may be, with no keyframe to start another.
+            self.drop_all()
+            if p.is_video() and not is_key {
+                self.index.refused(p)
+                self.done.undecodable += 1
+                return Status.NeedsKey
+            }
+            starts = true
+        }
+        if starts {
+            self.start_segment(p)
+        }
+        if self.tail.len() + bytes.len() > self.config.buffer and not self.write_out() and self.tail.len() > self.config.buffer {
+            return self.full(p)
+        }
+        let i = self.segments.len() - 1
+        let at = self.segments[i].size + u64(OVERHEAD)
+        let written = self.writer.packet(packet.from_window(p, bytes.copy()))
+        self.tail.extend(written)
+        self.segments[i].size += size
+        self.segments[i].packets += 1
+        self.stats.bytes += size
+        self.stats.most = self.stats.most.max(self.stats.bytes)
+        self.index.add(p, self.segments[i].number, at)
+        self.done.kept += 1
+        while self.index.may_go(pin) {
+            self.drop_oldest()
+        }
+        return Status.Ok
+    }
+
+    fn cut(mut self) {
+        self.index.cut()
+        self.fresh = true
+    }
+
+    fn open(mut self, length: i64) -> Opened ! Status {
+        if self.stopped {
+            fail Status.Stopped
+        }
+        if length <= 0 or length >= FURTHEST {
+            fail Status.BadArgument
+        }
+        for i in 0..self.saves.len() {
+            if not self.saves[i].is_open {
+                let (selection, entries) = self.index.select(length) else fail Status.Nothing
+                self.saves[i].entries = entries
+                self.saves[i].at = 0
+                self.saves[i].is_open = true
+                return Opened { save: u64(self.saves[i].generation) << 32 | u64(i), selection: selection }
+            }
+        }
+        fail Status.Busy
+    }
+
+    fn next(mut self, save: u64, into: mut List<u8>) -> Packet ! Status {
+        let i = try self.find(save)
+        if self.saves[i].at >= self.saves[i].entries.len() {
+            fail Status.Nothing
+        }
+        let e = self.saves[i].entries[self.saves[i].at]
+        match self.read(i, e) {
+            ok(bytes) => {
+                into.clear()
+                into.extend(bytes)
+                self.saves[i].at += 1
+                return e.packet
+            }
+            err(why) => {
+                self.failed(why)
+                fail Status.Broken
+            }
+        }
+    }
+
+    fn close(mut self, save: u64) -> Status {
+        match self.find(save) {
+            ok(i) => {
+                self.saves[i] = Save { generation: self.saves[i].generation + 1 }
+                return Status.Ok
+            }
+            err(e) => return e,
+        }
+    }
+
+    fn stop(mut self) {
+        self.stopped = true
+    }
+
+    fn counts(self) -> Counts {
+        return self.done
+    }
+}

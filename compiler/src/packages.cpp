@@ -1178,6 +1178,73 @@ bool pkg_config(const std::vector<std::string>& args, std::vector<std::string>& 
     return true;
 }
 
+// A file that C includes, as `#include "sub/x.h"` or `#include <x.h>` does.
+struct Included {
+    std::string name;
+    bool quoted;  // so it can be beside the file that includes it
+};
+
+// The files that `text` includes.
+std::vector<Included> includes(std::string_view text) {
+    // The preprocessor joins continued lines before recognizing a directive or a comment.
+    std::string joined;
+    if (text.find("\\\n") != std::string_view::npos || text.find("\\\r\n") != std::string_view::npos) {
+        joined.reserve(text.size());
+        for (std::size_t i = 0; i < text.size(); ++i) {
+            if (text[i] == '\\') {
+                std::size_t next = i + 1;
+                if (next < text.size() && text[next] == '\r') next++;
+                if (next < text.size() && text[next] == '\n') {
+                    i = next;
+                    continue;
+                }
+            }
+            joined += text[i];
+        }
+        text = joined;
+    }
+    std::vector<Included> out;
+    for (std::size_t at = 0; at < text.size();) {
+        std::size_t end = std::min(text.find('\n', at), text.size()), i = at;
+        at = end + 1;
+        auto skip = [&] {
+            while (i < end) {
+                if (text[i] == ' ' || text[i] == '\t' || text[i] == '\v' || text[i] == '\f') {
+                    i++;
+                } else if (text.substr(i, 2) == "/*") {
+                    std::size_t close = text.find("*/", i + 2);
+                    if (close == std::string_view::npos) {
+                        i = end;
+                        return;
+                    }
+                    i = close + 2;
+                    if (i > end) {
+                        end = std::min(text.find('\n', i), text.size());
+                        at = end + 1;
+                    }
+                } else {
+                    break;
+                }
+            }
+        };
+        skip();
+        if (i == end || text[i] != '#') continue;
+        i++;
+        skip();
+        std::size_t word = 0;
+        for (std::string_view name : {"include_next", "include", "import", "embed"}) {
+            if (!word && text.compare(i, name.size(), name) == 0) word = name.size();
+        }
+        if (!word) continue;
+        i += word;
+        skip();
+        if (i >= end || (text[i] != '"' && text[i] != '<')) continue;
+        std::size_t close = text.find(text[i] == '"' ? '"' : '>', i + 1);
+        if (close < end) out.push_back({std::string(text.substr(i + 1, close - i - 1)), text[i] == '"'});
+    }
+    return out;
+}
+
 }  // namespace
 
 std::vector<std::string> package_headers(const Linking& linking) {
@@ -1194,6 +1261,32 @@ std::vector<std::string> package_headers(const Linking& linking) {
             if (it->is_regular_file(ec) && header_file(it->path())) {
                 fs::path rel = it->path().lexically_relative(long_path(d));
                 headers.insert(from_path(to_path(d) / rel));
+            }
+        }
+    }
+    // Those, and the sources, can include others from folders below or beside theirs, and files that
+    // aren't headers by their names.
+    std::set<std::string> looked;  // the names looked for in the include folders
+    std::vector<std::string> work(headers.begin(), headers.end());
+    for (const ForeignSource& s : linking.sources) work.push_back(s.path);
+    while (!work.empty()) {
+        std::string from = std::move(work.back()), text;
+        work.pop_back();
+        if (!read_file(from, text)) continue;
+        for (const Included& include : includes(text)) {
+            // Beside the file, or in a folder the C compiler looks in: each that's there, as which of
+            // them it takes depends on the directive.
+            const std::string& name = include.name;
+            std::vector<fs::path> folders;
+            if (include.quoted) folders.push_back(to_path(from).parent_path());
+            if (looked.insert(name).second) {
+                for (const std::string& d : linking.include_folders) folders.push_back(to_path(d));
+            }
+            for (const fs::path& folder : folders) {
+                fs::path at = (folder / to_path(name)).lexically_normal();
+                if (!fs::is_regular_file(long_path(from_path(at)), ec)) continue;
+                std::string found = from_path(at);
+                if (headers.insert(found).second) work.push_back(found);
             }
         }
     }

@@ -1,7 +1,8 @@
 // std.stacks in a C library with a runtime of its own, built with `calx build --cdylib` and opened by
 // a program that looks at its own threads at the same time (CLX-850): each finds only its own, though
-// both ask with the same signal, the library's looks at a thread whose frame leads nowhere don't end
-// the program, and what handled the signals before is there again after.
+// both ask with the same signal, the library's looks at a thread whose frame leads nowhere, or whose
+// tables say on Arm Linux that an address is signed when it isn't (CLX-1075), don't end the program,
+// and what handled the signals before is there again after.
 // mode: once
 // file: main.calx
 import std.c.{CLibrary}
@@ -61,7 +62,7 @@ impl Task for Looker {
     }
 }
 
-// What handles SIGSEGV and SIGURG.
+// What handles SIGSEGV, SIGILL and SIGURG.
 fn handlers() -> List<usize> {
     var out = List<usize>()
     if os() == "windows" {
@@ -70,7 +71,7 @@ fn handlers() -> List<usize> {
     unsafe {
         let c = CLibrary.open(if os() == "macos" { "libSystem.dylib" } else { "libc.so.6" })!
         let action = c.symbol("sigaction").to_fn<extern "C" fn(i32, usize, *usize) -> i32>()
-        for sig in [11, if os() == "macos" { 16 } else { 23 }] {
+        for sig in [11, 4, if os() == "macos" { 16 } else { 23 }] {
             var was = [0usize; 32]
             _ = action(sig, 0, was.as_mut_ptr())
             out.push(was[0])
@@ -104,7 +105,7 @@ fn main() {
             let lib = CLibrary.open(join(dir.copy(), "out/{mode}/{file}"))!
             let init = lib.symbol("calx_init").to_fn<extern "C" fn()>()
             let shutdown = lib.symbol("calx_shutdown").to_fn<extern "C" fn() -> i32>()
-            let look = lib.symbol("looks_at_its_own").to_fn<extern "C" fn(i32) -> i32>()
+            let look = lib.symbol("looks_at_its_own").to_fn<extern "C" fn(i32, i32) -> i32>()
             init()
             let go = Receiver<i32>()
             var let_go = go.sender()
@@ -115,17 +116,18 @@ fn main() {
             let waiter = Thread.spawn(Waiter { r: go.share(), ready: ready.sender() })
             _ = ready.wait()
             let looker = Thread.spawn(Looker { stop: stop.share(), wrong: wrong.sender() })
-            println("{mode}: the library's looks: {look(2000)} right")
+            let first = look(2000, 0)
             tell.send(1)
             looker.join()
+            println("{mode}: the library's looks: {first} and {look(2000, 1)} right")
             let_go.send(1)
             waiter.join()
             println("the program's: {wrong.wait() ?? -1} wrong, its handlers are there: {handlers() == before}, {shutdown()}")
         }
     }
-    // out: debug: the library's looks: 2000 right
+    // out: debug: the library's looks: 2000 and 2000 right
     // out: the program's: 0 wrong, its handlers are there: true, 0
-    // out: release: the library's looks: 2000 right
+    // out: release: the library's looks: 2000 and 2000 right
     // out: the program's: 0 wrong, its handlers are there: true, 0
 }
 
@@ -143,30 +145,32 @@ import std.thread
 import std.thread.{Task}
 
 extern "C" {
-    fn odd_run()
+    fn odd_run(which: i32)
     fn odd_is_there() -> i32
     fn odd_let_go()
 }
 
 const LONG: u64 = 20000000000
 
-struct Odd {}
+struct Odd {
+    which: i32
+}
 
 impl Task for Odd {
     fn run(own self) {
         thread.set_name("odd")
         unsafe {
-            odd_run()
+            odd_run(self.which)
         }
     }
 }
 
 /// Looks `looks` times at a thread of its own, and gives how many of them found it alone and read it.
 @export_c
-fn looks_at_its_own(looks: i32) -> i32 {
+fn looks_at_its_own(looks: i32, which: i32) -> i32 {
     var right: i32 = 0
     unsafe {
-        let t = Thread.spawn(Odd {})
+        let t = Thread.spawn(Odd { which: which })
         while odd_is_there() == 0 {
             thread.sleep(1000000)
         }
@@ -203,6 +207,14 @@ __asm__(".text\n.globl odd_bad_frame\n.hidden odd_bad_frame\n.type odd_bad_frame
         "mov x29, sp\n.cfi_def_cfa w29, 16\nadr x30, 1f\nmov x29, #16\nmov w9, #1\nstr w9, [x1]\n"
         "1: yield\nldr w9, [x0]\ncbz w9, 1b\n"
         "ldp x29, x30, [sp], #16\n.cfi_def_cfa wsp, 0\n.cfi_restore w30\n.cfi_restore w29\nret\n.cfi_endproc\n");
+/* Where its tables say that the address it returns to is signed, which it isn't. */
+void odd_unsigned(volatile int* stop, volatile int* there);
+#define UNSIGNED
+__asm__(".text\n.globl odd_unsigned\n.hidden odd_unsigned\n.type odd_unsigned, @function\nodd_unsigned:\n.cfi_startproc\n"
+        "stp x29, x30, [sp, #-16]!\n.cfi_def_cfa_offset 16\n.cfi_offset w30, -8\n.cfi_offset w29, -16\n"
+        "mov x29, sp\n.cfi_def_cfa w29, 16\n.cfi_negate_ra_state\nmov w9, #1\nstr w9, [x1]\n"
+        "1: yield\nldr w9, [x0]\ncbz w9, 1b\n.cfi_negate_ra_state\n"
+        "ldp x29, x30, [sp], #16\n.cfi_def_cfa wsp, 0\n.cfi_restore w30\n.cfi_restore w29\nret\n.cfi_endproc\n");
 #else
 void odd_bad_frame(volatile int* stop, volatile int* there) {
     *there = 1;
@@ -211,11 +223,15 @@ void odd_bad_frame(volatile int* stop, volatile int* there) {
 }
 #endif
 
+#ifndef UNSIGNED
+#define odd_unsigned odd_bad_frame
+#endif
+
 static volatile int stop, there;
 
-void odd_run(void) {
+void odd_run(int which) {
     stop = 0;
-    odd_bad_frame(&stop, &there);
+    (which ? odd_unsigned : odd_bad_frame)(&stop, &there);
 }
 
 int odd_is_there(void) { return there; }

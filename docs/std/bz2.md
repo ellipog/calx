@@ -62,7 +62,7 @@ Why bytes don't decompress, as `Error`:
 
 A block's rotations are sorted for the Burrows-Wheeler transform, then move-to-front coded, and its symbols coded with 2 to 6 Huffman tables, each picked for 50 symbols at a time, as libbzip2 picks and remakes them in four rounds, with codes of at most 17 bits. Only the rotations of a block that's one piece repeated can come out in more than one order, and those come out as libbzip2 orders them, as its sort for such blocks is the one `std.bz2` uses for all of them.
 
-Where each block ends depends only on what comes before it, so the input is cut into blocks first, and up to 8 blocks are sorted and coded at once, on the threads of [`parallel for`](../reference/parallel.md). The stream is the same however many threads made it. Each block being compressed takes about 11 bytes for each of its own, 10 MB at level 9.
+Where each block ends depends only on what comes before it, so the input is cut into blocks first, and up to 8 blocks are sorted and coded at once, on the threads of [`parallel for`](../reference/parallel.md). The stream is the same however many threads made it. On `wasm32` it's one, which does the blocks in turn. Each block being compressed takes about 11 bytes for each of its own, 10 MB at level 9.
 
 ## Speed
 

@@ -1,0 +1,82 @@
+// `std.text.utf16`: text to UTF-16 units and back, with a surrogate that has no other half refused
+// or replaced.
+import std.text.utf16.{DecodeError, decode, decode_lossy, encode, encoded_len, len_at, units_at}
+
+fn units_of(s: String) -> List<u16> {
+    var out = List<u16>()
+    encode(s, mut out)
+    return out
+}
+
+fn show(units: List<u16>) {
+    let strict = match decode(units, 0, units.len()) {
+        ok(s) => "ok {s}",
+        err(DecodeError.Unpaired(at)) => "unpaired at {at}",
+    }
+    println("{strict}, lossy {decode_lossy(units, 0, units.len())}")
+}
+
+fn main() {
+    println("{units_of("hello")} {encoded_len("hello")}")    // out: [104, 101, 108, 108, 111] 5
+    println("{units_of("")} {encoded_len("")}")    // out: [] 0
+    println("{units_of("a\u{0}é€")}")    // out: [97, 0, 233, 8364]
+    // The first and last runes on each side of where pairs start: E000, FFFF, 10000 and 10FFFF.
+    println("{units_of("\u{D7FF}\u{E000}\u{FFFF}")}")    // out: [55295, 57344, 65535]
+    println("{units_of("\u{10000}\u{1F600}\u{10FFFF}")} {encoded_len("\u{10000}\u{1F600}\u{10FFFF}")}")    // out: [55296, 56320, 55357, 56832, 56319, 57343] 6
+
+    show(units_of("héllo wörld \u{1F600}!"))    // out: ok héllo wörld 😀!, lossy héllo wörld 😀!
+    println("{decode([], 0, 0)!.len()} {decode_lossy([], 0, 0).len()}")    // out: 0 0
+    // A high half alone: at the end, before a letter, and before a pair, which is still a pair.
+    show([97, 0xD83D])    // out: unpaired at 1, lossy a�
+    show([0xD83D, 98])    // out: unpaired at 0, lossy �b
+    show([97, 0xD83D, 0xD83D, 0xDE00])    // out: unpaired at 1, lossy a�😀
+    // A low half alone, after a letter, after a pair and before its high half.
+    show([97, 0xDE00, 98])    // out: unpaired at 1, lossy a�b
+    show([0xD83D, 0xDE00, 0xDE00])    // out: unpaired at 2, lossy 😀�
+    show([0xDE00, 0xD83D])    // out: unpaired at 0, lossy ��
+
+    // Part of a buffer. An end that cuts a pair in two leaves half of it.
+    let text = units_of("ab\u{1F600}cd")
+    println("{decode(text, 1, 4)!} {decode_lossy(text, 1, 3)} {decode_lossy(text, 3, 5)} {decode(text, 6, 6)!.len()}")    // out: b😀 b� �c 0
+    match decode(text, 1, 3) {
+        ok(s) => println(s),
+        err(DecodeError.Unpaired(at)) => println("unpaired at {at}"),    // out: unpaired at 2
+    }
+
+    // From a pointer, with a length or up to a 0.
+    var ended = units_of("from C")
+    ended.push(0)
+    ended.push(33)
+    unsafe {
+        let n = len_at(ended.as_ptr())
+        println("{n} {decode(units_at(ended.as_ptr(), n), 0, n)!}")    // out: 6 from C
+        println("{units_at(ended.as_ptr(), 8).len()} {units_at(ended.as_ptr(), 0).len()}")    // out: 8 0
+    }
+
+    // Every rune there is goes through and comes back, and every unit alone is itself or refused.
+    var back = 0
+    var refused = 0
+    var out = List<u16>()
+    for n in 0u32..0x110000 {
+        if let c = rune.try_from(n) {
+            out.clear()
+            let s = "{c}"
+            encode(s, mut out)
+            if out.len() == s.utf16_len() and decode(out, 0, out.len())! == s {
+                back += 1
+            }
+        }
+    }
+    for n in 0u32..0x10000 {
+        let one = [u16.wrap(n)].to_list()
+        match decode(one, 0, 1) {
+            ok(_) => {},
+            err(_) => {
+                if decode_lossy(one, 0, 1) == "\u{FFFD}" {
+                    refused += 1
+                }
+            },
+        }
+    }
+    println("{back} {refused}")    // out: 1112064 2048
+}

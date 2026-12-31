@@ -1,0 +1,75 @@
+// A `Display` that reads the clock counts wherever one is printed, whatever it's in.
+import std.time.{Timestamp}
+
+struct Dated {
+    n: i64
+}
+
+impl Display for Dated {
+    fn show(self) {
+        print("{self.n} {unsafe { Timestamp.now() }.unix_ms}")
+    }
+}
+
+struct Entry {
+    at: Dated,
+    names: List<String>
+}
+
+enum Event {
+    Nothing,
+    Happened(Dated)
+}
+
+fn text<T: Display>(x: T) -> String {
+    return "{x}"
+}
+
+@deterministic
+fn plain(n: i64) -> String {    // error: `plain` is `@deterministic`, but it can read the clock or wait
+    return "{Dated { n }}"
+}
+
+@deterministic
+fn in_a_list(n: i64) -> String {    // error: `in_a_list` is `@deterministic`, but it can read the clock or wait
+    return "{[Dated { n }]}"
+}
+
+@deterministic
+fn in_a_struct(n: i64) -> String {    // error: `in_a_struct` is `@deterministic`, but it can read the clock or wait
+    return "{Entry { at: Dated { n }, names: [] }}"
+}
+
+@deterministic
+fn in_an_enum(n: i64) -> String {    // error: `in_an_enum` is `@deterministic`, but it can read the clock or wait
+    return if n > 0 { "{Event.Happened(Dated { n })}" } else { "{Event.Nothing}" }
+}
+
+@deterministic
+fn in_a_map(n: i64) -> String {    // error: `in_a_map` is `@deterministic`, but it can read the clock or wait
+    var m = Map<i64, Dated?>()
+    m[1] = some(Dated { n })
+    return "{m}"
+}
+
+@deterministic
+fn in_a_generic(n: i64) -> String {    // error: `in_a_generic` is `@deterministic`, but it can read the clock or wait
+    return text((n, Dated { n }))
+}
+
+@deterministic
+fn through_a_dyn(n: i64) -> String {    // error: `through_a_dyn` is `@deterministic`, but it can read the clock or wait
+    let d: Box<dyn Display> = Box(Dated { n })
+    d.value.show()
+    return String()
+}
+
+@deterministic
+fn printed(n: i64) {    // error: `printed` is `@deterministic`, but it can read the clock or wait
+    println("{Dated { n }}")
+}
+
+fn main() {
+    printed(1)
+    println("{plain(1)} {in_a_list(1)} {in_a_struct(1)} {in_an_enum(1)} {in_a_map(1)} {in_a_generic(1)} {through_a_dyn(1)}")
+}

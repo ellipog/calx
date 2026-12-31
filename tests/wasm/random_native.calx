@@ -1,0 +1,55 @@
+// Two architectures give the same: programs made at random by tests/basics/random_programs.calx print the
+// same lines natively and as wasm32, with its 32-bit pointers, in debug and in release, and those are
+// what the reference says. None of them prints a `usize`, whose width differs. CALX_TEST_INPUTS makes it
+// more programs, and CALX_TEST_SEED others.
+// mode: once
+// needs: wasm-ld
+// needs: node
+// file: main.calx
+import std.env.{script, variable}
+import std.fs.{read_text, write_text}
+import std.path.{parent_dir}
+import std.process.{Command}
+
+fn output(cmd: own Command) -> String {
+    let o = cmd.output()!
+    return "{o.text()}{o.error_text()}{if o.status.success() { String() } else { "{o.status}" }}".replace("\r", "")
+}
+
+fn main() {
+    let dir = parent_dir(script()!)!
+    let calx = variable("CALX") ?? String("calx")
+    let seed = variable("CALX_TEST_SEED") ?? String("41")
+    let count = variable("CALX_TEST_INPUTS") ?? String("5")
+    assert(u64.parse(count)! > 0)
+    print(output(Command.new(calx.copy()).args(["run", "tests/basics/random_programs.calx", "--", "write", seed.copy(), count.copy(), dir.copy()])))
+    var same = 0
+    for i in 0..u64.parse(count)! {
+        let right = read_text("{dir}/p{i}.out")!!
+        // The module tells what it prints to the function it's given for that.
+        let text = read_text("{dir}/p{i}.calx")!!
+        write_text("{dir}/w{i}.calx", "{text}\n@import_module(\"host\")\nextern \"C\" \{\n    fn calx_write(stream: u32, text: *const u8, len: usize)\n\}\n")!
+        for mode in ["--debug", "--release"] {
+            let extra: List<String> = if mode == "--release" { [String(mode)] } else { [] }
+            let native = output(Command.new(calx.copy()).arg("run").args(extra.copy()).arg("{dir}/p{i}.calx"))
+            let built = output(Command.new(calx.copy()).args(["build", "--target", "wasm32"]).args(extra).args(["{dir}/w{i}.calx", "-o", "{dir}/w.wasm"]))
+            let wasm = "{built}{output(Command.new("node").args(["{dir}/run.js", "{dir}/w.wasm"]))}"
+            assert(wasm == right and native == right, "seed {seed}, program {i}, {mode}: expected\n{right}and natively\n{native}and as wasm32\n{wasm}")
+            same += 1
+        }
+    }
+    println("{same == 2 * i32.parse(count)!}")    // out: true
+}
+
+// file: run.js
+const mod = new WebAssembly.Module(require("fs").readFileSync(process.argv[2]));
+let text = "";
+const inst = new WebAssembly.Instance(mod, {
+  host: {
+    calx_write: (_stream, at, len) => {
+      text += new TextDecoder().decode(new Uint8Array(inst.exports.memory.buffer).slice(at, at + len));
+    },
+  },
+});
+inst.exports.main();
+process.stdout.write(text);

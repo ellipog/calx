@@ -1,0 +1,51 @@
+// What the computer really plays: it listens for ten seconds and says how many packets, gaps and
+// frames there were. It keeps, shows and writes none of the sound, and it listens only when it's asked
+// by name:
+//
+//     calx run packages/winmedia/tests/real/sound.calx -- --listen
+//
+// Play something while it does: Windows gives nothing while nothing plays. Worth trying too: stop it,
+// change the default output, unplug it.
+//
+// It ends with 0 if sound came, each packet after the one before, with 1 if something failed, and with
+// 3 if there was no device or nothing was heard, which shows neither.
+module tests.real.sound
+
+import media.time.{TICKS}
+import std.env.{args}
+import std.process.{exit}
+import tests.real.listening.{listens}
+import wasapi.{Boost, SoundFrom, Wasapi}
+import winmedia.{open_now}
+
+// On a thread that Windows gives its time first.
+fn listens_for_real() -> u8 {
+    match Boost.start("Audio") {
+        ok(boost) => {
+            let status = match Wasapi.new(SoundFrom.System, 480) {
+                ok(w) => listens(w, 10 * TICKS),
+                err(e) => {
+                    println("it failed: {e}")
+                    1
+                },
+            }
+            _ = boost
+            return status
+        },
+        err(e) => {
+            println("it failed: {e}")
+            return 1
+        },
+    }
+}
+
+fn main() {
+    if args() != ["--listen"] {
+        println("left alone")
+        return
+    }
+    let status = listens_for_real()
+    let open = unsafe { open_now() }
+    println("{open}")
+    exit(if status == 0 and open.handles + open.refs + open.apartments > 0 { 1 } else { status })
+}

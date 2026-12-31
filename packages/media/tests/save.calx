@@ -1,0 +1,305 @@
+// Saving a clip: it's there whole or not at all, whatever goes wrong and whenever, and what was left is
+// reported by the next session, which can finish it or remove it.
+module tests.save
+
+import replay.packet.{Config, KEY, Packet, Status}
+import replay.reference.{Reference}
+import replay.trace.{payload}
+import std.fs.{FsError, Kind}
+
+import fake.files.{FakeFiles}
+import packet.{from_window}
+import record.{Ending, Holds, read_all, Writer}
+import save.{discard, Found, is_name, recover, rescue, SaveError, SaveId, SaveJob, Saved}
+import time.{TICKS}
+
+const FRAME: i64 = TICKS / 60
+
+fn frame(n: u64) -> Packet {
+    let at = i64.wrap(n) * FRAME
+    return Packet {
+        id: n, pts: at, dts: at, duration: FRAME, size: 40 + u32.wrap(n % 7), track: 0, flags: if n % 10 == 0 { KEY } else { 0 }, reserved: 0,
+    }
+}
+
+/// Three seconds of a recording, of which a save takes one.
+fn recording() -> Reference {
+    var r = Reference.new(Config { packets: 1000, bytes: 1 << 20, keep: 3 * TICKS, tolerance: 0, tracks: 1 }, 2)
+    for n in 0..180u64 {
+        let p = frame(n)
+        assert(r.push(p, payload(p)) == Status.Ok)
+    }
+    return r
+}
+
+fn disk() -> FakeFiles {
+    var f = FakeFiles.new(1 << 20, 5)
+    f.put("state", Kind.Dir, [])
+    f.put("clips", Kind.Dir, [])
+    return f
+}
+
+fn save(f: mut FakeFiles, from: mut Reference, id: u64, name: String) -> Saved ! SaveError {
+    var job = try SaveJob.begin(mut f, mut from, "state", SaveId { session: 1, id: id }, "clips", name, TICKS)
+    loop {
+        if let done = try job.step(mut f, mut from, 500) {
+            return done
+        }
+    }
+}
+
+/// What's in a clip, if it's whole: the numbers of its first and last frames. Every byte is compared.
+fn clip(f: mut FakeFiles, path: String) -> String {
+    let c = read_all(mut f, path, Holds.Clip)! else return "no clip"
+    if c.ending != Ending.Whole {
+        return "{c.ending}"
+    }
+    var next = c.packets[0].id
+    for p in c.packets {
+        let q = frame(next)
+        assert(p == from_window(q, payload(q)))
+        next += 1
+    }
+    return "{c.packets[0].id} to {next - 1}"
+}
+
+// A failed start can remove only the names it acquired, even on a second use of the same ID.
+fn collisions() {
+    var from = recording()
+    let id = SaveId { session: 1, id: 1 }
+    let note = "state/{id.text()}.save"
+    let part = "clips/.a.clip.{id.text()}.part"
+    for path in ["{note}.new", note.copy(), part.copy()] {
+        var f = disk()
+        f.put(path, Kind.File, [1, 2, 3])
+        match save(mut f, mut from, 1, "a.clip") {
+            err(SaveError.Taken) => {}
+            _ => panic("missed a name collision"),
+        }
+        assert(f.read(path, 0, 8)! == [1, 2, 3])
+        assert(f.names("state").len() + f.names("clips").len() == 1)
+    }
+
+    var f = disk()
+    var job = SaveJob.begin(mut f, mut from, "state", id, "clips", "a.clip", TICKS)!
+    assert(job.step(mut f, mut from, 500)! == none)
+    let before = f.read(part, 0, 2000)!
+    let text = f.read(note, 0, 2000)!
+    match save(mut f, mut from, 1, "a.clip") {
+        err(SaveError.Taken) => {}
+        _ => panic("reused an active save ID"),
+    }
+    assert(f.read(part, 0, 2000)! == before and f.read(note, 0, 2000)! == text)
+    while job.step(mut f, mut from, 500)! == none {
+    }
+    assert(clip(mut f, "clips/a.clip") == "120 to 179")
+
+    // Neither a late cancel nor a second cancel may remove another job's files.
+    var other = SaveJob.begin(mut f, mut from, "state", id, "clips", "b", TICKS)!
+    job.cancel(mut f, mut from)
+    assert(f.kind(note)! == some(Kind.File))
+    other.cancel(mut f, mut from)
+    var next = SaveJob.begin(mut f, mut from, "state", id, "clips", "b", TICKS)!
+    other.cancel(mut f, mut from)
+    assert(f.kind(note)! == some(Kind.File))
+    next.cancel(mut f, mut from)
+    assert(f.names("state").is_empty() and f.names("clips") == ["a.clip"])
+
+    // An unfinished note and a part with no identity or another ID stay for inspection.
+    var writer = Writer.new(Holds.Clip)
+    let different = writer.start("save 0000000000000001-2\n")
+    for data in [List<u8>(), different] {
+        var ambiguous = disk()
+        ambiguous.put(note, Kind.File, text.copy())
+        ambiguous.put(part, Kind.File, data.copy())
+        ambiguous.put("{note}.new", Kind.File, [9])
+        let found = recover(mut ambiguous, "state", 2)!
+        assert(found.strange.len() == 2 and found.strange.contains(part) and found.strange.contains("{note}.new"))
+        let u = found.unfinished[0].copy()
+        match discard(mut ambiguous, "state", u) {
+            err(FsError.Denied) => {}
+            _ => panic("discarded an unidentified part"),
+        }
+        assert(ambiguous.read(part, 0, 2000)! == data and ambiguous.read(note, 0, 2000)! == text)
+        assert(ambiguous.read("{note}.new", 0, 2)! == [9])
+    }
+}
+
+fn main() {
+    collisions()
+    // 06-E2E-SAVE and 06-RET-ATOMIC: the clip is under its name at the end and never before, and nothing
+    // else is left.
+    var f = disk()
+    var from = recording()
+    var job = SaveJob.begin(mut f, mut from, "state", SaveId { session: 1, id: 1 }, "clips", "a.clip", TICKS)!
+    println("{f.names("state")} {f.names("clips")}")    // out: [0000000000000001-1.save] [.a.clip.0000000000000001-1.part]
+    var steps = 0
+    loop {
+        assert(not f.names("clips").contains("a.clip"))
+        let s = job.step(mut f, mut from, 500)! else {
+            steps += 1
+            continue
+        }
+        println("{s.path} {s.id.text()} {s.rescued} {(s.selection.end - s.selection.from) / FRAME} {steps > 3}")    // out: clips/a.clip 0000000000000001-1 false 60 true
+        break
+    }
+    println("{f.names("state")} {f.names("clips")} {clip(mut f, "clips/a.clip")}")    // out: [] [a.clip] 120 to 179
+
+    // A name that's taken, by a clip or by anything else, is left alone, also when it's taken meanwhile.
+    f.put("clips/other", Kind.File, [1, 2, 3])
+    for name in ["a.clip", "other"] {
+        if let err(e) = save(mut f, mut from, 2, name) {
+            println("{e}")
+        }
+    }
+    // out: Taken
+    // out: Taken
+    var late = SaveJob.begin(mut f, mut from, "state", SaveId { session: 1, id: 3 }, "clips", "late", TICKS)!
+    f.put("clips/late", Kind.File, [9])
+    loop {
+        match late.step(mut f, mut from, 5000) {
+            ok(none) => {}
+            ok(some(_)) => panic("it replaced a file"),
+            err(e) => {
+                println("{e}")    // out: Taken
+                break
+            }
+        }
+    }
+    println("{f.read("clips/late", 0, 9)!} {f.read("clips/other", 0, 9)!} {f.names("clips")} {f.names("state")}")    // out: [9] [1, 2, 3] [a.clip, late, other] []
+    let bad_names = [String(""), "a/b", "a\\b", "..", ".x", "x.", "x ", "a:b", "nul", "Com1.mp4", "a\nb", "x".repeat(201)]
+    println("{is_name("My clip (2).mkv")} {bad_names.any(|n| is_name(n))}")    // out: true false
+
+    // 06-RET-CANCEL: a save that's cancelled leaves nothing, at any point, and lets go of the store.
+    for steps_done in 0..4 {
+        var c = SaveJob.begin(mut f, mut from, "state", SaveId { session: 1, id: 4 }, "clips", "gone", TICKS)!
+        for _ in 0..steps_done {
+            assert(c.step(mut f, mut from, 500)! == none)
+        }
+        c.cancel(mut f, mut from)
+        assert(f.names("state").is_empty() and not f.names("clips").any(|n| n.contains("gone")))
+    }
+
+    // 06-RET-DISKFULL: with any amount of room short of what it takes, the save says that the disk is
+    // full, and leaves nothing.
+    var room: usize = 0
+    var refused = 0
+    loop {
+        var small = disk()
+        small.set_room(room)
+        match save(mut small, mut from, 5, "full") {
+            ok(_) => break,
+            err(e) => {
+                assert(e == SaveError.Full and small.names("clips").is_empty() and small.names("state").is_empty())
+                refused += 1
+            }
+        }
+        room += 97
+    }
+    println("{refused > 20} {clip(mut f, "clips/a.clip")}")    // out: true 120 to 179
+
+    // Any other failure of any one call: no clip and nothing left, or a whole clip.
+    var failed = 0
+    for n in 0..1000u64 {
+        var bad = disk()
+        bad.fail_at(n, FsError.Os(5))
+        match save(mut bad, mut from, 6, "x") {
+            ok(_) => {
+                assert(clip(mut bad, "clips/x") == "120 to 179")
+                if bad.changed() <= n {
+                    break
+                }
+            }
+            err(e) => {
+                assert(e == SaveError.Disk(FsError.Os(5)) and bad.names("clips").is_empty())
+                // The note stays only if it's the note that couldn't be removed.
+                assert(bad.names("state").is_empty())
+                failed += 1
+            }
+        }
+    }
+    println("{failed}")    // out: 12
+
+    // 06-RET-CRASH, 06-RET-PARTIAL and 06-RET-REPORT: the power goes during any one call. After it, the
+    // name has nothing or the whole clip. What there is of a clip is reported, can be finished, and what
+    // comes of that can be played from its first frame on.
+    var outcomes = List<String>()
+    for seed in 0..12u64 {
+        for n in 0..1000u64 {
+            var d = FakeFiles.new(1 << 20, seed * 1000 + n)
+            d.put("state", Kind.Dir, [])
+            d.put("clips", Kind.Dir, [])
+            d.put("clips/mine", Kind.File, [7])
+            d.crash_at(n)
+            match save(mut d, mut from, 7, "x") {
+                ok(_) => {}
+                err(_) => assert(d.down()),
+            }
+            if d.changed() <= n {
+                break
+            }
+            d.restart()
+            let there = d.names("clips").contains("x")
+            assert(not there or clip(mut d, "clips/x") == "120 to 179")
+            let found = recover(mut d, "state", 2)!
+            assert(found.failed.is_empty() and found.leftovers.is_empty())
+            // Only this fake disk's owner can identify a draft note or a part cut before its header.
+            for path in found.strange {
+                if path == "clips/.x.0000000000000001-7.part" {
+                    assert(found.unfinished.len() == 1 and found.unfinished[0].left == none)
+                    match discard(mut d, "state", found.unfinished[0]) {
+                        err(FsError.Denied) => {}
+                        _ => panic("discarded a cut header"),
+                    }
+                } else {
+                    assert(path == "state/0000000000000001-7.save.new" and found.unfinished.is_empty())
+                }
+                d.remove(path)!
+            }
+            let outcome = settle(mut d, found)
+            if not outcomes.contains(outcome) {
+                outcomes.push(outcome)
+            }
+            // Nothing is lost silently: with no clip and nothing reported, nothing had been written.
+            assert(d.names("state").is_empty() and d.read("clips/mine", 0, 2)! == [7])
+            assert(d.names("clips") == ["mine"] or d.names("clips") == ["mine", "x"])
+            assert(recover(mut d, "state", 3)! == Found {})
+        }
+    }
+    outcomes.sort()
+    for o in outcomes {
+        println("{o}")
+    }
+    // out: all of it was rescued
+    // out: it had ended
+    // out: it had nothing to play yet
+    // out: nothing was begun
+    // out: some of it was rescued
+    // out: the clip was whole
+}
+
+/// Does what a program would with what was found, and says what came of it.
+fn settle(d: mut FakeFiles, found: Found) -> String {
+    if found.finished.len() == 1 {
+        assert(found.unfinished.is_empty() and clip(mut d, "clips/x") == "120 to 179")
+        return "the clip was whole"
+    }
+    if found.unfinished.is_empty() {
+        return if d.names("clips").contains("x") { "it had ended" } else { "nothing was begun" }
+    }
+    let u = found.unfinished[0].copy()
+    assert(u.name == "x" and u.folder == "clips" and u.id == SaveId { session: 1, id: 7 })
+    match rescue(mut d, "state", u, SaveId { session: 2, id: 1 }) {
+        ok(s) => {
+            assert(s.rescued and u.left == some(s.selection) and s.selection.start == 120 * FRAME)
+            let has = clip(mut d, "clips/x")
+            assert(has.starts_with("120 to "))
+            return if has == "120 to 179" { "all of it was rescued" } else { "some of it was rescued" }
+        }
+        err(e) => {
+            assert(e == SaveError.Nothing and u.left == none)
+            discard(mut d, "state", u)!
+            return "it had nothing to play yet"
+        }
+    }
+}

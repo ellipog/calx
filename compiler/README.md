@@ -10,9 +10,14 @@
 | Lexer | `lexer.h`, `lexer.cpp` | Turns text into tokens, and records which tokens start a line, since lines end statements |
 | Parser | `parser.h`, `parser.cpp`, `ast.h` | Builds the syntax tree for a whole file. It parses every planned feature, so the checker can say which ones aren't built yet |
 | Checker | `check.h`, `check.cpp`, `types.h`, `types.cpp` | Resolves names, gives every expression a type, folds constants and applies the strictness rules (D63). It writes what it finds into the tree, such as each call's kind and each name's target |
+| Moves | `moves.h`, `moves.cpp` | Follows each value that isn't `Copy` through its function: reports a use after it moved away, and records in the tree what's dropped where |
+| Effects and contracts | `effects.h`, `effects.cpp`, `contracts.h`, `contracts.cpp`, `contracts_runtime.cpp` | Follows what a function calls, and refuses one that does what its `@effects` leaves out or its `@no_alloc` and the like forbid. Contracts are judged from the C the emitter writes, and `contracts_runtime.cpp` says what each function of the runtime does |
+| Analysis | `analyze.h`, `analyze.cpp` | `calx analyze`: where a program allocates, copies and waits, and what clang says of its loops |
 | Emitter | `emit.h`, `emit.cpp` | Writes one C file from the checked tree, keeping Java's evaluation order and semantics |
 | Driver | `toolchain.h`, `toolchain.cpp`, `main.cpp` | Finds clang, caches objects and executables, runs clang in parallel and links (D64) |
 | Language server | `lsp.h`, `lsp.cpp`, `index.h`, `index.cpp`, `cursor.h`, `cursor.cpp`, `builtins.h`, `builtins.cpp`, `jsonrpc.h`, `jsonrpc.cpp` | `calx lsp`. Checks an open file as `calx check` does, keeps what each name in it is (`Index`) and frees the rest, and answers the editor from that. For completion it checks the text with a marker at the cursor, which the checker reports from (`Completion`) |
+
+`tests/basics/stages.calx` takes one small program through them, and sees what each makes or refuses.
 
 Everything the tree points at lives in one arena per compile (`common.h`), and names are interned, so comparing two names compares two integers.
 

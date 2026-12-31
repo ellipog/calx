@@ -120,6 +120,14 @@ int run_last(const std::vector<std::string>& argv, const std::string& name, RunP
 // (CLX-414). "" otherwise.
 std::string why_not_started();
 
+// The status in place of a program's own when it couldn't be started. On Windows a crash's is
+// negative too, as an access violation's 0xC0000005 is.
+constexpr int kNotStarted = -1;
+
+// How a program that didn't end with 0 ended, for a message: `exit status 3`, or on Windows
+// `exit status 0xC0000005`.
+std::string exit_text(int status);
+
 // Sets a variable the programs calx starts see.
 void set_environment(const char* name, const std::string& value);
 void unset_environment(const char* name);
@@ -133,6 +141,28 @@ void set_run_environment(const std::string& source);
 
 // Runs a program with its standard output and error going to the file `output`.
 int run_to_file(const std::vector<std::string>& argv, const std::string& output);
+
+// Runs a test so, and ends it after `seconds`, with status 124 and `late` set, unless that's 0. On Windows
+// it ends with this process too, and so does what it started.
+// With `no_input` it has nothing to read.
+int run_test_to_file(const std::vector<std::string>& argv, const std::string& output, unsigned seconds, bool& late,
+                     bool no_input = false);
+
+#ifndef _WIN32
+// A timed test has its own group. On interruption the workers stop their groups before the
+// main thread raises the signal again.
+void begin_timed_tests();
+bool timed_tests_interrupted();
+void end_timed_tests();
+#endif
+
+// Runs a `calx test` so, for `--compare`, with nothing to read, as the first of its runs would read what's
+// there and the others find nothing. On Windows it ends with this process, through a job. Elsewhere,
+// between `begin_timed_tests` and `end_timed_tests`, it's passed the signal that interrupts this one, but
+// it goes on if this one is killed with SIGKILL. It stays in this one's group, so that the terminal's
+// signals reach its tests, and they may read the terminal. When only this one is signalled on macOS, a
+// test without `--timeout` goes on, as it does when a plain `calx test` is.
+int run_tests_to_file(const std::vector<std::string>& argv, const std::string& output);
 
 // Runs a program with its standard input read from the file `input`, and its standard output and
 // error written to the files `output` and `errors`. With `any_repository`, it's git, asked about the
@@ -187,6 +217,7 @@ struct BuildResult {
     std::vector<std::string> inputs;  // the runtime's files it read, whose text is in the keys
     std::vector<PrebuiltUnit> units;  // compiled units parallel to `c_sources` (for incremental cache)
     std::string checkout;  // `checkout_of` as the program has it, if it asks for `build_info`
+    bool stale_profile = false;  // it said the profile doesn't fit, which each build says again
 };
 
 // CLX-331: the C libraries a build links besides the runtime's, from the program's `@link`s and
@@ -222,6 +253,10 @@ struct Linking {
 // again links again.
 std::vector<std::string> library_files(Target t, const Linking& linking);
 
+// The libraries it names, and those of the C and C++ compilers, which the linker takes from a folder that
+// has them without being asked for them.
+std::vector<std::string> linked_libraries(const Linking& linking);
+
 // CLX-331: puts `folders` first in where the system finds a program's shared libraries as it
 // starts, for `calx run` and `calx test`: PATH on Windows, LD_LIBRARY_PATH on Linux, and
 // DYLD_FALLBACK_LIBRARY_PATH on macOS, as `cargo run` does.
@@ -246,6 +281,11 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
                           const std::function<void(const BuildResult&)>& before_compile = {},
                           const BuiltFrom& from = {});
 
+// The command that compiles the C file `c` to the object `o` as a release build of a program does with
+// ThinLTO off, for the processor `cpu` names, clang's flag for it, or the default with "": for
+// `calx analyze`, which adds what makes clang say what its optimizer did.
+std::vector<std::string> object_command(const Toolchain& tc, const std::string& cpu, const std::string& c, const std::string& o);
+
 // A hash of the compiler's own bytes, as 32 hex digits, kept in the cache under its size and time
 // so it's worked out once per build of the compiler.
 std::string compiler_hash(const Toolchain& tc);
@@ -262,6 +302,10 @@ struct Trimmed {
     std::uintmax_t left = 0;   // the bytes of those still there
 };
 Trimmed trim_cache(const std::string& dir, std::size_t keep, std::uintmax_t budget);
+
+// Does so, at most every 30 seconds, for what `calx test --affected` keeps of each file's tests, and
+// clears up after runs of `calx test` that were killed.
+void trim_test_files(const std::string& cache);
 
 // What a built library's file name ends with: `.dll`, `.so` or `.dylib`.
 const char* library_suffix(Target t);

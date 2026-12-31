@@ -36,6 +36,7 @@
 #define st_mtim st_mtimespec
 #else
 #include <sys/statvfs.h>
+#include <sys/syscall.h>
 #endif
 #endif
 #include <stdint.h>
@@ -47,6 +48,9 @@
 #include "calx_probe.h"
 
 CX_COLD void cx_panic_text(const char* at, const char* message);
+
+/* How `cx_fs_rename` moves a file. */
+enum { RENAME_SYNC = 1, RENAME_NEW = 2 };
 
 enum { FS_NOT_FOUND = 1, FS_DENIED = 2, FS_EXISTS = 3, FS_BAD_PATH = 4, FS_IS_DIR = 5, FS_NOT_EMPTY = 6, FS_OTHER = 7 };
 enum { KIND_NONE = 0, KIND_FILE = 1, KIND_DIR = 2, KIND_LINK = 3, KIND_OTHER = 4, KIND_ERROR = 5 };
@@ -370,9 +374,9 @@ cx_i32 cx_fs_unlock(cx_i64 h) {
     return 1;
 }
 
-/* Moves `from` to `to`, replacing a file there. With `sync`, MoveFileExW returns once the move is on
- * the disk. */
-cx_i32 cx_fs_rename(const cx_u8* from, size_t from_len, const cx_u8* to, size_t to_len, cx_u32 sync) {
+/* Moves `from` to `to`, replacing a file there unless `how` has RENAME_NEW. With RENAME_SYNC,
+ * MoveFileExW returns once the move is on the disk. */
+cx_i32 cx_fs_rename(const cx_u8* from, size_t from_len, const cx_u8* to, size_t to_len, cx_u32 how) {
     wchar_t* a = wide_long(from, from_len);
     if (!a) return 0;
     wchar_t* b = wide_long(to, to_len);
@@ -380,7 +384,7 @@ cx_i32 cx_fs_rename(const cx_u8* from, size_t from_len, const cx_u8* to, size_t 
         free(a);
         return 0;
     }
-    BOOL ok = MoveFileExW(a, b, MOVEFILE_REPLACE_EXISTING | (sync ? MOVEFILE_WRITE_THROUGH : 0));
+    BOOL ok = MoveFileExW(a, b, (how & RENAME_NEW ? 0 : MOVEFILE_REPLACE_EXISTING) | (how & RENAME_SYNC ? MOVEFILE_WRITE_THROUGH : 0));
     if (!ok) fail_win(GetLastError());
     free(a);
     free(b);
@@ -1209,10 +1213,39 @@ static int sync_folder(const char* p, size_t n) {
     return ok;
 }
 
-/* Moves `from` to `to`, replacing a file there. With `sync`, it then syncs the folder `to` is in,
- * and the one `from` was in if that's another, so the move is on the disk, as rename alone doesn't
- * promise. */
-cx_i32 cx_fs_rename(const cx_u8* from, size_t from_len, const cx_u8* to, size_t to_len, cx_u32 sync) {
+/* Moves `a` to `b` if nothing is there, in one step. Where the file system can't, as NFS can't, `b` is
+ * made a second name of the file, which fails if it's taken, and the first is then removed. A folder
+ * can't have two names, so it isn't moved there. */
+static int rename_new(const char* a, const char* b) {
+#if defined(__APPLE__)
+    if (renamex_np(a, b, RENAME_EXCL) == 0) return 1;
+    if (errno != ENOTSUP && errno != EINVAL) return 0;
+#elif defined(SYS_renameat2)
+    /* 1 is RENAME_NOREPLACE, which older headers don't have. */
+    if (syscall(SYS_renameat2, AT_FDCWD, a, AT_FDCWD, b, 1) == 0) return 1;
+    if (errno != ENOSYS && errno != EINVAL) return 0;
+#endif
+    int e = errno;
+    /* As link, but macOS's makes a second name of what a link leads to. A folder, or a file system
+     * without second names, is EPERM, and what the move itself said is truer. */
+    if (linkat(AT_FDCWD, a, AT_FDCWD, b, 0) != 0) {
+        if (errno == EPERM) errno = e;
+        return 0;
+    }
+    /* An NFS server that did remove it, and whose answer was lost, says ENOENT when it's asked again.
+     * So only an error that says the first name is still there lets the second go: it could be the
+     * file's last. */
+    if (unlink(a) == 0 || errno == ENOENT) return 1;
+    e = errno;
+    if (e == EACCES || e == EPERM || e == EROFS || e == EBUSY) unlink(b);
+    errno = e;
+    return 0;
+}
+
+/* Moves `from` to `to`, replacing a file there unless `how` has RENAME_NEW. With RENAME_SYNC, it then
+ * syncs the folder `to` is in, and the one `from` was in if that's another, so the move is on the
+ * disk, as rename alone doesn't promise. */
+cx_i32 cx_fs_rename(const cx_u8* from, size_t from_len, const cx_u8* to, size_t to_len, cx_u32 how) {
     char* a = cpath(from, from_len);
     if (!a) return 0;
     char* b = cpath(to, to_len);
@@ -1220,9 +1253,9 @@ cx_i32 cx_fs_rename(const cx_u8* from, size_t from_len, const cx_u8* to, size_t 
         free(a);
         return 0;
     }
-    int ok = rename(a, b) == 0;
+    int ok = how & RENAME_NEW ? rename_new(a, b) : rename(a, b) == 0;
     if (!ok) fail_errno(errno);
-    if (ok && sync) {
+    if (ok && (how & RENAME_SYNC)) {
         size_t na = folder_len(a);
         size_t nb = folder_len(b);
         ok = sync_folder(b, nb);

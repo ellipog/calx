@@ -1293,6 +1293,12 @@ cx_usize cx_bytes_find3(const cx_u8* hay, cx_usize len, cx_usize from, cx_u8 a, 
     return len;
 }
 
+cx_usize cx_csv_count_rows(const cx_u8* data, cx_usize len, cx_u8 d) {
+    cx_csv_scan s = {0, 0, 1, 0};
+    cx_csv_scalar(&s, data, 0, len, d);
+    return cx_csv_finish(s, data, len);
+}
+
 cx_usize cx_bytes_find5(const cx_u8* hay, cx_usize len, cx_usize from, cx_u8 a, cx_u8 b, cx_u8 c, cx_u8 d, cx_u8 e) {
     for (cx_usize i = from; i < len; i++) {
         cx_u8 x = hay[i];

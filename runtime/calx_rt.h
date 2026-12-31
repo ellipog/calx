@@ -417,9 +417,16 @@ extern int cx_looks_over;
 /* As the program ends without taking its locks: writes what standard output has waiting, if it can. */
 void cx_out_give_up(void);
 #ifndef __APPLE__
-/* Set while this thread reads another's stack, or its own from a signal handler: a bad memory access
- * then goes back there, a `sigjmp_buf` on Linux and a `CONTEXT` on Windows, and ends the reading. */
+/* Set while this thread reads another's stack, or its own from a signal handler: a bad memory access,
+ * or a wrong signature (`CX_WALK_ILL`), then goes back there, a `sigjmp_buf` on Linux and a `CONTEXT`
+ * on Windows, and ends the reading. */
 extern _Thread_local void* cx_fault_to;
+/* On 64-bit Arm a return address can be signed. The unwinder checks the signature where the tables say
+ * there is one, and a wrong one is an illegal instruction on newer processors. A thread stopped in the
+ * dynamic linker, as it looks up a function, can lead the unwinder to that. */
+#if defined(__linux__) && defined(__aarch64__)
+#define CX_WALK_ILL
+#endif
 #endif
 #ifndef _WIN32
 /* The instruction a signal stopped, from the context its handler is given, or 0. */
@@ -709,6 +716,18 @@ CX_INLINE cx_str cx_sv(cx_String s) {
     cx_str v = {s.ptr, s.len};
     return v;
 }
+/* The end of a pass of a loop whose body makes a list or a `String` that starts empty: its memory,
+ * room for `*cap` elements of `size` bytes, waits for the next pass to start with. Past
+ * CX_KEEP_BYTES it's freed as before, so a loop never holds on to much. */
+#define CX_KEEP_BYTES 16384
+CX_INLINE void* cx_keep(void* ptr, cx_usize* cap, cx_usize size) {
+    if (__builtin_expect(*cap * size > CX_KEEP_BYTES, 0)) {
+        cx_free(ptr, *cap * size);
+        *cap = 0;
+        return 0;
+    }
+    return ptr;
+}
 /* -1, 0 or 1, as `a` comes before, is the same as, or comes after `b`, byte by byte. For UTF-8
  * that's the order of the code points. */
 CX_INLINE int cx_str_cmp(cx_str a, cx_str b) {
@@ -757,6 +776,16 @@ CX_INLINE cx_String cx_str_view(cx_str s) {
 }
 CX_INLINE void cx_drop_String(cx_String* s) {
     if ((cx_isize)s->cap > 0) cx_free(s->ptr, s->cap);
+}
+/* The end of a pass of a loop for a `String` it starts empty, as `cx_keep` is for a list. One that's
+ * a literal's or a view by then leaves nothing. */
+CX_INLINE void cx_keep_String(cx_String* kept, cx_String* s) {
+    if (s->cap - 1 < CX_KEEP_BYTES) {
+        kept->ptr = s->ptr;
+        kept->cap = s->cap;
+    } else {
+        cx_drop_String(s);
+    }
 }
 CX_FN(cx_String, cx_copy_String, (const cx_String* s));
 /* Inline fast path for `String.copy()`: literals and interned strings (`cap == 0`) copy in 1 cycle
@@ -1630,6 +1659,7 @@ CX_FN(cx_bool, cx_net_signalled, (cx_u64 h));
 CX_FN(cx_u32, cx_net_number, (cx_u64 h));
 CX_FN(cx_bool, cx_net_drain, (cx_u64 h, cx_i64 timeout_ms));
 CX_FN(cx_u32, cx_net_peer, (cx_u64 h, cx_u32 id, cx_u8* out));
+CX_FN(cx_i32, cx_net_local_peer, (cx_u64 h, cx_u32 id, cx_u32* process));
 CX_FN(cx_u32, cx_net_error_kind, (void));
 CX_FN(cx_i32, cx_net_error_code, (void));
 /* UDP sockets in the same `Net` (CLX-412), the machine's interfaces and its name. */
@@ -2070,7 +2100,7 @@ CX_FN(cx_i32, cx_fs_read_link, (const cx_u8* path, cx_usize len));
 CX_FN(cx_i32, cx_fs_real_path, (const cx_u8* path, cx_usize len));
 CX_FN(cx_i32, cx_fs_remove_dir, (const cx_u8* path, cx_usize len));
 CX_FN(cx_i32, cx_fs_remove_file, (const cx_u8* path, cx_usize len));
-CX_FN(cx_i32, cx_fs_rename, (const cx_u8* from, cx_usize from_len, const cx_u8* to, cx_usize to_len, cx_u32 sync));
+CX_FN(cx_i32, cx_fs_rename, (const cx_u8* from, cx_usize from_len, const cx_u8* to, cx_usize to_len, cx_u32 how));
 CX_FN(void, cx_fs_result_copy, (cx_u8* to));
 CX_FN(cx_usize, cx_fs_result_len, (void));
 CX_FN(cx_i32, cx_fs_seek, (cx_i64 h, cx_u64 at));
@@ -2782,6 +2812,35 @@ CX_FN(cx_u32, cx_oh_trim_size, (const cx_ohead* h));
 
 CX_FN(cx_u64*, cx_plugin_set_interrupt_position, (cx_u64* position));
 CX_FN(cx_u64*, cx_plugin_set_interrupt_timing, (cx_u64* timing));
+CX_FN(cx_usize, cx_csv_count_rows, (const cx_u8* data, cx_usize len, cx_u8 d));
+
+/* For std.csv.count_rows. Track whether a quote here would begin a field. After a closing
+ * quote another quote reopens it, so a doubled quote keeps us in the same field. */
+typedef struct {
+    cx_usize rows;
+    int quoted, can_quote, cr;
+} cx_csv_scan;
+
+CX_INLINE void cx_csv_scalar(cx_csv_scan* s, const cx_u8* data, cx_usize at, cx_usize end, cx_u8 d) {
+    for (; at < end; at++) {
+        cx_u8 c = data[at];
+        int toggle = c == '"' && (s->quoted || s->can_quote);
+        s->quoted ^= toggle;
+        if (!s->quoted && (c == '\r' || (c == '\n' && !s->cr))) s->rows++;
+        s->can_quote = toggle || c == d || c == '\n' || c == '\r';
+        s->cr = c == '\r';
+    }
+}
+
+CX_INLINE cx_usize cx_csv_finish(cx_csv_scan s, const cx_u8* data, cx_usize len) {
+    /* An unterminated row counts, even if its last byte is a line break inside quotes. */
+    return s.rows + (len && (s.quoted || (!s.cr && data[len - 1] != '\n')));
+}
+
+/* Raw LZ4 blocks and frame payloads. The compressor needs n + n/255 + 32 bytes.
+ * The decoder reads at most history bytes before dst and writes at most room. */
+CX_FN(cx_usize, cx_lz4_compress_block, (const cx_u8* src, cx_usize n, cx_u8* out));
+CX_FN(cx_i64, cx_lz4_decode_block, (const cx_u8* in, cx_usize n, cx_u8* dst, cx_usize room, cx_usize history));
 
 /* Bounds checks. */
 CX_INLINE cx_usize cx_index(cx_usize i, cx_usize length, const char* at) {
@@ -2829,6 +2888,31 @@ CX_DIV_UNSIGNED(u16)
 CX_DIV_UNSIGNED(u32)
 CX_DIV_UNSIGNED(u64)
 CX_DIV_UNSIGNED(usize)
+
+/* Keep the emitted C (and std.build's code ID) independent of optimization level. */
+#if defined(CX_DEBUG) || defined(__wasm__) || __SIZEOF_POINTER__ < 8
+#define cx_rem_loop_u32 cx_rem_u32
+#else
+/* Many remainders by one unsigned divisor. For B = 2^32 and m = floor((B - 1) / d),
+ * 1 <= B - m*d <= d. Thus n/d - n*m/B is in [0, n/B], strictly less than one.
+ * The high half of n*m gives the quotient or one less. In the latter case r >= d.
+ * Taking the unsigned minimum also handles r < d, where r - d wraps above r. */
+CX_INLINE cx_u32 cx_rem_loop_u32(cx_u32 n, cx_u32 d, const char* at) {
+    if (__builtin_expect(d == 0, 0)) cx_panic_div_zero(at);
+    if (__builtin_constant_p(d)) return n % d;
+    cx_u32 m = 0xffffffffu / d;
+    /* When n fits in 16 bits, floor((n+1)*m/B) is exact. For d > 2^16 both
+     * quotients are zero. Otherwise 0 < (n+1)*(B-m*d) <= B, which rounds
+     * down to floor(n/d), even when n+1 is a multiple of d. */
+    if (__builtin_constant_p(n <= 65535u) && n <= 65535u) {
+        cx_u32 exact = (cx_u32)(((cx_u64)(n + 1) * m) >> 32);
+        return n - exact * d;
+    }
+    cx_u32 q = (cx_u32)(((cx_u64)n * m) >> 32);
+    cx_u32 r = n - q * d;
+    return r - d < r ? r - d : r;
+}
+#endif
 
 /* Java's Math.floorDiv and Math.floorMod. */
 #define CX_FLOOR(T)                                                                      \

@@ -1,0 +1,931 @@
+/// Capturing a window or a display: what a capture does when its target changes, goes away or says
+/// no, whichever way the frames come.
+///
+/// A `Source` gives frames as the system hands them over: Windows Graphics Capture and Desktop
+/// Duplication (`winmedia.screen`), or a script of them for tests (`winmedia.scripted`). `Capture`
+/// makes pictures of those, upright, in SDR, at one size, in textures of its own that stay on the
+/// GPU, and says what happened on the way.
+///
+/// A capture that the system or its user refuses is reported and ends. Nothing here tries another
+/// way in.
+module capture
+
+import d3d11.{Colours, Cursor, Device, Format, Hdr, Look, Moves, Rotation, Texture}
+import pattern.{Rect}
+import winmedia
+import winmedia.{Clock, WinError}
+
+// What a source gives.
+
+/// What's captured, as it is now.
+pub struct Target {
+    /// The size of its surface as it lies, which for a display on its side isn't upright.
+    pub width: u32
+    pub height: u32
+    pub rotation: Rotation
+    /// Whether it's in HDR, so that its surfaces can be scRGB (`Format.Rgba16f`). Each surface's own
+    /// format says whether it is: a program that has the whole display may show sRGB bytes on it.
+    pub hdr: bool
+    /// How many nits SDR's white has on it, for an HDR one.
+    pub white: f32
+    /// The adapter its frames are made on.
+    pub adapter: i64
+    /// Which display it's on, as a number that's the same for the same one.
+    pub output: u64
+    /// Whether the system draws the cursor into the frames when it's asked for, so that the
+    /// capture mustn't.
+    pub draws_cursor: bool
+}
+
+/// A frame the system handed over, which a source holds until it's given back.
+pub struct Frame {
+    /// The size of what's in the surface, which can be other than the target's was when it was
+    /// opened.
+    pub width: u32
+    pub height: u32
+    /// When it was shown, in 100 ns units of the performance counter.
+    pub time: i64
+    /// How many frames were shown before it that nobody saw.
+    pub missed: u32
+    /// Whether the picture changed, and not only the pointer.
+    pub changed: bool
+    /// Whether the system blacked out something in it that's protected.
+    pub protected: bool
+    /// The display it was shown on.
+    pub output: u64
+}
+
+/// What a source answers when it's asked for the next frame.
+pub enum Answer {
+    /// One came. It has to be given back before the next can.
+    Came(Frame)
+    /// Nothing changed in the time given.
+    Quiet
+    /// What was captured is gone for good, such as a window that was closed.
+    Closed
+    /// The call failed, with this HRESULT.
+    Failed(u32)
+}
+
+/// Where the mouse's cursor is, on the upright picture, and whether it's on it.
+pub struct Pointer {
+    pub x: i32
+    pub y: i32
+    pub visible: bool
+}
+
+/// How a cursor's bytes are to be read.
+pub enum Mask {
+    /// A bit for each pixel, twice over: first one that keeps what's under it, then one that
+    /// inverts it.
+    Monochrome
+    /// Blue, green, red and alpha.
+    Colour
+    /// Blue, green and red, and whether they replace what's under them (0) or are xored with it.
+    MaskedColour
+}
+
+/// A cursor's image as the system gives it.
+pub struct Shape {
+    pub mask: Mask
+    pub width: u32
+    /// For a monochrome one, only the cursor's own, not that of both masks.
+    pub height: u32
+    pub pitch: u32
+    pub bytes: List<u8>
+}
+
+impl Shape {
+    /// The image `d3d11.Cursor` takes: what's blended, over what's xored, as BGRA.
+    pub fn layers(self) -> List<u8> ! WinError {
+        let width = usize(self.width)
+        let height = usize(self.height)
+        let pitch = usize(self.pitch)
+        let row = match self.mask {
+            Monochrome => (width + 7) / 8,
+            Colour => width * 4,
+            MaskedColour => width * 4,
+        }
+        let rows = if self.mask == Mask.Monochrome { height * 2 } else { height }
+        if width == 0 or height == 0 or width > 1024 or height > 1024 or pitch < row or self.bytes.len() < pitch * rows {
+            fail WinError.new("reading a cursor", winmedia.INVALID_ARGUMENT)
+        }
+        var blended = List<u8>()
+        var flipped = List<u8>()
+        for y in 0..height {
+            for x in 0..width {
+                var over: [u8; 4] = [0; 4]
+                var flip: [u8; 4] = [0; 4]
+                if self.mask == Mask.Monochrome {
+                    let at = y * pitch + x / 8
+                    let bit = 7 - i32.wrap(x % 8)
+                    let keeps = i32(self.bytes[at]) >> bit & 1 == 1
+                    let inverts = i32(self.bytes[at + height * pitch]) >> bit & 1 == 1
+                    if keeps and inverts {
+                        flip = [255, 255, 255, 0]
+                    } else if not keeps {
+                        let level: u8 = if inverts { 255 } else { 0 }
+                        over = [level, level, level, 255]
+                    }
+                } else {
+                    let at = y * pitch + x * 4
+                    let c = [self.bytes[at], self.bytes[at + 1], self.bytes[at + 2], self.bytes[at + 3]]
+                    if self.mask == Mask.Colour {
+                        over = c
+                    } else if c[3] == 0 {
+                        over = [c[0], c[1], c[2], 255]
+                    } else {
+                        flip = [c[0], c[1], c[2], 0]
+                    }
+                }
+                for b in over {
+                    blended.push(b)
+                }
+                for b in flip {
+                    flipped.push(b)
+                }
+            }
+        }
+        for b in flipped {
+            blended.push(b)
+        }
+        return blended
+    }
+}
+
+/// Where frames come from. It's asked in one order: `target`, `open`, then `poll` again and again,
+/// with `surface`, `pointer`, `shape` and one `give_back` between a frame and the next `poll`, and
+/// `close` before it's opened again.
+///
+/// It says what the system said and decides nothing: what to do about it is `Capture`'s.
+pub interface Source {
+    /// What's captured, as it is now, without starting anything.
+    fn target(mut self) -> Target ! WinError
+
+    /// Starts capturing on `device`, with the cursor in the frames if `cursor` is set and the
+    /// system draws it. Fails if the system can't leave it out as asked.
+    fn open(mut self, device: Device, to: Target, cursor: bool) ! WinError
+
+    /// The next frame, waiting for it at most `ms` milliseconds.
+    fn poll(mut self, ms: u32) -> Answer
+
+    /// The surface of the frame that's held.
+    fn surface(mut self) -> Texture ! WinError
+
+    /// Where the pointer is, as of the frame that's held.
+    fn pointer(mut self) -> Pointer
+
+    /// The cursor's image, if it's another than at the last call.
+    fn shape(mut self) -> Shape?
+
+    /// Gives the held frame back to the system, once.
+    fn give_back(mut self) ! WinError
+
+    /// Has the frames from now on be this large, after one whose size changed.
+    fn resize(mut self, width: u32, height: u32) ! WinError
+
+    /// Stops capturing and lets go of everything made on the device.
+    fn close(mut self)
+
+    /// A new device on the adapter, after the last one was lost.
+    fn device(mut self, adapter: i64) -> Device ! WinError
+
+    /// Waits before the next try at opening it.
+    fn rest(mut self, ms: u32)
+
+    /// The time, in 100 ns units of a clock that never goes back, which says when the next try is
+    /// due. It's the performance counter's. A source whose `rest` takes no time has a clock of its
+    /// own.
+    fn now(mut self) -> i64 {
+        // Where there's a device there's Windows, which always has the counter.
+        return Clock.system()!.hundreds(unsafe { Clock.now() })
+    }
+}
+
+// What a capture gives.
+
+pub struct Settings {
+    /// The pictures' size, with the target's fitted into the middle and black around it. With
+    /// `none` they're as large as the target, less a row or a column where that's odd, and change
+    /// with it, and an encoder then has to be made again. While the target has a side under two
+    /// pixels, as a window can for a moment, there are none, and `next` gives `Quiet`.
+    pub size: (u32, u32)? = none
+    /// Whether the mouse's cursor is in the pictures.
+    pub cursor: bool = true
+    /// What the pictures are in: `Bgra8`, or `Nv12` for an encoder that takes nothing else.
+    pub format: Format = Format.Bgra8
+    pub colours: Colours = Colours.Bt709
+    /// Where an HDR target's light starts to be rolled off (`d3d11.Hdr`).
+    pub knee: f32 = 0.8
+    /// How many pictures there are: those an encoder holds, and one to draw the next on.
+    pub pictures: u32 = 4
+    /// How often a capture whose access or device was lost is tried again before it ends. The first
+    /// try comes 8 ms after it was lost, and each of the next after twice as long as the one before,
+    /// up to half a second. For 60 that's 28 seconds, however long the calls of `next` wait.
+    pub tries: u32 = 60
+}
+
+/// Something about the capture that's different from now on.
+pub enum Change {
+    /// The pictures are this large. Those of the size before are the last of theirs.
+    Resized(u32, u32)
+    /// The display was turned. The pictures are still upright.
+    Turned(Rotation)
+    /// The target is on another display, from the first to the second.
+    Moved(u64, u64)
+    /// The display went into HDR, or out of it. The pictures are SDR either way.
+    Light(bool)
+    /// The system ended the capture, with this HRESULT, and it's being tried again: another mode,
+    /// a program that took the whole screen, or a secure desktop, such as the lock screen's.
+    AccessLost(u32)
+    /// It goes on, after this many tries. No frame came between the two.
+    Regained(u32)
+    /// The GPU is gone, with this HRESULT, and every picture with it: let go of them all, and of
+    /// what was made on the device.
+    DeviceLost(u32)
+    /// There's a new device, the second for 2, and pictures come from it.
+    Remade(u32)
+    /// Something protected is being blacked out by the system, or isn't any more.
+    Protected(bool)
+}
+
+/// Why a capture is over.
+pub enum End {
+    /// The window was closed.
+    Closed
+    /// The display is gone.
+    OutputGone
+    /// The system or its user doesn't allow it, with this HRESULT. It isn't tried again.
+    Refused(u32)
+    /// The target is on the first of these adapters, and the device on the second. A capture with a
+    /// device on the target's can be started instead.
+    OtherAdapter(i64, i64)
+    /// Its access or its device didn't come back within the tries, whose last said this HRESULT.
+    GaveUp(u32)
+    /// Something else failed, with this HRESULT.
+    Failed(u32)
+}
+
+/// What a call of `next` gives.
+pub enum Step {
+    Picture(Picture)
+    /// Nothing new was shown in the time given.
+    Quiet
+    /// One was shown, but every picture is still held by whoever they were given to, so it was let
+    /// go, and counted in `Counts.dropped`.
+    Full
+    /// Something changed. The next call goes on.
+    Changed(Change)
+    /// It's over, and stays so.
+    Ended(End)
+}
+
+// A picture that comes back: which, and from which ring.
+struct Back {
+    slot: usize
+    ring: u32
+}
+
+/// A picture, held by whoever has this value until it's dropped, on any thread, which gives its
+/// texture back to be drawn on again. It can't be copied, so it goes back once.
+@handle
+pub struct Picture {
+    /// The picture's own texture, upright and in SDR.
+    pub texture: Texture
+    /// When it was shown, in 100 ns units of the performance counter.
+    pub time: i64
+    /// How many came before it, those that were let go included.
+    pub number: u64
+    /// How many the system showed since the one before that it didn't hand over.
+    pub missed: u32
+    /// Whether the system blacked out something in it.
+    pub protected: bool
+    /// Which device it's on, from 1: another number is another device.
+    pub device: u32
+    slot: usize
+    ring: u32
+    back: Sender<Back>
+}
+
+impl Picture {
+    fn drop(mut self) {
+        self.back.send(Back { slot: self.slot, ring: self.ring })
+    }
+}
+
+/// What a capture has done so far.
+pub struct Counts {
+    /// Pictures given.
+    pub pictures: u64 = 0
+    /// Frames that came while every picture was held.
+    pub dropped: u64 = 0
+    /// Frames the system showed and didn't hand over.
+    pub missed: u64 = 0
+    /// Frames the source handed over, and those given back to it. The two are the same whenever
+    /// `next` isn't running.
+    pub taken: u64 = 0
+    pub given_back: u64 = 0
+    /// Pictures made by a copy, and by a shader's pass. Each picture's pixels are moved once for BGRA,
+    /// by one or the other, which is what lets the frame's surface go back at once.
+    pub copied: u64 = 0
+    pub drawn: u64 = 0
+    /// Frames copied to have something to draw the cursor over when only that changes. There are none
+    /// where the system draws the cursor, or it's left out.
+    pub kept: u64 = 0
+}
+
+enum State {
+    Running
+    // Trying to open it again: how many tries so far, and when the next is due, by the source's
+    // clock.
+    Regaining(u32, i64)
+    // Trying to make a device: the same.
+    Remaking(u32, i64)
+    // The last picture was given, and something failed with this HRESULT right after it was done.
+    Failing(u32)
+    Over(End)
+}
+
+/// A capture of one target from one source.
+pub struct Capture<S: Source> {
+    source: S
+    gpu: List<Device>    // one, or none while it's lost
+    adapter: i64
+    settings: Settings
+    now: Target
+    state: State
+    devices: u32
+    // What's to be said before the next frame is asked for.
+    news: Deque<Change>
+    // The pictures' textures, which of them are free, and where they come back.
+    ring: List<Texture>
+    free: List<usize>
+    ring_number: u32
+    back: Receiver<Back>
+    width: u32
+    height: u32
+    // What's drawn before it's made NV12, and a cursor's image.
+    drawn: List<Texture>
+    image: List<Cursor>
+    // What the target showed last, where the cursor is drawn here. A frame that only the cursor changed
+    // comes with a surface that can hold anything.
+    desk: List<Texture>
+    protected: bool
+    // The last picture's time.
+    last: i64
+    shown: u64
+    unseen: u32
+    tally: Counts
+}
+
+impl<S: Source> Capture<S> {
+    /// Starts capturing what `source` is on, with pictures on `device`. A target that can't be
+    /// captured isn't an error here: `next` then says why it's over. So it does for a window while no
+    /// display is connected, which is waited for only once the capture runs.
+    pub fn start(source: own S, device: own Device, settings: own Settings) -> Capture<S> ! WinError {
+        if settings.pictures == 0 or settings.pictures > 64 or settings.format == Format.Rgba16f or settings.knee < 0.0 or settings.knee > 1.0 {
+            fail WinError.new("starting a capture", winmedia.INVALID_ARGUMENT)
+        }
+        if let size = settings.size {
+            if size.0 < 2 or size.1 < 2 or size.0 % 2 != 0 or size.1 % 2 != 0 {
+                fail WinError.new("starting a capture whose sides aren't even", winmedia.INVALID_ARGUMENT)
+            }
+        }
+        let nothing = Target {
+            width: 0,
+            height: 0,
+            rotation: Rotation.None,
+            hdr: false,
+            white: 80.0,
+            adapter: 0,
+            output: 0,
+            draws_cursor: false,
+        }
+        var c = Capture<S> {
+            source: source,
+            adapter: device.adapter(),
+            gpu: [device],
+            settings: settings,
+            now: nothing,
+            state: State.Running,
+            devices: 1,
+            news: Deque(),
+            ring: [],
+            free: [],
+            ring_number: 0,
+            back: Receiver(),
+            width: 0,
+            height: 0,
+            drawn: [],
+            image: [],
+            desk: [],
+            protected: false,
+            last: -1,
+            shown: 0,
+            unseen: 0,
+            tally: Counts(),
+        }
+        match c.open() {
+            ok => c.news.clear(),
+            err(e) => c.refuse(e),
+        }
+        return c
+    }
+
+    /// What's captured, as it was last seen.
+    pub fn target(self) -> Target {
+        return self.now
+    }
+
+    /// The size of the pictures, or 0 by 0 before the target had one that pictures can have.
+    pub fn size(self) -> (u32, u32) {
+        return (self.width, self.height)
+    }
+
+    pub fn counts(self) -> Counts {
+        return self.tally
+    }
+
+    /// The device the pictures are on, or `none` while it's lost. An encoder uses it too.
+    pub fn device(self) -> Device? {
+        if self.gpu.is_empty() {
+            return none
+        }
+        return some(self.gpu[0].share())
+    }
+
+    /// The pixels moved on the device it has now.
+    pub fn moves(self) -> Moves? {
+        if self.gpu.is_empty() {
+            return none
+        }
+        return some(self.gpu[0].moves())
+    }
+
+    /// The source, to give back once the capture has stopped.
+    pub fn stop(own self) -> S {
+        var it = self
+        it.source.close()
+        return it.source
+    }
+
+    // Opens the source on the device there is, and says what's different from before.
+    fn open(mut self) ! WinError {
+        self.desk.clear()
+        let to = try self.source.target()
+        let was = self.now
+        if to.adapter != self.adapter {
+            self.state = State.Over(End.OtherAdapter(to.adapter, self.adapter))
+            self.source.close()
+            return
+        }
+        try self.source.open(self.gpu[0], to, self.settings.cursor)
+        self.now = to
+        if was.output != 0 {
+            if was.output != to.output {
+                self.news.push_last(Change.Moved(was.output, to.output))
+            }
+            if was.rotation != to.rotation {
+                self.news.push_last(Change.Turned(to.rotation))
+            }
+            if was.hdr != to.hdr {
+                self.news.push_last(Change.Light(to.hdr))
+            }
+        }
+        try self.fit(to.width, to.height)
+    }
+
+    // Makes the pictures the size a surface of this size asks for, if they aren't.
+    fn fit(mut self, surface_width: u32, surface_height: u32) ! WinError {
+        let on_side = self.now.rotation == Rotation.Quarter or self.now.rotation == Rotation.ThreeQuarters
+        let upright = if on_side { (surface_height, surface_width) } else { (surface_width, surface_height) }
+        let size = self.settings.size ?? (upright.0 / 2 * 2, upright.1 / 2 * 2)
+        // Nothing can be shown yet, and `take` doesn't try.
+        if size.0 == 0 or size.1 == 0 {
+            return
+        }
+        if size.0 == self.width and size.1 == self.height and not self.ring.is_empty() {
+            return
+        }
+        // Those that are still held go with their holders. A picture of an old ring that comes back
+        // is told apart by the ring's number.
+        self.ring.clear()
+        self.free.clear()
+        self.drawn.clear()
+        self.ring_number += 1
+        for i in 0usize..usize(self.settings.pictures) {
+            self.ring.push(try self.gpu[0].texture(size.0, size.1, self.settings.format))
+            self.free.push(i)
+        }
+        if self.settings.format == Format.Nv12 {
+            self.drawn.push(try self.gpu[0].texture(size.0, size.1, Format.Bgra8))
+        }
+        if size.0 != self.width or size.1 != self.height {
+            self.width = size.0
+            self.height = size.1
+            self.news.push_last(Change.Resized(size.0, size.1))
+        }
+    }
+
+    // Whether nothing of a target this large can be shown. Pictures as large as the target have even
+    // sides, so there's none of one with a side of a single pixel.
+    fn too_small(self, width: u32, height: u32) -> bool {
+        let least: u32 = if self.settings.size == none { 2 } else { 1 }
+        return width < least or height < least
+    }
+
+    // Ends it for a reason that isn't tried again.
+    fn refuse(mut self, e: WinError) {
+        self.source.close()
+        self.news.clear()
+        self.state = State.Over(why(e.code))
+    }
+
+    // What to do about a failure while it runs: try again, or end.
+    fn failed(mut self, code: u32) -> Step {
+        self.source.close()
+        if winmedia.is_lost(code) {
+            // Nothing of the device's may be kept: a new one can't be made on some adapters while
+            // the old one is still there.
+            self.ring.clear()
+            self.free.clear()
+            self.drawn.clear()
+            self.image.clear()
+            self.desk.clear()
+            self.gpu.clear()
+            self.state = State.Remaking(0, self.due_after(0))
+            return Step.Changed(Change.DeviceLost(code))
+        }
+        if code == winmedia.ACCESS_LOST or code == AWAY {
+            self.image.clear()
+            self.state = State.Regaining(0, self.due_after(0))
+            return Step.Changed(Change.AccessLost(code))
+        }
+        self.state = State.Over(why(code))
+        return Step.Ended(why(code))
+    }
+
+    // Gives the frame back to the source, and what that failed with.
+    fn let_go(mut self) -> u32? {
+        self.tally.given_back += 1
+        if let err(e) = self.source.give_back() {
+            return some(e.code)
+        }
+        return none
+    }
+
+    // What `next` gives when something failed after `step` was done. A picture is still good, and the
+    // failure is told after it, unless the device it's on is lost.
+    fn failed_after(mut self, step: own Step, before: Counts, code: u32) -> Step {
+        if self.tally.pictures > before.pictures and not winmedia.is_lost(code) {
+            self.state = State.Failing(code)
+            return step
+        }
+        self.tally.pictures = before.pictures
+        self.tally.copied = before.copied
+        self.tally.drawn = before.drawn
+        return self.failed(code)
+    }
+
+    /// The next picture, waiting for it at most `ms` milliseconds, or what happened instead.
+    pub fn next(mut self, ms: u32) -> Step {
+        if let news = self.news.pop_first() {
+            return Step.Changed(news)
+        }
+        match self.state {
+            Running => {},
+            Regaining(tries, due) => return if self.reaches(due, ms) { self.regain(tries) } else { Step.Quiet },
+            Remaking(tries, due) => return if self.reaches(due, ms) { self.remake(tries) } else { Step.Quiet },
+            Failing(code) => return self.failed(code),
+            Over(end) => return Step.Ended(end),
+        }
+        while let b = self.back.next() {
+            if b.ring == self.ring_number {
+                self.free.push(b.slot)
+            }
+        }
+        match self.source.poll(ms) {
+            Quiet => return Step.Quiet,
+            Closed => {
+                self.source.close()
+                self.state = State.Over(End.Closed)
+                return Step.Ended(End.Closed)
+            },
+            Failed(code) => return self.failed(code),
+            Came(frame) => {
+                self.tally.taken += 1
+                let before = self.tally
+                // However the drawing went, the frame goes back, once, and before anything else is
+                // asked of the source. It isn't held any more even if that fails.
+                match self.take(frame) {
+                    ok(step) => {
+                        if let code = self.let_go() {
+                            return self.failed_after(step, before, code)
+                        }
+                        if let err(e) = self.follow(frame) {
+                            return self.failed_after(step, before, e.code)
+                        }
+                        return step
+                    },
+                    err(e) => {
+                        _ = self.let_go()
+                        return self.failed(e.code)
+                    },
+                }
+            },
+        }
+    }
+
+    // When the next try is due after so many that failed, each a longer time after the one before.
+    fn due_after(mut self, tries: u32) -> i64 {
+        return self.source.now() + i64(8u32 << tries.min(6)) * 10000
+    }
+
+    // Rests until `due`, or for `ms` milliseconds if that's sooner, and says whether it's come.
+    // However short the waits are, they add up to the same time before each try.
+    fn reaches(mut self, due: i64, ms: u32) -> bool {
+        let left = due - self.source.now()
+        if left > 0 {
+            // Rounded up, or the last of it would be a call of its own.
+            self.source.rest(u32.wrap(((left + 9999) / 10000).min(i64(ms))))
+        }
+        return left <= 0 or self.source.now() >= due
+    }
+
+    // Tries once to open it again.
+    fn regain(mut self, tries: u32) -> Step {
+        match self.open() {
+            ok => {
+                if let State.Over(end) = self.state {
+                    return Step.Ended(end)
+                }
+                self.state = State.Running
+                return Step.Changed(Change.Regained(tries + 1))
+            },
+            err(e) => {
+                self.news.clear()
+                self.source.close()
+                if winmedia.is_lost(e.code) {
+                    return self.failed(e.code)
+                }
+                // Access that's denied now is a secure desktop's, which goes away by itself. What's
+                // refused for good, and a display that's gone, isn't asked for again.
+                if e.code == GONE or e.code == NOT_FOUND or e.code == DENIED or e.code == PROTECTED {
+                    self.state = State.Over(why(e.code))
+                    return Step.Ended(why(e.code))
+                }
+                if tries + 1 >= self.settings.tries {
+                    self.state = State.Over(End.GaveUp(e.code))
+                    return Step.Ended(End.GaveUp(e.code))
+                }
+                self.state = State.Regaining(tries + 1, self.due_after(tries + 1))
+                return Step.Quiet
+            },
+        }
+    }
+
+    // Tries once to make a new device, and to open the source on it.
+    fn remake(mut self, tries: u32) -> Step {
+        match self.remade() {
+            ok => {
+                if let State.Over(end) = self.state {
+                    return Step.Ended(end)
+                }
+                self.state = State.Running
+                self.devices += 1
+                return Step.Changed(Change.Remade(self.devices))
+            },
+            err(e) => {
+                self.news.clear()
+                self.source.close()
+                self.ring.clear()
+                self.free.clear()
+                self.drawn.clear()
+                self.desk.clear()
+                self.gpu.clear()
+                // An adapter that's missing may be back in a moment, but not a window that closed
+                // or a capture that's refused.
+                if e.code == GONE or e.code == DENIED or e.code == PROTECTED {
+                    self.state = State.Over(why(e.code))
+                    return Step.Ended(why(e.code))
+                }
+                if tries + 1 >= self.settings.tries {
+                    self.state = State.Over(End.GaveUp(e.code))
+                    return Step.Ended(End.GaveUp(e.code))
+                }
+                self.state = State.Remaking(tries + 1, self.due_after(tries + 1))
+                return Step.Quiet
+            },
+        }
+    }
+
+    fn remade(mut self) ! WinError {
+        self.gpu.push(try self.source.device(self.adapter))
+        self.adapter = self.gpu[0].adapter()
+        try self.open()
+    }
+
+    // Makes a picture of the frame that's held.
+    fn take(mut self, frame: Frame) -> Step ! WinError {
+        self.shown += 1
+        self.tally.missed += u64(frame.missed)
+        self.unseen = self.unseen.saturating_add(frame.missed)
+        if frame.changed and frame.protected != self.protected {
+            self.protected = frame.protected
+            self.news.push_last(Change.Protected(frame.protected))
+        }
+        // The pointer's image is told only once, so it's kept even if this frame isn't.
+        let draws = self.settings.cursor and not self.now.draws_cursor
+        if draws {
+            if let shape = self.source.shape() {
+                self.image.clear()
+                // One whose bytes don't add up isn't worth the recording: it's left out until the
+                // next.
+                if let ok(bytes) = shape.layers() {
+                    let image = try self.gpu[0].texture(shape.width, shape.height * 2, Format.Bgra8)
+                    try image.write(bytes, shape.width * 4)
+                    self.image.push(Cursor { image: image, x: 0, y: 0 })
+                }
+            }
+        }
+        // A target that was too small when it was opened has surfaces as small, until `follow`.
+        if self.too_small(self.now.width, self.now.height) or (frame.changed and self.too_small(frame.width, frame.height)) {
+            return Step.Quiet
+        }
+        if frame.changed {
+            // Also when there's no picture free, or the cursor would be drawn over what was there before.
+            if draws {
+                try self.keep(frame)
+            }
+        } else if not draws or self.desk.is_empty() {
+            // Nothing to be seen changed, or nothing was shown yet, as in the first frame of a display
+            // that's just been opened.
+            return Step.Quiet
+        }
+        let slot = self.free.pop() else {
+            self.tally.dropped += 1
+            return Step.Full
+        }
+        if let err(e) = self.draw(frame, slot, draws) {
+            self.free.push(slot)
+            fail e
+        }
+        let missed = self.unseen
+        self.unseen = 0
+        self.tally.pictures += 1
+        // The cursor's times and the target's are stamped apart, and a frame may have none.
+        self.last = frame.time.max(self.last + 1)
+        return Step.Picture(Picture {
+            texture: self.ring[slot].share(),
+            time: self.last,
+            number: self.shown - 1,
+            missed: missed,
+            protected: self.protected,
+            device: self.devices,
+            slot: slot,
+            ring: self.ring_number,
+            back: self.back.sender(),
+        })
+    }
+
+    // Copies the frame that's held to `desk`.
+    fn keep(mut self, frame: Frame) ! WinError {
+        let surface = try self.source.surface()
+        let format = surface.format() else {
+            fail WinError.new("keeping a frame of an unknown format", winmedia.UNSUPPORTED)
+        }
+        let width = frame.width.min(surface.width())
+        let height = frame.height.min(surface.height())
+        if self.desk.is_empty() or self.desk[0].width() != width or self.desk[0].height() != height or self.desk[0].format() != some(format) {
+            self.desk.clear()
+            self.desk.push(try self.gpu[0].texture(width, height, format))
+        }
+        try self.desk[0].copy_corner(surface, width, height)
+        self.tally.kept += 1
+    }
+
+    fn draw(mut self, frame: Frame, slot: usize, draws: bool) ! WinError {
+        let surface = if frame.changed { try self.source.surface() } else { self.desk[0].share() }
+        // A window that grew is still cut off at the size its surfaces had, until `resize`.
+        let width = if frame.changed { frame.width.min(surface.width()) } else { surface.width() }
+        let height = if frame.changed { frame.height.min(surface.height()) } else { surface.height() }
+        var over: Cursor? = none
+        if draws {
+            let pointer = self.source.pointer()
+            if pointer.visible and not self.image.is_empty() {
+                over = some(Cursor { image: self.image[0].image.share(), x: pointer.x, y: pointer.y })
+            }
+        }
+        let look = self.look(width, height, surface.format() == some(Format.Rgba16f))
+        let plain = over == none and look.hdr == none and look.rotation == Rotation.None and look.place == none
+        let into = self.ring[slot].share()
+        if self.settings.format == Format.Nv12 {
+            if plain and surface.width() == self.width and surface.height() == self.height {
+                try into.convert(surface, self.settings.colours)
+            } else {
+                try self.drawn[0].compose(surface, look, over)
+                try into.convert(self.drawn[0], self.settings.colours)
+            }
+            self.tally.drawn += 1
+        } else if plain and self.width <= width and self.height <= height {
+            try into.copy_corner(surface, self.width, self.height)
+            self.tally.copied += 1
+        } else {
+            try into.compose(surface, look, over)
+            self.tally.drawn += 1
+        }
+    }
+
+    // How a surface with this much in it, in scRGB or not, becomes a picture of the size there is.
+    fn look(self, width: u32, height: u32, light: bool) -> Look {
+        let on_side = self.now.rotation == Rotation.Quarter or self.now.rotation == Rotation.ThreeQuarters
+        let w = i32.wrap(if on_side { height } else { width })
+        let h = i32.wrap(if on_side { width } else { height })
+        var look = Look { width: width, height: height, rotation: self.now.rotation }
+        if light {
+            // On a display that isn't in HDR nothing is brighter than white, which is at 80 nits.
+            look.hdr = some(if self.now.hdr {
+                Hdr { white: self.now.white, knee: self.settings.knee }
+            } else {
+                Hdr { white: 80.0, knee: 1.0 }
+            })
+        }
+        let into_w = i32.wrap(self.width)
+        let into_h = i32.wrap(self.height)
+        if self.settings.size == none {
+            // Pixel for pixel: a frame of another size than the pictures' is cut off or has black
+            // beside it, for the one frame until they're made again.
+            let shown_w = w.min(into_w)
+            let shown_h = h.min(into_h)
+            if shown_w != w or shown_h != h {
+                look.crop = some(Rect.new(0, 0, shown_w, shown_h))
+            }
+            if shown_w != into_w or shown_h != into_h {
+                look.place = some(Rect.new(0, 0, shown_w, shown_h))
+            }
+        } else if w != into_w or h != into_h {
+            look.place = some(fitted(w, h, into_w, into_h))
+        }
+        return look
+    }
+
+    // After a frame has gone back: what it said about the target having changed.
+    fn follow(mut self, frame: Frame) ! WinError {
+        if not frame.changed {
+            return
+        }
+        if frame.output != self.now.output {
+            // Another display can be of another adapter, turned, or in HDR: look at it all again.
+            self.source.close()
+            try self.open()
+            return
+        }
+        if self.too_small(frame.width, frame.height) or (frame.width == self.now.width and frame.height == self.now.height) {
+            return
+        }
+        self.now.width = frame.width
+        self.now.height = frame.height
+        try self.source.resize(frame.width, frame.height)
+        try self.fit(frame.width, frame.height)
+    }
+}
+
+const NOT_FOUND: u32 = 0x887a0002
+
+/// What a source fails with when its target is there but can't be seen for a moment, such as a window
+/// while no display is connected: ERROR_DEVICE_NOT_AVAILABLE, which DXGI doesn't use itself.
+pub const AWAY: u32 = 0x800710df
+
+/// What a source fails with when its target is gone for good, such as a closed window:
+/// RO_E_CLOSED.
+pub const GONE: u32 = 0x80000013
+
+// DXGI_ERROR_ACCESS_DENIED and DXGI_ERROR_CANNOT_PROTECT_CONTENT.
+const DENIED: u32 = 0x887a002b
+const PROTECTED: u32 = 0x887a002a
+
+// Why a capture that failed with `code` is over.
+fn why(code: u32) -> End {
+    if code == winmedia.ACCESS_DENIED or code == DENIED or code == PROTECTED {
+        return End.Refused(code)
+    }
+    if code == GONE {
+        return End.Closed
+    }
+    return if code == NOT_FOUND or code == AWAY { End.OutputGone } else { End.Failed(code) }
+}
+
+/// The largest rectangle of the shape of `width` by `height` that fits in the middle of `into_width`
+/// by `into_height`.
+pub fn fitted(width: i32, height: i32, into_width: i32, into_height: i32) -> Rect {
+    var w = i64(into_width)
+    var h = i64(into_height)
+    if i64(width) * h > i64(height) * w {
+        h = ((w * i64(height) * 2 / i64(width) + 1) / 2).max(1)
+    } else {
+        w = ((h * i64(width) * 2 / i64(height) + 1) / 2).max(1)
+    }
+    let left = i32.wrap((i64(into_width) - w) / 2)
+    let top = i32.wrap((i64(into_height) - h) / 2)
+    return Rect.new(left, top, left + i32.wrap(w), top + i32.wrap(h))
+}

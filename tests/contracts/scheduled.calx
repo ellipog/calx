@@ -1,0 +1,43 @@
+// A contract is about what a function does itself, so one with atomics holds in a program that has
+// std.schedule look at the order of their steps as well, which adds a call before each.
+import std.ring.{Consumer, Producer, ring}
+import std.schedule.{explore}
+import std.thread.{Task}
+
+@realtime
+fn offer(to: mut Producer<i32>, n: i32) -> bool {
+    return to.try_push(n) == none
+}
+
+@realtime
+fn drain(from: mut Consumer<i32>, most: i32) -> i32 {
+    var sum = 0
+    for _ in 0..most {
+        sum += from.try_pop() ?? 0
+    }
+    return sum
+}
+
+struct Offers {
+    to: Producer<i32>,
+}
+
+impl Task for Offers {
+    fn run(own self) {
+        var to = self.to
+        assert(offer(mut to, 1) and offer(mut to, 2))
+    }
+}
+
+fn both() {
+    let (to, consumer) = ring<i32>(2)
+    var from = consumer
+    let t = unsafe { Thread.spawn(Offers { to: to }) }
+    let early = drain(mut from, 1)
+    t.join()
+    assert(early + drain(mut from, 2) == 3)
+}
+
+fn main() {
+    println("{explore(both).outcome}")    // out: Verified
+}

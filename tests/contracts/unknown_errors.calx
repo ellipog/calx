@@ -1,0 +1,106 @@
+// What isn't known is refused: a C function nothing is said of, a function value, whatever a `dyn` can
+// hold, and a function found in a library.
+// file: main.calx
+import shapes.{Heap, Square, area_of}
+
+extern "C" fn abs(x: i32) -> i32
+
+fn size(x: i32) -> i32 {
+    return unsafe { abs(x) }    // error: nothing says that the C function `abs` is `no_alloc`, and `through` is `@no_alloc`
+}
+
+@no_alloc
+pub fn through(x: i32) -> i32 {
+    return size(x)
+}
+
+@realtime
+pub fn now(x: i32) -> i32 {
+    return unsafe { abs(x) }    // error: nothing says that the C function `abs` is `realtime`, and `now` is `@realtime`
+}
+
+// The three that `@realtime` covers don't say that it leaves the environment alone.
+@assume(no_alloc, no_blocking, bounded, reason: "C11 7.22.4.6: it looks a name up")
+extern "C" fn getenv(name: *u8) -> *u8
+
+@realtime
+pub unsafe fn reads(name: *u8) -> bool {
+    return unsafe { getenv(name).is_null() }    // error: nothing says that the C function `getenv` is `realtime`, and `reads` is `@realtime`
+}
+
+// A function that C is given can be called by it.
+@assume(realtime, reason: "it only calls what it's given")
+extern "C" fn each(f: extern "C" fn(i32) -> i32) -> i32
+
+@export_c
+pub fn shows(x: i32) -> i32 {
+    println("{x}")    // error: this can use the terminal, and `gives` is `@realtime`
+    return x
+}
+
+@realtime
+pub fn gives() -> i32 {
+    return unsafe { each(shows) }
+}
+
+@realtime
+pub fn gives_any(f: extern "C" fn(i32) -> i32) -> i32 {
+    return unsafe { each(f) }    // error: a C function can call this function value, so what it does isn't known, and `gives_any` is `@realtime`
+}
+
+@no_alloc
+pub fn value(f: fn(i32) -> i32) -> i32 {
+    return f(1)    // error: this calls a function value, so what it does isn't known, and `value` is `@no_alloc`
+}
+
+pub struct Hooks {
+    done: fn(i32) -> i32
+}
+
+@bounded
+pub fn field(h: Hooks) -> i32 {
+    return (h.done)(1)    // error: this calls a function value, so what it does isn't known, and `field` is `@bounded`
+}
+
+@no_alloc
+pub fn found(lib: Library) -> i32 {
+    match lib.find<fn(i32) -> i32>("double") {    // error: this can run code that isn't known, and `found` is `@no_alloc`
+        ok(f) => return f(2),    // error: this calls a function value, so what it does isn't known, and `found` is `@no_alloc`
+        err(_) => return 0,
+    }
+}
+
+fn main() {
+    println("{area_of(Box(Square { n: 2 }))} {area_of(Box(Heap { n: 2 }))}")
+}
+
+// file: shapes.calx
+pub interface Shape {
+    fn area(self) -> i32
+}
+
+pub struct Square {
+    pub n: i32
+}
+
+pub struct Heap {
+    pub n: i32
+}
+
+impl Shape for Square {
+    fn area(self) -> i32 {
+        return self.n * self.n
+    }
+}
+
+// One of the program's shapes allocates, so any `dyn Shape` can.
+impl Shape for Heap {
+    fn area(self) -> i32 {
+        return i32.wrap("{self.n}".len())    // error: this can allocate memory, and `area_of` is `@no_alloc`
+    }
+}
+
+@no_alloc
+pub fn area_of(s: Box<dyn Shape>) -> i32 {
+    return s.value.area()
+}

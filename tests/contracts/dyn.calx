@@ -1,0 +1,58 @@
+// A contract on an interface's function is one for each type that has it, so a call through a `dyn` or
+// a type parameter can be checked wherever the types are.
+interface Source {
+    @realtime
+    fn next(mut self) -> f32
+
+    fn name(self) -> String
+}
+
+struct Ramp {
+    at: f32
+}
+
+struct Silence {}
+
+impl Source for Ramp {
+    fn next(mut self) -> f32 {
+        self.at += 0.5
+        return self.at
+    }
+
+    fn name(self) -> String {
+        return "ramp at {self.at}"
+    }
+}
+
+impl Source for Silence {
+    fn next(mut self) -> f32 {
+        return 0.0
+    }
+
+    fn name(self) -> String {
+        return "silence"
+    }
+}
+
+@realtime
+fn fill(out: mut [f32; 4], from: mut Box<dyn Source>) {
+    for x in mut out {
+        x += from.value.next()
+    }
+}
+
+@realtime
+fn first<S: Source>(from: mut S) -> f32 {
+    return from.next()
+}
+
+fn main() {
+    var out: [f32; 4] = [0.0; 4]
+    var ramp: Box<dyn Source> = Box(Ramp { at: 0.0 })
+    var quiet: Box<dyn Source> = Box(Silence {})
+    fill(mut out, mut ramp)
+    fill(mut out, mut quiet)
+    println("{out} {ramp.value.name()} {quiet.value.name()}")    // out: [0.5, 1.0, 1.5, 2.0] ramp at 2.0 silence
+    var r = Ramp { at: 1.0 }
+    println("{first(mut r)}")    // out: 1.5
+}

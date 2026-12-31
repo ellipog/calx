@@ -1,0 +1,93 @@
+// Every decoded field must match parse, including a blank line with no fields.
+import std.csv.{Visitor, parse, visit}
+import std.probe.{Counts}
+
+struct Rows {
+    row: List<String> = []
+    rows: List<List<String>> = []
+    lines: List<usize> = []
+}
+
+impl Visitor for Rows {
+    fn field(mut self, column: usize, value: String) {
+        assert(column == self.row.len())
+        self.row.push(value.copy())
+    }
+
+    fn end_row(mut self, width: usize, line: usize) {
+        assert(width == self.row.len())
+        self.rows.push(self.row.copy())
+        self.row.clear()
+        self.lines.push(line)
+    }
+}
+
+fn check(text: String, delimiter: rune) {
+    var got = Rows {}
+    visit(text, mut got, delimiter)
+    assert(got.rows == parse(text, delimiter), text)
+    assert(got.row.is_empty())
+    var line: usize = 1
+    for i in 0usize..text.len() {
+        let c = text.byte_at(i)
+        if c == b'\r' or (c == b'\n' and (i == 0 or text.byte_at(i - 1) != b'\r')) {
+            line += 1
+        }
+    }
+    if not text.is_empty() {
+        assert(got.lines[got.lines.len() - 1] == line, text)
+    }
+}
+
+fn cases(text: mut String, left: usize) {
+    check(text, ',')
+    check(text, ';')
+    if left == 0 { return }
+    let n = text.len()
+    for c in ['x', ',', ';', '"', '\r', '\n'] {
+        text.push(c)
+        cases(mut text, left - 1)
+        text.truncate(n)
+    }
+}
+
+struct Size {
+    fields: usize = 0
+    bytes: usize = 0
+    rows: usize = 0
+}
+
+impl Visitor for Size {
+    fn field(mut self, column: usize, value: String) {
+        self.fields += 1
+        self.bytes += value.len()
+    }
+
+    fn end_row(mut self, width: usize, line: usize) {
+        self.rows += 1
+    }
+}
+
+fn main() {
+    var s = String()
+    cases(mut s, 5)
+    check("\u{e9};\"a\r\nb\"\u{1f600};\"\"\"\";\"\"x;\r\n\"y\"\"\"tail\"\"\n\"unfinished\r", ';')
+    check("a\t\"b\tc\"\t\"quote\"\"and\nline\"\n,\"\n", '\t')
+    check("x\u{0}\"a\u{0}b\"\n\n", '\u{0}')
+    check("\"odd\"x\",text,\r\na,\r,,\n\"\"\"\"\"", ',')
+    var rows = Rows {}
+    visit("\r\n\"a\nb\",\"\"\"c\"\r,ok\nlast", mut rows)
+    assert(rows.lines == [2usize, 4, 5, 5])
+
+    let wide = "0123456789abcdef".repeat(8)
+    let text = "{wide},\"{wide}\r\n{wide}\",,\r\n".repeat(100)
+    check(text, ',')
+    var sizes = Size {}
+    let before = unsafe { Counts.now() }
+    visit(text, mut sizes)
+    let did = unsafe { Counts.now() }.since(before)
+    assert(sizes.fields == 400 and sizes.rows == 100 and sizes.bytes == 38600)
+    assert(did.allocations == 0)
+    check("\"{wide}\"\"{wide}\"\"\"extra,\"\n{wide}\"".repeat(6), ',')
+    println("ok")    // out: ok
+}

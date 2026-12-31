@@ -1,0 +1,34 @@
+// 05-ENC-VPL. Each check needs the Intel runtime and fails without a matching Intel GPU.
+module tests.vpl
+
+import media.encoder.{Format}
+import trial
+import trial.{gpu, settings}
+import winmedia.encoding.{Maker}
+
+const VENDOR: u32 = 0x8086
+
+@test
+fn nv12_decodes_to_what_was_drawn() {
+    trial.encodes(Maker.Vpl, gpu(VENDOR)!, settings(Format.Nv12))
+}
+
+@test
+fn a_full_one_pushes_back() {
+    trial.pushes_back(Maker.Vpl, gpu(VENDOR)!)
+}
+
+@test
+fn it_starts_again_at_a_keyframe() {
+    trial.starts_again(Maker.Vpl, gpu(VENDOR)!)
+}
+
+@test
+fn it_goes_on_after_a_flush() {
+    trial.goes_on_after_a_flush(Maker.Vpl, gpu(VENDOR)!)
+}
+
+@test
+fn it_gives_everything_back() {
+    trial.gives_all_back(Maker.Vpl, VENDOR)
+}

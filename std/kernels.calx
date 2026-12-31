@@ -141,15 +141,12 @@ pub fn sum_f32(xs: List<f32>, from: usize = 0, n: usize? = none) -> f32 {
     var total: f32 = 0.0
     unsafe {
         let p = xs.as_ptr().add(from)
-        var i: usize = 0
-        while i < whole {
-            lanes = lanes + f32x8.load(p.add(i))
-            i += 8
+        for block in 0..count / 8 {
+            lanes = lanes + f32x8.load(p.add(block * 8))
         }
         total = lanes.reduce_add()
-        while i < count {
+        for i in whole..count {
             total += p.read_at(i)
-            i += 1
         }
     }
     return total

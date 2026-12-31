@@ -1,0 +1,6 @@
+import std.lz4.{decompress_frame_into}
+
+fn main() {
+    var out: List<u8> = []
+    _ = decompress_frame_into([0, 1, 2], 3, 2, 10, mut out)!    // panic: the range 3..2 is out of bounds for 3 bytes
+}

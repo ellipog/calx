@@ -2,6 +2,7 @@
 #pragma once
 
 #include <cstddef>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -72,6 +73,70 @@ struct CFile {
 // The C files for a checked program, one per module that has functions, the main module last.
 std::vector<CFile> emit_c(const Program& program, const Sources& sources, const Names& names, const EmitOptions& options,
                           IncrementalEmit* incr = nullptr);
+
+// What a function, a constant or a type uses, straight from what its C names, so nothing it calls is
+// left out: not a `drop`, nor the `cmp` of a type it sorts, nor what a table of a `dyn` holds. A type
+// comes with all of its own but its `Display`, which only what prints one uses. Each is worked out when
+// it's first asked for.
+struct Reached {
+    std::string hash;                  // of its own C, or how it's laid out, and of the names below
+    std::string c_name;                // a type's name in C, which no other type has
+    std::vector<const Item*> fns;      // it calls these, or makes values of them
+    std::vector<const Item*> consts;
+    std::vector<const Type*> types;
+    std::vector<const Type*> shown;    // the types it prints with a function of their own
+    std::vector<const Type*> compared; // the types it compares, orders or hashes with one, a table's keys among them
+};
+class Reach {
+public:
+    Reach(const Program& program, const Sources& sources, const Names& names, const EmitOptions& options);
+    ~Reach();
+    const Reached& fn(const Item* f);
+    const Reached& constant(const Item* c);
+    const Reached& type(const Type* t);
+    const Reached& shown(const Type* t);  // what printing a `t` uses
+
+    // The function at each place of the table of each type that's made a `dyn` anywhere in the program.
+    struct Table {
+        const Type* dyn;
+        std::vector<Item*> fns;
+    };
+    const std::vector<Table>& tables();
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+    std::unordered_map<const void*, std::unique_ptr<Reached>> known_;
+    std::unordered_map<const Type*, std::unique_ptr<Reached>> known_shown_;
+    std::unique_ptr<std::vector<Table>> tables_;  // null until they're asked for
+};
+
+// The C of some functions and of all they call, for contracts.cpp to read: what the emitter writes for
+// each, and for the types they use. It isn't what gets compiled, but it's written by the same code.
+struct Lowered {
+    // Where in the source a call in the C comes from: the innermost expression whose C has it, or else
+    // the local that's dropped, or the statement.
+    struct Spot {
+        const Expr* expr = nullptr;
+        const Local* local = nullptr;
+        const Stmt* stmt = nullptr;
+        const Type* copied = nullptr;  // under "(copy)": the type of what's copied whole there
+    };
+    struct Fn {
+        const Item* item = nullptr;
+        std::string text;  // its `parallel for` bodies as functions, then itself
+        std::unordered_map<std::string, std::vector<Spot>> spots;  // by the name `c_calls` has for the call
+    };
+    std::vector<Fn> fns;
+    std::vector<const Item*> c_fns;    // the C functions they call
+    std::vector<const Item*> dead;     // closures of instances that are only checked, which have no C
+    std::string glue;                  // drops, copies, tables, sorts, and the tables of `dyn`s
+    std::unordered_map<std::string, const Type*> types;  // by the part of a glue function's name
+};
+Lowered lower(const Program& program, const Sources& sources, const Names& names, const EmitOptions& options,
+              const std::vector<Item*>& roots);
+// Whether the parts a call such as `s.split(",")` gives are views of the text rather than copies.
+bool parts_are_views(const Expr* e);
 
 // CLX-334, CLX-390, CLX-620: the C header of a static library, C-ABI shared library, or plugin
 // named `name`, declaring `calx_init`, `calx_shutdown`, panic hooks, (for plugins)

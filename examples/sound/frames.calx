@@ -1,0 +1,6 @@
+/// How many of `n` samples from number `at` on come before the next multiple of `size`. Both the
+/// callback, which cuts what it's given into blocks, and the memory they end up in, which starts over
+/// at its end, are made of this.
+pub fn until_next(at: u64, n: usize, size: usize) -> usize {
+    return n.min(size - usize.wrap(at % u64(size)))
+}

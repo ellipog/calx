@@ -94,7 +94,7 @@ fn main() {
 | Method | Gives |
 | --- | --- |
 | `V.shuffle(a, b, i0, i1, ...)` | Constant-index lane shuffle across `a` (`0..N`) and `b` (`N..2*N`) |
-| `v.permute(idx)` | Runtime lane lookup on `f32x8`, `i32x8`, or `u32x8` with an `i32x8` index vector (`vpermd`/`vpermps` on AVX2) |
+| `v.permute(idx)` | Runtime lane lookup on `f32x8`, `i32x8`, or `u32x8` with an `i32x8` index vector. The low three bits of each index select the input lane (`vpermd`/`vpermps` on AVX2) |
 | `v.bitcast<U>()` | Reinterprets the vector's bits as another SIMD type `U` of the same byte size |
 | `v.to_f32x4()` | Converts `f64x4`, `i32x4`, or `u32x4` lanes to `f32x4` |
 | `v.to_f64x4()` | Converts `f32x4`, `i32x4`, or `u32x4` lanes to `f64x4` |

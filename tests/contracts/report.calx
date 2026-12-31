@@ -1,0 +1,112 @@
+// `calx effects --contracts` says of each function what it can do and through what, and keeps apart what
+// was checked, what was assumed and who said so, and what neither covers.
+// mode: once
+import std.env.{variable}
+import std.fs.{remove_dir_all, temp_dir, write_text}
+import std.process.{Command}
+
+fn main() {
+    let dir = temp_dir()!
+    write_text("{dir}/main.calx", #"
+    extern "C" {
+        @assume(realtime, reason: "C11 7.22.6: arithmetic")
+        fn abs(x: i32) -> i32
+        fn labs(x: i32) -> i32
+    }
+
+    fn keep(xs: mut List<i32>, x: i32) {
+        xs.push(x)
+    }
+
+    @realtime
+    fn turn(x: i32) -> i32 {
+        return unsafe { abs(x) }
+    }
+
+    fn other(x: i32) -> i32 {
+        return unsafe { labs(x) }
+    }
+
+    fn first(xs: mut List<i32>) {
+        keep(mut xs, 1)
+    }
+
+    fn main() {
+        var xs: List<i32> = []
+        first(mut xs)
+        _ = turn(1) + other(1)
+    }
+    "#)!
+    let exe = variable("CALX") ?? String("calx")
+    let ways: List<List<String>> = [["effects", "--contracts", "main.calx"], ["effects", "--contracts", "--json", "main.calx"]]
+    for args in ways {
+        let out = Command.new(exe.copy()).args(args).dir(dir.copy()).output()!
+        println("{out.status.success()}{out.error_text()}")
+        for line in out.text().lines() {
+            println(line)
+        }
+    }
+    // out: true
+    // out: keep
+    // out:     can allocate memory
+    // out:     can wait for a lock
+    // out:     can give memory back
+    // out:     can panic
+    // out:     can ask the system for something
+    // out:     not checked: what the system does when it's asked for something
+    // out: turn
+    // out:     only works things out
+    // out:     checked: realtime
+    // out:     assumed: `abs` is realtime: C11 7.22.6: arithmetic (main.calx:3)
+    // out:     not checked: what `abs` does, and how long it takes
+    // out: other
+    // out:     can run code that isn't known, through labs
+    // out:     not checked: what `labs` does, and how long it takes
+    // out: first
+    // out:     can allocate memory, through keep
+    // out:     can wait for a lock, through keep
+    // out:     can give memory back, through keep
+    // out:     can panic, through keep
+    // out:     can ask the system for something, through keep
+    // out:     not checked: what the system does when it's asked for something
+    // out: main
+    // out:     can run code that isn't known, through other > labs
+    // out:     can allocate memory, through first > keep
+    // out:     can wait for a lock
+    // out:     can give memory back
+    // out:     can panic, through first > keep
+    // out:     can ask the system for something
+    // out:     assumed: `abs` is realtime: C11 7.22.6: arithmetic (main.calx:3)
+    // out:     not checked: what the system does when it's asked for something
+    // out:     not checked: what `abs` does, and how long it takes
+    // out:     not checked: what `labs` does, and how long it takes
+    // out: true
+    // out: {"function":"keep","line":7,"known":true,"can":[{"what":"allocates","through":""},{"what":"locks","through":""},{"what":"frees","through":""},{"what":"panics","through":""},{"what":"system","through":""}],"checked":[],"assumed":[],"not_checked":["what the system does when it's asked for something"]}
+    // out: {"function":"turn","line":12,"known":true,"can":[],"checked":["realtime"],"assumed":[{"function":"abs","says":"realtime","reason":"C11 7.22.6: arithmetic","file":"main.calx","line":3}],"not_checked":["what `abs` does, and how long it takes"]}
+    // out: {"function":"other","line":16,"known":true,"can":[{"what":"unknown","through":"labs"}],"checked":[],"assumed":[],"not_checked":["what `labs` does, and how long it takes"]}
+    // out: {"function":"first","line":20,"known":true,"can":[{"what":"allocates","through":"keep"},{"what":"locks","through":"keep"},{"what":"frees","through":"keep"},{"what":"panics","through":"keep"},{"what":"system","through":"keep"}],"checked":[],"assumed":[],"not_checked":["what the system does when it's asked for something"]}
+    // out: {"function":"main","line":24,"known":true,"can":[{"what":"unknown","through":"other > labs"},{"what":"allocates","through":"first > keep"},{"what":"locks","through":""},{"what":"frees","through":""},{"what":"panics","through":"first > keep"},{"what":"system","through":""}],"checked":[],"assumed":[{"function":"abs","says":"realtime","reason":"C11 7.22.6: arithmetic","file":"main.calx","line":3}],"not_checked":["what the system does when it's asked for something","what `abs` does, and how long it takes","what `labs` does, and how long it takes"]}
+
+    // It lists a file that breaks its own contracts, which the other commands refuse.
+    write_text("{dir}/main.calx", #"
+    @no_alloc
+    fn keep(xs: mut List<i32>) {
+        xs.push(1)
+    }
+
+    fn main() {
+        var xs: List<i32> = []
+        keep(mut xs)
+    }
+    "#)!
+    let more: List<List<String>> = [["effects", "--contracts", "main.calx"], ["effects", "main.calx"], ["check", "main.calx"]]
+    for args in more {
+        let out = Command.new(exe.copy()).args(args).dir(dir.copy()).output()!
+        let first = out.text().lines()
+        println("{args[0]}: {out.status.success()} [{if first.is_empty() { String() } else { first[0].copy() }}]")
+    }
+    // out: effects: true [keep]
+    // out: effects: true [keep  none]
+    // out: check: false []
+    remove_dir_all(dir)!
+}

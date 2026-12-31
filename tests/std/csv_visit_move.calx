@@ -1,0 +1,19 @@
+// A callback must copy the field if it needs it after returning.
+import std.csv.{Visitor, visit}
+
+struct Keep {
+    kept: List<String> = []
+}
+
+impl Visitor for Keep {
+    fn field(mut self, column: usize, value: String) {
+        self.kept.push(value)    // error: `value` is a view of the caller's value, so it can't be moved; take it as `value: own String`, or move a copy with `value.copy()`
+    }
+
+    fn end_row(mut self, width: usize, line: usize) {}
+}
+
+fn main() {
+    var bad = Keep {}
+    visit("a,b", mut bad)
+}

@@ -1,0 +1,169 @@
+/// What a store asks of a disk, so that a full, slow or failing one can be put in its place, and the
+/// real one.
+import std.env.{os}
+import std.fs
+import std.fs.{FsError, Kind}
+
+/// The few things a store does with files. Each call says what went wrong as `std.fs` does.
+pub interface Files {
+    /// What's at `path`, without following a link, or `none`.
+    fn kind(mut self, path: String) -> Kind? ! FsError
+
+    /// The names in a folder, sorted.
+    fn list(mut self, path: String) -> List<String> ! FsError
+
+    /// Makes a folder. Its parent is there.
+    fn make_dir(mut self, path: String) ! FsError
+
+    /// Makes a new file and opens it to write. `Exists` when anything is there already.
+    fn create(mut self, path: String) -> u64 ! FsError
+
+    /// Writes `bytes` from byte `at` of a file that was made with `create`. When it fails, some of them
+    /// may be there, and writing them again puts that right.
+    fn write(mut self, file: u64, at: u64, bytes: List<u8>) ! FsError
+
+    /// Returns once all that was written to the file is on the disk.
+    fn sync(mut self, file: u64) ! FsError
+
+    /// Closes it, whether or not that fails.
+    fn close(mut self, file: u64) ! FsError
+
+    fn size(mut self, path: String) -> u64 ! FsError
+
+    /// `n` bytes from byte `from`, or fewer where the file ends.
+    fn read(mut self, path: String, from: u64, n: usize) -> List<u8> ! FsError
+
+    /// Gives a finished file its name, at once and durably. `Exists` when anything has that name, which
+    /// is left as it is.
+    fn commit(mut self, from: String, to: String) ! FsError
+
+    fn remove(mut self, path: String) ! FsError
+
+    /// Marks the file at `path`, which is made if it isn't there, as this program's until it ends.
+    /// `false` when another has it.
+    fn lock(mut self, path: String) -> bool ! FsError
+}
+
+/// Whether an error says that the disk, or the user's share of it, is full.
+pub fn is_full(e: FsError) -> bool {
+    return match e {
+        Os(code) => match os() {
+            // ERROR_HANDLE_DISK_FULL, ERROR_DISK_FULL and ERROR_DISK_QUOTA_EXCEEDED.
+            "windows" => code == 39 or code == 112 or code == 1295,
+            // ENOSPC, and EDQUOT, which has a number of its own on macOS.
+            "macos" => code == 28 or code == 69,
+            _ => code == 28 or code == 122,
+        },
+        _ => false,
+    }
+}
+
+/// The error a full disk gives on this system, for a made-up one.
+pub fn full() -> FsError {
+    return FsError.Os(if os() == "windows" { 112 } else { 28 })
+}
+
+struct Opened {
+    number: u64
+    file: fs.File
+}
+
+/// The computer's own files. What it has open and locked stays so until `end`, or until the program
+/// ends.
+pub struct Disk {
+    next: u64 = 1
+    open: List<Opened> = []
+    locks: List<fs.FileLock> = []
+}
+
+impl Disk {
+    pub fn new() -> Disk {
+        return Disk {}
+    }
+
+    /// Closes every file it has open, and gives up its locks.
+    pub fn end(mut self) ! FsError {
+        var first: FsError? = none
+        while let o = self.open.pop() {
+            if let err(e) = o.file.close() {
+                first = first ?? some(e)
+            }
+        }
+        while let l = self.locks.pop() {
+            if let err(e) = l.release() {
+                first = first ?? some(e)
+            }
+        }
+        if let e = first {
+            fail e
+        }
+    }
+
+    /// The place of an open file. A number that isn't one is the program's mistake.
+    fn at(self, file: u64) -> usize {
+        for i in 0..self.open.len() {
+            if self.open[i].number == file {
+                return i
+            }
+        }
+        panic("file {file} isn't open")
+    }
+}
+
+impl Files for Disk {
+    fn kind(mut self, path: String) -> Kind? ! FsError {
+        return try fs.kind(path)
+    }
+
+    fn list(mut self, path: String) -> List<String> ! FsError {
+        return try fs.list(path)
+    }
+
+    fn make_dir(mut self, path: String) ! FsError {
+        try fs.make_dir(path)
+    }
+
+    fn create(mut self, path: String) -> u64 ! FsError {
+        let file = try fs.create_new(path, 0o600)
+        let number = self.next
+        self.next += 1
+        self.open.push(Opened { number: number, file: file })
+        return number
+    }
+
+    fn write(mut self, file: u64, at: u64, bytes: List<u8>) ! FsError {
+        try self.open[self.at(file)].file.write_parts([(at, bytes.copy())], false)
+    }
+
+    fn sync(mut self, file: u64) ! FsError {
+        try self.open[self.at(file)].file.sync()
+    }
+
+    fn close(mut self, file: u64) ! FsError {
+        let i = self.at(file)
+        let o = self.open.remove(i)
+        try o.file.close()
+    }
+
+    fn size(mut self, path: String) -> u64 ! FsError {
+        return (try fs.metadata(path)).size
+    }
+
+    fn read(mut self, path: String, from: u64, n: usize) -> List<u8> ! FsError {
+        return try fs.read_part(path, from, n)
+    }
+
+    fn commit(mut self, from: String, to: String) ! FsError {
+        try fs.rename_new(from, to)
+    }
+
+    fn remove(mut self, path: String) ! FsError {
+        try fs.remove_file(path)
+    }
+
+    fn lock(mut self, path: String) -> bool ! FsError {
+        let got = (try fs.try_lock(path, [])) else return false
+        self.locks.push(got)
+        return true
+    }
+}

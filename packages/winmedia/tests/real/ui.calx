@@ -1,0 +1,33 @@
+// The real icon, a notice and a hotkey, which no test runs: it shows an icon beside the clock and a
+// notice, takes Ctrl+Alt+Shift+F9 from every program for ten seconds, and puts it all back. It does
+// that only when it's asked by name:
+//
+//     calx run packages/winmedia/tests/real/ui.calx -- --show-it
+//
+// It ends with 0 if the system did all of it, with 1 if something failed, and with 3 if there's no
+// taskbar or another program has the hotkey, which shows neither. Whether the icon and the notice can
+// be seen is for whoever sits there.
+module tests.real.ui
+
+import std.env.{args}
+import std.process.{exit}
+import tests.real.showing.{shows}
+import ui.{Desktop}
+import winmedia.{open_now, WinError}
+
+fn shows_for_real() -> u8 ! WinError {
+    let d = try Desktop.new("winmedia: a look at the desktop")
+    let other = try Desktop.new("winmedia: another one")
+    return shows(d, other, 100)
+}
+
+fn main() {
+    if args() != ["--show-it"] {
+        println("left alone")
+        return
+    }
+    let status = shows_for_real()!
+    let open = unsafe { open_now() }
+    println("{open}")
+    exit(if status == 0 and open.handles > 0 { 1 } else { status })
+}

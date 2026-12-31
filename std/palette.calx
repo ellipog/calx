@@ -967,6 +967,10 @@ impl PalettedContainer {
                 values[i] = id
             }
             let stored = self.strategy.config(ceil_log2(palette.entries.len())).stored
+            // global storage can become uniform after edits, so the disk palette needs no indices
+            if stored == 0 {
+                return Packed { palette: palette.entries, data: none }
+            }
             return Packed { palette: palette.entries, data: some(packed_longs(stored, values)) }
         }
         // Each index of the palette is looked up once, the first time it comes, which gives the

@@ -1,13 +1,16 @@
 #include "manage.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <string>
+#include <utility>
 #include <vector>
 
+#include "analyze.h"
 #include "target.h"
 #include "term.h"
 #include "toolchain.h"
@@ -279,6 +282,7 @@ int run_clean(const std::vector<std::string>& args) {
         std::uintmax_t budget = static_cast<std::uintmax_t>(megabytes) << 20;
         Trimmed objects = trim_cache((dir / "obj").string(), static_cast<std::size_t>(-1), budget);
         Trimmed programs = trim_cache((dir / "bin").string(), static_cast<std::size_t>(-1), budget);
+        trim_analyses(dir.string());
         std::printf("Removed %s of builds from %s. %s of compiled files and %s of programs are left.\n",
                     human(objects.freed + programs.freed).c_str(), dir.string().c_str(), human(objects.left).c_str(),
                     human(programs.left).c_str());
@@ -381,6 +385,8 @@ const Command kCommands[] = {
     {"eval", "run code given as one argument"},
     {"emit-c", "print the C a program compiles to"},
     {"expand", "print the code attributes generate"},
+    {"effects", "say what each function depends on"},
+    {"analyze", "list allocations, copies and loops without vectors"},
     {"fmt", "format files in the one Calx format"},
     {"lsp", "tell an editor about a file as it is written"},
     {"serve", "serve a folder over HTTP"},
@@ -393,12 +399,130 @@ const Command kCommands[] = {
     {"help", "list the commands"},
 };
 
-const char* const kBuildOptions = "--release --cpu --target --jobs --lib --staticlib --cdylib --plugin --safe-only --sealed --trust-package --allow-unsafe --allow-unsafe-module --xcframework -o -l -L --timings --verbose --no-line --json --stdin";
-const char* const kTestOptions = "--seed --inputs --replay --save --workers";
-const char* const kUpdateOptions = "--check --nightly --stable --to --rollback --force";
-const char* const kServeOptions = "--port --bind";
-const char* const kReplayOptions = "--release --json";
 const char* const kShells = "bash zsh fish powershell";
+
+// An option, with the commands that take it, what it does there and what comes after it, if anything
+// does, which is the same for each command. Every shell's completions are made from this, so they offer
+// the same options. tests/basics/completions.calx fails when a command refuses what's said here, or the
+// help has more. It doesn't try those of `update` and `uninstall`.
+struct Option {
+    const char* name;
+    std::string commands;
+    const char* about;
+    const char* value = "";
+};
+
+const std::vector<Option>& options() {
+    const std::string libraries = "check build emit-c effects", programs = "check build emit-c run test expand effects";
+    static const std::vector<Option> all = {
+        {"--release", programs + " eval replay", "optimize"},
+        {"--cpu", programs + " eval analyze", "the processor a release build counts on", "level"},
+        {"--jobs", programs + " eval analyze", "how many processors to use at most", "number"},
+        {"--target", libraries + " run", "the system to build for", "target"},
+        {"--lib", libraries + " expand", "build a library"},
+        {"--staticlib", libraries, "build a static library"},
+        {"--cdylib", libraries, "build a C-ABI shared library"},
+        {"--plugin", libraries, "build a standalone C-ABI plugin"},
+        {"--xcframework", "check build", "build an XCFramework for iOS"},
+        {"--safe-only", programs + " eval", "forbid unsafe and extern"},
+        {"--sealed", libraries + " expand analyze", "build source nobody trusts"},
+        {"--trust-package", libraries + " expand analyze", "with --sealed, trust the package in a folder", "folder"},
+        {"--allow-unsafe", libraries, "permit unsafe in a plugin build"},
+        {"--allow-unsafe-module", programs + " eval", "bless an SDK ABI glue module", "module"},
+        {"--fuel", programs + " eval", "count ticks, for the budgets of std.plugin"},
+        {"--plugin-interrupt", libraries, "poll the interrupt flag of the host of a plugin"},
+        {"--plugin-stack", programs + " eval", "check the stack at function entry"},
+        {"-o", "build emit-c", "where to write", "file"},
+        {"-l", programs, "a C library to link", "library"},
+        {"-L", programs, "a folder of C libraries", "folder"},
+        {"--timings", programs + " eval", "print how long each step took"},
+        {"--verbose", programs + " eval", "print the clang commands"},
+        {"--no-line", programs + " eval", "leave #line directives out"},
+        {"--json", programs + " eval", "print errors as JSON"},
+        {"--stdin", programs, "read the text from standard input"},
+        {"--seed", "test", "make the inputs from another seed", "seed"},
+        {"--inputs", "test", "how many inputs each property is tried with", "inputs"},
+        {"--replay", "test", "run one test with an input a failure printed", "input"},
+        {"--save", "test", "keep the inputs that fail"},
+        {"--affected", "test", "run only what a change can matter to"},
+        {"--all", "test", "run every test, and check what --affected leaves out"},
+        {"--explain", "test", "say why each test runs or does not"},
+        {"--no-cache", "test", "use nothing earlier runs found"},
+        {"--workers", "test", "how many workers a parallel for has", "workers"},
+        {"--compare", "test", "run in debug and release, on one worker and on many"},
+        {"--timeout", "test", "end a test after so many seconds", "seconds"},
+        {"--contracts", "effects", "say whether each function allocates, waits, copies or panics"},
+        {"--runtime", "effects", "say what each function of the runtime can do"},
+        {"--all", "analyze", "the standard library too"},
+        {"--json", "analyze replay", "print JSON, for tools"},
+        {"--check", "fmt", "change nothing, and say what would"},
+        {"--stdin", "fmt", "format standard input to standard output"},
+        {"--port", "serve", "the port to listen on", "port"},
+        {"--bind", "serve", "the address to listen on", "address"},
+        {"--check", "update", "only say whether there is a newer one"},
+        {"--nightly", "update", "follow the nightly releases"},
+        {"--stable", "update", "follow the stable releases"},
+        {"--to", "update", "install this version", "version"},
+        {"--rollback", "update", "put back what the last update replaced"},
+        {"--force", "update", "install it again"},
+        {"--toolchain", "update", "install the toolchain it builds with"},
+        {"--keep-mb", "clean", "how many megabytes of each to keep", "megabytes"},
+        {"--yes", "uninstall", "do not ask"},
+    };
+    return all;
+}
+
+bool has_word(const std::string& words, std::string_view word) {
+    return (" " + words + " ").find(" " + std::string(word) + " ") != std::string::npos;
+}
+
+// Stands for no command, as in `calx --release file.calx`. `direct_run` in main.cpp reads those options.
+const char* const kBeforeFile = "";
+
+bool takes(const Option& o, std::string_view command) {
+    if (command == kBeforeFile) {
+        return has_word(o.commands, "run") && has_word("--release --cpu --jobs -l -L --fuel --plugin-stack --timings --verbose", o.name);
+    }
+    return has_word(o.commands, command);
+}
+
+// The names of a command's options, with spaces between.
+std::string option_names(std::string_view command) {
+    std::string out;
+    for (const Option& o : options()) {
+        if (takes(o, command)) out += std::string(out.empty() ? "" : " ") + o.name;
+    }
+    return out;
+}
+
+// The options that something comes after, by what that is.
+std::vector<std::pair<std::string, std::vector<std::string>>> value_options() {
+    std::vector<std::pair<std::string, std::vector<std::string>>> out;
+    for (const Option& o : options()) {
+        std::string value = o.value;
+        if (value.empty()) continue;
+        if (value != "target" && value != "level" && value != "file" && value != "folder") value = "text";
+        auto it = std::find_if(out.begin(), out.end(), [&](const auto& v) { return v.first == value; });
+        if (it == out.end()) it = out.insert(out.end(), {value, {}});
+        if (std::find(it->second.begin(), it->second.end(), o.name) == it->second.end()) it->second.push_back(o.name);
+    }
+    return out;
+}
+
+std::string joined(const std::vector<std::string>& words, const char* between) {
+    std::string out;
+    for (const std::string& w : words) out += (out.empty() ? "" : between) + w;
+    return out;
+}
+
+// What a command takes beside its options.
+enum class Files { none, calx, any, folder };
+Files files_of(std::string_view command) {
+    for (std::string_view c : {"check", "build", "run", "test", "emit-c", "expand", "effects", "analyze", "fmt"}) {
+        if (c == command) return Files::calx;
+    }
+    return command == "replay" ? Files::any : command == "serve" || command == "new" ? Files::folder : Files::none;
+}
 
 std::string command_names() {
     std::string out;
@@ -416,45 +540,52 @@ std::string targets() {
     return out;
 }
 
+std::string cpu_names() {
+    std::string out;
+    for (const char* const* l = cpu_levels(kHost); *l; l++) out += std::string(out.empty() ? "" : " ") + *l;
+    return out;
+}
+
 std::string bash() {
+    std::string cases, values;
+    for (const auto& [value, names] : value_options()) {
+        std::string offer = value == "target"   ? "-W \"" + targets() + "\""
+                            : value == "level"  ? "-W \"" + cpu_names() + "\""
+                            : value == "file"   ? "-f"
+                            : value == "folder" ? "-d"
+                                                : "";
+        values += "        " + joined(names, "|") + ") COMPREPLY=(" + (offer.empty() ? "" : "$(compgen " + offer + " -- \"$cur\")") + "); return ;;\n";
+    }
+    for (const Command& c : kCommands) {
+        Files files = files_of(c.name);
+        std::string words = std::string_view(c.name) == "completions" ? kShells : option_names(c.name);
+        const char* kind = files == Files::calx ? "calx" : files == Files::any ? "any" : files == Files::folder ? "folder" : "none";
+        cases += std::string("        ") + c.name + ") files=" + kind + " words=\"" + words + "\" ;;\n";
+    }
     return "# calx completions for bash: add `eval \"$(calx completions bash)\"` to ~/.bashrc\n"
            "_calx() {\n"
-           "    local cur=\"${COMP_WORDS[COMP_CWORD]}\"\n"
-           "    if [ \"$COMP_CWORD\" -eq 1 ]; then\n"
+           "    local cur=\"${COMP_WORDS[COMP_CWORD]}\" before=\"${COMP_WORDS[COMP_CWORD-1]}\" files words\n"
+           "    if [[ $COMP_CWORD -eq 1 && \"$cur\" != -* ]]; then\n"
            "        COMPREPLY=($(compgen -W \"" + command_names() + "\" -- \"$cur\") $(compgen -f -X '!*.calx' -- \"$cur\") $(compgen -d -- \"$cur\"))\n"
            "        return\n"
            "    fi\n"
-           "    case \"${COMP_WORDS[1]}\" in\n"
-           "        update) COMPREPLY=($(compgen -W \"" + std::string(kUpdateOptions) + "\" -- \"$cur\")) ;;\n"
-           "        completions) COMPREPLY=($(compgen -W \"" + std::string(kShells) + "\" -- \"$cur\")) ;;\n"
-           "        uninstall) COMPREPLY=($(compgen -W \"--yes\" -- \"$cur\")) ;;\n"
-           "        clean) COMPREPLY=($(compgen -W \"--keep-mb\" -- \"$cur\")) ;;\n"
-           "        serve)\n"
-           "            if [[ \"$cur\" == -* ]]; then\n"
-           "                COMPREPLY=($(compgen -W \"" + std::string(kServeOptions) + "\" -- \"$cur\"))\n"
-           "            else\n"
-           "                COMPREPLY=($(compgen -d -- \"$cur\"))\n"
-           "            fi ;;\n"
-           "        replay)\n"
-           "            if [[ \"$cur\" == -* ]]; then\n"
-           "                COMPREPLY=($(compgen -W \"" + std::string(kReplayOptions) + "\" -- \"$cur\"))\n"
-           "            else\n"
-           "                COMPREPLY=($(compgen -f -- \"$cur\"))\n"
-           "            fi ;;\n"
-           "        doctor|version|help) COMPREPLY=() ;;\n"
-           "        test)\n"
-           "            if [[ \"$cur\" == -* ]]; then\n"
-           "                COMPREPLY=($(compgen -W \"" + std::string(kBuildOptions) + " " + kTestOptions + "\" -- \"$cur\"))\n"
-           "            else\n"
-           "                COMPREPLY=($(compgen -f -X '!*.calx' -- \"$cur\") $(compgen -d -- \"$cur\"))\n"
-           "            fi ;;\n"
-           "        *)\n"
-           "            if [[ \"$cur\" == -* ]]; then\n"
-           "                COMPREPLY=($(compgen -W \"" + std::string(kBuildOptions) + "\" -- \"$cur\"))\n"
-           "            else\n"
-           "                COMPREPLY=($(compgen -f -X '!*.calx' -- \"$cur\") $(compgen -d -- \"$cur\"))\n"
-           "            fi ;;\n"
+           "    case \"${COMP_WORDS[1]}\" in\n" + cases +
+           "        -*) files=calx words=\"" + option_names(kBeforeFile) + "\" ;;\n"
+           "        *) files=any words=\"\" ;;\n"
            "    esac\n"
+           "    if [[ \" $words \" == *\" $before \"* ]]; then\n"
+           "        case \"$before\" in\n" + values +
+           "        esac\n"
+           "    fi\n"
+           "    if [[ \"$cur\" == -* || $files == none ]]; then\n"
+           "        COMPREPLY=($(compgen -W \"$words\" -- \"$cur\"))\n"
+           "    elif [ $files = folder ]; then\n"
+           "        COMPREPLY=($(compgen -d -- \"$cur\"))\n"
+           "    elif [ $files = any ]; then\n"
+           "        COMPREPLY=($(compgen -f -- \"$cur\"))\n"
+           "    else\n"
+           "        COMPREPLY=($(compgen -f -X '!*.calx' -- \"$cur\") $(compgen -d -- \"$cur\"))\n"
+           "    fi\n"
            "}\n"
            "complete -o filenames -F _calx calx\n";
 }
@@ -462,119 +593,155 @@ std::string bash() {
 std::string zsh() {
     std::string commands;
     for (const Command& c : kCommands) commands += std::string("        '") + c.name + ":" + c.about + "'\n";
-    std::string options;
-    for (const std::string& o : std::vector<std::string>{"--release[optimize]", "--cpu[the processor a release build counts on]:level:", "--target[the system to build for]:target:(" + targets() + ")", "--jobs[how many processors to use at most]:number:", "--lib[build a library]", "--staticlib[build a static library]", "--cdylib[build a C-ABI shared library]", "--plugin[build a standalone C-ABI plugin]", "--safe-only[forbid unsafe and extern]", "--sealed[build source nobody trusts]", "--trust-package[with --sealed, trust the package in a folder]:folder:_files -/", "--allow-unsafe[permit unsafe in a plugin build]", "--allow-unsafe-module[bless an SDK ABI glue module]:module:", "--xcframework[build an XCFramework for iOS]", "-o[where to write]:file:_files", "-l[a C library to link]:library:", "-L[a folder of C libraries]:folder:_files -/", "--timings[print how long each step took]",
-                          "--verbose[print the clang commands]", "--no-line[leave #line directives out]", "--json[print errors as JSON]",
-                          "--stdin[read the text from standard input]"}) {
-        options += " '" + o + "'";
-    }
-    std::string tests;
-    for (const char* o : {"--seed[make inputs from another seed]:seed or random:", "--inputs[try each property with this many]:inputs:",
-                          "--replay[run one test with an input a failure printed]:input:", "--save[keep the inputs that fail]",
-                          "--workers[how many workers parallel for has]:workers:"}) {
-        tests += std::string(" '") + o + "'";
+    auto arguments = [](std::string_view command) {
+        std::string out;
+        for (const Option& o : options()) {
+            if (!takes(o, command)) continue;
+            std::string value = o.value;
+            out += std::string(" '") + o.name + "[" + o.about + "]";
+            if (!value.empty()) out += ":" + value + ":";
+            if (value == "target") out += "(" + targets() + ")";
+            if (value == "level") out += "(" + cpu_names() + ")";
+            if (value == "file") out += "_files";
+            if (value == "folder") out += "_files -/";
+            out += "'";
+        }
+        // The command itself counts as an argument, and _arguments offers no option after one it
+        // doesn't expect.
+        Files files = command == kBeforeFile ? Files::calx : files_of(command);
+        if (files == Files::none && !out.empty()) out += " '*:argument:'";
+        if (files == Files::calx) out += " '*:file:_files -g \"*.calx\"'";
+        if (files == Files::any) out += " '*:file:_files'";
+        if (files == Files::folder) out += " '*:folder:_files -/'";
+        return out;
+    };
+    std::string cases;
+    for (const Command& c : kCommands) {
+        std::string takes = arguments(c.name);
+        if (std::string_view(c.name) == "completions") cases += std::string("        completions) _values 'shell' ") + kShells + " ;;\n";
+        else cases += std::string("        ") + c.name + ")" + (takes.empty() ? "" : " _arguments" + takes) + " ;;\n";
     }
     return "#compdef calx\n"
            "# calx completions for zsh: add `eval \"$(calx completions zsh)\"` to ~/.zshrc, after compinit\n"
            "_calx() {\n"
            "    local -a commands\n"
            "    commands=(\n" + commands + "    )\n"
-           "    if (( CURRENT == 2 )); then\n"
+           "    if (( CURRENT == 2 )) && [[ $words[2] != -* ]]; then\n"
            "        _describe 'command' commands\n"
            "        _files -g '*.calx'\n"
            "        return\n"
            "    fi\n"
-           "    case $words[2] in\n"
-           "        update) _values 'option' " + std::string(kUpdateOptions) + " ;;\n"
-           "        completions) _values 'shell' " + std::string(kShells) + " ;;\n"
-           "        uninstall) _values 'option' --yes ;;\n"
-           "        clean) _arguments '--keep-mb[how many megabytes of each to keep]:megabytes:' ;;\n"
-           "        serve) _arguments '--port[the port]:port:' '--bind[the address to listen on]:address:' '*:folder:_files -/' ;;\n"
-           "        replay) _arguments '--release[build the program optimized]' '--json[print JSON, for tools]' '*:file:_files' ;;\n"
-           "        doctor|version|help) ;;\n"
-           "        test) _arguments" + options + tests + " '*:file:_files -g \"*.calx\"' ;;\n"
-           "        *) _arguments" + options + " '*:file:_files -g \"*.calx\"' ;;\n"
+           "    case $words[2] in\n" + cases +
+           "        -*) _arguments" + arguments(kBeforeFile) + " ;;\n"
+           "        *) _files ;;\n"
            "    esac\n"
            "}\n"
            "compdef _calx calx\n";
 }
 
 std::string fish() {
+    std::string values;
+    for (const Option& o : options()) {
+        if (takes(o, kBeforeFile) && *o.value) values += std::string(" ") + o.name;
+    }
     std::string out = "# calx completions for fish: `calx completions fish > ~/.config/fish/completions/calx.fish`\n"
+                      "function __calx_first\n"
+                      "    test (count (commandline -opc)) -eq 1\n"
+                      "end\n"
+                      "# Only options so far, and what comes after them.\n"
+                      "function __calx_before_file\n"
+                      "    set -l words (commandline -opc)\n"
+                      "    set -e words[1]\n"
+                      "    set -l value 0\n"
+                      "    for word in $words\n"
+                      "        if test $value = 1\n"
+                      "            set value 0\n"
+                      "            continue\n"
+                      "        end\n"
+                      "        switch $word\n"
+                      "            case" + values + "\n"
+                      "                set value 1\n"
+                      "            case '-*'\n"
+                      "            case '*'\n"
+                      "                return 1\n"
+                      "        end\n"
+                      "    end\n"
+                      "    return 0\n"
+                      "end\n"
                       "complete -c calx -f\n";
     for (const Command& c : kCommands) {
-        out += std::string("complete -c calx -n __fish_use_subcommand -a ") + c.name + " -d '" + c.about + "'\n";
+        out += std::string("complete -c calx -n __calx_first -a ") + c.name + " -d '" + c.about + "'\n";
     }
-    const char* builds = "check build run test emit-c expand";
-    out += std::string("complete -c calx -n '__fish_use_subcommand' -a '(__fish_complete_suffix .calx)'\n");
-    out += std::string("complete -c calx -n '__fish_seen_subcommand_from ") + builds + "' -a '(__fish_complete_suffix .calx)'\n";
-    for (const char* o : {"release", "lib", "staticlib", "cdylib", "plugin", "safe-only", "sealed", "allow-unsafe", "xcframework", "timings", "verbose", "no-line", "json", "stdin"}) {
-        out += std::string("complete -c calx -n '__fish_seen_subcommand_from ") + builds + "' -l " + o + "\n";
+    out += "complete -c calx -n '__calx_before_file' -a '(__fish_complete_suffix .calx)'\n";
+    auto after = [](const std::string& commands) { return "complete -c calx -n '__fish_seen_subcommand_from " + commands + "'"; };
+    for (const Command& c : kCommands) {
+        Files files = files_of(c.name);
+        if (files == Files::calx) out += after(c.name) + " -a '(__fish_complete_suffix .calx)'\n";
+        if (files == Files::any) out += after(c.name) + " -F\n";
+        if (files == Files::folder) out += after(c.name) + " -a '(__fish_complete_directories)'\n";
     }
-    out += std::string("complete -c calx -n '__fish_seen_subcommand_from ") + builds + "' -l allow-unsafe-module -r -d 'bless an SDK ABI glue module'\n";
-    out += std::string("complete -c calx -n '__fish_seen_subcommand_from ") + builds + "' -l trust-package -r -a '(__fish_complete_directories)' -d 'with --sealed, trust the package in a folder'\n";
-    out += std::string("complete -c calx -n '__fish_seen_subcommand_from ") + builds + "' -s o -r -F\n";
-    out += std::string("complete -c calx -n '__fish_seen_subcommand_from ") + builds + "' -s l -r -d 'a C library to link'\n";
-    out += std::string("complete -c calx -n '__fish_seen_subcommand_from ") + builds + "' -s L -r -a '(__fish_complete_directories)' -d 'a folder of C libraries'\n";
-    std::string levels;
-    for (const char* const* l = cpu_levels(kHost); *l; l++) levels += std::string(levels.empty() ? "" : " ") + *l;
-    out += std::string("complete -c calx -n '__fish_seen_subcommand_from ") + builds + "' -l cpu -r -a '" + levels + "'\n";
-    out += std::string("complete -c calx -n '__fish_seen_subcommand_from ") + builds + "' -l target -r -a '" + targets() + "'\n";
-    out += std::string("complete -c calx -n '__fish_seen_subcommand_from ") + builds + "' -l jobs -x -d 'how many processors to use at most'\n";
-    out += "complete -c calx -n '__fish_seen_subcommand_from eval' -l release\n";
-    for (const char* o : {"save"}) {
-        out += std::string("complete -c calx -n '__fish_seen_subcommand_from test' -l ") + o + "\n";
+    out += after("completions") + " -a '" + kShells + "'\n";
+    for (const Option& o : options()) {
+        std::string name = o.name, value = o.value;
+        std::string option = name[1] == '-' ? " -l " + name.substr(2) : " -s " + name.substr(1);
+        // With -x fish offers no files of its own after it.
+        if (!value.empty()) option += value == "file" ? " -r" : " -x";
+        if (value == "target") option += " -a '" + targets() + "'";
+        if (value == "level") option += " -a '" + cpu_names() + "'";
+        if (value == "file") option += " -F";
+        if (value == "folder") option += " -a '(__fish_complete_directories)'";
+        option += std::string(" -d '") + o.about + "'\n";
+        out += after(o.commands) + option;
+        if (takes(o, kBeforeFile)) out += "complete -c calx -n __calx_before_file" + option;
     }
-    for (const char* o : {"seed", "inputs", "replay", "workers"}) {
-        out += std::string("complete -c calx -n '__fish_seen_subcommand_from test' -l ") + o + " -r\n";
-    }
-    for (const char* o : {"check", "nightly", "stable", "to", "rollback", "force"}) {
-        out += std::string("complete -c calx -n '__fish_seen_subcommand_from update' -l ") + o + "\n";
-    }
-    out += "complete -c calx -n '__fish_seen_subcommand_from uninstall' -l yes\n";
-    out += "complete -c calx -n '__fish_seen_subcommand_from clean' -l keep-mb -r\n";
-    out += "complete -c calx -n '__fish_seen_subcommand_from serve' -a '(__fish_complete_directories)'\n";
-    out += "complete -c calx -n '__fish_seen_subcommand_from serve' -s p -l port -r\n";
-    out += "complete -c calx -n '__fish_seen_subcommand_from serve' -s b -l bind -r\n";
-    out += "complete -c calx -n '__fish_seen_subcommand_from replay' -F\n";
-    out += "complete -c calx -n '__fish_seen_subcommand_from replay' -l release\n";
-    out += "complete -c calx -n '__fish_seen_subcommand_from replay' -l json\n";
-    out += std::string("complete -c calx -n '__fish_seen_subcommand_from completions' -a '") + kShells + "'\n";
     return out;
 }
 
 std::string powershell() {
-    std::string commands;
-    for (const Command& c : kCommands) commands += std::string("        '") + c.name + "' = '" + c.about + "'\n";
+    std::string commands, cases, values;
+    for (const auto& [value, names] : value_options()) {
+        std::string offer = value == "target"   ? "'none', '" + targets() + "'"
+                            : value == "level"  ? "'none', '" + cpu_names() + "'"
+                            : value == "file"   ? "'any', ''"
+                            : value == "folder" ? "'folder', ''"
+                                                : "'none', ''";
+        for (const std::string& name : names) values += "            '" + name + "' { " + offer + " }\n";
+    }
+    for (const Command& c : kCommands) {
+        commands += std::string("        '") + c.name + "' = '" + c.about + "'\n";
+        std::string words = std::string_view(c.name) == "completions" ? kShells : option_names(c.name);
+        Files files = files_of(c.name);
+        const char* kind = files == Files::calx ? "calx" : files == Files::any ? "any" : files == Files::folder ? "folder" : "none";
+        cases += std::string("        '") + c.name + "' { '" + kind + "', '" + words + "' }\n";
+    }
     return "# calx completions for PowerShell: add `calx completions powershell | Out-String | Invoke-Expression` to $PROFILE\n"
            "Register-ArgumentCompleter -Native -CommandName calx -ScriptBlock {\n"
            "    param($wordToComplete, $commandAst, $cursorPosition)\n"
            "    $commands = [ordered]@{\n" + commands + "    }\n"
-           "    $words = @($commandAst.CommandElements | ForEach-Object { $_.ToString() })\n"
+           "    $words = @($commandAst.CommandElements | Where-Object { $_.Extent.StartOffset -lt $cursorPosition } | ForEach-Object { $_.ToString() })\n"
            "    $first = $words.Count -le 1 -or ($words.Count -eq 2 -and $wordToComplete -ne '')\n"
            "    $result = { param($text, $tip) [System.Management.Automation.CompletionResult]::new($text, $text, 'ParameterValue', $tip) }\n"
-           "    $files = {\n"
+           "    $files = { param($kind)\n"
            "        Get-ChildItem -Path \"$wordToComplete*\" -ErrorAction SilentlyContinue |\n"
-           "            Where-Object { $_.PSIsContainer -or $_.Extension -eq '.calx' -or $words[1] -eq 'replay' } |\n"
+           "            Where-Object { $_.PSIsContainer -or $kind -eq 'any' -or ($kind -eq 'calx' -and $_.Extension -eq '.calx') } |\n"
            "            ForEach-Object { $p = Resolve-Path -Relative $_.FullName; & $result $p $p }\n"
            "    }\n"
-           "    if ($first) {\n"
+           "    if ($first -and $wordToComplete -notlike '-*') {\n"
            "        $commands.Keys | Where-Object { $_ -like \"$wordToComplete*\" } | ForEach-Object { & $result $_ $commands[$_] }\n"
-           "        & $files\n"
+           "        & $files 'calx'\n"
            "        return\n"
            "    }\n"
-           "    $options = switch ($words[1]) {\n"
-           "        'update' { '" + std::string(kUpdateOptions) + "' }\n"
-           "        'completions' { '" + std::string(kShells) + "' }\n"
-           "        'uninstall' { '--yes' }\n"
-           "        'clean' { '--keep-mb' }\n"
-           "        'serve' { if ($wordToComplete -like '-*') { '" + std::string(kServeOptions) + "' } else { $null } }\n"
-           "        'replay' { if ($wordToComplete -like '-*') { '" + std::string(kReplayOptions) + "' } else { $null } }\n"
-           "        { $_ -in 'doctor', 'version', 'help' } { '' }\n"
-           "        'test' { if ($wordToComplete -like '-*') { '" + std::string(kBuildOptions) + " " + kTestOptions + "' } else { $null } }\n"
-           "        default { if ($wordToComplete -like '-*') { '" + std::string(kBuildOptions) + "' } else { $null } }\n"
+           "    $before = if ($wordToComplete -eq '') { $words[-1] } else { $words[-2] }\n"
+           "    $kind, $options = switch ($words[1]) {\n" + cases +
+           "        default { if ($words[1] -notlike '-*') { 'any', '' } else { 'calx', '" + option_names(kBeforeFile) + "' } }\n"
            "    }\n"
-           "    if ($null -eq $options) { & $files; return }\n"
+           "    if (($options -split ' ') -ccontains $before) {\n"
+           "        $kind, $options = switch -CaseSensitive ($before) {\n" + values +
+           "            default { $kind, $options }\n"
+           "        }\n"
+           "    }\n"
+           "    # With nothing to offer, PowerShell lists files by itself.\n"
+           "    if ($kind -ne 'none' -and $wordToComplete -notlike '-*') { & $files $kind; return }\n"
            "    $options -split ' ' | Where-Object { $_ -and $_ -like \"$wordToComplete*\" } | ForEach-Object { & $result $_ $_ }\n"
            "}\n";
 }

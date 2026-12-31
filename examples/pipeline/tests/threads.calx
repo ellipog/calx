@@ -1,0 +1,38 @@
+// The stages on real threads that get on at a different pace each time: what's saved is the plain
+// recorder's clip all the same, with the frame missing that a lost worker had.
+module tests.threads
+
+import media.time.{TICKS}
+import replay.window.{Window}
+
+import clip.{difference, Input, play, sequential}
+import rig.{config, disk, encoder, settings}
+import threads.{record, Take}
+
+fn main() {
+    var (same, replaced, threads) = (0, 0u32, 0u32)
+    for seed in 0..12u64 {
+        let leaves_at = if seed % 3 == 2 { some(100 + seed) } else { none }
+        let after = 200 + seed * 7
+        let take = Take { frames: 320, sounds: 250, after: after, length: 2 * TICKS, name: "clip", leaves_at: leaves_at, seed: seed }
+        var r = record(settings(), encoder(), Window.new(config(), 2), disk(), take)
+        let made = play(mut r.files, r.clip)!
+        var inputs = List<Input>()
+        for n in 0..320u64 {
+            if leaves_at != some(n) {
+                inputs.push(Input.Video(n))
+            }
+        }
+        for n in 0..250u64 {
+            inputs.push(Input.Sound(n))
+        }
+        match difference(made, sequential(settings(), inputs, r.videos, r.sounds, config(), 2 * TICKS)!) {
+            none => same += 1,
+            some(d) => println("{seed}: {d}"),
+        }
+        assert(r.videos == after and made.tracks == 2 and r.files.names("state").is_empty())
+        replaced += r.replaced
+        threads += r.threads
+    }
+    println("{same} the same, {replaced} workers replaced, {threads} threads joined")    // out: 12 the same, 4 workers replaced, 64 threads joined
+}

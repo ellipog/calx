@@ -56,6 +56,14 @@ fn main() {
     names.insert(1, String("one"))
     println("{name_of(names, 1)} {name_of(names, 2)}")              // out: one nobody
 
+    // A block ends the view before the map changes.
+    {
+        let first = names.find(1) else return
+        if first == "skip" { return }
+    }
+    names.insert(2, String("two"))
+    println("{names[2]}")                                          // out: two
+
     // A `Copy` value, changed through the view.
     var n = Map<i32, i32>()
     n.insert(3, 30)

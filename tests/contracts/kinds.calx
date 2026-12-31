@@ -1,0 +1,196 @@
+// Each thing a function can do has a name of its own in the report, here for a function that does it itself
+// and for one that calls it. Those that ask for a clock, give memory back or ask for what's random are told
+// apart from those that only work something out.
+// mode: once
+import std.env.{variable}
+import std.fs.{remove_dir_all, temp_dir, write_text}
+import std.process.{Command}
+
+// The report says the most telling thing first, which is the one each function is here for.
+fn show(name: String, can: List<String>) {
+    if ["allocates", "frees", "clock", "all"].any(|n| name == n) {
+        println("{name}: {can.join("; ")}")
+    } else {
+        println("{name}: {can[0]}")
+    }
+}
+
+fn main() {
+    let dir = temp_dir()!
+    write_text("{dir}/does.calx", #"
+import std.crypto.{random_bytes}
+import std.env.{variable}
+import std.fs.{exists}
+import std.memory.{Global}
+import std.net.{resolve}
+import std.process.{Command}
+import std.thread.{sleep}
+import std.time.{Timestamp}
+
+extern "C" {
+    @assume(realtime, copies, reason: "a memcpy")
+    fn dev_upload(n: i32)
+    @assume(realtime, copies_on_device, reason: "a copy command")
+    fn dev_copy(n: i32)
+    @assume(no_alloc, reads_back, reason: "it maps the buffer")
+    fn dev_read(n: i32)
+    @assume(realtime, transfers, reason: "a barrier")
+    fn dev_give(n: i32)
+    fn dev_other(n: i32)
+}
+
+pub fn works(x: i32) -> i32 {
+    return x * 3 + 1
+}
+
+pub fn allocates(xs: mut List<i32>) {
+    xs.reserve(10)
+}
+
+pub fn frees(xs: own List<i32>) -> usize {
+    return xs.len()
+}
+
+pub fn waits() {
+    unsafe { sleep(1) }
+}
+
+pub unsafe fn retries(p: *u32) {
+    loop {
+        let v = unsafe { p.atomic_load_acquire() }
+        if unsafe { p.atomic_cas_acq_rel(v, v + 1) } {
+            return
+        }
+    }
+}
+
+pub fn files() -> bool {
+    return exists("a")
+}
+
+pub fn clock() -> i64 {
+    return unsafe { Timestamp.now() }.unix_ms
+}
+
+pub fn random() -> usize {
+    return random_bytes(4).len()
+}
+
+pub fn environment() -> bool {
+    return variable("A") == none
+}
+
+pub fn network() -> bool {
+    match resolve("localhost") {
+        ok(_) => return true,
+        err(_) => return false,
+    }
+}
+
+pub fn processes() -> bool {
+    match Command.new("a").output() {
+        ok(_) => return true,
+        err(_) => return false,
+    }
+}
+
+pub fn globals() -> i32? {
+    return unsafe { Global<i32>.take() }
+}
+
+pub fn threads(to: mut Sender<i32>) {
+    to.send(1)
+}
+
+pub fn prints() {
+    println("a")
+}
+
+pub fn unknown() {
+    unsafe { dev_other(1) }
+}
+
+pub fn copies() {
+    unsafe { dev_upload(1) }
+}
+
+pub fn copies_there() {
+    unsafe { dev_copy(1) }
+}
+
+pub fn reads_back() {
+    unsafe { dev_read(1) }
+}
+
+pub fn transfers() {
+    unsafe { dev_give(1) }
+}
+
+pub fn recurses(n: i32) -> i32 {
+    return if n == 0 { 0 } else { recurses(n - 1) }
+}
+
+pub fn unbounded(n: i32) -> i32 {
+    var x = n
+    while x != 1 {
+        x = if x % 2 == 0 { x / 2 } else { x * 3 + 1 }
+    }
+    return x
+}
+
+fn all() {
+    copies()
+    copies_there()
+    reads_back()
+    transfers()
+    _ = clock()
+}
+
+fn main() {
+    all()
+}
+"#)!
+    let out = Command.new(variable("CALX") ?? String("calx")).args(["effects", "--contracts", "does.calx"]).dir(dir.copy()).output()!
+    println("{out.status.success()}{out.error_text()}")
+    var name = String()
+    var can = List<String>()
+    for line in out.text().lines() {
+        if not line.starts_with(" ") {
+            if not name.is_empty() {
+                show(name, can)
+            }
+            name = line.copy()
+            can = []
+        } else if line.starts_with("    can ") {
+            can.push(if name == "all" { line[8..].copy() } else { line[8..line.find(", through") ?? line.len()].copy() })
+        } else if line.starts_with("    only") {
+            can.push(line.trim())
+        }
+    }
+    show(name, can)
+    // out: true
+    // out: works: only works things out
+    // out: allocates: allocate memory; wait for a lock; give memory back; panic; ask the system for something
+    // out: frees: wait for a lock; give memory back; ask the system for something
+    // out: waits: use threads or queues
+    // out: retries: try again until it works, however long that takes
+    // out: files: use files
+    // out: clock: read a clock; ask the system for something
+    // out: random: use the system's random numbers
+    // out: environment: read the environment
+    // out: network: use the network
+    // out: processes: use other processes or signals
+    // out: globals: use what the whole program shares
+    // out: threads: use threads or queues
+    // out: prints: use the terminal
+    // out: unknown: run code that isn't known
+    // out: copies: copy a buffer
+    // out: copies_there: copy on a device
+    // out: reads_back: read back from a device
+    // out: transfers: hand a resource over
+    // out: recurses: call itself
+    // out: unbounded: go round a loop with no bound that shows
+    // out: all: read back from a device, through reads_back > dev_read; copy on a device, through copies_there > dev_copy; hand a resource over, through transfers > dev_give; copy a buffer, through copies > dev_upload; read a clock, through clock > std.time.Timestamp.now; ask the system for something, through clock > std.time.Timestamp.now
+    // out: main: read back from a device
+    remove_dir_all(dir)!
+}

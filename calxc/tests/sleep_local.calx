@@ -1,0 +1,8 @@
+fn step(n: i32) -> i32 {
+    return n + 7
+}
+
+fn main() {
+    let sleep = step
+    println("{sleep(0)}")    // out: 7
+}

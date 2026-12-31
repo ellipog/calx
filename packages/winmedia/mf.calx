@@ -1,0 +1,24 @@
+/// The H.264 encoder that a graphics driver gives Windows' Media Foundation: NVIDIA's, AMD's,
+/// Intel's or another's. It's the one to try after `nvenc` and `amf`, and the way to Intel's Quick Sync
+/// that needs nothing but the driver: `vpl` needs a dispatcher too, which few computers have. It hasn't
+/// been tried on Intel's.
+///
+/// - It takes NV12 only, in BT.709: draw to one with `Texture.convert`.
+/// - Only hardware encoders on the device's own GPU count. Microsoft's software one is never what
+///   runs, so a GPU without an encoder is `Unsupported`.
+/// - `Quality` is turned from 1 to 51 into the 100 to 1 that Media Foundation has.
+/// - Which settings hold is the driver's to say, and `capabilities` asks each. It has no question for
+///   the sizes, so the usual ones are tried, and what's said is the smallest and the largest it took.
+///   That takes from a third of a second to more than one, and the first `open` asks too.
+/// - It says nothing of its limits on pixels and bits a second, so `max_pixel_rate` is 0, and
+///   `max_bitrate` is H.264's own.
+/// - Closing it, which `reset`, `open` and dropping do too, waits for the frames inside to come out:
+///   50 milliseconds at the least, and up to two seconds for a driver that doesn't answer.
+/// - `version` is the graphics driver's.
+import d3d11.{Device}
+import encoding.{HardwareEncoder, Maker}
+
+/// An encoder for textures of `device`, with at most `slots` frames inside, from 2 to 32.
+pub fn encoder(device: Device, slots: u32 = 8) -> HardwareEncoder {
+    return HardwareEncoder.new(Maker.MediaFoundation, device, slots)
+}

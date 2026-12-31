@@ -1,0 +1,130 @@
+// The library and the C host of docs/guide/native-hosts.md: the page's own blocks, built and run with
+// the page's own commands in an empty folder. The host prints what the page says beside each line, and
+// compiles as C and as C++ with every warning an error. A second host asks for what else the page says
+// of the library: a status for a null pointer, a struct of the wrong size and a number that means nothing.
+// mode: once
+import std.env.{os, variable}
+import std.fs.{read_text, remove_dir_all, temp_dir, write_text}
+import std.path.{join}
+import std.process.{Command}
+
+const MORE: str = #"
+#include <stdio.h>
+#include "counter.h"
+
+int main(void) {
+    counter_config config = {sizeof(counter_config), 0, 40};
+    counter_config small = {sizeof(counter_config) - 1, 0, 40};
+    counter_config later = {sizeof(counter_config), 77, 40};
+    uint64_t a, b, c;
+    int64_t now = 0;
+    calx_init();
+    if (counter_start()) return 1;
+    printf("null: %d", counter_new(0, &a));
+    printf(" %d\n", counter_new(&config, 0));
+    printf("small: %d\n", counter_new(&small, &a));
+    printf("reserved: %d\n", counter_new(&later, &a));
+    printf("none yet: %d", counter_add(0, 1, &now));
+    printf(" %d\n", counter_free(0));
+    printf("new: %d", counter_new(&config, &a));
+    printf(" %d\n", counter_new(&config, &b));
+    printf("null: %d\n", counter_add(a, 1, 0));
+    counter_add(a, 1, &now);
+    counter_add(a, 1, &now);
+    printf("a: %d\n", (int)now);
+    counter_add(b, -1, &now);
+    printf("b: %d\n", (int)now);
+    printf("free: %d", counter_free(a));
+    printf(" %d\n", counter_free(a));
+    printf("another: %d", counter_new(&config, &c));
+    printf(" in its place: %d, its number: %d\n", (uint32_t)c == (uint32_t)a, c == a);
+    printf("the number given back: %d", counter_add(a, 1, &now));
+    printf(" %d\n", counter_free(a));
+    printf("made up: %d", counter_add(c + 7, 1, &now));
+    printf(" %d\n", counter_free(~c));
+    printf("c: %d", counter_add(c, 2, &now));
+    printf(" %d\n", (int)now);
+    return calx_shutdown();
+}
+"#
+
+// The one block of a language that's under a heading of the page.
+fn block(page: String, heading: str, language: str) -> String {
+    let (_, from) = page.split_once("\n## {heading}\n") ?? panic("the page has no `## {heading}`")
+    let section = if let (s, _) = from.split_once("\n## ") { s } else { from }
+    let parts = section.split("\n```{language}\n")
+    assert(parts.len() == 2, "`## {heading}` has {parts.len() - 1} blocks of {language}")
+    let (text, _) = parts[1].split_once("\n```")!
+    return "{text}\n"
+}
+
+// The page's two commands for this system: one builds the library, and one the host.
+fn commands(page: String) -> List<String> {
+    let system = match os() {
+        "windows" => "Windows",
+        "macos" => "macOS",
+        _ => "Linux",
+    }
+    let (_, from) = block(page, "A host in C", "sh").split_once("# {system}\n") ?? panic("the page has no commands for {system}")
+    let lines = from.lines()
+    return [lines[0].copy(), lines[1].copy()]
+}
+
+// Runs a line of the page in the folder, with the compilers of this test, and gives what it printed.
+fn run(dir: String, line: String) -> String {
+    var words = line.replace("'", "").split_whitespace().map(|w| w.copy())
+    let name = words.remove(0)
+    let exe = match name.copy() {
+        "calx" => variable("CALX") ?? String("calx"),
+        "clang" | "cc" => variable("CALX_CC") ?? String("clang"),
+        _ => join(dir.copy(), name),
+    }
+    match Command.new(exe).args(words).dir(dir.copy()).output() {
+        ok(o) => {
+            let said = "{o.text()}{o.error_text()}".trim()
+            return if o.status.success() { said } else { "`{line}` {o.status}: {said}" }
+        },
+        err(e) => return "can't run `{line}`: {e}",
+    }
+}
+
+fn main() {
+    let page = read_text("docs/guide/native-hosts.md")!!.replace("\r", "")
+    let dir = temp_dir()!
+    let host = block(page, "A host in C", "c")
+    write_text(join(dir.copy(), "counter.calx"), block(page, "The library", "calx"))!
+    write_text(join(dir.copy(), "host.c"), host.copy())!
+
+    let lines = commands(page)
+    let build = lines[1].copy()
+    let program = if os() == "windows" { "host.exe" } else { "host" }
+    print(run(dir, lines[0].copy()))
+    print(run(dir, build.copy()))
+
+    // `printf(...); /* 42 */`, and what's after a colon in it says why.
+    let said = host.lines().filter(|l| l.contains("printf(")).map(|l| l.split_once("/* ")!.1.split_once(" */")!.0.split(":")[0].copy())
+    let got = run(dir, String(program))
+    println("{said.len() > 1} {if got.lines() == said { String("as the page says") } else { "{got}, and the page says {said}" }}")    // out: true as the page says
+
+    write_text(join(dir.copy(), "more.c"), String(MORE))!
+    print(run(dir, build.replace("host", "more")))
+    println(run(dir, program.replace("host", "more")))
+    // out: null: 1 1
+    // out: small: 2
+    // out: reserved: 1
+    // out: none yet: 3 3
+    // out: new: 0 0
+    // out: null: 1
+    // out: a: 42
+    // out: b: 39
+    // out: free: 0 3
+    // out: another: 0 in its place: 1, its number: 0
+    // out: the number given back: 3 3
+    // out: made up: 3 3
+    // out: c: 0 42
+
+    for words in ["-x c -std=c11", "-x c++ -std=c++17"] {
+        print(run(dir, "clang {words} -Wall -Wextra -Werror -fsyntax-only host.c"))
+    }
+    remove_dir_all(dir)!
+}

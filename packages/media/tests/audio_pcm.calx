@@ -1,0 +1,196 @@
+// Samples in media.audio: every 16 and 24-bit one is the float it should be and comes back the same,
+// and everything that has to be rounded or cut off is held against the same worked out in whole
+// numbers from the float's bits.
+module tests.audio_pcm
+
+import audio.{pack, SampleFormat, unpack}
+import std.bigint.{BigInt}
+import std.random.{Random}
+
+// `x * 2^bits` rounded to the nearest integer, halves to the even one, and kept within what
+// `bits + 1` bits hold, from the float's own bits and with no float in it.
+fn slow_steps(x: f32, bits: i32) -> i64 {
+    if x.is_nan() {
+        return 0
+    }
+    let most = (1i64 << bits) - 1
+    let raw = x.to_bits()
+    let below = raw >> 31 == 1
+    let exponent = i32.wrap((raw >> 23) & 255)
+    let fraction = i64(raw & 0x7fffff)
+    if exponent == 255 {
+        return if below { -most - 1 } else { most }
+    }
+    let m = if exponent == 0 { fraction } else { fraction + 0x800000 }
+    // The value is `m * 2^up`.
+    let up = exponent.max(1) - 150 + bits
+    var n = BigInt.from(m)
+    if up >= 0 {
+        n = n.shl(u64.wrap(up))
+    } else {
+        let by = BigInt.from(1i64).shl(u64.wrap(-up))
+        let (whole, rest) = n.div_rem(by)
+        let twice = rest.shl(1)
+        n = if twice > by or (twice == by and not whole.is_even()) { whole + 1 } else { whole }
+    }
+    if below {
+        n = -n
+    }
+    let low = BigInt.from(-most - 1)
+    let high = BigInt.from(most)
+    return (if n < low { low } else if n > high { high } else { n }).to_i64()!
+}
+
+fn as_int(b: List<u8>, at: usize, size: usize) -> i64 {
+    var v: i64 = 0
+    for i in 0usize..size {
+        v |= i64(b[at + i]) << (8 * i)
+    }
+    let unused = 64 - 8 * i32.wrap(u64(size))
+    return (v << unused) >> unused
+}
+
+// How far `x` is from `v` at full scale 2^31.
+fn off(x: f32, v: i32) -> f64 {
+    return (f64(x) * 2147483648.0 - f64(v)).abs()
+}
+
+fn main() {
+    // 08-SIMD-PCM: every 16-bit sample, there and back.
+    var bytes: List<u8> = []
+    for v in -32768i32..=32767 {
+        bytes.push(u8.wrap(v))
+        bytes.push(u8.wrap(v >> 8))
+    }
+    var floats: List<f32> = [0.0; 65536]
+    unpack(mut floats, bytes, SampleFormat.I16, 65536)
+    var wrong = 0
+    for i in 0usize..65536 {
+        if f64(floats[i]) * 32768.0 != f64.nearest(i64.wrap(u64(i)) - 32768) {
+            wrong += 1
+        }
+    }
+    var back: List<u8> = [0; 65536 * 2]
+    pack(mut back, floats, SampleFormat.I16, 65536)
+    println("{wrong} {back == bytes} {floats[0]} {floats[32768]} {floats[65535]}")    // out: 0 true -1.0 0.0 0.9999695
+
+    // Every 24-bit one, in stretches.
+    var changed = 0
+    wrong = 0
+    bytes = [0; 65536 * 3]
+    back = [0; 65536 * 3]
+    for high in 0u32..256 {
+        for low in 0u32..65536 {
+            let at = usize(low) * 3
+            bytes[at] = u8.wrap(low)
+            bytes[at + 1] = u8.wrap(low >> 8)
+            bytes[at + 2] = u8.wrap(high)
+        }
+        unpack(mut floats, bytes, SampleFormat.I24, 65536)
+        for i in 0usize..65536 {
+            let n = (i64(high) << 16) + i64.wrap(u64(i))
+            let v = if n >= 8388608 { n - 16777216 } else { n }
+            if f64(floats[i]) * 8388608.0 != f64.nearest(v) {
+                wrong += 1
+            }
+        }
+        pack(mut back, floats, SampleFormat.I24, 65536)
+        if back != bytes {
+            changed += 1
+        }
+    }
+    println("{wrong} {changed}")    // out: 0 0
+
+    // Floats that have to be rounded, or are too loud, or aren't numbers: halves, the last ones that
+    // fit, both sides of every step, and any bits at all.
+    var random = Random.new(15)
+    var odd: List<f32> = [
+        0.0, -0.0, 1.0, -1.0, 1.5, -1.5, 1.0e30, -1.0e30, f32.INFINITY, f32.NEG_INFINITY, f32.NAN, f32.MIN_POSITIVE,
+        f32.from_bits(1), 0.99999994, -0.99999994, 0.999985, 0.9999695, 0.99998474,
+    ]
+    for full in [32768.0f32, 8388608.0, 2147483648.0] {
+        for i in 0..400 {
+            let k = f32.nearest(i - 200)
+            odd.extend([(k + 0.5) / full, k / full, (full - k) / full, (k - full) / full, (k + 0.25) / full])
+        }
+    }
+    while odd.len() < 60000 {
+        odd.push(f32.from_bits(random.next_u32()))
+        odd.push(f32.nearest(random.uniform(-1.2, 1.2)))
+    }
+    for (name, format, bits) in [("i16", SampleFormat.I16, 15), ("i24", SampleFormat.I24, 23), ("i32", SampleFormat.I32, 31)] {
+        let size = format.bytes()
+        var out: List<u8> = [0xaa; odd.len() * size + 1]
+        pack(mut out, odd, format, odd.len())
+        var bad = 0
+        for i in 0usize..odd.len() {
+            if as_int(out, i * size, size) != slow_steps(odd[i], bits) {
+                bad += 1
+            }
+        }
+        println("{name}: {odd.len()} floats, {bad} wrong, {out[odd.len() * size] == 0xaa}")
+    }
+    // out: i16: 60000 floats, 0 wrong, true
+    // out: i24: 60000 floats, 0 wrong, true
+    // out: i32: 60000 floats, 0 wrong, true
+
+    // 32 bits give the nearest float, which 40 bits of arithmetic agree on, and floats go through
+    // as they are.
+    var ints: List<u8> = []
+    var values: List<i32> = [i32.MIN, i32.MAX, 0, -1, 1, 16777217, 16777219, -16777217, 2147483583, 2147483584, 2147483585]
+    while values.len() < 20000 {
+        values.push(i32.wrap(random.next_u32()) >> i32.wrap(random.next_u32() % 32))
+    }
+    for v in values {
+        for k in 0..4 {
+            ints.push(u8.wrap(v >> (8 * k)))
+        }
+    }
+    floats = [0.0; values.len()]
+    unpack(mut floats, ints, SampleFormat.I32, values.len())
+    wrong = 0
+    for i in 0usize..values.len() {
+        // The nearest float is no further away than either of its neighbours, and even in between.
+        let bits = floats[i].to_bits()
+        let up = off(f32.from_bits(bits + 1), values[i])
+        let down = if bits & 0x7fffffff == 0 { 1.0 } else { off(f32.from_bits(bits - 1), values[i]) }
+        let mine = off(floats[i], values[i])
+        if mine > up or mine > down or ((mine == up or mine == down) and bits & 1 == 1) {
+            wrong += 1
+        }
+    }
+    println("{wrong} {floats[0]} {floats[1]} {floats[5] == floats[2] + 16777216.0 / 2147483648.0}")    // out: 0 -1.0 1.0 true
+    var raw: List<u8> = [0; odd.len() * 4 + 4]
+    pack(mut raw, odd, SampleFormat.F32, odd.len())
+    var again: List<f32> = [0.0; odd.len()]
+    unpack(mut again, raw, SampleFormat.F32, odd.len())
+    wrong = 0
+    for i in 0usize..odd.len() {
+        if again[i].to_bits() != odd[i].to_bits() {
+            wrong += 1
+        }
+    }
+    println("{wrong}")    // out: 0
+
+    // Any length and any first byte, with nothing written past the end.
+    var bad_part = 0
+    for format in [SampleFormat.I16, SampleFormat.I24, SampleFormat.I32, SampleFormat.F32] {
+        for n in 0usize..34 {
+            for from in 0usize..5 {
+                var part: List<f32> = [7.0; n + 1]
+                unpack(mut part, raw, format, n, from: from)
+                var whole: List<f32> = [0.0; 1]
+                for i in 0usize..n {
+                    unpack(mut whole, raw, format, 1, from: from + i * format.bytes())
+                    if whole[0].to_bits() != part[i].to_bits() {
+                        bad_part += 1
+                    }
+                }
+                if part[n] != 7.0 {
+                    bad_part += 1
+                }
+            }
+        }
+    }
+    println("{bad_part}")    // out: 0
+}

@@ -1,0 +1,9 @@
+[package]
+name = "encoders"
+version = "0.1.0"
+description = "Tests of the encoders in winmedia that need the hardware, and ffmpeg to look at what came out"
+
+[dependencies]
+winmedia = { path = "../.." }
+media = { path = "../../../media" }
+ffmpeg = { path = "../../../ffmpeg" }

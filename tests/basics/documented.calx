@@ -1,0 +1,132 @@
+// The reference has what `calx` and `std` have: a section or a line for each command that `calx --help`
+// lists, a page of the docs that names each module of std, and what's public in a module that has a page
+// of its own in it, for the modules listed here. Only modules other modules of std are made from have none.
+// mode: once
+import std.env.{variable}
+import std.fs.{exists, list, read_text}
+import std.process.{Command}
+
+// Modules that aren't for programs, and what they're part of.
+const INSIDE: [str; 13] = [
+    "std.check.cases", "std.json.schema.idna", "std.json.schema.meta", "std.net.ip", "std.net.roots", "std.net.waker", "std.regex.sre",
+    "std.replay.command", "std.text.entities", "std.text.names", "std.text.normal", "std.text.ucd", "std.time.zones",
+]
+
+const WHOLE: [str; 17] = [
+    "blocks", "bounded", "buffers", "check", "kernels", "layout", "model", "observe", "probe", "replay", "ring", "schedule", "sim",
+    "stage", "sync", "text/utf16", "workers",
+]
+
+// What only the code that an attribute writes calls: `@table`'s, and `@property`'s and `@arbitrary`'s.
+const WRITTEN: [(str, str); 7] = [
+    ("layout", "no_row"), ("check", "variant_of"), ("check", "ends_within"), ("check", "write_list"), ("check", "check_place"),
+    ("check", "check_property"), ("check", "check_copy"),
+]
+
+fn text(path: String) -> String {
+    return read_text(path)! ?? String()
+}
+
+fn files(folder: String, end: str, out: mut List<String>) {
+    for name in list(folder.copy())! {
+        let path = "{folder}/{name}"
+        if name.ends_with(end) {
+            out.push(path)
+        } else if not name.contains(".") {
+            files(path, end, mut out)
+        }
+    }
+}
+
+fn is_word(b: u8) -> bool {
+    return b == b'_' or (b >= b'a' and b <= b'z') or (b >= b'A' and b <= b'Z') or (b >= b'0' and b <= b'9')
+}
+
+/// Whether `name` is in `page` as a word. For a module, not as the start of another's name.
+fn says(page: String, name: String, whole: bool) -> bool {
+    var from: usize = 0
+    while let at = page[from..].find(name) {
+        let start = from + at
+        let end = start + name.len()
+        let longer = whole and end + 1 < page.len() and page.byte_at(end) == b'.' and is_word(page.byte_at(end + 1))
+        if (start == 0 or not is_word(page.byte_at(start - 1))) and (end == page.len() or not is_word(page.byte_at(end))) and not longer {
+            return true
+        }
+        from = end
+    }
+    return false
+}
+
+/// The name a line of code makes public, if it does.
+fn public(line: String) -> String? {
+    let words = line.trim().split_whitespace()
+    if words.len() < 3 or words[0] != "pub" {
+        return none
+    }
+    let at = if words[1] == "unsafe" { 2usize } else { 1 }
+    if not ["fn", "struct", "enum", "interface", "const"].any(|k| k == words[at]) {
+        return none
+    }
+    let rest = words[at + 1].copy()
+    var n: usize = 0
+    while n < rest.len() and is_word(rest.byte_at(n)) {
+        n += 1
+    }
+    return some(rest[..n].copy())
+}
+
+fn main() {
+    let help = Command.new(variable("CALX") ?? String("calx")).arg("--help").output()!.text().replace("\r", "")
+    let commands = help.split_once("\ncommands:\n")!.1.split_once("\n\n")!.0
+    let reference = text(String("docs/reference/command.md"))
+    var count = 0
+    for line in commands.lines() {
+        // A command starts two spaces in, and more of what it says further.
+        if line.starts_with("  ") and not line.starts_with("   ") {
+            let words = line.trim().split_whitespace()
+            let name = words[0].copy()
+            count += 1
+            if not reference.contains("calx {name}") {
+                println("docs/reference/command.md has no `calx {name}`")
+            }
+        }
+    }
+    println("{count > 15}")    // out: true
+
+    var pages: List<String> = []
+    files(String("docs"), ".md", mut pages)
+    let all = pages.map(|p| text(p.copy())).join("\n")
+    let index = text(String("docs/README.md"))
+    for p in pages {
+        let from_docs = p["docs/".len()..]
+        if from_docs != "README.md" and not index.contains("({from_docs})") {
+            println("docs/README.md has no {from_docs}")
+        }
+    }
+    var modules: List<String> = []
+    files(String("std"), ".calx", mut modules)
+    println("{modules.len() > 90}")    // out: true
+    for m in modules {
+        let name = m[..m.len() - ".calx".len()].replace("/", ".")
+        let inside = INSIDE.any(|x| x == name)
+        if says(all, name, true) == inside {
+            println("{name} is {if inside { "said to be inside, and in the docs" } else { "in no page" }}")
+        }
+    }
+    for m in WHOLE {
+        let path = "docs/std/{m.replace("/", "-")}.md"
+        if not exists(path.copy()) {
+            println("there's no {path}")
+            continue
+        }
+        let page = text(path.copy())
+        for line in text("std/{m}.calx").lines() {
+            if let name = public(line) {
+                let inside = WRITTEN.any(|w| w.0 == m and w.1 == name)
+                if says(page, name, false) == inside {
+                    println("{path} {if inside { "has" } else { "doesn't have" }} `{name}`")
+                }
+            }
+        }
+    }
+}

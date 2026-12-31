@@ -1,0 +1,226 @@
+/// The `ffmpeg` and `ffprobe` programs that are installed: finding them, running them, and why
+/// something with them failed.
+///
+/// Nothing of FFmpeg's is linked, copied or shipped. A program that uses this package builds and starts
+/// without it, and `find` says so when it isn't there.
+import std.fs.{FsError}
+import std.path
+import std.process.{Command, Output, ProcessError, which}
+
+/// Why something with a file didn't work.
+pub enum MediaError {
+    /// `ffmpeg` or `ffprobe` isn't on this computer, or is too old.
+    Missing(String)
+    /// What was asked for can't be right, such as a packet that's decoded after it's shown.
+    BadInput(String)
+    /// The file is broken, and why.
+    Damaged(String)
+    /// Files that can't be joined without encoding them again: everything that differs.
+    Incompatible(List<String>)
+    /// There's a file there already, which is never written over.
+    Exists(String)
+    /// It ran longer than `Tools.limit_ms`, and was stopped.
+    TooLong(String)
+    /// The program said no: its last lines.
+    Failed(String)
+    /// The system said no to a file.
+    File(String, FsError)
+}
+
+impl MediaError {
+    pub fn text(self) -> String {
+        return match self {
+            Missing(why) => why.copy(),
+            BadInput(why) => why.copy(),
+            Damaged(why) => "the file is damaged: {why}",
+            Incompatible(why) => "the files don't fit together: {why.join("; ")}",
+            Exists(at) => "{at} is there already",
+            TooLong(what) => "{what} took too long, and was stopped",
+            Failed(why) => "ffmpeg failed: {why}",
+            File(at, why) => "{at}: {why}",
+        }
+    }
+}
+
+impl Display for MediaError {
+    fn show(self) {
+        print(self.text())
+    }
+}
+
+/// The terms a build of FFmpeg is under, which its options decide.
+pub enum Licence {
+    /// LGPL 2.1 or later, or 3 or later.
+    Lgpl
+    /// GPL 2 or later, or 3 or later: it was built with `--enable-gpl`, as those with x264 are.
+    Gpl
+    /// It was built with `--enable-nonfree`, and may not be passed on at all.
+    Nonfree
+}
+
+/// The two programs, and how long they may take.
+pub struct Tools {
+    pub ffmpeg: String
+    pub ffprobe: String
+    /// What `ffmpeg` calls its version.
+    pub version: String
+    pub licence: Licence
+    /// The most one run may take, in milliseconds. A `Muxer`, which runs for as long as it's given
+    /// packets, has this long to end after the last.
+    pub limit_ms: u64 = 600000
+}
+
+// Samples that aren't encoded can't be in MP4 with 5.1. This is the oldest that all of the tests passed with.
+const OLDEST: (u32, u32) = (6, 1)
+
+/// The `ffmpeg` and `ffprobe` on PATH. Fails with `Missing` when either isn't there, which is an
+/// ordinary answer: a program goes on without them.
+pub fn find() -> Tools ! MediaError {
+    let a = which("ffmpeg") else fail MediaError.Missing("ffmpeg isn't on PATH")
+    let b = which("ffprobe") else fail MediaError.Missing("ffprobe isn't on PATH")
+    return try open(a, b)
+}
+
+/// The ones in a folder.
+pub fn find_in(folder: String) -> Tools ! MediaError {
+    let a = which(path.join(folder, "ffmpeg")) else fail MediaError.Missing("there's no ffmpeg in {folder}")
+    let b = which(path.join(folder, "ffprobe")) else fail MediaError.Missing("there's no ffprobe in {folder}")
+    return try open(a, b)
+}
+
+fn open(ffmpeg: own String, ffprobe: own String) -> Tools ! MediaError {
+    var said = String()
+    for program in [ffmpeg.copy(), ffprobe.copy()] {
+        let o = match Command.new(program.copy()).arg("-version").timeout(30000).output() {
+            ok(o) => o,
+            err(e) => fail MediaError.Missing("{program} doesn't start: {e}"),
+        }
+        if not o.status.success() {
+            fail MediaError.Missing("{program} {o.status}")
+        }
+        if said.is_empty() {
+            said = o.text()
+        }
+    }
+    let (version, licence) = try about(said)
+    return Tools { ffmpeg: ffmpeg, ffprobe: ffprobe, version: version, licence: licence }
+}
+
+/// The version and licence in what `ffmpeg -version` prints. Fails with `Missing` if it's older than 6.1.
+pub fn about(said: String) -> (String, Licence) ! MediaError {
+    // "ffmpeg version 8.0.1-essentials_build-www.gyan.dev Copyright (c) ...". One built from between
+    // two releases is "N-109468-gd39b34123d", which says nothing of how old it is, and is let through.
+    let words = said.split_whitespace()
+    if words.len() < 3 or words[1] != "version" {
+        fail MediaError.Missing("ffmpeg doesn't say its version")
+    }
+    let version = words[2].copy()
+    let parts = version.trim_prefix("n").split(".")
+    if let major = u32.parse(parts[0]) {
+        let minor = if parts.len() > 1 { u32.parse(leading_digits(parts[1])) ?? 0 } else { 0 }
+        if major < OLDEST.0 or (major == OLDEST.0 and minor < OLDEST.1) {
+            fail MediaError.Missing("ffmpeg is version {version}, and {OLDEST.0}.{OLDEST.1} is the oldest that has what's needed")
+        }
+    }
+    let licence = if said.contains("--enable-nonfree") { Licence.Nonfree } else if said.contains("--enable-gpl") { Licence.Gpl } else { Licence.Lgpl }
+    return (version, licence)
+}
+
+fn leading_digits(s: String) -> String {
+    var n: usize = 0
+    while n < s.len() and s.byte_at(n) >= b'0' and s.byte_at(n) <= b'9' {
+        n += 1
+    }
+    return s[..n].copy()
+}
+
+/// A path as FFmpeg takes it: always a file, never one of its other protocols, whatever it's called.
+pub fn file_url(at: String) -> String {
+    return "file:{at}"
+}
+
+/// The same, for the file as if it ended at the byte `until`.
+pub fn part_url(at: String, until: u64?) -> String {
+    let end = until else return file_url(at)
+    return "subfile,,start,0,end,{end},,:{file_url(at)}"
+}
+
+/// The lines a program wrote to its errors, without the addresses FFmpeg puts in them:
+/// `[h264 @ 0000021ca6418200] no frame!` is `[h264] no frame!`.
+pub fn lines_said(said: String) -> List<String> {
+    var out = List<String>()
+    for line in said.lines() {
+        var text = line.trim().copy()
+        if let (name, rest) = text.split_once(" @ ") {
+            if let (_, message) = rest.split_once("] ") {
+                if name.starts_with("[") {
+                    text = "{name}] {message}"
+                }
+            }
+        }
+        if not text.is_empty() {
+            out.push(text)
+        }
+    }
+    return out
+}
+
+/// The end of them, for a message.
+pub fn last_lines(said: String) -> String {
+    let lines = lines_said(said)
+    return if lines.is_empty() { String("it didn't say why") } else { lines[lines.len().saturating_sub(4)..].join("; ") }
+}
+
+impl Tools {
+    // Every run is stopped when this program ends or its time is up, never asks for anything at a
+    // terminal, and only opens files and pipes, so a file that names an address isn't fetched.
+    pub fn ffmpeg_command(self, args: List<String>) -> Command {
+        var all: List<String> = ["-hide_banner", "-nostdin", "-nostats", "-v", "error", "-protocol_whitelist", "file,pipe,subfile"]
+        all.extend(args)
+        return Command.new(self.ffmpeg.copy()).args(all).ends_with_this()
+    }
+
+    /// Runs `ffmpeg` with these arguments after the ones every run has, and gives what it wrote. Fails
+    /// unless it ends with 0.
+    pub fn run(self, args: List<String>) -> Output ! MediaError {
+        return try finished("ffmpeg", self.ffmpeg_command(args).timeout(self.limit_ms))
+    }
+
+    /// Runs `ffprobe` the same way.
+    pub fn ask(self, args: List<String>) -> Output ! MediaError {
+        var all: List<String> = ["-hide_banner", "-v", "error", "-protocol_whitelist", "file,pipe,subfile"]
+        all.extend(args)
+        return try finished("ffprobe", Command.new(self.ffprobe.copy()).args(all).ends_with_this().timeout(self.limit_ms))
+    }
+
+    /// Whether this build has the encoder, as `libx264` or `h264_nvenc`.
+    pub fn has_encoder(self, name: String) -> bool ! MediaError {
+        let list = (try self.run(["-encoders"])).text()
+        for line in list.lines() {
+            let words = line.split_whitespace()
+            if words.len() > 1 and words[1] == name {
+                return true
+            }
+        }
+        return false
+    }
+}
+
+fn finished(name: str, c: own Command) -> Output ! MediaError {
+    let o = match c.output() {
+        ok(o) => o,
+        err(e) => fail started(e),
+    }
+    if o.status.timed_out {
+        fail MediaError.TooLong(String(name))
+    }
+    if not o.status.success() {
+        fail MediaError.Failed(last_lines(o.error_text()))
+    }
+    return o
+}
+
+/// A program that didn't start, as a `MediaError`.
+pub fn started(e: ProcessError) -> MediaError {
+    return MediaError.Missing("{e}")
+}

@@ -1,0 +1,101 @@
+// A parallel loop never puts more threads to work than it was given, one for each processor if nothing
+// else was said: loops inside loops, and std.blocks inside those, share the same threads. Every turn of
+// the innermost loops says which thread it ran on. What std.blocks finds too small to share out stays on
+// the thread that asked, and what isn't is shared out.
+import std.blocks
+import std.pool.{set_workers, workers}
+import std.process.{processors}
+import std.stacks.{thread_id}
+
+// Some work, so that other threads have the time to come and help.
+fn busy(seed: usize) -> u64 {
+    var x = u64(seed) + 1
+    for _ in 0..20000 {
+        x = (x ^ (x >> 13)) * 0x9E3779B97F4A7C15
+    }
+    return x
+}
+
+struct Region {
+    ran_on: List<u64>
+    sum: u64
+}
+
+// Loops in loops in loops, and which threads took part.
+fn threads_of(regions: usize, cells: usize) -> Set<u64> {
+    var all = List<Region>()
+    for _ in 0usize..regions {
+        all.push(Region { ran_on: [0; cells], sum: 0 })
+    }
+    parallel for r in mut all {
+        parallel for i in 0usize..r.ran_on.len() {
+            let inside = blocks.reduce(8, 1, 0u64, |from, _| busy(from + i) | 1, |a, b| a ^ b)
+            r.ran_on[i] = if inside == 1 { 0 } else { thread_id() }
+        }
+        r.sum = blocks.reduce(8, 1, 0u64, |_, _| thread_id(), |a, b| a.max(b))
+    }
+    var seen = Set<u64>()
+    for r in all {
+        for t in r.ran_on {
+            seen.insert(t)
+        }
+        seen.insert(r.sum)
+    }
+    return seen
+}
+
+// How many threads there are in `ran_on`.
+fn count(ran_on: List<u64>) -> usize {
+    var seen = Set<u64>()
+    for t in ran_on {
+        seen.insert(t)
+    }
+    return seen.len()
+}
+
+// How many threads std.blocks used for 64 elements in blocks of `grain`, in each of the ways it has.
+fn used(grain: usize) -> List<usize> {
+    var filled: List<u64> = [0; 64]
+    blocks.fill(mut filled, grain, |i| if busy(i) == 0 { 0u64 } else { thread_id() })
+    let collected = blocks.collect(64, grain, |from, _| {
+        let one: List<u64> = [if busy(from) == 0 { 0u64 } else { thread_id() }]
+        one
+    })
+    // 1 for this thread, 2 for any other, or both.
+    let me = thread_id()
+    let joined = blocks.reduce(64, grain, 0u64, |from, _| if busy(from) == 0 or thread_id() == me { 1u64 } else { 2u64 }, |a, b| a | b)
+    return [count(filled), count(collected), usize.wrap(joined.count_ones())]
+}
+
+fn main() {
+    println("one for each processor: {unsafe { workers() } == usize(unsafe { processors() })}")    // out: one for each processor: true
+    println("no more than that: {threads_of(40, 20).len() <= usize(unsafe { processors() })}")    // out: no more than that: true
+    for n in [1usize, 2, 3] {
+        set_workers(n)
+        var most: usize = 0
+        // On a machine that has other things to do, it can take a while until the last one gets a turn.
+        for go in 0..500 {
+            most = most.max(threads_of(12, 6).len())
+            if go >= 20 and most >= n {
+                break
+            }
+        }
+        println("{n} given, {most} at work")
+    }
+    // out: 1 given, 1 at work
+    // out: 2 given, 2 at work
+    // out: 3 given, 3 at work
+
+    var alone = true
+    var shared: List<bool> = [false; 3]
+    for go in 0..500 {
+        alone = alone and used(64) == [1, 1, 1]
+        for (k, n) in used(1).enumerate() {
+            shared[k] = shared[k] or n > 1
+        }
+        if go >= 20 and shared.all(|s| s) {
+            break
+        }
+    }
+    println("one block: {alone}, and more: {shared}")    // out: one block: true, and more: [true, true, true]
+}

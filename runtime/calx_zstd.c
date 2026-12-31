@@ -12,7 +12,9 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#ifndef __wasm__
 #include <string.h>
+#endif
 
 /* --- what goes wrong ------------------------------------------------------------------------- */
 

@@ -10,7 +10,7 @@ extern "C" {
     fn cx_arg(i: usize) -> *const u8
     fn cx_arg_len(i: usize) -> usize
     fn memcpy(to: *u8, from: *const u8, n: usize) -> *u8
-    fn cx_thread_sleep(ms: i64)
+    fn cx_thread_sleep(ns: u64)
 }
 
 fn cli_has_flag(flag: str) -> bool {
@@ -18873,6 +18873,8 @@ fn lower_simd_method(lo: mut Lowerer, recv: i32, simd_tag: String, mname: String
     }
     if mname == "permute" and args.len() == 1 {
         let idx_vec = lower_expr(mut lo, args[0])
+        // As in the C backend, only the low bits select a lane.
+        let mask = emit_cint(mut lo, IrType.I64, lanes - 1)
         let out = lo_emit(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.ListNew, IrType.List, -1, -1, -1, lanes, 0, 0.0, __calxc_empty_i32_list())
         let islot = lo_emit(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.Alloca, IrType.Ptr, -1, -1, -1, 8, 0, 0.0, __calxc_empty_i32_list())
         lo_emit_v(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.Store, islot, z, -1, 0, 0, __calxc_empty_i32_list())
@@ -18885,8 +18887,9 @@ fn lower_simd_method(lo: mut Lowerer, recv: i32, simd_tag: String, mname: String
         let lt = lo_emit(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.CmpLt, IrType.Bool, iv, lc, -1, 0, 0, 0.0, __calxc_empty_i32_list())
         lo_emit_v(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.CondBr, lt, -1, -1, i64(bb), i64(eb), __calxc_empty_i32_list())
         lo.cur_blk = bb
-        let si = lo_emit(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.ListGetUnchecked, IrType.I64, idx_vec, iv, -1, 0, 0, 0.0, __calxc_empty_i32_list())
-        let el = lo_emit(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.ListGetUnchecked, lane_ty, recv, si, -1, 0, 0, 0.0, __calxc_empty_i32_list())
+        let idx = lo_emit(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.ListGet, IrType.I64, idx_vec, iv, -1, 0, 0, 0.0, __calxc_empty_i32_list())
+        let si = lo_emit(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.And, IrType.I64, idx, mask, -1, 0, 0, 0.0, __calxc_empty_i32_list())
+        let el = lo_emit(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.ListGet, lane_ty, recv, si, -1, 0, 0, 0.0, __calxc_empty_i32_list())
         lo_emit_v(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.ListPush, out, el, -1, 0, 0, __calxc_empty_i32_list())
         let ni = lo_emit(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.Add, IrType.I64, iv, one, -1, 0, 0, 0.0, __calxc_empty_i32_list())
         lo_emit_v(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.Store, islot, ni, -1, 0, 0, __calxc_empty_i32_list())
@@ -19041,7 +19044,7 @@ fn lower_simd_method(lo: mut Lowerer, recv: i32, simd_tag: String, mname: String
         let is_signed = simd_is_signed(rname.copy())
         let is_mm = mname == "min" or mname == "max" or mname == "fast_min" or mname == "fast_max"
         let is_ieee_mm = is_flt and (mname == "min" or mname == "max")
-        let mask_rname = if is_flt { if rname.starts_with("f32") { "i32x{lanes}" } else { "i64x{lanes}" } } else { rname.copy() }
+        let mask_rname = "i{bw * 8}x{lanes}"
         let mtrue = simd_mask_true(mut lo, mask_rname.copy())
         let islot = lo_emit(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.Alloca, IrType.Ptr, -1, -1, -1, 8, 0, 0.0, __calxc_empty_i32_list())
         lo_emit_v(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.Store, islot, z, -1, 0, 0, __calxc_empty_i32_list())
@@ -33916,11 +33919,6 @@ fn lower_expr_call(lo: mut Lowerer, e: Expr) -> i32 {
         let sid = intern_str(mut lo.mod, String("/"))
         return lo_emit(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.ConstStr, IrType.Str, -1, -1, -1, i64(sid), 0, 0.0, __calxc_empty_i32_list())
     }
-    if cname == "sleep" and e.args.len() == 1 and not lo.fn_map.contains("std.thread::sleep") and not lo.fn_map.contains("thread::sleep") {
-        let mv = lower_expr(mut lo, e.args[0])
-        lo_emit_v(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.OsSleep, mv, -1, -1, 0, 0, __calxc_empty_i32_list())
-        return emit_cint(mut lo, IrType.Void, 0)
-    }
     if (cname == "program" or cname == "started_as") and e.args.len() == 0 and not lo.fn_map.contains("std.env::program") and not lo.fn_map.contains("env::program") and not lo.fn_map.contains("std.env::started_as") and not lo.fn_map.contains("{lo.cur_mod}::{cname}") {
         return lo_emit(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.OsCurrentExe, IrType.Str, -1, -1, -1, 0, 0, 0.0, __calxc_empty_i32_list())
     }
@@ -35419,10 +35417,9 @@ fn lower_expr_call(lo: mut Lowerer, e: Expr) -> i32 {
         if cname == "cx_fs_separator" {
             return lo_emit(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.ConstInt, IrType.I64, -1, -1, -1, 92, 0, 0.0, __calxc_empty_i32_list())
         }
+        // Lower the runtime call, leaving functions and local callbacks named sleep alone.
         if cname == "cx_thread_sleep" and eargs.len() >= 1 {
-            let mil = lo_emit(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.ConstInt, IrType.I64, -1, -1, -1, 1000000, 0, 0.0, __calxc_empty_i32_list())
-            let ms = lo_emit(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.UDiv, IrType.I64, eargs[0], mil, -1, 0, 0, 0.0, __calxc_empty_i32_list())
-            lo_emit_v(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.OsSleep, ms, -1, -1, 0, 0, __calxc_empty_i32_list())
+            lo_emit_v(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.OsSleep, eargs[0], -1, -1, 0, 0, __calxc_empty_i32_list())
             return emit_cint(mut lo, IrType.Void, 0)
         }
         if cname == "memcpy" and eargs.len() >= 3 {
