@@ -1,26 +1,29 @@
-/// LZ4, as lz4-java's `LZ4BlockOutputStream` writes it and `LZ4BlockInputStream` reads it
-/// (D118).
+/// LZ4 raw blocks, standard frames and lz4-java streams (D118).
 ///
 /// Vanilla stores region-file chunks this way when server.properties says
 /// `region-file-compression=lz4`. It's much faster than zlib, and the files are bigger.
 module std.lz4
 
+import std.bytes.{put_u32_le, put_u64_le, set_u32_le, u32_le, u64_le}
+
 extern "C" {
     fn cx_lz4_xxh32(p: *const u8, n: usize, seed: u32) -> u32
     fn cx_lz4_bound(n: usize) -> usize
+    fn cx_lz4_compress_block(input: *const u8, n: usize, out: *u8) -> usize
+    fn cx_lz4_decode_block(input: *const u8, n: usize, out: *u8, room: usize, history: usize) -> i64
     fn cx_lz4_compress(input: *const u8, n: usize, out: *u8) -> usize
     fn cx_lz4_decode(input: *const u8, n: usize, state: *usize, out: *u8, end: usize, last: bool) -> i32
 }
 
 /// Why bytes didn't decompress.
 pub enum Error {
-    /// They aren't an LZ4 block stream.
+    /// The block, frame or Java stream is malformed or uses an unsupported format.
     Corrupt
     /// They end before the stream does.
     Truncated
-    /// A block's checksum doesn't match what it decompresses to.
+    /// A header, block or content checksum failed.
     Checksum
-    /// They decompress to more than the limit. Only `decompress` gives this.
+    /// The output would exceed the limit.
     TooLong
 }
 
@@ -33,6 +36,14 @@ impl Display for Error {
             Checksum => print("checksum mismatch"),
             TooLong => print("longer than the limit when decompressed"),
         }
+    }
+}
+
+// Empty lists may have a null data pointer. Callers check the offset.
+unsafe fn input_at(bytes: List<u8>, from: usize) -> *const u8 {
+    unsafe {
+        let p = bytes.as_ptr()
+        return if from == 0 { p } else { p.add(from) }
     }
 }
 
@@ -55,7 +66,7 @@ pub fn compress_into(bytes: List<u8>, from: usize, to: usize, out: mut List<u8>)
     out.reserve(unsafe { cx_lz4_bound(n) })
     unsafe {
         let start = out.len()
-        let wrote = cx_lz4_compress(bytes.as_ptr().add(from), n, out.as_mut_ptr().add(start))
+        let wrote = cx_lz4_compress(input_at(bytes, from), n, out.as_mut_ptr().add(start))
         out.set_len(start + wrote)
     }
 }
@@ -92,7 +103,7 @@ pub fn decompress_into(bytes: List<u8>, from: usize, to: usize, limit: usize, ou
             room = left
         }
         out.reserve(room)
-        let status = unsafe { cx_lz4_decode(bytes.as_ptr().add(from), n, state.as_mut_ptr(), out.as_mut_ptr(), out.len() + room, room == left) }
+        let status = unsafe { cx_lz4_decode(input_at(bytes, from), n, state.as_mut_ptr(), out.as_mut_ptr(), out.len() + room, room == left) }
         unsafe {
             out.set_len(state[1])
         }
@@ -120,4 +131,235 @@ pub fn decompress_into(bytes: List<u8>, from: usize, to: usize, limit: usize, ou
 /// checksum is the low 28 bits of it, with the seed 0x9747B28C.
 pub fn xxh32(bytes: List<u8>, seed: u32) -> u32 {
     return unsafe { cx_lz4_xxh32(bytes.as_ptr(), bytes.len(), seed) }
+}
+
+/// One raw LZ4 block. It carries no magic, size or checksum.
+pub fn compress_block(bytes: List<u8>) -> List<u8> {
+    var out: List<u8> = []
+    compress_block_into(bytes, 0, bytes.len(), mut out)
+    return out
+}
+
+/// Appends a raw block for the given range. Its last sequence holds only literals.
+@track_caller
+pub fn compress_block_into(bytes: List<u8>, from: usize, to: usize, out: mut List<u8>) {
+    if from > to or to > bytes.len() {
+        panic("the range {from}..{to} is out of bounds for {bytes.len()} bytes")
+    }
+    let n = to - from
+    let room = n.checked_add(n / 255 + 32) else panic("LZ4 block too large")
+    out.reserve(room)
+    let start = out.len()
+    unsafe {
+        let wrote = cx_lz4_compress_block(input_at(bytes, from), n, out.as_mut_ptr().add(start))
+        out.set_len(start + wrote)
+    }
+}
+
+/// Decompresses one raw block, producing at most `limit` bytes.
+pub fn decompress_block(bytes: List<u8>, limit: usize) -> List<u8> ! Error {
+    var out: List<u8> = []
+    _ = try decompress_block_into(bytes, 0, bytes.len(), limit, mut out)
+    return out
+}
+
+/// Appends at most `limit` bytes decoded from a raw block. Gives how many it added.
+/// The old contents are neither a dictionary nor changed on failure.
+@track_caller
+pub fn decompress_block_into(bytes: List<u8>, from: usize, to: usize, limit: usize, out: mut List<u8>) -> usize ! Error {
+    if from > to or to > bytes.len() {
+        panic("the range {from}..{to} is out of bounds for {bytes.len()} bytes")
+    }
+    return try append_block(bytes, from, to, limit, 0, mut out)
+}
+
+// Reuse the caller's buffer. Start near the input size and double on demand,
+// instead of reserving the whole limit on the strength of a length in the data.
+fn append_block(bytes: List<u8>, from: usize, to: usize, limit: usize, history: usize, out: mut List<u8>) -> usize ! Error {
+    let start = out.len()
+    let n = to - from
+    var room = if n < 64 { 64usize } else { n }
+    if room > limit { room = limit }
+    loop {
+        out.reserve(room)
+        let spare = out.capacity() - start
+        room = if spare < limit { spare } else { limit }
+        let made = unsafe {
+            let p = out.as_mut_ptr()
+            let dst = if start == 0 { p } else { p.add(start) }
+            cx_lz4_decode_block(input_at(bytes, from), n, dst, room, history)
+        }
+        if made >= 0 {
+            let count = usize.wrap(made)
+            unsafe { out.set_len(start + count) }
+            return count
+        }
+        if made == -1 { fail Error.Corrupt }
+        if made == -2 { fail Error.Truncated }
+        if room == limit { fail Error.TooLong }
+        room = if room > limit / 2 { limit } else { 2 * room }
+    }
+}
+
+const FRAME_MAGIC: u32 = 0x184D2204
+const FRAME_BLOCK: usize = 4194304
+
+fn frame_hash(bytes: List<u8>, from: usize, to: usize) -> u32 {
+    return unsafe { cx_lz4_xxh32(input_at(bytes, from), to - from, 0) }
+}
+
+/// An LZ4 frame with independent blocks of up to 4 MiB, the original size and a content checksum.
+pub fn compress_frame(bytes: List<u8>) -> List<u8> {
+    var out: List<u8> = []
+    compress_frame_into(bytes, 0, bytes.len(), mut out)
+    return out
+}
+
+/// Appends a complete LZ4 frame for the range. A block that doesn't shrink is stored.
+@track_caller
+pub fn compress_frame_into(bytes: List<u8>, from: usize, to: usize, out: mut List<u8>) {
+    if from > to or to > bytes.len() {
+        panic("the range {from}..{to} is out of bounds for {bytes.len()} bytes")
+    }
+    put_u32_le(mut out, FRAME_MAGIC)
+    let header = out.len()
+    out.push(0x6c)    // version 1, independent blocks, content size and checksum
+    out.push(0x70)    // 4 MiB
+    put_u64_le(mut out, u64(to - from))
+    let hc = u8.wrap(frame_hash(out, header, out.len()) >> 8)
+    out.push(hc)
+    var at = from
+    while at < to {
+        let n = if to - at < FRAME_BLOCK { to - at } else { FRAME_BLOCK }
+        let field = out.len()
+        put_u32_le(mut out, 0)
+        compress_block_into(bytes, at, at + n, mut out)
+        let size = out.len() - field - 4
+        if size < n {
+            set_u32_le(mut out, field, u32.wrap(size))
+        } else {
+            set_u32_le(mut out, field, 0x80000000u32 | u32.wrap(n))
+            out.truncate(field + 4)
+            out.extend(bytes[at..at + n])
+        }
+        at += n
+    }
+    put_u32_le(mut out, 0)
+    put_u32_le(mut out, frame_hash(bytes, from, to))
+}
+
+fn read_frame(bytes: List<u8>, from: usize, to: usize, limit: usize, out: mut List<u8>) -> usize ! Error {
+    if to - from < 3 { fail Error.Truncated }
+    let flags = bytes[from]
+    let bd = bytes[from + 1]
+    // Version 1, reserved bits clear. This interface doesn't supply external dictionaries.
+    if flags & 0xc3 != 0x40 or bd & 0x8f != 0 or bd < 0x40 { fail Error.Corrupt }
+    let block_max = 1usize << (8u32 + 2 * (u32(bd) >> 4))
+    var at = from + 2
+    var size: u64? = none
+    if flags & 8 != 0 {
+        if to - at < 9 { fail Error.Truncated }
+        size = some(u64_le(bytes, at))
+        at += 8
+    }
+    if bytes[at] != u8.wrap(frame_hash(bytes, from, at) >> 8) { fail Error.Checksum }
+    at += 1
+    if let declared = size {
+        if declared > u64(limit) { fail Error.TooLong }
+    }
+
+    let start = out.len()
+    loop {
+        if to - at < 4 { fail Error.Truncated }
+        let word = u32_le(bytes, at)
+        at += 4
+        if word == 0 { break }
+        let n = usize(word & 0x7fffffffu32)
+        if n > block_max { fail Error.Corrupt }
+        if n > to - at { fail Error.Truncated }
+        let end = at + n
+        if flags & 16 != 0 {
+            if to - end < 4 { fail Error.Truncated }
+            if u32_le(bytes, end) != frame_hash(bytes, at, end) { fail Error.Checksum }
+        }
+
+        let produced = out.len() - start
+        let left = limit - produced
+        if word & 0x80000000u32 != 0 {
+            if n > left { fail Error.TooLong }
+            out.extend(bytes[at..end])
+        } else {
+            let history = if flags & 32 != 0 { 0usize } else { produced }
+            let room = if left < block_max { left } else { block_max }
+            match append_block(bytes, at, end, room, history, mut out) {
+                ok(_) => {},
+                // All bytes promised by this block's length field are present.
+                err(Error.Truncated) => fail Error.Corrupt,
+                err(Error.TooLong) => {
+                    if room == block_max { fail Error.Corrupt }
+                    fail Error.TooLong
+                },
+                err(e) => fail e,
+            }
+        }
+        at = if flags & 16 != 0 { end + 4 } else { end }
+    }
+    if let declared = size {
+        if u64(out.len() - start) != declared { fail Error.Corrupt }
+    }
+    if flags & 4 != 0 {
+        if to - at < 4 { fail Error.Truncated }
+        if u32_le(bytes, at) != frame_hash(out, start, out.len()) { fail Error.Checksum }
+        at += 4
+    }
+    return at
+}
+
+fn read_frames(bytes: List<u8>, from: usize, to: usize, limit: usize, out: mut List<u8>) -> usize ! Error {
+    let start = out.len()
+    var at = from
+    if at == to { fail Error.Truncated }
+    while at < to {
+        if to - at < 4 { fail Error.Truncated }
+        let magic = u32_le(bytes, at)
+        at += 4
+        if magic & 0xfffffff0u32 == 0x184D2A50u32 {
+            if to - at < 4 { fail Error.Truncated }
+            let size = usize(u32_le(bytes, at))
+            at += 4
+            if size > to - at { fail Error.Truncated }
+            at += size
+        } else if magic == FRAME_MAGIC {
+            let room = limit - (out.len() - start)
+            at = try read_frame(bytes, at, to, room, mut out)
+        } else {
+            fail Error.Corrupt
+        }
+    }
+    return out.len() - start
+}
+
+/// Decodes one or more LZ4 frames, skipping metadata frames and checking all present checksums.
+/// Independent and linked blocks are accepted. External dictionaries are unsupported.
+pub fn decompress_frame(bytes: List<u8>, limit: usize) -> List<u8> ! Error {
+    var out: List<u8> = []
+    _ = try decompress_frame_into(bytes, 0, bytes.len(), limit, mut out)
+    return out
+}
+
+/// Appends the decoded frames from this range. The limit applies across all the frames.
+/// Gives the number of bytes added. On failure the original output is unchanged.
+@track_caller
+pub fn decompress_frame_into(bytes: List<u8>, from: usize, to: usize, limit: usize, out: mut List<u8>) -> usize ! Error {
+    if from > to or to > bytes.len() {
+        panic("the range {from}..{to} is out of bounds for {bytes.len()} bytes")
+    }
+    let start = out.len()
+    match read_frames(bytes, from, to, limit, mut out) {
+        ok(n) => return n,
+        err(e) => {
+            out.truncate(start)
+            fail e
+        },
+    }
 }
