@@ -582,8 +582,8 @@ pub fn rename_synced(from: String, to: String) ! FsError {
 /// file whose name is the user's, such as a recording or an export.
 ///
 /// On a file system that has no such move, as NFS on Linux, the file has both names for a moment, or
-/// after an error of the disk or the network. A directory can't be moved there, nor anything on one that
-/// can't give a file two names.
+/// after an error of the disk or the network, and what another program puts at `from` in that moment is
+/// removed. A directory can't be moved there, nor anything on one that can't give a file two names.
 pub fn rename_new(from: String, to: String) ! FsError {
     if unsafe { cx_fs_rename(from.as_ptr(), from.len(), to.as_ptr(), to.len(), 3) } == 0 {
         fail last_error()

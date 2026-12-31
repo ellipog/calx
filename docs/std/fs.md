@@ -339,7 +339,7 @@ To keep a file whole through a power cut, write the new bytes with `write_parts`
 
 `rename` and `rename_synced` replace what's at the new name. `rename_new` doesn't: if anything has the name, it fails with `Exists` and moves nothing, so a recording or an export can't take the place of one the user has. Looking first with `exists` isn't enough, since another program can make the file between the look and the move.
 
-A file system without such a move, as NFS on Linux, gives the file its new name beside the old one and then removes the old. An error of the network between the two can leave both. It can't move a directory that way, and one that can't give a file two names either fails.
+A file system without such a move, as NFS on Linux, gives the file its new name beside the old one and then removes the old. An error of the disk or the network can leave both, and over a network that error can be `Exists`. Nothing else should write to the old name meanwhile, as a file that's put there between the two is removed. It can't move a directory that way, and one that can't give a file two names either fails.
 
 Windows doesn't count the file itself as being there: moving a file to the name it has succeeds, and one that differs only in upper and lower case changes to that. On Linux the first is `Exists`.
 
