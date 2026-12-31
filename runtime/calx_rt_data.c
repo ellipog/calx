@@ -155,7 +155,7 @@ cx_String cx_copy_String(const cx_String* s) {
     cx_String r = {0, 0, 0};
     if (s->len == 0) return r;
     r.ptr = (cx_u8*)cx_alloc(s->len);
-    memcpy(r.ptr, s->ptr, s->len);
+    cx_copy(r.ptr, s->ptr, s->len);
     r.len = r.cap = s->len;
     return r;
 }
