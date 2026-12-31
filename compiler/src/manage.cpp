@@ -379,7 +379,6 @@ const Command kCommands[] = {
     {"build", "build a program"},
     {"run", "build a program and run it"},
     {"test", "run the @test functions of a file"},
-    {"verify", "say what the checks in a file prove"},
     {"replay", "say what a log holds, or play it"},
     {"eval", "run code given as one argument"},
     {"emit-c", "print the C a program compiles to"},
@@ -411,18 +410,20 @@ struct Option {
 };
 
 const std::vector<Option>& options() {
-    const std::string libraries = "check build emit-c", programs = "check build emit-c run test verify expand effects";
+    const std::string libraries = "check build emit-c effects", programs = "check build emit-c run test expand effects";
     static const std::vector<Option> all = {
         {"--release", programs + " eval replay", "optimize"},
         {"--cpu", programs + " eval analyze", "the processor a release build counts on", "level"},
         {"--jobs", programs + " eval analyze", "how many processors to use at most", "number"},
         {"--target", libraries, "the system to build for", "target"},
-        {"--lib", libraries + " expand effects", "build a library"},
+        {"--lib", libraries + " expand", "build a library"},
         {"--staticlib", libraries, "build a static library"},
         {"--cdylib", libraries, "build a C-ABI shared library"},
         {"--plugin", libraries, "build a standalone C-ABI plugin"},
         {"--xcframework", "check build", "build an XCFramework for iOS"},
         {"--safe-only", programs, "forbid unsafe and extern"},
+        {"--sealed", libraries + " expand analyze", "build source nobody trusts"},
+        {"--trust-package", libraries + " expand analyze", "with --sealed, trust the package in a folder", "folder"},
         {"--allow-unsafe", libraries, "permit unsafe in a plugin build"},
         {"--allow-unsafe-module", programs, "bless an SDK ABI glue module", "module"},
         {"--fuel", programs, "count ticks, for the budgets of std.plugin"},
@@ -436,17 +437,17 @@ const std::vector<Option>& options() {
         {"--no-line", programs, "leave #line directives out"},
         {"--json", programs, "print errors as JSON"},
         {"--stdin", programs, "read the text from standard input"},
-        {"--seed", "test verify", "make the inputs from another seed", "seed"},
-        {"--inputs", "test verify", "how many inputs each property is tried with", "inputs"},
+        {"--seed", "test", "make the inputs from another seed", "seed"},
+        {"--inputs", "test", "how many inputs each property is tried with", "inputs"},
         {"--replay", "test", "run one test with an input a failure printed", "input"},
-        {"--save", "test verify", "keep the inputs that fail"},
+        {"--save", "test", "keep the inputs that fail"},
         {"--affected", "test", "run only what a change can matter to"},
         {"--all", "test", "run every test, and check what --affected leaves out"},
         {"--explain", "test", "say why each test runs or does not"},
         {"--no-cache", "test", "use nothing earlier runs found"},
-        {"--workers", "test verify", "how many workers a parallel for has", "workers"},
+        {"--workers", "test", "how many workers a parallel for has", "workers"},
         {"--compare", "test", "run in debug and release, on one worker and on many"},
-        {"--timeout", "test verify", "end a test after so many seconds", "seconds"},
+        {"--timeout", "test", "end a test after so many seconds", "seconds"},
         {"--contracts", "effects", "say whether each function allocates, waits, copies or panics"},
         {"--runtime", "effects", "say what each function of the runtime can do"},
         {"--all", "analyze", "the standard library too"},
@@ -484,7 +485,7 @@ std::string option_names(std::string_view command) {
 // What a command takes beside its options.
 enum class Files { none, calx, any, folder };
 Files files_of(std::string_view command) {
-    for (std::string_view c : {"check", "build", "run", "test", "verify", "emit-c", "expand", "effects", "analyze", "fmt"}) {
+    for (std::string_view c : {"check", "build", "run", "test", "emit-c", "expand", "effects", "analyze", "fmt"}) {
         if (c == command) return Files::calx;
     }
     return command == "replay" ? Files::any : command == "serve" ? Files::folder : Files::none;

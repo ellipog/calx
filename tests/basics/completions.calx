@@ -2,7 +2,8 @@
 // ones the command takes, and all that `calx help` lists. A shell of this system is asked itself too.
 // mode: once
 import std.env.{arch, os, variable}
-import std.fs.{remove_dir_all, temp_dir}
+import std.fs.{make_dir, remove_dir_all, temp_dir, write_text}
+import std.path.{join}
 import std.process.{Command, output_all}
 
 const SHELLS: [str; 4] = ["bash", "zsh", "fish", "powershell"]
@@ -22,15 +23,15 @@ fn main() {
         }
     }
     // out: test --s [--safe-only --stdin --seed --save]
-    // out: verify --a [--allow-unsafe-module]
-    // out: effects --c [--cpu --contracts]
+    // out: build --s [--staticlib --safe-only --sealed --stdin]
+    // out: effects --c [--cpu --cdylib --contracts]
     // out: run --l []
     // out: serve --p [--port]
     // out: completions f [fish]
 
     // Every command there is, with the same options in all four.
     let first = all[0].copy()
-    println("{first.len()} commands")    // out: 22 commands
+    println("{first.len()} commands")    // out: 21 commands
     var known = Set<String>()
     for (command, options) in first {
         for i in 0usize..options.len() {
@@ -46,8 +47,8 @@ fn main() {
     }
     println("effects: {first["effects"].filter(|o| o == "--contracts" or o == "--runtime")}")
     // out: effects: [--contracts, --runtime]
-    println("verify: {first["verify"].filter(|o| not first["run"].contains(o))}")
-    // out: verify: [--seed, --inputs, --save, --workers, --timeout]
+    println("test: {first["test"].filter(|o| not first["run"].contains(o))}")
+    // out: test: [--seed, --inputs, --replay, --save, --affected, --all, --explain, --no-cache, --workers, --compare, --timeout]
 
     // What the help lists is offered for some command.
     var listed: usize = 0
@@ -64,9 +65,12 @@ fn main() {
 
     // None is refused by the command it's offered for. The file isn't there, so nothing is built.
     // Each option gets its own invocation. Keep a few in flight to overlap process startup.
+    let package = join(dir.copy(), "package")
+    make_dir(package.copy())!
+    write_text(join(package, "calx.toml"), "")!
     var probes = List<Command>()
     var labels = List<String>()
-    for command in ["check", "build", "emit-c", "run", "test", "verify", "expand", "effects", "analyze", "eval"] {
+    for command in ["check", "build", "emit-c", "run", "test", "expand", "effects", "analyze", "eval"] {
         for option in first[command] {
             if option == "--xcframework" and os() != "macos" {
                 continue
@@ -79,6 +83,7 @@ fn main() {
                 "--plugin-interrupt" => args.push("--plugin"),
                 "--explain" => args.push("--affected"),
                 "--no-cache" => args.push("--affected"),
+                "--trust-package" => args.extend(["package", "--sealed"]),
                 "-L" => args.push("."),
                 "--allow-unsafe-module" => args.push("m"),
                 "-o" => args.push("made"),
@@ -98,11 +103,8 @@ fn main() {
     }
     let results = output_all(probes, 4)!
     for (i, o) in results.enumerate() {
-        // verify uses 2 for an unreadable input as well as for a bad option.
         let code = o.status.code ?? -1
-        let said = "{o.text()}{o.error_text()}"
-        let missing = code == 2 and labels[i].starts_with("verify ") and said.contains("gone.calx")
-        assert(code == 0 or code == 1 or missing, "calx {labels[i]} {o.status}: {said}")
+        assert(code == 0 or code == 1, "calx {labels[i]} {o.status}: {o.text()}{o.error_text()}")
     }
     println("{results.len() > 100}")    // out: true
     remove_dir_all(dir)!
@@ -170,7 +172,7 @@ fn keep(out: mut LinkedMap<String, List<String>>, command: String, options: List
 fn ask(dir: String, completions: String) {
     let windows = os() == "windows"
     var script = "{completions}\n"
-    for line in ["test --s", "verify --a", "effects --c", "run --l", "serve --p", "completions f"] {
+    for line in ["test --s", "build --s", "effects --c", "run --l", "serve --p", "completions f"] {
         if windows {
             script.push_str("$r = [System.Management.Automation.CommandCompletion]::CompleteInput('calx {line}', {line.len() + 5}, $null)\n")
             script.push_str("'{line} [' + (($r.CompletionMatches | ForEach-Object CompletionText) -join ' ') + ']'\n")
