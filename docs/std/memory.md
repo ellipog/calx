@@ -1,11 +1,11 @@
 ---
 title: std.memory
-description: Reclaiming allocator memory with trim, atomic memory fences, uninit stack scratch values, and process-wide Global cells.
+description: Reclaiming allocator memory with trim, swapping values where they are, atomic memory fences, uninit stack scratch values, and process-wide Global cells.
 ---
 
 # `std.memory`
 
-`trim` gives back the memory freed values held, and [`Global`](#global) keeps one value of a type for the whole process.
+`trim` gives back the memory freed values held, [`swap` and `replace`](#swapping-values) move values between places that can't be left empty, and [`Global`](#global) keeps one value of a type for the whole process.
 
 The memory a program's freed values held, which the allocator keeps for the next ones it makes. Getting memory from the system and touching it the first time is slow, so a freed block waits for the next block of its size ([ownership](../reference/ownership.md#in-c)). After a busy while, such as a server's players flying over new land and then leaving, that can be a lot of memory nothing uses.
 
@@ -31,6 +31,8 @@ fn main() {
 | Item | Does |
 | --- | --- |
 | `trim()` | Gives the system back what it can of the memory freed values held: each 64 KiB page of small blocks whose blocks are all free, the parts of other pages, a page of the system's each, that hold only free blocks, and the big blocks kept for reuse |
+| `swap(mut a, mut b)` | Swaps the values of two places where they are ([below](#swapping-values)) |
+| `replace(mut place, value) -> T` | Puts `value` at `place` and gives what was there |
 | `fence_acquire()` | Acquire memory fence (`unsafe`), ordering later loads after earlier atomic loads |
 | `fence_release()` | Release memory fence (`unsafe`), ordering earlier stores before later atomic stores |
 | `fence_seq_cst()` | Sequentially consistent memory fence (`unsafe`) |
@@ -59,6 +61,36 @@ On macOS a thread that ends shares them before the system frees the memory its t
 What a busy thread keeps of each size was 256 KiB until it was cut to 64 KiB. Generating a world with 31 threads, a server's peak went from 1,204 MB to 1,132 MB, and it generated as fast; keeping less than 64 KiB saved little more.
 
 What `trim` gives back depends on what every thread has freed, and when, so it doesn't say. A program's results never depend on it. Debug builds, and builds with AddressSanitizer, use `malloc`, and there `trim` does nothing.
+
+## Swapping values
+
+A value can't move out of a field of a `mut` view, since the caller still owns it, or out of a list by indexing ([ownership](../reference/ownership.md#moving-fields)). An optional can give its value up with `take`. For anything else, `swap` gives the place another value for it, and `replace` does so with one the caller moves in:
+
+```calx
+import std.memory.{replace, swap}
+
+struct Encoder {
+    input: List<u8>
+    sent: usize
+}
+
+// Encodes `packet` in place, and hands the last one's list back to be filled again.
+fn encode(e: mut Encoder, packet: mut List<u8>) {
+    swap(mut e.input, mut packet)
+    e.sent += e.input.len()
+}
+
+fn main() {
+    var e = Encoder { input: [], sent: 0 }
+    var packet: List<u8> = [1, 2, 3]
+    encode(mut e, mut packet)
+    println("{e.input} {packet.len()} {e.sent}")    // out: [1, 2, 3] 0 3
+    let last = replace(mut e.input, [])
+    println("{last} {e.input.len()}")    // out: [1, 2, 3] 0
+}
+```
+
+Only the values' own bytes move, as in any move. What a list, a string or a box holds stays where it is, and nothing is copied deeply, dropped or allocated. The compiler knows the size of each `T`, so a small one takes a few instructions, and a big one is swapped 64 bytes at a time. Both places have to be ones that can be changed, and they can't be parts of each other: `swap(mut a, mut a)` doesn't compile, as with any two `mut` arguments. To swap two elements of one list, use its [`swap`](../reference/lists.md).
 
 ## Uninitialized scratch buffers and fences
 

@@ -1,0 +1,19 @@
+import std.memory.{replace, swap}
+
+struct Pair {
+    a: String
+    b: i32
+}
+
+fn both(p: mut Pair, q: Pair) {
+    swap(mut p.a, mut p.a)    // error: `p` is passed as `mut`, so it can't be used again in the same call
+    swap(mut p.a, mut q.a)    // error: parameter `q` can't be changed; take it as `mut` to change it
+    swap(mut p.a, mut p.b)    // error: expected `String`, found `i32`
+}
+
+fn main() {
+    let x = 1
+    var p = Pair { a: String(), b: 0 }
+    _ = replace(mut x, 2)    // error: `x` can't be changed; declare it with `var` to change it
+    both(mut p, Pair { a: String(), b: 0 })
+}
