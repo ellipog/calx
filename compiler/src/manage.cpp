@@ -564,17 +564,19 @@ std::string bash() {
     }
     return "# calx completions for bash: add `eval \"$(calx completions bash)\"` to ~/.bashrc\n"
            "_calx() {\n"
-           "    local cur=\"${COMP_WORDS[COMP_CWORD]}\" files words\n"
-           "    if [ \"$COMP_CWORD\" -eq 1 ]; then\n"
+           "    local cur=\"${COMP_WORDS[COMP_CWORD]}\" before=\"${COMP_WORDS[COMP_CWORD-1]}\" files words\n"
+           "    if [[ $COMP_CWORD -eq 1 && \"$cur\" != -* ]]; then\n"
            "        COMPREPLY=($(compgen -W \"" + command_names() + "\" -- \"$cur\") $(compgen -f -X '!*.calx' -- \"$cur\") $(compgen -d -- \"$cur\"))\n"
            "        return\n"
            "    fi\n"
-           "    case \"${COMP_WORDS[COMP_CWORD-1]}\" in\n" + values +
-           "    esac\n"
            "    case \"${COMP_WORDS[1]}\" in\n" + cases +
            "        -*) files=calx words=\"" + option_names(kBeforeFile) + "\" ;;\n"
            "        *) files=any words=\"\" ;;\n"
            "    esac\n"
+           "    if [[ \" $words \" == *\" $before \"* ]]; then\n"
+           "        case \"$before\" in\n" + values +
+           "        esac\n"
+           "    fi\n"
            "    if [[ \"$cur\" == -* || $files == none ]]; then\n"
            "        COMPREPLY=($(compgen -W \"$words\" -- \"$cur\"))\n"
            "    elif [ $files = folder ]; then\n"
@@ -624,7 +626,7 @@ std::string zsh() {
            "_calx() {\n"
            "    local -a commands\n"
            "    commands=(\n" + commands + "    )\n"
-           "    if (( CURRENT == 2 )); then\n"
+           "    if (( CURRENT == 2 )) && [[ $words[2] != -* ]]; then\n"
            "        _describe 'command' commands\n"
            "        _files -g '*.calx'\n"
            "        return\n"
@@ -638,12 +640,39 @@ std::string zsh() {
 }
 
 std::string fish() {
+    std::string values;
+    for (const Option& o : options()) {
+        if (takes(o, kBeforeFile) && *o.value) values += std::string(" ") + o.name;
+    }
     std::string out = "# calx completions for fish: `calx completions fish > ~/.config/fish/completions/calx.fish`\n"
+                      "function __calx_first\n"
+                      "    test (count (commandline -opc)) -eq 1\n"
+                      "end\n"
+                      "# Only options so far, and what comes after them.\n"
+                      "function __calx_before_file\n"
+                      "    set -l words (commandline -opc)\n"
+                      "    set -e words[1]\n"
+                      "    set -l value 0\n"
+                      "    for word in $words\n"
+                      "        if test $value = 1\n"
+                      "            set value 0\n"
+                      "            continue\n"
+                      "        end\n"
+                      "        switch $word\n"
+                      "            case" + values + "\n"
+                      "                set value 1\n"
+                      "            case '-*'\n"
+                      "            case '*'\n"
+                      "                return 1\n"
+                      "        end\n"
+                      "    end\n"
+                      "    return 0\n"
+                      "end\n"
                       "complete -c calx -f\n";
     for (const Command& c : kCommands) {
-        out += std::string("complete -c calx -n __fish_use_subcommand -a ") + c.name + " -d '" + c.about + "'\n";
+        out += std::string("complete -c calx -n __calx_first -a ") + c.name + " -d '" + c.about + "'\n";
     }
-    out += "complete -c calx -n '__fish_use_subcommand' -a '(__fish_complete_suffix .calx)'\n";
+    out += "complete -c calx -n '__calx_before_file' -a '(__fish_complete_suffix .calx)'\n";
     auto after = [](const std::string& commands) { return "complete -c calx -n '__fish_seen_subcommand_from " + commands + "'"; };
     for (const Command& c : kCommands) {
         Files files = files_of(c.name);
@@ -663,7 +692,7 @@ std::string fish() {
         if (value == "folder") option += " -a '(__fish_complete_directories)'";
         option += std::string(" -d '") + o.about + "'\n";
         out += after(o.commands) + option;
-        if (takes(o, kBeforeFile)) out += "complete -c calx -n __fish_use_subcommand" + option;
+        if (takes(o, kBeforeFile)) out += "complete -c calx -n __calx_before_file" + option;
     }
     return out;
 }
@@ -671,44 +700,48 @@ std::string fish() {
 std::string powershell() {
     std::string commands, cases, values;
     for (const auto& [value, names] : value_options()) {
-        std::string offer = value == "target"                       ? "'" + targets() + "'"
-                            : value == "level"                      ? "'" + cpu_names() + "'"
-                            : value == "file" || value == "folder" ? "$null"
-                                                                    : "''";
-        // -L and -l are two options.
-        for (const std::string& name : names) values += "        '" + name + "' { " + offer + " }\n";
+        std::string offer = value == "target"   ? "'none', '" + targets() + "'"
+                            : value == "level"  ? "'none', '" + cpu_names() + "'"
+                            : value == "file"   ? "'any', ''"
+                            : value == "folder" ? "'folder', ''"
+                                                : "'none', ''";
+        for (const std::string& name : names) values += "            '" + name + "' { " + offer + " }\n";
     }
     for (const Command& c : kCommands) {
         commands += std::string("        '") + c.name + "' = '" + c.about + "'\n";
         std::string words = std::string_view(c.name) == "completions" ? kShells : option_names(c.name);
-        // Null for a file, which is what these take unless an option has been started.
-        bool files = files_of(c.name) != Files::none;
-        cases += std::string("        '") + c.name + "' { " + (files ? "if ($wordToComplete -like '-*') { '" + words + "' } else { $null }" : "'" + words + "'") + " }\n";
+        Files files = files_of(c.name);
+        const char* kind = files == Files::calx ? "calx" : files == Files::any ? "any" : files == Files::folder ? "folder" : "none";
+        cases += std::string("        '") + c.name + "' { '" + kind + "', '" + words + "' }\n";
     }
     return "# calx completions for PowerShell: add `calx completions powershell | Out-String | Invoke-Expression` to $PROFILE\n"
            "Register-ArgumentCompleter -Native -CommandName calx -ScriptBlock {\n"
            "    param($wordToComplete, $commandAst, $cursorPosition)\n"
            "    $commands = [ordered]@{\n" + commands + "    }\n"
-           "    $words = @($commandAst.CommandElements | ForEach-Object { $_.ToString() })\n"
+           "    $words = @($commandAst.CommandElements | Where-Object { $_.Extent.StartOffset -lt $cursorPosition } | ForEach-Object { $_.ToString() })\n"
            "    $first = $words.Count -le 1 -or ($words.Count -eq 2 -and $wordToComplete -ne '')\n"
            "    $result = { param($text, $tip) [System.Management.Automation.CompletionResult]::new($text, $text, 'ParameterValue', $tip) }\n"
-           "    $files = {\n"
+           "    $files = { param($kind)\n"
            "        Get-ChildItem -Path \"$wordToComplete*\" -ErrorAction SilentlyContinue |\n"
-           "            Where-Object { $_.PSIsContainer -or $_.Extension -eq '.calx' -or $words[1] -eq 'replay' } |\n"
+           "            Where-Object { $_.PSIsContainer -or $kind -eq 'any' -or ($kind -eq 'calx' -and $_.Extension -eq '.calx') } |\n"
            "            ForEach-Object { $p = Resolve-Path -Relative $_.FullName; & $result $p $p }\n"
            "    }\n"
-           "    if ($first) {\n"
+           "    if ($first -and $wordToComplete -notlike '-*') {\n"
            "        $commands.Keys | Where-Object { $_ -like \"$wordToComplete*\" } | ForEach-Object { & $result $_ $commands[$_] }\n"
-           "        & $files\n"
+           "        & $files 'calx'\n"
            "        return\n"
            "    }\n"
            "    $before = if ($wordToComplete -eq '') { $words[-1] } else { $words[-2] }\n"
-           "    $options = switch -CaseSensitive ($before) {\n" + values +
-           "        default { switch ($words[1]) {\n" + cases +
-           "        default { if ($wordToComplete -like '-*' -and $words[1] -like '-*') { '" + option_names(kBeforeFile) + "' } else { $null } }\n"
-           "        } }\n"
+           "    $kind, $options = switch ($words[1]) {\n" + cases +
+           "        default { if ($words[1] -notlike '-*') { 'any', '' } else { 'calx', '" + option_names(kBeforeFile) + "' } }\n"
            "    }\n"
-           "    if ($null -eq $options) { & $files; return }\n"
+           "    if (($options -split ' ') -ccontains $before) {\n"
+           "        $kind, $options = switch -CaseSensitive ($before) {\n" + values +
+           "            default { $kind, $options }\n"
+           "        }\n"
+           "    }\n"
+           "    # With nothing to offer, PowerShell lists files by itself.\n"
+           "    if ($kind -ne 'none' -and $wordToComplete -notlike '-*') { & $files $kind; return }\n"
            "    $options -split ' ' | Where-Object { $_ -and $_ -like \"$wordToComplete*\" } | ForEach-Object { & $result $_ $_ }\n"
            "}\n";
 }
