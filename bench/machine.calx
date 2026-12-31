@@ -2,7 +2,7 @@
 // commit and the compiler, and where things are.
 import std.env
 import std.fs
-import std.json.{Json}
+import std.json.{Json, pretty}
 import std.path
 import std.process
 import std.process.{Command}
@@ -132,6 +132,27 @@ pub fn machine() -> Json {
 fn gib(n: u64, unit: u64) -> f64 {
     let bytes = f64.nearest(n) * f64.nearest(unit)
     return (bytes / 1073741824.0 * 10.0).rint() / 10.0
+}
+
+/// Stops when the folder a record is to go in isn't there, which is better known before the work.
+pub fn check_out(out: String) {
+    if let folder = path.parent_dir(out) {
+        if not fs.is_dir(folder.copy()) {
+            eprintln("can't write {out}: there's no folder {folder}")
+            process.exit(1)
+        }
+    }
+}
+
+/// Writes a record, if there's a file to write it to.
+pub fn write_out(out: String, record: own LinkedMap<String, Json>) {
+    if out.is_empty() {
+        return
+    }
+    if let err(e) = fs.write_text(out.copy(), "{pretty(Json.Object(record), 2)}\n") {
+        eprintln("can't write {out}: {e}")
+        process.exit(1)
+    }
 }
 
 /// `x` to `places` decimal places, as Python's `round(x, places)`.
