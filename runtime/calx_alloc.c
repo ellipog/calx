@@ -2072,6 +2072,8 @@ static cx_u64 now_ms(void) {
 static int large_lock;
 static cache_link* large_free[LARGE_CLASSES];
 static cx_usize cached;
+/* The sizes that a block was taken from the cache at. */
+static cx_u8 taken_again[LARGE_CLASSES];
 /* When the cached block that's kept its pages longest is due to give them back, or never. */
 static cx_u64 purge_due = (cx_u64)-1;
 
@@ -2172,6 +2174,7 @@ static void* take_cached(unsigned c, unsigned more, cx_usize* span, int* purged)
         if (b) {
             __atomic_store_n(&large_free[k], b->next, __ATOMIC_RELAXED);
             cached -= large_size(k);
+            taken_again[k] = 1;
             *span = large_size(k);
             *purged = (int)b->purged;
             return b;
@@ -2342,8 +2345,12 @@ static __attribute__((noinline)) void purge_now(void) { purge_cache(now_ms()); }
  * that's a little big costs nothing, where a new one adds to it: a table's arrays from an earlier
  * phase of the program serve the next phase's, whose sizes are seldom the same (CLX-318). More
  * than three sizes up, a small block takes one a bigger block would have, which then comes from
- * the system. Out of line, as large_release is, so cx_alloc and cx_free stay small enough to go
- * inside the loops that call them: a big block costs far more than the call. */
+ * the system. So one up to CUT_SIZES bigger that still has its pages is cut down: the block keeps
+ * the pages it needs, already there, and the rest go back to the system now, not after PURGE_MS
+ * with new pages taken meanwhile. A size that a cached block was taken for before is left whole:
+ * whatever asked again, such as a loop, will likely ask once more. Out of line, as large_release
+ * is, so cx_alloc and cx_free stay small enough to go inside the loops that call them: a big
+ * block costs far more than the call. */
 static inline cx_usize tls_span_slot(const void* p) {
     return (((cx_usize)p >> 13) ^ ((cx_usize)p >> 20)) & (TLS_SPAN_SLOTS - 1);
 }
@@ -2381,6 +2388,7 @@ static void flush_tls_large(heap* h) {
     purge_cache(now);
 }
 
+#define CUT_SIZES 7
 static __attribute__((noinline, cold)) void* large_alloc(cx_usize n) {
     cx_usize span = large_span(n);
     heap* h = &tls;
@@ -2410,6 +2418,22 @@ static __attribute__((noinline, cold)) void* large_alloc(cx_usize n) {
     cx_u64 now = now_ms();
     lock(&large_lock);
     if (n <= HUGE_BLOCK) p = take_cached(large_class(n), 3, &span, &purged);
+    if (!p && n <= HUGE_BLOCK) {
+        unsigned c = large_class(n);
+        for (unsigned k = c + 4; k <= c + CUT_SIZES && k < LARGE_CLASSES; k++) {
+            /* Those that gave their pages back are last in their list. */
+            if (taken_again[k] || !large_free[k] || large_free[k]->purged) continue;
+            cx_usize had;
+            p = take_cached(k, 0, &had, &purged);
+            taken_again[k] = 0;
+            span_put(p, span);
+            unlock(&large_lock);
+            drop_room((cx_u8*)p, span, had);
+            purge_cache(now);
+            tls_span_note(h, p, span);
+            return p;
+        }
+    }
     unlock(&large_lock);
     purge_cache(now);
     if (p) {

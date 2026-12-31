@@ -1,0 +1,53 @@
+// A big block freed once, whose size nothing asked for before, is cut down for smaller ones, which
+// keep the pages they need while the rest go back to the system. Each block is filled, and checked
+// whole after others were made, grown and freed around it.
+
+fn filled(n: usize, tag: u64) -> List<u64> {
+    var xs: List<u64> = []
+    xs.reserve(n)
+    for i in 0..n {
+        xs.push(tag + u64(i))
+    }
+    return xs
+}
+
+fn check(xs: List<u64>, tag: u64) {
+    for i in 0..xs.len() {
+        assert(xs[i] == tag + u64(i), "block {tag} changed at {i}")
+    }
+}
+
+// Sizes that halve, each freed before the next is made, with one of each kept.
+fn halves(tag: u64) -> usize {
+    var kept: List<List<u64>> = []
+    var n: usize = 1 << 20
+    var total: usize = 0
+    while n >= 8192 {
+        check(filled(n, tag), tag)
+        kept.push(filled(n / 2 - 1, tag + u64(n)))
+        kept.push(filled(n / 3, tag + u64(n) + 1))
+        n /= 2
+    }
+    // Grown back past what was cut off.
+    for i in 0..kept.len() {
+        let at = kept[i].len()
+        let first = kept[i][0]
+        for k in 0..at * 2 {
+            kept[i].push(first + u64(at + k))
+        }
+    }
+    for xs in kept {
+        check(xs, xs[0])
+        total += xs.len()
+    }
+    return total
+}
+
+fn main() {
+    println("{halves(1000)}")    // out: 5222364
+    var sums = [0usize; 4]
+    parallel for i in 0usize..4 {
+        sums[i] = halves(u64(i) << 40)
+    }
+    println("{sums[0] == sums[3]}")    // out: true
+}
