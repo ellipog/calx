@@ -59,7 +59,7 @@ struct IncrementalEmit {
     std::unordered_map<std::string, std::vector<std::string>> out_group_members;  // "__grp_<g>" -> member prefixes
     std::unordered_map<std::string, std::string> out_embed_consts; // embed CFile name -> const c_name
     std::vector<std::string> out_external_fns;  // what this run adds to `external_fns`
-    // A function this run calls that a cached object defines as `static`, so only a full build can
+    // A function this run calls that cached objects omitted or kept `static`, so only a full build can
     // link it. `emit_c` returns no files then.
     std::string out_needs_full;
 };
@@ -79,6 +79,8 @@ std::vector<CFile> emit_c(const Program& program, const Sources& sources, const 
 // comes with all of its own but its `Display`, which only what prints one uses. Each is worked out when
 // it's first asked for.
 struct Reached {
+    std::string hash;                  // of its own C, or how it's laid out, and of the names below
+    std::string c_name;                // a type's name in C, which no other type has
     std::vector<const Item*> fns;      // it calls these, or makes values of them
     std::vector<const Item*> consts;
     std::vector<const Type*> types;

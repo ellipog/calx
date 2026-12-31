@@ -56,6 +56,7 @@ A `Regex` keeps what its searches work out for the next one, so one that searche
 | `re.find(text) -> Match?` | The first match, as Python's `re.search` finds it |
 | `re.find_at(text, from: usize) -> Match?` | The first match that starts at byte `from` or after. `\b` and `^` see the text before `from`, so they mean what they would in the whole text |
 | `re.find_all(text) -> List<Match>` | Every match, one after another, none overlapping |
+| `re.find_all_spans_into(text, mut out)` | Appends the `(start, end)` byte offsets of each match in `find_all` order to a `List<(usize, usize)>`, without copying the matched text |
 | `re.count(text) -> usize` | How many `find_all` finds, without making them or copying their text |
 | `re.captures(text) -> Captures?`, `re.captures_at(text, from)` | The first match and its groups |
 | `re.captures_all(text) -> List<Captures>` | Every match and its groups |
@@ -79,6 +80,22 @@ fn main() ! RegexError {
     var date = try Regex.new(#"(\d{4})-(\d{2})"#)
     let c = date.full_captures("2026-11")!
     println("{c.get(1) ?? ""} {c.get(2) ?? ""}")    // out: 2026 11
+}
+```
+
+For byte ranges alone, `find_all_spans_into` appends to the list you give it. Each range starts at the first byte of a match and ends just past its last byte, so `text[start..end]` gives the match. With no matches the list stays as it was. Use `clear()` between searches to keep the allocated space and start again.
+
+```calx
+import std.regex.{Regex}
+
+fn main() {
+    var digits = Regex.new("[0-9]+")!
+    var spans: List<(usize, usize)> = []
+    digits.find_all_spans_into("\u{E9}12 3", mut spans)
+    println("{spans}")    // out: [(2, 4), (5, 6)]
+    spans.clear()
+    digits.find_all_spans_into("7", mut spans)
+    println("{spans}")    // out: [(0, 1)]
 }
 ```
 
@@ -187,7 +204,7 @@ A count is at most 100000, and a pattern compiles to at most 2000000 instruction
 | Method | As Python's |
 | --- | --- |
 | `find(text)`, `find_at(text, from)`, `is_match(text)`, `captures(text)` | `p.search(text)` and `p.search(text, pos)`, and the groups of the match it finds |
-| `find_all(text)`, `captures_all(text)`, `count(text)` | `p.finditer(text)`: an empty match right after a match is one, unless that match was empty too |
+| `find_all(text)`, `find_all_spans_into(text, mut out)`, `captures_all(text)`, `count(text)` | `p.finditer(text)`: an empty match right after a match is one, unless that match was empty too |
 | `match_start(text)`, `captures_start(text)`, `full_match(text)`, `full_captures(text)` | `p.match(text)` and `p.fullmatch(text)` |
 | `replace(text, with)`, `replace_all(text, with)` | `p.sub(with, text, count=1)` and `p.sub(with, text)`, with Python's templates |
 | `replace_with(text, f)`, `replace_all_with(text, f)` | `p.sub(f, text, count=1)` and `p.sub(f, text)` with a function |

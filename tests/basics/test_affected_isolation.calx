@@ -1,0 +1,145 @@
+// The tests `calx test --affected` runs are kept apart from each other as those of a plain run are: each
+// starts with nothing the others left in memory, whatever came of them, and a panic, a crash or an exit ends
+// only the test it's in. The same functions called one after another in one program do see what the others
+// left. There are more than four of each kind, as few tests and many are run in different ways on some systems.
+// mode: once
+import std.env.{variable}
+import std.fs.{remove_dir_all, temp_dir, write_text}
+import std.process.{Command}
+
+const PROGRAM: str = #"
+import std.memory.{Global}
+import std.process.{exit}
+
+struct Seen {
+    count: i32
+}
+
+// How many called this before in the same process.
+fn before() -> i32 {
+    unsafe {
+        let n = if let s = Global<Seen>.take() { s.count } else { 0 }
+        Global<Seen>.put(Seen { count: n + 1 })
+        return n
+    }
+}
+
+@test
+fn first() {
+    assert(before() == 0)
+}
+
+@test
+fn panics() {
+    assert(before() == 0)
+    panic("on purpose")
+}
+
+@test
+fn second() {
+    assert(before() == 0)
+}
+
+@test
+fn crashes() {
+    assert(before() == 0)
+    let nowhere: usize = 8
+    println("{unsafe { nowhere.to_ptr<i64>().read() }}")
+}
+
+@test
+fn third() {
+    assert(before() == 0)
+}
+
+@test
+fn leaves() {
+    assert(before() == 0)
+    exit(7)
+}
+
+@test
+fn fourth() {
+    assert(before() == 0)
+}
+
+fn half(n: i32) -> i32 {
+    return n / 2
+}
+
+@test
+fn pure_one() {
+    assert(half(4) == 2)
+}
+
+@test
+fn pure_two() {
+    assert(half(5) == 2)
+}
+
+@test
+fn pure_bad() {
+    assert(half(6) == 2)
+}
+
+@test
+fn pure_three() {
+    assert(half(7) == 3)
+}
+
+@test
+fn pure_four() {
+    assert(half(8) == 4)
+}
+
+@test
+fn pure_five() {
+    assert(half(9) == 4)
+}
+
+fn main() {
+    let a = before()
+    let b = before()
+    println("in one process: {a} {b}")
+}
+"#
+
+// What a run says of each test, and the counts, without how long it took or how a crash ended.
+fn run(dir: String, args: List<String>) -> String {
+    var all: List<String> = ["test", "t.calx"]
+    all.extend(args)
+    let o = Command.new(variable("CALX") ?? String("calx")).args(all).dir(dir.copy()).env("CALX_CACHE", "{dir}/cache").output()!
+    var out = List<String>()
+    for line in "{o.error_text()}{o.text()}".lines() {
+        if line.starts_with("ok ") {
+            out.push(line[2..line.len()].trim())
+        } else if line.starts_with("FAIL ") {
+            out.push("{line[5..line.len()].split(":")[0].trim()}!")
+        } else if line.contains(" passed, ") {
+            out.push(line.split(" (")[0].copy())
+        } else if line.contains("error: ") {
+            out.push(line.copy())
+        }
+    }
+    return out.join(" ")
+}
+
+fn main() {
+    let dir = temp_dir()!
+    write_text("{dir}/t.calx", String(PROGRAM))!
+    let o = Command.new(variable("CALX") ?? String("calx")).args(["run", "t.calx"]).dir(dir.copy()).output()!
+    print("{o.text()}{o.error_text()}")    // out: in one process: 0 1
+
+    let plain = run(dir.copy(), [])
+    println(plain)
+    // out: first panics! second crashes! third leaves! fourth pure_one pure_two pure_bad! pure_three pure_four pure_five 9 passed, 4 failed
+    println("{run(dir.copy(), ["--all", "--no-cache"]) == plain} {run(dir.copy(), ["--affected"]) == plain}")    // out: true true
+    // Those that share something always run, those that failed run again, and the rest are left out.
+    println(run(dir.copy(), ["--affected"]))
+    // out: first panics! second crashes! third leaves! fourth pure_bad! 4 passed, 4 failed, 5 unchanged
+    println("{run(dir.copy(), ["--all"]) == plain}")    // out: true
+    // A change to what the rest use brings them back, beside those.
+    write_text("{dir}/t.calx", PROGRAM.replace("return n / 2", "return n / 2 + 0"))!
+    println("{run(dir.copy(), ["--affected"]) == plain}")    // out: true
+    remove_dir_all(dir)!
+}

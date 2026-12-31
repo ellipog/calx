@@ -43,7 +43,7 @@ fn main() {
     println("{r2.status.success()} {r2.text().trim_end()}")      // out: true 399999 1999
 
     // A program that takes only small blocks reads CALX_ALLOC_LOW_MEM too, as it frees them. It
-    // says whether it runs on Calx's allocator, and whether the setting is on.
+    // checks how many blocks of each size a thread keeps before sharing them.
     let small_prog = #"
         extern "C" {
             fn cx_alloc_trim_test(what: i32, n: usize) -> usize
@@ -56,6 +56,16 @@ fn main() {
             }
             let real = unsafe { cx_alloc_trim_test(0, 0) } == 1
             let low = unsafe { cx_alloc_trim_test(6, 0) } == 1
+            if real {
+                // One 64 KiB page or at least 16 blocks, a quarter of that in low memory mode.
+                for n in [16usize, 24, 32, 48, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 448, 512,
+                          640, 768, 896, 1024, 1280, 1536, 1792, 2048, 2560, 3072, 3584, 4096, 5120, 6144,
+                          7168, 8192, 10240, 12288, 14336, 16384, 20480, 24576, 28672, 32768] {
+                    let blocks = (65536usize / n).max(16)
+                    let limit = unsafe { cx_alloc_trim_test(7, n) }
+                    assert(limit == if low { blocks / 4 } else { blocks }, "{n} bytes kept {limit} blocks")
+                }
+            }
             println("{xs.len()} {real} {low}")
         }
         "#
@@ -63,9 +73,13 @@ fn main() {
     let small_built = Command.new(calx.copy()).args(["build", "--release", "small_env.calx", "-o", "small{exe}"]).dir(dir.copy()).output()!
     assert(small_built.status.success())
     let small = "{dir}{s}small{exe}"
-    let on = Command.new(small.copy()).env("CALX_ALLOC_LOW_MEM", "1").output()!.text().trim_end()
-    let off = Command.new(small.copy()).env("CALX_ALLOC_LOW_MEM", "0").output()!.text().trim_end()
-    println("{on == "100 true true" or on == "100 false false"} {off.ends_with(" false")}")   // out: true true
+    for setting in ["1", "0", "10"] {
+        let checked = Command.new(small.copy()).env("CALX_ALLOC_LOW_MEM", setting).output()!
+        assert(checked.status.success(), checked.error_text())
+        let got = checked.text().trim_end()
+        let want = if setting == "1" { "100 true true" } else { "100 true false" }
+        assert(got == want or got == "100 false false", got)
+    }
 
     // On Linux, CALX_HUGEPAGES asks for huge pages for the range small blocks are cut from: a program
     // that takes only small blocks then has a mapping with the flag `hg`, and none without the

@@ -1,4 +1,4 @@
-/* LZ4 as lz4-java's LZ4BlockOutputStream writes it and LZ4BlockInputStream reads it, behind
+/* LZ4 raw blocks for standard frames, and the Java block streams behind
  * std.lz4 (D118): what vanilla stores region-file chunks as when server.properties says
  * region-file-compression=lz4. Linked only into programs that call it. Written from the LZ4 block
  * format and the XXH32 spec, and checked against lz4-java 1.10.1, the version vanilla ships.
@@ -48,6 +48,7 @@ static inline cx_u32 rotl(cx_u32 v, int k) { return v << k | v >> (32 - k); }
 static inline cx_u32 round32(cx_u32 v, cx_u32 lane) { return rotl(v + lane * P2, 13) * P1; }
 
 cx_u32 cx_lz4_xxh32(const cx_u8* p, cx_usize n, cx_u32 seed) {
+    if (!n) p = (const cx_u8*)"";
     const cx_u8* end = p + n;
     cx_u32 h;
     if (n >= 16) {
@@ -128,10 +129,19 @@ static inline cx_u8* put_sequence(cx_u8* op, const cx_u8* lit, const cx_u8* end,
     return op;
 }
 
-/* Compresses a block of at most BLOCK bytes, and gives the length. Positions in the table are
- * from the block's start, so they fit 16 bits, and every distance is under 65536. The output has
- * room for the worst case, n + n/255 + 16, and 16 more. */
-static cx_usize compress_block(const cx_u8* src, cx_usize n, cx_u8* dst, cx_u16* table) {
+/* The low 16 bits name a position within the last 64 KiB. For larger blocks
+ * a stale entry may name a different position, so always compare the bytes.
+ * `big` is whether a block can be larger, a constant, so the Java blocks don't check.
+ * As before, distance zero isn't a match. */
+static inline const cx_u8* candidate(const cx_u8* src, const cx_u8* ip, cx_u16* slot, int big) {
+    cx_usize at = (cx_usize)(ip - src);
+    cx_u16 old = *slot;
+    *slot = (cx_u16)at;
+    return !big || at < BLOCK ? src + old : ip - (cx_u16)(at - old);
+}
+
+/* The output has room for the worst case, n + n/255 + 16, and 16 more. */
+static inline __attribute__((always_inline)) cx_usize compress_block(const cx_u8* src, cx_usize n, cx_u8* dst, cx_u16* table, int big) {
     cx_u8* op = dst;
     const cx_u8* anchor = src;
     const cx_u8* end = src + n;
@@ -148,10 +158,11 @@ static cx_usize compress_block(const cx_u8* src, cx_usize n, cx_u8* dst, cx_u16*
                 if (ip > mf_limit) goto last;
                 cx_u32 seq = load32(ip);
                 cx_u32 h = hash4(seq);
-                ref = src + table[h];
-                table[h] = (cx_u16)(ip - src);
+                ref = candidate(src, ip, &table[h], big);
                 if (ref < ip && load32(ref) == seq) break;
-                ip += tries++ >> 6;
+                cx_usize step = tries++ >> 6;
+                if (step > (cx_usize)(mf_limit - ip)) goto last;
+                ip += step;
             }
             while (ip > anchor && ref > src && ip[-1] == ref[-1]) ip--, ref--;
             for (;;) {
@@ -164,8 +175,7 @@ static cx_usize compress_block(const cx_u8* src, cx_usize n, cx_u8* dst, cx_u16*
                 /* A match right after a match goes out with no literals. */
                 cx_u32 seq = load32(ip);
                 cx_u32 h = hash4(seq);
-                ref = src + table[h];
-                table[h] = (cx_u16)(ip - src);
+                ref = candidate(src, ip, &table[h], big);
                 if (!(ref < ip && load32(ref) == seq)) break;
             }
             ip++;
@@ -196,7 +206,7 @@ cx_usize cx_lz4_compress(const cx_u8* in, cx_usize n, cx_u8* out) {
     cx_u8* op = out;
     for (cx_usize at = 0; at < n;) {
         cx_usize k = n - at < BLOCK ? n - at : BLOCK;
-        cx_usize c = compress_block(in + at, k, op + HEADER, table);
+        cx_usize c = compress_block(in + at, k, op + HEADER, table, 0);
         int method = 0x20;
         if (c >= k) {
             memcpy(op + HEADER, in + at, k);
@@ -336,6 +346,105 @@ static int decode_block(const cx_u8* ip, cx_usize n, cx_usize avail, cx_u8* dst,
     }
 }
 
+/* Raw blocks carry neither a length nor a checksum. The caller provides
+ * n + n/255 + 32 bytes for the compressor, including its copy slack. */
+cx_usize cx_lz4_compress_block(const cx_u8* src, cx_usize n, cx_u8* out) {
+    if (!n) {
+        out[0] = 0;
+        return 1;
+    }
+    cx_u16 table[1 << HASH_LOG];
+    return n > BLOCK ? compress_block(src, n, out, table, 1) : compress_block(src, n, out, table, 0);
+}
+
+/* Read a literal or match length, checking the sum on 32-bit targets too. */
+static inline int block_length(const cx_u8** src, const cx_u8* end, cx_usize* len) {
+    cx_u32 b;
+    do {
+        if (*src == end) return -2;
+        b = *(*src)++;
+        if (*len > (cx_usize)-1 - b) return -1;
+        *len += b;
+    } while (b == 255);
+    return 0;
+}
+
+/* Unlike the Java reader, a raw block does not tell us its output size, never
+ * uses offset zero and can refer to the last 65535 bytes of a linked frame.
+ * Only the bytes at dst[0..room) may be changed. History is immediately before dst.
+ * Returns the byte count, -1 for corrupt input, -2 for truncation or -3 for a full output. */
+cx_i64 cx_lz4_decode_block(const cx_u8* in, cx_usize n, cx_u8* dst, cx_usize room, cx_usize history) {
+    if (!n) return -2;
+    const cx_u8* ip = in;
+    const cx_u8* end = in + n;
+    cx_usize pos = 0, last = 0;
+    int matched = 0;
+#ifndef __wasm__
+    /* Extra stores must never touch unread input. Compare distances instead
+     * of adding lengths to addresses, which could wrap. */
+    __UINTPTR_TYPE__ src = (__UINTPTR_TYPE__)in, out = (__UINTPTR_TYPE__)dst;
+    int separate = out < src ? room <= src - out : n <= out - src;
+#endif
+    for (;;) {
+        if (ip == end) return -2;
+        cx_u32 token = *ip++;
+        cx_usize ll = token >> 4;
+#ifndef __wasm__
+        /* A short sequence needs at most 14 literals and two offset bytes,
+         * then produces at most 14 + 18 bytes. This cannot be the final
+         * literal run. The regular path handles extensions and small offsets. */
+        if (separate && ll < 15 && (token & 15) < 15 && end - ip >= 16 && room - pos >= 32) {
+            cx_usize dist = (cx_usize)ip[ll] | (cx_usize)ip[ll + 1] << 8;
+            if (dist >= 16) {
+                cx_usize start = pos + ll;
+                if (dist > start && dist - start > history) return -1;
+                copy16(dst + pos, ip);
+                cx_u8* op = dst + start;
+                const cx_u8* from = op - dist;
+                /* Keep these copies separate. The last two bytes can come
+                 * from the first copy when the distance is 16 or 17. */
+                copy16(op, from);
+                memcpy(op + 16, from + 16, 2);
+                ip += ll + 2;
+                last = start;
+                matched = 1;
+                pos = start + (token & 15) + MIN_MATCH;
+                continue;
+            }
+        }
+#endif
+        if (ll == 15) {
+            int error = block_length(&ip, end, &ll);
+            if (error) return error;
+        }
+        if (ll > (cx_usize)(end - ip)) return -2;
+        if (ll > room - pos) return -3;
+        if (ll) {
+            memcpy(dst + pos, ip, ll);
+            pos += ll;
+            ip += ll;
+        }
+        if (ip == end) {
+            if (matched && (ll < LAST_LITERALS || pos - last < MF_LIMIT)) return -1;
+            return (cx_i64)pos;
+        }
+        if (end - ip < 2) return -2;
+        cx_usize dist = (cx_usize)ip[0] | (cx_usize)ip[1] << 8;
+        ip += 2;
+        if (!dist || (dist > pos && dist - pos > history)) return -1;
+        cx_usize ml = (token & 15) + MIN_MATCH;
+        if (ml == 15 + MIN_MATCH) {
+            int error = block_length(&ip, end, &ml);
+            if (error) return error;
+        }
+        if (ml > room - pos) return -3;
+        last = pos;
+        matched = 1;
+        copy_match(dst + pos, dist, ml, room - pos - ml >= 32);
+        pos += ml;
+    }
+}
+
 /* --- the stream ---------------------------------------------------------------------------- */
 
 static inline cx_u32 get32(const cx_u8* p) {
@@ -403,7 +512,7 @@ cx_i32 cx_lz4_decode(const cx_u8* in, cx_usize n, cx_usize* state, cx_u8* out, c
             cx_u8* aside = (cx_u8*)cx_alloc(olen);
             cx_i32 s = block_to(h + HEADER, method, clen, avail, olen, check, aside);
             if (s == 0) {
-                memcpy(out + len, aside, end - len);
+                if (end != len) memcpy(out + len, aside, end - len);
                 state[1] = end;
             }
             cx_free(aside, olen);

@@ -48,7 +48,7 @@ fn main() {
 
 | Item | Does |
 | --- | --- |
-| `Heap.new(limit: usize = 0) -> Heap` | A heap that holds up to `limit` bytes, rounded up to a MiB, or 1 GiB, the most a heap can, for 0. Its memory is taken from the system as it's used. Panics when 1024 heaps are in use |
+| `Heap.new(limit: usize = 0) -> Heap` | A heap that holds up to `limit` bytes, rounded up to a MiB, or the [platform maximum](#memory) for 0. Panics when all reserved slots are in use or the system can't provide the memory |
 | `h.run(f: F, fuel: i64 = -1) -> O ! Stop` | Runs `f` in the heap with `fuel` ticks and gives back a copy of what it gives, made outside the heap. The heap is reset after each call, so each one starts with it empty |
 | `h.used() -> usize`, `h.peak() -> usize`, `h.limit() -> usize` | The bytes its blocks hold now, the most they've held at once, and the bytes it can hold |
 | `Slots.start(heap: Heap, f: F, fuel: i64 = -1) -> Slots? ! Stop` | Runs a load function that returns `bool`. Only `true` publishes the [registration slots](#registration-slots) |
@@ -395,7 +395,8 @@ What a call can reach is only memory, so resetting its heap is enough to undo it
 - What a call or a read is given or gives back, and an instance's state and input, can't be or hold a pointer, a `Sender`, a `Receiver`, a `Thread`, a `Library`, an `Arena`, a `Shared` value, a `dyn` value, or a type marked `@handle`, such as a `Heap`.
 - A closure can't read a captured value that holds a `Shared`, a `Sender`, a `Receiver`, an `Arena`, an `ArenaList` or a `dyn` value.
 - A `Heap` can run one call at a time: calling `run` on a heap from inside its own call, or from two threads at once, panics, as do resetting and freeing a heap while a call is running in it.
-- Inside a call, `Thread.spawn` panics, since the thread would outlive the heap, and so does sending to or making a sender for a queue made outside it. A `parallel for` runs on the call's own thread, one iteration after another, with the result it would have on many.
+- Inside a call, `Thread.spawn` panics, since the thread would outlive the heap. A `parallel for` runs on the call's own thread, one iteration after another, with the result it would have on many.
+- A call can only use queues made in its own heap. Even in a host callback, [copying a value that holds a sender](thread.md#queues) shares that sender, so it panics for a host queue even if the callback sends nothing. An optional sender set to `none` has nothing to share. Keep the queue in the host and return the data for the host to send.
 
 ```calx
 import std.plugin.{Heap}
@@ -420,7 +421,9 @@ What a call wrote to a file, a socket or standard output stays written. Handles 
 
 ## Memory
 
-- The heaps share one range the program reserves the first time it makes one, 1 GiB for each of up to 1024, and take memory from the system for it as they're used. Resetting a heap gives back all it took past its first MiB.
+- The first heap reserves a shared range of addresses for up to 1024 heaps of 1 GiB each. On iOS the maximum is 32 heaps of 64 MiB each, and on 32-bit targets it's 16 heaps of 32 MiB each.
+- If the range won't fit, the runtime halves the number of slots until it can reserve them or even one slot fails. Each heap keeps its full size limit. Dropping a heap frees its slot for reuse.
+- Heaps take memory from the system as they use it. Resetting a heap gives back all it took past its first MiB.
 - A debug build still checks at the end that everything was freed, after any number of plugin panics. A heap the program never dropped counts as memory that wasn't.
 
 ## In C
@@ -429,10 +432,10 @@ The compiler writes each instance of `Heap.run`, `Instance.start`, `Instance.cal
 
 | Function | Does |
 | --- | --- |
-| `cx_u64 cx_plugin_heap_new(cx_usize limit)` | Makes a heap of up to `limit` bytes, 0 for 1 GiB. Gives 0 when no more can be made |
+| `cx_u64 cx_plugin_heap_new(cx_usize limit)` | Makes a heap of up to `limit` bytes, 0 for the platform maximum. Gives 0 when no more can be made |
 | `cx_bool cx_plugin_call(cx_u64 heap, cx_i64 fuel, void (*run)(void*), void* arg)` | Runs `run(arg)` with every allocation on the thread taken from `heap`, and `fuel` ticks, or the thread's own for a negative `fuel`. Gives 1 if it returned, or 0 if it panicked or ran out, with the heap reset and the panic kept for `cx_panic_caught` |
 | `void cx_plugin_heap_reset(cx_u64 heap)` | Forgets every block in the heap and gives its memory back |
-| `void cx_plugin_heap_free(cx_u64 heap)` | Frees the heap and its range |
+| `void cx_plugin_heap_free(cx_u64 heap)` | Frees the heap and makes its slot available again |
 | `cx_usize cx_plugin_heap_info(cx_u64 heap, cx_u32 what)` | Its bytes in use (0), blocks in use (1), bytes taken from the system (2), most bytes in use at once (3), and limit (4) |
 | `cx_usize cx_plugin_memory(cx_u32 what)` | The bytes every heap has taken from the system (0), and how many heaps there are (1) |
 | `void cx_fuel_set(cx_i64 fuel)`, `cx_i64 cx_fuel_left(void)` | Give this thread `fuel` ticks, or no limit for a negative `fuel`, and read what's left, or -1 for no limit |

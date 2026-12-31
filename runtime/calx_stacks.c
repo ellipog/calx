@@ -595,8 +595,9 @@ static cx_usize settle_link(cx_u64* calls, cx_usize n) {
 
 /* The unwinder reads the stack by the tables every function has, and the handler's own frames come
  * first, up to `pc`, where the signal's context says the thread was. If the tables are wrong for
- * there, it can read memory that isn't there: then what it had found so far is kept. Gives how
- * many it found, from `pc` out, which is one if it found no more. */
+ * there, it can read memory that isn't there, or find a signature that's wrong (`CX_WALK_ILL`): then
+ * what it had found so far is kept. Gives how many it found, from `pc` out, which is one if it found
+ * no more. */
 static int walk_from(cx_look* s, uintptr_t pc) {
     memset(s->frames, 0, sizeof s->frames);
     sigjmp_buf back;
@@ -806,10 +807,17 @@ static void look_outside(cx_look* s) {
 }
 
 #ifdef CX_STATICLIB
-/* A program has a handler for a bad memory access in a walk from its start (calx_rt.c). A library's
- * host has its own, or none, so the library has one while a look runs. */
+/* A program has a handler for a fault in a walk from its start (calx_rt.c). A library's host has its
+ * own, or none, so the library has one while a look runs. */
 static void look_fault(int sig, siginfo_t* info, void* context);
-static handler faults[2] = {{.sig = SIGSEGV, .mine = look_fault}, {.sig = SIGBUS, .mine = look_fault}};
+static handler faults[] = {
+    {.sig = SIGSEGV, .mine = look_fault},
+    {.sig = SIGBUS, .mine = look_fault},
+#ifdef CX_WALK_ILL
+    {.sig = SIGILL, .mine = look_fault},
+#endif
+};
+#define FAULTS (sizeof faults / sizeof faults[0])
 
 static void look_fault(int sig, siginfo_t* info, void* context) {
     if (info->si_code > 0 && on_own_thread() && cx_fault_to) {
@@ -817,7 +825,8 @@ static void look_fault(int sig, siginfo_t* info, void* context) {
         cx_fault_to = NULL;
         siglongjmp(*to, 1);
     }
-    const handler* h = &faults[sig == SIGBUS];
+    const handler* h = faults;
+    while (h->sig != sig) h++;
     if (pass_on(h, info, context)) return;
     /* What faulted runs again, and the system ends the program as it would have. */
     sigaction(sig, &h->was, NULL);
@@ -937,8 +946,7 @@ cx_u8* cx_stacks_look(cx_u64 only, cx_u64 ns) {
     void* fault = AddVectoredExceptionHandler(1, look_fault);
 #elif !defined(_WIN32)
 #if defined(CX_STATICLIB) && !defined(__APPLE__)
-    handler_in(&faults[0]);
-    handler_in(&faults[1]);
+    for (size_t i = 0; i < FAULTS; i++) handler_in(&faults[i]);
 #endif
     handler_in(&urgent);
 #endif
@@ -973,8 +981,7 @@ cx_u8* cx_stacks_look(cx_u64 only, cx_u64 ns) {
 #if defined(CX_STATICLIB) && !defined(__APPLE__)
     /* Or the next look does. */
     if (!reading) {
-        handler_out(&faults[0], out_by);
-        handler_out(&faults[1], out_by);
+        for (size_t i = 0; i < FAULTS; i++) handler_out(&faults[i], out_by);
     }
 #else
     (void)reading;

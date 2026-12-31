@@ -1,0 +1,66 @@
+// `visit` looks at 64 bytes at a time, for all the fields in them. Made-up rows, with quotes, doubled
+// quotes, line breaks in quotes and quotes where they mean nothing, at every place in those 64, must
+// come as `parse` reads them, and the line after each row must count every break before it.
+import std.csv.{Visitor, parse, visit}
+
+struct Rows {
+    row: List<String> = []
+    rows: List<List<String>> = []
+    line: usize = 1
+}
+
+impl Visitor for Rows {
+    fn field(mut self, column: usize, value: String) {
+        assert(column == self.row.len())
+        self.row.push(value.copy())
+    }
+
+    fn end_row(mut self, width: usize, line: usize) {
+        assert(width == self.row.len())
+        self.rows.push(self.row.copy())
+        self.row.clear()
+        self.line = line
+    }
+}
+
+fn next(seed: mut u64) -> usize {
+    seed = seed ^ (seed << 13)
+    seed = seed ^ (seed >> 7)
+    seed = seed ^ (seed << 17)
+    return usize.wrap(seed >> 11)
+}
+
+fn breaks(text: String) -> usize {
+    var n: usize = 0
+    for i in 0..text.len() {
+        let b = text.byte_at(i)
+        if b == b'\r' or (b == b'\n' and (i == 0 or text.byte_at(i - 1) != b'\r')) {
+            n += 1
+        }
+    }
+    return n
+}
+
+fn main() {
+    let parts: List<String> = [
+        "a", "word", "é", "東京", ",", ",", ",", ";", "\n", "\r\n", "\r", "\"", "\"\"", ",\"", "\",", "\"\n",
+        "\"\r\n", " ", "0123456789", "a longer run of plain text here", ",,,,,,,,", "\"quoted, text\"",
+        ",\"x\"\"y\"\"z\",", ",\"two\nlines\",", ",\"cr\r\nlf\",",
+    ]
+    var seed: u64 = 88172645463325252
+    for _ in 0..6000 {
+        // Which parts there are differs from text to text, so some have few quotes and some many.
+        let kinds = 6 + next(mut seed) % (parts.len() - 5)
+        let first = next(mut seed) % parts.len()
+        var text = String()
+        for _ in 0..next(mut seed) % 90 {
+            text.push_str(parts[(first + next(mut seed) % kinds) % parts.len()])
+        }
+        let d = if next(mut seed) % 5 == 0 { ';' } else { ',' }
+        var got = Rows {}
+        visit(text, mut got, d)
+        assert(got.rows == parse(text, d), text)
+        assert(got.line == breaks(text) + 1, text)
+    }
+    println("all as parse gives them")    // out: all as parse gives them
+}

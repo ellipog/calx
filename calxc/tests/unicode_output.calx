@@ -1,0 +1,48 @@
+// Run with CALXC naming the native compiler and the C++ compiler running tests/run.calx.
+// mode: once
+// file: main.calx
+import std.env.{os, script, variable}
+import std.fs.{is_file, make_dir_all, remove_dir_all, temp_dir}
+import std.path.{join, parent_dir}
+import std.process.{Command}
+
+fn main() {
+    let dir = temp_dir()!
+    let win = os() == "windows"
+    let ext = if win { ".exe" } else { "" }
+    let native = Command.new(variable("CALXC") ?? String("calxc")).dir(parent_dir(script()!)!)
+    let cmd = native.env("CALX_CACHE", join(dir, "cache")).env("CALXC_NO_CACHE", "0")
+    // Same input, new output. Cover a fresh write, cache restores and missing parents.
+    var warm = false
+    for stem in ["año", "雪", "tools 🛠"] {
+        let folder = if warm { join(join(dir, stem), "bin") } else { dir.copy() }
+        let path = join(folder, "{stem}{ext}")
+        let out = cmd.copy().args(["build", "--timings", "--release", "sample.calx", "-o", path.copy()]).output()!
+        let hit = out.error_text().contains("nothing changed")
+        let file = is_file(path) and (not win or is_file(join(folder, "{stem}.pdb")))
+        var ran = false
+        if file {
+            let run = Command.new(path.copy()).output()!
+            ran = run.status.success() and run.text().trim_end() == "ok"
+        }
+        println("{out.status.success()} {hit == warm} {file} {ran}")
+        // out: true true true true
+        // out: true true true true
+        // out: true true true true
+        warm = true
+    }
+    var rejected = true
+    if win {
+        let blocked = join(dir, "占用.pdb")
+        make_dir_all(blocked)!
+        let denied = cmd.args(["build", "--release", "sample.calx", "-o", join(dir, "占用.exe")]).output()!
+        rejected = not denied.status.success() and denied.error_text().contains("占用.pdb")
+    }
+    remove_dir_all(dir)!
+    println("{rejected}")    // out: true
+}
+
+// file: sample.calx
+fn main() {
+    println("ok")
+}

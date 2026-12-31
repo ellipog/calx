@@ -27,6 +27,7 @@ add_executable(calx
     src/check.cpp
     src/emit.cpp
     src/eval_fast.cpp
+    src/affected.cpp
     src/contracts.cpp
     src/contracts_runtime.cpp
     src/analyze.cpp

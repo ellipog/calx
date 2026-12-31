@@ -23,8 +23,9 @@ Installing Calx, then learning it by building one small program, `stash`, which 
 6. [Packages](guide/packages.md): code from another folder or git repository, with `calx.toml`, path and git dependencies, `calx.lock`, builds that work offline, and the C and C++ a package compiles
 7. [Coming from Python](guide/from-python.md): the Python a script reaches for next to the Calx that does the same, from text, lists and files to JSON, CSV, the web and dates, and where Calx differs on purpose
 8. [A library for C and .NET](guide/native-hosts.md): what a C-ABI library should promise its host, with numbers for handles, statuses, structs that can grow and callbacks that stop when they're told to, and hosts in C and C#
-9. [Between two threads](guide/queues.md): a queue with a fixed amount of room between a thread that can't wait and one that may be slow, what goes when it's full, pictures that stay where they are, and ending both without losing anything
-10. [A callback that can't wait](guide/callbacks.md): a sound recorder whose callback the compiler checks, what happens when something it calls starts to allocate, samples that stay where they are until the disk is done with them, and how a mistake in that is found
+9. [Finding mistakes](guide/finding-mistakes.md): one small program checked with made-up inputs, in every order things can happen in, on a network in memory, and after each change only where it matters
+10. [Between two threads](guide/queues.md): a queue with a fixed amount of room between a thread that can't wait and one that may be slow, what goes when it's full, pictures that stay where they are, and ending both without losing anything
+11. [A callback that can't wait](guide/callbacks.md): a sound recorder whose callback the compiler checks, what happens when something it calls starts to allocate, samples that stay where they are until the disk is done with them, and how a mistake in that is found
 
 ### Reference
 
@@ -102,7 +103,7 @@ The `std` modules, one page each ([modules](reference/modules.md#the-standard-li
 23. [std.palette](std/palette.md): Minecraft's paletted containers, a chunk section's block states and biomes, grown, sent, saved and loaded as Java Edition 26.3 does them
 24. [std.zip](std/zip.md): zip archives read from memory or an open file and written in memory, with Zip64, file modes, and extracting that no path can climb out of
 25. [std.tar](std/tar.md): tar archives, plain, gzipped, bzip2'd, xz'd or zstd'd, read and written in memory, or an entry at a time to and from files, sockets and zstd streams: ustar, GNU long names and pax headers, links and modes
-26. [std.memory](std/memory.md): giving the system back the memory freed values held with `trim`, atomic memory fences, `uninit` stack scratch values, and `Global`, one value of a type for the whole process, which C's callbacks reach
+26. [std.memory](std/memory.md): giving the system back the memory freed values held with `trim`, `swap` and `replace` for values where they are, atomic memory fences, `uninit` stack scratch values, and `Global`, one value of a type for the whole process, which C's callbacks reach
 27. [std.path](std/path.md): paths as text, joined, taken apart, normalized and matched against globs such as `src/**/*.calx`, with Windows drives and shares
 28. [std.json](std/json.md): JSON parsed into a tree with the line and column of any mistake, read by JSON Pointers, written compact or indented with keys in order or sorted, exact 64-bit integers, and `@json`, which reads and writes a struct from its fields' types
 29. [std.regex](std/regex.md): regular expressions in Rust's syntax, found, counted, captured, replaced and split in time linear in the text, with Unicode classes and case folding; and Python's `re` as it is, with `Regex.python`
@@ -187,7 +188,8 @@ Hash tables that iterate in exactly the order Java's or fastutil's do, for code 
 
 1. [Roadmap](roadmap.md): what's built, what's being built now, and what comes after
 2. [Calx spec](CALX_SPEC.md): the design of every feature that isn't built yet
-3. [Fewer allocations and copies](design-notes/fewer-allocations.md): what the compiler does so that code allocates and copies less, the generated C for each change and their combined effect on program size, build time and memory
+3. [Faster rebuilds](design-notes/faster-rebuilds.md): what's checked and compiled again after an edit, counted, and eight ideas for doing less, with what was decided
+4. [Fewer allocations and copies](design-notes/fewer-allocations.md): what the compiler does so that code allocates and copies less, the generated C for each change and their combined effect on program size, build time and memory
 
 ### Performance
 

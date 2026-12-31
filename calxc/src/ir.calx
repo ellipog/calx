@@ -141,7 +141,7 @@ pub enum IrOp {
     FsMkdir          // a = path_str -> Result<void, Str>
     FsIsDir          // a = path_str -> bool
     FsExists         // a = path_str -> bool
-    OsSleep          // a = ms(i64) -> void
+    OsSleep          // a = ns(u64) -> void
     OsCurrentExe     // -> Str
     DlOpen           // a = path_str -> Ptr
     DlSym            // a = lib_ptr, b = name_str -> Ptr
@@ -304,6 +304,7 @@ pub struct IrModule {
     pub on_load_fn: i32
     pub jump_tables: List<List<i32>>
     pub dep_files: List<String>
+    pub is_self_host: bool
 }
 
 pub fn new_module() -> IrModule {
@@ -323,6 +324,7 @@ pub fn new_module() -> IrModule {
         on_load_fn: -1,
         jump_tables: [],
         dep_files: [],
+        is_self_host: false,
     }
 }
 

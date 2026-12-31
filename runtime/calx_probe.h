@@ -67,7 +67,7 @@ enum {
     CX_PROBE_SYSTEM,
     CX_PROBE_COUNTS
 };
-extern _Thread_local cx_u64 cx_probe_counts[CX_PROBE_COUNTS];
+extern CX_THREAD_LOCAL cx_u64 cx_probe_counts[CX_PROBE_COUNTS];
 #define CX_PROBED(what, ...) (cx_probe_counts[CX_PROBE_##what]++, __VA_ARGS__)
 #define CX_PROBE_COUNT(what) ((void)cx_probe_counts[CX_PROBE_##what]++)
 
@@ -275,6 +275,7 @@ static inline void cx_probe_pause(void) { CX_SPIN_PAUSE(); }
 #define CreateIoCompletionPort(...) CX_PROBED(SYSTEM, CreateIoCompletionPort(__VA_ARGS__))
 #define CreateJobObjectW(...) CX_PROBED(SYSTEM, CreateJobObjectW(__VA_ARGS__))
 #define CreateMutexW(...) CX_PROBED(SYSTEM, CreateMutexW(__VA_ARGS__))
+#define CreateWaitableTimerExW(...) CX_PROBED(SYSTEM, CreateWaitableTimerExW(__VA_ARGS__))
 #define DeleteAppContainerProfile(...) CX_PROBED(SYSTEM, DeleteAppContainerProfile(__VA_ARGS__))
 #define DuplicateHandle(...) CX_PROBED(SYSTEM, DuplicateHandle(__VA_ARGS__))
 #define FreeConsole(...) CX_PROBED(SYSTEM, FreeConsole(__VA_ARGS__))
@@ -296,6 +297,7 @@ static inline void cx_probe_pause(void) { CX_SPIN_PAUSE(); }
 #define SetKernelObjectSecurity(...) CX_PROBED(SYSTEM, SetKernelObjectSecurity(__VA_ARGS__))
 #define SetProcessAffinityMask(...) CX_PROBED(SYSTEM, SetProcessAffinityMask(__VA_ARGS__))
 #define SetServiceStatus(...) CX_PROBED(SYSTEM, SetServiceStatus(__VA_ARGS__))
+#define SetWaitableTimer(...) CX_PROBED(SYSTEM, SetWaitableTimer(__VA_ARGS__))
 #define SuspendThread(...) CX_PROBED(SYSTEM, SuspendThread(__VA_ARGS__))
 #define VirtualQuery(...) CX_PROBED(SYSTEM, VirtualQuery(__VA_ARGS__))
 #define WSACloseEvent(...) CX_PROBED(SYSTEM, WSACloseEvent(__VA_ARGS__))

@@ -1,0 +1,46 @@
+// Literal byte probes and the table filter for several prefixes must preserve match order.
+import std.regex.{Regex}
+
+fn compare(pattern: String, text: String) {
+    var re = Regex.new(pattern)!
+    var slow = Regex.python(pattern)!
+    var got: List<(usize, usize)> = []
+    var want: List<(usize, usize)> = []
+    re.find_all_spans_into(text, mut got)
+    slow.find_all_spans_into(text, mut want)
+    assert(got == want)
+    assert(re.is_match(text) == slow.is_match(text))
+    assert(re.count(text) == want.len())
+}
+
+fn main() {
+    // Both probes (@ and #) can be right when the middle byte is wrong.
+    var re = Regex.new("@x#")!
+    let pad = ".".repeat(320)
+    assert(not re.is_match("{pad}@y#{pad}@x"))
+    for i in 0usize..322 {
+        let prefix = ".".repeat(i)
+        let text = "{prefix}@x#@x#{pad}"
+        assert(text.find("@x#") == some(i))
+        let a = re.find(text)!
+        let b = re.find_at(text, i + 1)!
+        assert(a.start == i and a.end == i + 3)
+        assert(b.start == i + 3 and b.end == i + 6)
+        let tail = re.find("{prefix}@x#")!
+        assert(tail.start == i)
+    }
+    compare("@x#", "{pad}@y#..@x#@x#{pad}")
+    compare("\u{1F680}\u{E9}", "{pad}\u{1F680}\u{E8}{pad}\u{1F680}\u{E9}")
+
+    // Unequal lengths, shared starts, both branch orders, a failed prefix and a byte offset
+    // inside a would-be match. Dense false starts also exercise the switch back to the DFA.
+    let text = "{pad}rainX.raindroprainbowcloudseed.windygusts\u{E9}tudecloud"
+    compare("rainbow|rain|cloud|windy|gusts|\u{E9}tude", text)
+    compare("rain|rainbow|cloud|windy|gusts|\u{E9}tude", text)
+    compare("rainbow|cloudseed|windy|gusts|\u{E9}tude", text)
+    compare("abcdeX|bcdefg|cloud|windy|gusts", "{pad}abcdefgbcdefg")
+    let dense = "abcdx".repeat(100)
+    compare("abcde|bcdefg|cloud|windy|gusts", "{dense}cloud{pad}bcdefg")
+    compare("(red|green|blue|white)[12]", "{pad}redxwhite1blue2green1red2")
+    println("ok")    // out: ok
+}

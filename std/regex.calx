@@ -2897,12 +2897,6 @@ impl Regex {
                 fwd.plan_grams(grams, count, k)
             }
         }
-        // The sets the first bytes of a match are in, when no literal helps: `(?i)get|post` starts
-        // with a letter from `GgPp`, which text is full of, and with one from each of `Gg`, `Ee` and
-        // `Tt`, or `Pp`, `Oo` and `Ss`, at few places.
-        if inner.is_empty() and (fwd.skip == SKIP_NONE or fwd.skip == SKIP_BYTES) {
-            fwd.plan_sets(node)
-        }
         // A pattern that's only a few strings of one length is found by looking for them.
         var lits = List<u8>()
         var lit_count: u32 = 0
@@ -2913,6 +2907,13 @@ impl Regex {
                 lit_count = count
                 lit_len = k
             }
+        }
+        // A shuffle tests all the prefixes together. With several strings to check separately
+        // per step, try it even when their literal prefixes are known. A complete set of strings
+        // of one length already answers the search directly.
+        let many_prefixes = fwd.skip == SKIP_GRAMS and fwd.gram_count >= 4 and lit_count == 0
+        if inner.is_empty() and (fwd.skip == SKIP_NONE or fwd.skip == SKIP_BYTES or many_prefixes) {
+            fwd.plan_sets(node)
         }
         var inner_rare: usize = 0
         var lit_rare: usize = 0
@@ -3191,6 +3192,16 @@ impl Regex {
             }
         }
         return out
+    }
+
+    /// Append the matches of `find_all` as half-open UTF-8 byte ranges, without copying their text.
+    /// Call `out.clear()` first to reuse the list's storage for a fresh set of matches.
+    pub fn find_all_spans_into(mut self, text: String, out: mut List<(usize, usize)>) {
+        var at: usize = 0
+        var last_end = usize.wrap(UNSET)
+        while let span = self.next_span(text, mut at, mut last_end) {
+            out.push(span)
+        }
     }
 
     /// How many matches `find_all` finds, without making them, so without copying their text.

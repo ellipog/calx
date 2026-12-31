@@ -679,7 +679,9 @@ private:
     }
 
     void viewed(const Borrow& b, const Local* l, Span at) {
-        error(at, name_of(l) + " can't be changed while " + name_of(b.by) + " is a view into it");
+        std::string msg = name_of(l) + " can't be changed while " + name_of(b.by) + " is a view into it";
+        if (found_.count(b.by)) msg += ". The view lasts until the end of its block, even after its last use";
+        error(at, std::move(msg));
         note(b.at, name_of(b.by) + " is a view into " + name_of(l) + " here");
     }
 

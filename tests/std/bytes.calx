@@ -19,6 +19,14 @@ fn lengths_read_back(data: List<u8>) -> i32 {
     var right = 0
     var part: List<u8> = []
     for n in 0usize..=data.len() {
+        // Start off a vector boundary, with a byte which isn't text, and append twice.
+        var out: List<u8> = [255, 0, 19]
+        bytes.put_base64(mut out, part)
+        bytes.put_base64_url(mut out, part)
+        var want: List<u8> = [255, 0, 19]
+        want.extend(bytes.base64(part).to_bytes())
+        want.extend(bytes.base64_url(part).to_bytes())
+        assert(out == want)
         if bytes.from_base64(bytes.base64(part)) == some(part.copy()) and bytes.from_base64_url(bytes.base64_url(part)) == some(part.copy()) {
             right += 1
         }

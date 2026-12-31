@@ -10,7 +10,7 @@
 
 #if defined(__arm__)
 /* Walking the stack on 32-bit Arm Linux (calx_armv7.c). */
-extern _Thread_local uintptr_t cx_stopped_at;
+extern CX_THREAD_LOCAL uintptr_t cx_stopped_at;
 void cx_stack_bounds(uintptr_t* low, uintptr_t* high);
 int cx_walk_frames(const uintptr_t* fp, uintptr_t low, uintptr_t high, void** frames, int cap);
 int cx_backtrace(void** frames, int cap);
@@ -44,7 +44,7 @@ typedef struct {
     size_t cap;
     size_t* len;
 } cx_rt_sym_out_t;
-extern _Thread_local cx_rt_sym_out_t cx_rt_sym_out;
+extern CX_THREAD_LOCAL cx_rt_sym_out_t cx_rt_sym_out;
 
 typedef cx_ctx_frame ctx_frame;
 typedef cx_ctx_list ctx_list;
@@ -77,28 +77,28 @@ typedef struct panic_capture {
 } panic_capture;
 
 /* Defined in calx_rt.c */
-extern _Thread_local int cx_rt_to_stderr;
-extern _Thread_local cx_String* cx_rt_fmt_to;
-extern _Thread_local int cx_rt_par_buffered;
-extern _Thread_local int cx_rt_par_depth;
-extern _Thread_local const cx_u32* cx_plugin_interrupt;
-extern _Thread_local cx_u64 cx_plugin_poll_count;
-extern _Thread_local cx_u64 cx_plugin_poll_target;
-extern _Thread_local cx_u64* cx_rt_plugin_poll_result;
-extern _Thread_local cx_u64* cx_rt_host_poll_position;
-extern _Thread_local cx_u64* cx_rt_host_interrupt_timing;
-extern _Thread_local cx_u64* cx_rt_plugin_interrupt_timing;
-extern _Thread_local cx_i64 cx_rt_fuel_given;
-extern _Thread_local cx_i64 cx_rt_fuel_reserved;
-extern _Thread_local int cx_rt_fuel_ran_out;
-extern _Thread_local int cx_rt_fuel_disarmed;
-extern _Thread_local cx_i64 cx_rt_fuel_saved;
-extern _Thread_local int cx_rt_out_held;
-extern _Thread_local panic_capture* cx_rt_panic_cap;
-extern _Thread_local char cx_rt_thread_name[NAME_CAP];
-extern _Thread_local int cx_rt_par_service;
-extern _Thread_local int cx_rt_main_thread;
-extern _Thread_local ctx_stack cx_rt_my_ctx;
+extern CX_THREAD_LOCAL int cx_rt_to_stderr;
+extern CX_THREAD_LOCAL cx_String* cx_rt_fmt_to;
+extern CX_THREAD_LOCAL int cx_rt_par_buffered;
+extern CX_THREAD_LOCAL int cx_rt_par_depth;
+extern CX_THREAD_LOCAL const cx_u32* cx_plugin_interrupt;
+extern CX_THREAD_LOCAL cx_u64 cx_plugin_poll_count;
+extern CX_THREAD_LOCAL cx_u64 cx_plugin_poll_target;
+extern CX_THREAD_LOCAL cx_u64* cx_rt_plugin_poll_result;
+extern CX_THREAD_LOCAL cx_u64* cx_rt_host_poll_position;
+extern CX_THREAD_LOCAL cx_u64* cx_rt_host_interrupt_timing;
+extern CX_THREAD_LOCAL cx_u64* cx_rt_plugin_interrupt_timing;
+extern CX_THREAD_LOCAL cx_i64 cx_rt_fuel_given;
+extern CX_THREAD_LOCAL cx_i64 cx_rt_fuel_reserved;
+extern CX_THREAD_LOCAL int cx_rt_fuel_ran_out;
+extern CX_THREAD_LOCAL int cx_rt_fuel_disarmed;
+extern CX_THREAD_LOCAL cx_i64 cx_rt_fuel_saved;
+extern CX_THREAD_LOCAL int cx_rt_out_held;
+extern CX_THREAD_LOCAL panic_capture* cx_rt_panic_cap;
+extern CX_THREAD_LOCAL char cx_rt_thread_name[NAME_CAP];
+extern CX_THREAD_LOCAL int cx_rt_par_service;
+extern CX_THREAD_LOCAL int cx_rt_main_thread;
+extern CX_THREAD_LOCAL ctx_stack cx_rt_my_ctx;
 extern int cx_rt_rt_state;
 extern int cx_rt_catch_ever;
 #ifdef _WIN32
@@ -107,14 +107,14 @@ extern cx_u64 cx_rt_counter_hz;
 #ifndef CX_STATICLIB
 extern int cx_rt_hook_armed;
 extern panic_capture cx_rt_hook_rec;
-extern _Thread_local int cx_rt_panic_how;
+extern CX_THREAD_LOCAL int cx_rt_panic_how;
 int cx_rt_hook_claim(void);
 CX_COLD void cx_rt_hook_panic_end(void);
 #else
 extern int cx_rt_init_lock;
 extern cx_u32 cx_rt_lib_runs;
 extern cx_u32 cx_rt_lib_stopped;
-extern _Thread_local cx_u32 cx_rt_lib_my_run;
+extern CX_THREAD_LOCAL cx_u32 cx_rt_lib_my_run;
 extern int cx_rt_lib_ever_panicked;
 void cx_rt_lib_tell_threads(void);
 void cx_rt_term_disarm(void);
@@ -147,9 +147,9 @@ panic_capture* cx_rt_cap_new(const char* at);
 cx_usize cx_rt_stack_end(void);
 __attribute__((noreturn)) void cx_rt_end_now(int status);
 #define CX_PLUGIN_STACK_ROOM ((cx_usize)512 << 10)
-extern _Thread_local void* cx_ph_cur;
+extern CX_THREAD_LOCAL void* cx_ph_cur;
 #ifdef CX_PLUGIN
-extern _Thread_local cx_u64 cx_ph_owner;
+extern CX_THREAD_LOCAL cx_u64 cx_ph_owner;
 void cx_ph_abandon(void* before);
 void cx_ph_reclaim(cx_u64 owner);
 #endif

@@ -65,14 +65,14 @@ pub struct Heap {
 }
 
 impl Heap {
-    /// A heap that holds up to `limit` bytes, rounded up to a MiB, or the most a heap can, 1 GiB,
-    /// for 0. Its memory is taken from the system as it's used. Panics when 1024 heaps are in use
-    /// already, or when the system can't reserve their range.
+    /// A heap that holds up to `limit` bytes, rounded up to a MiB, or the platform maximum for 0.
+    /// Its memory is taken from the system as it's used. Panics when all reserved slots are in
+    /// use or the system can't provide the memory.
     @track_caller
     pub fn new(limit: usize = 0) -> Heap {
         let id = unsafe { cx_plugin_heap_new(limit) }
         if id == 0 {
-            panic("can't make a plugin's heap: 1024 are in use, or the system wouldn't reserve their memory")
+            panic("can't make a plugin's heap: all slots are in use, or the system couldn't provide the memory")
         }
         return Heap { id: id }
     }
@@ -146,9 +146,9 @@ pub struct Instance<S> {
 }
 
 impl<S> Instance<S> {
-    /// Makes the state with `init`, in a heap of up to `limit` bytes (0 for 1 GiB), and gives each
-    /// call `fuel` ticks (-1 for no budget of their own), as `init` is given. `init` is a closure
-    /// that only reads what it captures, with no `unsafe`, or a function.
+    /// Makes the state with `init`, in a heap of up to `limit` bytes (0 for the platform maximum).
+    /// Each call gets `fuel` ticks (-1 for no budget of its own), as `init` does. `init` is a
+    /// closure that only reads what it captures, with no `unsafe`, or a function.
     pub fn start<F: Fn() -> S>(init: F, limit: usize = 0, fuel: i64 = -1) -> Instance<S> ! Stop {
         let heap = Heap.new(limit)
         let state = try enter(heap.id, fuel, || Box(init()))

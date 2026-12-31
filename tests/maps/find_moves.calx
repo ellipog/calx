@@ -7,6 +7,11 @@ fn main() {
         m.insert(2, String("two"))  // error: `m` can't be changed while `v` is a view into it
         println("{v}")
     }
+    {
+        let last = m.find(1) else return
+        if last == "skip" { return }
+        m.insert(3, String("three"))    // error: The view lasts until the end of its block, even after its last use
+    }
     var xs = List<String>()
     if let v = m.find(1) {
         xs.push(v)                  // error: `v` is a view of the value in `m`, so it can't be moved; move a copy with `v.copy()`, or take the value out with `m.remove(key)`

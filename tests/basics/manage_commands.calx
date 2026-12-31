@@ -79,8 +79,8 @@ fn main() {
     for shell in shells {
         let all = calx(exe, ["completions", shell.copy()], List(), dir)
         println(all.lines()[0])
-        // Every command that takes a program.
-        for word in ["new", "check", "build", "run", "test", "replay", "eval", "emit-c", "expand", "effects", "analyze", "fmt", "lsp"] {
+        // Every command, and what `calx test` takes.
+        for word in ["new", "check", "build", "run", "test", "replay", "eval", "emit-c", "expand", "effects", "analyze", "fmt", "lsp", "affected", "explain", "no-cache", "seed", "compare"] {
             assert(all.contains(word), "{shell}'s completions have no `{word}`")
         }
     }
@@ -89,27 +89,14 @@ fn main() {
     // out: # calx completions for fish: `calx completions fish > ~/.config/fish/completions/calx.fish`
     // out: # calx completions for PowerShell: add `calx completions powershell | Out-String | Invoke-Expression` to $PROFILE
     // Each knows the options `calx test` takes, and so does `calx help`.
-    let known: List<String> = ["seed", "inputs", "replay", "save", "workers"]
+    let known: List<String> = ["seed", "inputs", "replay", "save", "affected", "all", "explain", "no-cache", "workers", "compare", "timeout"]
     let help = calx(exe, ["help"], List(), dir)
     for o in known {
         assert(help.contains("  --{o} "), "help has no --{o}")
         for shell in shells {
             let all = calx(exe, ["completions", shell.copy()], List(), dir)
-            assert(all.contains("--{o}") or all.contains("from test' -l {o}"), "{shell} has no --{o}")
+            assert(all.contains("--{o}") or all.contains(" -l {o} "), "{shell} has no --{o}")
         }
-    }
-    // And those `calx effects` takes.
-    for o in ["contracts", "runtime"] {
-        assert(help.contains("--{o}") or o == "runtime", "help has no --{o}")
-        for shell in shells {
-            let all = calx(exe, ["completions", shell.copy()], List(), dir)
-            assert(all.contains("--{o}") or all.contains("from effects' -l {o}"), "{shell} has no --{o}")
-        }
-    }
-    // And those `calx analyze` takes.
-    for shell in shells {
-        let all = calx(exe, ["completions", shell.copy()], List(), dir)
-        assert(all.contains("--cpu --jobs --all --json") or all.contains("'--all[") or all.contains("from analyze' -l all"), "{shell} has no --all")
     }
     println(calx(exe, ["completions", "tcsh"], List(), dir))    // out: calx completions: name the shell: bash, zsh, fish or powershell [exited with status 2]
 

@@ -79,8 +79,8 @@ pub unsafe fn stopping() -> bool {
 }
 
 /// Waits `ns` nanoseconds, or a little longer, as a thread that does something every second
-/// does: the system may run it late, and Windows rounds up to its timer's milliseconds. How long
-/// it waited depends on the clock, so it's `unsafe` (D88).
+/// does. The system may run it late. How long it waited depends on the clock, so it's
+/// `unsafe` (D88).
 pub unsafe fn sleep(ns: u64) {
     unsafe {
         cx_thread_sleep(ns)
