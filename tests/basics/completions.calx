@@ -1,0 +1,191 @@
+// What `calx completions` offers in each shell: the same options for each command, each once, only
+// ones the command takes, and all that `calx help` lists. A shell of this system is asked itself too.
+// mode: once
+import std.env.{arch, os, variable}
+import std.fs.{remove_dir_all, temp_dir}
+import std.process.{Command, output_all}
+
+const SHELLS: [str; 4] = ["bash", "zsh", "fish", "powershell"]
+
+fn main() {
+    let exe = variable("CALX") ?? String("calx")
+    let dir = temp_dir()!
+    let host = if os() == "windows" { "powershell" } else { "bash" }
+    var all: List<LinkedMap<String, List<String>>> = []
+    for shell in SHELLS {
+        let generated = Command.new(exe).args(["completions", String(shell)]).output()!
+        assert(generated.status.success(), "calx completions {shell} {generated.status}: {generated.error_text()}")
+        let script = generated.text()
+        all.push(offered(shell, script))
+        if shell == host {
+            ask(dir, script)
+        }
+    }
+    // out: test --s [--safe-only --stdin --seed --save]
+    // out: verify --a [--allow-unsafe-module]
+    // out: effects --c [--cpu --contracts]
+    // out: run --l []
+    // out: serve --p [--port]
+    // out: completions f [fish]
+
+    // Every command there is, with the same options in all four.
+    let first = all[0].copy()
+    println("{first.len()} commands")    // out: 22 commands
+    var known = Set<String>()
+    for (command, options) in first {
+        for i in 0usize..options.len() {
+            assert(not options[i + 1..].contains(options[i]), "{command} has {options[i]} twice")
+            known.insert(options[i].copy())
+        }
+        for i in 0usize..SHELLS.len() {
+            let here = all[i].find(command) else {
+                panic("{SHELLS[i]} doesn't know {command}")
+            }
+            assert(sorted(here) == sorted(options), "{command} in {SHELLS[i]}: {here}, and in bash: {options}")
+        }
+    }
+    println("effects: {first["effects"].filter(|o| o == "--contracts" or o == "--runtime")}")
+    // out: effects: [--contracts, --runtime]
+    println("verify: {first["verify"].filter(|o| not first["run"].contains(o))}")
+    // out: verify: [--seed, --inputs, --save, --workers, --timeout]
+
+    // What the help lists is offered for some command.
+    var listed: usize = 0
+    let help = Command.new(exe).args(["help"]).output()!
+    assert(help.status.success(), "calx help {help.status}: {help.error_text()}")
+    for word in help.text().split_whitespace() {
+        let option = word.trim_prefix("(").trim_suffix(",").trim_suffix(")").trim_suffix(":").trim_suffix(",")
+        if option.starts_with("--") and option.len() > 2 {
+            assert(known.contains(option), "the help has {option}, and no command is offered it")
+            listed += 1
+        }
+    }
+    println("{listed > 40}")    // out: true
+
+    // None is refused by the command it's offered for. The file isn't there, so nothing is built.
+    // Each option gets its own invocation. Keep a few in flight to overlap process startup.
+    var probes = List<Command>()
+    var labels = List<String>()
+    for command in ["check", "build", "emit-c", "run", "test", "verify", "expand", "effects", "analyze", "eval"] {
+        for option in first[command] {
+            if option == "--xcframework" and os() != "macos" {
+                continue
+            }
+            var args: List<String> = [String(command), option.copy()]
+            match option {
+                "--cpu" => args.push(if arch() == "x86_64" { "x86-64" } else if os() == "macos" { "apple-m1" } else { "armv8-a" }),
+                "--target" => args.push("wasm32"),
+                "--allow-unsafe" => args.push("--plugin"),
+                "--plugin-interrupt" => args.push("--plugin"),
+                "--explain" => args.push("--affected"),
+                "--no-cache" => args.push("--affected"),
+                "-L" => args.push("."),
+                "--allow-unsafe-module" => args.push("m"),
+                "-o" => args.push("made"),
+                "-l" => args.push("m"),
+                "--seed" => args.push("1"),
+                "--inputs" => args.push("1"),
+                "--replay" => args.push("1"),
+                "--jobs" => args.push("1"),
+                "--workers" => args.push("1"),
+                "--timeout" => args.push("1"),
+                _ => {},
+            }
+            args.push("gone.calx")
+            labels.push(args.join(" "))
+            probes.push(Command.new(exe).args(args).dir(dir))
+        }
+    }
+    let results = output_all(probes, 4)!
+    for (i, o) in results.enumerate() {
+        // verify uses 2 for an unreadable input as well as for a bad option.
+        let code = o.status.code ?? -1
+        let said = "{o.text()}{o.error_text()}"
+        let missing = code == 2 and labels[i].starts_with("verify ") and said.contains("gone.calx")
+        assert(code == 0 or code == 1 or missing, "calx {labels[i]} {o.status}: {said}")
+    }
+    println("{results.len() > 100}")    // out: true
+    remove_dir_all(dir)!
+}
+
+fn sorted(xs: List<String>) -> List<String> {
+    var out = xs.copy()
+    out.sort()
+    return out
+}
+
+// What `shell` is told to offer after each command.
+fn offered(shell: str, script: String) -> LinkedMap<String, List<String>> {
+    var out = LinkedMap<String, List<String>>()
+    for whole in script.lines() {
+        let line = whole.trim()
+        if shell == "bash" and line.contains(") files=") {
+            keep(mut out, line[0..line.find(")")!], line.split("\"")[1].split_whitespace())
+        }
+        if shell == "powershell" and line.starts_with("'") and line.contains("' \{ ") {
+            let parts = line.split("'")
+            keep(mut out, parts[1], parts[parts.len() - 2].split_whitespace())
+        }
+        if shell == "zsh" and line.ends_with(";;") {
+            var options = List<String>()
+            if let at = line.find("_values 'shell' ") {
+                options = line[at + 16..line.len() - 3].split_whitespace()
+            }
+            for part in line.split("'") {
+                if part.starts_with("-") {
+                    options.push(part.split("[")[0].copy())
+                }
+            }
+            keep(mut out, line[0..line.find(")")!], options)
+        }
+        if shell == "fish" and line.contains("__fish_use_subcommand -a ") {
+            keep(mut out, line.split(" -a ")[1].split(" ")[0], [])
+        }
+        if shell == "fish" and line.contains("__fish_seen_subcommand_from ") {
+            let parts = line.split("'")
+            let what = parts[2].split_whitespace()
+            for command in parts[1].split_whitespace()[1..] {
+                if what[0] == "-l" {
+                    out[command].push("--{what[1]}")
+                } else if what[0] == "-s" {
+                    out[command].push("-{what[1]}")
+                } else if command == "completions" {
+                    out[command].extend(parts[3].split_whitespace())
+                }
+            }
+        }
+    }
+    return out
+}
+
+// The entries for what isn't a command, such as an option before the file, are left out.
+fn keep(out: mut LinkedMap<String, List<String>>, command: String, options: List<String>) {
+    if not command.contains("*") {
+        assert(not out.contains(command), "{command} is there twice")
+        out.insert(command.copy(), options.copy())
+    }
+}
+
+// Load the script once and ask the same shell about each line, including the empty result.
+fn ask(dir: String, completions: String) {
+    let windows = os() == "windows"
+    var script = "{completions}\n"
+    for line in ["test --s", "verify --a", "effects --c", "run --l", "serve --p", "completions f"] {
+        if windows {
+            script.push_str("$r = [System.Management.Automation.CommandCompletion]::CompleteInput('calx {line}', {line.len() + 5}, $null)\n")
+            script.push_str("'{line} [' + (($r.CompletionMatches | ForEach-Object CompletionText) -join ' ') + ']'\n")
+        } else {
+            script.push_str("COMP_WORDS=(calx {line}); COMP_CWORD=2; _calx; echo \"{line} [$\{COMPREPLY[*]\}]\"\n")
+        }
+    }
+    let shell = if windows {
+        Command.new("powershell.exe").args(["-NoProfile", "-NonInteractive", "-Command", script])
+    } else {
+        Command.new("bash").args(["-c", script])
+    }
+    let answer = shell.dir(dir).output()!
+    assert(answer.status.success() and answer.error_text().is_empty(), "shell {answer.status}: {answer.error_text()}")
+    for line in answer.text().lines() {
+        println(line)
+    }
+}
