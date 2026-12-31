@@ -450,16 +450,16 @@ fn main() {
         for s in [b.copy(), c.copy()] {
             s.start_again(folder)
         }
-        write_modules("{folder}/baseline", modules)
-        write_modules("{folder}/candidate", modules)
+        write_modules("{folder}/baseline-modules", modules)
+        write_modules("{folder}/candidate-modules", modules)
         var ran_last = String()
         for r in 0u32..rounds {
             if r % 2 == 0 {
-                edit_round(mut b, "{folder}/baseline", modules, r + 1, affected)
-                edit_round(mut c, "{folder}/candidate", modules, r + 1, affected)
+                edit_round(mut b, "{folder}/baseline-modules", modules, r + 1, affected)
+                edit_round(mut c, "{folder}/candidate-modules", modules, r + 1, affected)
             } else {
-                edit_round(mut c, "{folder}/candidate", modules, r + 1, affected)
-                edit_round(mut b, "{folder}/baseline", modules, r + 1, affected)
+                edit_round(mut c, "{folder}/candidate-modules", modules, r + 1, affected)
+                edit_round(mut b, "{folder}/baseline-modules", modules, r + 1, affected)
             }
             if b.out != c.out {
                 stop("the edited program or its tests differ: {b.out.copy() ?? ""}, and with the candidate {c.out.copy() ?? ""}")
