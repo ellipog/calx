@@ -2,7 +2,7 @@
 // Supports full Calx core + self-hosting: structs, enums, impl methods, match (or/tuple/Option/Result/enum/literal),
 // if-let, tuples & destructuring, Option/Result/??, List/Map/Set, String builders & slicing, std.env/fs/path/process/time.
 
-import std.env.{started_as, variable}
+import std.env.{variable}
 import sealed.{OUTSIDE, Seal, open_seal, real, refuse_attributes, seal_trusts_dir, seal_module, seal_on, seal_package_dir, seal_place, seal_trusts, this_exe}
 
 extern "C" {
@@ -33920,7 +33920,7 @@ fn lower_expr_call(lo: mut Lowerer, e: Expr) -> i32 {
         return lo_emit(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.ConstStr, IrType.Str, -1, -1, -1, i64(sid), 0, 0.0, __calxc_empty_i32_list())
     }
     if (cname == "program" or cname == "started_as") and e.args.len() == 0 and not lo.fn_map.contains("std.env::program") and not lo.fn_map.contains("env::program") and not lo.fn_map.contains("std.env::started_as") and not lo.fn_map.contains("{lo.cur_mod}::{cname}") {
-        return lo_emit(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.OsCurrentExe, IrType.Str, -1, -1, -1, 0, 0, 0.0, __calxc_empty_i32_list())
+        return lo_emit(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.OsCurrentExe, IrType.Str, -1, -1, -1, 1, 0, 0.0, __calxc_empty_i32_list())
     }
     if cname == "current_exe" and e.args.len() == 0 and not lo.fn_map.contains("std.env::current_exe") and not lo.fn_map.contains("env::current_exe") and not lo.fn_map.contains("std.process::current_exe") and not lo.fn_map.contains("process::current_exe") and not lo.fn_map.contains("{lo.cur_mod}::current_exe") {
         let p = lo_emit(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.OsCurrentExe, IrType.Str, -1, -1, -1, 0, 0, 0.0, __calxc_empty_i32_list())
@@ -35285,7 +35285,7 @@ fn lower_expr_call(lo: mut Lowerer, e: Expr) -> i32 {
             let is0 = lo_emit(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.CmpEq, IrType.Bool, idx_v, z, -1, 0, 0, 0.0, __calxc_empty_i32_list())
             lo_emit_v(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.CondBr, is0, -1, -1, i64(b0), i64(b1), __calxc_empty_i32_list())
             lo.cur_blk = b0
-            let exe_s = lo_emit(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.OsCurrentExe, IrType.Str, -1, -1, -1, 0, 0, 0.0, __calxc_empty_i32_list())
+            let exe_s = lo_emit(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.OsCurrentExe, IrType.Str, -1, -1, -1, 1, 0, 0.0, __calxc_empty_i32_list())
             let v0 = if cname == "cx_arg" { lo_emit(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.Load, IrType.Ptr, exe_s, -1, -1, 0, 0, 0.0, __calxc_empty_i32_list()) } else { lo_emit(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.StrLen, IrType.I64, exe_s, -1, -1, 0, 0, 0.0, __calxc_empty_i32_list()) }
             lo_emit_v(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.Store, rslot, v0, -1, 0, 0, __calxc_empty_i32_list())
             lo_emit_v(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.Br, -1, -1, -1, i64(be), 0, __calxc_empty_i32_list())
@@ -42753,7 +42753,7 @@ pub fn lower_program_opts(file_path: String, src: own String, test_mode: bool, o
         }
     }
     if std_dir.is_empty() {
-        let exe_p = started_as()
+        let exe_p = this_exe()
         if not exe_p.is_empty() {
             var eprobe = path.parent_dir(exe_p) ?? String(".")
             for _ in 0..5 {
