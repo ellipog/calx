@@ -42,6 +42,8 @@ pub enum Act {
     Fail(u32)
     /// The next frame's surface can't be had: asking for it fails with this HRESULT.
     Spoil(u32)
+    /// Giving the next frame back fails with this HRESULT. It isn't held after that either.
+    Keep(u32)
     /// So many tries at opening it fail with this HRESULT.
     Bar(u32, u32)
     /// The device is lost, for real, and so many tries at a new one fail.
@@ -111,6 +113,7 @@ pub struct Scripted {
     pub barred: (u32, u32) = (0, 0)
     unmade: u32 = 0
     spoiled: u32? = none
+    kept: u32? = none
     pointer_at: (i32, i32, bool) = (0, 0, false)
     shape_now: usize? = none
     hides_cursor: bool = false
@@ -394,6 +397,7 @@ impl Source for Scripted {
                 },
                 Fail(code) => return Answer.Failed(code),
                 Spoil(code) => self.spoiled = some(code),
+                Keep(code) => self.kept = some(code),
                 Bar(tries, code) => self.barred = (tries, code),
                 LoseDevice(tries) => {
                     self.unmade = tries
@@ -451,6 +455,10 @@ impl Source for Scripted {
         }
         self.held = false
         self.asked.given_back += 1
+        if let code = self.kept {
+            self.kept = none
+            fail WinError.new("giving a frame back", code)
+        }
     }
 
     fn resize(mut self, width: u32, height: u32) ! WinError {

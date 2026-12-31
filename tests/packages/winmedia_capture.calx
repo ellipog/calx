@@ -33,8 +33,8 @@ fn main() {
         println(tests("capture.calx", false))
         println(tests("capture.calx", true))
     } else {
-        println("29 passed, 0 failed\n29 passed, 0 failed")
+        println("30 passed, 0 failed\n30 passed, 0 failed")
     }
-    // out: 29 passed, 0 failed
-    // out: 29 passed, 0 failed
+    // out: 30 passed, 0 failed
+    // out: 30 passed, 0 failed
 }

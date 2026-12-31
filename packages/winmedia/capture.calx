@@ -325,8 +325,8 @@ pub struct Counts {
     /// `next` isn't running.
     pub taken: u64 = 0
     pub given_back: u64 = 0
-    /// Pictures made by a copy, and by a shader's pass. Each frame's pixels are moved once for BGRA,
-    /// by one or the other, which is what lets its surface go back at once.
+    /// Pictures made by a copy, and by a shader's pass. Each picture's pixels are moved once for BGRA,
+    /// by one or the other, which is what lets the frame's surface go back at once.
     pub copied: u64 = 0
     pub drawn: u64 = 0
     /// Frames copied to have something to draw the cursor over when only that changes. There are none
@@ -380,7 +380,8 @@ pub struct Capture<S: Source> {
 
 impl<S: Source> Capture<S> {
     /// Starts capturing what `source` is on, with pictures on `device`. A target that can't be
-    /// captured isn't an error here: `next` then says why it's over.
+    /// captured isn't an error here: `next` then says why it's over. So it does for a window while no
+    /// display is connected, which is waited for only once the capture runs.
     pub fn start(source: own S, device: own Device, settings: own Settings) -> Capture<S> ! WinError {
         if settings.pictures == 0 or settings.pictures > 64 or settings.format == Format.Rgba16f or settings.knee < 0.0 or settings.knee > 1.0 {
             fail WinError.new("starting a capture", winmedia.INVALID_ARGUMENT)
@@ -555,7 +556,7 @@ impl<S: Source> Capture<S> {
             self.state = State.Remaking(0, self.due_after(0))
             return Step.Changed(Change.DeviceLost(code))
         }
-        if code == winmedia.ACCESS_LOST {
+        if code == winmedia.ACCESS_LOST or code == AWAY {
             self.image.clear()
             self.state = State.Regaining(0, self.due_after(0))
             return Step.Changed(Change.AccessLost(code))
@@ -575,12 +576,14 @@ impl<S: Source> Capture<S> {
 
     // What `next` gives when something failed after `step` was done. A picture is still good, and the
     // failure is told after it, unless the device it's on is lost.
-    fn failed_after(mut self, step: own Step, pictures: u64, code: u32) -> Step {
-        if self.tally.pictures > pictures and not winmedia.is_lost(code) {
+    fn failed_after(mut self, step: own Step, before: Counts, code: u32) -> Step {
+        if self.tally.pictures > before.pictures and not winmedia.is_lost(code) {
             self.state = State.Failing(code)
             return step
         }
-        self.tally.pictures = pictures
+        self.tally.pictures = before.pictures
+        self.tally.copied = before.copied
+        self.tally.drawn = before.drawn
         return self.failed(code)
     }
 
@@ -611,16 +614,16 @@ impl<S: Source> Capture<S> {
             Failed(code) => return self.failed(code),
             Came(frame) => {
                 self.tally.taken += 1
-                let pictures = self.tally.pictures
+                let before = self.tally
                 // However the drawing went, the frame goes back, once, and before anything else is
                 // asked of the source. It isn't held any more even if that fails.
                 match self.take(frame) {
                     ok(step) => {
                         if let code = self.let_go() {
-                            return self.failed_after(step, pictures, code)
+                            return self.failed_after(step, before, code)
                         }
                         if let err(e) = self.follow(frame) {
-                            return self.failed_after(step, pictures, e.code)
+                            return self.failed_after(step, before, e.code)
                         }
                         return step
                     },
@@ -746,7 +749,7 @@ impl<S: Source> Capture<S> {
             }
         }
         // A target that was too small when it was opened has surfaces as small, until `follow`.
-        if self.too_small(frame.width, frame.height) or self.too_small(self.now.width, self.now.height) {
+        if self.too_small(self.now.width, self.now.height) or (frame.changed and self.too_small(frame.width, frame.height)) {
             return Step.Quiet
         }
         if frame.changed {
@@ -890,8 +893,8 @@ impl<S: Source> Capture<S> {
 const NOT_FOUND: u32 = 0x887a0002
 
 /// What a source fails with when its target is there but can't be seen for a moment, such as a window
-/// while no display is connected: DXGI_ERROR_NOT_CURRENTLY_AVAILABLE.
-pub const AWAY: u32 = 0x887a0022
+/// while no display is connected: ERROR_DEVICE_NOT_AVAILABLE, which DXGI doesn't use itself.
+pub const AWAY: u32 = 0x800710df
 
 /// What a source fails with when its target is gone for good, such as a closed window:
 /// RO_E_CLOSED.

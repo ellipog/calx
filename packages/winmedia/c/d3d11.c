@@ -634,8 +634,11 @@ int32_t wm11_wait(Fence11* f, uint64_t value) {
     return FAILED(hr) ? hr : wm11_device_status(f->dev);
 }
 
-/* Whether the fence's device is still there. */
-int32_t wm11_fence_status(Fence11* f) { return wm11_device_status(f->dev); }
+/* Whether the fence's device is still there, and the one that made it, which may be another's. */
+int32_t wm11_fence_status(Fence11* f) {
+    HRESULT hr = wm11_device_status(f->dev);
+    return SUCCEEDED(hr) && wm11_fence_done(f) == UINT64_MAX ? DXGI_ERROR_DEVICE_REMOVED : hr;
+}
 
 /* Sets the event once the fence is at `value`. */
 int32_t wm11_fence_event(Fence11* f, uint64_t value, uintptr_t event) {

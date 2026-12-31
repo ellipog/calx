@@ -77,8 +77,9 @@ typedef struct Ui {
     HICON image;
     /* The program wants an icon, and the taskbar has it. */
     int wanted, there;
-    /* How often it's still asked, if it didn't take the first one. */
-    int retries;
+    /* How often it's still asked, if it didn't take the first one, and whether the program is told when
+     * that's over: it knows of no icon if it never had one. */
+    int retries, tells;
 } Ui;
 
 /* The log. */
@@ -178,11 +179,14 @@ static BOOL shell_clear_key(Ui* ui, int id) {
 static int must_be_told(int32_t kind) { return kind == UI_CLOSE || kind == UI_ENDING; }
 
 /* With no room left what's new is lost, but for what a program must not miss, which takes the place
- * of the last one it can miss. Where all are such, the last says enough, or the session's end does. */
+ * of the last one it can miss, if none of its kind is there yet. Where all are such, the session's end
+ * takes the last one's. */
 static void note(Ui* ui, int32_t kind, int32_t a, int32_t b) {
     if (ui->count == UI_EVENTS) {
         ui->lost++;
         if (!must_be_told(kind)) return;
+        for (int i = 0; i < UI_EVENTS; i++)
+            if (ui->events[i].kind == kind) return;
         uint32_t at = UI_EVENTS;
         while (at > 0 && must_be_told(ui->events[(ui->first + at - 1) % UI_EVENTS].kind)) at--;
         if (!at && kind != UI_ENDING) return;
@@ -232,6 +236,33 @@ static HRESULT add_icon(Ui* ui) {
     return S_OK;
 }
 
+/* Adds the icon. A taskbar that comes later says so. One that's there and was too busy doesn't, so
+ * it's asked again. */
+static HRESULT want_icon(Ui* ui, int tells) {
+    HRESULT hr = add_icon(ui);
+    if (SUCCEEDED(hr)) return hr;
+    ui->retries = UI_RETRIES;
+    ui->tells = tells;
+    SetTimer(ui->window, UI_RETRY, UI_RETRY_MS, NULL);
+    return hr;
+}
+
+static void ask_again(Ui* ui) {
+    HRESULT hr = S_OK;
+    if (ui->wanted && !ui->there) hr = add_icon(ui);
+    if (FAILED(hr) && --ui->retries > 0) return;
+    KillTimer(ui->window, UI_RETRY);
+    if (FAILED(hr) && ui->tells) note(ui, UI_ICON_LOST, hr, 0);
+}
+
+/* A taskbar that was too busy to say so may have it after all. */
+static HRESULT take_icon_away(Ui* ui) {
+    HRESULT hr = S_OK;
+    if (ui->wanted && !shell_notify(ui, NIM_DELETE, &ui->icon) && ui->there) hr = wm_last();
+    ui->wanted = ui->there = 0;
+    return hr;
+}
+
 static void drop_image(Ui* ui) {
     if (!ui->image) return;
     DestroyIcon(ui->image);
@@ -279,10 +310,7 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM w, LPARAM 
     if (ui->taskbar && message == ui->taskbar) {
         /* The taskbar started again and has forgotten every icon. */
         ui->there = 0;
-        if (ui->wanted) {
-            HRESULT hr = add_icon(ui);
-            if (FAILED(hr)) note(ui, UI_ICON_LOST, hr, 0);
-        }
+        if (ui->wanted) want_icon(ui, 1);
         return 0;
     }
     switch (message) {
@@ -300,7 +328,7 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM w, LPARAM 
         case WM_DISPLAYCHANGE: note(ui, UI_SCREENS, 0, 0); return 0;
         case WM_TIMER:
             if (w != UI_RETRY) break;
-            if (!ui->wanted || ui->there || !ui->retries-- || SUCCEEDED(add_icon(ui))) KillTimer(window, UI_RETRY);
+            ask_again(ui);
             return 0;
         case WM_NCDESTROY:
             SetWindowLongPtrW(window, GWLP_USERDATA, 0);
@@ -317,7 +345,7 @@ static void end(Ui* ui) {
     for (int i = UI_KEYS - 1; i >= 0; i--) {
         if (ui->keys[i].id) shell_clear_key(ui, ui->keys[i].id);
     }
-    if (ui->there) shell_notify(ui, NIM_DELETE, &ui->icon);
+    take_icon_away(ui);
     drop_image(ui);
     if (ui->window) DestroyWindow(ui->window);
     if (ui->atom) UnregisterClassW((LPCWSTR)MAKEINTATOM(ui->atom), ui->module);
@@ -486,12 +514,7 @@ int32_t wm_ui_icon(void* p, const uint8_t* pixels, int32_t size, const uint8_t* 
         if (!shell_notify(ui, NIM_MODIFY, &ui->icon)) hr = wm_last();
     } else {
         ui->wanted = 1;
-        if (FAILED(add_icon(ui))) {
-            /* One that comes later says so. One that's there and was too busy doesn't. */
-            hr = S_FALSE;
-            ui->retries = UI_RETRIES;
-            SetTimer(ui->window, UI_RETRY, UI_RETRY_MS, NULL);
-        }
+        if (FAILED(want_icon(ui, 0))) hr = S_FALSE;
     }
     if (before) {
         DestroyIcon(before);
@@ -503,9 +526,7 @@ int32_t wm_ui_icon(void* p, const uint8_t* pixels, int32_t size, const uint8_t* 
 int32_t wm_ui_icon_drop(void* p) {
     Ui* ui = p;
     if (ui->thread != GetCurrentThreadId()) return RPC_E_WRONG_THREAD;
-    HRESULT hr = S_OK;
-    if (ui->there && !shell_notify(ui, NIM_DELETE, &ui->icon)) hr = wm_last();
-    ui->wanted = ui->there = 0;
+    HRESULT hr = take_icon_away(ui);
     drop_image(ui);
     return hr;
 }

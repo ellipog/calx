@@ -305,7 +305,7 @@ fn ticks_convert_exactly() ! WinError {
     assert(ten.hundreds(123456789012345) == 123456789012345 and ten.from_hundreds(77) == 77)
     // Before zero it still rounds down, and up.
     assert(scale(-1, 1, 3, false) == -1 and scale(-1, 1, 3, true) == 0 and scale(-3, 2, 3, true) == -2)
-    assert(scale(i64.MAX, 1, 1, false) == i64.MAX and scale(-i64.MAX, 1, 1, true) == -i64.MAX)
+    assert(scale(i64.MAX, 1, 1, false) == i64.MAX and scale(i64.MIN, 1, 1, false) == i64.MIN)
     // A product far over 64 bits, whose answer fits.
     assert(scale(9000000000000000000, 1000000000, 1000000001, false) == 8999999991000000008)
 }

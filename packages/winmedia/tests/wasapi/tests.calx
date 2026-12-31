@@ -359,6 +359,9 @@ fn another_device_becomes_the_default() {
         n += 1
     }
     assert(n > 0 and n <= 70, "{n} packets")
+    // Once it's closed, the change was told, and it waits for another.
+    w.close()
+    assert_heard(mut w, mut samples, "Nothing")
 }
 
 @test

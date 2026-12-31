@@ -254,11 +254,21 @@ fn a_taskbar_that_refuses_the_icon() ! WinError {
     // It doesn't speak version 4: without that, clicks would be told in another way.
     log.refuse(1, 1, 50)
     try d.pretend(Pretend.TaskbarBack)
-    assert_happened(d, ["IconLost(2147942450)"])
+    assert_happened(d, [])
     assert_log(log, ["icon 1 added \"a\" 0x87 message 0x8001", "icon 1 speaks version 4, refused", "icon 1 deleted"])
-    // It isn't there now, so nothing is taken away at the end.
+    // It's asked ten times more, and only then is it lost.
+    log.refuse(0, 1000, 50)
+    for _ in 0..9 {
+        try d.pretend(try_again())
+    }
+    assert_happened(d, [])
+    try d.pretend(try_again())
+    assert_happened(d, ["IconLost(2147942450)"])
+    log.refuse(0, 0, 0)
+    _ = log.take()
+    // It may have taken the icon without an answer, so it's told to let go of it all the same.
     try d.close()
-    assert_log(log, ["window gone"])
+    assert_log(log, ["icon 1 deleted", "window gone"])
     // A change that's refused is an error, and the icon goes on as it was.
     let e = try Desktop.simulated("refused", log)
     assert(try e.show_icon(Picture.Program, "a"))
@@ -468,7 +478,7 @@ fn a_full_ring_says_so_and_keeps_the_end() ! WinError {
     }
     _ = unsafe { SendMessageW(window, 0x16, 1, 0) }
     let end = all(d)
-    assert(end.len() == 64 and end[62] == "Close" and end[63] == "Ending", "{end.len()} {end[62]} {end[63]}")
+    assert(end.len() == 64 and end[61] == "Screens" and end[62] == "Close" and end[63] == "Ending", "{end[61..]}")
 }
 
 // Takes a desktop to another thread, which only code that vouches for it can.

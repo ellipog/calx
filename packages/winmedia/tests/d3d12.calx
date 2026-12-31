@@ -643,9 +643,11 @@ fn a_lost_device_says_so_and_is_made_again() ! WinError {
         try c.begin()
         try c.draw_pattern(t, 1)
         try c.finish()
-        // Lost with work that would never have ended.
-        try q.gpu_wait(gate, 1)
+        // Lost with a wait that would never have ended. The list is done, as the software adapter goes on
+        // with one that isn't after the device is lost, in memory that's let go of by then.
         try q.submit(c)
+        try c.wait()
+        try q.gpu_wait(gate, 1)
         try d.lose()
         match d.alive() {
             ok => panic("this was let through"),

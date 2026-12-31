@@ -136,7 +136,7 @@ int32_t wmc_window_display(uint64_t window, Display* out) {
     HMONITOR on = wmc_system->monitor_of(h, MONITOR_DEFAULTTONEAREST);
     HRESULT hr = on ? find_display(0, (uint64_t)(uintptr_t)on, out, NULL) : DXGI_ERROR_NOT_FOUND;
     /* While displays come and go there may be none for a moment, and the window is still there. */
-    return hr == DXGI_ERROR_NOT_FOUND ? DXGI_ERROR_NOT_CURRENTLY_AVAILABLE : hr;
+    return hr == DXGI_ERROR_NOT_FOUND ? HRESULT_FROM_WIN32(ERROR_DEVICE_NOT_AVAILABLE) : hr;
 }
 
 /* What this Windows can do. */

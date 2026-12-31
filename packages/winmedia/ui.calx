@@ -54,7 +54,7 @@ pub enum Happened {
     NoticeChosen
     /// The notice went away without that.
     NoticeGone
-    /// The taskbar started again and didn't take the icon back, as this code says.
+    /// The taskbar started again and didn't take the icon back in 20 seconds, as this code says.
     IconLost(u32)
     /// The program was asked to end, as an installer or `taskkill` does. It ends only if it wants to.
     Close

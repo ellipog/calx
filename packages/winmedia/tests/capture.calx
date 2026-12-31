@@ -3,7 +3,7 @@
 // runs these.
 module tests.capture
 
-import capture.{Capture, Change, Counts, End, GONE, Mask, Picture, Settings, Shape, fitted}
+import capture.{AWAY, Capture, Change, Counts, End, GONE, Mask, Picture, Settings, Shape, fitted}
 import d3d11.{Colours, Format, Moves, Pixels, Rotation}
 import pattern.{Rect, parts, pixel}
 import scripted.{Act, CURSOR, Manner, Script, Scripted}
@@ -398,6 +398,45 @@ fn a_displays_cursor_is_drawn_or_left_out() ! WinError {
         assert(counts.kept == 2 and counts.pictures == 5 and counts.taken == 6, "{counts}")
         _ = finish(c)
     }
+}
+
+// What fails right after a picture was made is told after it. Only a lost device takes it along.
+@test
+fn a_picture_that_is_done_is_given() ! WinError {
+    {
+        var c = try begin(script(Manner.Window, [Act.Show(1), Act.Keep(winmedia.ACCESS_LOST), Act.Show(2), Act.Show(3), Act.Keep(5), Act.Show(4)]), Settings())
+        assert_whole(c, picture(mut c), 1)
+        assert_whole(c, picture(mut c), 2)
+        assert(news(mut c) == "AccessLost({winmedia.ACCESS_LOST})")
+        assert(news_of_a_try(mut c) == "Regained(1)")
+        assert_whole(c, picture(mut c), 3)
+        assert_whole(c, picture(mut c), 4)
+        assert(news(mut c) == "Ended(Failed(5))")
+        assert(c.counts().pictures == 4)
+        _ = finish(c)
+    }
+    {
+        // The window is on a display that can't be opened yet, as none is listed.
+        var c = try begin(script(Manner.Window, [Act.Show(1), Act.Bar(2, AWAY), Act.Move(2, 0), Act.Show(2)]), Settings())
+        assert_whole(c, picture(mut c), 1)
+        assert_whole(c, picture(mut c), 2)
+        assert(news(mut c) == "AccessLost({AWAY})")
+        assert(news_of_a_try(mut c) == "Quiet")
+        assert(news_of_a_try(mut c) == "Regained(2)")
+        assert(news(mut c) == "Moved(1, 2)")
+        _ = finish(c)
+    }
+    {
+        var c = try begin(script(Manner.Window, [Act.Show(1), Act.Keep(winmedia.DEVICE_REMOVED), Act.Show(2), Act.Show(3)]), Settings())
+        _ = picture(mut c)
+        assert(news(mut c) == "DeviceLost({winmedia.DEVICE_REMOVED})")
+        assert(news_of_a_try(mut c) == "Remade(2)")
+        assert_whole(c, picture(mut c), 3)
+        let counts = c.counts()
+        assert(counts.pictures == 2 and counts.copied == 2 and counts.taken == 3, "{counts}")
+        _ = finish(c)
+    }
+    assert_nothing_open()
 }
 
 // What the target showed while no picture was free is still what the cursor is drawn over next.

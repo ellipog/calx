@@ -719,7 +719,8 @@ impl Fence {
         try check(unsafe { wm11_fence_event(self.f, value, event.raw()) }, "waiting for a fence")
     }
 
-    /// Waits until it's at `value`. Fails if the device is lost, which ends the wait too.
+    /// Waits until it's at `value`. Fails if the device is lost, or the one that made it, which ends the
+    /// wait too.
     pub fn wait(self, value: u64) ! WinError {
         let event = try Event.new()
         try self.tell(value, event)

@@ -699,8 +699,17 @@ fn lose_one() -> i32 ! WinError {
     try t.draw_pattern(1)
     assert_pattern(try d.read_back(t), 1)
     try d.alive()
+    let fence = try d.fence()
+    // Of another device, that isn't lost.
+    let shared = try (try Device.software()).open_fence(try fence.handle())
     try d.lose()
     var said = 0
+    for f in [fence, shared] {
+        if let err(e) = f.wait(1) {
+            assert(e.is_device_lost(), "{e}")
+            said += 1
+        }
+    }
     if let err(e) = d.alive() {
         assert(e.is_device_lost(), "{e}")
         said += 1
@@ -732,7 +741,7 @@ fn lose_one() -> i32 ! WinError {
 fn a_lost_device_says_so_and_is_remade() ! WinError {
     for _ in 0..2 {
         // Every call that uses the GPU says why, and none crashes or gives old pixels.
-        assert((try lose_one()) == 6)
+        assert((try lose_one()) == 8)
         assert_nothing_open()
     }
     {
