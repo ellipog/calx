@@ -228,10 +228,12 @@ fn main() {
         stopped(dir.copy(), line)
     }
     if os() != "windows" {
-        // Only it is stopped, so what it runs ends because it says so.
+        // Only it is stopped, so what it runs ends because it says so. macOS ends a test with `calx test`
+        // only when there's a time it may take.
+        let line = if os() == "linux" { "test --compare t.calx slowly" } else { "test --compare --timeout 30 t.calx slowly" }
         let beats = "{dir}/beats"
         write_text(beats.copy(), "")!
-        var c = calx(dir.copy(), "test --compare t.calx slowly").stdout(Stdio.Pipe).stderr(Stdio.Pipe).spawn()!
+        var c = calx(dir.copy(), line).stdout(Stdio.Pipe).stderr(Stdio.Pipe).spawn()!
         for _ in 0..3000 {
             if size(beats.copy()) > 0 {
                 break

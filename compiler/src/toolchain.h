@@ -159,7 +159,9 @@ void end_timed_tests();
 // Runs a `calx test` so, for `--compare`, with nothing to read, as the first of its runs would read what's
 // there and the others find nothing. On Windows it ends with this process, through a job. Elsewhere,
 // between `begin_timed_tests` and `end_timed_tests`, it's passed the signal that interrupts this one, but
-// it goes on if this one is killed with SIGKILL.
+// it goes on if this one is killed with SIGKILL. It stays in this one's group, so that the terminal's
+// signals reach its tests, and they may read the terminal. When only this one is signalled on macOS, a
+// test without `--timeout` goes on, as it does when a plain `calx test` is.
 int run_tests_to_file(const std::vector<std::string>& argv, const std::string& output);
 
 // Runs a program with its standard input read from the file `input`, and its standard output and
