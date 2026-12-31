@@ -11,7 +11,7 @@ fn calx(args: List<String>) -> String {
 }
 
 fn main() {
-    var files: List<String> = ["time", "timeline", "device", "encoder", "copies", "net", "control", "link"]
+    var files: List<String> = ["time", "timeline", "device", "encoder", "copies", "no_kit", "net", "control", "link"]
     if os() == "windows" {
         files.push("link_security")
     }

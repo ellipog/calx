@@ -1,7 +1,7 @@
 [package]
 name = "winmedia"
 version = "0.1.0"
-description = "Windows' Direct3D, screen capture and sound"
+description = "Windows' Direct3D, screen capture, sound and video encoders"
 
 [dependencies]
 media = { path = "../media" }
@@ -10,7 +10,8 @@ media = { path = "../media" }
 include = ["c"]
 
 # Every system but Windows gets none.c, whose functions all say E_NOTIMPL. A DLL is imported only by
-# a program that reaches a function using it.
+# a program that reaches a function using it, and Media Foundation and the vendors' encoders are
+# opened as the program runs, so a system without one still starts it.
 [c.windows]
 sources = [
     "c/guids.c",
@@ -18,6 +19,11 @@ sources = [
     "c/d3d11.c",
     "c/d3d12.c",
     "c/capture.c",
+    "c/encode.c",
+    "c/nvenc.c",
+    "c/amf.c",
+    "c/mf.c",
+    "c/vpl.c",
     "c/wasapi.c",
     "c/ui.c",
 ]

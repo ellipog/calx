@@ -1,0 +1,21 @@
+/// NVIDIA's encoder, through the driver's own library.
+///
+/// It needs a driver of version 570 or newer, whose NVENC is 13.0, as `vendor/nvenc` has it. The
+/// device has to be on the NVIDIA GPU: on a laptop, whose display may be on another, find it with
+/// `d3d11.adapters`.
+///
+/// - `Fast`, `Balanced` and `Best` are its presets P2, P4 and P6. Without B-frames they're tuned for
+///   low latency, and with them for quality.
+/// - `Constant` keeps within a second's worth of bits, `Variable` within a second at the peak, and
+///   `Quality` is its target quality.
+/// - It turns BGRA into YUV itself, by BT.601, and the stream says so. For BT.709, as most video is,
+///   give it NV12 from `Texture.convert`.
+/// - A GeForce has a limit on how many encoders are open on the computer at once, whichever programs
+///   have them. Past it `open` fails.
+import d3d11.{Device}
+import encoding.{HardwareEncoder, Maker}
+
+/// An encoder for textures of `device`, with at most `slots` frames inside, from 2 to 32.
+pub fn encoder(device: Device, slots: u32 = 8) -> HardwareEncoder {
+    return HardwareEncoder.new(Maker.Nvenc, device, slots)
+}

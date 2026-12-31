@@ -315,8 +315,10 @@ pub interface Encoder {
     /// encoder that's still to read it makes a copy, and counts that in `copies`.
     ///
     /// Any error means that this frame wasn't taken: no packet of it follows, and neither `waiting` nor
-    /// `counts` has it as submitted or lost. After `Lost` and `Failed` those that were inside are gone
-    /// too, and `reset` says how many.
+    /// `counts` has it as submitted or lost.
+    ///
+    /// `Busy`, `BadFrame` and `NotOpen` change nothing else. After any other error, of `take` and `flush`
+    /// too, those that were inside are gone, and `reset` says how many.
     fn submit(mut self, image: Self.Image, frame: Frame) ! EncodeError
 
     /// The next packet, in the order to decode them, or `none` when there's none within `wait`
@@ -327,8 +329,9 @@ pub interface Encoder {
     /// until it gives `none` with `waiting` 0. A frame submitted after that starts at a keyframe.
     fn flush(mut self) ! EncodeError
 
-    /// Starts again with the same settings after `Lost` or `Failed`, or to drop what's inside. The
-    /// next packet is a keyframe, whose time may be any. Gives how many frames were inside.
+    /// Starts again with the same settings after an error, or to drop what's inside. The next packet is a
+    /// keyframe, whose time may be any. Gives how many frames were inside. One that fails has dropped them
+    /// too, and only `counts` says how many.
     fn reset(mut self) -> u32 ! EncodeError
 
     /// Ends it and gives back what it held. What's inside is dropped. Closing twice does nothing.

@@ -1,6 +1,8 @@
 /* The GUIDs the other files name. This is the only file that includes <initguid.h>, which turns
  * each header's declaration of one into its definition, so no GUID library is linked: none of them
- * has WASAPI's or Windows.Graphics.Capture's. KSDATAFORMAT_SUBTYPE_* is defined where it is used. */
+ * has WASAPI's or Windows.Graphics.Capture's. Two families stay out of it in C and are written
+ * where they're used, as in `static const GUID g = {STATIC_KSDATAFORMAT_SUBTYPE_IEEE_FLOAT};`:
+ * KSDATAFORMAT_SUBTYPE_* and CODECAPI_*. */
 #include <windows.h>
 #include <initguid.h>
 #include <d3d11_4.h>
@@ -11,13 +13,22 @@
 #include <audiopolicy.h>
 #include <functiondiscoverykeys_devpkey.h>
 #include <ksmedia.h>
+#include <mfapi.h>
+#include <mfidl.h>
+#include <mftransform.h>
+#include <icodecapi.h>
 #include <windows.foundation.metadata.h>
 #include <windows.graphics.capture.h>
 #include "narrow.h"
 
 #ifndef __MINGW32__
 /* A static library is built with the Windows SDK's headers where there's one, for a host of Visual
- * Studio's. They only declare these. */
+ * Studio's. They only declare these: Media Foundation's are in mfuuid.lib, and the others in no library. */
+DEFINE_GUID(IID_ICodecAPI, 0x901db4c7, 0x31ce, 0x41a2, 0x85, 0xdc, 0x8f, 0xa0, 0xbf, 0x41, 0xb8, 0xda);
+DEFINE_GUID(IID_IMF2DBuffer, 0x7dc9d5f9, 0x9ed9, 0x44ec, 0x9b, 0xbf, 0x06, 0x00, 0xbb, 0x58, 0x9f, 0xbb);
+DEFINE_GUID(IID_IMFMediaEventGenerator,
+            0x2cd0bd52, 0xbcd5, 0x4b89, 0xb6, 0x2c, 0xea, 0xdc, 0x0c, 0x03, 0x1e, 0x7d);
+DEFINE_GUID(IID_IMFTransform, 0xbf94c121, 0x5b05, 0x4e6f, 0x80, 0x00, 0xba, 0x59, 0x89, 0x61, 0x41, 0x4d);
 DEFINE_GUID(IID___FITypedEventHandler_2_Windows__CGraphics__CCapture__CDirect3D11CaptureFramePool_IInspectable,
             0x51a947f7, 0x79cf, 0x5a3e, 0xa3, 0xa5, 0x12, 0x89, 0xcf, 0xa6, 0xdf, 0xe8);
 DEFINE_GUID(IID___FITypedEventHandler_2_Windows__CGraphics__CCapture__CGraphicsCaptureItem_IInspectable,
