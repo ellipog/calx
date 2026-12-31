@@ -1,0 +1,46 @@
+# What comes after a frame that was refused, in numbers small enough to follow. Frames last 10.
+# `refused_frame.answers` has what comes back, a line for each line here that does something.
+#
+# Room for 16 packets of 60 bytes in all. 200 ticks are kept, silence up to 5 isn't a gap, there's
+# video and one track of audio, and one save at a time.
+window 16 60 200 5 2 1
+
+# Frame 3 has the time of the one before it, so it's refused. The two after it may be made from it.
+push 1 0 0 10 4 0 1
+push 2 10 10 10 4 0 0
+push 3 10 10 10 4 0 0
+push 4 20 20 10 4 0 0
+push 5 30 30 10 4 0 0
+
+# Sound needs none of that. The second packet comes late, and what's refused of sound loses no frame.
+push 6 0 0 40 4 1 1
+push 7 0 0 40 4 1 1
+
+# What can be shown ends where frame 3 would have been.
+open 100
+close 0
+
+# A keyframe of more bytes than there's room for, and a frame made from it.
+push 8 40 40 10 61 0 1
+push 9 50 50 10 4 0 0
+
+# The next keyframe is decoded early. A frame shown before it may still need the lost ones, and the one
+# shown after it doesn't.
+push 10 80 60 10 4 0 1
+push 11 70 70 10 4 0 0
+push 12 90 80 10 4 0 0
+
+# A frame that lasts no time, and one after it.
+push 13 100 90 0 4 0 0
+push 14 110 100 10 4 0 0
+
+# From 0 to 20 and from 80 to 100 there are frames, so 60 are missing. Sound ends at 40.
+open 100
+read 0
+read 0
+read 0
+read 0
+read 0
+read 0
+close 0
+stop

@@ -1,0 +1,84 @@
+// docs/guide/finding-mistakes.md does what it says: this follows it on a copy of examples/checking, making
+// each change it shows and running each command, and looks for every line it says comes out.
+// mode: once
+import std.env.{variable}
+import std.fs.{read_text, remove_dir_all, temp_dir, write_text}
+import std.path.{join}
+import std.process.{Command}
+
+// Makes a change, given as a diff's lines.
+fn change(path: String, lines: List<String>) {
+    var from = String()
+    var to = String()
+    for l in lines {
+        assert(l.starts_with("+") or l.starts_with("-"), l)
+        if l.starts_with("-") {
+            from.push_str("{l[1..]}\n")
+        } else {
+            to.push_str("{l[1..]}\n")
+        }
+    }
+    let was = read_text(path)! ?? ""
+    assert(was.split(from).len() == 2, "this isn't in the program once:\n{from}")
+    write_text(path, was.replace(from, to))!
+}
+
+// Runs the command, and says which of the lines after it didn't come out, in their order.
+fn run(dir: String, lines: List<String>) {
+    var words = List<String>()
+    for w in lines[0]["$ calx ".len()..].split(" ") {
+        words.push(w.copy())
+    }
+    let o = Command.new(variable("CALX") ?? String("calx")).args(words).dir(dir).output()!
+    let said = "{o.text()}{o.error_text()}"
+    var out = List<String>()
+    for l in said.lines() {
+        out.push(l.copy())
+    }
+    for want in lines[1..] {
+        // The last line ends with how long it took.
+        while not out.is_empty() and out[0] != want and not out[0].starts_with("{want} (") {
+            _ = out.remove(0)
+        }
+        if out.is_empty() {
+            println("{lines[0]}: no line is\n{want}\nin\n{said}")
+            return
+        }
+    }
+    println("{lines[0]}: {lines.len() - 1} lines")
+}
+
+fn main() {
+    let dir = temp_dir()!
+    let program = join(dir.copy(), "once.calx")
+    write_text(program, read_text("examples/checking/once.calx")! ?? "")!
+    var kind = String()
+    var block = List<String>()
+    for l in (read_text("docs/guide/finding-mistakes.md")! ?? "").lines() {
+        if l.starts_with("```") and kind.is_empty() {
+            kind = l[3..].copy()
+            block.clear()
+        } else if l == "```" {
+            match kind {
+                "diff" => change(program, block),
+                "console" => run(dir, block),
+                _ => {},
+            }
+            kind.clear()
+        } else if not kind.is_empty() {
+            block.push(l.copy())
+        }
+    }
+    remove_dir_all(dir)!
+    // out: $ calx test once.calx: 7 lines
+    // out: $ calx test --save once.calx reads_back: 7 lines
+    // out: $ calx test once.calx a_packet_reads_back_holds --replay 1-1abicwk8sub95-0.0.2: 2 lines
+    // out: $ calx test once.calx a_packet_reads_back_holds --replay 1-1abicwk8sub95-0.0.2: 1 lines
+    // out: $ calx test once.calx repeated_packet: 1 lines
+    // out: $ calx test once.calx ahead_of_its_turn: 1 lines
+    // out: $ calx test once.calx made_once: 10 lines
+    // out: $ calx test once.calx any_weather: 2 lines
+    // out: $ calx test once.calx: 7 lines
+    // out: $ calx test --affected --explain once.calx: 6 lines
+    // out: $ calx test --affected --explain once.calx: 8 lines
+}

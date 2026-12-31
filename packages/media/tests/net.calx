@@ -1,0 +1,80 @@
+// 03-SIM-NET: the made-up network delays, loses, doubles, times out, cancels and reorders messages, and
+// does all of it the same way for the same seed.
+module tests.net
+
+import fake.net.{FakeNet}
+
+fn arrived(n: mut FakeNet, end: u32) -> String {
+    var out = List<String>()
+    while let a = n.take(end) {
+        out.push("{a.bytes[0]}")
+    }
+    return out.join(" ")
+}
+
+fn main() {
+    // Late: 100 ns, and not one less.
+    var n = FakeNet.new(1, 100, 100, false)
+    let a = n.send(1, 2, [7])
+    n.advance(99)
+    println("{arrived(mut n, 2)}. {n.fate(a)} {n.next_time()}")    // out: . OnItsWay some(1)
+    n.advance(1)
+    println("{arrived(mut n, 1)}. {arrived(mut n, 2)}. {n.fate(a)} {n.next_time()}")    // out: . 7. Arrived none
+
+    // Lost.
+    n.lose_next(2)
+    let lost = [n.send(1, 2, [1]), n.send(1, 2, [2]), n.send(1, 2, [3])]
+    n.advance(100)
+    println("{arrived(mut n, 2)}. {lost.map(|m| n.fate(m))}")    // out: 3. [Lost, Lost, Arrived]
+
+    // Out of time, and in it.
+    let (late, soon) = (n.send(1, 2, [4], some(99)), n.send(1, 2, [5], some(100)))
+    n.advance(1000)
+    println("{arrived(mut n, 2)}. {n.fate(late)} {n.fate(soon)}")    // out: 5. TimedOut Arrived
+
+    // Taken back, before it arrives and after.
+    let back = n.send(1, 2, [6])
+    n.advance(50)
+    let first = n.cancel(back)
+    n.advance(50)
+    println("{first} {n.cancel(back)} {arrived(mut n, 2)}. {n.fate(back)} {n.cancel(soon)}")    // out: true false . Cancelled false
+
+    // Cut off, with one on its way, and joined again.
+    let going = n.send(1, 2, [8])
+    n.cut(2, 1)
+    let cut = n.send(2, 1, [9])
+    let other = n.send(1, 3, [10])
+    n.join(1, 2)
+    let after = n.send(1, 2, [11])
+    n.advance(100)
+    println("{arrived(mut n, 1)}. {arrived(mut n, 2)}. {arrived(mut n, 3)}. {n.fate(going)} {n.fate(cut)} {n.fate(other)} {n.fate(after)}")
+    // out: . 11. 10. Lost Lost Arrived Arrived
+
+    // Out of order, unless the network keeps it, and the same each time.
+    var runs = List<String>()
+    for ordered in [false, false, true] {
+        var m = FakeNet.new(5, 0, 1000, ordered)
+        for i in 0..10u8 {
+            _ = m.send(1, 2, [i])
+        }
+        m.advance(1000)
+        runs.push(arrived(mut m, 2))
+    }
+    println("{runs[0]}")    // out: 8 3 6 2 4 0 1 9 5 7
+    println("{runs[1] == runs[0]} {runs[2]}")    // out: true 0 1 2 3 4 5 6 7 8 9
+
+    // Some lost and some twice, about as many as was asked for.
+    var many = FakeNet.new(6, 0, 1000, false)
+    many.set_faults(200, 100)
+    var seen: [i32; 3] = [0; 3]
+    for _ in 0..10000 {
+        _ = many.send(1, 2, [1])
+        many.advance(1000)
+        var times: usize = 0
+        while let _ = many.take(2) {
+            times += 1
+        }
+        seen[times] += 1
+    }
+    println("{seen[0] > 1850 and seen[0] < 2150} {seen[2] > 700 and seen[2] < 900}")    // out: true true
+}

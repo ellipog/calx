@@ -1,0 +1,376 @@
+/// Changes how many frames a second a sound has, a piece at a time, with everything it needs made at
+/// the start.
+///
+/// Each frame that comes out is worked out from the 48 around its own time that went in, or more when
+/// the rate goes down, weighed by a sinc in a Kaiser window. Where it lies between two that went in is
+/// kept as a whole fraction, so nothing adds up over the hours, and it doesn't matter what pieces the
+/// sound came in: the same frames give the same bits.
+///
+/// - **No delay.** Frame `n` that comes out is what was heard at `n / to` seconds. It needs a few
+///   frames from after that, so it comes out once those have been pushed.
+/// - **The length** is exactly the frames whose time is before the end: `ceil(pushed * to / from)`.
+/// - **The same rate** gives the same samples, untouched, until the input's clock is said to be off.
+/// - **What's kept** is flat to 0.9 of the lower rate's half, and what a lower rate can't hold is 80 dB
+///   down from 1.12 of it.
+import std.math.{PI, sin}
+
+/// How many places between two frames the weights are worked out for. Between those they're on a
+/// straight line, which is 94 dB down at the highest pitch and more below it.
+const PLACES: usize = 256
+/// Frames before and after the one worked out, when the rate doesn't go down.
+const REACH: usize = 24
+/// The window's shape: 80 dB.
+const BETA: f64 = 7.857
+/// Parts in a billion, which the input's rate can be off by.
+const BILLION: i64 = 1000000000
+
+/// The lowest and highest rate, and how many times lower than the input's the output's can be.
+pub const LOWEST_RATE: u32 = 8000
+pub const HIGHEST_RATE: u32 = 384000
+pub const MOST_DOWN: u32 = 16
+/// The most channels in a frame.
+pub const MOST_CHANNELS: u32 = 8
+/// How far the input's clock can be said to be off, in parts in a billion: 1%.
+pub const MOST_OFF: i64 = 10000000
+
+pub struct Resampler {
+    from: u32
+    to: u32
+    channels: usize
+    /// `PLACES + 1` rows of `2 * reach` weights.
+    weights: List<f32>
+    reach: usize
+    /// The weights for the frame being worked out.
+    row: List<f32>
+    /// The last frames pushed, each channel's in a stretch of `room`.
+    past: List<f32>
+    room: usize
+    /// How many frames `past` has, and which of them was pushed first after the last one that was
+    /// loud: from there on it's silent.
+    held: usize = 0
+    quiet: usize = 0
+    /// Where the next frame out is: the frame of `past` at or before it, and how far after that, in
+    /// parts of `whole`.
+    at: usize = 0
+    part: u64 = 0
+    whole: u64
+    /// How far it goes from one frame out to the next, the same way.
+    step: usize = 0
+    step_part: u64 = 0
+    /// Where the sound ends in `past`, once it has.
+    end: usize? = none
+    pushed: u64 = 0
+    pulled: u64 = 0
+}
+
+impl Resampler {
+    /// From `from` frames a second to `to`, of `channels` samples each, taking up to `most` frames
+    /// before some have to be pulled. Fails if a rate or the number of channels can't be done.
+    pub fn new(from: u32, to: u32, channels: u32, most: usize) -> Resampler ! String {
+        for rate in [from, to] {
+            if rate < LOWEST_RATE or rate > HIGHEST_RATE {
+                fail "{rate} frames a second isn't from {LOWEST_RATE} to {HIGHEST_RATE}"
+            }
+        }
+        if from > to * MOST_DOWN {
+            fail "{from} to {to} frames a second is over {MOST_DOWN} times down"
+        }
+        if channels == 0 or channels > MOST_CHANNELS {
+            fail "{channels} channels isn't from 1 to {MOST_CHANNELS}"
+        }
+        if most == 0 {
+            fail "it has to have room for at least 1 frame"
+        }
+        // A lower rate holds less, so the sinc is stretched to leave out what it can't. It's a
+        // multiple of 4 so that the weights are one of 8.
+        let reach = (REACH * usize(from.max(to)) + usize(to) - 1) / usize(to)
+        let rounded = if from > to { (reach + 3) / 4 * 4 } else { REACH }
+        let room = 3 * rounded + most
+        var r = Resampler {
+            from,
+            to,
+            channels: usize(channels),
+            weights: weights(rounded, if from > to { f64(to) / f64(from) } else { 1.0 }),
+            reach: rounded,
+            row: [0.0; 2 * rounded],
+            past: [0.0; usize(channels) * room],
+            room,
+            whole: u64(to) * u64.wrap(BILLION),
+        }
+        r.clear()
+        return r
+    }
+
+    /// Forgets the sound so far and starts on another, as if just made.
+    pub fn clear(mut self) {
+        // Silence before the first frame, for the ones that come out near it.
+        self.held = self.reach - 1
+        self.at = self.reach - 1
+        self.quiet = 0
+        for c in 0..self.channels {
+            for i in 0..self.held {
+                self.past[c * self.room + i] = 0.0
+            }
+        }
+        self.part = 0
+        self.end = none
+        self.pushed = 0
+        self.pulled = 0
+        self.set_off(0)
+    }
+
+    /// Says that the input's clock is `ppb` parts in a billion faster than its rate, or slower below
+    /// 0, from the next frame out on. Over 1% is 1%.
+    pub fn set_off(mut self, ppb: i64) {
+        let off = ppb.max(-MOST_OFF).min(MOST_OFF)
+        let n = u64(self.from) * u64.wrap(BILLION + off)
+        self.step = usize.wrap(n / self.whole)
+        self.step_part = n % self.whole
+    }
+
+    /// How many frames can be pushed now.
+    pub fn space(self) -> usize {
+        if self.end != none {
+            return 0
+        }
+        // What's before the next frame out's reach can go, and the end needs `reach` silent ones.
+        let gone = self.at + 1 - self.reach
+        return self.room - self.reach - (self.held - gone)
+    }
+
+    // Makes room at the end of `past` by letting go of what no frame needs any more.
+    fn shift(mut self, n: usize) {
+        if self.held + n <= self.room {
+            return
+        }
+        let gone = self.at + 1 - self.reach
+        let left = self.held - gone
+        for c in 0..self.channels {
+            unsafe {
+                let p = self.past.as_mut_ptr().add(c * self.room)
+                p.copy_overlapping(p.add(gone), left)
+            }
+        }
+        self.held = left
+        self.at -= gone
+        self.quiet = if self.quiet > gone { self.quiet - gone } else { 0 }
+    }
+
+    /// Takes `n` frames of `src` from frame `from`, their channels side by side. Panics if there are
+    /// more than `space`, or fewer in `src`.
+    @track_caller
+    pub fn push(mut self, src: List<f32>, from: usize, n: usize) {
+        let channels = self.channels
+        self.push_from(src, from, n, channels)
+    }
+
+    /// The same for a sound with one channel, which goes to all of them.
+    @track_caller
+    pub fn push_mono(mut self, src: List<f32>, from: usize, n: usize) {
+        self.push_from(src, from, n, 1)
+    }
+
+    @track_caller
+    fn push_from(mut self, src: List<f32>, from: usize, n: usize, channels: usize) {
+        if n > self.space() {
+            panic("there's room for {self.space()} frames, not {n}")
+        }
+        let have = src.len() / channels
+        if from > have or n > have - from {
+            panic("{n} frames from {from} aren't all in {have}")
+        }
+        self.shift(n)
+        for c in 0..self.channels {
+            let to = c * self.room + self.held
+            let first = from * channels + if channels == 1 { 0 } else { c }
+            for i in 0usize..n {
+                self.past[to + i] = src[first + i * channels]
+            }
+        }
+        self.held += n
+        self.quiet = self.held
+        self.pushed += u64(n)
+    }
+
+    /// Takes `n` frames of silence. Panics if they're more than `space`.
+    @track_caller
+    pub fn push_silence(mut self, n: usize) {
+        if n > self.space() {
+            panic("there's room for {self.space()} frames, not {n}")
+        }
+        self.shift(n)
+        self.put_silence(n)
+        self.pushed += u64(n)
+    }
+
+    fn put_silence(mut self, n: usize) {
+        for c in 0..self.channels {
+            let to = c * self.room + self.held
+            for i in 0usize..n {
+                self.past[to + i] = 0.0
+            }
+        }
+        self.held += n
+    }
+
+    /// Says that the sound ends here. The rest of it can be pulled then, and nothing more pushed until
+    /// `clear`.
+    pub fn finish(mut self) {
+        if self.end != none {
+            return
+        }
+        let reach = self.reach
+        self.shift(reach)
+        self.end = some(self.held)
+        self.put_silence(reach)
+    }
+
+    // Whether the next frame out can be worked out.
+    fn is_ready(self) -> bool {
+        return match self.end {
+            some(end) => self.at < end,
+            none => self.at + self.reach < self.held,
+        }
+    }
+
+    /// Writes up to `most` frames to `out` from frame `from`, and gives how many. Panics if `out` has
+    /// no room for `most`.
+    @track_caller
+    pub fn pull(mut self, out: mut List<f32>, from: usize, most: usize) -> usize {
+        let room = out.len() / self.channels
+        if from > room or most > room - from {
+            panic("{most} frames from {from} don't fit in {room}")
+        }
+        let channels = self.channels
+        var n: usize = 0
+        while n < most and self.is_ready() {
+            self.frame(mut out, (from + n) * channels)
+            n += 1
+            self.at += self.step
+            self.part += self.step_part
+            if self.part >= self.whole {
+                self.part -= self.whole
+                self.at += 1
+            }
+        }
+        self.pulled += u64(n)
+        return n
+    }
+
+    fn frame(mut self, out: mut List<f32>, to: usize) {
+        let first = self.at + 1 - self.reach
+        if first >= self.quiet {
+            for c in 0..self.channels {
+                out[to + c] = 0.0
+            }
+            return
+        }
+        if self.part == 0 and self.from <= self.to {
+            // Right on a frame, whose neighbours all weigh 0.
+            for c in 0..self.channels {
+                out[to + c] = self.past[c * self.room + self.at]
+            }
+            return
+        }
+        let n = 2 * self.reach
+        let place = self.part * u64(PLACES)
+        let k = usize.wrap(place / self.whole)
+        let between = f32x8.splat(f32.nearest(f64.nearest(place % self.whole) / f64.nearest(self.whole)))
+        unsafe {
+            let a = self.weights.as_ptr().add(k * n)
+            let row = self.row.as_mut_ptr()
+            var i: usize = 0
+            while i < n {
+                let low = f32x8.load(a.add(i))
+                (low + (f32x8.load(a.add(n + i)) - low) * between).store(row.add(i))
+                i += 8
+            }
+            for c in 0..self.channels {
+                let x = self.past.as_ptr().add(c * self.room + first)
+                var sum = f32x8.zero()
+                i = 0
+                while i < n {
+                    sum = sum + f32x8.load(x.add(i)) * f32x8.load(row.add(i))
+                    i += 8
+                }
+                out[to + c] = sum.reduce_add()
+            }
+        }
+    }
+
+    /// How many frames of input there are from the next frame out to the end of what was pushed. It's
+    /// less than 0 once the next frame out is past that.
+    pub fn ahead(self) -> f64 {
+        let end = self.end ?? self.held
+        return f64.nearest(i64.wrap(u64(end)) - i64.wrap(u64(self.at))) - f64.nearest(self.part) / f64.nearest(self.whole)
+    }
+
+    /// How many frames have been pushed, silence included, and pulled, since it was made or cleared.
+    pub fn pushed_frames(self) -> u64 {
+        return self.pushed
+    }
+
+    pub fn pulled_frames(self) -> u64 {
+        return self.pulled
+    }
+
+    /// How many frames after a frame's own time have to be there before it comes out.
+    pub fn reach_frames(self) -> usize {
+        return self.reach
+    }
+}
+
+// The weights of the `2 * reach` frames around one that's `k / PLACES` after the frame before it, for
+// each `k` up to `PLACES`. They keep what's under `cut` of the input's half rate, and each row adds up
+// to 1, so a steady level stays what it is.
+fn weights(reach: usize, cut: f64) -> List<f32> {
+    let n = 2 * reach
+    var all = List<f32>()
+    all.reserve((PLACES + 1) * n)
+    var row: List<f64> = [0.0; n]
+    for k in 0usize..PLACES + 1 {
+        let after = f64.nearest(k) / f64.nearest(PLACES)
+        var sum = 0.0
+        for i in 0usize..n {
+            // How far frame `i` of the row is from the one worked out.
+            let t = f64.nearest(i) - f64.nearest(reach - 1) - after
+            let w = sinc(cut * t) * window(t / f64.nearest(reach))
+            row[i] = w
+            sum += w
+        }
+        for w in row {
+            all.push(f32.nearest(w / sum))
+        }
+    }
+    return all
+}
+
+fn sinc(x: f64) -> f64 {
+    if x == 0.0 {
+        return 1.0
+    }
+    if x == x.rint() {
+        return 0.0
+    }
+    return sin(PI * x) / (PI * x)
+}
+
+// Kaiser's window at `x` from the middle, where it ends at 1.
+fn window(x: f64) -> f64 {
+    if x <= -1.0 or x >= 1.0 {
+        return 0.0
+    }
+    return bessel(BETA * (1.0 - x * x).sqrt()) / bessel(BETA)
+}
+
+// The modified Bessel function of order 0, by its series, which stops changing before 40 terms here.
+fn bessel(x: f64) -> f64 {
+    var sum = 1.0
+    var term = 1.0
+    for k in 1..40 {
+        let f = x / (2.0 * f64(k))
+        term *= f * f
+        sum += term
+    }
+    return sum
+}

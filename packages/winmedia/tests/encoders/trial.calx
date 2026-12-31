@@ -1,0 +1,569 @@
+/// What the tests of each maker's encoder share: small pictures drawn on its own GPU, encoded, put in a
+/// file, and looked at after ffmpeg decoded them.
+import ffmpeg.decode.{Pictures}
+import ffmpeg.h264
+import ffmpeg.mux.{Clip, Container, VideoTrack}
+import ffmpeg.probe.{packets}
+import ffmpeg.sample
+import ffmpeg.sample.{Folder}
+import ffmpeg.tools.{find}
+import media.encoder.{Codec, EncodeError, Format, Frame, Preset, RateMode, Settings}
+import media.packet.{Packet}
+import media.picture.{Picture}
+import winmedia.d3d11
+import winmedia.d3d11.{Device, Texture}
+import winmedia.encoding.{HardwareEncoder, Maker}
+import winmedia.pattern.{cell, parts}
+import winmedia.{Open, open_now}
+
+pub const WIDTH: u32 = 640
+pub const HEIGHT: u32 = 360
+/// A sixtieth of a second in ticks, which is 1,500 of the file's units.
+pub const STEP: i64 = 11760000
+const SECOND: u64 = 1000000000
+
+/// The first GPU of `vendor`, or `none` on a computer without one.
+pub fn gpu(vendor: u32) -> Device? {
+    for a in d3d11.adapters()! {
+        if a.vendor == vendor and not a.software {
+            return some(Device.on(a.luid)!)
+        }
+    }
+    return none
+}
+
+pub fn settings(format: Format) -> Settings {
+    return Settings {
+        codec: Codec.H264, width: WIDTH, height: HEIGHT, format: format, rate_num: 60, mode: RateMode.Constant, bitrate: 12000000,
+        preset: Preset.Balanced, keyframe_every: 12,
+    }
+}
+
+/// When picture `n` is shown. They aren't evenly spaced: some time is missing before the 8th.
+pub fn time(n: u32) -> i64 {
+    return (i64(n) + if n >= 8 { 5 } else { 0 }) * STEP
+}
+
+/// Two textures to draw on, one of them for the caller to encode.
+pub struct Easel {
+    bgra: Texture
+    nv12: Texture
+    pub format: Format
+}
+
+impl Easel {
+    pub fn new(device: Device, format: Format) -> Easel {
+        return Easel {
+            bgra: device.texture(WIDTH, HEIGHT, d3d11.Format.Bgra8)!, nv12: device.texture(WIDTH, HEIGHT, d3d11.Format.Nv12)!, format: format,
+        }
+    }
+
+    /// Draws picture `n` over the last one, and gives it to the encoder, once.
+    pub fn submit(self, e: mut HardwareEncoder, n: u32, key: bool = false) ! EncodeError {
+        self.bgra.draw_pattern(n)!
+        let frame = Frame { id: u64(n), pts: time(n), duration: STEP, key: key }
+        if self.format == Format.Nv12 {
+            self.nv12.convert(self.bgra)!
+            try e.submit(self.nv12, frame)
+        } else {
+            try e.submit(self.bgra, frame)
+        }
+    }
+}
+
+/// Encodes pictures `from` to `to`, with keyframes asked for at `keys`, and gives every packet. The
+/// encoder is empty after it, and can go on.
+pub fn encode(e: mut HardwareEncoder, on: Easel, from: u32, to: u32, keys: List<u32>) -> List<Packet> ! EncodeError {
+    var out = List<Packet>()
+    for n in from..to {
+        while let err(why) = on.submit(mut e, n, keys.contains(n)) {
+            match why {
+                Busy => {},
+                _ => fail why,
+            }
+            out.push((try e.take(SECOND)) ?? panic("it's full, and gave nothing in a second"))
+        }
+        while let p = try e.take(0) {
+            out.push(p)
+        }
+    }
+    out.extend(try drain(mut e))
+    return out
+}
+
+/// Every packet that's still inside.
+pub fn drain(e: mut HardwareEncoder) -> List<Packet> ! EncodeError {
+    var out = List<Packet>()
+    try e.flush()
+    while e.waiting() > 0 {
+        out.push((try e.take(SECOND)) ?? panic("{e.waiting()} frames are inside, and it gave nothing in a second"))
+    }
+    assert(try e.take(0) == none)
+    return out
+}
+
+/// Checks the packets of pictures `from` to `to`: each is there once with the times it went in with,
+/// in an order they can be decoded in, and those of `keys` are the ones that can be started from.
+pub fn assert_packets(list: List<Packet>, from: u32, to: u32, keys: List<u32>) {
+    var ids = list.map(|p| u32.wrap(p.id))
+    ids.sort()
+    var want = List<u32>()
+    for n in from..to {
+        want.push(n)
+    }
+    assert(ids == want, "{ids}")
+    var last = i64.MIN
+    for p in list {
+        let n = u32.wrap(p.id)
+        assert(p.pts == time(n) and p.duration == STEP and p.track == 0, "picture {n} is at {p.pts}")
+        assert(p.dts > last and p.dts <= p.pts, "picture {n} is decoded at {p.dts}, after {last}, and shown at {p.pts}")
+        last = p.dts
+        let c = h264.content(p.data)
+        assert(p.key == keys.contains(n) and c.idr == p.key, "picture {n}: key {p.key}, IDR {c.idr}, and not at {keys}")
+        assert(not p.key or c.sets.is_whole(), "keyframe {n} has no parameter sets")
+    }
+}
+
+/// Puts the packets in a file, and checks that it has them as they were, and that pictures `from` to
+/// `to` come out of it in order. Gives the most any was off by, as `off` has it.
+pub fn assert_decodes(list: List<Packet>, from: u32, to: u32) -> i64 {
+    let t = find()!
+    let folder = Folder.new()!
+    let at = folder.at("clip.mp4")
+    let clip = Clip { container: Container.Mp4, video: some(VideoTrack {}), audio: [], tags: [] }
+    let written = match sample.write(t, at, clip, list) {
+        ok(w) => w,
+        err(why) => panic("the packets don't make a file: {why.text()}"),
+    }
+    assert(written.rounded == 0 and written.info.streams[0].codec == "h264")
+    let there = packets(t, at, true)!
+    assert(there.len() == list.len())
+    let start = time(from)
+    for i in 0..list.len() {
+        let (p, q) = (list[i].copy(), there[i].copy())
+        assert(q.pts == some((p.pts - start) / 7840) and q.dts == some((p.dts - start) / 7840) and q.key == p.key, "{p.id}: {q}")
+        assert(q.hash == sample.hash(h264.with_lengths(p.data)), "{p.id} has other bytes")
+    }
+    var worst: i64 = 0
+    var n = from
+    var pictures = Pictures.open(t, at, Format.Bgra8)!
+    while let p = pictures.next()! {
+        assert(p.width == WIDTH and p.height == HEIGHT)
+        assert(number_in(p) == n, "picture {n} is {number_in(p)}")
+        worst = worst.max(off(p, n))
+        n += 1
+    }
+    assert(n == to, "it ends before picture {n}, and not {to}")
+    return worst
+}
+
+fn number_in(p: Picture) -> u32 {
+    var out: u32 = 0
+    for i in 0..16 {
+        let at = cell(i32.wrap(p.width), i32.wrap(p.height), i)
+        out = out * 2 + if p.data[(usize.wrap(at.1) * usize(p.width) + usize.wrap(at.0)) * 4 + 1] > 127 { 1 } else { 0 }
+    }
+    return out
+}
+
+/// How far picture `n` is from what was drawn: the average difference of its bytes, in hundredths.
+/// The middle of each colour bar may be off by 10 of 255 at most, which it's over by far when the
+/// stream doesn't say the right colours.
+fn off(p: Picture, n: u32) -> i64 {
+    let (w, h) = (usize(p.width), usize(p.height))
+    var want = List<u8>()
+    want.reserve(w * h * 4)
+    for _ in 0..w * h * 4 {
+        want.push(255)
+    }
+    for part in parts(i32.wrap(p.width), i32.wrap(p.height), n) {
+        let colour = [u8.wrap(i32.round(part.blue * 255.0)), u8.wrap(i32.round(part.green * 255.0)), u8.wrap(i32.round(part.red * 255.0))]
+        for y in usize.wrap(part.at.top)..usize.wrap(part.at.bottom) {
+            for x in usize.wrap(part.at.left)..usize.wrap(part.at.right) {
+                let to = (y * w + x) * 4
+                want[to] = colour[0]
+                want[to + 1] = colour[1]
+                want[to + 2] = colour[2]
+            }
+        }
+    }
+    for bar in 0usize..8 {
+        let at = (h / 8 * w + w * (bar * 2 + 1) / 16) * 4
+        for c in 0usize..3 {
+            let apart = (i32(p.data[at + c]) - i32(want[at + c])).abs()
+            assert(apart <= 10, "bar {bar} of picture {n} is {p.data[at..at + 3]}, and not {want[at..at + 3]}")
+        }
+    }
+    return sample.difference(p, Picture { width: p.width, height: p.height, format: p.format, data: want })
+}
+
+/// Why `open` refused, or `none` if it didn't.
+fn opening(e: mut HardwareEncoder, s: Settings) -> EncodeError? {
+    return match e.open(s) {
+        ok(_) => none,
+        err(why) => some(why),
+    }
+}
+
+fn submitting(on: Easel, e: mut HardwareEncoder, n: u32) -> EncodeError? {
+    return match on.submit(mut e, n) {
+        ok => none,
+        err(why) => some(why),
+    }
+}
+
+fn taking(e: mut HardwareEncoder) -> EncodeError? {
+    return match e.take(0) {
+        ok(_) => none,
+        err(why) => some(why),
+    }
+}
+
+fn assert_unsupported(why: EncodeError?, about: String) {
+    match why {
+        some(Unsupported(said)) => assert(said.contains(about), "it's about {about}, and says: {said}"),
+        other => panic("{about}: {other}"),
+    }
+}
+
+fn assert_bad_frame(why: EncodeError?, about: String) {
+    match why {
+        some(BadFrame(said)) => assert(said.contains(about), "it's about {about}, and says: {said}"),
+        other => panic("{about}: {other}"),
+    }
+}
+
+/// Synthetic textures become H.264 that decodes to them: 26 pictures, each once, in order, with the
+/// times they had, and keyframes where they were asked for. On average no byte of a picture is off by
+/// more than 2 of 255.
+pub fn encodes(maker: Maker, device: Device, s: Settings) {
+    let on = Easel.new(device, s.format)
+    let before = device.moves()
+    var e = HardwareEncoder.new(maker, device)
+    let o = e.open(s)!
+    assert(o.hardware and o.name == maker.name() and o.adapter == some(u64.wrap(device.adapter())) and o.settings.changes(s).is_empty())
+    let list = encode(mut e, on, 0, 26, [15])!
+    // Every 12th, and the one asked for, which the next is counted from.
+    assert_packets(list, 0, 26, [0, 12, 15])
+    let reordered = list.any(|p| p.dts != p.pts)
+    assert(reordered == (s.b_frames > 0), "{list.map(|p| p.id)}")
+    let worst = assert_decodes(list, 0, 26)
+    assert(worst <= 200, "a picture is off by {worst} hundredths")
+    // No pixel went through the CPU, and each was copied once on the GPU.
+    let (moves, copies) = (device.moves(), e.copies())
+    assert(moves.up == before.up and moves.down == before.down and moves.across == before.across + 26)
+    assert(copies.gpu_to_gpu.times == 26 and copies.avoided_readback() and copies.inside_driver == none)
+    let c = e.counts()
+    assert(c.submitted == 26 and c.packets == 26 and c.lost == 0 and e.waiting() == 0)
+}
+
+/// What it says it can do was asked of this GPU, and it does each of it.
+pub fn does_what_it_says(maker: Maker, device: Device) {
+    var e = HardwareEncoder.new(maker, device)
+    let caps = e.capabilities()!
+    assert(caps.hardware and caps.name == maker.name() and caps.adapter == some(u64.wrap(device.adapter())) and caps.max_waiting == 8)
+    assert(not caps.device.is_empty() and not caps.version.is_empty() and caps.codecs.len() == 1)
+    let c = caps.codecs[0].copy()
+    assert(c.codec == Codec.H264 and not c.modes.is_empty() and not c.presets.is_empty() and c.formats.contains(Format.Nv12), "{c}")
+    assert(c.min_width >= 16 and c.max_width >= 1920 and c.max_height >= 1080 and c.max_bitrate >= 50000000, "{c}")
+    // The same on the software adapter, where there's no encoder, would be an answer that's made up.
+    let other = HardwareEncoder.new(maker, Device.software()!)
+    match other.capabilities() {
+        err(Unsupported(_)) => {},
+        _ => panic("the software adapter has an encoder"),
+    }
+    for format in c.formats {
+        let on = Easel.new(device, format)
+        for mode in c.modes {
+            for preset in c.presets {
+                var s = settings(format)
+                s.mode = mode
+                s.preset = preset
+                match mode {
+                    Constant => {},
+                    Variable => s.peak = s.bitrate * 2,
+                    Quality => {
+                        s.bitrate = 0
+                        s.quality = 20
+                    }
+                }
+                _ = e.open(s)!
+                let list = encode(mut e, on, 0, 3, [])!
+                assert_packets(list, 0, 3, [0])
+            }
+        }
+    }
+    e = HardwareEncoder.new(maker, device, 2)
+    for size in [(c.min_width, c.min_height), (c.max_width, c.max_height)] {
+        var s = settings(Format.Nv12)
+        s.width = size.0 + size.0 % 2
+        s.height = size.1 + size.1 % 2
+        s.rate_num = 5
+        match e.open(s) {
+            ok(o) => assert(o.settings.width == s.width),
+            err(why) => panic("{s.width}x{s.height}: {why.text()}"),
+        }
+    }
+}
+
+// Eight pictures that are hard to encode, as patches of made-up grey that are all new in each.
+fn noise(device: Device) -> List<Texture> {
+    let (w, h) = (usize(WIDTH), usize(HEIGHT))
+    var state: u32 = 1
+    var out = List<Texture>()
+    for _ in 0..8 {
+        var patches = List<u8>()
+        for _ in 0..(w / 4) * (h / 4) {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223)
+            patches.push(u8.wrap(64 + (state >> 24) / 2))
+        }
+        var data = List<u8>()
+        data.reserve(w * h * 3 / 2)
+        for y in 0..h {
+            for x in 0..w {
+                data.push(patches[y / 4 * (w / 4) + x / 4])
+            }
+        }
+        for _ in 0..w * h / 2 {
+            data.push(128)
+        }
+        let texture = device.texture(WIDTH, HEIGHT, d3d11.Format.Nv12)!
+        texture.write(data, WIDTH)!
+        out.push(texture)
+    }
+    return out
+}
+
+// Encodes two seconds of `pictures`, and gives how many bits the second one has. The first starts
+// with a keyframe, which may use up what the rate lets it be ahead by.
+fn bits_a_second(maker: Maker, device: Device, pictures: List<Texture>, s: Settings) -> u64 {
+    var e = HardwareEncoder.new(maker, device)
+    _ = e.open(s)!
+    var bits: u64 = 0
+    for n in 0u32..120 {
+        e.submit(pictures[usize(n % 8)], Frame { id: u64(n), pts: i64(n) * STEP, duration: STEP })!
+        // It waits only for room.
+        var wait = if e.waiting() == 8 { SECOND } else { 0 }
+        while let p = e.take(wait)! {
+            bits += if p.id < 60 { 0 } else { u64(p.data.len()) * 8 }
+            wait = 0
+        }
+    }
+    for p in drain(mut e)! {
+        bits += if p.id < 60 { 0 } else { u64(p.data.len()) * 8 }
+    }
+    return bits
+}
+
+/// The bits a second it was told to keep to are what comes out of pictures that would take more, and
+/// a quality is kept whatever it takes.
+pub fn keeps_the_rate(maker: Maker, device: Device) {
+    var s = settings(Format.Nv12)
+    s.keyframe_every = 120
+    let pictures = noise(device)
+    for rate in [3000000u64, 12000000] {
+        s.mode = RateMode.Constant
+        s.bitrate = rate
+        s.peak = 0
+        let constant = bits_a_second(maker, device, pictures, s)
+        s.mode = RateMode.Variable
+        s.peak = rate * 3 / 2
+        let variable = bits_a_second(maker, device, pictures, s)
+        println("{maker} at {rate}: constant {constant}, variable {variable}")
+        assert(constant > rate / 2 and constant < rate * 5 / 4, "{constant} bits in a second, for {rate}")
+        assert(variable > rate / 2 and variable < s.peak * 5 / 4, "{variable} bits in a second, for {rate} and a peak of {s.peak}")
+    }
+    s.mode = RateMode.Quality
+    s.bitrate = 0
+    s.peak = 0
+    s.quality = 18
+    let good = bits_a_second(maker, device, pictures, s)
+    s.quality = 40
+    let poor = bits_a_second(maker, device, pictures, s)
+    println("{maker} at quality 18: {good}, and at 40: {poor}")
+    assert(good > poor * 3 / 2, "quality 18 took {good} bits, and 40 took {poor}")
+}
+
+/// Settings it doesn't have are refused by name before anything starts, and so are images that aren't
+/// what it was opened for. After each it does what it's rightly asked to.
+pub fn refuses(maker: Maker, device: Device) {
+    var e = HardwareEncoder.new(maker, device)
+    let caps = e.capabilities()!
+    let c = caps.codecs[0].copy()
+    let good = settings(Format.Nv12)
+    var s = good
+    s.codec = Codec.Hevc
+    assert_unsupported(opening(mut e, s), "codec")
+    s = good
+    s.format = Format.P010
+    assert_unsupported(opening(mut e, s), "format P010")
+    s = good
+    s.width = c.min_width - 2 + c.min_width % 2
+    assert_unsupported(opening(mut e, s), "size {s.width}x360")
+    s = good
+    s.height = c.max_height + 2
+    assert_unsupported(opening(mut e, s), "size 640x{s.height}")
+    s = good
+    s.width = 641
+    assert_unsupported(opening(mut e, s), "size 641x360")
+    s = good
+    s.bitrate = c.max_bitrate + 1
+    assert_unsupported(opening(mut e, s), "bits a second")
+    s = good
+    s.b_frames = c.max_b_frames + 1
+    assert_unsupported(opening(mut e, s), "B-frames")
+    s = good
+    s.adapter = some(1)
+    assert_unsupported(opening(mut e, s), "adapter")
+    s = good
+    s.bitrate = 0
+    match opening(mut e, s) {
+        some(BadSetting(_)) => {},
+        other => panic("no bitrate: {other}"),
+    }
+    s = good
+    s.rate_num = 0
+    match opening(mut e, s) {
+        some(BadSetting(_)) => {},
+        other => panic("no rate: {other}"),
+    }
+    let on = Easel.new(device, Format.Nv12)
+    assert(submitting(on, mut e, 0) == some(EncodeError.NotOpen))
+
+    s = good
+    s.adapter = some(u64.wrap(device.adapter()))
+    _ = e.open(s)!
+    on.submit(mut e, 4)!
+    assert_bad_frame(submitting(on, mut e, 4), "time")
+    assert_bad_frame(submitting(on, mut e, 3), "time")
+    assert_bad_frame(submitting(Easel.new(device, Format.Bgra8), mut e, 5), "Bgra8")
+    let small = device.texture(320, 180, d3d11.Format.Nv12)!
+    match e.submit(small, Frame { id: 5, pts: time(5), duration: STEP }) {
+        err(BadFrame(why)) => assert(why.contains("320x180"), why),
+        _ => panic("a smaller image was taken"),
+    }
+    let other = Device.on(device.adapter())!
+    assert_bad_frame(submitting(Easel.new(other, Format.Nv12), mut e, 5), "another device")
+    // None of those was counted or came out.
+    on.submit(mut e, 5)!
+    let list = drain(mut e)!
+    assert_packets(list, 4, 6, [4])
+    assert(e.counts().submitted == 2 and e.counts().refused == 0)
+}
+
+/// It takes as many frames as it has places, and then says it's full, without waiting and without
+/// losing any.
+pub fn pushes_back(maker: Maker, device: Device) {
+    let on = Easel.new(device, Format.Nv12)
+    var e = HardwareEncoder.new(maker, device, 4)
+    assert(e.capabilities()!.max_waiting == 4)
+    _ = e.open(settings(Format.Nv12))!
+    for n in 0u32..4 {
+        on.submit(mut e, n)!
+        assert(e.waiting() == n + 1)
+    }
+    for _ in 0..3 {
+        assert(submitting(on, mut e, 4) == some(EncodeError.Busy) and e.waiting() == 4)
+    }
+    assert(e.counts().refused == 3)
+    // One comes out, and there's room for one.
+    var list: List<Packet> = [e.take(SECOND)!!]
+    on.submit(mut e, 4)!
+    assert(submitting(on, mut e, 5) == some(EncodeError.Busy) and e.waiting() == 4)
+    list.extend(drain(mut e)!)
+    assert_packets(list, 0, 5, [0])
+    _ = assert_decodes(list, 0, 5)
+}
+
+/// After it's lost, and after a reset that nobody was forced to, it starts again at a keyframe that
+/// needs nothing from before, on the same device or on another.
+pub fn starts_again(maker: Maker, device: Device) {
+    let on = Easel.new(device, Format.Nv12)
+    var e = HardwareEncoder.new(maker, device)
+    _ = e.open(settings(Format.Nv12))!
+    _ = encode(mut e, on, 0, 5, [])!
+    on.submit(mut e, 5)!
+    on.submit(mut e, 6)!
+    e.lose()
+    for _ in 0..2 {
+        match submitting(on, mut e, 7) {
+            some(Lost(_)) => {},
+            other => panic("submit after a loss: {other}"),
+        }
+        match taking(mut e) {
+            some(Lost(_)) => {},
+            other => panic("take after a loss: {other}"),
+        }
+    }
+    assert(e.waiting() == 2 and e.reset()! == 2 and e.waiting() == 0 and e.counts().lost == 2)
+    // The next keyframe is counted from the one it started again at.
+    let second = encode(mut e, on, 7, 21, [])!
+    assert_packets(second, 7, 21, [7, 19])
+    _ = assert_decodes(second, 7, 21)
+
+    // One that isn't lost is emptied.
+    on.submit(mut e, 21)!
+    assert(e.reset()! == 1 and e.reset()! == 0)
+    assert_packets(encode(mut e, on, 22, 24, [])!, 22, 24, [22])
+
+    // The old device is as good as gone, and the new one's images are taken.
+    on.submit(mut e, 24)!
+    e.lose()
+    let next = Device.on(device.adapter())!
+    e.move_to(next)
+    assert(e.reset()! == 1)
+    assert_bad_frame(submitting(on, mut e, 25), "another device")
+    let last = encode(mut e, Easel.new(next, Format.Nv12), 25, 29, [])!
+    assert_packets(last, 25, 29, [25])
+    _ = assert_decodes(last, 25, 29)
+}
+
+/// After a flush it goes on where it was, from a keyframe, and the times go on rising. Between the
+/// flush and the last packet it takes nothing.
+pub fn goes_on_after_a_flush(maker: Maker, device: Device) {
+    let on = Easel.new(device, Format.Nv12)
+    var e = HardwareEncoder.new(maker, device)
+    _ = e.open(settings(Format.Nv12))!
+    // A flush of nothing is nothing.
+    assert(drain(mut e)!.is_empty())
+    var list = encode(mut e, on, 0, 5, [])!
+    on.submit(mut e, 5)!
+    e.flush()!
+    assert(submitting(on, mut e, 6) == some(EncodeError.NotOpen))
+    e.flush()!
+    list.extend(drain(mut e)!)
+    list.extend(encode(mut e, on, 6, 10, [])!)
+    assert_packets(list, 0, 10, [0, 5, 6])
+    _ = assert_decodes(list, 0, 10)
+}
+
+/// Opened and ended many times, some with frames inside, one while it's lost: nothing stays open.
+pub fn gives_all_back(maker: Maker, vendor: u32) {
+    {
+        let device = gpu(vendor)!
+        let on = Easel.new(device, Format.Nv12)
+        var e = HardwareEncoder.new(maker, device)
+        for i in 0u32..12 {
+            _ = e.open(settings(Format.Nv12))!
+            for n in 0..i % 4 {
+                on.submit(mut e, n)!
+            }
+            if i == 7 {
+                e.lose()
+            }
+            // Every other one is opened again without being closed.
+            if i % 2 == 0 {
+                e.close()
+                assert(e.waiting() == 0)
+            }
+        }
+        on.submit(mut e, 9)!
+    }
+    assert_nothing_open()
+}
+
+/// Checks that all of the encoders and devices went back.
+pub fn assert_nothing_open() {
+    let open = unsafe { open_now() }
+    assert(open == Open { handles: 0, refs: 0, apartments: 0, devices: 0, stranded: 0 }, "still open: {open}")
+}

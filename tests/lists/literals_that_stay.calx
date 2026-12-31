@@ -1,0 +1,145 @@
+// A list literal that nothing keeps takes no memory: one a function only looks at, one a loop goes
+// over, and one in a `let` that's never moved. Its elements are on the stack, or, when they're all
+// constants, in a table that's part of the program. Those that own memory are freed as before.
+import std.probe
+
+struct Point {
+    x: i32
+    y: i32
+}
+
+// How many blocks `f` takes and gives back.
+fn seen<F: Fn()>(f: F) -> String {
+    let before = unsafe { probe.Counts.now() }
+    f()
+    let n = unsafe { probe.Counts.now() }.since(before)
+    return "{n.allocations} {n.frees}"
+}
+
+fn total(xs: List<i32>) -> i32 {
+    var s = 0
+    for x in xs { s += x }
+    return s
+}
+
+fn names(xs: List<String>) -> usize {
+    var n: usize = 0
+    for x in xs { n += x.len() }
+    return n
+}
+
+fn kept(xs: own List<i32>) -> i32 {
+    return total(xs)
+}
+
+fn passed(a: i32) -> i32 {
+    return total([a, a + 1, 3]) + total([1, 2, 3])
+}
+
+fn looped(a: i32) -> i32 {
+    var n = 0
+    for x in [a, 2 * a, 5] { n = n * 10 + x }
+    for d in [-1, 0, 1] { n += d }
+    for x in [Point { x: a, y: 1 }, Point { x: 2, y: a }] { n += x.x * x.y }
+    return n
+}
+
+fn held(a: i32) -> i32 {
+    let xs: List<i32> = [a, a * a, 7]
+    let table: List<i32> = [2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71, 73, 79, 83, 89, 97]
+    var n = total(xs) + total(table)
+    for i in 0usize..xs.len() { n += xs[i] * table[i] }
+    return n
+}
+
+// The two names made here are freed with the list, and the literal's bytes are the program's.
+fn owned(a: i32) -> usize {
+    let xs: List<String> = ["{a} is long enough", String("two"), "{a}{a}"]
+    return xs[0].len() + names(xs) + names(["{a}", "four"])
+}
+
+// Leaving in the middle: what the statement and the block have made is freed.
+fn left(n: i32) -> usize ! str {
+    let xs: List<String> = ["{n}"]
+    if n == 0 { return xs.len() }
+    let k = names(["{n}!", try name(n)])
+    for x in ["{n}?", String("b")] {
+        if n == 2 { return x.len() }
+        if n == 3 { break }
+    }
+    return k + names(xs)
+}
+
+fn name(n: i32) -> String ! str {
+    if n == 1 { fail "no name" }
+    return "name{n}"
+}
+
+fn outcome(n: i32) -> String {
+    match left(n) {
+        ok(x) => return "{x}",
+        err(e) => return String(e),
+    }
+}
+
+// In conditions, which are worked out on each pass.
+fn conditions(n: i32) -> i32 {
+    var i = 0
+    while total([i, 1]) < n { i += 1 }
+    if total([i, i]) > 10 and names(["{i}"]) == 1 { return i }
+    return -i
+}
+
+// These are kept, so they have memory of their own.
+fn moves(a: i32) -> i32 {
+    let xs: List<i32> = [a, 2]
+    let ys: List<i32> = [a, 3]
+    let all: List<List<i32>> = [xs, ys.copy()]
+    return kept([a, 1]) + kept(ys) + total(all[0]) + total(all[1])
+}
+
+fn given(a: i32) -> List<i32> {
+    let xs: List<i32> = [a, 1]
+    return xs
+}
+
+fn grown(a: i32) -> List<i32> {
+    var xs: List<i32> = [a, 1]
+    xs.push(2)
+    return xs
+}
+
+// Too large for the stack, unless it's all constants.
+fn large(a: i32) -> i64 {
+    let xs: List<[i64; 20]> = [[1; 20], [i64(a); 20]]
+    return xs[0].sum() + xs[1].sum()
+}
+
+// A closure that reads one, and a slice of one.
+fn read_by(a: i32) -> i32 {
+    let xs: List<i32> = [a, 5, 6]
+    let ys = xs[1..]
+    return apply(|i| xs[i]) + total(ys)
+}
+
+fn apply<F: Fn(usize) -> i32>(f: F) -> i32 {
+    return f(0) + f(2)
+}
+
+fn main() {
+    println("{passed(4)} {looped(3)} {held(3)} {conditions(9)} {read_by(4)}")    // out: 18 374 1147 8 21
+    println("{seen(|| { _ = passed(4) })}, {seen(|| { _ = looped(3) })}, {seen(|| { _ = held(3) })}")    // out: 0 0, 0 0, 0 0
+    // What's left is each text that's made, and here the slice and one text.
+    println("{seen(|| { _ = read_by(4) })}, {seen(|| { _ = conditions(9) })}")    // out: 1 1, 1 1
+    println("{owned(7)} {seen(|| { _ = owned(7) })}")                             // out: 42 3 3
+    for n in 0..5 {
+        println("{outcome(n)}: {seen(|| { _ = outcome(n) })}")
+        // out: 1: 2 2
+        // out: no name: 3 3
+        // out: 2: 5 5
+        // out: 8: 5 5
+        // out: 8: 5 5
+    }
+    println("{moves(1)} {given(1)} {grown(1)} {large(2)}")    // out: 13 [1, 1] [1, 1, 2] 60
+    println("{seen(|| { _ = moves(1) })}, {seen(|| { _ = given(1) })}, {seen(|| { _ = large(2) })}")    // out: 4 4, 1 1, 1 1
+}

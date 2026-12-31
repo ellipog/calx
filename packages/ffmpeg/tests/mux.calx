@@ -1,0 +1,421 @@
+// Encoded packets put in a file and read back: each one's bytes, times, order and keyframe, the tags, the
+// pictures they decode to, and what isn't let in. tests/packages/ffmpeg_mux.calx runs these.
+module tests.mux
+
+import aac
+import decode.{check, Pictures, sound}
+import h264
+import media.encoder.{Format}
+import media.packet.{Packet}
+import media.time.{from_nanos, Rate, rescale, Round, TICKS}
+import mux.{AudioTrack, Clip, Container, Muxer, Sound, VideoTrack}
+import probe.{Info, Kind, Packed, packets, probe, Stream, Tag}
+import sample
+import sample.{Folder, Video}
+import std.fs
+import tools.{file_url, find, MediaError, Tools}
+
+// 60000/1001 frames a second with 2 B-frames in a row and a keyframe every 10, so pictures are decoded in
+// another order than they're shown and no time is a whole number of milliseconds.
+fn ntsc(count: u32) -> Video {
+    return Video { width: 128, height: 96, rate: Rate { num: 60000, den: 1001 }, count: count, b_frames: 2, keyframe_every: 10 }
+}
+
+fn sound_packet(track: u8, at: i64, data: own List<u8>) -> Packet {
+    return Packet { id: 0, track: track, key: true, pts: at, dts: at, duration: 0, data: data }
+}
+
+// 10 ms of samples in each packet, as Windows gives them, from sample 0.
+fn samples(track: u8, data: List<u8>, step: usize) -> List<Packet> {
+    var out = List<Packet>()
+    for i in 0..data.len() / (480 * step) {
+        out.push(sound_packet(track, i64.wrap(i) * TICKS / 100, data[i * 480 * step..(i + 1) * 480 * step]))
+    }
+    return out
+}
+
+fn aac_packets(track: u8, a: aac.Adts) -> List<Packet> {
+    var out = List<Packet>()
+    for i in 0..a.packets.len() {
+        out.push(sound_packet(track, i64.wrap(i) * 1024 * TICKS / i64(a.rate), a.packets[i].copy()))
+    }
+    return out
+}
+
+// What's in the file of one stream.
+fn of_stream(list: List<Packed>, s: u32) -> List<Packed> {
+    return list.filter(|p| p.stream == s)
+}
+
+fn video_only(container: Container, scale: u32) -> Clip {
+    return Clip { container: container, video: some(VideoTrack { scale: scale }), audio: [], tags: [] }
+}
+
+// 05-FF-MUX, 05-FF-ORDER and 05-FF-DECODE: three tracks go in, and every packet of each comes out with the
+// same bytes, times and flags, in the same order, and decodes to what was encoded.
+@test
+fn every_packet_comes_back_as_it_went_in() ! MediaError {
+    let t = try find()
+    let v = ntsc(24)
+    let video = try sample.encode(t, v)
+    // The input is what it's meant to be: some pictures are decoded in another order than they're shown.
+    assert(video.any(|p| p.pts != p.dts) and video.count(|p| p.key) == 3, "{video.map(|p| p.pts)}")
+    let beeps = sample.beeps(48000, 2, 19200, [4800, 14400])
+    let coded = try sample.aac_of(t, beeps, 48000, 2)
+    var all = video.copy()
+    all.extend(aac_packets(1, coded))
+    all.extend(samples(2, sample.bytes_of(beeps), 4))
+    let folder = try Folder.new()
+    for container in [Container.Mp4, Container.Pieces] {
+        let at = folder.at("{container}.mp4")
+        let w = try sample.write(t, at, Clip {
+            container: container, video: some(VideoTrack { scale: 60000 }),
+            audio: [
+                AudioTrack { sound: Sound.Aac(coded.config.copy()), rate: 48000, channels: 2 },
+                AudioTrack { sound: Sound.Int16, rate: 48000, channels: 2 },
+            ],
+            tags: [],
+        }, all)
+        assert(w.video_packets == 24 and w.audio_packets == u64(coded.packets.len()) + 40 and w.rounded == 0 and w.filled == 0)
+        let kinds = w.info.streams.map(|s| "{s.codec} {s.width}x{s.height} {s.rate} {s.channels} {s.base.num}/{s.base.den}")
+        assert(kinds == ["h264 128x96 0 0 1/60000", "aac 0x0 48000 2 1/48000", "pcm_s16le 0x0 48000 2 1/48000"], "{kinds}")
+        let there = try packets(t, at, true)
+        let pictures = of_stream(there, 0)
+        assert(pictures.len() == video.len())
+        for i in 0..video.len() {
+            let (p, q) = (video[i].copy(), pictures[i].copy())
+            // 11,760 ticks in 1/60000 of a second, and nothing left over.
+            assert(q.pts == some(p.pts / 11760) and q.dts == some(p.dts / 11760) and q.duration == 1001, "{i}: {p.pts} {p.dts}, {q}")
+            assert(q.key == p.key and q.hash == sample.hash(h264.with_lengths(p.data)), "{i}: {q}")
+        }
+        let first = of_stream(there, 1)
+        assert(first.len() == coded.packets.len())
+        for i in 0..first.len() {
+            assert(first[i].pts == some(i64.wrap(i) * 1024) and first[i].hash == sample.hash(coded.packets[i]), "{i}: {first[i]}")
+        }
+        assert(try sound(t, at, 1) == beeps)
+        try decodes(t, at, v)
+        let c = try check(t, at)
+        assert(c.is_whole(), "{c.problems}")
+    }
+    assert(folder.names() == ["Mp4.mp4", "Pieces.mp4"], "{folder.names()}")
+}
+
+// The pictures of the file are the video's, in order, each one once and close to what was encoded: on
+// average no byte is off by more than 1 of 255.
+fn decodes(t: Tools, at: String, v: Video) ! MediaError {
+    var d = try Pictures.open(t, at, Format.Nv12)
+    var n = v.first
+    while let p = try d.next() {
+        assert(sample.number_in(p) == n, "picture {n} is {sample.number_in(p)}")
+        let off = sample.difference(p, sample.picture(v, n))
+        assert(off <= 100, "picture {n} is off by {off}")
+        n += 1
+    }
+    assert(n == v.first + u64(v.count), "{n} pictures")
+}
+
+// Matroska keeps the packets, their order and their flags, and times to the nearest millisecond.
+@test
+fn matroska_rounds_to_milliseconds() ! MediaError {
+    let t = try find()
+    let v = ntsc(24)
+    let video = try sample.encode(t, v)
+    let folder = try Folder.new()
+    let at = folder.at("clip.mkv")
+    _ = try sample.write(t, at, video_only(Container.Matroska, 60000), video)
+    let there = try packets(t, at, true)
+    assert(there.len() == video.len())
+    for i in 0..video.len() {
+        let near = rescale(video[i].pts, 1000, TICKS, Round.Near)!
+        assert(there[i].pts == some(near) and there[i].key == video[i].key, "{i}: {near} {there[i]}")
+        assert(there[i].hash == sample.hash(h264.with_lengths(video[i].data)))
+    }
+    try decodes(t, at, v)
+}
+
+// A capture that comes when it comes: no two frames as far apart. Every time is rounded from the start, so
+// none is ever further off than half a unit, and how many were is said.
+@test
+fn uneven_times_are_kept() ! MediaError {
+    let t = try find()
+    var video = try sample.encode(t, Video { width: 64, height: 64, rate: Rate { num: 50 }, count: 30, b_frames: 0, keyframe_every: 30 })
+    // Nanoseconds from a clock that started days ago.
+    var ns: i64 = 555_123_456_789_012
+    for i in 0..video.len() {
+        ns += 16_000_000 + (i64.wrap(i) * 7_654_321) % 9_000_000
+        let at = from_nanos(ns, Round.Near)!
+        video[i].pts = at
+        video[i].dts = at
+    }
+    let folder = try Folder.new()
+    let at = folder.at("uneven.mp4")
+    let w = try sample.write(t, at, video_only(Container.Mp4, 90000), video)
+    assert(w.rounded > 20, "{w.rounded}")
+    let there = try packets(t, at, false)
+    for i in 0..video.len() {
+        let since = video[i].pts - video[0].pts
+        let off = there[i].pts! * (TICKS / 90000) - since
+        assert(off.abs() <= TICKS / 90000 / 2, "{i} is off by {off}")
+    }
+}
+
+// 05-FF-META: the names of the file and its tracks, their languages, and the date. What MP4 has no place for
+// is said, and Matroska keeps it.
+@test
+fn tags_are_kept_or_named() ! MediaError {
+    let t = try find()
+    let video = try sample.encode(t, Video { width: 64, height: 64, rate: Rate { num: 30 }, count: 3, b_frames: 0, keyframe_every: 3 })
+    let quiet = samples(1, [0; 4800 * 2], 2)
+    var all = video.copy()
+    all.extend(quiet)
+    for p in quiet {
+        var q = p.copy()
+        q.track = 2
+        all.push(q)
+    }
+    let folder = try Folder.new()
+    for (container, name, lost) in [(Container.Mp4, "a.mp4", 1usize), (Container.Matroska, "a.mkv", 0)] {
+        let at = folder.at(String(name))
+        let w = try sample.write(t, at, Clip {
+            container: container, video: some(VideoTrack { title: "Screen" }),
+            audio: [
+                AudioTrack { sound: Sound.Int16, rate: 48000, channels: 1, title: "Game = loud; é", language: "eng" },
+                AudioTrack { sound: Sound.Int16, rate: 48000, channels: 1, title: "Voice", language: "nob" },
+            ],
+            tags: [
+                Tag { name: "title", value: "Ett klipp" }, Tag { name: "comment", value: "one = 1" },
+                Tag { name: "creation_time", value: "2026-12-23T10:00:00.000000Z" }, Tag { name: "weather", value: "rain" },
+            ],
+        }, all)
+        let i = try probe(t, at)
+        assert(i.tag("title") == some("Ett klipp") and i.tag("comment") == some("one = 1"), "{i.tags}")
+        assert(i.tag("creation_time") == some("2026-12-23T10:00:00.000000Z"), "{i.tags}")
+        assert(w.lost_tags.len() == lost and (lost == 0 or w.lost_tags[0] == "weather"), "{w.lost_tags}")
+        let titles = i.streams.map(|s| "{s.title() ?? String()}/{s.tag("language") ?? String()}")
+        assert(titles[0].starts_with("Screen/") and titles[1] == "Game = loud; é/eng" and titles[2] == "Voice/nob", "{titles}")
+    }
+}
+
+// 05-FF-PROBE: what's said of a file made here, field by field, and of what isn't one.
+@test
+fn a_file_says_what_it_is() ! MediaError {
+    let t = try find()
+    let video = try sample.encode(t, ntsc(24))
+    let folder = try Folder.new()
+    let at = folder.at("clip.mp4")
+    _ = try sample.write(t, at, video_only(Container.Mp4, 60000), video)
+    let i: Info = try probe(t, at)
+    let s: Stream = i.of(Kind.Video)[0].copy()
+    assert(i.format.contains("mp4") and i.streams.len() == 1 and i.size == fs.metadata(at)!.size)
+    assert(s.codec == "h264" and s.width == 128 and s.height == 96 and s.pixels == "yuv420p" and s.profile == "High")
+    assert(s.base.num == 1 and s.base.den == 60000 and s.start == some(0) and s.duration == some(24 * 1001) and s.packets == some(24))
+    // 24 * 1001/60000 of a second.
+    assert(i.micros == some(400400), "{i.micros}")
+    assert(s.b_frames == 1 and s.setup.starts_with("SHA256:"))
+    let words = folder.at("words.mp4")
+    fs.write_text(words, "this isn't a film")!
+    if let err(e) = probe(t, words) {
+        assert(e.text().starts_with("the file is damaged: "), e.text())
+    } else {
+        panic("read words as a film")
+    }
+    if let err(e) = probe(t, folder.at("nothing.mp4")) {
+        assert(e.text().starts_with("there's no file at "), e.text())
+    } else {
+        panic("read nothing as a film")
+    }
+}
+
+// Why a muxer that's given these packets says no, and nothing if it doesn't. A no leaves no file behind.
+fn refusal(t: Tools, clip: Clip, list: List<Packet>) -> String ! MediaError {
+    let folder = try Folder.new()
+    var said = String()
+    if let err(e) = sample.write(t, folder.at("no.mp4"), clip.copy(), list) {
+        said = e.text()
+    }
+    assert(folder.names().is_empty() != said.is_empty(), "{said}: {folder.names()}")
+    return said
+}
+
+@test
+fn what_cant_be_right_is_refused() ! MediaError {
+    let t = try find()
+    let video = try sample.encode(t, ntsc(6))
+    let clip = video_only(Container.Mp4, 60000)
+    assert(try refusal(t, clip, []) == "no packet was written")
+    assert(try refusal(t, clip, video[1..]) == "the video starts with packet {video[1].id}, which isn't a keyframe")
+    var p = video.copy()
+    p[2].key = true
+    assert(try refusal(t, clip, p) == "packet {p[2].id} says it's a keyframe and isn't")
+    p = video.copy()
+    p[0].key = false
+    assert(try refusal(t, clip, p) == "packet 0 is a keyframe and doesn't say so")
+    p = video.copy()
+    p[2].dts = p[1].dts
+    assert((try refusal(t, clip, p)).contains("and the one before it at 0, in units of 1/60000 of a second"))
+    p = video.copy()
+    p[2].pts = p[2].dts - 1
+    assert(try refusal(t, clip, p) == "packet {p[2].id} is decoded after it's shown")
+    p = video.copy()
+    p[3].data = [1, 2, 3]
+    assert(try refusal(t, clip, p) == "packet {p[3].id} has no picture of H.264 with start codes in it")
+    p = video.copy()
+    p[3].track = 1
+    assert(try refusal(t, clip, p) == "packet {p[3].id} is of track 1, and the clip has 0 of sound")
+    // A keyframe of another size: one file can't describe both.
+    let other = try sample.encode(t, Video { width: 64, height: 64, rate: Rate { num: 30 }, count: 1, b_frames: 0, keyframe_every: 1 })
+    p = video.copy()
+    p.push(other[0].copy())
+    p[6].pts = TICKS
+    p[6].dts = TICKS
+    assert(try refusal(t, clip, p) == "the files don't fit together: the video's parameter sets change at packet 0")
+}
+
+// A screen that stands still for longer than MP4 can say in the units that were asked for. Read back, all
+// that comes after would be at once.
+@test
+fn a_hole_mp4_cant_say_is_refused() ! MediaError {
+    let t = try find()
+    let video = try sample.encode(t, Video { width: 64, height: 64, rate: Rate { num: 30 }, count: 12, b_frames: 0, keyframe_every: 12 })
+    let folder = try Folder.new()
+    for (scale, seconds, fits) in [(1000000000u32, 2i64, true), (1000000000, 3, false), (90000, 20000, true), (90000, 25000, false)] {
+        var far = video.copy()
+        for i in 6..far.len() {
+            far[i].pts += seconds * TICKS
+            far[i].dts += seconds * TICKS
+        }
+        for container in [Container.Mp4, Container.Pieces, Container.Matroska] {
+            let at = folder.at("{scale} {seconds} {container}")
+            match sample.write(t, at, video_only(container, scale), far) {
+                ok(w) => {
+                    assert(fits or container == Container.Matroska, at)
+                    assert((w.info.micros! - seconds * 1000000 - 400000).abs() <= 1000, "{at}: {w.info.micros}")
+                }
+                err(BadInput(why)) => assert(not fits and why.starts_with("nothing for {seconds} seconds before packet 6"), "{at}: {why}"),
+                err(e) => fail e,
+            }
+        }
+    }
+}
+
+// A microphone that's off gives nothing, and that's no reason to lose the pictures.
+@test
+fn a_track_that_nothing_came_for_is_no_loss() ! MediaError {
+    let t = try find()
+    let video = try sample.encode(t, ntsc(24))
+    let folder = try Folder.new()
+    for container in [Container.Mp4, Container.Pieces, Container.Matroska] {
+        for bits in [0u32, 96000] {
+            let at = folder.at("{container} {bits}")
+            var all = video.copy()
+            all.extend(samples(2, [0; 9600 * 2], 2))
+            let w = try sample.write(t, at, Clip {
+                container: container, video: some(VideoTrack { scale: 60000 }), tags: [],
+                audio: [AudioTrack { sound: Sound.Int16, rate: 48000, channels: 1, aac_bits: bits }, AudioTrack { sound: Sound.Int16, rate: 48000, channels: 1 }],
+            }, all)
+            assert(w.video_packets == 24 and w.info.of(Kind.Audio).len() >= 1, at)
+            assert((try check(t, at)).is_whole(), at)
+        }
+    }
+}
+
+@test
+fn pictures_have_a_size_that_fits_their_format() ! MediaError {
+    let t = try find()
+    let folder = try Folder.new()
+    let at = folder.at("odd.mp4")
+    _ = try t.run(["-f", "lavfi", "-i", "color=red:s=33x21:d=1,format=yuv444p", "-c:v", "libx264", file_url(at)])
+    match Pictures.open(t, at, Format.Nv12) {
+        err(BadInput(why)) => assert(why == "pictures of 33x21 can't be nv12, which takes an even width and height", why),
+        err(e) => fail e,
+        ok(_) => panic("odd pictures were opened as NV12"),
+    }
+    var d = try Pictures.open(t, at, Format.Bgra8)
+    var n = 0
+    while let p = try d.next() {
+        assert(p.is_valid())
+        n += 1
+    }
+    assert(n == 25, "{n}")
+}
+
+@test
+fn sound_that_overlaps_or_is_cut_is_refused() ! MediaError {
+    let t = try find()
+    let clip = Clip { container: Container.Mp4, video: none, audio: [AudioTrack { sound: Sound.Int16, rate: 48000, channels: 2 }], tags: [] }
+    let good = samples(1, [0; 4800 * 4], 4)
+    var p = good.copy()
+    p[3].data.push(1)
+    assert(try refusal(t, clip, p) == "packet 0 has 1921 bytes, which isn't a number of samples")
+    // 5 ms early is a mistake, and a sample or two is how a clock is read.
+    p = good.copy()
+    p[3].pts -= TICKS / 200
+    assert(try refusal(t, clip, p) == "packet 0 of track 1 starts 240 samples before the one before it ends")
+    p = good.copy()
+    p[3].pts -= TICKS / 48000
+    assert(try refusal(t, clip, p) == "")
+}
+
+// The clip itself is looked at before anything's made.
+@test
+fn a_clip_that_cant_be_is_refused() ! MediaError {
+    let t = try find()
+    for (clip, why) in [
+        (Clip { container: Container.Mp4, video: none, audio: [], tags: [] }, "the clip has no tracks"),
+        (video_only(Container.Mp4, 0), "the video can't count in 1/0 of a second"),
+        (Clip { container: Container.Mp4, video: some(VideoTrack { header: [1, 2] }), audio: [], tags: [] }, "the video's header isn't H.264's parameter sets"),
+        (Clip { container: Container.Mp4, video: none, audio: [AudioTrack { sound: Sound.Aac([]), rate: 48000, channels: 2 }], tags: [] },
+            "AAC needs its AudioSpecificConfig, of 2 bytes or more"),
+        (Clip { container: Container.Mp4, video: none, audio: [AudioTrack { sound: Sound.Int16, rate: 48000, channels: 0 }], tags: [] },
+            "sound with 0 channels at 48000 samples a second"),
+        (Clip { container: Container.Mp4, video: some(VideoTrack {}), audio: [], tags: [Tag { name: "a=b", value: "c" }] }, "a tag can't be called `a=b`"),
+    ] {
+        assert(try refusal(t, clip, []) == why)
+    }
+}
+
+// A file that's there is never replaced, neither at the start nor by one that came while it was written. That
+// one stays beside it, whole, and isn't thrown away.
+@test
+fn a_file_that_is_there_stays() ! MediaError {
+    let t = try find()
+    let video = try sample.encode(t, ntsc(6))
+    let folder = try Folder.new()
+    let at = folder.at("mine.mp4")
+    fs.write_text(at, "mine")!
+    if let err(e) = Muxer.open(t, at, video_only(Container.Mp4, 60000)) {
+        assert(e.text() == "{at} is there already")
+    } else {
+        panic("it would be replaced")
+    }
+    fs.remove_file(at)!
+    var m = try Muxer.open(t, at, video_only(Container.Mp4, 60000))
+    for p in video {
+        try m.write(p)
+    }
+    fs.write_text(at, "came later")!
+    if let err(e) = m.finish() {
+        assert(e.text() == "{at} is there already")
+    } else {
+        panic("it was replaced")
+    }
+    assert(fs.read_text(at)! == some("came later") and folder.names() == ["mine.mp4", "mine.mp4.part"], "{folder.names()}")
+    assert((try probe(t, folder.at("mine.mp4.part"))).streams[0].packets == some(6))
+}
+
+// One that's dropped half way ends ffmpeg and leaves nothing.
+@test
+fn one_that_is_not_finished_leaves_nothing() ! MediaError {
+    let t = try find()
+    let video = try sample.encode(t, ntsc(6))
+    let folder = try Folder.new()
+    {
+        var m = try Muxer.open(t, folder.at("a.mp4"), video_only(Container.Mp4, 60000))
+        for p in video {
+            try m.write(p)
+        }
+        assert(folder.names() == ["a.mp4.part"], "{folder.names()}")
+    }
+    assert(folder.names().is_empty(), "{folder.names()}")
+}

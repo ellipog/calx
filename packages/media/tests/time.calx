@@ -1,0 +1,149 @@
+// Times in media.time: rescaling is exact and rounds as it says, frames and samples start where they
+// should however long a stream is, and counters of a few bits go on when they come round.
+module tests.time
+
+import std.random.{Random}
+import time.{Clock, Counter, from_millis, from_nanos, Rate, rescale, Round, TICKS, to_nanos}
+
+// The same by adding up: the largest `r` with `r * den <= x * num`, worked out bit by bit on two
+// halves, to hold `rescale` against something that isn't written the way it is.
+fn slow_floor(x: u64, num: u64, den: u64) -> (u64, u64) {
+    var rest: u64 = 0
+    var out: u64 = 0
+    let (low, high) = x.widening_mul(num)
+    for i in 0..128 {
+        let bit = if i < 64 { (high >> (63 - i)) & 1 } else { (low >> (127 - i)) & 1 }
+        out = out << 1
+        rest = (rest << 1) | bit
+        if rest >= den {
+            rest -= den
+            out |= 1
+        }
+    }
+    return (out, rest)
+}
+
+fn main() {
+    // 06-TIME-RESCALE: halves go up on both sides of 0, and nothing wraps.
+    var halves = List<String>()
+    for x in [-3i64, -2, -1, 0, 1, 2, 3] {
+        let (down, up, near) = (rescale(x, 1, 2, Round.Down)!, rescale(x, 1, 2, Round.Up)!, rescale(x, 1, 2, Round.Near)!)
+        halves.push("{down}/{up}/{near}")
+    }
+    println(halves.join(" "))    // out: -2/-1/-1 -1/-1/-1 -1/0/0 0/0/0 0/1/1 1/1/1 1/2/2
+    println("{rescale(i64.MAX, 1, 1, Round.Near)} {rescale(i64.MIN, 1, 1, Round.Near)}")
+    // out: some(9223372036854775807) some(-9223372036854775808)
+    println("{rescale(i64.MAX, 3, 3, Round.Up)} {rescale(i64.MAX, 2, 1, Round.Up)} {rescale(i64.MIN, 2, 1, Round.Up)}")
+    // out: some(9223372036854775807) none none
+    println("{rescale(i64.MAX, i64.MAX, 1, Round.Down)} {rescale(5, 1, 0, Round.Down)} {rescale(5, -1, 1, Round.Down)}")
+    // out: none none none
+    var random = Random.new(6)
+    var wrong = 0
+    for _ in 0..20000 {
+        // A few bits up to all of them.
+        let x = i64.wrap(random.next_u64() >> random.range(1, 60))
+        let num = i64.wrap(random.next_u64() >> random.range(1, 60))
+        let den = i64.wrap(random.next_u64() >> random.range(1, 60)).max(1)
+        let (floor, rest) = slow_floor(u64.wrap(x), u64.wrap(num), u64.wrap(den))
+        let (_, top) = u64.wrap(x).widening_mul(u64.wrap(num))
+        let fits = top < u64.wrap(den) and floor <= u64.wrap(i64.MAX) - 1
+        if not fits {
+            continue
+        }
+        let up = floor + (if rest > 0 { 1 } else { 0 })
+        let near = floor + (if rest >= u64.wrap(den) - rest { 1 } else { 0 })
+        let below = floor + (if rest > u64.wrap(den) - rest { 1 } else { 0 })
+        let same = rescale(x, num, den, Round.Down) == some(i64.wrap(floor)) and
+            rescale(x, num, den, Round.Up) == some(i64.wrap(up)) and rescale(x, num, den, Round.Near) == some(i64.wrap(near)) and
+            rescale(-x, num, den, Round.Up) == some(-i64.wrap(floor)) and
+            rescale(-x, num, den, Round.Down) == some(-i64.wrap(up)) and rescale(-x, num, den, Round.Near) == some(-i64.wrap(below))
+        if not same {
+            wrong += 1
+        }
+    }
+    println("{wrong} wrong")    // out: 0 wrong
+    println("{from_nanos(1000000000, Round.Near)} {to_nanos(TICKS, Round.Near)} {from_nanos(1, Round.Down)} {from_nanos(-1, Round.Down)}")
+    // out: some(705600000) some(1000000000) some(0) some(-1)
+    println("{from_millis(1500)} {from_millis(i64.MAX)}")    // out: some(1058400000) none
+
+    // 06-TIME-60, 06-TIME-5994 and 06-TIME-48K: whole ticks, so an hour of frames is an hour.
+    let (sixty, ntsc, sound) = (Rate { num: 60 }, Rate { num: 60000, den: 1001 }, Rate { num: 48000 })
+    println("{sixty.length_of(0)} {ntsc.length_of(0)} {sound.length_of(0)} {sixty.is_exact()} {ntsc.is_exact()} {sound.is_exact()}")
+    // out: some(11760000) some(11771760) some(14700) true true true
+    println("{sixty.time_of(60 * 3600)! / TICKS} {ntsc.time_of(60000 * 36)! / TICKS} {sound.time_of(48000 * 3600)! / TICKS}")
+    // out: 3600 36036 3600
+
+    // 06-TIME-NODRIFT: 11 a second don't divide it. Each time is within half a tick of the exact one,
+    // and the lengths differ but add up. Adding up the first
+    // one's instead comes to 50,000 ticks more.
+    let odd = Rate { num: 11 }
+    var sum: i64 = 0
+    var least = i64.MAX
+    var most: i64 = 0
+    for n in 0..110000i64 {
+        let length = odd.length_of(n)!
+        sum += length
+        least = least.min(length)
+        most = most.max(length)
+    }
+    println("{odd.is_exact()} {least} {most} {sum == 10000 * TICKS} {110000 * odd.length_of(0)! - 10000 * TICKS}")
+    // out: false 64145454 64145455 true 50000
+    // What's going on at a time is the inverse, at each start and right before it.
+    var off = 0
+    for rate in [sixty, ntsc, sound, odd, Rate { num: 24000, den: 1001 }, Rate { num: 44100 }, Rate { num: 1000000007, den: 3 }] {
+        for n in [0i64, 1, 2, 3, 59, 60, 61, 999999, 123456789012] {
+            let at = rate.time_of(n)!
+            if rate.number_at(at) != some(n) or rate.number_at(at - 1) != some(n - 1) or rate.number_at(-1) != some(-1) {
+                off += 1
+            }
+        }
+    }
+    println("{off} off")    // out: 0 off
+
+    // 06-TIME-LONG: 100 years of frames, and the last that fits.
+    let century = 60000i64 * 86400 * 36525 / 1001
+    let end = ntsc.time_of(century)!
+    println("{end} {end % 11771760} {ntsc.number_at(end)! == century}")    // out: 2226704255994778560 0 true
+    println("{sixty.time_of(i64.MAX / 11760000) != none} {sixty.time_of(i64.MAX / 11760000 + 1)}")    // out: true none
+
+    // 06-TIME-ROLLOVER: a 32-bit 90 kHz count over three turns, with a step back over the edge.
+    var c = Counter.new(32)
+    println("{c.next(4294967290)} {c.next(4294967295)} {c.next(4)} {c.next(4294967294)} {c.next(3000)}")
+    // out: some(4294967290) some(4294967295) some(4294967300) some(4294967294) some(4294970296)
+    var count = Counter.new(33)
+    var real: i64 = 8589934000
+    _ = count.next(u64.wrap(real))
+    var lost = 0
+    for i in 0..30000i64 {
+        // Three frames on and two back, as B-frames come.
+        real += if i % 3 == 0 { 1500 * 6 } else { -1500 }
+        if count.next(u64.wrap(real) % 8589934592) != some(real) {
+            lost += 1
+        }
+    }
+    println("{lost} lost, {real / 8589934592} turns")    // out: 0 lost, 1 turns
+    // As many bits as there can be, on and back.
+    for bits in [61u32, 62, 63] {
+        var wide = Counter.new(bits)
+        println("{wide.next(100)} {wide.next(105)} {wide.next(99)} {wide.next(110)}")
+    }
+    // out: some(100) some(105) some(99) some(110)
+    // out: some(100) some(105) some(99) some(110)
+    // out: some(100) some(105) some(99) some(110)
+    var near = Counter.new(63)
+    println("{near.next(9223372036854775806)} {near.next(9223372036854775807)} {near.next(0)}")
+    // out: some(9223372036854775806) some(9223372036854775807) none
+    var clock = Clock.new(Rate { num: 10000000 }, 24)
+    _ = clock.at(16777215)
+    var halfs = List<i64>()
+    for value in [0u64, 4999999, 9999999, 14999999, 3222783] {
+        halfs.push(clock.at(value)!)
+    }
+    println("{halfs}")    // out: [71, 352800000, 705600000, 1058400000, 1411200000]
+    var whole = Clock.new(Rate { num: 10000000 }, 64)
+    println("{whole.at(5)} {whole.at(10000005)} {whole.at(u64.MAX)}")    // out: some(0) some(705600000) some(-423)
+    // One that starts high goes on past the middle of its 64 bits.
+    var high = Clock.new(Rate { num: 10000000 }, 64)
+    println("{high.at(9223372036854775807)} {high.at(9223372036864775807)}")    // out: some(0) some(705600000)
+    println("{sixty.number_at(i64.MAX)! == i64.MAX / 11760000}")    // out: true
+}

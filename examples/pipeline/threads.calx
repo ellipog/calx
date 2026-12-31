@@ -1,0 +1,350 @@
+/// The recorder's stages on threads of their own, with the same bounded queues between them.
+///
+/// ```text
+/// Capture -> Convert -> Encode -+
+///    ^          |               +-> Retain and save -> whoever called `record`
+///    +-surfaces-+       Sound --+
+/// ```
+///
+/// A queue of `std.thread` takes as much as it's sent, so each comes with another one the other way that
+/// carries places: whoever sends takes one first, and whoever takes a message sends its place back. What's
+/// recorded doesn't depend on which thread gets on faster, as nothing is dropped here and what's retained
+/// is put in the order of its times. Every thread is joined before `record` returns.
+///
+/// A worker that's lost is one that leaves. It hands back its ends of the queues, and another goes on
+/// with them. (A panic isn't that: it ends the program, on whichever thread it is.)
+import media.encoder.{EncodeError, Frame, Settings}
+import media.fake.files.{FakeFiles}
+import media.fake.gpu.{FramePool, Gpu, Surface}
+import media.packet.{Packet, to_window}
+import media.save.{SaveId, SaveJob}
+import media.synthetic.{SyntheticEncoder}
+import media.time.{Rate}
+import replay.packet.{Status}
+import replay.window.{Window}
+import std.random.{Random}
+import std.thread.{sleep, Task}
+
+import pipeline.{Shot, sound_of}
+
+/// The end of a bounded queue that sends.
+struct Put<T: Send> {
+    to: Sender<T>
+    places: Receiver<bool>
+}
+
+/// The end that takes.
+struct Get<T: Send> {
+    from: Receiver<T>
+    places: Sender<bool>
+}
+
+fn bounded<T: Send>(room: usize) -> (Put<T>, Get<T>) {
+    let queue = Receiver<T>()
+    let places = Receiver<bool>()
+    var free = places.sender()
+    for _ in 0..room {
+        free.send(true)
+    }
+    return (Put { to: queue.sender(), places: places }, Get { from: queue, places: free })
+}
+
+impl<T: Send> Put<T> {
+    /// Waits until there's room. `false` when nobody takes anything any more.
+    fn put(mut self, item: own T) -> bool {
+        if self.places.wait() == none {
+            return false
+        }
+        self.to.send(item)
+        return true
+    }
+}
+
+impl<T: Send> Get<T> {
+    /// Waits for the next, or gives `none` once nobody sends any more.
+    fn take(mut self) -> T? {
+        let item = self.from.wait() else return none
+        self.places.send(true)
+        return some(item)
+    }
+}
+
+/// Lets the other threads get ahead, now and then.
+fn dawdle(random: mut Random) {
+    if random.below(4) == 0 {
+        unsafe { sleep(random.below(300000)) }
+    }
+}
+
+/// How many surfaces a capture has.
+const SURFACES: usize = 6
+
+struct Capture {
+    settings: Settings
+    frames: u64
+    device: Gpu
+    pool: FramePool
+    out: Put<Shot>
+    /// Surfaces that were read.
+    back: Receiver<Surface>
+    random: Random
+}
+
+impl Task for Capture {
+    fn run(own self) {
+        var me = self
+        let rate = Rate { num: i64(me.settings.rate_num), den: i64(me.settings.rate_den) }
+        for n in 0..me.frames {
+            dawdle(mut me.random)
+            while let s = me.back.next() {
+                me.pool.release(s)
+            }
+            if me.pool.in_use() == SURFACES {
+                let s = me.back.wait() else return
+                me.pool.release(s)
+            }
+            let image = me.pool.acquire(me.device, n, me.settings.width, me.settings.height)!
+            let at = i64.wrap(n)
+            if not me.out.put(Shot { frame: Frame { id: n, pts: rate.time_of(at)!, duration: rate.length_of(at)! }, image: image }) {
+                return
+            }
+        }
+    }
+}
+
+struct Convert {
+    settings: Settings
+    device: Gpu
+    from: Get<Shot>
+    out: Put<Shot>
+    back: Sender<Surface>
+    random: Random
+    /// It leaves with this frame in its hands.
+    leaves_at: u64?
+    told: Sender<Told>
+}
+
+impl Task for Convert {
+    fn run(own self) {
+        var me = self
+        while let shot = me.from.take() {
+            dawdle(mut me.random)
+            let image = me.device.convert(shot.image, me.settings.format)!
+            me.back.send(shot.image)
+            if me.leaves_at == some(shot.frame.id) {
+                var told = me.told.share()
+                told.send(Told.Left(me))
+                return
+            }
+            if not me.out.put(Shot { frame: shot.frame, image: image }) {
+                return
+            }
+        }
+    }
+}
+
+struct Encode {
+    settings: Settings
+    encoder: SyntheticEncoder
+    from: Get<Shot>
+    out: Put<Packet>
+    random: Random
+}
+
+impl Encode {
+    fn pass_on(mut self, wait: u64) ! EncodeError {
+        while let p = try self.encoder.take(wait) {
+            _ = self.out.put(p)
+        }
+    }
+
+    fn all(mut self) ! EncodeError {
+        _ = try self.encoder.open(self.settings)
+        while let shot = self.from.take() {
+            dawdle(mut self.random)
+            loop {
+                match self.encoder.submit(shot.image, shot.frame) {
+                    ok => break,
+                    err(EncodeError.Busy) => try self.pass_on(1000000),
+                    err(e) => fail e,
+                }
+            }
+            try self.pass_on(0)
+        }
+        try self.encoder.flush()
+        while self.encoder.waiting() > 0 {
+            try self.pass_on(1000000)
+        }
+    }
+}
+
+impl Task for Encode {
+    fn run(own self) {
+        var me = self
+        me.all()!
+    }
+}
+
+struct Sound {
+    packets: u64
+    out: Put<Packet>
+    random: Random
+}
+
+impl Task for Sound {
+    fn run(own self) {
+        var me = self
+        for n in 0..me.packets {
+            dawdle(mut me.random)
+            if not me.out.put(sound_of(n)) {
+                return
+            }
+        }
+    }
+}
+
+/// The store has one owner, so what goes in and what's read out of it for a clip are turns of one thread.
+struct Retain {
+    store: Window
+    files: FakeFiles
+    video: Get<Packet>
+    sound: Get<Packet>
+    take: Take
+    told: Sender<Told>
+}
+
+impl Retain {
+    fn retain(mut self, p: Packet) {
+        let answer = self.store.push(to_window(p), p.data)
+        assert(answer == Status.Ok, "packet {p.id}: {answer}")
+    }
+}
+
+impl Task for Retain {
+    fn run(own self) {
+        var me = self
+        var (video, sound) = (me.video.take(), me.sound.take())
+        var (videos, sounds) = (0u64, 0u64)
+        var job: SaveJob? = none
+        while video != none or sound != none {
+            let is_sound = video == none or (sound != none and sound!.dts <= video!.dts)
+            if is_sound {
+                me.retain(sound.take()!)
+                sound = me.sound.take()
+                sounds += 1
+            } else {
+                me.retain(video.take()!)
+                video = me.video.take()
+                videos += 1
+                if videos == me.take.after {
+                    let id = SaveId { session: 1, id: 1 }
+                    let begun = SaveJob.begin(mut me.files, mut me.store, "state", id, "clips", me.take.name, me.take.length)!
+                    job = some(begun)
+                    me.told.send(Told.Begun(videos, sounds))
+                }
+            }
+            if let j = job.take() {
+                var writing = j
+                if let done = writing.step(mut me.files, mut me.store, me.take.block)! {
+                    me.told.send(Told.Saved(done.path.copy()))
+                } else {
+                    job = some(writing)
+                }
+            }
+        }
+        while let j = job.take() {
+            var writing = j
+            if let done = writing.step(mut me.files, mut me.store, me.take.block)! {
+                me.told.send(Told.Saved(done.path.copy()))
+            } else {
+                job = some(writing)
+            }
+        }
+        me.told.send(Told.Over(me.files))
+    }
+}
+
+/// What's recorded, and when it's saved.
+pub struct Take {
+    pub frames: u64
+    pub sounds: u64
+    /// The clip is of the last `length` ticks when this many packets of video are retained.
+    pub after: u64
+    pub length: i64
+    pub name: String
+    /// How many bytes of it are written between two packets that are retained.
+    pub block: usize = 2000
+    /// The converter's worker leaves with this frame.
+    pub leaves_at: u64? = none
+    /// For how long the threads dawdle, which is another for each number.
+    pub seed: u64 = 0
+}
+
+enum Told {
+    Begun(u64, u64)
+    Saved(String)
+    Left(Convert)
+    Over(FakeFiles)
+}
+
+pub struct Recorded {
+    pub files: FakeFiles
+    pub clip: String
+    /// How much video and sound was retained when the save was begun.
+    pub videos: u64
+    pub sounds: u64
+    /// How many workers were replaced, and how many threads there were in all.
+    pub replaced: u32
+    pub threads: u32
+}
+
+/// Records on five threads, and gives the disk with the clip on it.
+pub fn record(settings: Settings, encoder: own SyntheticEncoder, store: own Window, files: own FakeFiles, take: own Take) -> Recorded {
+    let device = Gpu.new(settings.adapter ?? 1)
+    let (to_convert, captured) = bounded<Shot>(4)
+    let (to_encode, converted) = bounded<Shot>(4)
+    let (to_retain, encoded) = bounded<Packet>(16)
+    let (to_mix, heard) = bounded<Packet>(16)
+    let surfaces = Receiver<Surface>()
+    var news = Receiver<Told>()
+    let back = surfaces.sender()
+    var random = Random.new(take.seed)
+    var out = Recorded { files: FakeFiles.new(0, 0), clip: "", videos: 0, sounds: 0, replaced: 0, threads: 5 }
+    var threads = List<Thread>()
+    unsafe {
+        threads.push(Thread.spawn(Capture {
+            settings: settings, frames: take.frames, device: device, pool: FramePool.new(SURFACES), out: to_convert, back: surfaces, random: Random.new(random.next_u64()),
+        }))
+        threads.push(Thread.spawn(Convert {
+            settings: settings, device: device, from: captured, out: to_encode, back: back, random: Random.new(random.next_u64()), leaves_at: take.leaves_at,
+            told: news.sender(),
+        }))
+        threads.push(Thread.spawn(Encode { settings: settings, encoder: encoder, from: converted, out: to_retain, random: Random.new(random.next_u64()) }))
+        threads.push(Thread.spawn(Sound { packets: take.sounds, out: to_mix, random: Random.new(random.next_u64()) }))
+        threads.push(Thread.spawn(Retain { store: store, files: files, video: encoded, sound: heard, take: take, told: news.sender() }))
+    }
+    while let t = news.wait() {
+        match t {
+            Begun(videos, sounds) => {
+                out.videos = videos
+                out.sounds = sounds
+            }
+            Saved(path) => out.clip = path,
+            Left(worker) => {
+                var next = worker
+                next.leaves_at = none
+                threads.push(unsafe { Thread.spawn(next) })
+                out.replaced += 1
+                out.threads += 1
+            }
+            Over(f) => {
+                out.files = f
+                break
+            }
+        }
+    }
+    while let t = threads.pop() {
+        t.join()
+    }
+    return out
+}

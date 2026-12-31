@@ -1,5 +1,7 @@
 #include "check.h"
 #include "jobs.h"
+#include "contracts.h"
+#include "effects.h"
 #include "moves.h"
 
 #include <algorithm>
@@ -1675,6 +1677,26 @@ private:
         if (const Item* it = private_part(t)) error(at, q(text(it->name)) + " isn't `pub`, so " + why);
     }
 
+    // An import and the declaration it clashes with can come from two different attributes.
+    // The error already points back to the import's attribute. Point the note back to the other.
+    void import_conflict(Span at, const Item* own, bool suggest_alias) {
+        std::string msg = q(text(own->name)) + " is already the name of a " + item_kind(own) +
+                          " here; Calx doesn't allow shadowing";
+        if (suggest_alias && !in_generated(at)) msg += ", but `as` can rename the import";
+        error(at, std::move(msg));
+
+        Span defined = own->name_span;
+        std::string where = "it's defined here";
+        while (in_generated(defined)) {
+            const SourceFile& f = ctx_.sources.file(defined.file);
+            if (f.generated_at.begin == f.generated_at.end) break;  // a cached stub has no attribute span
+            defined = f.generated_at;
+            where = q(text(own->name)) + " is defined " + f.generated_by;
+        }
+        while (in_generated(at)) at = ctx_.sources.file(at.file).generated_at;
+        if (at.file != defined.file || at.begin != defined.begin) note(defined, std::move(where));
+    }
+
     // `import a.b` brings the module in as `b`, or what `as` names it, whose `pub` items are then
     // `b.X` (CLX-138).
     void import_module(Scope* here, Item* it) {
@@ -1693,9 +1715,7 @@ private:
             return;
         }
         if (auto own = here->items.find(local); own != here->items.end()) {
-            error(local_span, q(text(local)) + " is already the name of a " + item_kind(own->second) +
-                                  " here; Calx doesn't allow shadowing, but `as` can rename the import");
-            note(own->second->name_span, "it's defined here");
+            import_conflict(local_span, own->second, true);
             return;
         }
         if (auto prev = here->imports.find(local); prev != here->imports.end()) {
@@ -1762,9 +1782,7 @@ private:
                     continue;
                 }
                 if (auto own = here->items.find(local); own != here->items.end()) {
-                    error(local_span, q(text(local)) + " is already the name of a " + item_kind(own->second) +
-                                          " here; Calx doesn't allow shadowing" +
-                                          (n.alias ? "" : std::string(", but `as` can rename the import")));
+                    import_conflict(local_span, own->second, !n.alias);
                     continue;
                 }
                 if (auto prev = here->imports.find(local); prev != here->imports.end()) {
@@ -2134,6 +2152,134 @@ private:
     // `@attribute`, which the compiler ran before checking, adding the code it generated (D57,
     // D124). Those are found once imports are, as are the attributes on fields, which a
     // declaration's own attributes read.
+    void check_effects_attribute(Item* it, const Attribute& a, bool named) {
+        std::string at = named ? "`@effects`" : "`@deterministic`";
+        bool block = it->kind == ItemKind::extern_block;
+        if (it->kind != ItemKind::fn && !block) {
+            error(a.span, at + " is for a function, or for a block of C functions");
+            return;
+        }
+        if (it->effects_said) {
+            error(a.span, "what " + (block ? std::string("this block") : q(text(it->name))) + " may depend on is already said");
+            return;
+        }
+        std::uint16_t bits = 0;
+        for (const Arg& arg : a.args) {
+            const Expr* e = arg.value;
+            bool plain = named && !arg.name && e->kind == ExprKind::string_lit && e->parts->interpolations.empty() &&
+                         e->literal->parts.size() == 1;
+            std::uint16_t bit = plain ? effect_named(e->literal->parts[0].text) : 0;
+            if (bit == fx_given && (it->is_extern || block)) {
+                error(arg.span, "a C function's effects are its own, so `\"given\"` isn't for one");
+                return;
+            }
+            if (!bit) {
+                std::string all;
+                for (int i = 0; i < kEffects; i++) all += "`\"" + std::string(effect_name(i)) + "\"`, ";
+                error(arg.span, !named ? "`@deterministic` takes no arguments"
+                                       : "`@effects` takes the names of what the function may depend on: " + all + "or `\"given\"`");
+                return;
+            }
+            bits |= bit;
+        }
+        if (named && a.args.empty()) {
+            error(a.span, "`@effects` takes what the function may depend on, such as `@effects(\"clock\")`; for nothing at all, "
+                          "it's `@deterministic`");
+            return;
+        }
+        it->effects = bits;
+        it->effects_said = true;
+        it->effects_at = a.span;
+        if (!block) return;
+        for (Item* m : it->members) {
+            if (m->effects_said) continue;
+            m->effects = bits;
+            m->effects_said = true;
+            m->effects_at = a.span;
+        }
+    }
+
+
+    // `@no_alloc`, `@realtime` and the others of contracts.h, which hold a function to what they say.
+    void check_contract_attribute(Item* it, const Attribute& a, std::string_view name) {
+        std::string at = q("@" + std::string(name));
+        std::uint16_t bit = contract_named(name);
+        if (it->kind == ItemKind::extern_block || it->is_extern) {
+            error(a.span, at + " is checked, and there's nothing of a C function to check; what's known of one is said with "
+                               "`@assume(" + std::string(name) + ", reason: \"...\")`");
+        } else if (it->kind != ItemKind::fn) {
+            error(a.span, at + " is for a function");
+        } else if (!a.args.empty()) {
+            error(a.span, at + " takes no arguments");
+        } else if (it->contracts & bit) {
+            error(a.span, at + " is already on " + q(text(it->name)));
+        } else {
+            if (!it->contracts) it->contracts_at = a.span;
+            it->contracts |= bit;
+        }
+    }
+
+    // `@assume(no_alloc, reason: "...")` on a C function or a block of them: what nothing can check. The
+    // names are the contracts', and what else its callers then do: `copies`, `copies_on_device`,
+    // `reads_back` and `transfers`.
+    void check_assume(Item* it, const Attribute& a) {
+        bool block = it->kind == ItemKind::extern_block;
+        if (!block && !(it->kind == ItemKind::fn && it->is_extern)) {
+            error(a.span, "`@assume` is for a C function, or a block of them; what a function written in Calx does is checked, "
+                          "not assumed");
+            return;
+        }
+        if (in_generated(a.span)) {
+            error(a.span, "an attribute can't write `@assume`: what a C function does is for whoever declares it to say");
+            return;
+        }
+        if (!note_unsafe_use(a.span, "`@assume`")) return;
+        if (it->assumes) {
+            error(a.span, "what's assumed of " + (block ? std::string("this block") : q(text(it->name))) + " is already said");
+            return;
+        }
+        std::uint16_t bits = 0;
+        std::string_view reason;
+        bool has_reason = false;
+        for (const Arg& arg : a.args) {
+            const Expr* e = arg.value;
+            if (arg.name) {
+                bool plain = e->kind == ExprKind::string_lit && e->parts->interpolations.empty() && e->literal->parts.size() == 1;
+                if (text(arg.name) != "reason" || !plain) {
+                    error(arg.span, "`@assume` takes what's assumed, then `reason:` and why that's true, as a string literal");
+                    return;
+                }
+                has_reason = true;
+                reason = e->literal->parts[0].text;
+                continue;
+            }
+            std::uint16_t bit = e->kind == ExprKind::name && e->path.parts.size() == 1 ? contract_named(text(e->path.parts[0]), kAssumptions) : 0;
+            if (!bit) {
+                std::string all;
+                for (int i = 0; i < kAssumptions; i++) all += (i ? i + 1 == kAssumptions ? " and " : ", " : "") + q(contract_name(i));
+                error(arg.span, "`@assume` takes names of what's assumed, which are " + all);
+                return;
+            }
+            bits |= bit;
+        }
+        bool says = false;
+        for (char c : reason) says = says || (c != ' ' && c != '\t' && c != '\n');
+        if (!bits) {
+            error(a.span, "`@assume` takes what's assumed, such as `@assume(no_alloc, reason: \"...\")`");
+        } else if (!has_reason || !says) {
+            error(a.span, "`@assume` needs a reason, since nothing checks it: `reason:` and why it's true, such as what the "
+                          "function's documentation says");
+        } else {
+            it->assumes = bits;
+            it->assume_reason = ctx_.arena.copy(std::string(reason));
+            if (!block) return;
+            for (Item* m : it->members) {
+                m->assumes = bits;
+                m->assume_reason = it->assume_reason;
+            }
+        }
+    }
+
     void check_attributes(Item* it, const Item* owner) {
         for (const FieldDecl& f : it->fields) {
             for (const Attribute& a : f.attributes) field_attributes_.push_back(FieldAttribute{it, &a});
@@ -2248,6 +2394,18 @@ private:
                 } else {
                     it->is_test = true;
                 }
+                continue;
+            }
+            if ((name == "deterministic" || name == "effects") && !a.from_library) {
+                check_effects_attribute(it, a, name == "effects");
+                continue;
+            }
+            if (contract_named(name) && !a.from_library) {
+                check_contract_attribute(it, a, name);
+                continue;
+            }
+            if (name == "assume" && !a.from_library) {
+                check_assume(it, a);
                 continue;
             }
             if (name == "on_load") {
@@ -8644,7 +8802,7 @@ private:
                 if (expected && expected->kind == TypeKind::optional) return expected;
                 if (expected && !is_bad(expected)) {
                     error(e->span, "expected " + name_of(expected) + ", found `none`, which is an optional");
-                } else if (!expected) {
+                } else if (!expected && !(find_test_ && find_test_->reported && find_test_->none == e)) {
                     error(e->span, "can't tell what kind of optional `none` is; give it a type, such as "
                                    "`let x: i32? = none`");
                 }
@@ -9764,9 +9922,14 @@ private:
         if (op == Op::coalesce) return coalesce(e, expected);
         bool compare = op == Op::eq || op == Op::ne || op == Op::lt || op == Op::le || op == Op::gt || op == Op::ge;
         if (compare) {
-            Type* t = compare_pair(e->lhs, e->rhs);
-            if (is_bad(t)) return T.bool_;
             bool ordered = op != Op::eq && op != Op::ne;
+            FindTest test{e->lhs, e->rhs, op};
+            if (test.call->kind == ExprKind::none_lit) std::swap(test.call, test.none);
+            FindTest* saved = find_test_;
+            if (!ordered && test.none->kind == ExprKind::none_lit) find_test_ = &test;
+            Type* t = compare_pair(e->lhs, e->rhs);
+            find_test_ = saved;
+            if (is_bad(t)) return T.bool_;
             // `x == none` asks only whether there's a value, so it compares no values, and any
             // optional can: one holding a queue's end, or a type with no `==`.
             bool with_none = !ordered && t->kind == TypeKind::optional &&
@@ -14598,19 +14761,37 @@ private:
     // bound are views of the value, `mut` ones with `= mut m.find(k)`, and hold the map as a
     // view of a part of it would. It becomes `m[k]` marked `map_find`, so it's a place in the map.
     Type* find_method(Expr* e, Type* recv, Type* look) {
-        if (e != find_at_) {
+        bool one_key = e->args.size() == 1 && !e->args[0].name && !e->args[0].is_mut;
+        bool presence = one_key && find_test_ && find_test_->call == e;
+        if (e != find_at_ && !presence) {
             error(e->callee->span, "`find` gives a view of the value where it is, so it's what `if let`, `while let` or "
                                    "`let ... else` matches: " + q("if let v = m.find(key) { ... }") +
                                    (is_copy(recv->elem) ? "; `get` gives a copy" : ""));
             check_args(e);
             return T.error;
         }
-        if (e->args.size() != 1 || e->args[0].name || e->args[0].is_mut) {
+        if (!one_key) {
             error(e->span, "`find` takes one argument, the key");
             check_args(e);
             return T.error;
         }
-        if (!place_root(e->callee->lhs)) {
+        if (presence) {
+            Expr* receiver = e->callee->lhs;
+            std::string map = span_source(receiver->span);
+            std::string key = span_source(e->args[0].span);
+            // A grouped receiver's span omits the outer parentheses. A field of
+            // a grouped variable can start inside them, as in (holder).items.
+            if (map.size() > 40 || map.find('\n') != std::string::npos ||
+                std::count(map.begin(), map.end(), '(') != std::count(map.begin(), map.end(), ')')) {
+                map = place_root(receiver) ? place_text(receiver) : "map";
+            } else if (receiver->parens) {
+                map = "(" + map + ")";
+            }
+            if (key.size() > 40 || key.find('\n') != std::string::npos) key = "key";
+            std::string test = (find_test_->op == Op::eq ? "not " : "") + map + ".contains(" + key + ")";
+            error(e->callee->span, "`find` gives a view. To test for the key, use " + q(test));
+            find_test_->reported = true;
+        } else if (!place_root(e->callee->lhs)) {
             error(e->callee->lhs->span, "`find` looks in a map in a variable or a part of one, which the names hold; put "
                                         "the map in a variable first");
             check_args(e);
@@ -14621,6 +14802,7 @@ private:
         if (!look && !is_bad(kt) && kt->kind != TypeKind::str && kt->kind != TypeKind::string) {
             error(key->span, "a `String` key is looked up with a `str` or a `String`, not " + a_type(kt));
         }
+        if (presence) return T.error;
         e->kind = ExprKind::index;
         e->call = CallKind::none;
         e->lhs = e->callee->lhs;
@@ -16973,10 +17155,6 @@ private:
         if (mod == "std.term") return "WebAssembly modules have no terminal";
         if (mod == "std.log") return "the logging runtime isn't available when targeting `wasm32`";
         if (mod == "std.crypto" || mod.rfind("std.crypto.", 0) == 0) return "the native cryptography runtime isn't available when targeting `wasm32`";
-        if (mod == "std.zstd") return "zstd compression isn't available when targeting `wasm32`";
-        if (mod == "std.xz") return "xz compression isn't available when targeting `wasm32`";
-        if (mod == "std.bz2") return "bzip2 compression isn't available when targeting `wasm32`";
-        if (mod == "std.image.jpeg") return "JPEG encoding and decoding aren't available when targeting `wasm32`";
         if (mod == "std.opus") return "libopus isn't available when targeting `wasm32`";
         if (mod == "std.panic") return "panic hooks and isolation aren't available when targeting `wasm32`";
         if (mod == "std.model") return "it catches panics, which isn't available when targeting `wasm32`";
@@ -17159,6 +17337,14 @@ private:
     Expr* for_iter_ = nullptr;  // what the `for` loop being checked goes over
     Expr* indexed_ = nullptr;   // the `a[i]` whose index is being checked, for CLX-289's hint
     Expr* find_at_ = nullptr;   // what the `if let` or `let ... else` being checked matches, which can be `m.find(k)`
+    // Only a resolved map lookup can explain why this comparison's `none` has no type.
+    struct FindTest {
+        Expr* call;
+        Expr* none;
+        Op op;
+        bool reported = false;
+    };
+    FindTest* find_test_ = nullptr;
     const Expr* place_lhs_ = nullptr;  // the base of the field or index being checked
     int mut_loops_ = 0;                // `for ... in mut` loops and `match mut` arms around the code being checked
     std::unordered_set<std::uint64_t> mut_loop_errors_;  // where a place was used inside one, reported

@@ -1,0 +1,231 @@
+/// Made-up video and sound to test with: `media.picture`'s scene as H.264, whose every picture says
+/// which one it is, and sound that beeps at known times.
+import aac.{Adts, split}
+import h264
+import media.encoder.{Format}
+import media.packet.{Packet}
+import media.picture.{converted, Picture, scene}
+import media.time.{Rate, rescale, Round, TICKS}
+import mux.{Clip, Muxer, Written}
+import probe.{packets, probe}
+import std.bytes.{hex}
+import std.fs
+import std.hash.{sha256}
+import tools.{file_url, MediaError, Tools}
+
+/// The video to make.
+pub struct Video {
+    pub width: u32
+    pub height: u32
+    pub rate: Rate
+    pub count: u32
+    pub b_frames: u32
+    pub keyframe_every: u32
+    /// The number of the first picture, so that two videos can follow each other.
+    pub first: u64 = 0
+}
+
+/// A temporary folder, which is removed with what's in it when the value ends.
+@handle
+pub struct Folder {
+    path: String
+}
+
+impl Folder {
+    pub fn new() -> Folder ! MediaError {
+        return match fs.temp_dir() {
+            ok(d) => Folder { path: d.replace("\\", "/") },
+            err(e) => fail MediaError.File("a temporary folder", e),
+        }
+    }
+
+    /// The path of a file in it.
+    pub fn at(self, name: String) -> String {
+        return "{self.path}/{name}"
+    }
+
+    /// What's in it, in order.
+    pub fn names(self) -> List<String> {
+        var names = match fs.list(self.path) {
+            ok(n) => n,
+            err(_) => [],
+        }
+        names.sort()
+        return names
+    }
+
+    fn drop(mut self) {
+        // What can't be removed is in the system's temporary folder.
+        if let err(_) = fs.remove_dir_all(self.path) {}
+    }
+}
+
+/// The hash `probe.packets` gives a packet with these bytes.
+pub fn hash(data: List<u8>) -> String {
+    return "SHA256:{hex(sha256(data))}"
+}
+
+/// Writes a file with these packets of any tracks, in the order they're decoded, as a recorder gives them.
+pub fn write(tools: Tools, at: String, clip: own Clip, list: List<Packet>) -> Written ! MediaError {
+    var all = list.copy()
+    all.sort_by(|a, b| a.dts.cmp(b.dts))
+    var m = try Muxer.open(tools, at, clip)
+    for p in all {
+        try m.write(p)
+    }
+    return try m.finish()
+}
+
+/// The number a decoded picture of the scene has in its blocks, whatever the encoder did to them.
+pub fn number_in(p: Picture) -> u64 {
+    let w = usize(p.width)
+    let block = (w / 32).max(1)
+    let row = usize(p.height) / 32
+    let blue = p.format == Format.Bgra8
+    let wide: usize = if blue { 4 } else { 1 }
+    var n: u64 = 0
+    for bit in 0usize..32 {
+        // The middle of the block, away from its edges. A block that's 1 is blue, so not very bright.
+        if p.data[(row * w + bit * block + block / 2) * wide] >= (if blue { 128 } else { 64 }) {
+            n |= 1u64 << bit
+        }
+    }
+    return n
+}
+
+/// How far apart two pictures are: the average difference of their bytes, in hundredths.
+pub fn difference(a: Picture, b: Picture) -> i64 {
+    var sum: i64 = 0
+    for i in 0..a.data.len() {
+        sum += i64((i32(a.data[i]) - i32(b.data[i])).abs())
+    }
+    return sum * 100 / i64.wrap(a.data.len())
+}
+
+/// Picture `n` as an encoder's input and a decoder's output have it.
+pub fn picture(v: Video, n: u64) -> Picture {
+    return converted(scene(n, v.width, v.height), Format.Nv12)!
+}
+
+/// Encodes the video with x264, which not every ffmpeg has, and gives its packets in the order to
+/// decode them. Their numbers are those of their pictures, and the first is at 0.
+pub fn encode(tools: Tools, v: Video) -> List<Packet> ! MediaError {
+    if not try tools.has_encoder("libx264") {
+        fail MediaError.Missing("this ffmpeg has no libx264, which the made-up video needs")
+    }
+    let folder = try Folder.new()
+    return try encoded(tools, v, folder.at("video.mp4"))
+}
+
+fn encoded(tools: Tools, v: Video, file: String) -> List<Packet> ! MediaError {
+    var raw = List<u8>()
+    for n in 0..v.count {
+        raw.extend(picture(v, v.first + u64(n)).data)
+    }
+    let options = String("scenecut=0:b-adapt=0:open-gop=0:b-pyramid=none:colorprim=bt709:transfer=bt709:colormatrix=bt709")
+    let command = tools.ffmpeg_command([
+        "-f", "rawvideo", "-pix_fmt", "nv12", "-s", "{v.width}x{v.height}", "-r", "{v.rate.num}/{v.rate.den}", "-i", "pipe:0", "-c:v",
+        "libx264", "-preset", "veryfast", "-crf", "12", "-threads", "2", "-pix_fmt", "yuv420p", "-bf", "{v.b_frames}", "-g",
+        "{v.keyframe_every}", "-x264-params", options, "-video_track_timescale", "{v.rate.num * 1000}", file_url(file),
+    ])
+    let o = match command.input(raw).output() {
+        ok(o) => o,
+        err(e) => fail MediaError.Missing("{e}"),
+    }
+    if not o.status.success() {
+        fail MediaError.Failed(o.error_text())
+    }
+    let base = (try probe(tools, file)).streams[0].base
+    let list = try packets(tools, file, false)
+    // The same packets with start codes, and a unit before each picture that says where it begins.
+    let stream = try tools.run(["-i", file_url(file), "-c", "copy", "-bsf:v", "h264_mp4toannexb,h264_metadata=aud=insert", "-f", "h264", "pipe:1"])
+    let pictures = split_pictures(stream.stdout)
+    if pictures.len() != list.len() {
+        fail MediaError.Failed("{pictures.len()} pictures of {list.len()}")
+    }
+    var out = List<Packet>()
+    for i in 0..list.len() {
+        let pts = rescale(list[i].pts!, TICKS * base.num, base.den, Round.Near)!
+        let number = v.rate.number_at(pts)!
+        out.push(Packet {
+            id: v.first + u64.wrap(number), track: 0, key: list[i].key, pts: pts, dts: rescale(list[i].dts!, TICKS * base.num, base.den, Round.Near)!,
+            duration: v.rate.length_of(number)!, data: pictures[i].copy(),
+        })
+    }
+    return out
+}
+
+// A stream with an access unit delimiter (unit 9) before each picture, as the pictures without it.
+fn split_pictures(data: List<u8>) -> List<List<u8>> {
+    var out = List<List<u8>>()
+    for (from, to) in h264.units(data) {
+        if data[from] & 31 == 9 {
+            out.push([])
+            continue
+        }
+        let last = out.len() - 1
+        out[last].extend([0, 0, 0, 1])
+        out[last].extend(data[from..to])
+    }
+    return out
+}
+
+/// Sound that's silent but for a beep of 10 ms at each of these samples, the same in every channel.
+pub fn beeps(rate: u32, channels: u32, count: usize, at: List<usize>) -> List<i16> {
+    var out: List<i16> = [0; count * usize(channels)]
+    // A square wave of 1 kHz, which starts at its full height.
+    let half = usize(rate / 2000).max(1)
+    for start in at {
+        for i in 0..usize(rate / 100) {
+            for c in 0..usize(channels) {
+                let k = (start + i) * usize(channels) + c
+                if k < out.len() {
+                    out[k] = if i / half % 2 == 0 { 20000 } else { -20000 }
+                }
+            }
+        }
+    }
+    return out
+}
+
+/// Where each beep of one channel starts: the first loud sample after 5 ms with none.
+pub fn beeps_in(sound: List<i16>, rate: u32, channels: u32) -> List<usize> {
+    var out = List<usize>()
+    var quiet = usize(rate)
+    for i in 0..sound.len() / usize(channels) {
+        if i32(sound[i * usize(channels)]).abs() > 8000 {
+            if quiet > usize(rate / 200) {
+                out.push(i)
+            }
+            quiet = 0
+        } else {
+            quiet += 1
+        }
+    }
+    return out
+}
+
+pub fn bytes_of(sound: List<i16>) -> List<u8> {
+    var out = List<u8>()
+    out.reserve(sound.len() * 2)
+    for s in sound {
+        let v = i32(s)
+        out.push(u8.wrap(v))
+        out.push(u8.wrap(v >> 8))
+    }
+    return out
+}
+
+/// The sound as AAC. An encoder puts 1024 samples of its own before the first, so packet `n` starts at
+/// sample `(n - 1) * 1024`.
+pub fn aac_of(tools: Tools, sound: List<i16>, rate: u32, channels: u32) -> Adts ! MediaError {
+    let command = tools.ffmpeg_command([
+        "-f", "s16le", "-ar", "{rate}", "-ac", "{channels}", "-i", "pipe:0", "-c:a", "aac", "-b:a", "192k", "-f", "adts", "pipe:1",
+    ])
+    let o = match command.input(bytes_of(sound)).output() {
+        ok(o) => o,
+        err(e) => fail MediaError.Missing("{e}"),
+    }
+    let a = split(o.stdout) else fail MediaError.Failed("no AAC came out: {o.error_text()}")
+    return a
+}

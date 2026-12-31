@@ -1,0 +1,62 @@
+// Check byte offsets independently and compare each result with the matches that own their text.
+import std.regex.{Regex, RegexError}
+
+fn check(re: mut Regex, text: String, expected: List<(usize, usize)>) {
+    let matches = re.find_all(text)
+    var spans: List<(usize, usize)> = [(90, 91)]
+    re.find_all_spans_into(text, mut spans)
+    assert(spans.len() == 1 + matches.len())
+    assert(spans[0].0 == 90 and spans[0].1 == 91)
+    assert(spans[1..] == expected)
+    for (i, m) in matches.enumerate() {
+        let (start, end) = spans[i + 1]
+        assert(start == m.start and end == m.end)
+        assert(text[start..end] == m.text)
+    }
+
+    let before = spans.copy()
+    re.find_all_spans_into(text, mut spans)
+    assert(spans[..before.len()] == before)
+    assert(spans[before.len()..] == expected)
+
+    let capacity = spans.capacity()
+    spans.clear()
+    re.find_all_spans_into(text, mut spans)
+    assert(spans == expected and spans.capacity() == capacity)
+}
+
+fn append_pattern(pattern: String, text: String, out: mut List<(usize, usize)>) ! RegexError {
+    var re = try Regex.new(pattern)
+    re.find_all_spans_into(text, mut out)
+}
+
+fn main() {
+    var literal = Regex.new("ab")!
+    check(mut literal, "ab\u{E9}abab", [(0, 2), (4, 6), (6, 8)])
+    check(mut literal, "no match", [])
+    check(mut literal, "", [])
+
+    var words = Regex.new(#"\w+"#)!
+    check(mut words, "\u{1F680}\u{E9}_2 \u{732B}", [(4, 8), (9, 12)])
+    var empty = Regex.new("")!
+    check(mut empty, "", [(0, 0)])
+    check(mut empty, "\u{E9}\u{1F680}B", [(0, 0), (2, 2), (6, 6), (7, 7)])
+
+    // The two engines differ on an empty match just after a nonempty one.
+    var stars = Regex.new("a*")!
+    check(mut stars, "baaa", [(0, 0), (1, 4)])
+    var py = Regex.python("a*")!
+    check(mut py, "baaa", [(0, 0), (1, 4), (4, 4)])
+    var ahead = Regex.python("(?=a)|a")!
+    check(mut ahead, "\u{E9}aa", [(2, 2), (2, 3), (3, 3), (3, 4)])
+
+    var saved: List<(usize, usize)> = []
+    append_pattern("b+", "abb", mut saved)!
+    if let err(e) = append_pattern("(", "abb", mut saved) {
+        assert(e.column == 1)
+    } else {
+        panic("accepted an unclosed group")
+    }
+    assert(saved.len() == 1 and saved[0].0 == 1 and saved[0].1 == 3)
+    println("ok")    // out: ok
+}

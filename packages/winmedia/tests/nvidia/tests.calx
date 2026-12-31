@@ -1,0 +1,446 @@
+// NVIDIA's encoder against a made-up driver (fake.c) behind the same functions, on the software adapter:
+// what it does when the driver is slow, busy or fails, which a real one can't be told to do. No GPU
+// and nothing of NVIDIA's is needed. tests/packages/winmedia_encoding.calx runs these, on Windows.
+module tests
+
+import media.encoder.{Codec, EncodeError, Format, Frame, Preset, Settings}
+import winmedia.{Clock, Open, open_now}
+import winmedia.d3d11
+import winmedia.d3d11.{Device, Sharing, Texture}
+import winmedia.encoding.{HardwareEncoder}
+import winmedia.nvenc
+
+extern "C" {
+    fn fake_driver(ms: u32, end: u32)
+    fn fake_busy(n: i32)
+    fn fake_keeps(on: i32)
+    fn fake_b_frames(n: u32)
+    fn fake_fails(to_map: i32, to_lock: i32)
+    fn fake_sessions() -> i32
+    fn fake_settle()
+    fn fake_said(out: *u8, room: usize) -> usize
+}
+
+const SIDE: u32 = 64
+const SECOND: u64 = 1000000000
+
+fn assert_nothing_open() {
+    assert(unsafe { fake_sessions() } == 0)
+    let open = unsafe { open_now() }
+    assert(open == Open { handles: 0, refs: 0, apartments: 0, devices: 0, stranded: 0 }, "still open: {open}")
+}
+
+// What was taken from the made-up GPU while it used it.
+fn assert_nothing_taken(doing: str) {
+    var bytes = List<u8>()
+    bytes.reserve(8192)
+    unsafe {
+        let n = fake_said(bytes.as_mut_ptr(), 8192)
+        bytes.set_len(n)
+    }
+    let said = String.from_utf8(bytes) ?? String("?")
+    assert(said.is_empty(), "{doing}: {said}")
+}
+
+struct Bench {
+    image: Texture
+    e: HardwareEncoder
+}
+
+impl Bench {
+    fn new() -> Bench {
+        return Bench.on(Device.software()!)
+    }
+
+    fn on(device: Device) -> Bench {
+        return Bench.with(device, 0)
+    }
+
+    fn with(device: Device, b_frames: u32) -> Bench {
+        var e = nvenc.encoder(device)
+        // Any library of Windows' does: the made-up driver's functions aren't looked for in it.
+        e.with_library("kernel32.dll")
+        _ = e.open(Settings {
+            codec: Codec.H264, width: SIDE, height: SIDE, format: Format.Bgra8, rate_num: 60, bitrate: 1000000, preset: Preset.Balanced,
+            keyframe_every: 60, b_frames: b_frames,
+        })!
+        return Bench { image: device.texture(SIDE, SIDE, d3d11.Format.Bgra8)!, e: e }
+    }
+
+    // Gives it frame `n`, a picture whose bytes are all `n`.
+    fn submit(mut self, n: u8) ! EncodeError {
+        let bytes: List<u8> = [n; 64 * 64 * 4]
+        self.image.write(bytes, SIDE * 4)!
+        try self.e.submit(self.image, Frame { id: u64(n), pts: i64(n), duration: 1 })
+    }
+
+    // Why it doesn't take frame `n`, or `none` if it does.
+    fn refusal(mut self, n: u8) -> EncodeError? {
+        return match self.submit(n) {
+            ok => none,
+            err(e) => some(e),
+        }
+    }
+
+    // The next packets are of these frames, each with its own picture in it.
+    fn assert_gives(mut self, frames: List<u8>) {
+        for n in frames {
+            match self.e.take(10 * SECOND) {
+                ok(some(p)) => assert(p.id == u64(n) and p.data[p.data.len() - 1] == n, "frame {p.id} shows {p.data}, and not {n}"),
+                ok(none) => panic("nothing came for frame {n}"),
+                err(e) => panic("frame {n}: {e.text()}"),
+            }
+        }
+        assert(self.e.waiting() == 0 and self.e.take(0)! == none)
+    }
+}
+
+fn assert_failed(got: EncodeError?, about: str) {
+    match got {
+        some(Failed(_, said)) => assert(said.contains(about), said),
+        other => panic("{about}: {other}"),
+    }
+}
+
+// After a failure every call says that it's lost, and none of the frames inside comes out.
+fn assert_wants_a_reset(b: mut Bench, n: u8) {
+    let had = b.e.waiting()
+    let took: EncodeError? = match b.e.take(0) {
+        ok(_) => none,
+        err(e) => some(e),
+    }
+    let ended: EncodeError? = match b.e.flush() {
+        ok => none,
+        err(e) => some(e),
+    }
+    for e in [b.refusal(n), took, ended] {
+        assert_lost(e)
+    }
+    assert(b.e.waiting() == had)
+}
+
+fn assert_lost(got: EncodeError?) {
+    match got {
+        some(Lost(_)) => {}
+        other => panic("not lost: {other}"),
+    }
+}
+
+@test
+fn after_a_reset_times_may_start_again() {
+    {
+        unsafe { fake_driver(1, 0) }
+        var b = Bench.new()
+        b.submit(50)!
+        b.submit(51)!
+        assert(b.e.reset()! == 2)
+        b.submit(3)!
+        let p = b.e.take(10 * SECOND)! ?? panic("nothing came")
+        assert(p.id == 3 and p.key and p.pts == 3 and p.dts <= 3, "{p}")
+        match b.refusal(2) {
+            some(BadFrame(_)) => {}
+            other => panic("a time before the last one's: {other}"),
+        }
+        assert_nothing_taken("starting again")
+    }
+    assert_nothing_open()
+}
+
+// That's the caller's mistake, and the encoder goes on.
+@test
+fn a_texture_that_is_not_usable_is_a_bad_frame() {
+    {
+        unsafe { fake_driver(1, 0) }
+        let device = Device.software()!
+        let keyed = device.texture(SIDE, SIDE, d3d11.Format.Bgra8, Sharing.Keyed)!
+        var b = Bench.on(device)
+        match b.e.submit(keyed, Frame { id: 1, pts: 1, duration: 1 }) {
+            err(BadFrame(_)) => {}
+            err(e) => panic("a texture that isn't acquired: {e.text()}"),
+            ok => panic("a texture that isn't acquired was taken"),
+        }
+        assert(b.e.waiting() == 0)
+        b.submit(1)!
+        b.assert_gives([1])
+    }
+    assert_nothing_open()
+}
+
+// The device is really gone here, and not only said to be.
+@test
+fn a_lost_device_takes_its_frames_along() {
+    {
+        unsafe { fake_driver(1, 0) }
+        let device = Device.losable()!
+        var b = Bench.on(device)
+        b.submit(1)!
+        b.submit(2)!
+        // Nothing waits for a GPU that's gone, and this one would go on and set events that aren't there.
+        unsafe { fake_settle() }
+        device.lose()!
+        assert_lost(match b.e.submit(b.image, Frame { id: 3, pts: 3, duration: 1 }) {
+            ok => none,
+            err(e) => some(e),
+        })
+        assert(b.e.waiting() == 2)
+        // It's still gone.
+        match b.e.reset() {
+            ok(n) => panic("{n} were inside a lost one"),
+            err(e) => assert_lost(some(e)),
+        }
+        assert(b.e.waiting() == 0 and b.e.counts().lost == 2)
+        let other = Device.software()!
+        b.e.move_to(other)
+        assert(b.e.reset()! == 0)
+        b.image = other.texture(SIDE, SIDE, d3d11.Format.Bgra8)!
+        b.submit(1)!
+        b.assert_gives([1])
+    }
+    assert_nothing_open()
+}
+
+@test
+fn closing_waits_for_the_gpu() {
+    {
+        // The second number is how long the end of a stream takes to be told of, after its frames.
+        for end in [0u32, 60] {
+            unsafe { fake_driver(40, end) }
+            var b = Bench.new()
+            // With frames inside, and nothing before.
+            b.submit(1)!
+            b.submit(2)!
+            b.e.close()
+            assert_nothing_taken("closing")
+            // After a stream that ended, whose end may still be on its way.
+            b = Bench.new()
+            b.submit(1)!
+            b.e.flush()!
+            b.assert_gives([1])
+            b.submit(2)!
+            b.submit(3)!
+            b.e.close()
+            assert_nothing_taken("closing after a flush")
+            // After one that ended and gave all its packets, as a recording does.
+            b = Bench.new()
+            b.submit(1)!
+            b.e.flush()!
+            b.assert_gives([1])
+            b.e.close()
+            assert_nothing_taken("closing at the end")
+            // In the middle of a flush.
+            b = Bench.new()
+            b.submit(1)!
+            b.submit(2)!
+            b.e.flush()!
+            b.e.close()
+            assert_nothing_taken("closing in a flush")
+            // A packet that's done and wasn't taken, and starting again in place of closing.
+            b = Bench.new()
+            for round in 0u8..3 {
+                let n = round * 4
+                b.submit(n + 1)!
+                b.e.flush()!
+                b.assert_gives([n + 1])
+                b.submit(n + 2)!
+                b.submit(n + 3)!
+                assert(b.e.reset()! == 2)
+                assert_nothing_taken("starting again")
+                // The first end's event isn't taken for a picture of the stream after.
+                b.submit(n + 4)!
+                b.e.flush()!
+                b.assert_gives([n + 4])
+                assert(b.e.reset()! == 0)
+                assert_nothing_taken("starting again at the end")
+            }
+            // The driver has no room for the end.
+            b.submit(100)!
+            b.submit(101)!
+            unsafe { fake_busy(1) }
+            b.e.close()
+            unsafe { fake_busy(0) }
+            assert_nothing_taken("closing while it's busy")
+            // Nor for the end, which it wants to be told of before it begins what it has.
+            b = Bench.new()
+            unsafe { fake_keeps(1) }
+            b.submit(1)!
+            b.submit(2)!
+            unsafe { fake_busy(3) }
+            b.e.close()
+            unsafe {
+                fake_busy(0)
+                fake_keeps(0)
+            }
+            assert_nothing_taken("closing with pictures it kept while it's busy")
+        }
+    }
+    assert_nothing_open()
+}
+
+@test
+fn a_frame_that_fails_is_not_encoded_later() {
+    {
+        unsafe { fake_driver(1, 0) }
+        var b = Bench.new()
+        unsafe { fake_fails(1, 0) }
+        assert_failed(b.refusal(10), "MAP_FAILED")
+        assert(b.e.waiting() == 0 and b.e.counts().submitted == 0)
+        assert_wants_a_reset(mut b, 11)
+        assert(b.e.reset()! == 0)
+        b.submit(11)!
+        b.submit(12)!
+        b.assert_gives([11, 12])
+        // One that was taken and waits for the driver to have room was inside, and the new one wasn't.
+        unsafe { fake_busy(1) }
+        b.submit(20)!
+        unsafe { fake_fails(1, 0) }
+        assert_failed(b.refusal(21), "MAP_FAILED")
+        assert(b.e.waiting() == 1)
+        assert_wants_a_reset(mut b, 22)
+        assert(b.e.reset()! == 1 and b.e.counts().lost == 1 and b.e.counts().submitted == 3)
+        b.submit(22)!
+        b.assert_gives([22])
+        // However often it happens, there's room for as many as before.
+        for n in 30u8..60 {
+            unsafe { fake_fails(1, 0) }
+            assert_failed(b.refusal(n), "MAP_FAILED")
+            assert(b.e.reset()! == 0)
+        }
+        for n in 60u8..68 {
+            b.submit(n)!
+        }
+        assert(b.refusal(68) == some(EncodeError.Busy))
+        b.assert_gives([60, 61, 62, 63, 64, 65, 66, 67])
+        assert_nothing_taken("giving it frames")
+    }
+    assert_nothing_open()
+}
+
+@test
+fn a_flush_that_fails_ends_it() {
+    {
+        unsafe { fake_driver(1, 0) }
+        var b = Bench.new()
+        // The frame waits for room, and it's while flushing that it can't be mapped.
+        unsafe { fake_busy(1) }
+        b.submit(1)!
+        unsafe { fake_fails(1, 0) }
+        match b.e.flush() {
+            ok => panic("this went through"),
+            err(e) => assert_failed(some(e), "MAP_FAILED"),
+        }
+        assert_wants_a_reset(mut b, 2)
+        assert(b.e.reset()! == 1)
+        // The stream after it isn't at its end.
+        b.submit(2)!
+        b.submit(3)!
+        b.e.flush()!
+        for n in 2u64..=3 {
+            let p = b.e.take(10 * SECOND)! ?? panic("nothing came for frame {n}")
+            assert(p.id == n and p.key == (n == 2), "{p}")
+        }
+        b.submit(4)!
+        assert((b.e.take(10 * SECOND)! ?? panic("nothing came")).key, "the first frame after an end is a keyframe")
+        assert_nothing_taken("a flush that failed")
+    }
+    assert_nothing_open()
+}
+
+@test
+fn a_late_end_holds_up_no_call() {
+    {
+        // Each stream's end is told of long after its pictures, and the next one's can't be before.
+        unsafe { fake_driver(1, 1500) }
+        var b = Bench.new()
+        let clock = Clock.system()!
+        for n in 1u8..4 {
+            b.submit(n)!
+            let start = unsafe { Clock.now() }
+            b.e.flush()!
+            _ = b.e.take(0)!
+            let ms = clock.nanos(unsafe { Clock.now() } - start) / 1000000
+            assert(ms < 1000, "flush and a look took {ms} ms")
+            while b.e.waiting() > 0 {
+                _ = b.e.take(10 * SECOND)!
+            }
+        }
+        b.e.close()
+        assert_nothing_taken("late ends")
+    }
+    assert_nothing_open()
+}
+
+@test
+fn a_busy_driver_is_asked_again() {
+    {
+        unsafe { fake_driver(1, 0) }
+        var b = Bench.new()
+        b.submit(1)!
+        // The end of the stream waits for room, as a frame does.
+        unsafe { fake_busy(1) }
+        b.e.flush()!
+        b.assert_gives([1])
+        // One whose packet can't be read has to start again.
+        b.submit(2)!
+        b.submit(3)!
+        unsafe { fake_fails(0, 1) }
+        match b.e.take(10 * SECOND) {
+            ok(p) => panic("{p}"),
+            err(e) => assert_failed(some(e), "LOCK_BUSY"),
+        }
+        assert_wants_a_reset(mut b, 4)
+        assert(b.e.reset()! == 2)
+        // Frames that it only begins once it's told of the end, which it has no room for yet.
+        unsafe { fake_keeps(1) }
+        b.submit(4)!
+        b.submit(5)!
+        assert(b.e.take(0)! == none)
+        unsafe { fake_busy(3) }
+        b.e.flush()!
+        b.assert_gives([4, 5])
+        // Closed with such frames, it's told of the end first.
+        b.submit(6)!
+        b.submit(7)!
+        b.e.close()
+        assert_nothing_taken("a busy driver")
+    }
+    assert_nothing_open()
+}
+
+// Its packets come in the order to decode them, each with the picture and the times of its own frame.
+@test
+fn b_frames_come_after_the_frame_they_need() {
+    {
+        for between in [1u32, 2] {
+            unsafe {
+                fake_driver(1, 0)
+                fake_b_frames(between)
+            }
+            var b = Bench.with(Device.software()!, between)
+            var last = i64.MIN
+            for round in 0u8..2 {
+                // The last group isn't whole when the stream ends.
+                let n = round * 6
+                for i in 1u8..=6 {
+                    b.submit(n + i)!
+                }
+                b.e.flush()!
+                let order: List<u8> = if between == 1 { [1, 3, 2, 5, 4, 6] } else { [1, 4, 2, 3, 6, 5] }
+                for i in order {
+                    let p = b.e.take(10 * SECOND)! ?? panic("nothing came for frame {n + i}")
+                    assert(p.id == u64(n + i) and p.pts == i64(n + i), "frame {p.id} came, and not {n + i}")
+                    assert(p.data[p.data.len() - 1] == n + i, "frame {n + i} shows {p.data}")
+                    assert(p.key == (i == 1) and p.dts <= p.pts and p.dts > last, "after {last}: {p}")
+                    last = p.dts
+                }
+                assert(b.e.take(0)! == none and b.e.waiting() == 0)
+            }
+            // Closed with some inside, one of them not begun.
+            b.submit(20)!
+            b.submit(21)!
+            b.e.close()
+            unsafe { fake_b_frames(0) }
+            assert_nothing_taken("B-frames")
+        }
+    }
+    assert_nothing_open()
+}

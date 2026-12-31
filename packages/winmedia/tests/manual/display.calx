@@ -1,0 +1,230 @@
+// See README.md for the fixture and the separate opt-ins. No frame leaves memory.
+module display
+
+import std.env.{args, variable}
+import std.process.{exit}
+import std.time.{Instant}
+import std.thread.{sleep}
+import winmedia.{Open, WinError, open_now}
+import winmedia.capture.{Capture, End, Settings}
+import winmedia.d3d11.{Device, Pixels, Rotation}
+import winmedia.screen.{Duplication, Graphics, Screen, screens, support}
+
+extern "C" {
+    fn window_unscaled()
+    fn window_pump()
+    fn window_new(x: i32, y: i32, width: i32, height: i32) -> u64
+    fn window_draw(window: u64, rects: *const i32, n: usize)
+    fn window_close(window: u64)
+    fn pointer_in_box(window: u64) -> u32
+}
+
+// The white and black corners switch places, so a stale picture can't satisfy both checks.
+fn paint(window: u64, w: i32, h: i32, flip: bool) {
+    let left = if flip { 0 } else { 0xffffff }
+    let rects: List<i32> = [
+        0, 0, w, h, 0x808080,
+        0, 0, w / 4, h / 4, left,
+        w * 3 / 4, 0, w, h / 4, 0xffffff - left,
+        0, h * 3 / 4, w / 4, h, 0xff,
+        w * 3 / 4, h * 3 / 4, w, h, 0xff0000,
+    ]
+    unsafe { window_draw(window, rects.as_ptr(), 5) }
+}
+
+fn near(p: Pixels, x: usize, y: usize, b: i32, g: i32, r: i32) -> bool {
+    let c = p.bgra(x, y)
+    return (i32(c[0]) - b).abs() <= 5 and (i32(c[1]) - g).abs() <= 5 and (i32(c[2]) - r).abs() <= 5
+}
+
+fn pattern(p: Pixels, flip: bool, high: i32) -> bool {
+    let x = p.width / 8
+    let y = p.height / 8
+    let a = if flip { 0 } else { high }
+    let b = high - a
+    return near(p, x, y, a, a, a) and near(p, 7 * x, y, b, b, b) and near(p, x, 7 * y, 0, 0, high) and near(p, 7 * x, 7 * y, high, 0, 0)
+}
+
+// Black or white pixels over the uniform grey centre, around the cursor's hotspot.
+fn marked(p: Pixels) -> bool {
+    var n = 0
+    for y in 148usize..228usize {
+        for x in 288usize..368usize {
+            let c = p.bgra(x, y)
+            if c[0] < 64 or c[0] > 192 {
+                n += 1
+            }
+        }
+    }
+    return n >= 8
+}
+
+fn cursor(window: u64, s: Screen) -> u8 ! WinError {
+    if not (try support()).graphics_without_cursor {
+        return 3
+    }
+    println("Hold the standard arrow at the centre of the grey window.")
+    let began = unsafe { Instant.now() }
+    while unsafe { pointer_in_box(window) } == 0 {
+        unsafe {
+            window_pump()
+            sleep(10000000)
+        }
+        if unsafe { Instant.now() }.secs_since(began) > 20.0 {
+            return 3
+        }
+    }
+    for show in [false, true, false] {
+        var c = try Capture<Graphics>.start(try Graphics.window(window), try Device.on(s.adapter), Settings { cursor: show })
+        for flip in [true, false] {
+            paint(window, 640, 360, flip)
+            let start = unsafe { Instant.now() }
+            loop {
+                unsafe { window_pump() }
+                if unsafe { pointer_in_box(window) } == 0 {
+                    return 3
+                }
+                if unsafe { Instant.now() }.secs_since(start) > 5.0 {
+                    return 1
+                }
+                match c.next(50) {
+                    Picture(p) => {
+                        let d = c.device() else return 1
+                        let image = try d.read_back(p.texture)
+                        if image.width == 640 and image.height == 360 and pattern(image, flip, 255) {
+                            if marked(image) != show {
+                                return 1
+                            }
+                            break
+                        }
+                    },
+                    Ended(_) => return 1,
+                    _ => {},
+                }
+            }
+        }
+        if c.counts().taken != c.counts().given_back {
+            return 1
+        }
+        _ = c.stop()
+    }
+    return 0
+}
+
+fn duplicate(window: u64, s: Screen, mode: String) -> u8 ! WinError {
+    // With the knee at zero, SDR white at the display's advertised brightness becomes
+    // 1 / (1 + 1) in linear light, or 188 in sRGB. A plain BGRA copy would give 255.
+    let high = if s.hdr { 188 } else { 255 }
+    var c = try Capture<Duplication>.start(try Duplication.screen(s.output), try Device.on(s.adapter), Settings { cursor: false, knee: 0.0 })
+    for flip in [true, false] {
+        paint(window, i32.wrap(s.width), i32.wrap(s.height), flip)
+        let start = unsafe { Instant.now() }
+        loop {
+            unsafe { window_pump() }
+            if unsafe { Instant.now() }.secs_since(start) > 5.0 {
+                return 1
+            }
+            match c.next(50) {
+                Picture(p) => {
+                    if c.target().rotation != s.rotation or c.target().hdr != s.hdr or c.size() != (s.width, s.height) {
+                        return 1
+                    }
+                    let d = c.device() else return 1
+                    if pattern(try d.read_back(p.texture), flip, high) {
+                        break
+                    }
+                },
+                Ended(_) => return 1,
+                _ => {},
+            }
+        }
+    }
+    if mode == "--unplug" {
+        println("Disconnect the secondary test display now.")
+        let start = unsafe { Instant.now() }
+        loop {
+            unsafe { window_pump() }
+            if unsafe { Instant.now() }.secs_since(start) > 45.0 {
+                return if (try screens()).any(|other| other.output == s.output) { 3 } else { 1 }
+            }
+            if let Ended(end) = c.next(50) {
+                if end != End.OutputGone or (try screens()).any(|other| other.output == s.output) {
+                    return 1
+                }
+                break
+            }
+        }
+    }
+    let counts = c.counts()
+    _ = c.stop()
+    return if counts.taken == counts.given_back and counts.pictures >= 2 { 0 } else { 1 }
+}
+
+@handle
+struct Window {
+    id: u64
+}
+
+impl Window {
+    fn drop(mut self) {
+        unsafe { window_close(self.id) }
+    }
+}
+
+fn check(mode: String) -> u8 ! WinError {
+    unsafe { window_unscaled() }
+    let all = try screens()
+    if all.len() != 2 {
+        return 3
+    }
+    for s in all {
+        if s.left == 0 and s.top == 0 {
+            continue
+        }
+        if s.hdr != (mode == "--hdr") or (mode == "--rotation" and s.rotation == Rotation.None) {
+            return 3
+        }
+        if s.width < 640 or s.height < 360 or s.width % 2 != 0 or s.height % 2 != 0 {
+            return 3
+        }
+        let w = if mode == "--cursor" { 640 } else { i32.wrap(s.width) }
+        let h = if mode == "--cursor" { 360 } else { i32.wrap(s.height) }
+        let window = unsafe { window_new(s.left, s.top, w, h) }
+        if window == 0 {
+            return 1
+        }
+        let cover = Window { id: window }
+        paint(cover.id, w, h, false)
+        if mode == "--cursor" {
+            return try cursor(cover.id, s)
+        }
+        return try duplicate(cover.id, s, mode)
+    }
+    return 3
+}
+
+fn main() {
+    let a = args()
+    if a.len() != 1 or variable("CALX_MANUAL_CAPTURE") != some(a[0].copy()) {
+        exit(3)
+    }
+    let mode = a[0].copy()
+    if mode != "--cursor" and mode != "--rotation" and mode != "--hdr" and mode != "--unplug" {
+        exit(3)
+    }
+    let status = match check(mode) {
+        ok(code) => code,
+        err(e) => {
+            println("{e}")
+            1u8
+        },
+    }
+    let open = unsafe { open_now() }
+    let empty = Open { handles: 0, refs: 0, apartments: 0, devices: 0, stranded: 0 }
+    if open != empty {
+        println("still open: {open}")
+        exit(1)
+    }
+    println("{mode} status {status}")
+    exit(status)
+}

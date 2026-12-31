@@ -1,0 +1,18 @@
+// The package winmedia over the real thing: Windows Graphics Capture, of a window the test makes.
+// It shows that window for some seconds, so it runs only where CALX_HARDWARE names `wgc`. What it does
+// is in packages/winmedia/tests/screen/real.calx, which tests/packages/winmedia_screen.calx builds on
+// every run.
+// Shows 05-CAP-WGC.
+// mode: once
+// hardware: wgc
+import std.env.{variable}
+import std.process.{Command}
+
+fn main() {
+    let program = "packages/winmedia/tests/screen/real.calx"
+    match Command.new(variable("CALX") ?? String("calx")).args(["run", String(program), "--", "--wgc"]).output() {
+        ok(o) => println("{o.text()}{o.error_text()}".trim()),
+        err(e) => println("{e}"),
+    }
+    // out: captured
+}

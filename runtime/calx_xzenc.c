@@ -22,7 +22,9 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#ifndef __wasm__
 #include <string.h>
+#endif
 #ifdef _WIN32
 #if defined(__x86_64__) || defined(_M_X64)
 #include "calx_win32_min.h"
@@ -30,7 +32,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #endif
-#else
+#elif !defined(__wasm__)
 #include <sys/mman.h>
 #include <unistd.h>
 #endif
@@ -1647,6 +1649,9 @@ static cx_u64 phys_memory(void) {
     MEMORYSTATUSEX m;
     m.dwLength = sizeof m;
     if (GlobalMemoryStatusEx(&m)) return m.ullTotalPhys;
+    return (cx_u64)4 << 30;
+#elif defined(__wasm__)
+    /* All it can address. It has one thread, so nobody asks. */
     return (cx_u64)4 << 30;
 #else
     long pages = sysconf(_SC_PHYS_PAGES), size = sysconf(_SC_PAGESIZE);

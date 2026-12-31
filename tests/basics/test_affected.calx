@@ -1,0 +1,388 @@
+// `calx test --affected` runs the tests that a change since they last passed can matter to, and says
+// why with `--explain`; `--all` runs every one, and says so when one fails that would have been left out.
+// The fields of `--json` are here too.
+// mode: once
+import std.env.{variable}
+import std.fs.{list, read_text, remove_dir_all, temp_dir, write_text}
+import std.json.{parse}
+import std.process.{Command}
+
+fn calx(dir: String, args: List<str>, variable_set: bool = false) {
+    var cmd = Command.new(variable("CALX") ?? String("calx")).dir(dir.copy()).env("CALX_CACHE", "{dir}/cache").arg("test").arg("t.calx")
+    if variable_set {
+        cmd = cmd.env("NO_ONE_KNOWS", "1")
+    }
+    for a in args {
+        cmd = cmd.arg(a)
+    }
+    println("$ calx test t.calx {args}")
+    match cmd.output() {
+        ok(o) => {
+            for line in "{o.error_text()}{o.text()}".lines() {
+                // How long it took.
+                let end = line.find(" (") ?? line.len()
+                println("{if line.contains("passed, ") { line[0..end] } else { line[0..line.len()] }}".replace(dir, "DIR"))
+            }
+            println("status {o.status.code ?? -1}")
+        },
+        err(e) => println("calx couldn't run: {e}"),
+    }
+}
+
+// What `--json` says, but for how long things took and the fingerprints.
+fn fields(dir: String) {
+    let cmd = Command.new(variable("CALX") ?? String("calx")).dir(dir.copy()).env("CALX_CACHE", "{dir}/cache")
+    let out = cmd.args(["test", "t.calx", "--affected", "--json", "adds", "doubles", "reads"]).output()!
+    for line in out.text().lines() {
+        let j = parse(line)!
+        var shown = String()
+        for key in j.keys() {
+            let v = j.get(key)!
+            if key == "ms" {
+                shown.push_str(" ms")
+            } else if key == "fingerprint" and not v.is_null() {
+                shown.push_str(" fingerprint of {(v.as_str() ?? String()).len()}")
+            } else {
+                shown.push_str(" {key}={v}")
+            }
+        }
+        println("json{shown}")
+    }
+}
+
+const LIB: str = #"
+module lib
+import std.fs.{read_text}
+pub const LIMIT: i32 = 10
+pub fn one(a: i32) -> i32 { return a + LIMIT }
+pub fn two(a: i32) -> i32 { return a * 2 }
+const TOLD: [u8; 4] = embed("told.txt")
+pub fn told() -> u8 { return TOLD[0] }
+pub fn file() -> bool {
+    return match read_text("told.txt") {
+        ok(_) => true,
+        err(_) => false,
+    }
+}
+"#
+
+const TESTS: str = #"
+import lib.{file, one, told, two}
+import std.check.{Source, check}
+
+fn number(s: mut Source) -> i64 { return s.int(0, 100) }
+
+@test
+fn adds() { assert(one(1) == 11) }
+@test
+fn doubles() { assert(two(2) == 4) }
+@test
+fn embeds() { assert(told() < 200) }
+@test
+fn reads() { assert(file()) }
+@test
+fn holds() { check(number, |x| assert(x >= 0)) }
+"#
+
+const UNTRUE: str = #"
+@deterministic
+extern "C" fn getenv(name: *const u8) -> *const u8
+
+@test
+fn unset() { assert(unsafe { getenv("NO_ONE_KNOWS\0".as_ptr()).is_null() }) }
+"#
+
+// What's kept of the runs before.
+fn records(dir: String) -> List<String> {
+    var all = List<String>()
+    for f in list("{dir}/cache/affected")! {
+        all.push("{f} {read_text("{dir}/cache/affected/{f}")!}")
+    }
+    return all
+}
+
+// An annotated C call can return through a symbol exported by this program.
+const CALLBACK: str = #"
+@export_c
+pub fn seven() -> i32 { return 7 }
+@deterministic
+@link_name("seven")
+extern "C" fn seven_c() -> i32
+@test
+fn of_calx() { assert(unsafe { seven_c() } > 0) }
+@test
+fn alone() { assert(1 + 1 == 2) }
+"#
+
+fn main() {
+    let dir = temp_dir()!
+    let lib = "{dir}/lib.calx"
+    write_text(lib, LIB)!
+    write_text("{dir}/t.calx", TESTS)!
+    write_text("{dir}/told.txt", "abcd")!
+
+    calx(dir, ["--affected", "--explain"])
+    // out: $ calx test t.calx [--affected, --explain]
+    // out: run   adds: it hasn't run before
+    // out: run   doubles: it hasn't run before
+    // out: run   embeds: it hasn't run before
+    // out: run   reads: it always runs, as it can use files (`file` > `std.fs.read_text`)
+    // out: run   holds: it hasn't run before
+    // out: ok    adds
+    // out: ok    doubles
+    // out: ok    embeds
+    // out: ok    reads
+    // out: ok    holds
+    // out: 5 passed, 0 failed
+    // out: status 0
+    calx(dir, ["--affected", "--explain"])
+    // out: $ calx test t.calx [--affected, --explain]
+    // out: skip  adds: it passed with all it uses as it is now
+    // out: skip  doubles: it passed with all it uses as it is now
+    // out: skip  embeds: it passed with all it uses as it is now
+    // out: run   reads: it always runs, as it can use files (`file` > `std.fs.read_text`)
+    // out: skip  holds: it passed with all it uses as it is now
+    // out: ok    reads
+    // out: 1 passed, 0 failed, 4 unchanged
+    // out: status 0
+    // A function changes, then a constant, then a file that's embedded.
+    write_text(lib, LIB.replace("a * 2", "a + a"))!
+    calx(dir, ["--affected", "--explain"])
+    // out: $ calx test t.calx [--affected, --explain]
+    // out: skip  adds: it passed with all it uses as it is now
+    // out: run   doubles: `two` changed
+    // out: skip  embeds: it passed with all it uses as it is now
+    // out: run   reads: it always runs, as it can use files (`file` > `std.fs.read_text`)
+    // out: skip  holds: it passed with all it uses as it is now
+    // out: ok    doubles
+    // out: ok    reads
+    // out: 2 passed, 0 failed, 3 unchanged
+    // out: status 0
+    write_text(lib, LIB.replace("= 10", "= 11"))!
+    calx(dir, ["--affected"])
+    // out: $ calx test t.calx [--affected]
+    // out: FAIL  adds: exit status 101
+    // out:     panic at t.calx:7:13: assertion failed
+    // out:     	at t.adds(t.calx:7)
+    // out: ok    reads
+    // out: 1 passed, 1 failed, 3 unchanged
+    // out: status 1
+    // One that failed runs until it passes, and what passed before still counts.
+    calx(dir, ["--affected", "--explain", "adds"])
+    // out: $ calx test t.calx [--affected, --explain, adds]
+    // out: run   adds: it failed the last time
+    // out: FAIL  adds: exit status 101
+    // out:     panic at t.calx:7:13: assertion failed
+    // out:     	at t.adds(t.calx:7)
+    // out: 0 passed, 1 failed
+    // out: status 1
+    write_text(lib, LIB)!
+    calx(dir, ["--affected", "--explain", "adds", "doubles"])
+    // out: $ calx test t.calx [--affected, --explain, adds, doubles]
+    // out: skip  adds: it passed with all it uses as it is now
+    // out: skip  doubles: it passed with all it uses as it is now
+    // out: 0 passed, 0 failed, 2 unchanged
+    // out: status 0
+    write_text("{dir}/told.txt", "bbcd")!
+    calx(dir, ["--affected", "--explain", "embeds"])
+    // out: $ calx test t.calx [--affected, --explain, embeds]
+    // out: run   embeds: `TOLD` changed
+    // out: ok    embeds
+    // out: 1 passed, 0 failed
+    // out: status 0
+    // Other inputs are another test, and so are inputs that are kept.
+    calx(dir, ["--affected", "--explain", "holds", "--seed", "7"])
+    // out: $ calx test t.calx [--affected, --explain, holds, --seed, 7]
+    // out: run   holds: the compiler, the runtime or how the tests run has changed
+    // out: ok    holds
+    // out: 1 passed, 0 failed
+    // out: status 0
+    calx(dir, ["--affected", "--explain", "holds", "--seed", "random"])
+    // out: $ calx test t.calx [--affected, --explain, holds, --seed, random]
+    // out: run   holds: the seed is another each time
+    // out: ok    holds
+    // out: 1 passed, 0 failed
+    // out: status 0
+    write_text("{dir}/t.cases", "# none\n")!
+    calx(dir, ["--affected", "--explain", "holds"])
+    // out: $ calx test t.calx [--affected, --explain, holds]
+    // out: run   holds: the compiler, the runtime or how the tests run has changed
+    // out: ok    holds
+    // out: 1 passed, 0 failed
+    // out: status 0
+    calx(dir, ["--affected", "--explain", "holds", "--release"])
+    // out: $ calx test t.calx [--affected, --explain, holds, --release]
+    // out: run   holds: it hasn't run before
+    // out: ok    holds
+    // out: 1 passed, 0 failed
+    // out: status 0
+
+    calx(dir, ["--all", "--explain", "adds", "holds"])
+    // out: $ calx test t.calx [--all, --explain, adds, holds]
+    // out: run   adds: the compiler, the runtime or how the tests run has changed
+    // out: all   holds: it passed with all it uses as it is now
+    // out: ok    adds
+    // out: ok    holds
+    // out: 2 passed, 0 failed
+    // out: status 0
+    calx(dir, ["--affected", "--explain", "adds", "--no-cache"])
+    // out: $ calx test t.calx [--affected, --explain, adds, --no-cache]
+    // out: run   adds: earlier runs don't count
+    // out: ok    adds
+    // out: 1 passed, 0 failed
+    // out: status 0
+    calx(dir, ["--affected", "adds"])
+    // out: $ calx test t.calx [--affected, adds]
+    // out: 0 passed, 0 failed, 1 unchanged
+    // out: status 0
+
+    write_text(lib, LIB.replace("a * 2", "a * 3"))!
+    fields(dir)
+    // out: json schema=1 file="t.calx" test="adds" result="unchanged" why="it passed with all it uses as it is now" fingerprint of 32
+    // out: json schema=1 file="t.calx" test="doubles" result="failed" status=101 ms affected=true why="`two` changed" fingerprint of 32 says="assertion failed" at="t.calx:9:16" output="panic at t.calx:9:16: assertion failed\n\tat t.doubles(t.calx:9)\n"
+    // out: json schema=1 file="t.calx" test="reads" result="passed" status=0 ms affected=true why="it always runs, as it can use files (`file` > `std.fs.read_text`)" fingerprint=null output=""
+    // out: json schema=1 passed=1 failed=1 unchanged=1 ms
+
+    // What's kept is cut short, then changed, then empty.
+    for f in list("{dir}/cache/affected")! {
+        let path = "{dir}/cache/affected/{f}"
+        let text = read_text(path)! ?? String()
+        write_text(path, text[0..text.len() / 2])!
+    }
+    calx(dir, ["--affected", "--explain", "adds"])
+    // out: $ calx test t.calx [--affected, --explain, adds]
+    // out: calx: what's kept of earlier runs is damaged, so every test counts as new
+    // out: run   adds: it hasn't run before
+    // out: ok    adds
+    // out: 1 passed, 0 failed
+    // out: status 0
+    calx(dir, ["--affected", "--explain", "adds"])
+    // out: $ calx test t.calx [--affected, --explain, adds]
+    // out: skip  adds: it passed with all it uses as it is now
+    // out: 0 passed, 0 failed, 1 unchanged
+    // out: status 0
+    for f in list("{dir}/cache/affected")! {
+        let path = "{dir}/cache/affected/{f}"
+        let text = read_text(path)! ?? String()
+        write_text(path, text.replace("failed", "passed").replace("adds", "bdds"))!
+    }
+    calx(dir, ["--affected", "--explain", "adds"])
+    // out: $ calx test t.calx [--affected, --explain, adds]
+    // out: calx: what's kept of earlier runs is damaged, so every test counts as new
+    // out: run   adds: it hasn't run before
+    // out: ok    adds
+    // out: 1 passed, 0 failed
+    // out: status 0
+    for f in list("{dir}/cache/affected")! {
+        write_text("{dir}/cache/affected/{f}", "")!
+    }
+    calx(dir, ["--affected", "--explain", "adds"])
+    // out: $ calx test t.calx [--affected, --explain, adds]
+    // out: calx: what's kept of earlier runs is damaged, so every test counts as new
+    // out: run   adds: it hasn't run before
+    // out: ok    adds
+    // out: 1 passed, 0 failed
+    // out: status 0
+    // Nothing kept counts, and nothing is kept.
+    write_text(lib, LIB)!
+    let kept = records(dir)
+    calx(dir, ["--all", "--explain", "--no-cache"])
+    // out: $ calx test t.calx [--all, --explain, --no-cache]
+    // out: run   adds: earlier runs don't count
+    // out: run   doubles: earlier runs don't count
+    // out: run   embeds: earlier runs don't count
+    // out: run   reads: it always runs, as it can use files (`file` > `std.fs.read_text`)
+    // out: run   holds: earlier runs don't count
+    // out: ok    adds
+    // out: ok    doubles
+    // out: ok    embeds
+    // out: ok    reads
+    // out: ok    holds
+    // out: 5 passed, 0 failed
+    // out: status 0
+    println("kept the same: {kept == records(dir)}")
+    // out: kept the same: true
+    remove_dir_all("{dir}/cache/affected")!
+    calx(dir, ["--affected", "--no-cache", "embeds"])
+    // out: $ calx test t.calx [--affected, --no-cache, embeds]
+    // out: ok    embeds
+    // out: 1 passed, 0 failed
+    // out: status 0
+    calx(dir, ["--affected", "--explain", "embeds"])
+    // out: $ calx test t.calx [--affected, --explain, embeds]
+    // out: run   embeds: it hasn't run before
+    // out: ok    embeds
+    // out: 1 passed, 0 failed
+    // out: status 0
+    // C that says it's `@deterministic` and isn't: what depends on it is left out, and `--all` tells.
+    write_text("{dir}/t.calx", UNTRUE)!
+    calx(dir, ["--affected"])
+    // out: $ calx test t.calx [--affected]
+    // out: ok    unset
+    // out: 1 passed, 0 failed
+    // out: status 0
+    calx(dir, ["--affected"], variable_set: true)
+    // out: $ calx test t.calx [--affected]
+    // out: 0 passed, 0 failed, 1 unchanged
+    // out: status 0
+    calx(dir, ["--all"], variable_set: true)
+    // out: $ calx test t.calx [--all]
+    // out: calx: `--affected` would have left out unset, which failed: either it doesn't always give the same, or that's a mistake in calx, which is worth reporting
+    // out: FAIL  unset: exit status 101
+    // out:     panic at t.calx:5:14: assertion failed
+    // out:     	at t.unset(t.calx:6)
+    // out: 0 passed, 1 failed
+    // out: status 1
+
+    // A change to the exported body matters even though the C declaration is the same.
+    write_text("{dir}/t.calx", CALLBACK)!
+    calx(dir, ["--affected"])
+    // out: $ calx test t.calx [--affected]
+    // out: ok    of_calx
+    // out: ok    alone
+    // out: 2 passed, 0 failed
+    // out: status 0
+    calx(dir, ["--affected"])
+    // out: $ calx test t.calx [--affected]
+    // out: 0 passed, 0 failed, 2 unchanged
+    // out: status 0
+    write_text("{dir}/t.calx", CALLBACK.replace("return 7", "return 6"))!
+    calx(dir, ["--affected"])
+    // out: $ calx test t.calx [--affected]
+    // out: ok    of_calx
+    // out: 1 passed, 0 failed, 1 unchanged
+    // out: status 0
+    write_text("{dir}/t.calx", TESTS)!
+
+    // Where it's kept can't be written.
+    remove_dir_all("{dir}/cache/affected")!
+    write_text("{dir}/cache/affected", "")!
+    calx(dir, ["--affected", "adds"])
+    // out: $ calx test t.calx [--affected, adds]
+    // out: calx: can't keep these results in DIR/cache, so `--affected` won't know of them
+    // out: ok    adds
+    // out: 1 passed, 0 failed
+    // out: status 0
+
+    calx(dir, ["--affected", "--all"])
+    // out: $ calx test t.calx [--affected, --all]
+    // out: calx: --all runs every test, and --affected only some; pick one
+    // out: status 2
+    calx(dir, ["--explain"])
+    // out: $ calx test t.calx [--explain]
+    // out: calx: --explain and --no-cache go with --affected or --all
+    // out: status 2
+    calx(dir, ["--no-cache"])
+    // out: $ calx test t.calx [--no-cache]
+    // out: calx: --explain and --no-cache go with --affected or --all
+    // out: status 2
+    calx(dir, ["--affected", "none"])
+    // out: $ calx test t.calx [--affected, none]
+    // out: calx: no test's name holds `none`
+    // out: status 1
+    calx(dir, ["--affected", "--replay", "0", "holds"])
+    // out: $ calx test t.calx [--affected, --replay, 0, holds]
+    // out: calx: --replay runs one test, so it doesn't go with --affected or --all
+    // out: status 2
+    remove_dir_all(dir)!
+}

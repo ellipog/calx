@@ -94,7 +94,7 @@ fn main() {
 
 A `parallel for` on a thread that `Thread.spawn` started runs on that thread alone, so services don't compete with the program's own loops for the pool. It gives the same result anyway. `set_workers` panics on such a thread. To run its loops on threads, give it a [`Pool`](pool.md#pools-of-its-own) of its own, and run them with `parallel(pool) for`.
 
-`sleep` is for a thread that does something every so often, such as redrawing a status line each second. The system may run the thread late, and Windows rounds up to its timer's milliseconds, so it can wait longer than asked, never less. How long it waited depends on the clock, so it takes `unsafe`, as reading the clock does.
+`sleep` is for a thread that does something every so often, such as redrawing a status line each second. It can wait longer than asked, never less. Windows uses a high-resolution timer when available and falls back to whole milliseconds otherwise. The system may still run the thread late. How long it waited depends on the clock, so it takes `unsafe`, as reading the clock does.
 
 ## Queues
 
@@ -133,6 +133,8 @@ fn main() {
     println("{r.wait()} {r.wait()}")    // out: some(7) some(8)
 }
 ```
+
+Copying a struct also shares a sender inside another field, including a `Sender<T>?` that holds a sender. A [plugin call](plugin.md#what-it-refuses) can only share senders for queues made in its own heap.
 
 `wait_for` is for a service that keeps something only while it's busy, such as a table it works from or a cache, and lets go of it after a while with nothing to do. After a `none`, `wait` tells the two kinds apart: it gives `none` at once if every `Sender` is gone, and waits for the next message if not.
 

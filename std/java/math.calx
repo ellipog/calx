@@ -1120,8 +1120,12 @@ fn rem_pio2_large(t: f64) -> (i32, f64, f64) {
     }
     tx[2] = z
     var nx = 3
-    while tx[idx(nx - 1)] == 0.0 {
-        nx -= 1    // skip zero chunks
+    // Skip zero chunks. The first isn't one, as |x| isn't.
+    for _ in 0..2 {
+        if tx[idx(nx - 1)] != 0.0 {
+            break
+        }
+        nx -= 1
     }
     return kernel_rem_pio2(tx, e0, nx)
 }
@@ -1158,7 +1162,8 @@ fn kernel_rem_pio2(x: [f64; 3], e0: i32, nx: i32) -> (i32, f64, f64) {
     var z = 0.0
     var n = 0
     var ih = 0
-    loop {
+    // Each turn that isn't the last adds at least one term, and there's room for 20.
+    for _ in jk..20 {
         // Distill q[] into iq[], reversed.
         z = q[idx(jz)]
         for i in 0..jz {
@@ -1223,7 +1228,10 @@ fn kernel_rem_pio2(x: [f64; 3], e0: i32, nx: i32) -> (i32, f64, f64) {
             break
         }
         var k = 1    // the number of terms needed
-        while iq[idx(jk - k)] == 0 {
+        for _ in 0..jk {
+            if iq[idx(jk - k)] != 0 {
+                break
+            }
             k += 1
         }
         for i in jz + 1..=jz + k {
@@ -1241,7 +1249,10 @@ fn kernel_rem_pio2(x: [f64; 3], e0: i32, nx: i32) -> (i32, f64, f64) {
     if z == 0.0 {
         jz -= 1
         q0 -= 24
-        while iq[idx(jz)] == 0 {
+        for _ in 0..jz {
+            if iq[idx(jz)] != 0 {
+                break
+            }
             jz -= 1
             q0 -= 24
         }
@@ -1269,10 +1280,8 @@ fn kernel_rem_pio2(x: [f64; 3], e0: i32, nx: i32) -> (i32, f64, f64) {
     for d in 0..=jz {
         let i = jz - d
         var fw = 0.0
-        var k = 0
-        while k <= jk and k <= jz - i {
+        for k in 0..=jk.min(d) {
             fw += PIO2[idx(k)] * q[idx(i + k)]
-            k += 1
         }
         fq[idx(jz - i)] = fw
     }

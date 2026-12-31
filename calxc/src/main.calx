@@ -43,7 +43,7 @@ extern "C" {
     fn cx_fs_stat_size() -> i64
     fn cx_fs_stat_modified() -> i64
     fn cx_fs_list(path: *const u8, len: usize) -> i32
-    fn cx_fs_rename(from: *const u8, from_len: usize, to: *const u8, to_len: usize, sync: u32) -> i32
+    fn cx_fs_rename(from: *const u8, from_len: usize, to: *const u8, to_len: usize, how: u32) -> i32
     fn cx_fs_result_len() -> usize
     fn cx_fs_result_copy(to: *u8)
     fn cx_proc_spawn(spec: *const u8, spec_n: usize, input: *const u8, input_n: usize, group: i64) -> i64

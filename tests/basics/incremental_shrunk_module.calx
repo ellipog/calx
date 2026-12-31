@@ -1,0 +1,88 @@
+// A module over 64 KB is made again in parts, and one under it whole, so an edit that takes it under
+// makes all of it again, and what the build remembers of its functions goes. Each build after an edit
+// gives what a clean one does.
+// mode: once
+import std.env.{variable}
+import std.fs.{make_dir_all, remove_dir_all, separator, set_modified, temp_dir, write_text}
+import std.process.{Command}
+import std.time.{Timestamp}
+
+const MAIN: str = #"
+    import large.{all, room_0, room_1, room_2, room_3}
+    import std.probe
+
+    fn main() {
+        let text = all()
+        let before = unsafe { probe.Counts.now() }
+        let most = room_0().max(room_1()).max(room_2()).max(room_3())
+        let d = unsafe { probe.Counts.now() }.since(before)
+        println("{text} {most} {d.allocations}")
+    }
+"#
+
+fn write(path: String, text: String, minutes: i64) {
+    write_text(path, text)!
+    let now = unsafe { Timestamp.now() }
+    set_modified(path, Timestamp { unix_ms: now.unix_ms - minutes * 60000 })!
+}
+
+// Whether the build was incremental, and what the program printed.
+fn run(src: String, cache: String) -> (bool, String) {
+    let cmd = Command.new(variable("CALX") ?? String("calx")).args(["run", "main.calx", "--timings"]).dir(src.copy())
+    let o = cmd.env("CALX_CACHE", cache.copy()).env("CALX_TIMINGS_DETAIL", "1").output()!
+    if not o.status.success() {
+        eprintln(o.error_text())
+        return (false, String("failed"))
+    }
+    return (o.error_text().contains("[incr] plan:"), "{o.text().trim_end()}")
+}
+
+// The C of a module this size is in four files, and which one a function is in depends on its name.
+// So `ask` is in another than some of the loops that call it.
+fn large_module(padding: usize, asks: str, middle: str) -> String {
+    var out = "fn ask(xs: List<i32>) -> usize \{\n    // {"y".repeat(padding)}\n    return {asks}\n\}\n"
+    var calls = String()
+    for i in 0..60 {
+        let word = if i % 20 == 10 { middle } else { "same" }
+        out.push_str("\nfn text_{i}(a: i32, b: String) -> String \{\n    var s = String(\"{word}\")\n")
+        for k in 0..12 { out.push_str("    if a > {k} \{ s.push_str(\"{k} \{a\} \{b\} \{a + {k}\} \{b.len()\} \{a * 2\} \{b\}\") \}\n") }
+        out.push_str("    return s\n\}\n")
+        calls.push_str("    n += text_{i}(0, \"z\").len()\n")
+    }
+    out.push_str("\npub fn all() -> usize \{\n    var n: usize = 0\n{calls}    return n\n\}\n")
+    for i in 0..4 {
+        out.push_str("\npub fn room_{i}() -> usize \{\n    var most: usize = 0\n    for i in 0..3 \{\n        var xs = List<i32>()\n        most = most.max(ask(xs))\n        for k in 0..20 \{ xs.push(i * k) \}\n    \}\n    return most\n\}\n")
+    }
+    return out
+}
+
+fn main() {
+    let top = temp_dir()!
+    let s = separator()
+    // The caches aren't in the sources' folder, whose list of files would change with them.
+    let src = "{top}{s}src"
+    make_dir_all(src.copy())!
+    write("{src}{s}main.calx", MAIN, 90)
+    let base = large_module(0, "xs.len()", "same").len()
+    let large = 66000 - base
+    let small = 64500 - base
+    let edits: List<String> = [
+        large_module(large, "xs.len()", "same"),
+        large_module(small, "xs.len()", "same"),
+        large_module(large, "xs.len()", "same"),
+        large_module(small, "xs.len()", "edited"),
+        large_module(small, "xs.capacity()", "same"),
+    ]
+    for i in 0..edits.len() {
+        write("{src}{s}large.calx", edits[i].copy(), 80 - 10 * i64.wrap(i))
+        let (incremental, warm) = run(src.copy(), "{top}{s}cache")
+        let (_, clean) = run(src.copy(), "{top}{s}clean{i}")
+        println("{edits[i].len() > 65536} {incremental} {warm == clean} {warm}")
+        // out: true false true 240 0 48
+        // out: false true true 240 0 16
+        // out: true true true 240 0 48
+        // out: false true true 246 0 16
+        // out: false true true 240 0 48
+    }
+    remove_dir_all(top)!
+}

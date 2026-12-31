@@ -1,0 +1,363 @@
+// Nothing in a program is ever read before it has a value. Structs written at random, some of whose fields have
+// defaults, are built with some fields left out, by a literal, by `Name()`, as an enum's payload and as a
+// function's argument with a default; they go into lists that grow, optionals and maps, are taken out again,
+// and more are made where those were. Everything printed is what this program works out, in debug and release,
+// after memory of every size has been filled and freed and the stack written over. Where something without a
+// default is left out, or a variable has no value, the program is refused there.
+// CALX_TEST_INPUTS makes it more programs, and CALX_TEST_SEED others.
+// mode: once
+import std.check.{Source, check}
+import std.env.{variable}
+import std.fs.{remove_dir_all, temp_dir, write_text}
+import std.process.{Command}
+
+/// A value as it's written and as it's shown.
+struct Value {
+    text: String
+    shown: String
+}
+
+struct Field {
+    ty: String
+    kind: usize
+    default: Value?
+}
+
+struct Type {
+    fields: List<Field>
+}
+
+const KINDS: [str; 15] = [
+    "i64", "u8", "i16", "bool", "f64", "String", "String?", "i32?", "[u8; 3]", "(i16, bool)", "List<i32>", "Way", "char", "(String, i64)?",
+    "[i64; 20]",
+]
+
+struct Writer {
+    s: Source
+    types: List<Type>
+    wrong: bool
+    text: String
+    out: String
+}
+
+impl Writer {
+    /// A value of one of `KINDS`. As a default it's one a constant can be.
+    fn plain(mut self, kind: usize, default: bool) -> Value {
+        let n = self.s.pick(100)
+        let yes = self.s.pick(2) == 0
+        return match kind {
+            0 | 1 => Value { text: "{n}", shown: "{n}" },
+            2 => Value { text: "-{n + 1}", shown: "-{n + 1}" },
+            3 => Value { text: "{yes}", shown: "{yes}" },
+            4 => Value { text: "{n}.5", shown: "{n}.5" },
+            5 => Value { text: if default or yes { "\"text {n}\"" } else { "make({n})" }, shown: if default or yes { "text {n}" } else { "made {n}" } },
+            6 => if yes { Value { text: "none", shown: "none" } } else { Value { text: "some(\"text {n}\")", shown: "some(text {n})" } },
+            7 => if yes { Value { text: "none", shown: "none" } } else { Value { text: "some({n})", shown: "some({n})" } },
+            8 => if yes { Value { text: "[{n}; 3]", shown: "[{n}, {n}, {n}]" } } else { Value { text: "[1, {n}, 3]", shown: "[1, {n}, 3]" } },
+            9 => Value { text: "({n}, {yes})", shown: "({n}, {yes})" },
+            10 => if default or yes { Value { text: "[]", shown: "[]" } } else { Value { text: "[{n}, 2]", shown: "[{n}, 2]" } },
+            11 => if yes { Value { text: "Way.Left", shown: "Left" } } else { Value { text: "Way.Right", shown: "Right" } },
+            12 => Value { text: "'{["a", "b", "z"][n % 3]}'", shown: String(["a", "b", "z"][n % 3]) },
+            13 => if default or yes { Value { text: "none", shown: "none" } } else { Value { text: "some((make({n}), {n}))", shown: "some((made {n}, {n}))" } },
+            _ => Value { text: "[{n}; 20]", shown: "[{"{n}, ".repeat(19)}{n}]" },
+        }
+    }
+
+    fn whole_types(self) -> List<usize> {
+        var out: List<usize> = []
+        for i in 0..self.types.len() {
+            if not self.has_needed(i) {
+                out.push(i)
+            }
+        }
+        return out
+    }
+
+    /// Declares type `i`, whose fields can be of the types before it.
+    fn declare(mut self, i: usize) {
+        var fields: List<Field> = []
+        self.text.push_str("\npub struct S{i} \{\n")
+        let n = 1 + self.s.pick(7)
+        for k in 0..n {
+            let whole = self.whole_types()
+            let nested = not whole.is_empty() and self.s.pick(5) == 0
+            let kind = if nested { 100 + whole[self.s.pick(whole.len())] } else { self.s.pick(KINDS.len()) }
+            let ty = if nested { "S{kind - 100}" } else { String(KINDS[kind]) }
+            var default: Value? = none
+            if self.s.pick(3) != 0 {
+                default = if nested { some(Value { text: "{ty}()", shown: self.whole(kind - 100) }) } else { some(self.plain(kind, true)) }
+            }
+            let end = if let d = default { " = {d.text}" } else { "" }
+            self.text.push_str("    f{k}: {ty}{end}\n")
+            fields.push(Field { ty: ty, kind: kind, default: default })
+        }
+        self.text.push_str("\}\n")
+        self.types.push(Type { fields: fields })
+    }
+
+    /// Type `i` with every field at its default, as it's shown.
+    fn whole(self, i: usize) -> String {
+        var parts: List<String> = []
+        for (k, f) in self.types[i].fields.enumerate() {
+            parts.push("f{k}: {f.default!.shown}")
+        }
+        return "S{i} \{ {parts.join(", ")} \}"
+    }
+
+    /// A value of type `i`, which leaves out some of the fields that can be. With `short`, one that can't is
+    /// left out as well, if there is one.
+    fn made(mut self, i: usize, short: bool) -> Value {
+        let fields = self.types[i].fields.copy()
+        var needed: List<usize> = []
+        for (k, f) in fields.enumerate() {
+            if f.default == none {
+                needed.push(k)
+            }
+        }
+        if needed.is_empty() and self.s.pick(4) == 0 {
+            return Value { text: "S{i}()", shown: self.whole(i) }
+        }
+        let gone: usize? = if short and not needed.is_empty() { some(needed[self.s.pick(needed.len())]) } else { none }
+        if gone != none and self.s.pick(4) == 0 {
+            return Value { text: "S{i}()", shown: "`S{i}()` needs every field to have a default" }
+        }
+        var texts: List<String> = []
+        var parts: List<String> = []
+        for (k, f) in fields.enumerate() {
+            if gone == some(k) {
+                continue
+            }
+            if let d = f.default {
+                if self.s.pick(2) == 0 {
+                    parts.push("f{k}: {d.shown}")
+                    continue
+                }
+            }
+            let v = if f.kind >= 100 { self.made(f.kind - 100, false) } else { self.plain(f.kind, false) }
+            texts.insert(if self.s.pick(2) == 0 { 0 } else { texts.len() }, "f{k}: {v.text}")
+            parts.push("f{k}: {v.shown}")
+        }
+        if let k = gone {
+            return Value { text: "S{i} \{ {texts.join(", ")} \}", shown: "missing field `f{k}` in `S{i}`" }
+        }
+        return Value { text: if texts.is_empty() { "S{i} \{\}" } else { "S{i} \{ {texts.join(", ")} \}" }, shown: "S{i} \{ {parts.join(", ")} \}" }
+    }
+
+    /// Fills memory and frees it.
+    fn dirty(mut self) {
+        let n = 1 + self.s.pick(300)
+        self.line("dirty({n})", none)
+    }
+
+    fn line(mut self, text: String, why: String?) {
+        self.text.push_str("    {text}{if let w = why { "    // WRONG {w}" } else { "" }}\n")
+    }
+
+    /// Whether type `i` has a field that has to be given.
+    fn has_needed(self, i: usize) -> bool {
+        return self.types[i].fields.any(|f| f.default == none)
+    }
+
+    /// A function that makes values of type `t`, moves them about and shows them.
+    fn function(mut self, id: usize, t: usize) {
+        self.text.push_str("\nfn go{id}() \{\n")
+        self.dirty()
+        let ty = "S{t}"
+        let short = self.wrong and self.s.pick(2) == 0 and self.has_needed(t)
+        let a = self.made(t, short)
+        let how = self.s.pick(6)
+        if short {
+            let why = some(a.shown.copy())
+            if how == 0 {
+                self.line("println(\"\{E{t}.Both({a.text}, 1)\}\")", why)
+            } else if how == 1 {
+                self.line("var xs: List<{ty}> = [{a.text}]", why)
+                self.line("println(\"\{xs.pop()\}\")", none)
+            } else {
+                self.line("let a = {a.text}", why)
+                self.line("println(\"\{a\}\")", none)
+            }
+        } else if self.wrong and how < 3 {
+            if how == 0 {
+                self.line("let a = E{t}.Both({a.text})", some("`E{t}.Both` holds 2 values, but 1"))
+                self.line("println(\"\{a\}\")", none)
+            } else if how == 1 {
+                self.line("var a: {ty}", some(String("give `a` a value")))
+                self.line("a = {a.text}", none)
+                self.line("println(\"\{a\}\")", none)
+            } else {
+                self.line("println(\"\{shown{t}(also: 2)\}\")", some("missing argument `v` for `shown{t}`"))
+            }
+        } else if how == 0 {
+            // Each variant, and the smaller ones where the largest was.
+            let n = self.s.pick(100)
+            self.line("var es: List<E{t}> = [E{t}.Both({a.text}, 1), E{t}.Few({n}, make({n}), -1), E{t}.Neither]", none)
+            self.line("println(\"\{es\}\")", none)
+            self.dirty()
+            self.line("es[0] = E{t}.Few({n}, make(1), 5)", none)
+            self.line("println(\"\{es\} \{es[0] == E{t}.Few({n}, make(1), 5)\}\")", none)
+            let few = "Few({n}, made {n}, -1), Neither]"
+            self.out.push_str("[Both({a.shown}, 1), {few}\n[Few({n}, made 1, 5), {few} true\n")
+        } else if how == 1 {
+            self.line("println(\"\{shown{t}({a.text})\}\")", none)
+            self.out.push_str("{a.shown} 3\n")
+        } else if how == 2 {
+            // Out of an optional, which is empty then, and another in its place.
+            let b = self.made(t, false)
+            self.line("var o: {ty}? = some({a.text})", none)
+            self.line("let was = o.take()", none)
+            self.line("println(\"\{was\} \{o\}\")", none)
+            self.dirty()
+            self.line("o = some({b.text})", none)
+            self.line("println(\"\{o\} \{was\}\")", none)
+            self.out.push_str("some({a.shown}) none\nsome({b.shown}) some({a.shown})\n")
+        } else if how == 3 {
+            // Into a map and out of it.
+            let b = self.made(t, false)
+            self.line("var m = SortedMap<i32, {ty}>()", none)
+            self.line("m.insert(2, {a.text})", none)
+            self.line("println(\"\{m.remove(1)\} \{m.remove(2)\}\")", none)
+            self.line("m.insert(1, {b.text})", none)
+            self.line("println(\"\{m\}\")", none)
+            self.out.push_str("none some({a.shown})\n\{1: {b.shown}\}\n")
+        } else {
+            // A list that grows, and shrinks, and grows where it was.
+            var held: List<String> = []
+            self.line("var xs: List<{ty}> = []", none)
+            for _ in 0..1 + self.s.pick(12) {
+                match self.s.pick(6) {
+                    0 | 1 | 2 => {
+                        let v = self.made(t, false)
+                        self.line("xs.push({v.text})", none)
+                        held.push(v.shown)
+                    },
+                    3 => {
+                        self.line("println(\"\{xs.pop()\}\")", none)
+                        let gone = held.pop()
+                        self.out.push_str("{if let v = gone { "some({v})" } else { "none" }}\n")
+                    },
+                    4 => {
+                        let v = self.made(t, false)
+                        self.line("xs.insert(0, {v.text})", none)
+                        held.insert(0, v.shown)
+                    },
+                    _ => {
+                        let n = self.s.pick(40)
+                        self.line("xs.reserve({n})", none)
+                        self.dirty()
+                    },
+                }
+            }
+            self.line("println(\"\{xs\}\")", none)
+            self.out.push_str("[{held.join(", ")}]\n")
+        }
+        self.text.push_str("\}\n")
+    }
+}
+
+struct Program {
+    text: String
+    out: String
+}
+
+impl Display for Program {
+    fn show(self) {
+        println(self.text)
+    }
+}
+
+const HEAD: str = #"
+pub enum Way {
+    Left
+    Right
+}
+
+pub fn make(n: i32) -> String {
+    return "made {n}"
+}
+
+/// Fills memory of every size up to `n` numbers, and the stack below here, and frees it.
+pub fn dirty(n: usize) {
+    var all: List<List<u64>> = []
+    var size = 1usize
+    while size <= n {
+        var xs: List<u64> = []
+        for _ in 0..size {
+            xs.push(0xA5A5A5A5A5A5A5A5)
+        }
+        all.push(xs)
+        size += size / 2 + 1
+    }
+    let stack: [u64; 200] = [u64(all.len()); 200]
+    if stack[n % 200] == 0xA5 {
+        println("no")
+    }
+}
+"#
+
+fn program(s: mut Source, wrong: bool) -> Program {
+    var w = Writer { s: s.copy(), types: [], wrong: wrong, text: String(HEAD), out: String() }
+    let types = 1 + w.s.pick(5)
+    for i in 0..types {
+        w.declare(i)
+        w.text.push_str("\npub enum E{i} \{\n    Both(S{i}, i32)\n    Few(u8, String, i64)\n    Neither\n\}\n")
+        w.text.push_str("\npub fn shown{i}(v: S{i}, also: i32 = 3) -> String \{\n    return \"\{v\} \{also\}\"\n\}\n")
+    }
+    let fns = 1 + w.s.pick(25)
+    for i in 0..fns {
+        let t = w.s.pick(types)
+        w.function(i, t)
+    }
+    w.text.push_str("\nfn main() \{\n")
+    for i in 0..fns {
+        w.text.push_str("    go{i}()\n")
+    }
+    w.text.push_str("\}\n")
+    s = w.s
+    return Program { text: w.text, out: w.out }
+}
+
+fn right_one(s: mut Source) -> Program {
+    return program(mut s, false)
+}
+
+fn wrong_one(s: mut Source) -> Program {
+    return program(mut s, true)
+}
+
+/// What calx says of `text`, given `words`.
+fn said(text: String, words: List<String>) -> String {
+    let dir = temp_dir()!
+    write_text("{dir}/p.calx", text)!
+    let out = Command.new(variable("CALX") ?? String("calx")).args(words).arg("{dir}/p.calx").output()!
+    remove_dir_all(dir)!
+    return "{out.text()}{out.error_text()}{if out.status.success() { String() } else { "[{out.status}]\n" }}".replace("\r", "")
+}
+
+fn runs(p: Program) {
+    for mode in ["--debug", "--release"] {
+        let words: List<String> = if mode == "--debug" { ["run"] } else { ["run", String(mode)] }
+        let got = said(p.text, words)
+        assert(got == p.out, "{mode}: expected\n{p.out}and got\n{got}")
+    }
+}
+
+fn refused(p: Program) {
+    let got = said(p.text, ["check"])
+    for (i, line) in p.text.lines().enumerate() {
+        let here = got.lines().filter(|l| l.contains(".calx:{i + 1}:") and l.contains(" error: "))
+        let right = if let (_, why) = line.split_once("    // WRONG ") {
+            here.len() == 1 and here[0].contains(why)
+        } else {
+            here.is_empty()
+        }
+        assert(right, "line {i + 1}: {line.trim()}: {here}\n{got}")
+    }
+}
+
+fn main() {
+    check(right_one, runs, inputs: 6)
+    println("run")    // out: run
+    check(wrong_one, refused, inputs: 15)
+    println("refused")    // out: refused
+}

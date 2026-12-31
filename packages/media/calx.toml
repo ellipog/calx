@@ -1,0 +1,7 @@
+[package]
+name = "media"
+version = "0.1.0"
+description = "Times, packets, encoders, retention and control for programs that record"
+
+[dependencies]
+replay = { path = "../../examples/replay" }

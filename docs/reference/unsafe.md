@@ -195,7 +195,7 @@ Pointers come from the values they point into:
 | `xs.as_mut_ptr()` | A `*T` to a list's first element. Needs a variable declared with `var`, or a `mut` parameter |
 | `s.as_ptr()` | A `*const u8` to a `String`'s or `str`'s first byte |
 
-A list or string that owns no memory, such as an empty one, gives a null pointer. A pointer into a list is good until the list grows, shrinks or is freed; nothing checks that inside `unsafe`.
+A list or string that owns no memory, such as a new one, gives a null pointer. An empty one can still have memory, as after `clear`, and an empty part of a text can point into the text, so ask for the length to know whether there's anything to read. It's aligned for the type of the elements, and may not be for a larger one. Don't write through what `as_ptr` gives: the elements of a list literal that nothing changes can be in memory that's only for reading. A pointer into a list is good until the list grows, shrinks or is freed; nothing checks that inside `unsafe`.
 
 ```calx
 fn main() {
@@ -231,6 +231,7 @@ fn main() {
 - The place is a variable, `self`, or a field of one, a tuple's field, an element of a list, an array or a deque, or a box's or a `Shared`'s value, at any depth. Anything else is a value of its own, which has no place to point at until it's in a variable.
 - The address is good only while the place isn't moved or dropped: until its variable ends, gets another value or is moved away, or until the list, deque or box holding it grows, shrinks or is freed. Nothing checks that inside `unsafe`.
 - The compiler takes a `mut` view to be the only way to its value while the function holding it runs (D48), and tells C so. A pointer taken through that view, in that function or one it passed the view to, is a way through it. One taken anywhere else, such as one kept in a struct's field from before, isn't: while a function holding a view of the place, or of what holds it, is still running, don't read or change the place through it. A pointer kept for later should point into a box's value or a list's elements, which a view of what holds the box or the list doesn't cover, though a view of that value or element does.
+- A function that only looks at a list or text, as `f` does in `f(xs)`, `f(xs[a..b])` and `f(s.to_bytes())`, may be given the elements where they are. While it runs, don't change them through a pointer. The part in `f(xs[a..b])` is a copy when the function with that call makes a pointer with `as_mut_ptr`, `addr_of(mut ...)` or `to_ptr`, but the compiler doesn't see one made elsewhere.
 - `addr_of` isn't reserved: a function of the program's own named `addr_of` comes first.
 
 ```calx
@@ -336,6 +337,7 @@ fn main() {
 - Its parameters are plain values, so they can't be `mut` or `own`. Pass a pointer instead.
 - Calling it needs `unsafe`.
 - Like any function, it's private to its module unless `pub`, and one that's never used is an error.
+- [`@assume`](contracts.md#c-functions) says what it does, such as that it never allocates, for a function held to a [contract](contracts.md) that calls it. Nothing checks that.
 - A C function has one signature. Two modules can both declare it, but the same way, or it's an error, unless one is marked [`@link_name`](#another-name-or-other-types).
 
 The only foreign ABI is `"C"`.

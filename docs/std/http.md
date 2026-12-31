@@ -413,7 +413,7 @@ let containers = get("local://%2Fvar%2Frun%2Fdocker.sock/v1.43/containers/json",
 - The name may be percent-encoded, and the request's `Host` is `localhost`. A Unix socket's path, as `std.net` [takes it](net.md#local-sockets), is percent-encoded, as [`std.url`](url.md)'s `encode(path, "")` does, on Windows too (CLX-382).
 - It's HTTP/1.1 on a connection of its own, which isn't kept; `Http2Only` gives `Unavailable`, as does iOS.
 - A redirect isn't followed, whatever `redirects` says: it's the response, as with `redirects: 0`.
-- `Connect` means nothing listens on the name, or this program isn't let in.
+- `Connect` means nothing listens on the name, or this program isn't let in. It's also what a name gives on Linux and macOS when the folder that this user's sockets are in is another user's or open to others.
 - `timings` has `connect_ns`, `first_byte_ns` and `total_ns`, and `reused` is false.
 
 ## Timings

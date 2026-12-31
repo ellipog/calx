@@ -1,0 +1,118 @@
+// A build that takes most of a program from the last one refuses what a clean build refuses: when a
+// module or a package starts to allocate, when a contract is put on a function in a changed module, and
+// when what's assumed of a C function is taken back. Each case is built both ways, and says the same.
+// mode: once
+import std.env.{variable}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write_text}
+import std.process.{Command}
+
+// The first error, or how the build ended without one, with whether it went over the whole program.
+fn build(dir: String, args: List<String>, clean: bool) -> String {
+    let exe = variable("CALX") ?? String("calx")
+    var cmd = Command.new(exe).args(args).dir("{dir}/app").env("CALX_CACHE", "{dir}/cache")
+    if clean {
+        cmd = cmd.env("CALX_NO_INCR", "1").env("CALX_CACHE", "{dir}/clean")
+    }
+    let out = cmd.output()!
+    for line in out.error_text().lines() {
+        if line.contains("error:") {
+            let said = line.replace("\\", "/")
+            return said[said.find("mixer/") ?? 0..]
+        }
+    }
+    return if out.status.success() { "fine" } else { "failed" }
+}
+
+fn both(dir: String, args: List<String>) {
+    let quick = build(dir.copy(), args.copy(), false)
+    let clean = build(dir.copy(), args, true)
+    println(quick)
+    if quick != clean {
+        println("but a clean build: {clean}")
+    }
+}
+
+fn main() {
+    let tmp = temp_dir()!
+    make_dir_all("{tmp}/app")!
+    make_dir_all("{tmp}/mixer")!
+    write_text("{tmp}/mixer/calx.toml", "[package]\nname = \"mixer\"\nversion = \"0.1.0\"\n")!
+    write_text("{tmp}/app/calx.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\nmixer = \{ path = \"../mixer\" \}\n")!
+
+    let gain = "pub fn gain(xs: mut List<i32>, by: i32) \{\n    for x in mut xs \{\n        x *= by\n    \}\n\}\n"
+    let grows = "pub fn gain(xs: mut List<i32>, by: i32) \{\n    xs.push(by)\n\}\n"
+    let level = "extern \"C\" \{\n    @assume(no_alloc, reason: \"C11 7.22.6\")\n    fn abs(x: i32) -> i32\n\}\n\npub fn level(x: i32) -> i32 \{\n    return unsafe \{ abs(x) \}\n\}\n"
+    let program = "import level.\{level\}\nimport mixer.\{gain\}\n\nATTR\nfn turn(xs: mut List<i32>) \{\n    gain(mut xs, 2)\n    xs[0] = level(xs[0])\n\}\n\nfn main() \{\n    var xs = [1, 2].to_list()\n    turn(mut xs)\n    println(\"\{xs\}\")\n\}\n"
+    let checked = program.replace("ATTR\n", "@no_alloc\n")
+    write_text("{tmp}/mixer/mixer.calx", gain)!
+    write_text("{tmp}/app/level.calx", level)!
+    write_text("{tmp}/app/main.calx", checked.copy())!
+
+    let ways: List<List<String>> = [["check", "main.calx"], ["build", "main.calx", "-o", "app.exe"]]
+    for args in ways {
+        println(args[0])
+        both(tmp.copy(), args.copy())
+        // The package allocates, and then doesn't again.
+        write_text("{tmp}/mixer/mixer.calx", grows)!
+        both(tmp.copy(), args.copy())
+        both(tmp.copy(), args.copy())
+        write_text("{tmp}/mixer/mixer.calx", gain)!
+        both(tmp.copy(), args.copy())
+        // Nothing is said of the C function any more, and then it is again.
+        write_text("{tmp}/app/level.calx", level.replace("    @assume(no_alloc, reason: \"C11 7.22.6\")\n", ""))!
+        both(tmp.copy(), args.copy())
+        write_text("{tmp}/app/level.calx", level)!
+        both(tmp.copy(), args.copy())
+    }
+    // out: check
+    // out: fine
+    // out: mixer/mixer.calx:2:5: error: this can allocate memory, and `turn` is `@no_alloc`
+    // out: mixer/mixer.calx:2:5: error: this can allocate memory, and `turn` is `@no_alloc`
+    // out: fine
+    // out: level.calx:6:21: error: nothing says that the C function `abs` is `no_alloc`, and `turn` is `@no_alloc`
+    // out: fine
+    // out: build
+    // out: fine
+    // out: mixer/mixer.calx:2:5: error: this can allocate memory, and `turn` is `@no_alloc`
+    // out: mixer/mixer.calx:2:5: error: this can allocate memory, and `turn` is `@no_alloc`
+    // out: fine
+    // out: level.calx:6:21: error: nothing says that the C function `abs` is `no_alloc`, and `turn` is `@no_alloc`
+    // out: fine
+
+    // A program with no contract, built, and then one is put on a function that breaks it already.
+    write_text("{tmp}/mixer/mixer.calx", grows)!
+    for contract in ["@no_alloc\n", "@realtime\n"] {
+        write_text("{tmp}/app/main.calx", program.replace("ATTR\n", ""))!
+        both(tmp.copy(), ["check", "main.calx"])
+        write_text("{tmp}/app/main.calx", program.replace("ATTR\n", contract).replace("gain(mut xs, 2)", "gain(mut xs, 2)\n    println(\"turn\")"))!
+        both(tmp.copy(), ["check", "main.calx"])
+    }
+    // out: fine
+    // out: main.calx:7:5: error: this can allocate memory, and `turn` is `@no_alloc`
+    // out: fine
+    // out: main.calx:7:5: error: this can use the terminal, and `turn` is `@realtime`
+
+    // The same for the other attributes that only a look at the whole program can check.
+    write_text("{tmp}/app/main.calx", program.replace("ATTR\n", ""))!
+    both(tmp.copy(), ["check", "main.calx"])    // out: fine
+    write_text("{tmp}/app/main.calx", program.replace("ATTR\n", "@deterministic\n"))!
+    let last = build(tmp.copy(), ["check", "main.calx"], false)
+    println("{last.contains("`turn` is `@deterministic`")}")    // out: true
+
+    // A type that another module declares: it grows past what may be copied unseen, and it starts to own
+    // memory, which the function that ends it gives back.
+    let small = "pub struct Sample \{\n    pub at: [f32; 4]\n\}\n\npub fn sample() -> Sample \{\n    return Sample \{ at: [1.0; 4] \}\n\}\n"
+    let uses = "import level.\{Sample, sample\}\n\nATTR\nfn first(s: own Sample) -> f32 \{\nBODY\}\n\nfn main() \{\n    println(\"\{first(sample())\}\")\n\}\n"
+    write_text("{tmp}/app/level.calx", small)!
+    write_text("{tmp}/app/main.calx", uses.replace("ATTR", "@no_hidden_copies").replace("BODY", "    let kept = [s, s]\n    return kept[1].at[0]\n"))!
+    both(tmp.copy(), ["check", "main.calx"])    // out: fine
+    write_text("{tmp}/app/level.calx", small.replace("; 4]", "; 40]"))!
+    both(tmp.copy(), ["check", "main.calx"])    // out: main.calx:5:17: error: this copies all of a `Sample`, and `first` is `@no_hidden_copies`
+
+    write_text("{tmp}/app/level.calx", small)!
+    write_text("{tmp}/app/main.calx", uses.replace("ATTR", "@realtime").replace("BODY", "    return s.at[0]\n"))!
+    both(tmp.copy(), ["check", "main.calx"])    // out: fine
+    write_text("{tmp}/app/level.calx", small.replace("at: [f32; 4]\n", "at: [f32; 4]\n    pub name: String\n").replace("[1.0; 4] ", "[1.0; 4], name: String(\"a\") "))!
+    both(tmp.copy(), ["check", "main.calx"])    // out: main.calx:4:10: error: dropping `s`, a `Sample`, can give memory back, and `first` is `@realtime`
+    remove_dir_all(tmp)!
+}

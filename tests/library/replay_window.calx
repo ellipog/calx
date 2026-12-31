@@ -1,0 +1,222 @@
+// The replay window of examples/replay, a plain version and the one that's meant to be used. Both
+// answer made-up traces alike, and what a save gives can be played. Then the second is built as a
+// shared library, and a C host does the same traces through nothing but the generated header, with a
+// call for each packet and with one for many. A library whose config has a field more is told the same.
+// mode: once
+// file: main.calx
+import std.env.{os, script, variable}
+import std.fs.{make_dir, read_text, write_text}
+import std.path.{join, parent_dir}
+import std.process.{Command}
+
+fn run(exe: String, args: List<String>) -> String {
+    match Command.new(exe).args(args).output() {
+        ok(o) => {
+            let text = "{o.text()}{o.error_text()}".trim_end()
+            return if o.status.success() { text } else { "{text} [{o.status}]" }
+        },
+        err(e) => return "can't run {exe}: {e}",
+    }
+}
+
+// What building something said, if anything.
+fn built(exe: String, args: List<String>) -> String {
+    let said = run(exe, args)
+    return if said.is_empty() { String("built") } else { said }
+}
+
+fn compare(words: List<String>) -> String {
+    var all: List<String> = ["run", "examples/replay/compare.calx", "--"]
+    all.extend(words)
+    return run(variable("CALX") ?? String("calx"), all)
+}
+
+// Compiles hosts/host.c to `exe` with the header in `header`, for the library in `library`. It uses the
+// library that's beside `exe` when it runs.
+fn compile(options: str, header: own String, library: own String, exe: own String) -> String {
+    var words: List<String> = [String(options), "-Wall", "-Wextra", "-Werror", "-I", header, "examples/replay/hosts/host.c"]
+    if options == "-xc++" {
+        words.push("-std=c++17")
+    }
+    if os() == "windows" {
+        words.extend(["-xnone", join(library, "replay.lib")])
+    } else {
+        words.extend(["-L", library, "-lreplay"])
+        words.push(if os() == "macos" { "-Wl,-rpath,@loader_path" } else { "-Wl,-rpath,$ORIGIN" })
+    }
+    words.extend(["-o", exe])
+    return built(variable("CALX_CC") ?? String("clang"), words)
+}
+
+// Whether a host says what's in the file of a trace's answers.
+fn is_right(exe: String, trace: String, more: List<String>) -> bool {
+    var words: List<String> = ["examples/replay/traces/{trace}.trace"]
+    words.extend(more)
+    return run(exe, words).lines() == (read_text("examples/replay/traces/{trace}.answers")! ?? String()).lines()
+}
+
+fn main() {
+    let traces = "examples/replay/traces"
+    let made = compare(["1", "120", "200"])
+    println(made.lines()[0])    // out: 120 traces, 43099 things done, no difference
+    // What they reach, of all that can come back.
+    var answers = List<String>()
+    for line in made.lines() {
+        if let (name, _) = line.split_once(":") {
+            answers.push(name.trim())
+        }
+    }
+    println(answers.join(", "))
+    // out: close 0, close 1, close 2, open 0, open 3, open 7, open 8, open 9, push 0, push 4, push 5, push 6, read 0, read 1, read 2, read 7
+
+    // Once it's made, the bounded one asks for no memory, whatever is done to it.
+    println(compare(["memory", "1", "120", "200"]))    // out: 43099 calls asked for memory 0 times
+
+    // The first three are what's left of a trace that one of the versions, or both, once got wrong. In the
+    // last, what comes after a frame that was refused can't be decoded.
+    for name in ["early_keyframe", "longer_than_kept", "longer_and_there", "refused_frame"] {
+        println("{name}: {compare(["check", "{traces}/{name}.trace"])}")
+    }
+    // out: early_keyframe: 18 things done, no difference
+    // out: longer_than_kept: 6 things done, no difference
+    // out: longer_and_there: 3 things done, no difference
+    // out: refused_frame: 25 things done, no difference
+
+    let dir = parent_dir(script()!)!
+    let ending = if os() == "windows" { ".exe" } else { "" }
+    let file = match os() {
+        "windows" => "replay.dll",
+        "macos" => "libreplay.dylib",
+        _ => "libreplay.so",
+    }
+    let lib = join(dir.copy(), file)
+    let calx = variable("CALX") ?? String("calx")
+    println("library: {built(calx, ["build", "--cdylib", "examples/replay/exports.calx", "-o", lib])}")    // out: library: built
+
+    var hosts = List<String>()
+    for (name, options) in [("c99", "-std=c99"), ("c11", "-std=c11"), ("cxx", "-xc++")] {
+        let exe = join(dir.copy(), "{name}{ending}")
+        println("{name}: {compile(options, dir.copy(), dir.copy(), exe.copy())}")
+        hosts.push(exe)
+    }
+    // out: c99: built
+    // out: c11: built
+    // out: cxx: built
+
+    // What no program should do, which every host is told the same about.
+    let said = run(hosts[1].copy(), [])
+    println("{run(hosts[0].copy(), []) == said} {run(hosts[2].copy(), []) == said}")    // out: true true
+    println(said)
+    // out: not started: 9
+    // out: another version: 10
+    // out: start: 0
+    // out: start again: 0
+    // out: no config: 3
+    // out: no place for the number: 3
+    // out: struct too small: 10
+    // out: struct without its last field: 10
+    // out: no packets: 3
+    // out: too many packets: 3
+    // out: newer struct: 0
+    // out: free: 0
+    // out: free again: 2
+    // out: free what never was: 1
+    // out: something else after the struct: 0
+    // out: nothing after the struct: 0
+    // out: new: 0
+    // out: has the old number: 0
+    // out: open while empty: 7
+    // out: push nothing: 3
+    // out: push without bytes: 3
+    // out: push 3 of its 8 bytes: 4
+    // out: push 9 of its 8 bytes: 4
+    // out: push: 0
+    // out: open without a number: 3
+    // out: open without a selection: 3
+    // out: open: 0
+    // out: open another: 8
+    // out: read into 7 bytes: 11
+    // out: bytes it needs: 8
+    // out: bytes it wrote: 0
+    // out: read into 8: 0
+    // out: wrote past them: 0
+    // out: read after the last: 7
+    // out: close: 0
+    // out: close again: 2
+    // out: close what never was: 1
+    // out: counts to nowhere: 3
+    // out: counts: 0
+    // out: push a frame without bytes: 3
+    // out: push the next one: 6
+    // out: push a keyframe: 0
+    // out: a window for batches: 0
+    // out: two of eight are wrong: 4, each 0 0 4 0 4 6 0 0
+    // out: counts: 0
+    // out: kept 5, refused 2, undecodable 1
+    // out: no bytes, then right: 3, each 3 0
+    // out: one that's right: 0, each 0
+    // out: no packets: 3, each 3 3
+    // out: no place for the statuses: 3
+    // out: none at all: 0
+    // out: free it: 0
+    // out: to one that was freed: 2, each 2 2
+    // out: more windows: 15
+    // out: one too many: 8
+    // out: end: 0
+    // out: push after the end: 2
+
+    // The answers to these were worked out by hand. They're the same whether packets have a call each or
+    // go in several to a call.
+    for name in ["story", "refused_frame"] {
+        let judged = compare(["judge", "{traces}/{name}.trace", "{traces}/{name}.answers"])
+        assert(judged.ends_with("no difference"), judged)
+        println("{name}: {is_right(hosts[1].copy(), name, [])} {is_right(hosts[1].copy(), name, ["2"])} {is_right(hosts[1].copy(), name, ["256"])}")
+    }
+    // out: story: true true true
+    // out: refused_frame: true true true
+
+    // The same library with one more field at the end of its config, which may be 100 at most. A program
+    // built before that says the same as with the library it was built for, and so does one built after it
+    // with the library from before.
+    let grown = join(dir.copy(), "grown")
+    make_dir(grown.copy())!
+    for name in ["packet.calx", "window.calx", "exports.calx"] {
+        var text = (read_text("examples/replay/{name}")! ?? String()).replace("\r\n", "\n")
+        if name == "exports.calx" {
+            for (from, to) in [
+                ("    reserved: u32\n\}", "    reserved: u32\n    largest: u64\n\}"),
+                ("reserved: 0 \}", "reserved: 0, largest: 0 \}"),
+                ("h.reserved != 0", "h.reserved != 0 or h.largest > 100"),
+            ] {
+                assert(text.split(from).len() == 2, "exports.calx doesn't have `{from}` once")
+                text = text.replace(from, to)
+            }
+        }
+        write_text(join(grown.copy(), name), text)!
+    }
+    println("grown: {built(calx, ["build", "--cdylib", join(grown.copy(), "exports.calx"), "-o", join(grown.copy(), file)])}")    // out: grown: built
+    let before = join(grown.copy(), "before{ending}")
+    let after = join(dir.copy(), "after{ending}")
+    println("built before: {compile("-std=c11", dir.copy(), dir.copy(), before.copy())}")    // out: built before: built
+    println("built after: {compile("-std=c11", grown.copy(), grown.copy(), after.copy())}")    // out: built after: built
+    println("{run(before.copy(), []) == said} {is_right(before, "story", [])}")    // out: true true
+    println("{run(after.copy(), []) == said} {is_right(after, "story", [])}")    // out: true true
+
+    // And made-up ones, as Calx answers them.
+    for seed in 1000..1012 {
+        let trace = join(dir.copy(), "{seed}.trace")
+        let found = join(dir.copy(), "{seed}.answers")
+        print(compare(["write", "{seed}", "300", trace.copy()]))
+        let one_each = run(hosts[1].copy(), [trace.copy()])
+        for most in ["2", "7", "256"] {
+            if run(hosts[1].copy(), [trace.copy(), String(most)]) != one_each {
+                println("{seed}: other answers with up to {most} to a call")
+            }
+        }
+        write_text(found.copy(), one_each)!
+        let held = compare(["judge", trace, found])
+        if not held.ends_with("no difference") {
+            println("{seed}: {held}")
+        }
+    }
+}

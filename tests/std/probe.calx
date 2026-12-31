@@ -87,8 +87,17 @@ fn main() {
     did = unsafe { Counts.now() }.since(before)
     println("{got} {did.locks >= 2} {did.waits}")    // out: some(3) true 0
     before = unsafe { Counts.now() }
+    unsafe { sleep(0) }
+    did = unsafe { Counts.now() }.since(before)
+    if os() == "windows" {
+        assert(did.waits == 0 and did.system == 0)
+    }
+    before = unsafe { Counts.now() }
     unsafe { sleep(1) }
-    println("{unsafe { Counts.now() }.since(before).waits >= 1}")    // out: true
+    did = unsafe { Counts.now() }.since(before)
+    // One attempt if unavailable. Otherwise at least create, set and close.
+    assert(os() != "windows" or did.system == 1 or did.system >= 3)
+    println("{did.waits >= 1}")    // out: true
 
     // A queue's wait whose time runs out.
     var never = Receiver<i32>()

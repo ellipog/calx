@@ -1,0 +1,134 @@
+// `f(xs[a..b])` where `f` only looks at the list: it reads the elements where they are, with no copy
+// made, unless something in the call could change the list or take it. `at` tells which: the address
+// of what a function was given.
+
+const steps: [i32; 6] = [10, 20, 30, 40, 50, 60]
+
+fn at(xs: List<i32>) -> usize {
+    return unsafe { xs.as_ptr().addr() }
+}
+
+fn total(xs: List<i32>) -> i32 {
+    var n = 0
+    for x in xs {
+        n += x
+    }
+    return n
+}
+
+// How many elements into `xs` a view of it starts, or -1 for a copy.
+fn into(xs: List<i32>, part: usize) -> i64 {
+    let start = at(xs)
+    if part < start or part > start + xs.len() * 4 {
+        return -1
+    }
+    return i64.wrap((part - start) / 4)
+}
+
+struct Mixer {
+    buf: List<i32>
+    rows: List<List<i32>>
+    fixed: [i32; 4]
+    used: usize
+}
+
+impl Mixer {
+    fn part(self, from: usize) -> i64 {
+        return into(self.buf, at(self.buf[from..self.used]))
+    }
+
+    fn row(self, i: usize) -> i64 {
+        return into(self.rows[i], at(self.rows[i][1..]))
+    }
+}
+
+fn both(a: List<i32>, b: List<i32>) -> usize {
+    return at(b) - at(a)
+}
+
+fn scaled(xs: List<i32>, by: i32, out: mut List<i32>) -> usize {
+    for x in xs {
+        out.push(x * by)
+    }
+    return at(xs)
+}
+
+fn take(xs: List<i32>, all: own List<i32>) -> i32 {
+    var mine = all
+    mine.clear()
+    for i in 0..100 {
+        mine.push(i)
+    }
+    return total(xs)
+}
+
+fn after(xs: List<i32>, n: usize) -> i32 {
+    return total(xs) + i32.wrap(n)
+}
+
+fn fill(xs: mut List<i32>) -> usize {
+    for i in 0..100 {
+        xs[0] = 1000
+        xs.push(i)
+    }
+    return xs.len()
+}
+
+fn keep(xs: own List<i32>) -> List<i32> {
+    return xs
+}
+
+fn first<T: Copy>(xs: List<T>) -> T {
+    return xs[0]
+}
+
+fn names(xs: List<String>) -> usize {
+    return unsafe { xs.as_ptr().addr() }
+}
+
+fn main() {
+    var xs: List<i32> = [1, 2, 3, 4, 5, 6]
+    println("{into(xs, at(xs[2..5]))} {into(xs, at(xs[1..=3]))} {into(xs, at(xs[3..]))} {into(xs, at(xs[..]))}")
+    // out: 2 1 3 0
+    println("{total(xs[2..5])} {total(xs[1..=3])} {total(xs[3..])} {total(xs[..2])} {total(xs[4..4])}")
+    // out: 12 9 15 3 0
+    println("{first(xs[4..])} {xs[1..4].len()} {xs[1..4]}")
+    // out: 5 3 [2, 3, 4]
+
+    // Of an array, a constant one too, and in a field or an element.
+    println("{total(steps[1..3])} {both(steps[1..], steps[4..]) / 4}")
+    // out: 50 3
+    let m = Mixer { buf: [1, 2, 3, 4], rows: [[1], [2, 3, 4]], fixed: [5, 6, 7, 8], used: 3 }
+    println("{m.part(1)} {m.row(1)} {both(m.fixed[..], m.fixed[2..]) / 4}")
+    // out: 1 1 2
+
+    // Two parts of one list, an index and a list that isn't the same one change nothing here.
+    println("{both(xs[1..], xs[3..]) / 4}")
+    // out: 2
+    var out = List<i32>()
+    println("{into(xs, scaled(xs[1..3], xs[2], mut out))} {out}")
+    // out: 1 [6, 9]
+
+    // These are copies: the call takes the list, or changes it before the part is read.
+    println("{take(xs[..3], xs)}")
+    // out: 6
+    xs = [1, 2, 3, 4, 5, 6]
+    println("{after(xs[..3], fill(mut xs))} {xs[0]}")
+    // out: 112 1000
+    xs = [1, 2, 3, 4]
+
+    // One that's kept is its own.
+    var kept = keep(xs[..2])
+    kept.push(9)
+    println("{kept} {xs}")
+    // out: [1, 2, 9] [1, 2, 3, 4]
+    var part = xs[..2]
+    part[0] = 7
+    println("{part} {xs}")
+    // out: [7, 2] [1, 2, 3, 4]
+
+    // Elements that own memory are copied, as they were.
+    let texts: List<String> = ["a", "b", "c"]
+    println("{names(texts[1..]) == names(texts)}")
+    // out: false
+}

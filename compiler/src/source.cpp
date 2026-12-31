@@ -262,9 +262,17 @@ std::size_t utf8_error(std::string_view s) {
     return std::string_view::npos;
 }
 
-static std::string json_string(std::string_view s) {
+std::string json_string(std::string_view s) {
     std::string out = "\"";
-    for (unsigned char c : s) {
+    std::size_t bad = utf8_error(s);
+    for (std::size_t i = 0; i < s.size(); i++) {
+        auto c = static_cast<unsigned char>(s[i]);
+        if (i == bad) {
+            out += "\xEF\xBF\xBD";
+            bad = utf8_error(s.substr(i + 1));
+            if (bad != std::string_view::npos) bad += i + 1;
+            continue;
+        }
         if (c == '"' || c == '\\') {
             out += '\\';
             out += static_cast<char>(c);

@@ -1,0 +1,89 @@
+/// Counts what moves between a computer's own memory and a graphics device's, so that a program can
+/// say what its frames went through and doesn't claim more.
+///
+/// Whoever asks for a copy counts it: a capture that frees its surface, a converter, an encoder. What
+/// a driver copies inside is known only if somebody measured it, and is unknown until then.
+
+/// How often something was copied, and how much.
+pub struct Moved {
+    pub times: u64 = 0
+    pub bytes: u64 = 0
+}
+
+impl Moved {
+    pub fn add(mut self, bytes: u64) {
+        self.times += 1
+        self.bytes += bytes
+    }
+
+    fn join(mut self, other: Moved) {
+        self.times += other.times
+        self.bytes += other.bytes
+    }
+}
+
+/// Copies by where they went from and to.
+pub struct Copies {
+    pub cpu_to_gpu: Moved = Moved {}
+    pub gpu_to_cpu: Moved = Moved {}
+    /// From one place of a device to another, such as the copy that gives a captured surface back
+    /// before an encoder is done with it.
+    pub gpu_to_gpu: Moved = Moved {}
+    /// What the driver copied inside, `none` while nobody has measured it.
+    pub inside_driver: Moved? = none
+}
+
+/// What's known about something that may not be.
+pub enum Known {
+    Yes
+    No
+    Unknown
+}
+
+impl Copies {
+    /// No frame came back to the computer's own memory.
+    pub fn avoided_readback(self) -> bool {
+        return self.gpu_to_cpu.times == 0
+    }
+
+    /// Nothing was copied anywhere, the driver included. One copy anywhere makes it `No`, and
+    /// without one it's `Unknown` until the driver's own have been measured.
+    pub fn zero_copy(self) -> Known {
+        if self.cpu_to_gpu.times + self.gpu_to_cpu.times + self.gpu_to_gpu.times > 0 {
+            return Known.No
+        }
+        return match self.inside_driver {
+            some(m) => if m.times == 0 { Known.Yes } else { Known.No },
+            none => Known.Unknown,
+        }
+    }
+
+    /// Adds another part's copies to these. The driver's are known only if both parts know theirs.
+    pub fn join(mut self, other: Copies) {
+        self.cpu_to_gpu.join(other.cpu_to_gpu)
+        self.gpu_to_cpu.join(other.gpu_to_cpu)
+        self.gpu_to_gpu.join(other.gpu_to_gpu)
+        self.inside_driver = match (self.inside_driver, other.inside_driver) {
+            (some(a), some(b)) => some(Moved { times: a.times + b.times, bytes: a.bytes + b.bytes }),
+            _ => none,
+        }
+    }
+
+    /// Says it in words that claim no more than was counted.
+    pub fn text(self) -> String {
+        let driver = match self.inside_driver {
+            some(m) => "{m.times} of {m.bytes} bytes",
+            none => "unknown",
+        }
+        let readback = if self.avoided_readback() { "no readback to the CPU" } else { "read back to the CPU" }
+        let zero = match self.zero_copy() {
+            Yes => "zero copy",
+            No => "not zero copy",
+            Unknown => "whether it's zero copy is unknown",
+        }
+        let (up, down, across) = (self.cpu_to_gpu, self.gpu_to_cpu, self.gpu_to_gpu)
+        var out = "CPU to GPU {up.times} of {up.bytes} bytes, GPU to CPU {down.times} of {down.bytes} bytes, "
+        out.push_str("GPU to GPU {across.times} of {across.bytes} bytes, inside the driver {driver}: {readback}, {zero}")
+        return out
+    }
+}

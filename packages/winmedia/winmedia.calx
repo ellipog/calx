@@ -1,0 +1,603 @@
+/// What the Windows media modules stand on: handles that close once, COM apartments and counted
+/// references, events, the performance counter, and an HRESULT as an error with its name.
+///
+/// On other systems every call that reaches Windows fails with `NOT_IMPLEMENTED`, and what's only
+/// arithmetic works.
+module winmedia
+
+extern "C" {
+    fn wm_counted(kind: i32) -> i64
+    fn wm_error_text(hr: i32, out: *u8, room: usize) -> usize
+    fn wm_thread() -> u32
+    fn wm_handle_close(h: usize) -> i32
+    fn wm_handle_taken()
+    fn wm_handle_share(h: usize, out: *usize) -> i32
+    fn wm_event_new(manual: i32, set: i32, out: *usize) -> i32
+    fn wm_event_set(h: usize) -> i32
+    fn wm_event_reset(h: usize) -> i32
+    fn wm_wait(handles: *const usize, n: usize, ms: u32, which: *i32) -> i32
+    fn wm_com_start(single: i32, out: **u8) -> i32
+    fn wm_com_end(apartment: *u8) -> i32
+    fn wm_com_model() -> i32
+    fn wm_add_ref(object: *u8) -> u32
+    fn wm_release(object: *u8) -> u32
+    fn wm_ref_taken()
+    fn wm_ref_count(object: *u8) -> u32
+    fn wm_ref_stranded()
+    fn wm_query(object: *u8, iid: *const u32, out: **u8) -> i32
+    fn wm_ticks() -> i64
+    fn wm_tick_rate() -> i64
+}
+
+// Errors.
+
+/// The system hasn't the call at all: another system than Windows.
+pub const NOT_IMPLEMENTED: u32 = 0x80004001
+/// The object hasn't that interface, which is how an older Windows says it lacks a feature.
+pub const NO_INTERFACE: u32 = 0x80004002
+/// An argument the call can't use.
+pub const INVALID_ARGUMENT: u32 = 0x80070057
+/// Windows, or the person at it, said no.
+pub const ACCESS_DENIED: u32 = 0x80070005
+/// The object belongs to another thread, or to another thread's apartment.
+pub const WRONG_THREAD: u32 = 0x8001010e
+/// This thread already has an apartment of the other kind.
+pub const CHANGED_MODE: u32 = 0x80010106
+/// COM was never started on this thread.
+pub const NOT_STARTED: u32 = 0x800401f0
+/// The calls came in an order the object doesn't allow.
+pub const INVALID_CALL: u32 = 0x887a0001
+/// The time given ran out.
+pub const WAIT_TIMEOUT: u32 = 0x887a0027
+/// The GPU was removed, or its driver was updated.
+pub const DEVICE_REMOVED: u32 = 0x887a0005
+/// The GPU stopped answering and was reset.
+pub const DEVICE_HUNG: u32 = 0x887a0006
+/// The GPU was reset by something another program did.
+pub const DEVICE_RESET: u32 = 0x887a0007
+/// The driver failed in a way that ends the device.
+pub const DRIVER_ERROR: u32 = 0x887a0020
+/// The desktop can't be duplicated any more until it's asked for again.
+pub const ACCESS_LOST: u32 = 0x887a0026
+/// The adapter or the driver can't do it.
+pub const UNSUPPORTED: u32 = 0x887a0004
+
+/// A Windows call that failed. It prints as `making a texture: E_INVALIDARG (0x80070057)`.
+pub struct WinError {
+    /// What was being done, such as `making a texture`.
+    pub doing: String
+    /// The HRESULT. A Win32 error `n` is `0x80070000 + n`.
+    pub code: u32
+}
+
+impl WinError {
+    pub fn new(doing: str, code: u32) -> WinError {
+        return WinError { doing: String(doing), code: code }
+    }
+
+    /// The name the headers give the code, such as `DXGI_ERROR_ACCESS_LOST`, or `an error` for
+    /// one that isn't among those the media calls give.
+    pub fn name(self) -> str {
+        return code_name(self.code)
+    }
+
+    /// The system's own words for the code, in the system's language, or nothing if it has none.
+    pub fn text(self) -> String {
+        var bytes = List<u8>()
+        bytes.reserve(2048)
+        unsafe {
+            let n = wm_error_text(i32.wrap(self.code), bytes.as_mut_ptr(), 2048)
+            bytes.set_len(n)
+        }
+        return String.from_utf8(bytes) ?? String("")
+    }
+
+    /// Whether the GPU itself went away, so that everything made on it has to be made again.
+    pub fn is_device_lost(self) -> bool {
+        return is_lost(self.code)
+    }
+}
+
+impl Display for WinError {
+    fn show(self) {
+        print("{self.doing}: {self.name()} ({self.code:#010x})")
+    }
+}
+
+/// Whether an HRESULT says the GPU itself went away.
+pub fn is_lost(code: u32) -> bool {
+    return code == DEVICE_REMOVED or code == DEVICE_HUNG or code == DEVICE_RESET or code == DRIVER_ERROR
+}
+
+/// Fails if `hr`, an HRESULT, says a call failed.
+pub fn check(hr: i32, doing: str) ! WinError {
+    if hr < 0 {
+        fail WinError { doing: String(doing), code: u32.wrap(hr) }
+    }
+}
+
+/// The name of an HRESULT, or `an error`.
+pub fn code_name(code: u32) -> str {
+    return match code {
+        0x80004001 => "E_NOTIMPL",
+        0x80004002 => "E_NOINTERFACE",
+        0x80004003 => "E_POINTER",
+        0x80004004 => "E_ABORT",
+        0x80004005 => "E_FAIL",
+        0x8000000b => "E_BOUNDS",
+        0x8000ffff => "E_UNEXPECTED",
+        0x80000013 => "RO_E_CLOSED",
+        0x80010106 => "RPC_E_CHANGED_MODE",
+        0x8001010d => "RPC_E_CANTCALLOUT_ININPUTSYNCCALL",
+        0x8001010e => "RPC_E_WRONG_THREAD",
+        0x80040154 => "REGDB_E_CLASSNOTREG",
+        0x800401f0 => "CO_E_NOTINITIALIZED",
+        0x80070002 => "ERROR_FILE_NOT_FOUND",
+        0x80070005 => "E_ACCESSDENIED",
+        0x80070006 => "E_HANDLE",
+        0x8007000e => "E_OUTOFMEMORY",
+        0x80070032 => "ERROR_NOT_SUPPORTED",
+        0x80070057 => "E_INVALIDARG",
+        0x8007007a => "ERROR_INSUFFICIENT_BUFFER",
+        0x8007007e => "ERROR_MOD_NOT_FOUND",
+        0x8007007f => "ERROR_PROC_NOT_FOUND",
+        0x80070102 => "WAIT_TIMEOUT",
+        0x80070490 => "ERROR_NOT_FOUND",
+        0x80070578 => "ERROR_INVALID_WINDOW_HANDLE",
+        0x80070581 => "ERROR_HOTKEY_ALREADY_REGISTERED",
+        0x80070583 => "ERROR_CLASS_DOES_NOT_EXIST",
+        0x887a0001 => "DXGI_ERROR_INVALID_CALL",
+        0x887a0002 => "DXGI_ERROR_NOT_FOUND",
+        0x887a0003 => "DXGI_ERROR_MORE_DATA",
+        0x887a0004 => "DXGI_ERROR_UNSUPPORTED",
+        0x887a0005 => "DXGI_ERROR_DEVICE_REMOVED",
+        0x887a0006 => "DXGI_ERROR_DEVICE_HUNG",
+        0x887a0007 => "DXGI_ERROR_DEVICE_RESET",
+        0x887a000a => "DXGI_ERROR_WAS_STILL_DRAWING",
+        0x887a0020 => "DXGI_ERROR_DRIVER_INTERNAL_ERROR",
+        0x887a0022 => "DXGI_ERROR_NOT_CURRENTLY_AVAILABLE",
+        0x887a0026 => "DXGI_ERROR_ACCESS_LOST",
+        0x887a0027 => "DXGI_ERROR_WAIT_TIMEOUT",
+        0x887a0028 => "DXGI_ERROR_SESSION_DISCONNECTED",
+        0x887a0029 => "DXGI_ERROR_RESTRICT_TO_OUTPUT_STALE",
+        0x887a002a => "DXGI_ERROR_CANNOT_PROTECT_CONTENT",
+        0x887a002b => "DXGI_ERROR_ACCESS_DENIED",
+        0x887a002d => "DXGI_ERROR_SDK_COMPONENT_MISSING",
+        0x887c0001 => "D3D11_ERROR_TOO_MANY_UNIQUE_STATE_OBJECTS",
+        0x887c0002 => "D3D11_ERROR_FILE_NOT_FOUND",
+        0x887e0001 => "D3D12_ERROR_ADAPTER_NOT_FOUND",
+        0x887e0002 => "D3D12_ERROR_DRIVER_VERSION_MISMATCH",
+        0x88890001 => "AUDCLNT_E_NOT_INITIALIZED",
+        0x88890002 => "AUDCLNT_E_ALREADY_INITIALIZED",
+        0x88890003 => "AUDCLNT_E_WRONG_ENDPOINT_TYPE",
+        0x88890004 => "AUDCLNT_E_DEVICE_INVALIDATED",
+        0x88890005 => "AUDCLNT_E_NOT_STOPPED",
+        0x88890006 => "AUDCLNT_E_BUFFER_TOO_LARGE",
+        0x88890007 => "AUDCLNT_E_OUT_OF_ORDER",
+        0x88890008 => "AUDCLNT_E_UNSUPPORTED_FORMAT",
+        0x88890009 => "AUDCLNT_E_INVALID_SIZE",
+        0x8889000a => "AUDCLNT_E_DEVICE_IN_USE",
+        0x8889000b => "AUDCLNT_E_BUFFER_OPERATION_PENDING",
+        0x8889000e => "AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED",
+        0x8889000f => "AUDCLNT_E_ENDPOINT_CREATE_FAILED",
+        0x88890010 => "AUDCLNT_E_SERVICE_NOT_RUNNING",
+        0x88890014 => "AUDCLNT_E_EVENTHANDLE_NOT_SET",
+        0x88890026 => "AUDCLNT_E_RESOURCES_INVALIDATED",
+        0xc00d36b0 => "MF_E_PLATFORM_NOT_INITIALIZED",
+        0xc00d36b2 => "MF_E_INVALIDREQUEST",
+        0xc00d36b4 => "MF_E_INVALIDMEDIATYPE",
+        0xc00d36b5 => "MF_E_NOTACCEPTING",
+        0xc00d36b9 => "MF_E_NO_MORE_TYPES",
+        0xc00d36bb => "MF_E_UNEXPECTED",
+        0xc00d5212 => "MF_E_TOPO_CODEC_NOT_FOUND",
+        0xc00d6d60 => "MF_E_TRANSFORM_TYPE_NOT_SET",
+        0xc00d6d61 => "MF_E_TRANSFORM_STREAM_CHANGE",
+        0xc00d6d72 => "MF_E_TRANSFORM_NEED_MORE_INPUT",
+        0xc00d6d76 => "MF_E_TRANSFORM_ASYNC_LOCKED",
+        _ => "an error",
+    }
+}
+
+// What's open.
+
+/// What the package holds open in the whole process. Each number is back where it started once
+/// everything has been dropped.
+pub struct Open {
+    /// Win32 handles, events included.
+    pub handles: i64
+    /// References to COM objects.
+    pub refs: i64
+    /// COM apartments started and not ended.
+    pub apartments: i64
+    /// Direct3D devices, each of which lasts until everything made on it is gone.
+    pub devices: i64
+    /// Objects of one thread that were dropped on another, which leaves them alive: a mistake of
+    /// the program's, and always 0 without one.
+    pub stranded: i64
+}
+
+/// What's open now. It's `unsafe`, since other threads open and close things meanwhile.
+pub unsafe fn open_now() -> Open {
+    return unsafe {
+        Open {
+            handles: wm_counted(0),
+            refs: wm_counted(1),
+            apartments: wm_counted(2),
+            devices: wm_counted(4),
+            stranded: wm_counted(3),
+        }
+    }
+}
+
+// Handles.
+
+/// A Win32 handle that's closed once: by `close`, or where it's dropped. It can't be copied, so
+/// nothing can close it a second time; `share` makes a second handle to the same thing.
+@handle
+pub struct WinHandle {
+    h: usize
+}
+
+impl WinHandle {
+    /// Takes over a handle Windows gave, which is closed by this value from now on.
+    ///
+    /// Callers promise it's open, is closed with `CloseHandle`, and that nothing else closes it.
+    pub unsafe fn from_raw(h: usize) -> WinHandle {
+        unsafe { wm_handle_taken() }
+        return WinHandle { h: h }
+    }
+
+    /// As `from_raw`, for one the package's own C made, and counted already.
+    pub unsafe fn adopted(h: usize) -> WinHandle {
+        return WinHandle { h: h }
+    }
+
+    /// The handle, for a call that takes one. It's good while this value lives.
+    pub unsafe fn raw(self) -> usize {
+        return self.h
+    }
+
+    /// A second handle to the same thing, with the same rights, closed on its own.
+    pub fn share(self) -> WinHandle ! WinError {
+        var h: usize = 0
+        try check(unsafe { wm_handle_share(self.h, addr_of(mut h)) }, "sharing a handle")
+        return WinHandle { h: h }
+    }
+
+    /// Closes it now, and says so if Windows refuses, which means something else closed it.
+    pub fn close(own self) ! WinError {
+        var it = self
+        let h = it.h
+        it.h = 0
+        try check(unsafe { wm_handle_close(h) }, "closing a handle")
+    }
+
+    fn drop(mut self) {
+        if self.h != 0 {
+            _ = unsafe { wm_handle_close(self.h) }
+        }
+    }
+}
+
+// Events and waits.
+
+/// A Win32 event: something one thread or the system sets, and another waits for.
+pub struct Event {
+    handle: WinHandle
+}
+
+impl Event {
+    /// An event that isn't set. An automatic one goes back to that as it wakes one waiter; a
+    /// `manual` one stays set for every waiter until `reset`.
+    pub fn new(manual: bool = false) -> Event ! WinError {
+        var h: usize = 0
+        try check(unsafe { wm_event_new(if manual { 1 } else { 0 }, 0, addr_of(mut h)) }, "making an event")
+        return Event { handle: WinHandle { h: h } }
+    }
+
+    pub fn set(self) ! WinError {
+        try check(unsafe { wm_event_set(self.handle.h) }, "setting an event")
+    }
+
+    pub fn reset(self) ! WinError {
+        try check(unsafe { wm_event_reset(self.handle.h) }, "resetting an event")
+    }
+
+    /// Another handle to the same event, for another thread to set or wait on.
+    pub fn share(self) -> Event ! WinError {
+        return Event { handle: try self.handle.share() }
+    }
+
+    /// The event's handle, for a Windows call that sets it. It's good while the event lives.
+    pub unsafe fn raw(self) -> usize {
+        return self.handle.h
+    }
+
+    /// Waits until it's set.
+    pub fn wait(self) ! WinError {
+        var which = 0
+        let h = self.handle.h
+        try check(unsafe { wm_wait(addr_of(h), 1, 0xffffffff, addr_of(mut which)) }, "waiting for an event")
+    }
+
+    /// Waits until it's set, for at most `ms` milliseconds, and says whether it was. It's `unsafe`,
+    /// since that depends on timing.
+    pub unsafe fn wait_for(self, ms: u32) -> bool ! WinError {
+        var which = 0
+        let h = self.handle.h
+        try check(unsafe { wm_wait(addr_of(h), 1, ms, addr_of(mut which)) }, "waiting for an event")
+        return which == 0
+    }
+}
+
+/// Up to 64 events waited for at once.
+///
+/// The first one that's set wins, in the order they were added, so the one that ends the loop
+/// goes in first: a thread that's busy is then stopped as soon as one that's idle.
+pub struct Waits {
+    events: List<Event>
+    raw: List<usize>
+}
+
+impl Waits {
+    pub fn new() -> Waits {
+        return Waits { events: [], raw: [] }
+    }
+
+    /// Adds an event, and gives its place, which `wait` answers with. Fails for a 65th, which
+    /// Windows can't wait for.
+    pub fn add(mut self, event: own Event) -> usize ! WinError {
+        if self.events.len() == 64 {
+            fail WinError.new("waiting for over 64 events at once", INVALID_ARGUMENT)
+        }
+        self.raw.push(event.handle.h)
+        self.events.push(event)
+        return self.events.len() - 1
+    }
+
+    /// Waits until one of the events is set, and gives its place.
+    pub fn wait(self) -> usize ! WinError {
+        return (try self.wait_at_most(0xffffffff))!
+    }
+
+    /// Waits for at most `ms` milliseconds: the place of the first event that's set, or `none` if
+    /// none was in that time. It's `unsafe`, since that depends on timing.
+    pub unsafe fn wait_for(self, ms: u32) -> usize? ! WinError {
+        return try self.wait_at_most(ms)
+    }
+
+    fn wait_at_most(self, ms: u32) -> usize? ! WinError {
+        var which = 0
+        let hr = unsafe { wm_wait(self.raw.as_ptr(), self.raw.len(), ms, addr_of(mut which)) }
+        try check(hr, "waiting for events")
+        if which < 0 {
+            return none
+        }
+        return some(usize.wrap(which))
+    }
+}
+
+// COM.
+
+/// How a thread's COM objects are called.
+pub enum Model {
+    /// The process's shared apartment, whose objects any of its threads may call. What the media
+    /// modules use.
+    Multi
+    /// An apartment of the thread's own, whose objects only it may call, and which needs a loop
+    /// that takes messages. What windows and dialogs use.
+    Single
+}
+
+/// COM, started on this thread, and ended where this is dropped or by `end`.
+///
+/// It stays on its thread: it isn't `Send`, so a program that moves one to another doesn't
+/// compile. Everything COM gave the thread has to be dropped before it.
+@handle
+pub struct Apartment {
+    p: *u8
+}
+
+impl Apartment {
+    /// Starts COM on this thread. Starting it again with the same model is fine, and each start
+    /// is ended once; with the other model it fails with `CHANGED_MODE`, and COM stays as it was.
+    pub fn start(model: Model) -> Apartment ! WinError {
+        let single = match model {
+            Multi => 0,
+            Single => 1,
+        }
+        var a = unsafe { Apartment { p: null_ptr() } }
+        try check(unsafe { wm_com_start(single, addr_of(mut a.p)) }, "starting COM")
+        return a
+    }
+
+    /// Ends it now. On another thread than the one it was started on, which only a program that
+    /// vouched for sending it reaches, it fails with `WRONG_THREAD` and COM stays started.
+    pub fn end(own self) ! WinError {
+        var it = self
+        let hr = unsafe { wm_com_end(it.p) }
+        unsafe { it.p = null_ptr() }
+        try check(hr, "ending COM")
+    }
+
+    fn drop(mut self) {
+        unsafe {
+            if not self.p.is_null() {
+                _ = wm_com_end(self.p)
+            }
+        }
+    }
+}
+
+/// The kind of apartment this thread is in, or `none` if COM isn't started on it.
+pub fn apartment() -> Model? {
+    return match unsafe { wm_com_model() } {
+        1 => some(Model.Multi),
+        2 => some(Model.Single),
+        _ => none,
+    }
+}
+
+/// A number for the thread that runs this, different from every other thread's that's running.
+pub unsafe fn thread_number() -> u32 {
+    return unsafe { wm_thread() }
+}
+
+/// One counted reference to a COM object, released where it's dropped.
+///
+/// It isn't `Send`. A module that wraps an object any thread may call says so for its own type,
+/// with `unsafe impl Send`.
+@handle
+pub struct Com {
+    p: *u8
+    // The only thread that may call the object, or 0 for any.
+    thread: u32
+}
+
+impl Com {
+    /// Takes over a reference Windows gave to an object any thread may call.
+    ///
+    /// Callers promise `p` is a COM object with a reference this value now owns.
+    pub unsafe fn from_raw(p: *u8) -> Com {
+        unsafe {
+            wm_ref_taken()
+            return Com { p: p, thread: 0 }
+        }
+    }
+
+    /// As `from_raw`, for an object that belongs to this thread's own apartment. Calls from any
+    /// other thread are refused.
+    pub unsafe fn from_raw_here(p: *u8) -> Com {
+        unsafe {
+            wm_ref_taken()
+            return Com { p: p, thread: wm_thread() }
+        }
+    }
+
+    // Whether this thread may call the object.
+    fn mine(self) -> bool {
+        return self.thread == 0 or self.thread == unsafe { wm_thread() }
+    }
+
+    /// The object's address, for a call that takes it, good while this value lives. Fails with
+    /// `WRONG_THREAD` for an object of another thread's.
+    pub unsafe fn raw(self) -> usize ! WinError {
+        if not self.mine() {
+            fail WinError.new("calling another thread's object", WRONG_THREAD)
+        }
+        return unsafe { self.p.addr() }
+    }
+
+    /// Another reference to the same object.
+    pub fn share(self) -> Com ! WinError {
+        if not self.mine() {
+            fail WinError.new("sharing another thread's object", WRONG_THREAD)
+        }
+        unsafe {
+            _ = wm_add_ref(self.p)
+            return Com { p: self.p, thread: self.thread }
+        }
+    }
+
+    /// The object as the interface `iid`, which is the GUID's four `u32`s as they lie in memory.
+    /// Fails with `NO_INTERFACE` if it hasn't that one.
+    pub unsafe fn query(self, iid: [u32; 4]) -> Com ! WinError {
+        if not self.mine() {
+            fail WinError.new("calling another thread's object", WRONG_THREAD)
+        }
+        unsafe {
+            var out = Com { p: null_ptr(), thread: self.thread }
+            try check(wm_query(self.p, addr_of(iid[0]), addr_of(mut out.p)), "asking for an interface")
+            return out
+        }
+    }
+
+    /// How many references the object has, the system's own included. Only for tests: another
+    /// thread may change it at any time.
+    pub unsafe fn refs(self) -> u32 {
+        return unsafe { wm_ref_count(self.p) }
+    }
+
+    fn drop(mut self) {
+        unsafe {
+            if self.p.is_null() {
+                return
+            }
+            if self.mine() {
+                _ = wm_release(self.p)
+            } else {
+                wm_ref_stranded()
+            }
+        }
+    }
+}
+
+// Time.
+
+/// The performance counter, whose ticks Windows also stamps captured frames and sound with, in
+/// 100 ns units.
+pub struct Clock {
+    /// Ticks in a second, the same from the system's start to its end.
+    pub rate: i64
+}
+
+impl Clock {
+    /// The system's counter. Fails on other systems, whose clock is `std.time`'s.
+    pub fn system() -> Clock ! WinError {
+        let rate = unsafe { wm_tick_rate() }
+        if rate <= 0 {
+            fail WinError.new("reading the performance counter's rate", NOT_IMPLEMENTED)
+        }
+        return Clock { rate: rate }
+    }
+
+    /// The counter now. It never goes back, on any thread.
+    pub unsafe fn now() -> i64 {
+        return unsafe { wm_ticks() }
+    }
+
+    /// The whole nanoseconds in `ticks`, rounded down, with nothing lost on the way: the product
+    /// is worked out in 128 bits. Panics if they don't fit an `i64`, which is 292 years.
+    pub fn nanos(self, ticks: i64) -> i64 {
+        return scale(ticks, 1000000000, self.rate, false)
+    }
+
+    /// The first tick at or after `nanos`. For a rate of at most 1 GHz, which every Windows has,
+    /// `ticks(nanos(t))` is `t` again.
+    pub fn ticks(self, nanos: i64) -> i64 {
+        return scale(nanos, self.rate, 1000000000, true)
+    }
+
+    /// The whole 100 ns units in `ticks`, the unit of a captured frame's and packet's time.
+    pub fn hundreds(self, ticks: i64) -> i64 {
+        return scale(ticks, 10000000, self.rate, false)
+    }
+
+    /// The first tick at or after a time in 100 ns units.
+    pub fn from_hundreds(self, hundreds: i64) -> i64 {
+        return scale(hundreds, self.rate, 10000000, true)
+    }
+}
+
+/// `n * by / per`, exactly, rounded down, or up for `up`. The product is worked out in 128 bits.
+/// Panics if `by` or `per` isn't above 0, or if the answer doesn't fit.
+pub fn scale(n: i64, by: i64, per: i64, up: bool) -> i64 {
+    if by <= 0 or per <= 0 {
+        panic("can't scale by {by} / {per}")
+    }
+    let below = n < 0
+    let size = if below { 0u64 - u64.wrap(n) } else { u64.wrap(n) }
+    let (low, high) = size.widening_mul(u64.wrap(by))
+    if high >= u64.wrap(per) {
+        panic("{n} * {by} / {per} doesn't fit")
+    }
+    let (whole, rest) = u64.div_wide(high, low, u64.wrap(per))
+    // Rounding a negative number down takes it away from zero.
+    let away = rest != 0 and up != below
+    let most = if below { 0x8000000000000000u64 } else { 0x7fffffffffffffffu64 }
+    if whole > most or (away and whole == most) {
+        panic("{n} * {by} / {per} doesn't fit")
+    }
+    let q = whole + if away { 1 } else { 0 }
+    return i64.wrap(if below { 0u64 - q } else { q })
+}

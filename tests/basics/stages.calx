@@ -1,0 +1,56 @@
+// One small program through each stage of the compiler, as compiler/README.md lists them: what a stage
+// makes of it, or a mistake that only that stage finds.
+// mode: once
+// file: main.calx
+import std.env.{os, script, variable}
+import std.fs.{is_file, write_text}
+import std.path.{join, parent_dir}
+import std.process.{Command}
+
+const PROGRAM: str = "import shapes.\{Square\}\n\nfn main() \{\n    let s = Square \{ name: \"a\", side: 3 \}\n    println(\"\{s.area()\} \{s.to_json_text()\}\")\n\}\n"
+const SHAPES: str = "import std.json.\{json\}\n\n@json\npub struct Square \{\n    pub name: String\n    pub side: i32\n\}\n\nimpl Square \{\n    pub fn area(self) -> i32 \{\n        return self.side * self.side\n    \}\n\}\n"
+
+fn calx(args: List<String>) -> String {
+    let o = Command.new(variable("CALX") ?? String("calx")).args(args).output()!
+    return "{o.text()}{o.error_text()}"
+}
+
+// The first line of what `calx check` says about the program with `from` changed to `to`.
+fn wrong(dir: String, from: str, to: str) -> String {
+    let file = join(dir, "wrong.calx")
+    assert(PROGRAM.contains(from))
+    write_text(file.copy(), PROGRAM.replace(from, to))!
+    let line = calx(["check", file]).lines()[0].copy()
+    // Without the folder, and what a missing module would be called in it.
+    return if let at = line.find("wrong.calx:") { line[at..].split("; ")[0].copy() } else { line }
+}
+
+fn main() {
+    let dir = parent_dir(script()!)!
+    let file = join(dir.copy(), "program.calx")
+    write_text(file.copy(), PROGRAM)!
+    write_text(join(dir.copy(), "shapes.calx"), SHAPES)!
+
+    println("lexer: {wrong(dir.copy(), "3", "'ab'")}")
+    // out: lexer: wrong.calx:4:39: error: a character literal holds exactly one character
+    println("parser: {wrong(dir.copy(), "let s =", "let = s")}")
+    // out: parser: wrong.calx:4:9: error: expected a pattern, found `=`
+    println("modules: {wrong(dir.copy(), "import shapes", "import forms")}")
+    // out: modules: wrong.calx:1:8: error: there's no module `forms`
+    println("checker: {wrong(dir.copy(), "side: 3", "side: true")}")
+    // out: checker: wrong.calx:4:39: error: expected `i32`, found `bool`
+    println("moves: {wrong(dir.copy(), "    println", "    let t = s\n    println(t.name)\n    println")}")
+    // out: moves: wrong.calx:7:15: error: `s` was moved, so it can't be used here
+    println("attributes: {calx(["expand", file.copy()]).contains("fn to_json_text(self)")}")
+    // out: attributes: true
+
+    let c = calx(["emit-c", file.copy()])
+    println("emitter: {c.contains("calx_rt.h")} {c.contains("area")}")
+    // out: emitter: true true
+    let exe = join(dir, if os() == "windows" { "program.exe" } else { "program" })
+    print(calx(["build", file, "-o", exe.copy()]))
+    println("driver: {is_file(exe.copy())}")
+    // out: driver: true
+    println(Command.new(exe).output()!.text().trim_end())
+    // out: 9 {"name":"a","side":3}
+}

@@ -1,0 +1,61 @@
+// The library of examples/native from .NET: called back through a function pointer and a delegate, with
+// collections while callbacks run, an exception and calls inside one, and disposed with work left.
+// mode: once
+// needs: dotnet
+// file: main.calx
+import std.env.{os, script, variable}
+import std.fs.{make_dir_all, read, write}
+import std.path.{join, parent_dir}
+import std.process.{Command}
+
+fn run(exe: String, args: List<String>) -> String {
+    // What dotnet leaves in the home and temporary folders goes in the test's own, which the runner removes.
+    // The first time in a new home it would also make a certificate, in the real one.
+    let kept = join(parent_dir(script()!)!, "dotnet")
+    make_dir_all(kept.copy())!
+    var c = Command.new(exe).args(args).env("DOTNET_CLI_TELEMETRY_OPTOUT", "1").env("DOTNET_GENERATE_ASPNET_CERTIFICATE", "false")
+    for name in ["DOTNET_CLI_HOME", "XDG_DATA_HOME", "TMP", "TEMP", "TMPDIR"] {
+        c = c.env(name, kept.copy())
+    }
+    match c.output() {
+        ok(o) => {
+            let text = "{o.text()}{o.error_text()}".trim_end()
+            return if o.status.success() { text } else { "{text} [{o.status}]" }
+        },
+        err(e) => return "can't run {exe}: {e}",
+    }
+}
+
+fn main() {
+    let dir = parent_dir(script()!)!
+    let lib = join(dir.copy(), match os() {
+        "windows" => "jobs.dll",
+        "macos" => "libjobs.dylib",
+        _ => "libjobs.so",
+    })
+    print(run(variable("CALX") ?? String("calx"), ["build", "--cdylib", "examples/native/jobs.calx", "-o", lib.copy()]))
+    let project = join(dir, "host")
+    make_dir_all(project.copy())!
+    for name in ["Host.cs", "Host.csproj"] {
+        write(join(project.copy(), name), read("examples/native/hosts/dotnet/{name}")!)!
+    }
+    let out = join(project.copy(), "out")
+    let built = run("dotnet", ["build", "-c", "Release", "-v", "quiet", "-o", out.copy(), "--disable-build-servers", join(project, "Host.csproj")])
+    println(if built.contains("0 Warning(s)") { String("built") } else { built })    // out: built
+    println(run("dotnet", [join(out, "Host.dll"), lib]))
+    // out: watch: 0
+    // out: end: 0
+    // out: calls: 2
+    // out: sums: True
+    // out: end: 0
+    // out: calls: 100
+    // out: a callback threw: on purpose
+    // out: end: 0
+    // out: inside: 5 5 0
+    // out: counts: taken 2, done 2, cancelled 0, unheard 0
+    // out: single owner, callback still live: 2
+    // out: told of all: True
+    // out: after it was gone: 0
+    // out: give after that: disposed
+    // out: shutdown: 0
+}

@@ -1,0 +1,44 @@
+// std.fs: `rename_new` gives a file a name that nothing has, and leaves whatever has it already alone:
+// a file, a folder, and a link to nothing where links can be made.
+import std.fs.{exists, FsError, kind, list, make_dir, make_link, read_text, remove_dir, remove_file, rename_new, temp_dir, write_text}
+
+fn refused(from: String, to: String) -> bool {
+    return match rename_new(from, to) {
+        ok => false,
+        err(e) => e == FsError.Exists,
+    }
+}
+
+fn main() {
+    let dir = temp_dir()!
+    let (a, b, sub) = ("{dir}/a", "{dir}/b", "{dir}/sub")
+    write_text(a, "new")!
+    rename_new(a, b)!
+    println("{read_text(b)!!} {exists(a)}")    // out: new false
+
+    write_text(a, "newer")!
+    println("{refused(a, b)} {read_text(a)!!} {read_text(b)!!}")    // out: true newer new
+    make_dir(sub)!
+    println("{refused(a, sub)} {list(sub)!}")    // out: true []
+    rename_new(a, "{sub}/a")!
+    println("{list(dir)!} {list(sub)!}")    // out: [b, sub] [a]
+
+    match rename_new("{dir}/missing", "{dir}/c") {
+        ok => println("moved nothing"),
+        err(e) => println("{e == FsError.NotFound}"),
+    }
+    // out: true
+    // Making a link needs a right on Windows that not every user has.
+    match make_link("{dir}/nothing", "{dir}/link") {
+        ok => {
+            println("{refused(b, "{dir}/link")} {kind("{dir}/link")!}")
+            remove_file("{dir}/link")!
+        }
+        err(_) => println("true some(Link)"),
+    }
+    // out: true some(Link)
+    remove_file("{sub}/a")!
+    remove_file(b)!
+    remove_dir(sub)!
+    remove_dir(dir)!
+}
