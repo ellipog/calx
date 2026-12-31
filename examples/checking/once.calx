@@ -57,9 +57,12 @@ struct Adder {
 
 impl Adder {
     /// Makes an addition that comes for the first time, and gives the answer. One that's made already is
-    /// answered again, since it may be the answer that was lost.
+    /// answered again, since it may be the answer that was lost. One ahead of its turn is passed over.
     fn take(mut self, p: Packet) -> Packet? {
         if let Packet.Add(number, amount) = p {
+            if number > self.made {
+                return none
+            }
             if number == self.made {
                 self.total += amount
                 self.made += 1
@@ -100,6 +103,29 @@ fn a_repeated_packet_is_added_once() {
         assert(adder.take(Packet.Add(0, 5)) == some(Packet.Made(0)))
     }
     assert(adder.total == 5)
+}
+
+@test
+fn one_ahead_of_its_turn_isnt_made() {
+    var adder = Adder {}
+    assert(adder.take(Packet.Add(1, 5)) == none)
+    assert(adder.total == 0)
+}
+
+@test
+fn other_bytes_are_no_packet() {
+    let good = [write(Packet.Add(1, 5)), write(Packet.Made(1))]
+    for b in good {
+        var kind = b.copy()
+        kind[0] = 3
+        assert(read(kind) == none)
+        var other = b.copy()
+        other.push(0)
+        assert(read(other) == none)
+        _ = other.pop()
+        _ = other.pop()
+        assert(read(other) == none)
+    }
 }
 
 // With made-up packets.
@@ -179,6 +205,11 @@ impl Machine for Exchange {
         let t = self.adder.total
         assert(t == 0 or t == 1 or t == 11, "the total is {t}")
         assert(self.asker.ask() != none or t == 11, "the asker is done, and the total is {t}")
+    }
+
+    // The additions can still all be made, whatever happened so far.
+    fn owes(self) -> bool {
+        return self.asker.ask() != none
     }
 
     fn finished(self) -> bool {

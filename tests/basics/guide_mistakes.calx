@@ -78,6 +78,6 @@ fn main() {
     // out: $ calx test once.calx made_once: 10 lines
     // out: $ calx test once.calx any_weather: 2 lines
     // out: $ calx test once.calx: 5 lines
-    // out: $ calx test --affected --explain once.calx: 4 lines
     // out: $ calx test --affected --explain once.calx: 6 lines
+    // out: $ calx test --affected --explain once.calx: 8 lines
 }

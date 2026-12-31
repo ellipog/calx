@@ -3,6 +3,10 @@
 // compiles. Then what the linker is given after an edit, and that the C is the same made by one thread and by six.
 // docs/design-notes/faster-rebuilds.md goes by these numbers, and so changes with them.
 //
+// How many files the modules share goes by the size of their C, in steps of two, so a compiler that writes a
+// little more C can change most build lines at once: 9% more gave 33 files, not 17. If only that moved,
+// change the lines here, and the note's table and text.
+//
 // CALX_STUDY_MODULES makes it another number of modules: `CALX_STUDY_MODULES=400 calx run
 // tests/basics/rebuild_counts.calx`. CALX_STUDY_LARGE=1 adds edits in one module of 1,500 functions, and
 // CALX_STUDY_RELEASE=1 builds with --release. Those runs print their numbers, which nothing here checks.

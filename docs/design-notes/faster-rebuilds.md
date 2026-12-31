@@ -24,7 +24,7 @@ The program has 100 modules of eleven functions and a struct, each using two mod
 | `@deterministic` on a function | 1,201 | 1,201 | 17 | 1 | 100 |
 | A body, with that in the program | 1,201 | 1,201 | 17 | 1 | 1 |
 
-`--release` gives the same, with `CALX_STUDY_RELEASE=1`. `CALX_STUDY_MODULES=400 CALX_STUDY_LARGE=1` adds 300 modules and one of 1,502 functions and 205 KB, 6,303 functions in all. The test checks the table above each time it runs, in a debug build. With these variables it only prints the numbers, so the next table is what it printed once:
+`--release` gives the same, with `CALX_STUDY_RELEASE=1`. `CALX_STUDY_MODULES=400 CALX_STUDY_LARGE=1` adds 300 modules and one of 1,502 functions and 205 KB, 6,303 functions in all. The test has the numbers of the table above and fails when one changes, in a debug build. The table is then changed by hand. With these variables the test only prints the numbers, so the next table is what it printed once:
 
 | Edit | `check`: functions | `build`: functions | C files made | Compiled |
 | --- | --- | --- | --- | --- |
@@ -38,7 +38,15 @@ The program has 100 modules of eleven functions and a struct, each using two mod
 
 ## Queries, a function at a time
 
-**Now.** What's checked again is a module, or in one over 64 KB, a function. A module whose interface changed takes all that import it with it, also through others.
+**Now.** What's checked again is a module. In one over 64 KB, `check` looks at a function alone, and `build` at the functions that share its C file. A module whose interface changed takes all that import it with it, also through others. Everything is checked again when:
+
+- an import changed
+- more than half of the modules would be
+- a declaration changed and the program has generic code that modules share, in a build
+- the changed module defines or uses a library's attributes
+- the program has something that's checked as a whole, as [below](#checking-types-moves-and-effects-again)
+
+The program here has no generic code that modules share. With one generic function that two of them use, a build after the edit of a parameter in the last module checks everything, not 167 functions.
 
 **Counted.** A body: 11 functions of 1,201, or 1 of 6,303. A parameter of a function that one module and `main` call: all 1,201, though the three modules that name it have 123 between them.
 
@@ -62,7 +70,7 @@ The program has 100 modules of eleven functions and a struct, each using two mod
 
 ## Checking types, moves and effects again
 
-**Now.** Types and moves go with the functions above. What a function may depend on follows its calls through the program, so a program with `@deterministic` or `@effects` in it is checked whole.
+**Now.** Types and moves go with the functions above. What a function may do follows its calls through the program, so a program with `@deterministic`, `@effects`, `@no_panic` or another such limit in it is checked whole. So is one that imports `std.schedule`, or has an attribute that asks for something to be used.
 
 **Counted.** 1,201 functions for each edit once one function has `@deterministic`, against 11.
 
@@ -72,7 +80,7 @@ The program has 100 modules of eleven functions and a struct, each using two mod
 
 **Now.** Objects by a hash of their C, the programs linked from them, what attributes answered, what each module declares, and for `--affected`, what each test passed with.
 
-**Counted.** Nothing is done for a program that didn't change, and nothing compiled for one that went back to what it was. `test --affected` after a build compiled 0 to 2 files.
+**Counted.** Nothing is done for a program that didn't change, and nothing compiled for one that went back to what it was. `test --affected` compiled 4 files the first time, and 0 to 2 after an edit and a build.
 
 **Decision: not the checked program itself.** Reading it back would have to be faster than checking it, and right for a compiler that changed. `--affected` needs the calls of every function, so it goes through the whole program. Those could be kept as well. They aren't, since a test that's left out by mistake costs more than the check.
 
@@ -80,7 +88,7 @@ The program has 100 modules of eleven functions and a struct, each using two mod
 
 ## Making only the C that changed
 
-**Now.** Only the files with a changed module are made. Small modules share a file, and a large one has several.
+**Now.** Only the files with a changed module are made. From 48 small modules up, they share files, and a large module has several.
 
 **Counted.** 1 file of 17. It holds six modules, so a build checks 66 functions where `check` does 11.
 
@@ -92,7 +100,7 @@ The program has 100 modules of eleven functions and a struct, each using two mod
 
 **Counted.** The C is the same to the byte with 1 thread and with 6, which the test compares: 17 files, and 21 for the larger program.
 
-**Decision: nothing to add.** What's left on one thread is small: declaring the names, which the rest needs first, and looking for unused ones.
+**Decision: nothing to add.** What's left on one thread is small: declaring the names and working out types and signatures, which the rest needs first, planning the files, and looking for unused names.
 
 ## Linking only what changed
 
