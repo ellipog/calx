@@ -1213,8 +1213,9 @@ static int sync_folder(const char* p, size_t n) {
     return ok;
 }
 
-/* Moves the file `a` to `b` if nothing is there, in one step. Where the file system can't, `b` is made
- * a second name of the file, which fails if it's taken, and the first is then removed. */
+/* Moves `a` to `b` if nothing is there, in one step. Where the file system can't, as NFS can't, `b` is
+ * made a second name of the file, which fails if it's taken, and the first is then removed. A folder
+ * can't have two names, so it isn't moved there. */
 static int rename_new(const char* a, const char* b) {
 #if defined(__APPLE__)
     if (renamex_np(a, b, RENAME_EXCL) == 0) return 1;
@@ -1224,7 +1225,21 @@ static int rename_new(const char* a, const char* b) {
     if (syscall(SYS_renameat2, AT_FDCWD, a, AT_FDCWD, b, 1) == 0) return 1;
     if (errno != ENOSYS && errno != EINVAL) return 0;
 #endif
-    return link(a, b) == 0 && unlink(a) == 0;
+    int e = errno;
+    /* As link, but macOS's makes a second name of what a link leads to. A folder, or a file system
+     * without second names, is EPERM, and what the move itself said is truer. */
+    if (linkat(AT_FDCWD, a, AT_FDCWD, b, 0) != 0) {
+        if (errno == EPERM) errno = e;
+        return 0;
+    }
+    /* An NFS server that did remove it, and whose answer was lost, says ENOENT when it's asked again.
+     * So only an error that says the first name is still there lets the second go: it could be the
+     * file's last. */
+    if (unlink(a) == 0 || errno == ENOENT) return 1;
+    e = errno;
+    if (e == EACCES || e == EPERM || e == EROFS || e == EBUSY) unlink(b);
+    errno = e;
+    return 0;
 }
 
 /* Moves `from` to `to`, replacing a file there unless `how` has RENAME_NEW. With RENAME_SYNC, it then

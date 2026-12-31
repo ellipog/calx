@@ -580,6 +580,10 @@ pub fn rename_synced(from: String, to: String) ! FsError {
 /// is on the disk, as `rename_synced` does. Anything already there, a file, a directory or a link, is
 /// `Exists` and is left as it is, so two programs that move a file to one name can't lose either. For a
 /// file whose name is the user's, such as a recording or an export.
+///
+/// On a file system that has no such move, as NFS on Linux, the file has both names for a moment, or
+/// after an error of the disk or the network. A directory can't be moved there, nor anything on one that
+/// can't give a file two names.
 pub fn rename_new(from: String, to: String) ! FsError {
     if unsafe { cx_fs_rename(from.as_ptr(), from.len(), to.as_ptr(), to.len(), 3) } == 0 {
         fail last_error()
