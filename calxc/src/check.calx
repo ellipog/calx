@@ -13651,6 +13651,14 @@ fn check_expr_method_call(pool: AstPool, t: CheckTables, c: mut Checker, e: Expr
             return String("i32x8")
         } else if e.text == "madd" and recv_res == "i16x16" {
             return String("i32x8")
+        } else if e.text == "madd" and recv_res == "i16x8" {
+            return String("i32x4")
+        } else if e.text == "to_f32x4" or e.text == "to_f32x8" or e.text == "to_f64x2" or e.text == "to_f64x4" {
+            return e.text[3..].copy()
+        } else if e.text == "trunc_i32x4" {
+            return String("i32x4")
+        } else if e.text == "to_bits" and recv_res.starts_with("f") {
+            return "u{recv_res[1..]}"
         } else if e.text == "to_array" {
             let pieces = recv_res.split("x")
             return "[{pieces[0]}; {pieces[1]}]"

@@ -1,0 +1,13 @@
+// The array of a converted vector has the type its lanes were converted to.
+fn main() {
+    let a = i32x8.splat(3).to_f32x8().to_array()
+    let b = f32x4.splat(2.5f32).trunc_i32x4().to_array()
+    let c = i64x2.splat(3i64).to_f64x2().to_array()
+    let words = i16x8.splat(3i16)
+    let d = words.madd(words).to_array()
+    let e = i32x4.splat(5).to_f32x4().to_array()
+    let f = i32x4.splat(5).to_f64x4().to_array()
+    let g = f32x4.splat(1.0f32).to_bits().to_array()
+    println("{a[0] * 2.0f32 + 1.0f32} {i64(b[0])} {c[0] * 2.0} {d[0] + 1i32}")    // out: 7.0 2 6.0 19
+    println("{e[0] * 0.5f32} {f[3] * 0.5} {g[0] >> 23}")    // out: 2.5 2.5 127
+}
