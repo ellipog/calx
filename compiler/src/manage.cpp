@@ -398,7 +398,7 @@ const Command kCommands[] = {
 };
 
 const char* const kBuildOptions = "--release --cpu --target --jobs --lib --staticlib --cdylib --plugin --safe-only --sealed --trust-package --allow-unsafe --allow-unsafe-module --xcframework -o -l -L --timings --verbose --no-line --json --stdin";
-const char* const kTestOptions = "--seed --inputs --replay --save --workers";
+const char* const kTestOptions = "--seed --inputs --replay --save --affected --all --explain --no-cache --workers --compare --timeout";
 const char* const kEffectsOptions = "--contracts --runtime";
 const char* const kAnalyzeOptions = "--cpu --jobs --all --json";
 const char* const kUpdateOptions = "--check --nightly --stable --to --rollback --force";
@@ -489,7 +489,10 @@ std::string zsh() {
     std::string tests;
     for (const char* o : {"--seed[make inputs from another seed]:seed or random:", "--inputs[try each property with this many]:inputs:",
                           "--replay[run one test with an input a failure printed]:input:", "--save[keep the inputs that fail]",
-                          "--workers[how many workers parallel for has]:workers:"}) {
+                          "--affected[run only what a change can matter to]", "--all[run every test, and check what --affected leaves out]",
+                          "--explain[say why each test runs or does not]", "--no-cache[use nothing earlier runs found]",
+                          "--workers[how many workers parallel for has]:workers:",
+                          "--compare[run in debug and release, on one worker and on many]", "--timeout[end a test after so many seconds]:seconds:"}) {
         tests += std::string(" '") + o + "'";
     }
     return "#compdef calx\n"
@@ -544,10 +547,10 @@ std::string fish() {
     out += std::string("complete -c calx -n '__fish_seen_subcommand_from ") + builds + "' -l target -r -a '" + targets() + "'\n";
     out += std::string("complete -c calx -n '__fish_seen_subcommand_from ") + builds + "' -l jobs -x -d 'how many processors to use at most'\n";
     out += "complete -c calx -n '__fish_seen_subcommand_from eval' -l release\n";
-    for (const char* o : {"save"}) {
+    for (const char* o : {"save", "affected", "all", "explain", "no-cache", "compare"}) {
         out += std::string("complete -c calx -n '__fish_seen_subcommand_from test' -l ") + o + "\n";
     }
-    for (const char* o : {"seed", "inputs", "replay", "workers"}) {
+    for (const char* o : {"seed", "inputs", "replay", "workers", "timeout"}) {
         out += std::string("complete -c calx -n '__fish_seen_subcommand_from test' -l ") + o + " -r\n";
     }
     for (const char* o : {"contracts", "runtime"}) {

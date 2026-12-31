@@ -1,0 +1,319 @@
+// What a change does to `calx test --affected`: each edit here is one a test's result hangs on, and that
+// test has to run, by name, and find it, while the others are left out. The edits are to a type, a layout,
+// a generic function, an attribute's generated code, an attribute's argument, an import, an implementation,
+// a value that's shared, and to where things are and what they're called.
+// mode: once
+import std.env.{variable}
+import std.fs.{remove_dir_all, temp_dir, write_text}
+import std.process.{Command}
+
+struct Part {
+    name: str
+    text: String
+}
+
+const GEN: str = ##"
+module gen
+import std.meta.{FnDecl, Generated}
+
+@attribute
+pub fn named(_decl: FnDecl, letter: String) -> Generated {
+    var g = Generated.new()
+    g.add(#"pub fn thing_name() -> String { return String("n-LETTER") }"#.replace("LETTER", letter))
+    return g
+}
+"##
+
+const LIB: str = #"
+module lib
+import far.{far}
+import gen.{named}
+import std.memory.{Global}
+
+pub enum Kind { Red, Green }
+pub fn kind_less() -> bool { return Kind.Red < Kind.Green }
+
+pub struct Pair { pub a: i32, pub b: i32 }
+pub fn pair_less() -> bool { return Pair { a: 1, b: 2 } < Pair { a: 2, b: 1 } }
+
+pub struct Wide { pub n: i32 }
+pub fn wide() -> String { return "{Wide { n: 5 }.n.wrapping_mul(1000000000)}" }
+
+pub fn twice<T: Copy>(x: T, f: fn(T) -> T) -> T { return f(f(x)) }
+
+@named("a")
+pub fn thing() -> i32 { return 1 }
+
+pub interface Area { fn area(self) -> i32 }
+struct Flat {}
+struct Tall {}
+impl Area for Flat { fn area(self) -> i32 { return 1 } }
+impl Area for Tall { fn area(self) -> i32 { return 10 } }
+pub fn areas() -> i32 {
+    var all = List<Box<dyn Area>>()
+    all.push(Box(Flat {}))
+    all.push(Box(Tall {}))
+    return all.map(|a| a.value.area()).sum()
+}
+
+struct Counter { n: i32 }
+fn start() -> Counter { return Counter { n: 1 } }
+pub fn shared() -> i32 {
+    let c = unsafe { Global<Counter>.take() } ?? start()
+    return c.n
+}
+
+pub fn through() -> i32 { return far() }
+fn guarded(n: i32) -> i32 {
+    if n < 0 { panic("below zero") }
+    return n
+}
+pub fn guard() -> i32 { return guarded(-1) }
+pub fn spare() -> i32 { return 1 }
+"#
+
+const TESTS: str = #"
+import lib.{areas, guard, kind_less, pair_less, shared, thing_name, through, twice, wide}
+import near.{near}
+import std.check.{property}
+import std.panic.{isolate}
+
+@property
+fn either(b: bool) -> bool { return b or not b }
+@test
+fn variants() { assert(kind_less()) }
+@test
+fn layout() { assert(pair_less()) }
+@test
+fn field() { assert(wide() == "705032704") }
+@test
+fn generic() { assert(twice(1, |x: i32| x + 1) == 3) }
+@test
+fn generated() { assert(thing_name() == "n-a") }
+@test
+fn dispatch() { assert(areas() == 11) }
+@test
+fn global() { assert(shared() == 1) }
+@test
+fn imported() { assert(near() == 1) }
+@test
+fn further() { assert(through() == 1) }
+@test
+fn place() {
+    match isolate(|| guard()) {
+        ok(_) => panic("it held"),
+        err(e) => assert(e.location.contains("lib.calx:41:"), e.location),
+    }
+}
+@test
+fn alone() { assert(1 + 1 == 2) }
+"#
+
+fn calx(dir: String) -> List<String> {
+    let cmd = Command.new(variable("CALX") ?? String("calx")).dir(dir.copy()).env("CALX_CACHE", "{dir}/cache")
+    let o = cmd.args(["test", "t.calx", "--affected", "--explain"]).output()!
+    var lines = List<String>()
+    for line in "{o.error_text()}{o.text()}".lines() {
+        // Not where a failure was, nor how long it took.
+        if line.starts_with("    ") {
+            continue
+        }
+        lines.push(match line.split_once(" (") {
+            some((said, _)) if line.contains(" passed, ") => said,
+            _ => line.copy(),
+        })
+    }
+    lines.push("status {o.status.code ?? -1}")
+    return lines
+}
+
+fn write(dir: String, parts: List<Part>) {
+    for p in parts {
+        write_text("{dir}/{p.name}.calx", p.text)!
+    }
+}
+
+fn program() -> List<Part> {
+    return [Part { name: "gen", text: String(GEN) }, Part { name: "lib", text: String(LIB) }, Part { name: "t", text: String(TESTS) },
+        Part { name: "far", text: String("module far\npub fn far() -> i32 \{ return 1 \}\n") },
+        Part { name: "near", text: String("module near\npub fn near() -> i32 \{ return 1 \}\n") },
+        Part { name: "near2", text: String("module near2\npub fn near() -> i32 \{ return 2 \}\n") }]
+}
+
+// Makes the edits, each `from` to `to` in one of the parts, and says what ran and why. What's skipped
+// is only counted, and so is what the edits before broke, as they're taken back.
+fn edit(dir: String, what: str, edits: List<(str, str, str)>) {
+    var parts = program()
+    for (name, from, to) in edits {
+        for i in 0..parts.len() {
+            if parts[i].name == name {
+                assert(parts[i].text.contains(from), "{what}: {name} has no `{from}`")
+                parts[i].text = parts[i].text.replace(from, to)
+            }
+        }
+    }
+    write(dir, parts)
+    println("-- {what}")
+    var skipped = 0
+    for line in calx(dir) {
+        if line.starts_with("skip  ") {
+            skipped += 1
+        } else if not line.starts_with("ok    ") and not line.contains(" global: it always runs") {
+            println(line)
+        }
+    }
+    println("{skipped} skipped")
+}
+
+fn main() {
+    let dir = temp_dir()!
+    write(dir, program())
+    let first = calx(dir)
+    println("{first[first.len() - 2]}")
+    edit(dir, "nothing", [])
+    edit(dir, "an enum's variants change places", [("lib", "Red, Green", "Green, Red")])
+    edit(dir, "a struct's fields change places", [("lib", "pub a: i32, pub b: i32", "pub b: i32, pub a: i32")])
+    edit(dir, "a field has another type", [("lib", "pub n: i32", "pub n: i64")])
+    edit(dir, "a generic function's body", [("lib", "return f(f(x))", "return f(f(f(x)))")])
+    edit(dir, "what an attribute generates", [("gen", "n-LETTER", "m-LETTER")])
+    edit(dir, "an attribute's argument", [("lib", "@named(\"a\")", "@named(\"b\")")])
+    edit(dir, "an attribute that says who panicked", [("lib", "fn guarded(n", "@track_caller fn guarded(n"), ("lib", "@track_caller fn", "@track_caller\nfn")])
+    edit(dir, "an implementation", [("lib", "return 10", "return 9")])
+    edit(dir, "one that's no longer put in the list", [("lib", "    all.push(Box(Tall \{\}))\n", "\n")])
+    edit(dir, "what a value that's shared starts as", [("lib", "Counter \{ n: 1 \}", "Counter \{ n: 2 \}")])
+    edit(dir, "an import", [("t", "import near.", "import near2.")])
+    edit(dir, "a module that's imported by one that's imported", [("far", "return 1", "return 2")])
+    edit(dir, "a test has another name", [("t", "fn alone()", "fn renamed()")])
+    edit(dir, "a function has another name", [("far", "fn far()", "fn farther()"), ("lib", "import far.\{far\}", "import far.\{farther\}"), ("lib", "return far()", "return farther()")])
+    edit(dir, "a function moves to another module, and gives something else", [("far", "pub fn far() -> i32 \{ return 1 \}", "pub fn other() -> i32 \{ return 1 \}"), ("near2", "return 2 \}", "return 2 \}\npub fn far() -> i32 \{ return 3 \}"), ("lib", "import far.", "import near2.")])
+    edit(dir, "two tests change places", [("t", "fn generated() \{ assert(thing_name() == \"n-a\") \}", "fn held() \{ assert(areas() == 11) \}"), ("t", "fn dispatch() \{ assert(areas() == 11) \}", "fn generated() \{ assert(thing_name() == \"n-a\") \}"), ("t", "fn held()", "fn dispatch()")])
+    edit(dir, "a test is gone", [("t", "\n@test\nfn alone() \{ assert(1 + 1 == 2) \}", "")])
+    edit(dir, "a test is new", [("t", "fn alone() \{ assert(1 + 1 == 2) \}", "fn alone() \{ assert(1 + 1 == 2) \}\n@test\nfn newest() \{ assert(near() == 2) \}")])
+    edit(dir, "a test is new, from an attribute", [("t", "fn alone() \{ assert(1 + 1 == 2) \}", "fn alone() \{ assert(1 + 1 == 2) \}\n@property\nfn low(n: i8) -> bool \{ return n < 100 \}\n")])
+    edit(dir, "something no test uses", [("lib", "fn spare() -> i32 \{ return 1", "fn spare() -> i32 \{ return 2")])
+    remove_dir_all(dir)!
+    // out: 12 passed, 0 failed
+    // out: -- nothing
+    // out: 1 passed, 0 failed, 11 unchanged
+    // out: status 0
+    // out: 11 skipped
+    // out: -- an enum's variants change places
+    // out: run   variants: `kind_less` changed, and 1 more
+    // out: FAIL  variants: exit status 101
+    // out: 1 passed, 1 failed, 10 unchanged
+    // out: status 1
+    // out: 10 skipped
+    // out: -- a struct's fields change places
+    // out: run   layout: `pair_less` changed, and 1 more
+    // out: FAIL  layout: exit status 101
+    // out: 1 passed, 1 failed, 10 unchanged
+    // out: status 1
+    // out: 10 skipped
+    // out: -- a field has another type
+    // out: run   field: `wide` changed, and 1 more
+    // out: FAIL  field: exit status 101
+    // out: 1 passed, 1 failed, 10 unchanged
+    // out: status 1
+    // out: 10 skipped
+    // out: -- a generic function's body
+    // out: run   generic: `twice` changed
+    // out: FAIL  generic: exit status 101
+    // out: 1 passed, 1 failed, 10 unchanged
+    // out: status 1
+    // out: 10 skipped
+    // out: -- what an attribute generates
+    // out: run   generated: `thing_name` changed
+    // out: run   either_holds: `either_holds` changed, and 5 more
+    // out: FAIL  generated: exit status 101
+    // out: 2 passed, 1 failed, 9 unchanged
+    // out: status 1
+    // out: 9 skipped
+    // out: -- an attribute's argument
+    // out: run   generated: it failed the last time
+    // out: run   either_holds: `either_holds` changed, and 5 more
+    // out: FAIL  generated: exit status 101
+    // out: 2 passed, 1 failed, 9 unchanged
+    // out: status 1
+    // out: 9 skipped
+    // out: -- an attribute that says who panicked
+    // out: run   place: `guard` changed, and 1 more
+    // out: FAIL  place: exit status 101
+    // out: 1 passed, 1 failed, 10 unchanged
+    // out: status 1
+    // out: 10 skipped
+    // out: -- an implementation
+    // out: run   dispatch: `Tall.area` changed
+    // out: FAIL  dispatch: exit status 101
+    // out: 1 passed, 1 failed, 10 unchanged
+    // out: status 1
+    // out: 10 skipped
+    // out: -- one that's no longer put in the list
+    // out: run   dispatch: it failed the last time
+    // out: FAIL  dispatch: exit status 101
+    // out: 1 passed, 1 failed, 10 unchanged
+    // out: status 1
+    // out: 10 skipped
+    // out: -- what a value that's shared starts as
+    // out: FAIL  global: exit status 101
+    // out: 0 passed, 1 failed, 11 unchanged
+    // out: status 1
+    // out: 11 skipped
+    // out: -- an import
+    // out: run   imported: `imported` changed, and 1 more
+    // out: FAIL  imported: exit status 101
+    // out: 1 passed, 1 failed, 10 unchanged
+    // out: status 1
+    // out: 10 skipped
+    // out: -- a module that's imported by one that's imported
+    // out: run   further: `far` changed
+    // out: FAIL  further: exit status 101
+    // out: 1 passed, 1 failed, 10 unchanged
+    // out: status 1
+    // out: 10 skipped
+    // out: -- a test has another name
+    // out: run   renamed: it hasn't run before
+    // out: 2 passed, 0 failed, 10 unchanged
+    // out: status 0
+    // out: 10 skipped
+    // out: -- a function has another name
+    // out: run   further: `through` changed, and 1 more
+    // out: run   alone: it hasn't run before
+    // out: 3 passed, 0 failed, 9 unchanged
+    // out: status 0
+    // out: 9 skipped
+    // out: -- a function moves to another module, and gives something else
+    // out: run   further: `through` changed, and 1 more
+    // out: FAIL  further: exit status 101
+    // out: 1 passed, 1 failed, 10 unchanged
+    // out: status 1
+    // out: 10 skipped
+    // out: -- two tests change places
+    // out: run   dispatch: `dispatch` changed
+    // out: run   generated: `generated` changed
+    // out: 3 passed, 0 failed, 9 unchanged
+    // out: status 0
+    // out: 9 skipped
+    // out: -- a test is gone
+    // out: 1 passed, 0 failed, 10 unchanged
+    // out: status 0
+    // out: 10 skipped
+    // out: -- a test is new
+    // out: run   alone: it hasn't run before
+    // out: run   newest: it hasn't run before
+    // out: FAIL  newest: exit status 101
+    // out: 2 passed, 1 failed, 10 unchanged
+    // out: status 1
+    // out: 10 skipped
+    // out: -- a test is new, from an attribute
+    // out: run   generated: `thing_name` changed
+    // out: run   either_holds: `either_holds` changed, and 5 more
+    // out: run   low_holds: it hasn't run before
+    // out: FAIL  low_holds: exit status 101
+    // out: 3 passed, 1 failed, 9 unchanged
+    // out: status 1
+    // out: 9 skipped
+    // out: -- something no test uses
+    // out: 1 passed, 0 failed, 11 unchanged
+    // out: status 0
+    // out: 11 skipped
+}

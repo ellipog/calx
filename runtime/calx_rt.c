@@ -137,6 +137,7 @@ extern int __ulock_wake(uint32_t operation, void* addr, uint64_t wake_value);
 #define CX_ULF_WAKE_ALL 0x100u
 #else
 #include <linux/futex.h>
+#include <sys/prctl.h>
 #include <sys/syscall.h>
 #if defined(__aarch64__) || !defined(__GLIBC__)
 #include <sys/auxv.h>
@@ -162,6 +163,7 @@ void cx_probe_read(cx_u64* out) { memcpy(out, cx_probe_counts, sizeof cx_probe_c
  * the buffer of the chunk it's running instead (see "parallel for" below). */
 static unsigned char out_buf[1 << 16];
 static size_t out_len;
+static size_t out_room = sizeof out_buf; /* how much of it's used: nothing, for a test that can be ended */
 _Thread_local int to_stderr; /* while `eprint` or a panic message is being written */
 _Thread_local cx_String* fmt_to; /* while a string is being interpolated */
 
@@ -383,9 +385,9 @@ void out_bytes(const void* p, size_t n) {
     if (n == 0) return; /* an empty string's pointer can be null, which memcpy can't take */
     if (__atomic_load_n(&out_gone, __ATOMIC_RELAXED)) return;
     int l = out_lock();
-    if (n > sizeof out_buf - out_len) {
+    if (n > out_room - out_len) {
         flush_locked();
-        if (n > sizeof out_buf) {
+        if (n > out_room) {
             /* Flushed, since the end of it would stay in C's buffer, where nothing that asks whether
              * output waits (`out_len`) sees it: not a program that goes on to read its input. */
             out_put(p, n, 1);
@@ -1208,13 +1210,19 @@ static cx_u64 test_monotonic_ns(void) {
 
 cx_i64 cx_test_start(int argc, char** argv) {
     cx_start(argc, argv);
-    /* `calx test --workers N`. */
+    /* `calx test --workers N`, and `--compare`, which runs each test on one and on many. */
     const char* workers = getenv("CALX_TEST_WORKERS");
     if (workers) {
         cx_usize n = 0;
         while (*workers >= '0' && *workers <= '9' && n <= 1024) n = n * 10 + (cx_usize)(*workers++ - '0');
         if (n && n <= 1024) cx_set_workers(n);
     }
+    /* `--timeout`: it can be ended at any point, and what it wrote until then says how far it came. */
+    if (getenv("CALX_TEST_TIMEOUT")) out_room = 0;
+#ifdef __linux__
+    /* A test ends when `calx test` does, however that ended. Windows has a job for that. */
+    prctl(PR_SET_PDEATHSIG, SIGKILL);
+#endif
     static const char wflag[] = "--calx-test-worker=";
     const cx_usize wn = sizeof wflag - 1;
     if (arg_count >= 2 && args[1].len > wn && memcmp(args[1].ptr, wflag, wn) == 0) {

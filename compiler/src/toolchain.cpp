@@ -235,7 +235,8 @@ HANDLE start(const std::vector<std::string>& argv, Redirect r = {}, HANDLE job =
         if (i) cmd += L' ';
         cmd += quote_arg(widen(i == 0 && !name.empty() ? name : argv[i]));
     }
-    STARTUPINFOW si{};
+    STARTUPINFOEXW ex{};
+    STARTUPINFOW& si = ex.StartupInfo;
     si.cb = sizeof si;
     HANDLE files[3] = {INVALID_HANDLE_VALUE, INVALID_HANDLE_VALUE, INVALID_HANDLE_VALUE};
     auto close_all = [&] {
@@ -281,13 +282,37 @@ HANDLE start(const std::vector<std::string>& argv, Redirect r = {}, HANDLE job =
         }
         vars += L'\0';
     }
-    DWORD flags = (job ? CREATE_SUSPENDED : 0) | (vars.empty() ? 0 : CREATE_UNICODE_ENVIRONMENT);
-    BOOL ok = CreateProcessW(app.c_str(), cmd.data(), nullptr, nullptr, TRUE, flags, vars.empty() ? nullptr : vars.data(), nullptr,
-                             &si, &pi);
-    start_error = ok ? 0 : GetLastError();
+    DWORD flags = vars.empty() ? 0 : CREATE_UNICODE_ENVIRONMENT;
+    auto create = [&](DWORD more) {
+        std::wstring line = cmd;  // CreateProcessW may write in it
+        BOOL made = CreateProcessW(app.c_str(), line.data(), nullptr, nullptr, TRUE, flags | more, vars.empty() ? nullptr : vars.data(),
+                                   nullptr, &si, &pi);
+        start_error = made ? 0 : GetLastError();
+        return made;
+    };
+    // It starts in the job. Put there after, suspended until then, it would stay suspended for good
+    // if this process were killed in between.
+    BOOL ok = FALSE;
+    bool in_job = false;
+    SIZE_T size = 0;
+    if (job) InitializeProcThreadAttributeList(nullptr, 1, 0, &size);
+    std::vector<char> room(size);
+    auto attrs = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(room.data());
+    if (size && InitializeProcThreadAttributeList(attrs, 1, 0, &size)) {
+        if (UpdateProcThreadAttribute(attrs, 0, PROC_THREAD_ATTRIBUTE_JOB_LIST, &job, sizeof job, nullptr, nullptr)) {
+            ex.lpAttributeList = attrs;
+            si.cb = sizeof ex;
+            ok = in_job = create(EXTENDED_STARTUPINFO_PRESENT);
+            si.cb = sizeof si;
+        }
+        DeleteProcThreadAttributeList(attrs);
+    }
+    // The job may not take it, as when this process is in one that can't hold another.
+    bool refused = start_error == ERROR_ACCESS_DENIED || start_error == ERROR_INVALID_PARAMETER || start_error == ERROR_NOT_SUPPORTED;
+    if (!ok && (!job || !ex.lpAttributeList || refused)) ok = create(job ? CREATE_SUSPENDED : 0);
     close_all();
     if (!ok) return nullptr;
-    if (job) {
+    if (job && !in_job) {
         AssignProcessToJobObject(job, pi.hProcess);   // if it can't, it runs outside one
         ResumeThread(pi.hThread);
     }
@@ -350,7 +375,7 @@ struct Redirect {
 };
 
 // Starts a program, with its streams where `r` says.
-pid_t start(const std::vector<std::string>& argv, Redirect r = {}, const std::string& name = "") {
+pid_t start(const std::vector<std::string>& argv, Redirect r = {}, const std::string& name = "", bool group = false) {
     std::vector<char*> args;
     for (const std::string& a : argv) args.push_back(const_cast<char*>(a.c_str()));
     if (!name.empty()) args[0] = const_cast<char*>(name.c_str());
@@ -374,7 +399,15 @@ pid_t start(const std::vector<std::string>& argv, Redirect r = {}, const std::st
         vars.push_back(nullptr);
     }
     pid_t pid;
-    int rc = posix_spawnp(&pid, argv[0].c_str(), &actions, nullptr, args.data(), vars.empty() ? environ : vars.data());
+    posix_spawnattr_t attr;
+    int rc = group ? posix_spawnattr_init(&attr) : 0;
+    bool initialized = group && !rc;
+    if (initialized) {
+        rc = posix_spawnattr_setpgroup(&attr, 0);
+        if (!rc) rc = posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP);
+    }
+    if (!rc) rc = posix_spawnp(&pid, argv[0].c_str(), &actions, group ? &attr : nullptr, args.data(), vars.empty() ? environ : vars.data());
+    if (initialized) posix_spawnattr_destroy(&attr);
     posix_spawn_file_actions_destroy(&actions);
     return rc == 0 ? pid : -1;
 }
@@ -878,6 +911,14 @@ int run_process(const std::vector<std::string>& argv, const std::string& name, R
     return finish(h);
 }
 
+std::string exit_text(int status) {
+    if (status == kNotStarted) return "it couldn't start";
+    if (status > 0) return "exit status " + std::to_string(status);
+    char hex[32];
+    std::snprintf(hex, sizeof hex, "exit status 0x%08X", static_cast<unsigned>(status));
+    return hex;
+}
+
 std::string why_not_started() {
 #ifdef _WIN32
     // ERROR_VIRUS_INFECTED and ERROR_VIRUS_DELETED: an antivirus stopped it as it started. A
@@ -981,6 +1022,82 @@ int run_to_file(const std::vector<std::string>& argv, const std::string& output)
     if (h < 0) return -1;
 #endif
     return finish(h);
+}
+
+#ifndef _WIN32
+namespace {
+std::atomic<int> interrupted{0};
+static_assert(std::atomic<int>::is_always_lock_free);
+constexpr int stop_signals[] = {SIGINT, SIGTERM, SIGHUP};
+struct sigaction previous[3];
+}
+
+void begin_timed_tests() {
+    interrupted = 0;
+    struct sigaction action {};
+    action.sa_handler = [](int sig) { interrupted.store(sig); };
+    action.sa_flags = SA_RESTART;
+    sigemptyset(&action.sa_mask);
+    for (int i = 0; i < 3; ++i) {
+        if (sigaction(stop_signals[i], nullptr, &previous[i]) == 0 && previous[i].sa_handler == SIG_DFL)
+            sigaction(stop_signals[i], &action, nullptr);
+    }
+}
+
+bool timed_tests_interrupted() { return interrupted.load() != 0; }
+
+void end_timed_tests() {
+    for (int i = 0; i < 3; ++i) {
+        if (previous[i].sa_handler == SIG_DFL) sigaction(stop_signals[i], &previous[i], nullptr);
+    }
+    if (int sig = interrupted.load()) {
+        raise(sig);
+        std::_Exit(128 + sig);
+    }
+}
+#endif
+
+int run_test_to_file(const std::vector<std::string>& argv, const std::string& output, unsigned seconds, bool& late) {
+    Redirect r;
+    r.output = &output;
+    late = false;
+#ifdef _WIN32
+    HANDLE job = kill_on_close_job();
+    HANDLE h = start(argv, r, job);
+    if (!h) {
+        if (job) CloseHandle(job);
+        return -1;
+    }
+    if (seconds && WaitForSingleObject(h, seconds * 1000) == WAIT_TIMEOUT) {
+        late = true;
+        if (job) TerminateJobObject(job, 124);
+        else TerminateProcess(h, 124);
+    }
+    int status = finish(h);
+    if (job) let_go(job);
+    return late ? 124 : status;
+#else
+    if (seconds && timed_tests_interrupted()) return -1;
+    pid_t pid = start(argv, r, "", seconds != 0);
+    if (pid < 0) return -1;
+    if (!seconds) return finish(pid);
+    auto until = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
+    for (;;) {
+        // Looked at without taking its status, which `finish` does.
+        siginfo_t info{};
+        int rc = waitid(P_PID, static_cast<id_t>(pid), &info, WEXITED | WNOHANG | WNOWAIT);
+        if (rc == 0 && info.si_pid == pid) return finish(pid);
+        if (rc != 0 && errno != EINTR) return finish(pid);
+        if (timed_tests_interrupted() || std::chrono::steady_clock::now() >= until) {
+            late = true;
+            // The leader hasn't been reaped, so its group number can't have been reused.
+            kill(-pid, SIGKILL);
+            finish(pid);
+            return 124;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+#endif
 }
 
 int run_redirected(const std::vector<std::string>& argv, const std::string& input, const std::string& output,
@@ -2169,6 +2286,35 @@ Trimmed trim(const fs::path& dir, std::size_t keep, std::uintmax_t budget) {
 }  // namespace
 
 Trimmed trim_cache(const std::string& dir, std::size_t keep, std::uintmax_t budget) { return trim(dir, keep, budget); }
+
+void trim_test_files(const std::string& cache) {
+    fs::path records = fs::path(cache) / "affected", mark = records / ".trimmed";
+    std::error_code ec;
+    auto now = fs::file_time_type::clock::now();
+    auto last = fs::last_write_time(mark, ec);
+    if (!ec && now - last < std::chrono::seconds(30)) return;
+    if (ec) write_file_atomic(mark.string(), "");
+    else fs::last_write_time(mark, now, ec);
+    // One that a run was killed in the middle of writing never got its name.
+    auto older = [&](const fs::directory_entry& e, auto age) {
+        std::error_code tec;
+        auto t = e.last_write_time(tec);
+        return !tec && now - t > age;
+    };
+    std::vector<fs::path> gone;
+    for (const fs::directory_entry& e : fs::directory_iterator(records, ec)) {
+        if (e.path().filename().string().find(".tmp") != std::string::npos && older(e, kCacheGrace)) gone.push_back(e.path());
+    }
+    // A folder's time is that of the last test that began or ended in it.
+    for (const fs::directory_entry& e : fs::directory_iterator(fs::path(cache) / "tests", ec)) {
+        if (older(e, std::chrono::hours(48))) gone.push_back(e.path());
+    }
+    for (const fs::path& p : gone) fs::remove_all(p, ec);
+    std::string mb = env("CALX_CACHE_MB");
+    unsigned long long megabytes = mb.empty() ? 0 : std::strtoull(mb.c_str(), nullptr, 10);
+    if (megabytes > 0) trim(records, static_cast<std::size_t>(-1), static_cast<std::uintmax_t>(megabytes) << 20);
+    else trim(records, 2048, std::uintmax_t{256} << 20);
+}
 
 std::string compiler_hash(const Toolchain& tc) {
     fs::path exe = self_exe();
