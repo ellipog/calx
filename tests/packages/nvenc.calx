@@ -1,0 +1,29 @@
+// NVIDIA's encoder on NVIDIA's GPU: packages/winmedia/tests/encoders/tests/nvenc.calx, in debug and
+// release. A few dozen pictures of 640x360 are drawn there, encoded, and decoded by ffmpeg.
+// mode: once
+// hardware: nvidia
+// needs: ffmpeg
+// needs: ffprobe
+import std.env.{variable}
+import std.process.{Command}
+
+// How the tests went in one mode, or all they said if one failed.
+fn tests(release: bool) -> String {
+    var args: List<String> = ["test", "packages/winmedia/tests/encoders/tests/nvenc.calx"]
+    if release {
+        args.push("--release")
+    }
+    let said = match Command.new(variable("CALX") ?? String("calx")).args(args).output() {
+        ok(o) => "{o.text()}{o.error_text()}",
+        err(e) => "{e}",
+    }
+    let all = said.trim_end()
+    let last = all[(all.find_last("\n") ?? 0)..].trim()
+    let cut = last.find(" (") ?? last.len()
+    return if last.contains(", 0 failed") { last[..cut] } else { said }
+}
+
+fn main() {
+    println(tests(false))    // out: 10 passed, 0 failed
+    println(tests(true))    // out: 10 passed, 0 failed
+}

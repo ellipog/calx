@@ -1,0 +1,8 @@
+/// Intel oneVPL's hardware H.264 encoder. See encoding.md for the SDK and runtime requirements.
+/// The adapter accepts NV12 on the selected Intel Direct3D 11 device, in Balanced CBR mode.
+import d3d11.{Device}
+import encoding.{HardwareEncoder, Maker}
+
+pub fn encoder(device: Device, slots: u32 = 8) -> HardwareEncoder {
+    return HardwareEncoder.new(Maker.Vpl, device, slots)
+}

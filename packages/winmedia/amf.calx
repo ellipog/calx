@@ -1,0 +1,16 @@
+/// AMD's encoder, through the driver's own library.
+///
+/// It needs AMF 1.4 or newer. The device has to be on the AMD GPU: find it with `d3d11.adapters`.
+///
+/// - `Fast`, `Balanced` and `Best` are its quality presets Speed, Balanced and Quality.
+/// - `Constant` keeps within a second's worth of bits, `Variable` within a second at the peak, and
+///   `Quality` is the same QP for every frame.
+/// - It turns BGRA into BT.709 itself.
+/// - Many of its GPUs have no B-frames for H.264, and `capabilities` says so.
+import d3d11.{Device}
+import encoding.{HardwareEncoder, Maker}
+
+/// An encoder for textures of `device`, with at most `slots` frames inside, from 2 to 32.
+pub fn encoder(device: Device, slots: u32 = 8) -> HardwareEncoder {
+    return HardwareEncoder.new(Maker.Amf, device, slots)
+}
