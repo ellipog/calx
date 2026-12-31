@@ -31,6 +31,7 @@ extern unsigned cx_signal_console;
 #include <sched.h>
 #include <signal.h>
 #include <sys/ioctl.h>
+#include <sys/stat.h>
 #ifdef __linux__
 #include <sys/random.h>
 #endif
@@ -954,5 +955,40 @@ long cx_linux_random(void* to, size_t n) {
     close(fd);
     errno = got == 0 ? EIO : e;
     return got == 0 ? -1 : got;
+}
+#endif
+
+#ifndef _WIN32
+/* In a user namespace on Linux, as some containers are, every user the namespace has no number for
+ * is given as the overflow uid, root too. That's 65534 unless the machine says otherwise, and a
+ * program can itself be that user there. */
+int cx_is_one_user(unsigned uid) {
+#ifdef __linux__
+    unsigned long overflow = 65534, first, outside, count;
+    FILE* f = fopen("/proc/sys/kernel/overflowuid", "re");
+    if (f) {
+        if (fscanf(f, "%lu", &overflow) != 1) overflow = uid;
+        fclose(f);
+    }
+    if (uid != overflow) return 1;
+    /* With a number for every user, it's an ordinary one. */
+    f = fopen("/proc/self/uid_map", "re");
+    if (!f) return 0;
+    int all = fscanf(f, "%lu %lu %lu", &first, &outside, &count) == 3 && first == 0 && outside == 0 && count == 4294967295ul;
+    fclose(f);
+    return all;
+#else
+    (void)uid;
+    return 1;
+#endif
+}
+
+/* The folder local sockets' names are in: in another user's, or one open to others, what listens may
+ * be anyone's (CLX-1041). */
+int cx_own_folder(const char* dir) {
+    struct stat st;
+    if (lstat(dir, &st) != 0) return errno;
+    if (!S_ISDIR(st.st_mode) || st.st_uid != getuid() || (st.st_mode & 077) || !cx_is_one_user(st.st_uid)) return EACCES;
+    return 0;
 }
 #endif

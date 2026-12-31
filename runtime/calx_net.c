@@ -93,7 +93,7 @@ HRESULT WINAPI DeriveAppContainerSidFromAppContainerName(PCWSTR name, PSID* sid)
 #include <stdlib.h>
 #include <string.h>
 
-#include "calx_rt.h"
+#include "calx_rt_internal.h"
 
 /* After calx_rt.h, which says whether it's iOS. macOS's libproc says what getsockopt won't of a
  * socket there (see socket_listening). iOS's SDK has neither libproc nor netinet/tcp_fsm.h, so
@@ -2427,10 +2427,9 @@ static int local_addr(const char* name, struct sockaddr_un* a, socklen_t* len, i
             fail_os();
             return 0;
         }
-        struct stat st;
-        if (make && (lstat(dir, &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != getuid() || (st.st_mode & 077))) {
-            /* Another user's, or open to others: no socket of this one's goes there. */
-            net_fail(ERR_OTHER, EACCES);
+        int e = cx_own_folder(dir);
+        if (e) {
+            net_fail(!make && e == ENOENT ? ERR_REFUSED : ERR_OTHER, e);
             return 0;
         }
         snprintf(path, sizeof path, "%s/%s", dir, name);
@@ -3219,27 +3218,6 @@ static cx_i32 local_peer_os(net_slot* s, cx_u32* process) {
     return same;
 }
 #else
-#ifndef __APPLE__
-/* Whether `uid`, as the kernel gave it, is one user's. In a user namespace, as some containers are,
- * every user the namespace has no number for is given as the overflow uid, root too. That's 65534
- * unless the machine says otherwise, and a program can itself be that user there. */
-static int is_one_user(uid_t uid) {
-    unsigned long overflow = 65534, first, outside, count;
-    FILE* f = fopen("/proc/sys/kernel/overflowuid", "re");
-    if (f) {
-        if (fscanf(f, "%lu", &overflow) != 1) overflow = uid;
-        fclose(f);
-    }
-    if (uid != overflow) return 1;
-    /* With a number for every user, it's an ordinary one. */
-    f = fopen("/proc/self/uid_map", "re");
-    if (!f) return 0;
-    int all = fscanf(f, "%lu %lu %lu", &first, &outside, &count) == 3 && first == 0 && outside == 0 && count == 4294967295ul;
-    fclose(f);
-    return all;
-}
-#endif
-
 static cx_i32 local_peer_os(net_slot* s, cx_u32* process) {
 #ifdef __APPLE__
     uid_t uid;
@@ -3260,7 +3238,7 @@ static cx_i32 local_peer_os(net_slot* s, cx_u32* process) {
         return -1;
     }
     *process = (cx_u32)who.pid;
-    return who.uid == geteuid() && is_one_user(who.uid);
+    return who.uid == geteuid() && cx_is_one_user(who.uid);
 #endif
 }
 #endif

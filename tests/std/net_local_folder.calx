@@ -1,0 +1,63 @@
+// std.net and std.http: a local socket's name isn't looked up in a folder that others can use, on Linux and
+// macOS. Another user could have made it first, and listen there for what's meant for this user's program.
+// One program is given a /tmp of its own to look in, with Linux's namespaces. Not every Linux lets a program
+// make those, and where it can't this isn't tested.
+import std.env.{args, os}
+import std.fs.{make_dir, remove_dir, remove_file, temp_dir}
+import std.http.{fetch}
+import std.net.{Net}
+import std.process.{Command, current_exe}
+
+// In sh, $0 is this program, $1 the folder that's /tmp for it, and $2 the option that says which user it is.
+// The program is opened first, as it may be in /tmp itself.
+const INSIDE: str = "exec 3< \"$0\" && mount --bind \"$1\" /tmp && exec unshare -U $2 /proc/self/fd/3 inside"
+
+fn sh(words: List<String>) -> String {
+    match Command.new("unshare").args(["-Urm", "sh", "-c"]).args(words).output() {
+        ok(o) => return if o.status.success() { o.text().trim() } else { "{o.status}: {o.error_text().trim()}" },
+        err(e) => return "{e}",
+    }
+}
+
+fn main() {
+    if args().len() > 0 {
+        let net = Net.new()!
+        print(match net.connect_local("tool") {
+            ok(_) => String("connected"),
+            err(e) => "{e}",
+        })
+        match fetch("local://tool/", 300) {
+            ok(_) => println(", an answer"),
+            err(e) => println(", {e}"),
+        }
+        return
+    }
+    let closed = "system error 13, can't connect: nothing answered at the host and port"
+    let open = "connected, timed out"
+    let tmp = temp_dir()!
+    let can = String("mount --bind \"$1\" /tmp && unshare -U --map-user=1 true && echo can")
+    if os() != "linux" or sh([can, String("sh"), tmp.copy()]) != "can" {
+        remove_dir(tmp)!
+        println(closed)
+        println(open)
+        println(closed)
+        return
+    }
+    let net = Net.new()!
+    let user = Command.new("id").arg("-u").output()!.text().trim()
+    // Open to others, this user's own, and one of a user with no number in the namespace, which the program
+    // has none in either: both are 65534 there, whoever they are.
+    for (number, mode, who) in [(user.copy(), "755", "--map-user={user}"), (user.copy(), "700", "--map-user={user}"), (String("65534"), "700", String())] {
+        let dir = "{tmp}/calx-local-{number}"
+        make_dir(dir)!
+        net.listen_local("{dir}/tool")!
+        _ = Command.new("chmod").args([String(mode), dir.copy()]).status()!
+        println(sh([String(INSIDE), current_exe(), tmp.copy(), who.copy()]))
+        remove_file("{dir}/tool")!
+        remove_dir(dir)!
+    }
+    // out: system error 13, can't connect: nothing answered at the host and port
+    // out: connected, timed out
+    // out: system error 13, can't connect: nothing answered at the host and port
+    remove_dir(tmp)!
+}
