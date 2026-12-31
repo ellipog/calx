@@ -34,20 +34,20 @@ The encoder searches up to 65,535 bytes back using a table of at most 16,384 pos
 ## Framed streams
 
 ```calx
-import std.snappy.{compress_framed, decompress_framed}
+import std.snappy.{compress_frame, decompress_frame}
 
 fn main() {
-    var stream = compress_framed("first ".to_bytes())!
-    stream.extend(compress_framed("second".to_bytes())!)
-    let back = decompress_framed(stream, 12)!
+    var stream = compress_frame("first ".to_bytes())!
+    stream.extend(compress_frame("second".to_bytes())!)
+    let back = decompress_frame(stream, 12)!
     println(String.from_utf8(back) ?? "bad")    // out: first second
 }
 ```
 
 | Function | Result |
 | --- | --- |
-| `compress_framed(bytes: List<u8>) -> List<u8> ! Error` | A complete stream. Each chunk stores up to 65,536 decoded bytes, compressed when that saves space. An empty input produces just the identifier. |
-| `decompress_framed(bytes: List<u8>, limit: usize) -> List<u8> ! Error` | The concatenated output, after checking each chunk's size and masked CRC-32C. The limit applies to the whole output, including concatenated streams. |
+| `compress_frame(bytes: List<u8>) -> List<u8> ! Error` | A complete stream. Each chunk stores up to 65,536 decoded bytes, compressed when that saves space. An empty input produces just the identifier. |
+| `decompress_frame(bytes: List<u8>, limit: usize) -> List<u8> ! Error` | The concatenated output, after checking each chunk's size and masked CRC-32C. The limit applies to the whole output, including concatenated streams. |
 
 Both functions take the entire input in memory. The decoder accepts repeated valid identifiers and skips padding and reserved skippable chunks. It rejects unknown required chunk types. The checksum covers the decoded data. A stream ends at a chunk boundary, so a missing final chunk cannot be detected from the remaining bytes alone.
 
@@ -57,6 +57,7 @@ Both functions take the entire input in memory. The decoder accepts repeated val
 | --- | --- |
 | `Error.TooLong` | Data exceeds the requested limit, the format's size range, the 65,536-byte decoded chunk limit or the target's byte list capacity. |
 | `Error.Truncated` | Input ends before a required header, chunk, length, literal, offset or block is complete. |
-| `Error.Corrupt` | Invalid block data, trailing bytes in a raw block, a bad stream identifier, an unsupported required chunk type or an invalid checksum. |
+| `Error.Corrupt` | Invalid block data, trailing bytes in a raw block, a bad stream identifier or an unsupported required chunk type. |
+| `Error.Checksum` | A chunk's checksum doesn't match what it decompresses to. |
 
 A raw block has no checksum. Changes that still form a valid block can produce different output without an error. Use the surrounding format's integrity check when reading stored or transmitted data.

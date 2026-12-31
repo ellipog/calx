@@ -1,5 +1,5 @@
 // Raw blocks built from the tag layout in google/snappy's format_description.txt.
-import std.snappy.{Error, compress, compress_framed, decompress, decompress_framed, validate}
+import std.snappy.{Error, compress, compress_frame, decompress, decompress_frame, validate}
 
 fn decoded(block: List<u8>, wanted: List<u8>) {
     assert(validate(block, wanted.len())! == wanted.len())
@@ -32,7 +32,7 @@ fn framed(chunks: List<u8>) -> List<u8> {
 }
 
 fn bad_frame(stream: List<u8>, limit: usize, why: Error) {
-    match decompress_framed(stream, limit) {
+    match decompress_frame(stream, limit) {
         ok(_) => panic("accepted a bad frame of {stream.len()} bytes"),
         err(e) => assert(e == why),
     }
@@ -40,30 +40,30 @@ fn bad_frame(stream: List<u8>, limit: usize, why: Error) {
 
 fn framing() {
     let id = framed([])
-    assert(compress_framed([])! == id)
-    assert(decompress_framed(id, 0)!.is_empty())
+    assert(compress_frame([])! == id)
+    assert(decompress_frame(id, 0)!.is_empty())
     // An empty literal and an empty compressed block both have a CRC of zero before masking.
     let empty = framed([1, 4, 0, 0, 0xd8, 0xea, 0x82, 0xa2, 0, 5, 0, 0, 0xd8, 0xea, 0x82, 0xa2, 0])
-    assert(decompress_framed(empty, 0)!.is_empty())
+    assert(decompress_frame(empty, 0)!.is_empty())
 
     // The CRC-32C of "123456789" is 0xe3069283. Its masked value is 0xc78ab0e5.
     let text = "123456789".to_bytes()
     var plain = framed([1, 13, 0, 0, 0xe5, 0xb0, 0x8a, 0xc7])
     plain.extend(text)
-    assert(compress_framed(text)! == plain)
+    assert(compress_frame(text)! == plain)
     var source = plain.copy()
-    var decoded_text = decompress_framed(source, 9)!
+    var decoded_text = decompress_frame(source, 9)!
     source[18] = b'0'
     decoded_text[1] = b'x'
     assert(decoded_text[0] == b'1' and source[19] == b'2')
     var packed = framed([0, 15, 0, 0, 0xe5, 0xb0, 0x8a, 0xc7, 9, 32])
     packed.extend(text)
-    assert(decompress_framed(packed, 9)! == text)
+    assert(decompress_frame(packed, 9)! == text)
     var both = plain.copy()
     // Empty and nonempty skippable chunks, arbitrary padding, then a second stream.
     both.extend([0x80, 0, 0, 0, 0xfd, 1, 0, 0, 42, 0xfe, 2, 0, 0, 99, 88])
     both.extend(packed)
-    assert(decompress_framed(both, 18)! == "123456789123456789".to_bytes())
+    assert(decompress_frame(both, 18)! == "123456789123456789".to_bytes())
     bad_frame(both, 17, Error.TooLong)
     bad_frame(plain, 8, Error.TooLong)
     for n in 0usize..plain.len() {
@@ -72,9 +72,9 @@ fn framing() {
         }
     }
     plain[18] ^= 1
-    bad_frame(plain, 9, Error.Corrupt)
+    bad_frame(plain, 9, Error.Checksum)
     packed[14] ^= 1
-    bad_frame(packed, 9, Error.Corrupt)
+    bad_frame(packed, 9, Error.Checksum)
     bad_frame([0x80, 0, 0, 0], 0, Error.Corrupt)
     bad_frame(framed([0xff, 5, 0, 0, 1, 2, 3, 4, 5]), 0, Error.Corrupt)
     var wrong = id.copy()
@@ -89,14 +89,14 @@ fn framing() {
     bad_frame(framed([0, 6, 0, 0, 0, 0, 0, 0, 0, 0]), 0, Error.Corrupt)
 
     let data: List<u8> = [42; 65536]
-    let compressed = compress_framed(data)!
+    let compressed = compress_frame(data)!
     assert(compressed[10] == 0 and compressed.len() < data.len())
-    assert(decompress_framed(compressed, 65536)! == data)
+    assert(decompress_frame(compressed, 65536)! == data)
     var longer = data.copy()
     longer.push(99)
-    let split = compress_framed(longer)!
+    let split = compress_frame(longer)!
     assert(split[compressed.len()] == 1)
-    assert(decompress_framed(split, 65537)! == longer)
+    assert(decompress_frame(split, 65537)! == longer)
     bad_frame(split, 65536, Error.TooLong)
 
     // A full chunk, stored directly or encoded as one long literal. In the latter
@@ -104,12 +104,12 @@ fn framing() {
     var full = framed([1, 4, 0, 1])
     full.extend(compressed[14..18])
     full.extend(data)
-    assert(decompress_framed(full, 65536)! == data)
+    assert(decompress_frame(full, 65536)! == data)
     var literal = framed([0, 10, 0, 1])
     literal.extend(compressed[14..18])
     literal.extend([0x80, 0x80, 4, 0xf4, 255, 255])
     literal.extend(data)
-    assert(decompress_framed(literal, 65536)! == data)
+    assert(decompress_frame(literal, 65536)! == data)
     full[11] = 5
     full.push(99)
     bad_frame(full, 65537, Error.TooLong)

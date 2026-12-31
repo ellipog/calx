@@ -28,19 +28,19 @@ pub struct Limits {
 }
 
 /// A malformed message or a limit exceeded, with a zero-based byte offset.
-pub struct PackError {
+pub struct MsgpackError {
     pub at: usize
     pub message: String
 }
 
-impl Display for PackError {
+impl Display for MsgpackError {
     fn show(self) {
         print("at byte {self.at}: {self.message}")
     }
 }
 
-fn problem(at: usize, message: str) -> PackError {
-    return PackError { at: at, message: String(message) }
+fn problem(at: usize, message: str) -> MsgpackError {
+    return MsgpackError { at: at, message: String(message) }
 }
 
 const DEPTH: usize = 64
@@ -48,7 +48,7 @@ const NANOS: u32 = 1000000000
 const SECONDS_MASK: u64 = 0x3ffffffff
 
 /// Reads exactly one message. Text must be UTF-8 and extension -1 must be a timestamp.
-pub fn decode(data: List<u8>, limits: Limits = Limits {}) -> Value ! PackError {
+pub fn decode(data: List<u8>, limits: Limits = Limits {}) -> Value ! MsgpackError {
     if data.len() > limits.bytes {
         fail problem(limits.bytes, "message too long")
     }
@@ -63,7 +63,7 @@ pub fn decode(data: List<u8>, limits: Limits = Limits {}) -> Value ! PackError {
 /// Reads one value starting at byte `at`, then advances `at` past it. At the end of
 /// the input returns none. Errors leave `at` unchanged and name a byte in `data`.
 /// Each value gets a fresh set of limits.
-pub fn decode_next(data: List<u8>, at: mut usize, limits: Limits = Limits {}) -> Value? ! PackError {
+pub fn decode_next(data: List<u8>, at: mut usize, limits: Limits = Limits {}) -> Value? ! MsgpackError {
     if at > data.len() {
         fail problem(data.len(), "offset past end of input")
     }
@@ -87,14 +87,14 @@ struct Reader {
 }
 
 impl Reader {
-    fn short(self, why: str) -> PackError {
+    fn short(self, why: str) -> MsgpackError {
         if self.limited {
             return problem(self.end, "message too long")
         }
         return problem(self.at, why)
     }
 
-    fn take(mut self, n: usize) -> usize ! PackError {
+    fn take(mut self, n: usize) -> usize ! MsgpackError {
         if n > self.end - self.at {
             fail self.short("truncated message")
         }
@@ -103,7 +103,7 @@ impl Reader {
         return start
     }
 
-    fn length(mut self, b: List<u8>, size: u8) -> usize ! PackError {
+    fn length(mut self, b: List<u8>, size: u8) -> usize ! MsgpackError {
         if size == 0 {
             return usize(b[try self.take(1)])
         }
@@ -113,7 +113,7 @@ impl Reader {
         return usize(bytes.u32_be(b, try self.take(4)))
     }
 
-    fn read(mut self, b: List<u8>, depth: usize) -> Value ! PackError {
+    fn read(mut self, b: List<u8>, depth: usize) -> Value ! MsgpackError {
         if self.left == 0 {
             fail problem(self.at, "too many values")
         }
@@ -198,7 +198,7 @@ fn integer(n: i64) -> Value {
     return if n < 0 { Value.Int(n) } else { Value.UInt(u64.wrap(n)) }
 }
 
-fn timestamp(b: List<u8>, at: usize, n: usize) -> Value ! PackError {
+fn timestamp(b: List<u8>, at: usize, n: usize) -> Value ! MsgpackError {
     if n == 4 {
         return Value.Timestamp(i64(bytes.u32_be(b, at)), 0)
     }
@@ -221,14 +221,14 @@ fn timestamp(b: List<u8>, at: usize, n: usize) -> Value ! PackError {
 }
 
 /// Writes a single message using the shortest integer, length and timestamp formats.
-pub fn encode(value: Value, limits: Limits = Limits {}) -> List<u8> ! PackError {
+pub fn encode(value: Value, limits: Limits = Limits {}) -> List<u8> ! MsgpackError {
     var out: List<u8> = []
     var left = limits.values
     try write(value, mut out, mut left, limits.bytes, 0)
     return out
 }
 
-fn write(value: Value, out: mut List<u8>, left: mut usize, limit: usize, depth: usize) ! PackError {
+fn write(value: Value, out: mut List<u8>, left: mut usize, limit: usize, depth: usize) ! MsgpackError {
     if left == 0 {
         fail problem(out.len(), "too many values")
     }
@@ -334,7 +334,7 @@ fn write(value: Value, out: mut List<u8>, left: mut usize, limit: usize, depth: 
     try room(out.len(), 0, limit)
 }
 
-fn room(at: usize, n: usize, limit: usize) ! PackError {
+fn room(at: usize, n: usize, limit: usize) ! MsgpackError {
     if at > limit or n > limit - at {
         fail problem(limit, "message too long")
     }
@@ -358,7 +358,7 @@ fn unsigned(out: mut List<u8>, n: u64) {
     }
 }
 
-fn length(out: mut List<u8>, n: usize, tag: u8) ! PackError {
+fn length(out: mut List<u8>, n: usize, tag: u8) ! MsgpackError {
     if n <= 255 {
         out.push(tag)
         out.push(u8.wrap(n))
@@ -373,7 +373,7 @@ fn length(out: mut List<u8>, n: usize, tag: u8) ! PackError {
     }
 }
 
-fn container(out: mut List<u8>, n: usize, map: bool, depth: usize) ! PackError {
+fn container(out: mut List<u8>, n: usize, map: bool, depth: usize) ! MsgpackError {
     if depth >= DEPTH {
         fail problem(out.len(), "too many nested containers")
     }

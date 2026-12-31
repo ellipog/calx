@@ -5,8 +5,10 @@ import std.bytes.{put_u32_le, u16_le, u32_le}
 
 /// Why a block or stream couldn't be written or read.
 pub enum Error {
-    /// Invalid block contents, stream identifier, chunk type or checksum.
+    /// Invalid block contents, stream identifier or chunk type.
     Corrupt
+    /// A chunk's checksum doesn't match what it decompresses to.
+    Checksum
     /// The input ends before a length, tag, offset, literal or chunk is complete.
     Truncated
     /// The data exceeds the caller's limit, the block format or a byte list's capacity.
@@ -17,6 +19,7 @@ impl Display for Error {
     fn show(self) {
         match self {
             Corrupt => print("invalid Snappy block"),
+            Checksum => print("checksum mismatch"),
             Truncated => print("the Snappy block ends early"),
             TooLong => print("Snappy data exceeds the size limit"),
         }
@@ -260,7 +263,7 @@ fn masked_crc32c(bytes: List<u8>) -> u32 {
 }
 
 /// Writes a framed stream. Each chunk stores the shorter of the raw and compressed bytes.
-pub fn compress_framed(bytes: List<u8>) -> List<u8> ! Error {
+pub fn compress_frame(bytes: List<u8>) -> List<u8> ! Error {
     var out: List<u8> = [0xff, 6, 0, 0]
     out.extend("sNaPpY".to_bytes())
     var at: usize = 0
@@ -288,7 +291,7 @@ pub fn compress_framed(bytes: List<u8>) -> List<u8> ! Error {
 
 /// Reads a complete framed stream, including concatenated streams, checking every
 /// data checksum and limiting the total number of decoded bytes.
-pub fn decompress_framed(bytes: List<u8>, limit: usize) -> List<u8> ! Error {
+pub fn decompress_frame(bytes: List<u8>, limit: usize) -> List<u8> ! Error {
     if bytes.is_empty() {
         fail Error.Truncated
     }
@@ -328,7 +331,7 @@ pub fn decompress_framed(bytes: List<u8>, limit: usize) -> List<u8> ! Error {
         }
         let part = if kind == 0 { try decompress(bytes[start + 4..at], left) } else { bytes[start + 4..at] }
         if masked_crc32c(part) != u32_le(bytes, start) {
-            fail Error.Corrupt
+            fail Error.Checksum
         }
         out.extend(part)
     }

@@ -9,9 +9,9 @@ description: Read and write MessagePack values with byte and value limits.
 
 ```calx
 import std.bytes.{hex}
-import std.msgpack.{Limits, PackError, Value, decode, encode}
+import std.msgpack.{Limits, MsgpackError, Value, decode, encode}
 
-fn main() ! PackError {
+fn main() ! MsgpackError {
     let item = Value.Array([Value.Int(-1), Value.Binary([0, 255])])
     let limits = Limits { bytes: 1024, values: 64 }
     let data = try encode(item, limits)
@@ -26,9 +26,9 @@ fn main() ! PackError {
 `decode_next(data, mut at, limits)` starts at the zero-based byte offset `at`. It returns `some(value)` and advances `at` to the first byte after that value. A MessagePack nil gives `some(Value.Nil)`. Only the exact end of the buffer gives `none`.
 
 ```calx
-import std.msgpack.{Limits, PackError, Value, decode_next}
+import std.msgpack.{Limits, MsgpackError, Value, decode_next}
 
-fn main() ! PackError {
+fn main() ! MsgpackError {
     let data: List<u8> = [0xc0, 0x92, 1, 2]
     let limits = Limits { bytes: 3, values: 3 }
     var at = 0usize
@@ -41,7 +41,7 @@ fn main() ! PackError {
 }
 ```
 
-An offset past the end, a partial value or a malformed value returns a `PackError`. The cursor stays put, and the error offset counts bytes from the start of the buffer. If a read ends partway through a value, append the remaining bytes and retry at the same offset. The decoder reads that value again from its beginning.
+An offset past the end, a partial value or a malformed value returns a `MsgpackError`. The cursor stays put, and the error offset counts bytes from the start of the buffer. If a read ends partway through a value, append the remaining bytes and retry at the same offset. The decoder reads that value again from its beginning.
 
 ## Values
 
@@ -65,6 +65,6 @@ Use `Timestamp` for extension type −1. It reads and writes the 32-, 64- and 96
 
 All three functions take an optional `Limits` as the last argument. The default `bytes` is 16,777,216 (16 MiB) and `values` is 262,144. Each container, key and value counts once. A map with one scalar key and one scalar value costs three. These limits apply to one encoded message at a time, so a caller reading a sequence must bound the total input separately. The decoded data can take more memory. Arrays and maps can nest at most 64 deep.
 
-On failure, `PackError.at` gives a zero-based byte offset and `message` says what went wrong. For example, a truncated payload points to its start. Both readers reject the reserved tag `0xc1`, invalid UTF-8, invalid timestamps and truncated values. They check declared container sizes against the remaining input and value budget before reading their contents.
+On failure, `MsgpackError.at` gives a zero-based byte offset and `message` says what went wrong. For example, a truncated payload points to its start. Both readers reject the reserved tag `0xc1`, invalid UTF-8, invalid timestamps and truncated values. They check declared container sizes against the remaining input and value budget before reading their contents.
 
 Source is in [std/msgpack.calx](../../std/msgpack.calx).
