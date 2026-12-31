@@ -23,7 +23,7 @@ fn main() {
 ```
 
 - **`wait` gives one thing at a time,** in the order it happened, on the thread that made the `Desktop`. The thread uses no processor time in between. Messages and events take turns, so neither holds the other up; of several events that are set, the first one added comes first.
-- **The icon comes back** when the taskbar starts again. `show_icon` gives false while there's no taskbar yet, as while a user signs in, and the icon is added once there's one. A taskbar that's too busy is asked ten times more, two seconds apart, from within `wait`. One that doesn't answer holds up each try for some seconds, about 7 when it was measured.
+- **The icon comes back** when the taskbar starts again. `show_icon` gives false while there's no taskbar yet, as while a user signs in, and the icon is added once there's one. A taskbar that's too busy is asked ten times more, two seconds apart, from within `wait`. One that hangs held up the first try for about 7 seconds when it was measured, and the later ones not at all.
 - **Notices** come from the icon, make no sound unless asked, and are kept back while the user doesn't want any.
 - **Hotkeys.** Holding one down is one press. Changing one sets the new keys before it gives the old ones back, so if another program has them (`KEY_TAKEN`) the old ones go on working. After `clear_key` or a change, a press of the old keys that was on its way isn't told.
 - **Leaving.** Dropping the `Desktop`, however the function ends, gives back the hotkeys, the icon, and then the window. A `Desktop` can't go to another thread.

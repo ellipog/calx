@@ -170,6 +170,7 @@ impl Desktop {
     }
 
     /// One that only writes to `log` what it's asked for, and hears only what it's told by `pretend`.
+    /// An icon it refused is asked for again at each `Pretend.Message(0x113, 1, 0)`, not after a time.
     pub fn simulated(name: String, log: DesktopLog) -> Desktop ! WinError {
         return try unsafe { make(name, log.p) }
     }
@@ -234,7 +235,7 @@ impl Desktop {
     ///
     /// Gives false when there's no taskbar yet, as while the user is signing in, or it's too busy. The
     /// icon comes with it, or when it's asked again, which `wait` does ten times, two seconds apart. A
-    /// taskbar that doesn't answer holds up each try, and this call, for some seconds.
+    /// taskbar that hangs can hold this call up for some seconds, until Windows sees that it does.
     pub fn show_icon(self, picture: Picture, tip: String) -> bool ! WinError {
         let text = tip.to_bytes()
         var hr: i32 = 0
