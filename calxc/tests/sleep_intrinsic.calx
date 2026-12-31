@@ -1,0 +1,20 @@
+// Keep this independent of std imports and an optional shared runtime. Wrapper
+// initialization can take longer than the short sleep that the test exercises.
+extern "C" fn cx_thread_sleep(ns: u64)
+extern "C" fn cx_clock_ns() -> u64
+
+fn waited(ns: u64) -> bool {
+    let before = unsafe { cx_clock_ns() }
+    unsafe { cx_thread_sleep(ns) }
+    return unsafe { cx_clock_ns() } - before >= ns
+}
+
+fn main() {
+    _ = waited(1)
+    var early = 0
+    for _ in 0..8 {
+        if not waited(999999) { early += 1 }
+        if not waited(1999999) { early += 1 }
+    }
+    println("{early}")    // out: 0
+}

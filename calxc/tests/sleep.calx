@@ -1,0 +1,15 @@
+// Check the lower bound. The system may run this thread arbitrarily late.
+import std.thread.{sleep}
+import std.time.{Instant}
+
+fn waited(ns: u64) -> bool {
+    let before = unsafe { Instant.now() }
+    unsafe { sleep(ns) }
+    return unsafe { Instant.now() }.nanos_since(before) >= ns
+}
+
+fn main() {
+    println("{waited(0)} {waited(101)}")    // out: true true
+    println("{waited(100000)} {waited(999999)}")    // out: true true
+    println("{waited(1000000)} {waited(1100000)}")    // out: true true
+}
