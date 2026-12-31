@@ -17,7 +17,7 @@ What a program that records needs between its devices and its files: times that 
 | `picture` | A picture in the computer's memory, in another format too, a number to know bytes by, and a made-up scene |
 | `synthetic`, `audio_synthetic`, `fake.*` | Encoders, sound, devices, disks and networks that are [made up](#made-up-devices), for tests |
 
-`examples/pipeline` puts them together to a recorder from end to end. The package winmedia has real screens, sound and encoders, and the package ffmpeg writes MP4 and Matroska.
+`examples/pipeline` puts them together to a recorder from end to end.
 
 ## Times
 
@@ -136,6 +136,6 @@ They keep to rules that are written at the top of each, and a test makes them fa
 | `fake.net` | A network that delays, loses, doubles, reorders and cuts, the same way each time for a seed |
 | `synthetic` | An encoder and its decoder, with keyframes and B-frames. Every byte is checked, and a packet can't be decoded without the ones it's made from |
 
-They're public because the programs that use the package have tests too. What one does when its disk is full, when a device goes or when a message comes twice can only be tried with a disk, a device and a network that do so when they're told to. A program that imports none of these modules has nothing of them in it, as no other module of the packages imports one, which `tests/packages/media_imports.calx` checks. The scene in `picture` is one function beside the ones that others use, and no other module of the packages calls it.
+They're public because the programs that use the package have tests too. What one does when its disk is full, when a device goes or when a message comes twice can only be tried with a disk, a device and a network that do so when they're told to. A program that imports none of these modules has nothing of them in it, as no other module of the package imports one, which `tests/packages/media_imports.calx` checks. The scene in `picture` is one function beside the ones that others use, and no other module of the package calls it.
 
 They stand for how a device may behave, not for how fast one is or what a picture looks like after a real codec. Nothing they show says that a certain card or driver works.

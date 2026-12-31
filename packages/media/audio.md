@@ -12,8 +12,6 @@ Sound is `f32` samples from -1 to 1 with a frame's channels side by side, and ti
 | `media.audio_input` | `SoundInput`, what a device looks like, and `Listener`, which keeps a track going as devices come and go |
 | `media.audio_synthetic` | `Synthetic`, made-up devices for tests |
 
-Windows' own devices are the package winmedia's: `Wasapi` is a `SoundInput`.
-
 ## Recording
 
 ```calx
