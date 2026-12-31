@@ -1,0 +1,298 @@
+/// Knows which packets a store has and which of them make a recording that can be played, without
+/// their bytes. A store that keeps the bytes elsewhere, on a disk, asks it what may go.
+///
+/// It follows the rules of `replay.window`, whose `Status`, `Selection` and flags it uses, so the two
+/// answer alike while neither is short of room. Its own room is a number of packets, and what may go
+/// besides is up to the store.
+import replay.packet.{Config, CUT, FURTHEST, LATER, Packet, REORDER, Selection, SHORT, Status, TrackPart}
+
+/// A packet, and where its store has it.
+pub struct Entry {
+    pub packet: Packet
+    /// Its place among all that were ever taken.
+    pub number: u64
+    pub epoch: u32
+    /// The store's own number for the place its bytes are in, and where they are in there.
+    pub segment: u64
+    pub at: u64
+}
+
+/// From when to when a frame is shown.
+struct Span {
+    from: i64
+    to: i64
+}
+
+pub struct Index {
+    config: Config
+    /// All packets it has, in the order they came. `first` is the number of the first.
+    entries: Deque<Entry>
+    first: u64 = 0
+    epoch: u32 = 0
+    /// When the last packet of each track in this epoch is decoded.
+    decoded: [i64; 5] = [i64.MIN; 5]
+    /// A video packet was dropped since the last keyframe, or the epoch has had none yet.
+    wants_key: bool = true
+    /// Frames shown before this need some that were dropped.
+    lead: i64 = -FURTHEST
+
+    /// The newest epoch that has a keyframe, and its keyframes that are still here, by number.
+    stretch: u32 = 0
+    keys: Deque<u64>
+    /// The number of the epoch's first keyframe, which may have gone.
+    first_key: u64? = none
+    /// Every frame of it that's shown before this has come.
+    whole: i64 = 0
+    /// Frames shown after the last one is decoded, in the order they're shown.
+    early: List<Span> = []
+    furthest: i64 = 0
+}
+
+impl Index {
+    /// `epoch` counts the cuts before it.
+    pub fn new(config: Config, epoch: u32 = 0) -> Index {
+        assert(config.is_valid())
+        return Index { config: config, entries: Deque(), epoch: epoch, keys: Deque() }
+    }
+
+    fn has_key(self) -> bool {
+        return self.first_key != none and self.stretch == self.epoch
+    }
+
+    fn entry(self, number: u64) -> Entry {
+        return self.entries[usize.wrap(number - self.first)]
+    }
+
+    /// Whether a packet can be right after those before it: `Ok`, `BadPacket` or `NeedsKey`.
+    pub fn check(self, p: Packet) -> Status {
+        if usize(p.track) >= self.config.tracks or p.reserved != 0 or p.flags > 1 or p.size == 0 {
+            return Status.BadPacket
+        }
+        if p.pts.abs() >= FURTHEST or p.dts.abs() >= FURTHEST or p.duration <= 0 or p.duration >= FURTHEST {
+            return Status.BadPacket
+        }
+        if p.dts <= self.decoded[usize(p.track)] or p.pts < p.dts {
+            return Status.BadPacket
+        }
+        if not p.is_video() {
+            return if p.pts == p.dts and p.is_key() { Status.Ok } else { Status.BadPacket }
+        }
+        if self.has_key() {
+            if p.is_key() and self.furthest >= p.pts {
+                return Status.BadPacket
+            }
+            if self.early.any(|s| s.from == p.pts) or self.early.count(|s| s.from > p.dts) >= REORDER {
+                return Status.BadPacket
+            }
+        }
+        if not p.is_key() and (self.wants_key or p.pts < self.lead) {
+            return Status.NeedsKey
+        }
+        return Status.Ok
+    }
+
+    /// Takes a packet that `check` said is right.
+    pub fn add(mut self, p: Packet, segment: u64, at: u64) {
+        let number = self.coming()
+        if p.is_video() {
+            self.frame(p, number)
+        }
+        self.decoded[usize(p.track)] = p.dts
+        self.entries.push_last(Entry { packet: p, number: number, epoch: self.epoch, segment: segment, at: at })
+    }
+
+    fn frame(mut self, p: Packet, number: u64) {
+        if p.is_key() {
+            self.lead = if self.wants_key { p.pts } else { -FURTHEST }
+            self.wants_key = false
+            if not self.has_key() {
+                self.stretch = self.epoch
+                self.first_key = some(number)
+                self.keys.clear()
+                self.whole = p.end()
+                self.early.clear()
+                self.furthest = p.pts
+            }
+            self.keys.push_last(number)
+        }
+        self.furthest = self.furthest.max(p.pts)
+        while not self.early.is_empty() and self.early[0].from <= p.dts {
+            self.whole = self.whole.max(self.early.remove(0).to)
+        }
+        if p.pts > p.dts {
+            let i = self.early.count(|s| s.from < p.pts)
+            self.early.insert(i, Span { from: p.pts, to: p.end() })
+        } else {
+            self.whole = self.whole.max(p.end())
+        }
+    }
+
+    /// Says that a packet isn't taken, whatever was wrong with it. After one of video, those that follow
+    /// can't be decoded until a keyframe. It isn't for what `check` answers with `NeedsKey`: that's
+    /// already so, or none of what follows is made from it.
+    pub fn refused(mut self, p: Packet) {
+        self.wants_key = self.wants_key or p.is_video()
+    }
+
+    /// Nothing before this plays together with what comes next.
+    pub fn cut(mut self) {
+        self.epoch += 1
+        self.wants_key = true
+        self.decoded = [i64.MIN; 5]
+    }
+
+    /// How far frames go on from `time`, each starting by the time the one before it ends.
+    fn follow(self, time: i64) -> i64 {
+        var end = time
+        for s in self.early {
+            if s.from > end {
+                break
+            }
+            end = end.max(s.to)
+        }
+        return end
+    }
+
+    /// The last keyframe that's early enough for `length` ticks, or else the first there is.
+    fn key(self, length: i64) -> u64? {
+        if self.keys.is_empty() {
+            return none
+        }
+        let from = self.follow(self.whole) - length
+        // Each keyframe is shown after the one before it.
+        var (low, high) = (0usize, self.keys.len())
+        while high - low > 1 {
+            let middle = low + (high - low) / 2
+            if self.entry(self.keys[middle]).packet.pts > from {
+                high = middle
+            } else {
+                low = middle
+            }
+        }
+        return some(self.keys[low])
+    }
+
+    /// How many cuts there have been.
+    pub fn part(self) -> u32 {
+        return self.epoch
+    }
+
+    /// The number of the oldest packet it has, and of the next that comes.
+    pub fn oldest(self) -> u64 {
+        return self.first
+    }
+
+    pub fn coming(self) -> u64 {
+        return self.first + u64(self.entries.len())
+    }
+
+    pub fn len(self) -> usize {
+        return self.entries.len()
+    }
+
+    /// Whether the oldest packet isn't needed for the longest save, nor for one that still has to read
+    /// `pin` or what's after it.
+    pub fn may_go(self, pin: u64) -> bool {
+        if self.entries.is_empty() or self.first >= pin {
+            return false
+        }
+        let key = self.key(self.config.keep) else return false
+        if self.first >= key {
+            return false
+        }
+        let e = self.entry(self.first)
+        let start = self.entry(key).packet.pts
+        return e.epoch < self.stretch or e.packet.is_video() or e.packet.end() <= start
+    }
+
+    /// Lets the oldest packet go, needed or not.
+    pub fn drop_oldest(mut self) -> Entry {
+        let e = self.entries.pop_first() ?? panic("the index is empty")
+        self.first += 1
+        if not self.keys.is_empty() and self.keys[0] == e.number {
+            _ = self.keys.pop_first()
+        }
+        return e
+    }
+
+    /// What a save of the last `length` ticks has: what it comes to, and its packets in the order
+    /// they came. `none` when there's nothing that can be played.
+    pub fn select(self, length: i64) -> (Selection, List<Entry>)? {
+        let key = self.key(length.min(self.config.keep)) else return none
+        let start = self.entry(key).packet.pts
+        var end = self.follow(self.whole)
+        if start >= end {
+            end = self.follow(self.entry(key).packet.end())
+        }
+        var flags: u32 = 0
+        if not self.early.is_empty() and self.early[self.early.len() - 1].from >= end {
+            flags |= LATER
+        }
+        if start > end - length {
+            flags |= SHORT
+            if self.stretch > 0 and self.first_key == some(key) {
+                flags |= CUT
+            }
+        }
+        var last = key
+        for e in self.entries {
+            if e.epoch == self.stretch and e.packet.is_video() and e.packet.pts < end and e.number > last {
+                last = e.number
+            }
+        }
+        var chosen = List<Entry>()
+        var bytes: u64 = 0
+        for e in self.entries {
+            let p = e.packet
+            let has = if p.is_video() {
+                e.number >= key and e.number <= last and p.pts >= start
+            } else {
+                p.pts < end and p.end() > start
+            }
+            if has and e.epoch == self.stretch {
+                chosen.push(e)
+                bytes += u64(p.size)
+            }
+        }
+        var tracks = [TrackPart {}; 5]
+        for t in 0..self.config.tracks {
+            tracks[t] = part_of(chosen, t, start, end, self.config.tolerance)
+        }
+        let s = Selection {
+            start: start, from: start.max(end - length), end: end, packets: u32.wrap(chosen.len()), bytes: bytes, epoch: self.stretch,
+            flags: flags, tracks: tracks,
+        }
+        return some((s, chosen))
+    }
+
+    /// How long a save could be now.
+    pub fn kept(self) -> i64 {
+        let s = self.select(self.config.keep) else return 0
+        return s.0.end - s.0.from
+    }
+}
+
+/// What a selection has of one track: how many packets, and the gaps between them.
+fn part_of(chosen: List<Entry>, track: usize, start: i64, end: i64, tolerance: i64) -> TrackPart {
+    var part = TrackPart {}
+    var spans = List<(i64, i64)>()
+    for e in chosen {
+        if usize(e.packet.track) == track {
+            part.packets += 1
+            if e.packet.pts < end {
+                spans.push((e.packet.pts, e.packet.end()))
+            }
+        }
+    }
+    spans.sort()
+    spans.push((end, end))
+    var reached = start
+    for (from, to) in spans {
+        if from - reached > tolerance {
+            part.gaps += 1
+            part.missing += from - reached
+        }
+        reached = reached.max(to)
+    }
+    return part
+}

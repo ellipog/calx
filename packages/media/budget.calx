@@ -1,0 +1,120 @@
+/// How much room a recording takes on a disk, with each thing that takes some counted apart.
+///
+/// A video bitrate is what an encoder aims for over time. It says nothing about the largest frame, the
+/// sound, or what has to be kept besides the length that was asked for, so a store that has room for
+/// only bitrate times length comes up short.
+import record.{OVERHEAD}
+import store.{SEGMENT, SEGMENT_START}
+import time.{Rate, rescale, Round, TICKS}
+
+/// What a recording is like.
+pub struct Plan {
+    /// Bits a second of video, and of each audio track.
+    pub video: u64
+    pub audio: u64 = 0
+    pub audio_tracks: u32 = 0
+    /// How long to keep, in ticks.
+    pub keep: i64
+    /// From one keyframe to the next, in ticks, and no shorter than it ever is. A save starts at a
+    /// keyframe, so up to so much more is kept before what was asked for.
+    pub keyframes: i64
+    pub frames: Rate
+    /// How long a packet of audio is, in ticks.
+    pub audio_packet: i64 = 0
+    /// How far the video may be over its bitrate, in percent, in any stretch as long as `keyframes`
+    /// (at least one frame). A limit on the average over `keep` alone doesn't bound bursts.
+    pub over: u32 = 10
+    /// The `segment` of the store's `DiskConfig`.
+    pub segment: usize = SEGMENT
+}
+
+/// Bytes, by what they're for.
+pub struct Budget {
+    /// The video that was asked for, at just its bitrate.
+    pub video: u64
+    pub audio: u64
+    /// Video and audio between the keyframe that a save starts at and what was asked for, and the rest
+    /// of the last group of pictures, whose first is much larger than those after it.
+    pub lead_in: u64
+    /// What the store writes beside each packet's data, for all of the above.
+    pub metadata: u64
+    /// Room for an encoder that's over its bitrate.
+    pub spikes: u64
+    /// What the store has besides, as it gives room back a segment at a time: the oldest one, of which
+    /// only the end is needed, and what each has before its first packet.
+    pub segments: u64
+}
+
+impl Budget {
+    pub fn total(self) -> u64 {
+        return self.video + self.audio + self.lead_in + self.metadata + self.spikes + self.segments
+    }
+}
+
+/// `bits` a second for `ticks`, in whole bytes, rounded up.
+fn bytes_of(bits: u64, ticks: i64) -> u64? {
+    let all = rescale(ticks, i64.wrap(bits), TICKS * 8, Round.Up) else return none
+    return some(u64.wrap(all))
+}
+
+/// How many packets of length `each` it takes to fill `ticks`, one more for each end that's cut.
+fn packets_in(ticks: i64, each: i64) -> u64 {
+    return if each > 0 { u64.wrap(ticks / each) + 2 } else { 0 }
+}
+
+/// `percent` hundredths of `bytes`, rounded up.
+fn part_of(bytes: u64, percent: u32) -> u64 {
+    return (bytes * u64(percent) + 99) / 100
+}
+
+/// Works out the room for a plan. `none` when a number in it can't be right, or is out of reach.
+///
+/// A `DiskWindow` with `total()` for its `bytes` and room for the packets can keep the requested length
+/// when tracks arrive in time order and stay within the plan. The video rate including `over` must hold
+/// over every interval as long as the keyframe spacing, since the store can hold extra groups at both
+/// ends. A slow save also needs room for whatever is recorded until it has been read.
+pub fn budget(p: Plan) -> Budget? {
+    let frame = p.frames.length_of(0) else return none
+    if p.keep <= 0 or p.keyframes < 0 or frame <= 0 or p.over > 1000 or p.video >= 1 << 50 or p.audio >= 1 << 50 or p.audio_tracks > 64 {
+        return none
+    }
+    // A petabyte is out of reach, and what's below it can't overflow here.
+    let most: u64 = 1 << 50
+    if p.audio_packet < 0 or p.audio_packet > 1 << 60 or u64(p.segment) > most {
+        return none
+    }
+    let sound = p.audio * u64(p.audio_tracks)
+    let video = bytes_of(p.video, p.keep) else return none
+    let audio = bytes_of(sound, p.keep) else return none
+    // The keyframe to start at can be almost a group of pictures before what's asked for, and the last
+    // group counts as a whole once it has begun.
+    let group = p.keyframes.max(frame)
+    let groups = (p.keep - 1) / group + 2
+    let whole = groups.checked_mul(group) else return none
+    if whole > 1 << 60 {
+        return none
+    }
+    let lead = whole - p.keep
+    let lead_in = bytes_of(p.video + sound, lead) else return none
+    let packets = packets_in(whole, frame) + packets_in(whole, p.audio_packet) * u64(p.audio_tracks)
+    let video_lead = bytes_of(p.video, lead) else return none
+    if video > most or audio > most or lead_in > most or packets > most / 64 {
+        return none
+    }
+    // The oldest segment has another group after the last keyframe at which it wasn't full, and a packet
+    // of sound at its end keeps all of it. With B-frames, the next group can begin before the last one is
+    // over. Sound is cut into packets that go beyond both ends.
+    let more = group * 2
+    let video_more = bytes_of(p.video, more) else return none
+    let sound_more = bytes_of(sound, more + p.audio_packet * 2) else return none
+    if sound_more > most {
+        return none
+    }
+    let packets_more = packets_in(more, frame) + packets_in(more, p.audio_packet) * u64(p.audio_tracks)
+    let spikes = part_of(video + video_lead, p.over)
+    return some(Budget {
+        video: video, audio: audio, lead_in: lead_in, metadata: packets * u64(OVERHEAD), spikes: spikes,
+        segments: u64(p.segment) + video_more + part_of(video_more, p.over) + sound_more + packets_more * u64(OVERHEAD) +
+            u64.wrap(groups + 3) * u64(SEGMENT_START),
+    })
+}

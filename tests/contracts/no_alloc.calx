@@ -1,0 +1,110 @@
+// What `@no_alloc` leaves alone: work on memory that's already there, giving memory back, waiting, and
+// what's said on the way to a panic.
+import std.time.{Instant}
+
+struct Ring {
+    slots: List<u32>
+    head: usize
+    count: usize
+}
+
+impl Ring {
+    @no_alloc
+    fn put(mut self, x: u32) -> bool {
+        if self.count == self.slots.len() {
+            return false
+        }
+        let at = (self.head + self.count) % self.slots.len()
+        self.slots[at] = x
+        self.count += 1
+        return true
+    }
+
+    @no_alloc
+    fn take(mut self) -> u32? {
+        if self.count == 0 {
+            return none
+        }
+        let x = self.slots[self.head]
+        self.head = (self.head + 1) % self.slots.len()
+        self.count -= 1
+        return some(x)
+    }
+}
+
+// The message is only made once the program is stopping.
+@no_alloc
+fn mix(out: mut List<i32>, add: List<i32>, gain: i32) {
+    assert(out.len() == add.len(), "{out.len()} and {add.len()} differ")
+    for i in 0..out.len() {
+        out[i] += add[i] * gain
+    }
+}
+
+// Dropping what it's given frees, which `@realtime` refuses and this doesn't.
+@no_alloc
+fn count(xs: own List<String>) -> usize {
+    return xs.len()
+}
+
+@no_alloc
+fn find(m: Map<i32, String>, key: i32) -> usize {
+    if let s = m.find(key) {
+        return s.len()
+    }
+    return 0
+}
+
+fn twice<F: Fn(i32) -> i32>(x: i32, f: F) -> i32 {
+    return f(f(x))
+}
+
+// A closure that adds up, and a function given by its name.
+@no_alloc
+fn closures(n: i32) -> i32 {
+    let add = double
+    return twice(1, |x| x + n) + add(2)
+}
+
+fn double(x: i32) -> i32 {
+    return x * 2
+}
+
+@no_alloc
+fn later(from: Instant) -> bool {
+    return unsafe { Instant.now() }.nanos_since(from) < 3600000000000
+}
+
+// It's `@no_alloc` itself, so whoever calls it needn't look into it.
+@no_alloc
+fn sum(xs: List<i32>) -> i32 {
+    var n = 0
+    for x in xs {
+        n += x
+    }
+    return n
+}
+
+@no_alloc
+fn negative(xs: List<i32>) -> i32 ! str {
+    if sum(xs) < 0 {
+        fail "below zero"
+    }
+    return sum(xs)
+}
+
+fn main() {
+    var r = Ring { slots: [0, 0], head: 0, count: 0 }
+    println("{r.put(7)} {r.put(8)} {r.put(9)} {r.take()} {r.put(9)} {r.take()} {r.take()} {r.take()}")
+    // out: true true false some(7) true some(8) some(9) none
+    var out: List<i32> = [1, 2]
+    mix(mut out, [3, 4], 10)
+    println("{out} {count(["a", "b"])} {closures(3)}")    // out: [31, 42] 2 11
+    var m = Map<i32, String>()
+    m.insert(1, "one")
+    println("{find(m, 1)} {find(m, 2)} {later(unsafe { Instant.now() })}")    // out: 3 0 true
+    match negative(out) {
+        ok(n) => println("{n}"),    // out: 73
+        err(why) => println(why),
+    }
+}

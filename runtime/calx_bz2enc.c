@@ -54,7 +54,9 @@
 #include "calx_rt.h"
 
 #include <stdint.h>
+#ifndef __wasm__
 #include <string.h>
+#endif
 
 #define GROUPS 6
 #define ALPHA 258

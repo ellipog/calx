@@ -1,0 +1,133 @@
+// What `@no_hidden_copies` refuses: copies that no `.copy()` in the function shows, big values used whole,
+// and what a C function says it does: copying here, copying on a device, reading back from one, and
+// handing a resource over, which are told apart.
+pub struct Matrix {
+    cells: [f32; 64]
+}
+
+extern "C" {
+    @assume(copies, reason: "it's a memcpy")
+    fn send_bytes(n: i32)
+
+    @assume(copies_on_device, reason: "it records a copy command")
+    fn copy_texture(n: i32)
+
+    @assume(reads_back, reason: "it maps the texture, which waits for the device")
+    fn read_texture(n: i32)
+
+    @assume(transfers, reason: "it records a barrier that gives the texture to another queue")
+    fn give_texture(n: i32)
+
+    @assume(no_hidden_copies, reason: "it only counts")
+    fn count_texture(n: i32)
+
+    fn unsaid(n: i32)
+}
+
+fn upload() {
+    unsafe { send_bytes(1) }    // error: this can copy a buffer, and `sends` is `@no_hidden_copies`
+}
+
+@no_hidden_copies
+pub fn sends() {
+    upload()
+}
+
+@no_hidden_copies
+pub fn copies_there() {
+    unsafe { copy_texture(1) }    // error: this can copy on a device, and `copies_there` is `@no_hidden_copies`
+}
+
+@no_hidden_copies
+pub fn reads() {
+    unsafe { read_texture(1) }    // error: this can read back from a device, and `reads` is `@no_hidden_copies`
+}
+
+fn give() {
+    unsafe { give_texture(1) }    // error: this can hand a resource over, and `gives` is `@no_hidden_copies`
+}
+
+@no_hidden_copies
+pub fn gives() {
+    give()
+}
+
+@no_hidden_copies
+pub fn counts() {
+    unsafe { count_texture(1) }
+    unsafe { unsaid(1) }    // error: nothing says that the C function `unsaid` copies nothing, and `counts` is `@no_hidden_copies`
+}
+
+// The copy shows in `snapshot`, but not in what calls it.
+fn snapshot(xs: List<i32>) -> List<i32> {
+    return xs.copy()    // error: copying a `List<i32>` can copy a buffer, and `total` is `@no_hidden_copies`
+}
+
+@no_hidden_copies
+pub fn total(xs: List<i32>) -> usize {
+    return snapshot(xs).len()
+}
+
+// A part of a list that's kept is a list of its own.
+@no_hidden_copies
+pub fn part(xs: List<i32>) -> usize {
+    let some_of = xs[1..3]    // error: this copies part of a list, and `part` is `@no_hidden_copies`
+    return some_of.len()
+}
+
+// 256 bytes, for one of them.
+@no_hidden_copies
+pub fn first(m: Matrix) -> f32 {
+    let all = m    // error: this copies all of a `Matrix`, and `first` is `@no_hidden_copies`
+    return all.cells[0]
+}
+
+@no_hidden_copies
+pub fn keep(ms: mut List<Matrix>, m: Matrix) {
+    ms[0] = m    // error: this copies all of a `Matrix`, and `keep` is `@no_hidden_copies`
+}
+
+// What a name in a pattern is bound to, and what a method takes out of a list or a map that keeps it.
+@no_hidden_copies
+pub fn bound(m: Matrix?) -> f32 {
+    if let all = m {    // error: this copies all of a `Matrix`, and `bound` is `@no_hidden_copies`
+        return all.cells[0]
+    }
+    return 0.0
+}
+
+pub enum Shape {
+    Plain
+    With(Matrix)
+}
+
+@no_hidden_copies
+pub fn matched(s: Shape) -> f32 {
+    return match s {
+        With(m) => m.cells[0],
+        Plain => 0.0,
+    }
+}
+
+@no_hidden_copies
+pub fn stored(ms: Map<i32, Matrix>) -> bool {
+    return ms.get(1) != none    // error: this copies all of a `Matrix`, and `stored` is `@no_hidden_copies`
+}
+
+@no_hidden_copies
+pub fn at_the_end(ms: Deque<Matrix>) -> bool {
+    return ms.last() != none    // error: this copies all of a `Matrix`, and `at_the_end` is `@no_hidden_copies`
+}
+
+@no_hidden_copies
+pub fn found(ms: List<Matrix>) -> bool {
+    return ms.find(|m| m.cells[0] > 1.0) != none    // error: this copies all of a `Matrix`, and `found` is `@no_hidden_copies`
+}
+
+@no_hidden_copies
+pub fn more(ms: mut List<Matrix>, others: List<Matrix>) {
+    ms.extend(others)    // error: this copies all of a `Matrix`, and `more` is `@no_hidden_copies`
+}
+
+fn main() {
+}

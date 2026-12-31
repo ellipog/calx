@@ -1,0 +1,67 @@
+// Each file of the runtime that calls something std.probe counts has calx_probe.h, which is what counts
+// it: one without would let a thread wait there and say that it didn't.
+// mode: once
+import std.fs.{read_text, walk}
+
+// These don't: what a crash prints as the program ends, what a program that uses std.probe can't have,
+// std.schedule's, which holds calx_thread.c and does for itself what that would, and SQLite, which
+// docs/std/probe.md says isn't counted, as the C in folders here isn't.
+const LEFT_OUT: [str; 4] = ["calx_trace.c", "calx_wasm.c", "calx_sched.c", "calx_sqlite.c"]
+
+fn text_of(path: String) -> String {
+    return read_text(path.copy())! ?? panic("no {path}")
+}
+
+fn is_word(c: u8) -> bool {
+    return (c >= b'a' and c <= b'z') or (c >= b'A' and c <= b'Z') or (c >= b'0' and c <= b'9') or c == b'_'
+}
+
+// Whether `text` calls `name`: the name as a word, with a `(` after it.
+fn calls(text: String, name: String) -> bool {
+    var rest = text[..]
+    while let at = rest.find("{name}(") {
+        if at == 0 or not is_word(rest.byte_at(at - 1)) {
+            return true
+        }
+        rest = rest[at + name.len()..]
+    }
+    return false
+}
+
+fn missing(file: String, text: String, names: List<String>) -> List<String> {
+    var out: List<String> = []
+    if text.contains("#include \"calx_probe.h\"") or LEFT_OUT.any(|f| f == file) {
+        return out
+    }
+    for name in names {
+        if calls(text, name) {
+            out.push("{file}: {name}")
+        }
+    }
+    return out
+}
+
+fn main() {
+    var names: List<String> = []
+    for line in text_of("runtime/calx_probe.h").split("\n") {
+        if line.starts_with("#define ") and line.contains("CX_PROBED(") {
+            let name = line[8..line.find("(")!]
+            if not name.starts_with("CX_") {
+                names.push(name)
+            }
+        }
+    }
+    println("{names.len() > 60} {names.contains("WaitOnAddress")} {names.contains("ppoll")}")    // out: true true true
+    var bad: List<String> = []
+    var files = 0
+    for f in walk("runtime")! {
+        let path = f.path.replace("\\", "/")
+        if path.starts_with("runtime/calx_") and path.ends_with(".c") {
+            files += 1
+            bad.extend(missing(path[path.find_last("/")! + 1..], text_of(path), names))
+        }
+    }
+    println("{files > 40} {bad}")    // out: true []
+    // And it would see one.
+    println("{missing(String("calx_new.c"), String("int f(void) \{ return my_poll(1) + poll(0, 0, 1); \}"), names)}")    // out: [calx_new.c: poll]
+}

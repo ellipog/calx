@@ -82,6 +82,8 @@ A tape that's full drops its oldest parts. A replay then starts from the first `
 
 A log doesn't record the order threads went in. A [`parallel for`](../reference/parallel.md) gives the same in any order, so it needs none; for a program's own threads, record what each receives from its queue, or find the order with [`std.schedule`](schedule.md).
 
+[`@deterministic`](../reference/attributes.md#effects) on a function says at compile time that it asks for nothing from outside, so that all it needs is what it's given.
+
 ## What a log doesn't give away
 
 A log is often sent to somebody else, so it holds what was given to the tape, the names, what's in `about` and the panic, and nothing it found by itself. Of a file's place it holds the name and not the folders. A panic's message can have a place in it too, such as `can't open /home/ann/notes/list.txt`; the log has `<path>` there, and a replay compares the messages that way, so that it's the same panic in another folder or on another computer. Where the panic was is the file's name, its line and its column, without folders. The panic itself still says all of it where it's printed.

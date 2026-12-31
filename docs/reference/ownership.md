@@ -136,6 +136,7 @@ fn main() {
 }
 ```
 
+- That's for fields moved on their own. After the variable as a whole has moved, as with `let q = p`, giving a field a value is an error, and only a new value for all of `p` brings it back.
 - A field of a view can't be moved, since the caller still owns it. Move a copy: `p.name.copy()`, or, if it's optional, take it: `p.title.take()` ([optionals](optionals.md#taking-the-value-out)).
 - An element of a list or array can't be moved out by indexing, since the list would be left with a hole. Take it out with `remove`, `swap_remove` or `pop` ([lists](lists.md)), `take()` it if it's optional, or move a copy.
 - A field of a new value, as in `make_player().name`, moves out, and the rest of the value is freed at once.
@@ -234,6 +235,7 @@ Each error says what to write instead: `own`, `.copy()`, `remove`, or the bound 
 Ownership costs nothing at run time:
 
 - A move copies the value's bytes, and nothing frees the old place, since the compiler knows it's empty. There are no flags to say whether a value is still there.
+- A release build writes a value of over 64 bytes that `let x = if ..` or `let x = match ..` chooses straight into `x`, in each branch, and makes the branch's own variable there too when that's what the branch gives.
 - Each owning type gets a `static inline` C function that frees it, `cx_drop_T`, and one that copies it, `cx_copy_T`. The compiler calls them where values are freed and copied.
 - A variable that might have moved by the end of its scope is zeroed where it moves, and freeing a zeroed value does nothing. So is a field that's moved out.
 - A new value that's only looked at is a temporary declared before its statement, given its value inside it, and freed after it.

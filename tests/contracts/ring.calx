@@ -1,0 +1,91 @@
+// The two ends of a ring, held to `@realtime`: a callback puts samples in and rings the other side's
+// bell, and one that plays takes them out. Neither allocates, waits, locks or goes round without end,
+// and waking a thread that sleeps isn't waiting. A bounded list and deque keep to it too. The probe agrees.
+import std.bounded.{BoundedDeque, BoundedList}
+import std.probe.{Counts}
+import std.ring.{Consumer, Producer, ring}
+import std.sync.{Event}
+
+struct Recorder {
+    to: Producer<f32>,
+    lost: u64,
+}
+
+@realtime
+fn captured(r: mut Recorder, samples: List<f32>) {
+    for s in samples {
+        if let _ = r.to.try_push(s) {
+            r.lost += 1
+        }
+    }
+    r.to.wake()
+}
+
+@realtime
+fn captured_at_once(r: mut Recorder, samples: List<f32>) {
+    let went = r.to.try_push_all(samples, 0, samples.len())
+    r.lost += u64(samples.len() - went)
+}
+
+@realtime
+fn play(from: mut Consumer<f32>, out: mut List<f32>) {
+    for x in mut out {
+        x = from.try_pop() ?? 0.0
+    }
+}
+
+@realtime
+fn late(from: mut Consumer<f32>) -> usize {
+    return from.keep_newest(2) + from.len()
+}
+
+// Unlike a list, which grows when it's full, one with a fixed number of slots takes items here too.
+@realtime
+fn keeps(last: mut BoundedDeque<f32>, loud: mut BoundedList<f32>, samples: List<f32>) -> i32 {
+    var full = 0
+    for s in samples {
+        _ = last.push_over(s)
+        if s >= 0.5 and loud.push(s) != none {
+            full += 1
+        }
+    }
+    _ = last.pop_first()
+    _ = last.push_first(0.0)
+    return full
+}
+
+@no_alloc
+@no_blocking
+fn tells(done: Event) {
+    done.set()
+}
+
+fn main() {
+    let (to, consumer) = ring<f32>(8)
+    var from = consumer
+    var r = Recorder { to: to, lost: 0 }
+    let bell = Event.auto()
+    r.to.bell(bell.share())
+    let some_samples: List<f32> = [0.5, 0.25, 1.0]
+    var out: List<f32> = [9.0f32; 4].to_list()
+    let done = Event.manual()
+
+    var last = BoundedDeque<f32>.new(2)
+    var loud = BoundedList<f32>.new(1)
+
+    let before = unsafe { Counts.now() }
+    captured(mut r, some_samples)
+    captured_at_once(mut r, some_samples)
+    play(mut from, mut out)
+    captured(mut r, some_samples)
+    captured(mut r, some_samples)
+    let left = late(mut from)
+    let full = keeps(mut last, mut loud, some_samples)
+    let c = unsafe { Counts.now() }.since(before)
+    tells(done)
+
+    println("{out} {left} {r.lost}")    // out: [0.5, 0.25, 1.0, 0.5] 8 0
+    println("{last} {loud} {full}")    // out: [0.0, 1.0] [0.5] 1
+    println("{c.allocations} {c.frees} {c.locks} {c.waits}")    // out: 0 0 0 0
+    println("{unsafe { done.wait(0) }} {unsafe { bell.wait(0) }}")    // out: true true
+}

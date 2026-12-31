@@ -1,0 +1,43 @@
+/// A piece of an encoded stream, as an encoder gives it and a store keeps it.
+///
+/// Times are in ticks of 1/705,600,000 of a second, `time.TICKS`.
+import replay.packet as window
+
+/// One encoded packet: a frame, or a stretch of sound.
+pub struct Packet {
+    /// The number its frame was given when it was submitted.
+    pub id: u64
+    /// 0 for video, from 1 for audio.
+    pub track: u8
+    /// It can be decoded with no packet before it.
+    pub key: bool
+    /// When it's shown or heard, and when it's decoded. Only video that has B-frames keeps the two
+    /// apart: a frame that others need is decoded before the ones shown ahead of it.
+    pub pts: i64
+    pub dts: i64
+    pub duration: i64
+    pub data: List<u8>
+}
+
+impl Packet {
+    /// When it ends.
+    pub fn end(self) -> i64 {
+        return self.pts + self.duration
+    }
+
+    pub fn is_video(self) -> bool {
+        return self.track == 0
+    }
+}
+
+/// The packet as the replay window takes it, without its data.
+pub fn to_window(p: Packet) -> window.Packet {
+    return window.Packet {
+        id: p.id, pts: p.pts, dts: p.dts, duration: p.duration, size: u32.wrap(p.data.len()), track: p.track, flags: if p.key { window.KEY } else { 0 },
+        reserved: 0,
+    }
+}
+
+pub fn from_window(p: window.Packet, data: own List<u8>) -> Packet {
+    return Packet { id: p.id, track: p.track, key: p.is_key(), pts: p.pts, dts: p.dts, duration: p.duration, data: data }
+}

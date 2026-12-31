@@ -1,0 +1,196 @@
+// The C a program becomes, and the runtime's, do nothing C leaves undefined: programs written at random
+// by random_programs.calx, and tests of lists, maps, text, arenas, closures, vectors, packers and
+// processes, run with a trap at each such place, in debug and in release, and print what they do without
+// one. clang's undefined behaviour checks need no library when they trap, so this works with the
+// toolchain Calx ships, and it reads more options from CCC_OVERRIDE_OPTIONS. A read that isn't aligned
+// shows that the traps are there. What they leave out: a value's drop called through a pointer to a
+// function of a `void*`, which C doesn't allow and each target's calls take alike.
+//
+// CALX_TEST_INPUTS makes it more programs, and CALX_TEST_SEED others.
+// mode: once
+// file: main.calx
+import std.env.{arch, os, script, variable}
+import std.fs.{make_dir, read_text}
+import std.path.{parent_dir}
+import std.process.{Command, output_all}
+
+const CHECKS: str = "# +-fsanitize=undefined +-fno-sanitize=function +-fsanitize-trap=undefined"
+
+const TESTS: [str; 16] = [
+    "arenas/arena", "closures/fnmut", "derived/recursive", "enums/move_sized", "floats/to_int_edges", "integers/shifts",
+    "lists/deque", "lists/sort_msd", "maps/churn", "maps/open", "ownership/dead_moves", "simd/lane_places", "std/env_user",
+    "std/properties", "strings/bytes_views", "unsafe/atomics_and_bulk",
+]
+
+/// One program, how it's run, and what it has to print.
+struct Case {
+    path: String
+    release: bool
+    right: String
+}
+
+/// What the test at `path` says it prints.
+fn outs(path: String) -> String {
+    var text = String()
+    for line in read_text(path)!!.lines() {
+        if let (_, out) = line.split_once("{("//")} out:") {
+            text.push_str("{out.trim()}\n")
+        }
+    }
+    return text
+}
+
+/// Use a separate cache for the runtime compiled with the checks.
+fn run(cases: List<Case>, checked_cache: String?, expect_trap: bool = false) -> List<String> {
+    var cmds: List<Command> = []
+    for c in cases {
+        var cmd = Command.new(variable("CALX") ?? String("calx")).arg("run").timeout(60000)
+        if let cache = checked_cache {
+            cmd = cmd.env("CALX_CACHE", cache.copy()).env("CCC_OVERRIDE_OPTIONS", CHECKS)
+        } else {
+            cmd = cmd.env_remove("CCC_OVERRIDE_OPTIONS")
+        }
+        if c.release {
+            cmd = cmd.arg("--release")
+        }
+        cmds.push(cmd.arg(c.path.copy()))
+    }
+    var said: List<String> = []
+    for o in output_all(cmds, 4)! {
+        if o.status.timed_out {
+            let i = said.len()
+            let mode = if cases[i].release { "release" } else { "debug" }
+            panic("{cases[i].path} ({mode}) timed out: {o.error_text()}")
+        }
+        if expect_trap {
+            // A failed build or a runtime panic isn't evidence of a sanitizer trap.
+            let code = o.status.code ?? 0
+            let trapped = if os() == "windows" {
+                code == i32.wrap(0xc000001du32) or code == i32.wrap(0x80000003u32)
+            } else if os() == "macos" {
+                o.status.signal == some(4) or o.status.signal == some(5)
+            } else if arch() == "x86_64" {
+                code == 83
+            } else {
+                code == 83 or code == 85
+            }
+            assert(trapped and o.error_text().contains("checking the unaligned read"), "expected a sanitizer trap, got {o.status}: {o.error_text()}")
+        }
+        var text = String()
+        for line in "{o.text()}{o.error_text()}".lines() {
+            text.push_str("{line.trim()}\n")
+        }
+        if not o.status.success() {
+            text.push_str("[{o.status}]\n")
+        }
+        said.push(text)
+    }
+    return said
+}
+
+fn main() {
+    let dir = parent_dir(script()!)!
+    let cache = "{dir}/cache"
+    make_dir(cache.copy())!
+    var programs: List<(String, String)> = []
+    let seed = variable("CALX_TEST_SEED") ?? String("700")
+    let count = variable("CALX_TEST_INPUTS") ?? String("3")
+    let calx = variable("CALX") ?? String("calx")
+    let made = Command.new(calx).args(["run", "tests/basics/random_programs.calx", "--", "write", seed, count.copy(), dir.copy()]).output()!
+    assert(made.status.success(), "{made.error_text()}")
+    for i in 0..u64.parse(count)! {
+        programs.push(("{dir}/p{i}.calx", read_text("{dir}/p{i}.out")!!))
+    }
+    for name in TESTS {
+        programs.push(("tests/{name}.calx", outs("tests/{name}.calx")))
+    }
+    var cases: List<Case> = []
+    for (path, right) in programs {
+        assert(not right.is_empty(), "{path} prints nothing")
+        cases.push(Case { path: path.copy(), release: false, right: right.copy() })
+        // Compiling for release takes most of the time, so of the tests named here every second one is.
+        if cases.len() % 3 == 1 or path.starts_with(dir) {
+            cases.push(Case { path: path.copy(), release: true, right: right.copy() })
+        }
+    }
+    // First build one checked runtime of each kind. Otherwise the first four
+    // compilers can each build a copy of the runtime from an empty cache.
+    var odd: List<Case> = []
+    for release in [false, true] {
+        odd.push(Case { path: "{dir}/odd/odd.calx", release: release, right: String("3978425819141910832\n") })
+    }
+    let stopped = run(odd, some(cache.copy()), true)
+    let said = run(cases, some(cache))
+    var wrong = String()
+    for (i, c) in cases.enumerate() {
+        if said[i] != c.right {
+            wrong.push_str("{c.path}{if c.release { " --release" } else { "" }}: expected\n{c.right}and got\n{said[i]}")
+        }
+    }
+
+    // The same command stops at a read of eight bytes at an odd address, which prints without the checks.
+    let plain = run(odd, none)
+    print(wrong)
+    println("{wrong.is_empty()}")    // out: true
+    for i in 0..odd.len() {
+        println("{plain[i] == odd[i].right} {stopped[i].contains(odd[i].right.trim())} {stopped[i].ends_with("]\n")}")
+    }
+    // out: true false true
+    // out: true false true
+}
+
+// file: odd/calx.toml
+[package]
+name = "odd"
+version = "0.1.0"
+
+[c]
+sources = ["trap.c"]
+
+// file: odd/trap.c
+// On Linux clang can use SIGILL or, on Arm, SIGTRAP. The latter bypasses
+// the panic hook. Catch both in this process so neither starts a core dump.
+#ifdef __linux__
+#define _POSIX_C_SOURCE 200809L
+#include <signal.h>
+#include <stdlib.h>
+
+static void caught(int sig, siginfo_t *info, void *context) {
+    (void)context;
+    if (info->si_code <= 0) _Exit(84); // Reject signals sent by another thread or process.
+    _Exit(sig == SIGILL ? 83 : 85);
+}
+
+void catch_trap(void) {
+    struct sigaction a = {0};
+    a.sa_sigaction = caught;
+    a.sa_flags = SA_SIGINFO;
+    sigemptyset(&a.sa_mask);
+    if (sigaction(SIGILL, &a, NULL) || sigaction(SIGTRAP, &a, NULL)) _Exit(84);
+}
+#else
+void catch_trap(void) {}
+#endif
+
+// file: odd/odd.calx
+import std.env.{variable}
+
+extern "C" fn catch_trap()
+
+fn main() {
+    let text = "0123456789abcdefghijklmnopqrstuvwxyz"
+    var bytes = text.to_bytes()
+    unsafe {
+        let p = bytes.as_mut_ptr()
+        // One past a multiple of eight, wherever the list is, with the text's digits from there.
+        let at = p.add(9 - p.addr() % 8)
+        for i in 0usize..8 {
+            at.add(i).write(u8.wrap(48 + i))
+        }
+        if variable("CCC_OVERRIDE_OPTIONS") != none {
+            catch_trap()
+            eprintln("checking the unaligned read")
+        }
+        println("{at.cast<i64>().read()}")
+    }
+}

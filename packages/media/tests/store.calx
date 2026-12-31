@@ -1,0 +1,366 @@
+// Retention in memory and on a disk, over the same made-up traces: both answer as the plain replay
+// window does while there's room, the disk one stays under its cap in bytes, and segments are kept
+// while a save reads them.
+module tests.store
+
+import replay.generate.{generate, Shape}
+import replay.judge.{judge}
+import replay.packet.{Config, KEY, Packet, Replay, Status}
+import replay.reference.{Reference}
+import replay.trace.{payload, replay}
+import replay.window.{Window}
+import std.fs.{Kind}
+import std.random.{Random}
+
+import budget.{budget, Plan}
+import fake.files.{FakeFiles}
+import files.{is_full}
+import store.{claim, DiskConfig, DiskWindow, parse_segment, SEGMENT, segment_name, StoreError}
+import time.{Rate, TICKS}
+
+const FRAME: i64 = TICKS / 60
+
+fn disk(room: usize) -> FakeFiles {
+    var f = FakeFiles.new(room, 1)
+    f.put("d", Kind.Dir, [])
+    return f
+}
+
+/// Where two lists of answers differ first.
+fn difference(a: List<String>, b: List<String>) -> String? {
+    for i in 0..a.len().min(b.len()) {
+        if a[i] != b[i] {
+            return some("line {i + 1}: {a[i]} / {b[i]}")
+        }
+    }
+    return if a.len() == b.len() { none } else { some("{a.len()} lines / {b.len()}") }
+}
+
+fn main() {
+    // 06-RET-MEMORY and 06-RET-DISK: 300 traces with cuts, gaps, spoiled packets and saves that go on
+    // while more comes. With room for all bytes, the disk gives what the plain window in memory gives,
+    // to the last answer, with segments of any size and any amount held back in memory.
+    var random = Random.new(3)
+    var problems = List<String>()
+    var done = 0
+    for seed in 1..301u64 {
+        var t = generate(seed, Shape { length: 150 })
+        t.config.bytes = 1 << 20
+        var plain = Reference.new(t.config, t.saves)
+        let expected = replay(mut plain, t)
+        done += i32.wrap(expected.len())
+        var memory = Window.new(t.config, t.saves)
+        if let d = difference(expected, replay(mut memory, t)) {
+            problems.push("seed {seed}, memory: {d}")
+        }
+        let c = DiskConfig {
+            window: t.config, segment: usize.wrap(random.range(1, 3000)), buffer: usize.wrap(random.range(1, 2000)), saves: t.saves.max(1), sync: random.coin(),
+        }
+        if t.saves == 0 {
+            continue
+        }
+        var w = DiskWindow.new(disk(1 << 24), "d", seed, c)
+        if let d = difference(expected, replay(mut w, t)) {
+            problems.push("seed {seed}, disk: {d}")
+        }
+    }
+    println("{done} answers, {problems}")    // out: 89167 answers, []
+
+    // 06-CAP-BYTES: the same traces with room for a few segments. What a save gives can still be played,
+    // the files never have more than the cap, and what's counted is what's there.
+    problems.clear()
+    var tight = 0
+    for seed in 1..301u64 {
+        var t = generate(seed, Shape { length: 200 })
+        if t.saves == 0 {
+            continue
+        }
+        // Each packet and segment has more in the file than its data, so this is little.
+        t.config.bytes = usize.wrap(random.range(700, 6000))
+        t.config.packets = 100000
+        let c = DiskConfig { window: t.config, segment: usize.wrap(random.range(1, 1500)), buffer: usize.wrap(random.range(1, 700)), saves: t.saves }
+        var w = DiskWindow.new(disk(1 << 24), "d", seed, c)
+        let answers = replay(mut w, t)
+        if let wrong = judge(t, answers) {
+            problems.push("seed {seed}: {wrong}")
+        }
+        let u = w.usage()
+        if u.most > u64(t.config.bytes) or w.files.most_used() > t.config.bytes {
+            problems.push("seed {seed}: {u.most} and {w.files.most_used()} bytes, over {t.config.bytes}")
+        }
+        if u.removed > 0 {
+            tight += 1
+        }
+        w.flush()!
+        if u64(w.files.used()) != w.usage().bytes {
+            problems.push("seed {seed}: {w.files.used()} bytes are there, and {w.usage().bytes} counted")
+        }
+    }
+    println("{tight > 180} {problems}")    // out: true []
+
+    // Whatever is wrong with a frame, those made from it can't be decoded without it, so none is taken until
+    // a keyframe, by any of the three. A sound that's wrong costs nothing but itself.
+    let few = Config { packets: 100, bytes: 20000, keep: 3 * TICKS, tolerance: 0, tracks: 2 }
+    for wrong in [Wrong.Time, Wrong.Length, Wrong.Size, Wrong.Sound] {
+        var plain = Reference.new(few, 1)
+        var memory = Window.new(few, 1)
+        var w = DiskWindow.new(disk(1 << 24), "d", 1, DiskConfig { window: few, segment: 1000, buffer: 500 })
+        let said = [spoiled(mut plain, wrong), spoiled(mut memory, wrong), spoiled(mut w, wrong)]
+        println(if said[0] == said[2] and said[1] == said[2] { said[2].copy() } else { "{said}" })
+    }
+    // out: [Ok, Ok, BadPacket, NeedsKey, NeedsKey, NeedsKey, Ok, Ok, Ok] [0, 1, 6, 7, 8]
+    // out: [Ok, Ok, BadPacket, NeedsKey, NeedsKey, NeedsKey, Ok, Ok, Ok] [0, 1, 6, 7, 8]
+    // out: [Ok, Ok, BadPacket, NeedsKey, NeedsKey, NeedsKey, Ok, Ok, Ok] [0, 1, 6, 7, 8]
+    // out: [Ok, Ok, BadPacket, Ok, Ok, Ok, Ok, Ok, Ok, Ok] [0, 1, 2, 3, 4, 5, 6, 7, 8]
+
+    // An early version wrote the start of a segment before there was room for it, so keyframes that were
+    // refused while a save held everything went on filling the disk.
+    let held = Config { packets: 10000, bytes: 20000, keep: 3 * TICKS, tolerance: 0, tracks: 1 }
+    var h = DiskWindow.new(disk(1 << 24), "d", 1, DiskConfig { window: held, segment: 1, buffer: 1 })
+    var refused = 0
+    var hold: u64? = none
+    for n in 0..200u64 {
+        var p = frame(n, 200)
+        p.flags = KEY
+        if n == 60 {
+            hold = some(h.open(3 * TICKS)!.save)
+        }
+        refused += if h.push(p, payload(p)) == Status.Full { 1 } else { 0 }
+    }
+    println("{refused > 100} {h.usage().most <= 20000} {h.files.most_used() <= 20000} {h.close(hold!)}")    // out: true true true Ok
+
+    // 06-CAP-TIME and 06-CAP-ACTUAL: 60 frames a second, a keyframe each second, 3 seconds asked for. The
+    // whole length is kept while the bytes allow it, and what's kept is said when they don't.
+    for bytes in [1000000usize, 30000] {
+        let c = Config { packets: 10000, bytes: bytes, keep: 3 * TICKS, tolerance: 0, tracks: 1 }
+        var w = DiskWindow.new(disk(1 << 24), "d", 1, DiskConfig { window: c, segment: 1 })
+        var m = Window.new(c, 1)
+        for n in 0..1230u64 {
+            let p = frame(n, 200)
+            assert(w.push(p, payload(p)) == Status.Ok and m.push(p, payload(p)) == Status.Ok)
+        }
+        let u = w.usage()
+        let s = w.open(3 * TICKS)!.selection
+        println("{u.kept * 10 / TICKS} tenths kept, {(s.end - s.from) * 10 / TICKS} saved, {s.flags}, {u.segments} segments")
+        println("{(m.open(3 * TICKS)!.selection.from - s.from) * 10 / TICKS}")
+    }
+    // out: 30 tenths kept, 30 saved, 0, 4 segments
+    // out: 0
+    // out: 15 tenths kept, 15 saved, 1, 2 segments
+    // out: -10
+
+    // 06-RET-PROTECT: a save is opened and 20 seconds more are recorded before it's read. Its segments are
+    // there until it's been read, and go after that.
+    let c = Config { packets: 10000, bytes: 1000000, keep: 3 * TICKS, tolerance: 0, tracks: 1 }
+    var w = DiskWindow.new(disk(1 << 24), "d", 1, DiskConfig { window: c, segment: 1, buffer: 1000 })
+    for n in 0..300u64 {
+        let p = frame(n, 200)
+        assert(w.push(p, payload(p)) == Status.Ok)
+    }
+    let o = w.open(3 * TICKS)!
+    let before = w.files.list("d")!
+    for n in 300..1500u64 {
+        let p = frame(n, 200)
+        assert(w.push(p, payload(p)) == Status.Ok)
+    }
+    println("{before.all(|name| w.files.names("d").contains(name))} {w.usage().segments}")    // out: true 23
+    var bytes = List<u8>()
+    var read = 0
+    while let ok(p) = w.next(o.save, mut bytes) {
+        assert(bytes == payload(p) and p.id == u64.wrap(o.selection.start / FRAME) + u64.wrap(read))
+        read += 1
+    }
+    let more = frame(1500, 200)
+    assert(w.push(more, payload(more)) == Status.Ok)
+    println("{read} {before.any(|name| w.files.names("d").contains(name))} {w.usage().segments}")    // out: 180 false 4
+    // One that's closed without being read lets go at once too.
+    let early = w.open(3 * TICKS)!
+    println("{w.close(early.save)} {w.close(early.save)} {w.close(77)}")    // out: Ok Stale BadHandle
+
+    // When the disk is full of others' files, the oldest is given up, and what's kept is said.
+    let small = Config { packets: 10000, bytes: 1000000, keep: 10 * TICKS, tolerance: 0, tracks: 1 }
+    var f = DiskWindow.new(disk(100000), "d", 1, DiskConfig { window: small, segment: 1, buffer: 1000 })
+    var full = 0
+    for n in 0..1200u64 {
+        let p = frame(n, 200)
+        if f.push(p, payload(p)) != Status.Ok {
+            full += 1
+        }
+    }
+    let u = f.usage()
+    println("{full} dropped, {u.kept / TICKS} s kept, {u.errors > 0} {is_full(u.last_error!)}, {f.files.used() <= 100000}")    // out: 0 dropped, 6 s kept, true true, true
+    let last = f.open(TICKS)!
+    var good = 0
+    while let ok(p) = f.next(last.save, mut bytes) {
+        good += if bytes == payload(p) { 1 } else { -1000 }
+    }
+    println("{good} read back")    // out: 60 read back
+    f.remove_all()!
+    println("{f.files.list("d")!} {f.files.used()}")    // out: [] 0
+
+    // One store has a folder at a time, and a link in place of it is refused.
+    var shared = disk(1000)
+    claim(mut shared, "d")!
+    if let err(StoreError.InUse) = claim(mut shared, "d") {
+        println("in use")    // out: in use
+    }
+    shared.put("link", Kind.Link, [])
+    if let err(StoreError.NotAFolder) = claim(mut shared, "link") {
+        println("not a folder")    // out: not a folder
+    }
+    println("{parse_segment(segment_name(u64.MAX, 7))} {parse_segment("0000000000000001-00000001.segment")}")
+    // out: some((18446744073709551615, 7)) some((1, 1))
+    println("{parse_segment("0000000000000001-1.segment")} {parse_segment("holiday.segment")} {parse_segment("")}")    // out: none none none
+
+    // 06-CAP-BUDGET: 20 Mbps for 120 s is 300,000,000 bytes of video and no more than that. Sound, the
+    // lead-in, what's written beside the packets, room for spikes and what a store has in segments besides
+    // are each their own.
+    let plan = Plan {
+        video: 20000000, audio: 192000, audio_tracks: 2, keep: 120 * TICKS, keyframes: 2 * TICKS, frames: Rate { num: 60 },
+        audio_packet: TICKS / 48000 * 1024, over: 10,
+    }
+    let b = budget(plan)!
+    println("{b}")
+    // out: Budget { video: 300000000, audio: 5760000, lead_in: 5096000, metadata: 825528, spikes: 30500000, segments: 15425872 }
+    println("{b.total()} {b.total() == b.video + b.audio + b.lead_in + b.metadata + b.spikes + b.segments}")    // out: 357607400 true
+    println("{budget(Plan { video: 1 << 60, keep: TICKS, keyframes: 0, frames: Rate { num: 60 } })}")    // out: none
+    println("{budget(Plan { video: 1000, keep: i64.MAX, keyframes: TICKS, frames: Rate { num: 60 } })}")    // out: none
+    stores()
+}
+
+fn stores() {
+    // A store of exactly that size always has the length that was asked for, whatever the bitrate, the
+    // length, the keyframes, the B-frames and the sound, and how large a keyframe is next to the others. The
+    // rates and the segments are a fiftieth of real ones.
+    var short = List<String>()
+    var count: usize = 0
+    for (mbps, seconds) in [(2u64, 10i64), (4, 10), (4, 15), (8, 15), (8, 30), (20, 30)] {
+        for keyframes in [30i64, 120, 150] {
+            for tracks in [0u32, 2] {
+                let p = Plan {
+                    video: mbps * 20000, audio: 3200, audio_tracks: tracks, keep: seconds * TICKS, keyframes: keyframes * FRAME, frames: Rate { num: 60 },
+                    audio_packet: TICKS / 48000 * 1024, segment: SEGMENT / 50,
+                }
+                let key = [15u64, 50, 85][count % 3]
+                let (least, refused) = filled(p, if count % 2 == 0 { 0 } else { 2 }, key)
+                count += 1
+                if least < p.keep or refused > 0 {
+                    short.push("{mbps} Mbps, {seconds} s, a keyframe each {keyframes}: {least / FRAME} frames, {refused} refused")
+                }
+            }
+        }
+    }
+    println("{count} stores, {short}")    // out: 36 stores, []
+    // And one as it's used.
+    let real = Plan { video: 2000000, audio: 192000, audio_tracks: 1, keep: 10 * TICKS, keyframes: 2 * TICKS, frames: Rate { num: 60 }, audio_packet: TICKS / 100 }
+    let (least, refused) = filled(real, 0, 40)
+    println("{least >= real.keep} {refused}")    // out: true 0
+    // Segments larger than such a store has room for are made smaller, so that it still keeps something.
+    let small = DiskWindow.new(disk(1 << 24), "d", 1, DiskConfig { window: Config { packets: 100000, bytes: 1 << 20, keep: 10 * TICKS, tolerance: 0, tracks: 1 } })
+    println("{recorded(small, 3600)}")    // out: true
+}
+
+/// What's wrong with a packet.
+enum Wrong {
+    /// It's decoded at the time of the one before it.
+    Time
+    /// Its bytes aren't as many as it says.
+    Length
+    /// It's larger than all the room there is.
+    Size
+    /// It's a sound that says it can't be decoded by itself.
+    Sound
+}
+
+/// The answers to nine frames with keyframes at 0 and 6, the third of which has something wrong with it, or
+/// comes after a sound that has, and the frames of a save of them.
+fn spoiled<R: Replay>(w: mut R, wrong: Wrong) -> String {
+    var said = List<Status>()
+    for n in 0..9u64 {
+        var p = frame(n, if n == 2 and wrong == Wrong.Size { 30000 } else { 200 })
+        p.flags = if n % 6 == 0 { KEY } else { 0 }
+        var data = payload(p)
+        if n == 2 {
+            match wrong {
+                Time => {
+                    p.pts = FRAME
+                    p.dts = FRAME
+                }
+                Length => _ = data.pop(),
+                Size => {}
+                Sound => {
+                    var sound = p
+                    sound.track = 1
+                    said.push(w.push(sound, data))
+                }
+            }
+        }
+        said.push(w.push(p, data))
+    }
+    let save = w.open(3 * TICKS)!.save
+    var got = List<u64>()
+    var into = List<u8>()
+    while let ok(p) = w.next(save, mut into) {
+        got.push(p.id)
+    }
+    return "{said} {got}"
+}
+
+/// Records at a plan's bitrate, over it as far as it allows, for three times its length, in a store with
+/// exactly the room `budget` says. A keyframe has so many hundredths of its group's bytes. Gives the least
+/// the store kept from when so much had come, and how many packets it refused.
+fn filled(p: Plan, b_frames: i64, key: u64) -> (i64, u64) {
+    let c = Config { packets: 1 << 20, bytes: usize.wrap(budget(p)!.total()), keep: p.keep, tolerance: 0, tracks: 3 }
+    var w = DiskWindow.new(disk(c.bytes * 2), "d", 1, DiskConfig { window: c, segment: p.segment })
+    let each = p.keyframes / FRAME
+    let group = p.video * u64(100 + p.over) / 100 * u64.wrap(each) / 60 / 8
+    let first = group * key / 100
+    let rest = (group - first) / u64.wrap(each - 1)
+    let sound = p.audio * u64.wrap(p.audio_packet) / u64.wrap(TICKS) / 8
+    var least = i64.MAX
+    var heard: i64 = 0
+    for i in 0..p.keep / FRAME * 3 {
+        // In the order they're decoded: a frame that others need, and then those shown before it.
+        let since = (i - 1) % (b_frames + 1)
+        let shown: i64 = if i == 0 { 0 } else if since == 0 { i + b_frames } else { i - 1 }
+        let at = (i - b_frames.min(1)) * FRAME
+        while p.audio_tracks > 0 and heard <= at {
+            for t in 1..p.audio_tracks + 1 {
+                put(mut w, Packet { id: 0, pts: heard, dts: heard, duration: p.audio_packet, size: u32.wrap(sound), track: u8.wrap(t), flags: KEY, reserved: 0 })
+            }
+            heard += p.audio_packet
+        }
+        let is_key = shown % each == 0
+        put(mut w, Packet {
+            id: u64.wrap(shown), pts: shown * FRAME, dts: at, duration: FRAME, size: u32.wrap(if is_key { first } else { rest }), track: 0,
+            flags: if is_key { KEY } else { 0 }, reserved: 0,
+        })
+        // Three frames are the most that some shown before the last one haven't come.
+        if at > p.keep + 3 * FRAME and i % 7 == 0 {
+            least = least.min(w.usage().kept)
+        }
+    }
+    return (least, w.counts().refused + w.counts().full + w.counts().undecodable)
+}
+
+fn put(w: mut DiskWindow<FakeFiles>, p: Packet) {
+    _ = w.push(p, [0; usize(p.size)])
+}
+
+/// Whether a store always has something of a steady recording of 1,000 bytes a frame.
+fn recorded(w: own DiskWindow<FakeFiles>, frames: u64) -> bool {
+    var store = w
+    for i in 0..frames {
+        put(mut store, frame(i, 1000))
+        if store.usage().kept < (i64.wrap(i) * FRAME).min(5 * TICKS) {
+            return false
+        }
+    }
+    return true
+}
+
+/// Frame `n` of a steady recording, with a keyframe each second.
+fn frame(n: u64, size: u32) -> Packet {
+    let at = i64.wrap(n) * FRAME
+    return Packet { id: n, pts: at, dts: at, duration: FRAME, size: size, track: 0, flags: if n % 60 == 0 { KEY } else { 0 }, reserved: 0 }
+}

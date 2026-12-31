@@ -1,0 +1,69 @@
+// What makes things up for tests isn't in a program that didn't ask for it. The packages have encoders,
+// devices, disks, networks, pictures and sound that are made up, as packages/media/README.md says, and no
+// other module of theirs imports one. This reads what each imports.
+import std.fs.{read_text, walk}
+
+const PACKAGES: [str; 3] = ["media", "ffmpeg", "winmedia"]
+
+// Modules, a folder of them, and one function in a module that isn't made up.
+const MADE_UP: [str; 6] = ["media.synthetic", "media.audio_synthetic", "media.fake", "media.picture.scene", "ffmpeg.sample", "winmedia.scripted"]
+
+fn is_made_up(name: String) -> bool {
+    return MADE_UP.any(|m| name == m or name.starts_with("{m}."))
+}
+
+// The full names of what a module of `package` imports: `media.time` and `media.time.TICKS`.
+fn imported(package: String, text: String) -> List<String> {
+    var out = List<String>()
+    for part in "\n{text.replace("\r", "")}".split("\nimport ")[1..] {
+        let line = part[..part.find("\n") ?? part.len()]
+        let path = line[..line.find(".\{") ?? line.find(" ") ?? line.len()]
+        let first = path[..path.find(".") ?? path.len()]
+        // A package's own modules are named from its own folder.
+        let is_whole = first == "std" or first == "replay" or PACKAGES.any(|p| first == p)
+        let whole = if is_whole { path.copy() } else { "{package}.{path}" }
+        out.push(whole.copy())
+        if let start = part.find(".\{") {
+            for name in part[start + 2..part.find("\}")!].split(",") {
+                out.push("{whole}.{name.trim()}")
+            }
+        }
+        // With the module's own name, anything in it can be used.
+        if whole == "media.picture" and text.contains("picture.scene(") {
+            out.push("media.picture.scene")
+        }
+    }
+    return out
+}
+
+fn main() {
+    // That it finds them, however they're written.
+    println("{imported("media", "import fake.gpu.\{Gpu\}\nimport picture.\{mark, scene\}\nimport std.fs\n").filter(|n| is_made_up(n))}")
+    // out: [media.fake.gpu, media.fake.gpu.Gpu, media.picture.scene]
+    println("{imported("ffmpeg", "import sample\nimport media.\{fake\}\nimport media.picture\n\nfn f() \{\n    picture.scene(1, 2, 2)\n\}").filter(|n| is_made_up(n))}")
+    // out: [ffmpeg.sample, media.fake, media.picture.scene]
+    println("{imported("winmedia", "import media.synthetics\nimport media.picture.\{mark\}\n").filter(|n| is_made_up(n))}")    // out: []
+
+    for package in PACKAGES {
+        let root = "packages/{package}"
+        var count = 0
+        for e in walk(root)! {
+            let at = e.path.replace("\\", "/")
+            if not at.ends_with(".calx") or at.contains("/tests/") {
+                continue
+            }
+            let name = at[at.find(root)! + "packages/".len()..at.len() - ".calx".len()].replace("/", ".")
+            count += 1
+            if is_made_up(name) {
+                continue
+            }
+            for i in imported(String(package), read_text(at)!!) {
+                if is_made_up(i) {
+                    println("{at} imports {i}")
+                }
+            }
+        }
+        // Every package was found, and has more modules than those that make things up.
+        assert(count > 5, package)
+    }
+}

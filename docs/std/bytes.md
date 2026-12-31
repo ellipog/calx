@@ -15,6 +15,9 @@ fn main() {
     println(bytes.hex(data))                       // out: 89504e4700000100
     println("{bytes.u32_be(data, 4)}")              // out: 256
     println(bytes.base64([77u8, 97, 110]))          // out: TWFu
+    var line = "Basic ".to_bytes()
+    bytes.put_base64(mut line, [77u8, 97])
+    println(String.from_utf8(line)!)                 // out: Basic TWE=
     println("{bytes.from_base64("TWE=")}")          // out: some([77, 97])
     println("{bytes.find(data, [78u8, 71])}")       // out: some(2)
     var out: List<u8> = []
@@ -31,8 +34,10 @@ fn main() {
 | `hex(bytes)` | Lowercase hex digits, two for each byte |
 | `from_hex(text)` | The bytes, from hex digits in either case, or `none` when the text has an odd number of them or anything else |
 | `base64(bytes)` | Base64 with `+`, `/` and `=` padding, as MIME, PEM and data URLs write it (RFC 4648) |
+| `put_base64(mut out, bytes)` | Appends the ASCII bytes of `base64(bytes)` to a `List<u8>` |
 | `from_base64(text)` | The bytes, with or without the padding, or `none` |
 | `base64_url(bytes)` | URL-safe base64, with `-` and `_` and no padding, as JSON Web Tokens and URLs write it |
+| `put_base64_url(mut out, bytes)` | Appends the ASCII bytes of `base64_url(bytes)` to a `List<u8>` |
 | `from_base64_url(text)` | The bytes, with or without padding, or `none` |
 | `base32(bytes)` | Base32, uppercase, with `=` padding to a multiple of 8, as authenticator (TOTP) seeds write it (RFC 4648) |
 | `from_base32(text)` | The bytes, from base32 in either case, with or without the padding, or `none` |

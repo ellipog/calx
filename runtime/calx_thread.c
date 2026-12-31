@@ -202,8 +202,12 @@ static void q_wait_until(cx_queue* q, int limited, cx_u64 limit) {
  * hold blocks its heap's reset frees, one taken from it blocks of the program's that a panic would
  * leak, and an end made of it a count of the program's queue that a panic would never give back
  * (CLX-74). */
+static int q_external(const cx_queue* q) {
+    return __builtin_expect(cx_in_plugin(), 0) && !cx_ph_mine(q);
+}
+
 static void q_mine(const cx_queue* q, const char* at) {
-    if (__builtin_expect(cx_in_plugin(), 0) && !cx_ph_mine(q)) {
+    if (q_external(q)) {
         cx_panic_text(at, "a plugin's call can't use a queue made outside it, whose messages would outlive its heap; "
                           "give back what it would send");
     }
@@ -273,7 +277,10 @@ cx_Sender cx_queue_sender(const cx_Receiver* r) {
 
 cx_Sender cx_queue_share_sender(const cx_Sender* s) {
     cx_queue* q = s->q;
-    q_mine(q, "std.thread");
+    if (q_external(q)) {
+        cx_panic_text("std.thread", "a plugin's call can't share a sender for a queue made outside it. "
+                                    "Copying a value that holds a sender shares it too. Return the data for the host to send");
+    }
     q_lock(q);
     q->senders++;
     q_unlock(q);

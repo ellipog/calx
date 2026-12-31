@@ -1,0 +1,241 @@
+// What `calx check`, `test`, `effects` and `replay` do with a file that's missing, damaged, empty
+// or refused, with options they don't have, and with nothing chosen: each says what's wrong, in text and
+// in JSON, and none ends as if it had done what it was asked. And `calx test` with a test that never ends,
+// and killed in the middle of one.
+// mode: once
+// file: main.calx
+import std.env.{os, variable}
+import std.fs.{exists, make_dir, remove_dir_all, remove_file, set_mode, temp_dir, write, write_text}
+import std.json.{parse}
+import std.path.{join}
+import std.process.{Command, Output, output_all}
+import std.thread.{sleep}
+
+fn command(dir: String, line: String) -> Command {
+    var args = List<String>()
+    for w in line.split("|") {
+        args.push(w.trim().copy())
+    }
+    return Command.new(variable("CALX") ?? String("calx")).args(args).dir(dir)
+}
+
+fn lines(o: Output) -> List<String> {
+    var all = List<String>()
+    for l in "{o.text()}{o.error_text()}".lines() {
+        all.push(l.copy())
+    }
+    return all
+}
+
+// Runs each, and gives how each ended with the first line it said.
+fn show(dir: String, all: List<String>) {
+    var commands = List<Command>()
+    for c in all {
+        commands.push(command(dir, c))
+    }
+    for (i, o) in output_all(commands, 4)!.enumerate() {
+        let said = lines(o)
+        println("{o.status.code ?? -1} {all[i].replace(" | ", " ")}: {if said.is_empty() { String("nothing") } else { said[0].copy() }}")
+    }
+}
+
+// A line without the time at its end.
+fn untimed(l: String) -> String {
+    return match l.split_once(" (") {
+        some((said, _)) => said,
+        none => l.copy(),
+    }
+}
+
+fn wait_for(path: String) {
+    for _ in 0..2000 {
+        if exists(path) {
+            return
+        }
+        unsafe {
+            sleep(10000000)
+        }
+    }
+    panic("{path} never came")
+}
+
+const GOOD: str = #"
+    import std.check.{property}
+
+    @deterministic
+    fn twice(n: i64) -> i64 {
+        return n % 1000 * 2
+    }
+
+    @property
+    fn even(n: i64) -> bool {
+        return twice(n) % 2 == 0
+    }
+
+    @test
+    fn adds() {
+        assert(twice(2) == 4)
+    }
+    "#
+
+const SLOW: str = #"
+    import std.env.{variable}
+    import std.fs.{write_text}
+    import std.thread.{sleep}
+
+    @test
+    fn never_ends() {
+        println("on its way")
+        write_text("began", "")!
+        unsafe {
+            sleep(if variable("HURRY") == none { 3000000000 } else { 0 })
+        }
+        write_text("ended", "")!
+    }
+
+    @test
+    fn quick() {
+        assert(1 + 1 == 2)
+    }
+    "#
+
+fn main() {
+    let dir = temp_dir()!
+    let windows = os() == "windows"
+    let wide = join(dir.copy(), "wide räume")
+    make_dir(wide)!
+    write_text(join(wide.copy(), "größe.calx"), GOOD)!
+    write_text(join(dir.copy(), "slow.calx"), SLOW)!
+    write(join(dir.copy(), "utf16.calx"), [0xFFu8, 0xFE, 0x66, 0, 0x6E, 0].to_list())!
+    var latin = List<u8>()
+    latin.extend("// ".to_bytes())
+    latin.extend([0xE9u8, 0x0A])
+    latin.extend("fn main() \{\n    println(\"".to_bytes())
+    latin.extend([0xE9u8])
+    latin.extend("\")\n\}\n".to_bytes())
+    write(join(dir.copy(), "latin.calx"), latin)!
+    write_text(join(dir.copy(), "cut.calx"), "fn main() \{\n    println(\"a")!
+    write_text(join(dir.copy(), "empty.calx"), "")!
+    let refused = join(dir.copy(), "refused.calx")
+    write_text(refused, GOOD)!
+    if windows {
+        _ = Command.new("icacls").args([refused.copy(), "/deny", "*S-1-1-0:(R)"]).output()!
+    } else {
+        set_mode(refused, 0)!
+    }
+
+    // How each ends, for each.
+    let files: List<str> = ["wide räume/größe.calx", "nowhere.calx", "wide räume", "utf16.calx", "latin.calx", "cut.calx", "empty.calx", "refused.calx"]
+    println("good, missing, a folder, UTF-16, Latin-1, cut short, empty, refused, an unknown option, no file")
+    for tool in ["check", "effects", "test", "test | --seed | 7", "test | --affected | --explain", "test | --all | --no-cache", "replay"] {
+        var commands = List<Command>()
+        for f in files {
+            commands.push(command(dir, "{tool} | {f}"))
+        }
+        commands.push(command(dir, "{tool} | wide räume/größe.calx | --nonsense"))
+        commands.push(command(dir, String(tool)))
+        var ended = List<i32>()
+        for (i, o) in output_all(commands, 5)!.enumerate() {
+            ended.push(o.status.code ?? -1)
+            assert(o.status.success() or not lines(o).is_empty(), "{tool} {i} says nothing")
+        }
+        println("{tool.replace(" | ", " ")}: {ended}")
+    }
+
+    // What's said.
+    show(dir, ["check | nowhere.calx", "check | refused.calx", "check | utf16.calx", "check | latin.calx", "test | empty.calx", "replay | nowhere.log", "replay | empty.calx", "test | --seed", "test | --seed=x | slow.calx", "test | --inputs | 0 | slow.calx", "test | --workers | 1025 | slow.calx", "test | --timeout | 0 | slow.calx", "test | --replay | 1-1-0 | slow.calx", "test | slow.calx | no_such", "test | --affected | slow.calx | no_such"])
+
+    // The same as JSON: every line reads back, also those that hold text that isn't UTF-8.
+    for f in ["nowhere.calx", "utf16.calx", "latin.calx", "cut.calx"] {
+        for tool in ["check", "test"] {
+            let o = command(dir, "{tool} | --json | {f}").output()!
+            assert(not o.status.success())
+            let text = String.from_utf8(o.stdout) ?? panic("{tool} --json {f} isn't UTF-8")
+            for l in text.lines() {
+                assert(parse(l)!.get("message") != none, l)
+            }
+        }
+    }
+
+    // Kept inputs that are damaged fail their test rather than being passed over.
+    for damaged in [[0xFFu8, 0xFF].to_list(), "even_holds not-an-input\n".to_bytes()] {
+        write(join(wide.copy(), "größe.cases"), damaged)!
+        show(dir, ["test | wide räume/größe.calx | even"])
+        for l in lines(command(dir, String("test | wide räume/größe.calx | even")).output()!) {
+            // Not the place in std it's found at, nor the folder it was in.
+            if let at = l.find("größe.cases`") {
+                println("  {l[at..]}")
+            }
+        }
+    }
+    remove_file(join(wide.copy(), "größe.cases"))!
+
+    // A test that never ends is ended, with what it wrote, and isn't a pass.
+    let ended = command(dir, String("test | --timeout=1 | slow.calx")).output()!
+    println("{ended.status.code ?? -1}")
+    for l in ended.text().lines() {
+        println("  {untimed(l)}")
+    }
+    let timed = parse(command(dir, String("test | --json | --timeout | 1 | slow.calx")).output()!.text().lines()[0])!
+    println("{timed.get("result")!} {timed.get("status")!} {timed.get("timeout")!} {timed.get("output")!}")
+
+    // Killed while a test runs: the test ends with it, except on macOS, which has no way to, and nothing counts as passed.
+    remove_file(join(dir.copy(), "began"))!
+    let child = command(dir, String("test | --affected | slow.calx")).spawn()!
+    wait_for(join(dir.copy(), "began"))
+    child.kill()
+    unsafe {
+        sleep(3500000000)
+    }
+    println("{exists(join(dir.copy(), "ended")) and os() != "macos"}")
+    let after = command(dir, String("test | --affected | --explain | slow.calx")).env("HURRY", "1").output()!
+    for l in after.text().lines() {
+        println("{after.status.code ?? -1} {untimed(l)}")
+    }
+
+    if windows {
+        _ = Command.new("icacls").args([refused.copy(), "/remove:d", "*S-1-1-0"]).output()!
+    } else {
+        set_mode(refused, 0o600)!
+    }
+    remove_dir_all(dir)!
+    // out: good, missing, a folder, UTF-16, Latin-1, cut short, empty, refused, an unknown option, no file
+    // out: check: [0, 1, 1, 1, 1, 1, 0, 1, 2, 2]
+    // out: effects: [0, 1, 1, 1, 1, 1, 0, 1, 2, 2]
+    // out: test: [0, 1, 1, 1, 1, 1, 1, 1, 2, 2]
+    // out: test --seed 7: [0, 1, 1, 1, 1, 1, 1, 1, 2, 2]
+    // out: test --affected --explain: [0, 1, 1, 1, 1, 1, 1, 1, 2, 2]
+    // out: test --all --no-cache: [0, 1, 1, 1, 1, 1, 1, 1, 2, 2]
+    // out: replay: [3, 2, 2, 3, 3, 3, 3, 2, 2, 2]
+    // out: 1 check nowhere.calx: calx: can't read nowhere.calx
+    // out: 1 check refused.calx: calx: can't read refused.calx
+    // out: 1 check utf16.calx: utf16.calx:1:1: error: this file is UTF-16; save it as UTF-8
+    // out: 1 check latin.calx: latin.calx:3:14: error: the byte 0xE9 here isn't UTF-8, which a source file is; save the file as UTF-8, or keep bytes in an array, such as `[0xFFu8]`
+    // out: 1 test empty.calx: calx: empty.calx has no tests; a test is a function marked `@test`
+    // out: 2 replay nowhere.log: calx replay: can't read nowhere.log: not found
+    // out: 3 replay empty.calx: calx replay: empty.calx is not a log of std.replay
+    // out: 2 test --seed: calx: --seed takes a whole number of up to 64 bits, or `random`
+    // out: 2 test --seed=x slow.calx: calx: --seed takes a whole number of up to 64 bits, or `random`
+    // out: 2 test --inputs 0 slow.calx: calx: --inputs takes how many inputs each property is tried with
+    // out: 2 test --workers 1025 slow.calx: calx: --workers takes how many workers `parallel for` has, 1 to 1024
+    // out: 2 test --timeout 0 slow.calx: calx: --timeout takes how many seconds a test may run, 1 to 86400
+    // out: 2 test --replay 1-1-0 slow.calx: calx: --replay is for one test; name it after the file
+    // out: 1 test slow.calx no_such: calx: no test's name holds `no_such`
+    // out: 1 test --affected slow.calx no_such: calx: no test's name holds `no_such`
+    // out: 1 test wide räume/größe.calx even: FAIL  even_holds: exit status 101
+    // out:   größe.cases` isn't UTF-8
+    // out: 1 test wide räume/größe.calx even: FAIL  even_holds: exit status 101
+    // out:   größe.cases` holds a case that isn't one: even_holds not-an-input
+    // out: 1
+    // out:   FAIL  never_ends: still running after 1 s
+    // out:       on its way
+    // out:   ok    quick
+    // out:   1 passed, 1 failed
+    // out: "failed" 124 true "on its way\n"
+    // out: false
+    // out: 0 run   never_ends: it always runs, as it can use files
+    // out: 0 run   quick: it hasn't run before
+    // out: 0 ok    never_ends
+    // out: 0 ok    quick
+    // out: 0 2 passed, 0 failed
+}

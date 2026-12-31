@@ -1,0 +1,391 @@
+/// The replay window for a program in another language, built with
+///
+///     calx build --cdylib examples/replay/exports.calx -o replay.dll
+///
+/// which writes `replay.h` beside it. One thread of the program calls `calx_init` and `replay_start`
+/// before anything else is called, and `replay_end` and `calx_shutdown` last. Any thread can call the
+/// rest: one call is done at a time.
+///
+/// Every function gives a status, which is 0 when it did what it's for. Windows and saves are
+/// numbers, and one that was given back, or never given out, is told apart from one that's in use.
+/// The library keeps no pointer it's given, and gives out none.
+///
+/// | Status | Means |
+/// | --- | --- |
+/// | 0 | Done |
+/// | 1, 2 | The number of the window or the save was never given out; it was given back |
+/// | 3 | An argument can't be right, such as a null pointer |
+/// | 4 | The packet can't be right, or can't follow the ones before it. It was dropped |
+/// | 5 | There's no room, as a save still needs what the room is taken by. The packet was dropped |
+/// | 6 | The video packet can't be decoded, as what it may need never came or was dropped. It was dropped too |
+/// | 7 | There's nothing that can be played, or nothing more in the save |
+/// | 8 | Every save or window there can be at once is open |
+/// | 9 | The window was stopped, or the library wasn't started |
+/// | 10 | The program was built for another version of the library |
+/// | 11 | The buffer is smaller than the packet, which hasn't been taken |
+/// | 12 | Something went wrong inside the library, which does nothing until `calx_init` |
+///
+/// A video packet that's dropped, whatever for, may be what the ones after it are made from. So those get
+/// 6 until a keyframe comes, and a program that's given 3, 4, 5 or 6 for one asks its encoder for that.
+/// With a null `packet` there's nothing to drop, so the library doesn't know that one is missing.
+import std.memory.{Global}
+import std.random.{Random}
+
+import packet.{Config, Counts, Packet, SAVES, Selection, Status}
+import window.{Window}
+
+/// The version of all that's declared here but `replay_config`, which can grow by itself.
+const VERSION: u32 = 1
+
+/// How many windows there can be at once.
+const WINDOWS: usize = 16
+
+/// How much a window holds. New fields go at its end, so a program built for an older library says
+/// with `struct_size` which ones it has, and the rest are as if they weren't there.
+@repr(c, "replay_config")
+struct HostConfig {
+    /// `sizeof(replay_config)`.
+    struct_size: u32
+    /// The most saves that can be open at once, up to 16.
+    saves: u32
+    /// The most packets, up to 16,777,216, and the most bytes in all of them, up to 1 TB. A window takes
+    /// this much memory at once. If the system doesn't give it the library ends with 12, and one that gives
+    /// more than it has may end the program.
+    packets: u64
+    bytes: u64
+    /// How long to keep, and the longest silence or stutter that isn't a gap, in ticks of
+    /// 1/705,600,000 of a second.
+    keep: i64
+    tolerance: i64
+    /// How many tracks there are, video included, up to 5.
+    tracks: u32
+    /// 0.
+    reserved: u32
+}
+
+/// The size `replay_config` had at first, which none is smaller than.
+const FIRST_SIZE: u32 = 48
+
+impl HostConfig {
+    /// Reads a program's, which may be older or newer than this one: a field it doesn't have is 0, and
+    /// one that's not known here is left where it is. None if it's smaller than any there ever was.
+    unsafe fn from(config: *const HostConfig) -> HostConfig? {
+        let size = unsafe { config.cast<u32>().read() }
+        if size < FIRST_SIZE {
+            return none
+        }
+        var h = HostConfig { struct_size: 0, saves: 0, packets: 0, bytes: 0, keep: 0, tolerance: 0, tracks: 0, reserved: 0 }
+        unsafe {
+            let to = addr_of(mut h)
+            let known = to.add(1).addr() - to.addr()
+            to.cast<u8>().copy_from(config.cast<u8>(), known.min(usize(size)))
+        }
+        return some(h)
+    }
+}
+
+/// A packet, and where its bytes are.
+@repr(c, "replay_item")
+struct Item {
+    packet: Packet
+    bytes: *const u8
+    /// How many bytes there are.
+    size: u64
+}
+
+/// Room for a window, and how many times it has been given out.
+struct Place {
+    generation: u32
+    window: Box<Window>?
+}
+
+struct Windows {
+    places: List<Place>
+}
+
+impl Windows {
+    fn find(self, number: u64) -> usize ! Status {
+        let (index, generation) = (usize(u32.wrap(number)), u32.wrap(number >> 32))
+        if index >= self.places.len() or generation == 0 or generation > self.places[index].generation {
+            fail Status.BadHandle
+        }
+        if generation < self.places[index].generation or self.places[index].window == none {
+            fail Status.Stale
+        }
+        return index
+    }
+}
+
+/// Starts the library for a program built with version `version` of its header, which is 1. No other
+/// thread calls anything until it returns.
+@export_c(on_panic: 12)
+fn replay_start(version: u32) -> i32 {
+    if version != VERSION {
+        return i32(Status.BadVersion)
+    }
+    // Before the first `put` there's nothing to wait for, so two threads that came here at once would
+    // each make a table, and one of them would be lost. That's why one thread starts the library.
+    var w = unsafe { Global<Windows>.take() } ?? Windows { places: [] }
+    if w.places.is_empty() {
+        // Numbers start somewhere else each time, so one from before the library was started again
+        // isn't taken for a new window's.
+        var r = Random.system()
+        let first = (r.next_u32() & 0x3fffffff) | 1
+        for _ in 0..WINDOWS {
+            w.places.push(Place { generation: first, window: none })
+        }
+    }
+    unsafe { Global.put(w) }
+    return i32(Status.Ok)
+}
+
+/// Frees every window. Their numbers, and their saves', mean nothing from then on. New ones can still be
+/// made, without another `replay_start`.
+@export_c(on_panic: 12)
+fn replay_end() -> i32 {
+    var w = unsafe { Global<Windows>.take() } else return i32(Status.Stopped)
+    for i in 0..w.places.len() {
+        if w.places[i].window != none {
+            w.places[i].window = none
+            w.places[i].generation += 1
+        }
+    }
+    unsafe { Global.put(w) }
+    return i32(Status.Ok)
+}
+
+/// Makes a window and writes its number to `window`. All the memory it will ever use is allocated
+/// here.
+@export_c(on_panic: 12)
+fn replay_window_new(config: *const HostConfig, window: *u64) -> i32 {
+    let bad = unsafe { config.is_null() or window.is_null() }
+    if bad {
+        return i32(Status.BadArgument)
+    }
+    let h = unsafe { HostConfig.from(config) } else return i32(Status.BadVersion)
+    let c = Config {
+        packets: usize.wrap(h.packets), bytes: usize.wrap(h.bytes), keep: h.keep, tolerance: h.tolerance, tracks: usize(h.tracks),
+    }
+    if not c.is_valid() or usize(h.saves) > SAVES or h.reserved != 0 {
+        return i32(Status.BadArgument)
+    }
+    var w = unsafe { Global<Windows>.take() } else return i32(Status.Stopped)
+    var status = Status.Busy
+    for i in 0..w.places.len() {
+        if w.places[i].window == none {
+            w.places[i].window = some(Box(Window.new(c, usize(h.saves))))
+            unsafe { window.write(u64(w.places[i].generation) << 32 | u64(i)) }
+            status = Status.Ok
+            break
+        }
+    }
+    unsafe { Global.put(w) }
+    return i32(status)
+}
+
+/// Frees a window and its saves.
+@export_c(on_panic: 12)
+fn replay_window_free(window: u64) -> i32 {
+    var w = unsafe { Global<Windows>.take() } else return i32(Status.Stopped)
+    var status = Status.Ok
+    match w.find(window) {
+        ok(i) => {
+            w.places[i].window = none
+            w.places[i].generation += 1
+        }
+        err(e) => status = e,
+    }
+    unsafe { Global.put(w) }
+    return i32(status)
+}
+
+/// A window taken out of its place for a call, while other calls wait.
+struct Held {
+    windows: Windows
+    index: usize
+    window: Box<Window>
+}
+
+fn hold(window: u64) -> Held ! Status {
+    var w = unsafe { Global<Windows>.take() } else fail Status.Stopped
+    var status = Status.Stale
+    match w.find(window) {
+        ok(i) => {
+            if let r = w.places[i].window.take() {
+                return Held { windows: w, index: i, window: r }
+            }
+        }
+        err(e) => status = e,
+    }
+    unsafe { Global.put(w) }
+    fail status
+}
+
+impl Held {
+    /// Puts the window back, and gives the status of the call.
+    fn give(own self, status: Status) -> i32 {
+        var w = self.windows
+        w.places[self.index].window = some(self.window)
+        unsafe { Global.put(w) }
+        return i32(status)
+    }
+
+    /// Adds a packet. One without its bytes is refused like one that was cut short, so the window knows
+    /// that it's missing, but it's the pointer that's wrong.
+    unsafe fn push(mut self, item: Item) -> Status {
+        let missing = unsafe { item.bytes.is_null() }
+        let size = if missing { 0usize } else { usize.wrap(item.size) }
+        let status = unsafe { self.window.value.put(item.packet, item.bytes, size) }
+        return if missing and status == Status.BadPacket { Status.BadArgument } else { status }
+    }
+}
+
+/// Adds a packet, with a copy of the `size` bytes at `bytes`. It has to be as long as it says: one with
+/// more or fewer bytes than `packet->size` gets 4.
+@export_c(on_panic: 12)
+fn replay_push(window: u64, packet: *const Packet, bytes: *const u8, size: u64) -> i32 {
+    let bad = unsafe { packet.is_null() }
+    if bad {
+        return i32(Status.BadArgument)
+    }
+    var h = match hold(window) {
+        ok(h) => h,
+        err(e) => return i32(e),
+    }
+    let status = unsafe { h.push(Item { packet: packet.read(), bytes: bytes, size: size }) }
+    return h.give(status)
+}
+
+/// Adds `count` packets, one after another, and writes to `statuses` how each went, which is what
+/// `replay_push` would have given for it. One that's refused stops none of those after it: they're
+/// added too, unless they're video that can't be decoded without it, which gets 6.
+///
+/// Gives 0 when all of them were added, and else the first status in `statuses` that isn't 0. When the
+/// call itself can't be right, as for a window that was freed, that's what every one of them is. Only
+/// with 12, or no place for them, are they not written.
+@export_c(on_panic: 12)
+fn replay_push_all(window: u64, items: *const Item, count: u32, statuses: *i32) -> i32 {
+    let (nothing, nowhere) = unsafe { (items.is_null(), statuses.is_null()) }
+    if nowhere and count > 0 {
+        return i32(Status.BadArgument)
+    }
+    var why = Status.BadArgument
+    if not nothing or count == 0 {
+        match hold(window) {
+            ok(held) => {
+                var h = held
+                var first = Status.Ok
+                for i in 0..usize(count) {
+                    let status = unsafe { h.push(items.add(i).read()) }
+                    unsafe { statuses.add(i).write(i32(status)) }
+                    if first == Status.Ok {
+                        first = status
+                    }
+                }
+                return h.give(first)
+            }
+            err(e) => why = e,
+        }
+    }
+    for i in 0..usize(count) {
+        unsafe { statuses.add(i).write(i32(why)) }
+    }
+    return i32(why)
+}
+
+/// Says that nothing before this plays together with what comes next: the encoder was started again,
+/// a device was lost, or the clock jumped.
+@export_c(on_panic: 12)
+fn replay_cut(window: u64) -> i32 {
+    var h = match hold(window) {
+        ok(h) => h,
+        err(e) => return i32(e),
+    }
+    h.window.value.cut()
+    return h.give(Status.Ok)
+}
+
+/// Takes no more packets and opens no more saves. Those that are open can still be read.
+@export_c(on_panic: 12)
+fn replay_stop(window: u64) -> i32 {
+    var h = match hold(window) {
+        ok(h) => h,
+        err(e) => return i32(e),
+    }
+    h.window.value.stop()
+    return h.give(Status.Ok)
+}
+
+/// Picks the last `length` ticks that can be played, writes the save's number to `save` and what it
+/// holds to `selection`, and keeps its packets until they've been read.
+@export_c(on_panic: 12)
+fn replay_save_open(window: u64, length: i64, save: *u64, selection: *Selection) -> i32 {
+    let bad = unsafe { save.is_null() or selection.is_null() }
+    if bad {
+        return i32(Status.BadArgument)
+    }
+    var h = match hold(window) {
+        ok(h) => h,
+        err(e) => return i32(e),
+    }
+    var status = Status.Ok
+    match h.window.value.open(length) {
+        ok(o) => unsafe {
+            save.write(o.save)
+            selection.write(o.selection)
+        },
+        err(e) => status = e,
+    }
+    return h.give(status)
+}
+
+/// Writes the next packet of a save to `packet`, in the order to decode them, and its bytes to
+/// `bytes`, which has room for `room`. With 11 the packet's `size` says how much room it takes.
+@export_c(on_panic: 12)
+fn replay_save_read(window: u64, save: u64, packet: *Packet, bytes: *u8, room: u64) -> i32 {
+    let bad = unsafe { packet.is_null() or bytes.is_null() }
+    if bad {
+        return i32(Status.BadArgument)
+    }
+    var h = match hold(window) {
+        ok(h) => h,
+        err(e) => return i32(e),
+    }
+    var status = Status.Ok
+    match h.window.value.peek(save) {
+        ok(p) => {
+            unsafe { packet.write(p) }
+            if let err(e) = unsafe { h.window.value.take(save, bytes, usize.wrap(room)) } {
+                status = e
+            }
+        }
+        err(e) => status = e,
+    }
+    return h.give(status)
+}
+
+/// Ends a save, whether or not it was read to its end.
+@export_c(on_panic: 12)
+fn replay_save_close(window: u64, save: u64) -> i32 {
+    var h = match hold(window) {
+        ok(h) => h,
+        err(e) => return i32(e),
+    }
+    let status = h.window.value.close(save)
+    return h.give(status)
+}
+
+/// Writes how much a window has taken, turned away and let go to `counts`.
+@export_c(on_panic: 12)
+fn replay_window_counts(window: u64, counts: *Counts) -> i32 {
+    let bad = unsafe { counts.is_null() }
+    if bad {
+        return i32(Status.BadArgument)
+    }
+    let h = match hold(window) {
+        ok(h) => h,
+        err(e) => return i32(e),
+    }
+    unsafe { counts.write(h.window.value.counts()) }
+    return h.give(Status.Ok)
+}

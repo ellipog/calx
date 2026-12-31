@@ -1,0 +1,144 @@
+// docs/guide/callbacks.md does what it says: this follows it on a copy of examples/sound, making each
+// change it shows, building the program in C and running each command, and looks for every line it says
+// comes out. A build that's refused says the same, to the byte, with nothing built before. So a checked
+// callback, its library, a program that calls it, a disk that's late, and a mistake made small and run
+// again all work together.
+// mode: once
+import std.env.{os, variable}
+import std.fs.{list, make_dir, read_text, remove_dir_all, temp_dir, write_text}
+import std.path.{join}
+import std.process.{Command, Output}
+
+// Makes a change, given as a diff's lines.
+fn change(path: String, lines: List<String>) {
+    var from = String()
+    var to = String()
+    for l in lines {
+        assert(l.starts_with("+") or l.starts_with("-"), l)
+        if l.starts_with("-") {
+            from.push_str("{l[1..]}\n")
+        } else {
+            to.push_str("{l[1..]}\n")
+        }
+    }
+    let was = read_text(path)! ?? ""
+    assert(was.split(from).len() == 2, "this isn't in the program once:\n{from}")
+    write_text(path, was.replace(from, to))!
+}
+
+fn calx(dir: String, words: List<String>, cache: String) -> Output {
+    return Command.new(variable("CALX") ?? String("calx")).args(words).dir(dir).env("CALX_CACHE", cache).output()!
+}
+
+fn said(o: Output) -> String {
+    return "{o.text()}{o.error_text()}"
+}
+
+// Builds hosts/host.c with the library there is, and runs it.
+fn host(dir: String) -> String {
+    let windows = os() == "windows"
+    let to = join(dir.copy(), if windows { "host.exe" } else { "host" })
+    var words: List<String> = ["hosts/host.c", "-I.", "-Wall", "-Wextra", "-Werror", "-o", to.copy()]
+    if windows {
+        words.push("sound.lib")
+    } else {
+        words.push(if os() == "macos" { "libsound.dylib" } else { "libsound.so" })
+        words.push("-Wl,-rpath,.")
+    }
+    let built = Command.new(variable("CALX_CC") ?? String("clang")).args(words).dir(dir.copy()).output()!
+    assert(built.status.success(), said(built))
+    return said(Command.new(to).dir(dir).output()!)
+}
+
+// Runs the commands, and says which of the lines after each didn't come out, in their order.
+fn run(dir: String, fresh: mut i32, lines: List<String>) {
+    let cache = join(dir.copy(), "cache")
+    var at: usize = 0
+    while at < lines.len() {
+        let command = lines[at].copy()
+        var end = at + 1
+        while end < lines.len() and not lines[end].starts_with("$ ") {
+            end += 1
+        }
+        var text = String()
+        if command == "$ ./host" {
+            text = host(dir.copy())
+        } else {
+            var words = List<String>()
+            for w in command["$ calx ".len()..].split(" ") {
+                words.push(w.copy())
+            }
+            let o = calx(dir.copy(), words, cache.copy())
+            text = said(o)
+            if words[0] == "build" and not o.status.success() {
+                fresh += 1
+                let again = said(calx(dir.copy(), words, join(dir.copy(), "cache{fresh}")))
+                println("the same with nothing built before: {again == text}")
+            } else if words[0] == "build" {
+                assert(text == "", text)
+            }
+        }
+        var out = List<String>()
+        for l in text.lines() {
+            out.push(l.copy())
+        }
+        var missing = false
+        for want in lines[at + 1..end] {
+            // The last line ends with how long it took.
+            while not out.is_empty() and out[0] != want and not out[0].starts_with("{want} (") {
+                _ = out.remove(0)
+            }
+            if out.is_empty() {
+                println("{command}: no line is\n{want}\nin\n{text}")
+                missing = true
+                break
+            }
+        }
+        if not missing {
+            println("{command}: {end - at - 1} lines")
+        }
+        at = end
+    }
+}
+
+fn main() {
+    let dir = temp_dir()!
+    make_dir(join(dir.copy(), "hosts"))!
+    for name in list("examples/sound")! {
+        if name.ends_with(".calx") {
+            write_text(join(dir.copy(), name.copy()), read_text("examples/sound/{name}")! ?? "")!
+        }
+    }
+    write_text(join(dir.copy(), "hosts/host.c"), read_text("examples/sound/hosts/host.c")! ?? "")!
+    var fresh = 0
+    var kind = String()
+    var block = List<String>()
+    for l in (read_text("docs/guide/callbacks.md")! ?? "").lines() {
+        if l.starts_with("```") and kind.is_empty() {
+            kind = l[3..].copy()
+            block.clear()
+        } else if l == "```" {
+            if kind.starts_with("diff ") {
+                change(join(dir.copy(), kind[5..].copy()), block)
+            } else if kind == "console" {
+                run(dir.copy(), mut fresh, block)
+            }
+            kind.clear()
+        } else if not kind.is_empty() {
+            block.push(l.copy())
+        }
+    }
+    remove_dir_all(dir)!
+    // out: $ calx build --cdylib sound.calx: 0 lines
+    // out: $ ./host: 3 lines
+    // out: the same with nothing built before: true
+    // out: $ calx build --cdylib sound.calx: 6 lines
+    // out: $ calx test checks.calx: 8 lines
+    // out: $ calx test checks.calx saves_are_whole_holds --replay 1-28xrwfun1g84k-1.0.3.1.2.1.0.72.1.3.0: 2 lines
+    // out: $ calx build --cdylib sound.calx: 0 lines
+    // out: $ ./host: 1 lines
+    // out: $ calx test checks.calx saves_are_whole_holds --replay 1-28xrwfun1g84k-1.0.3.1.2.1.0.72.1.3.0: 1 lines
+    // out: $ calx build --cdylib sound.calx: 0 lines
+    // out: $ ./host: 1 lines
+    // out: $ calx test checks.calx nothing_is_lost: 2 lines
+}

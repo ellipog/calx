@@ -140,6 +140,14 @@ fn growth() {
         println("{p.palette.len()} {p.palette[0]} {p.palette[300]} {d.len()}")    // out: 301 1 0 586
     }
 
+    // Clearing the edited blocks leaves global storage with only air to save.
+    for i in 0usize..300 {
+        c.set_at(i, 0)
+    }
+    let cleared = c.pack()
+    println("{cleared.palette} {cleared.data == none}")    // out: [0] true
+    println(outcome(blocks, cleared))    // out: bits 0, 0 first
+
     let biomes = Strategy.biomes(65)
     var b = PalettedContainer.new(0, biomes)
     var bits = String()
@@ -153,6 +161,12 @@ fn growth() {
     if let d = bp.data {
         println("{bp.palette.len()} {d.len()} {hex64(d[0])}")    // out: 11 4 aaaaaa9876543210
     }
+    for i in 0usize..biomes.size() {
+        b.set_at(i, 41)
+    }
+    let uniform = b.pack()
+    println("{uniform.palette} {uniform.data == none}")    // out: [41] true
+    println(outcome(biomes, uniform))    // out: bits 0, 41 first
 }
 
 // Entries nothing refers to stay until the palette is full, and the resize drops them.

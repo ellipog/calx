@@ -1,0 +1,39 @@
+// The language server tells an editor where a function breaks what it says of itself, `@effects` and
+// `@deterministic` included.
+// mode: once
+import std.env.{variable}
+import std.json.{Json, parse}
+import std.process.{Command}
+
+fn message(body: String) -> String {
+    let all = #"{"jsonrpc":"2.0",#{body}}"#
+    return "Content-Length: {all.len()}\r\n\r\n{all}"
+}
+
+fn shows(text: String) {
+    var sent = message(#""id":0,"method":"initialize","params":{"capabilities":{}}"#)
+    sent.push_str(message(#""method":"initialized","params":{}"#))
+    sent.push_str(message(#""method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///calx-editor-test/mix.calx","languageId":"calx","version":1,"text":#{Json.Str(text.copy())}}}"#))
+    // A question about the file has it checked first.
+    sent.push_str(message(#""id":1,"method":"textDocument/hover","params":{"textDocument":{"uri":"file:///calx-editor-test/mix.calx"},"position":{"line":1,"character":8}}"#))
+    sent.push_str(message(#""id":2,"method":"shutdown""#))
+    sent.push_str(message(#""method":"exit""#))
+    let out = Command.new(variable("CALX") ?? String("calx")).arg("lsp").input_text(sent).output()!
+    for part in out.text().split("Content-Length: ") {
+        if let (_, body) = part.split_once("\r\n\r\n") {
+            let m = parse(body)!
+            if let Json.Array(list) = m.pointer("/params/diagnostics") ?? Json.Null {
+                for d in list {
+                    let line = (d.pointer("/range/start/line") ?? Json.Null).as_i64() ?? -2
+                    println("line {line + 1}: {(d.get("message") ?? Json.Null).as_str() ?? String("none")}")
+                }
+            }
+        }
+    }
+}
+
+fn main() {
+    shows("@no_alloc\npub fn adds(xs: mut List<i32>) \{\n    xs.push(1)\n\}\n\nfn main() \{\n\}\n")    // out: line 3: this can allocate memory, and `adds` is `@no_alloc`
+    shows("import std.env\n\n@deterministic\npub fn home() -> String? \{\n    return env.variable(\"HOME\")\n\}\n\nfn main() \{\n\}\n")    // out: line 4: `home` is `@deterministic`, but it can read the environment
+    shows("@no_alloc\npub fn sums(xs: List<i32>) -> i32 \{\n    return xs.sum()\n\}\n\nfn main() \{\n\}\n")
+}

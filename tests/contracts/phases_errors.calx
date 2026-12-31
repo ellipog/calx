@@ -1,0 +1,37 @@
+// What a contract refuses on a way that fails, and at the end of what it's given, as on any other way.
+pub enum Refused {
+    Full(String)
+}
+
+pub struct Line {
+    room: List<u8>
+    len: usize
+}
+
+// The text is made only when there's no room.
+@realtime
+pub fn add(line: mut Line, x: u8) ! Refused {
+    if line.len == line.room.len() {
+        fail Refused.Full("no room after {line.len}")    // error: this can allocate memory, and `add` is `@realtime`
+    }
+    line.room[line.len] = x
+    line.len += 1
+}
+
+// `try` gives the error on, and drops what's owned here on the way.
+@realtime
+pub fn add_all(line: mut Line, xs: own List<u8>) ! Refused {    // error: dropping `xs`, a `List<u8>`, can give memory back, and `add_all` is `@realtime`
+    for x in xs {
+        try add(mut line, x)
+    }
+}
+
+// Making it anew while running is setting up at the wrong time.
+@realtime
+pub fn restart(line: mut Line) {
+    let fresh = Line { room: [0; line.room.len()], len: 0 }    // error: this can allocate memory, and `restart` is `@realtime`
+    line = fresh    // error: dropping a `Line` can give memory back, and `restart` is `@realtime`
+}
+
+fn main() {
+}

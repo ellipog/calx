@@ -1,0 +1,91 @@
+// Which part of a program's life a contract is about: only the calls of the function that has it. Making
+// what it needs before, and giving that up after, are held to nothing. A call that fails is held to it as
+// one that works, and a panic isn't. phases_errors.calx has what's refused of each.
+import std.panic.{isolate}
+import std.probe.{Counts}
+
+enum Refused {
+    Full
+    TooLong(usize)
+}
+
+struct Line {
+    room: List<u8>
+    len: usize = 0
+}
+
+impl Line {
+    // Setting up, which allocates.
+    fn new(room: usize) -> Line {
+        return Line { room: [0; room] }
+    }
+
+    // Running, whether it works or fails.
+    @realtime
+    fn add(mut self, x: u8) ! Refused {
+        if self.len == self.room.len() {
+            fail Refused.Full
+        }
+        self.room[self.len] = x
+        self.len += 1
+    }
+
+    @realtime
+    fn add_all(mut self, xs: List<u8>) ! Refused {
+        if xs.len() > self.room.len() {
+            fail Refused.TooLong(xs.len())
+        }
+        for x in xs {
+            try self.add(x)
+        }
+    }
+
+    // Shutting down, which gives the memory back.
+    fn close(own self) -> usize {
+        return self.len
+    }
+}
+
+// A panic says where it was, which allocates, and ends the program or what it's isolated in.
+@realtime
+fn at(line: Line, i: usize) -> u8 {
+    return line.room[i]
+}
+
+fn spent(from: Counts) -> String {
+    let did = unsafe { Counts.now() }.since(from)
+    return "{did.allocations} allocated, {did.frees} freed"
+}
+
+fn main() {
+    let text = [1u8, 2, 3].to_list()
+    var before = unsafe { Counts.now() }
+    var line = Line.new(4)
+    println("setup: {spent(before)}")    // out: setup: 1 allocated, 0 freed
+
+    before = unsafe { Counts.now() }
+    let worked = match line.add_all(text) {
+        ok => true,
+        err(_) => false,
+    }
+    println("running: {worked}, {spent(before)}")    // out: running: true, 0 allocated, 0 freed
+
+    before = unsafe { Counts.now() }
+    let left = match line.add_all(text) {
+        ok => "none",
+        err(e) => match e {
+            Full => "full",
+            TooLong(_) => "too long",
+        },
+    }
+    println("failing: {left}, {spent(before)}")    // out: failing: full, 0 allocated, 0 freed
+
+    match isolate(|| at(line, 9)) {
+        ok(_) => println("no panic"),
+        err(e) => println("panic: {e.message}"),    // out: panic: index 9 is out of bounds for length 4
+    }
+
+    before = unsafe { Counts.now() }
+    let n = line.close()
+    println("shutdown: {n}, {spent(before)}")    // out: shutdown: 4, 0 allocated, 1 freed
+}

@@ -1,0 +1,207 @@
+// Commands over a real local socket, between this program and hosts it starts: who may connect, what a
+// broken connection and a restarted host do to requests, and that a host goes on without anyone.
+module tests.link
+
+import std.env.{args, os}
+import std.net.{Event as Happening, Net}
+import std.process.{Child, Command as Run, current_exe}
+import std.thread.{sleep}
+import std.time.{Instant}
+import std.uuid.{Uuid}
+
+import control.{Answer, Command, Limits, Refusal}
+import link.{Host, LinkError, LinkState, Remote}
+
+/// What the host is asked.
+const ADD: u32 = 1
+const SLOW: u32 = 2
+const AGE: u32 = 3
+const LEAVE: u32 = 4
+/// Ends the last `SLOW`, so that it takes until the test says so and not a time.
+const GO: u32 = 5
+
+/// A host that adds up what it's told to, and counts its own turns whether or not anyone is there.
+fn host(name: String, session: u64) {
+    var h = Host.open(name, session, Limits { size: 1000 }, 2)!
+    var sum = 0
+    var turns = 0
+    var slow = List<Command>()
+    loop {
+        turns += 1
+        for c in h.poll(5) {
+            if not h.may_start(c) {
+                continue
+            }
+            match c.kind {
+                1 => {
+                    sum += i32(c.body[0])
+                    h.finish(c, Answer.Done("{sum}".to_bytes()))
+                }
+                2 => slow.push(c.copy()),
+                5 => {
+                    while let s = slow.pop() {
+                        sum += 1000
+                        h.finish(s, Answer.Done("slow".to_bytes()))
+                    }
+                    h.finish(c, Answer.Done("went".to_bytes()))
+                }
+                3 => h.finish(c, Answer.Done("{turns}".to_bytes())),
+                4 => {
+                    h.finish(c, Answer.Done("bye".to_bytes()))
+                    h.close()
+                    return
+                }
+                _ => h.finish(c, Answer.Failed("what?".to_bytes())),
+            }
+        }
+    }
+}
+
+fn start(name: String, session: u64) -> Child {
+    return Run.new(current_exe()).args(["host", name.copy(), "{session}"]).ends_with_this().spawn()!
+}
+
+/// What's heard until `n` requests have ended, or ten seconds are over.
+fn hear(r: mut Remote, n: i32) -> List<String> {
+    var out = List<String>()
+    var ended = 0
+    let from = unsafe { Instant.now() }
+    while ended < n and unsafe { Instant.now() }.secs_since(from) < 10.0 {
+        for e in r.poll(50) {
+            match e {
+                Answered(number, a) => {
+                    out.push("{number} {words(a)}")
+                    ended += 1
+                }
+                Late(number, a) => {
+                    out.push("late {number} {words(a)}")
+                    ended += 1
+                }
+                TimedOut(number) => {
+                    out.push("gave up {number}")
+                    ended += 1
+                }
+                NewSession(s) => out.push("session {s}"),
+            }
+        }
+    }
+    return out
+}
+
+fn words(a: Answer) -> String {
+    return match a {
+        Done(b) => if b.len() == 4 and b[1] == 3 { "hello" } else { String.from_utf8(b.copy()) ?? "?" },
+        Failed(b) => "failed: {String.from_utf8(b.copy()) ?? "?"}",
+        Refused(Refusal.Restarted(_)) => "restarted",
+        Refused(r) => "{r}",
+    }
+}
+
+fn ask(r: mut Remote, kind: u32, body: List<u8>) -> String {
+    _ = r.request(kind, body, 5000)!
+    return hear(mut r, 1).join(", ")
+}
+
+fn main() {
+    let a = args()
+    if a.len() == 3 {
+        host(a[1], u64.parse(a[2])!)
+        return
+    }
+    let name = "calx-link-{Uuid.random().simple()}"
+
+    // Nobody's there yet: the requests wait, and are sent once somebody is.
+    var r = Remote.new(name, 11, 1000)!
+    _ = r.hello(20000)
+    println("{hear_nothing(mut r)} {r.is()}")    // out: true Away
+    var child = start(name, 501)
+    println("{hear(mut r, 1)} {r.is()} {r.session()}")    // out: [1 hello] Connected 501
+    println("{ask(mut r, ADD, [5])}")    // out: 2 5
+    println("{ask(mut r, 9, [])}")    // out: 3 failed: what?
+
+    // 06-CMD-PEER: what's at the other end is asked of the system, by both ends. One that's this user's
+    // was let in above; a Windows service's pipe isn't talked to. That a host ends the connection of another
+    // user's program is tried in link.calx itself, with an answer that's made up.
+    if os() == "windows" {
+        var other = Remote.new("wkssvc", 12, 1000)!
+        _ = other.hello(300)
+        println("{hear(mut other, 1)} {other.is()}")
+    } else {
+        println("[gave up 1] OtherUser")
+    }
+    // out: [gave up 1] OtherUser
+
+    // 06-CTL-LATEACK: the time is over before the host is done.
+    _ = r.request(SLOW, [], 500)!
+    println("{hear(mut r, 1)}")    // out: [gave up 4]
+    _ = r.request(GO, [], 5000)!
+    println("{hear(mut r, 2)}")    // out: [late 4 slow, 5 went]
+    println("{ask(mut r, ADD, [1])}")    // out: 6 1006
+
+    // Two at once, and a third that's one too many.
+    var second = Remote.new(name, 13, 1000)!
+    _ = second.hello(5000)
+    println("{hear(mut second, 1)}")    // out: [1 hello]
+    var third = Remote.new(name, 14, 1000)!
+    _ = third.hello(300)
+    println("{hear(mut third, 1)}")    // out: [gave up 1]
+    third.close()
+
+    // What isn't a message ends its connection, and no other.
+    second.close()
+    println("{junk(name)} {ask(mut r, ADD, [1])}")    // out: closed 7 1007
+
+    // 06-CTL-EXIT and 06-CTL-RECONNECT: the remote goes. The host does what it was asked, goes on by
+    // itself, and takes the next one, which finds everything as it was left.
+    let before = i32.parse(ask(mut r, AGE, []).split(" ")[1])!
+    _ = r.request(ADD, [100], 5000)
+    r.close()
+    unsafe { sleep(100000000) }
+    var again = Remote.new(name, 15, 1000)!
+    _ = again.hello(5000)
+    println("{hear(mut again, 1)} {ask(mut again, ADD, [0])}")    // out: [1 hello] 2 1107
+    println("{i32.parse(ask(mut again, AGE, []).split(" ")[1])! > before + 5}")    // out: true
+
+    // 06-CTL-STALE: the host goes and another starts under the name. The remote finds it by itself. What
+    // it asks for as if nothing had happened is refused, once, and it knows that all is new.
+    println("{ask(mut again, LEAVE, [])}")    // out: 4 bye
+    _ = child.wait()
+    while again.is() == LinkState.Connected {
+        _ = again.poll(20)
+    }
+    child = start(name, 502)
+    println("{ask(mut again, ADD, [1])} {again.session()}")    // out: session 502, 5 restarted 502
+    println("{ask(mut again, ADD, [1])}")    // out: 6 1
+
+    // The name is taken while the host lives.
+    match Host.open(name, 503, Limits {}) {
+        err(LinkError.InUse) => println("in use"),
+        _ => println("two hosts"),
+    }
+    // out: in use
+    println("{ask(mut again, LEAVE, [])}")    // out: 7 bye
+    _ = child.wait()
+}
+
+fn hear_nothing(r: mut Remote) -> bool {
+    var events = 0
+    for _ in 0..5 {
+        events += i32.wrap(r.poll(20).len())
+    }
+    return events == 0
+}
+
+/// Sends what no client would.
+fn junk(name: String) -> String {
+    let net = Net.new()!
+    let c = net.connect_local(name)!
+    net.write(c, "GET / HTTP/1.1\r\n\r\n".to_bytes())
+    var events = List<Happening>()
+    for _ in 0..100 {
+        net.poll(100, mut events)
+        if events.contains(Happening.Closed(c)) {
+            return "closed"
+        }
+    }
+    return "still open"
+}

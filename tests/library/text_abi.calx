@@ -1,0 +1,184 @@
+// Text across the C ABI. A host gives a library UTF-8 and UTF-16 with a pointer and a length: what
+// isn't text is refused with a number that says so and changes nothing, or read with U+FFFD where
+// the host asks for that. The host gets UTF-16 back in a buffer of its own, or is told how long one
+// it needs.
+// mode: once
+// file: main.calx
+import std.env.{os, script, variable}
+import std.path.{join, parent_dir}
+import std.process.{Command}
+
+fn run(exe: String, args: List<String>, dir: String) -> String {
+    match Command.new(exe).args(args).dir(dir).output() {
+        ok(o) => {
+            let text = "{o.text()}{o.error_text()}".trim_end()
+            if not o.status.success() {
+                return "{text} [{o.status}]"
+            }
+            return if text == "" { String("ok") } else { text }
+        },
+        err(e) => return "can't run {exe}: {e}",
+    }
+}
+
+fn main() {
+    let calx = variable("CALX") ?? String("calx")
+    let clang = variable("CALX_CC") ?? String("clang")
+    let dir = parent_dir(script()!)!
+    let windows = os() == "windows"
+    let lib = match os() {
+        "windows" => "names.dll",
+        "macos" => "libnames.dylib",
+        _ => "libnames.so",
+    }
+    println("built: {run(calx, ["build", "--cdylib", "names.calx", "-o", String(lib)], dir.copy())}")    // out: built: ok
+    let host = join(dir.copy(), if windows { "host.exe" } else { "host" })
+    var words: List<String> = ["-Wall", "-Wextra", "-Werror", "host.c"]
+    if windows {
+        words.push("names.lib")
+    } else {
+        words.extend(["-L", ".", "-lnames"])
+        words.push(if os() == "macos" { "-Wl,-rpath,@loader_path" } else { "-Wl,-rpath,$ORIGIN" })
+    }
+    words.extend(["-o", host.copy()])
+    println("host: {run(clang, words, dir.copy())}")    // out: host: ok
+    println(run(host, [], dir))
+    // out: utf-8: good 0, empty 0, null 0, high byte -1, cut off -1, too long a form -1, a surrogate -1, past the last rune -1
+    // out: the name is still 6 units: Zo\u00eb \ud83d\ude00
+    // out: utf-16: good 0, high half alone -1 at 2, low half alone -1 at 0, cut pair -1 at 1
+    // out: lossy: 4 units: a\ufffdb\ufffd
+    // out: a buffer too small: 4 needed, untouched 1
+    // out: wide: 1
+    // out: status 0
+}
+
+// file: names.calx
+import std.memory.{Global}
+import std.text.utf16.{DecodeError, decode, decode_lossy, encode, len_at, units_at}
+
+extern "C" {
+    fn memcpy(to: *u8, from: *const u8, n: usize) -> *u8
+}
+
+struct Name {
+    text: String
+}
+
+fn keep(text: own String) {
+    unsafe {
+        Global.put(Name { text: text })
+    }
+}
+
+/// Sets the name from the `n` bytes of UTF-8 at `p`. Gives 0, or -1 if they aren't, which leaves
+/// the name as it was.
+@export_c
+fn name_set(p: *const u8, n: usize) -> i32 {
+    var bytes = List<u8>()
+    if n > 0 {
+        bytes.reserve(n)
+        unsafe {
+            _ = memcpy(bytes.as_mut_ptr(), p, n)
+            bytes.set_len(n)
+        }
+    }
+    let text = String.from_utf8(bytes) else {
+        return -1
+    }
+    keep(text)
+    return 0
+}
+
+/// Sets the name from the `n` units of UTF-16 at `p`. Gives 0, or -1 if a surrogate has no other
+/// half, with its place in `at`, which leaves the name as it was.
+@export_c
+fn name_set_wide(p: *const u16, n: usize, at: *usize) -> i32 {
+    match decode(unsafe { units_at(p, n) }, 0, n) {
+        ok(text) => keep(text),
+        err(DecodeError.Unpaired(i)) => {
+            unsafe { at.write(i) }
+            return -1
+        },
+    }
+    return 0
+}
+
+/// Sets the name from UTF-16 that ends with a 0, with U+FFFD for each half of a pair alone.
+@export_c
+fn name_set_lossy(p: *const u16) {
+    let n = unsafe { len_at(p) }
+    keep(decode_lossy(unsafe { units_at(p, n) }, 0, n))
+}
+
+/// Writes the name to `out` as UTF-16, without a 0, and gives how many units it is. If that's more
+/// than `room`, nothing is written.
+@export_c
+fn name_wide(out: *u16, room: usize) -> usize {
+    let name = unsafe { Global<Name>.take() } else {
+        return 0
+    }
+    var units = List<u16>()
+    encode(name.text, mut units)
+    unsafe {
+        Global.put(name)
+        if units.len() <= room and units.len() > 0 {
+            _ = memcpy(out.cast<u8>(), units.as_ptr().cast<u8>(), units.len() * 2)
+        }
+    }
+    return units.len()
+}
+
+// file: host.c
+#include <stdio.h>
+#include <string.h>
+#include "names.h"
+
+#define SET(s) name_set((const uint8_t*)(s), sizeof(s) - 1)
+
+static void show(void) {
+    uint16_t got[16];
+    size_t n = name_wide(got, 16);
+    printf("%d units: ", (int)n);
+    for (size_t i = 0; i < n; i++) {
+        if (got[i] >= 32 && got[i] < 127) putchar((char)got[i]);
+        else printf("\\u%04x", got[i]);
+    }
+    putchar('\n');
+}
+
+int main(void) {
+    static const uint16_t good[] = {'Z', 'o', 0xeb, ' ', 0xd83d, 0xde00};
+    static const uint16_t high[] = {'a', 'b', 0xd83d, 'c'};
+    static const uint16_t low[] = {0xde00, 'a'};
+    static const uint16_t halves[] = {'a', 0xd83d, 'b', 0xde00, 0};
+    size_t at = 99, at_high, at_low;
+    uint16_t small[3] = {7, 7, 7};
+    calx_init();
+    printf("utf-8: good %d, empty %d, null %d, ", SET("caf\xc3\xa9"), SET(""), name_set(NULL, 0));
+    /* The good one last, to see that none of the bad ones changes it. */
+    SET("Zo\xc3\xab \xf0\x9f\x98\x80");
+    printf("high byte %d, cut off %d, too long a form %d, a surrogate %d, past the last rune %d\n", SET("a\xff"), SET("a\xe2\x82"),
+           SET("\xc0\xaf"), SET("\xed\xa0\xbd"), SET("\xf4\x90\x80\x80"));
+    printf("the name is still ");
+    show();
+
+    int32_t was_high = name_set_wide(high, 4, &at_high), was_low = name_set_wide(low, 2, &at_low), cut = name_set_wide(good + 3, 2, &at);
+    printf("utf-16: good %d, high half alone %d at %d, low half alone %d at %d, cut pair %d at %d\n", name_set_wide(good, 6, &at),
+           was_high, (int)at_high, was_low, (int)at_low, cut, (int)at);
+    name_set_lossy(halves);
+    printf("lossy: ");
+    show();
+    printf("a buffer too small: %d needed, ", (int)name_wide(small, 3));
+    printf("untouched %d\n", small[0] == 7 && small[1] == 7 && small[2] == 7);
+#ifdef _WIN32
+    /* What a `W` function takes and gives. */
+    wchar_t back[8] = {0};
+    name_set_lossy((const uint16_t*)L"\u00e9 \U0001F600");
+    size_t n = name_wide((uint16_t*)back, 7);
+    printf("wide: %d\n", n == 4 && !wcscmp(back, L"\u00e9 \U0001F600"));
+#else
+    puts("wide: 1");
+#endif
+    printf("status %d\n", calx_shutdown());
+    return 0;
+}

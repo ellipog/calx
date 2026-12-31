@@ -426,4 +426,46 @@ fn main() {
     // out: same names: incremental 1 3 3, 100 300 600, 3 300
     // out: same names: incremental 1 3 6, 100 300 600, 3 300
     // out: same names: incremental 1 3 6, 100 300 600, 3 400
+
+    // A generic handle's `drop` for `i32`, which nothing calls by name, is in the shared file: an edit
+    // to the function, or to a module that drops one, or one of a type no module had, uses the right one.
+    let owned = #"
+        @handle
+        pub struct Own<T: Display> {
+            value: T,
+        }
+
+        impl<T: Display> Own<T> {
+            pub fn new(value: own T) -> Own<T> {
+                return Own { value: value }
+            }
+
+            fn drop(mut self) {
+                print("-{self.value}")
+            }
+        }
+    "#
+    let owned_user = "import lib.\{Own\}\n\npub fn use_own() \{\n    let o = Own.new(5)\n    print(\" u\")\n    _ = o\n\}\n"
+    let owned_main = #"
+        import lib.{Own}
+        import user.{use_own}
+
+        fn main() {
+            use_own()
+            let o = Own.new(7)
+            print(" m")
+            _ = o
+        }
+    "#
+    project("handles", [("lib.calx", String(owned)), ("user.calx", String(owned_user)), ("main.calx", String(owned_main))], [
+        Edit { file: String("user.calx"), text: owned_user.replace("\" u\"", "\" v\"") },
+        Edit { file: String("lib.calx"), text: owned.replace("print(\"-", "print(\"=") },
+        Edit { file: String("main.calx"), text: owned_main.replace("7", "true") },
+        Edit { file: String("main.calx"), text: owned_main.replace("7", "8") },
+    ])
+    // out: handles: full  u-5 m-7
+    // out: handles: incremental  v-5 m-7
+    // out: handles: full  v=5 m=7
+    // out: handles: incremental  v=5 m=true
+    // out: handles: incremental  v=5 m=8
 }

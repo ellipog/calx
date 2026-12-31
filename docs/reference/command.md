@@ -23,6 +23,7 @@ calx build --target wasm32 plugin.calx  # build a freestanding WebAssembly modul
 calx build --target wasm32 --sealed --trust-package sdk plugin.calx  # the same, of source nobody has looked at
 calx build --xcframework core.calx  # for an iPhone and the simulator, in an XCFramework Xcode links
 calx test tool.calx           # run its @test functions, each in a process of its own
+calx test --affected tool.calx  # only those a change since they last passed can matter to
 calx replay crash.log         # say what a log holds
 calx replay crash.log tool.calx  # run the program as it went when it wrote the log
 calx eval "1 << 20"           # run code given on the command line, and print its value
@@ -31,6 +32,9 @@ calx serve                     # serve this folder's files at http://127.0.0.1:8
 calx lsp                       # answer an editor: errors, completion and the rest
 calx emit-c hello.calx         # print the C it compiles to
 calx expand hello.calx         # print the code its attributes generate
+calx effects hello.calx        # say what each function depends on, such as the clock or files
+calx effects --contracts hello.calx  # say what each function can do: allocate, wait, copy, panic and so on
+calx analyze hello.calx        # say where it takes memory, and which loops aren't vector code
 calx version                   # print the version, the commit and the date
 calx update                    # install the newest release
 calx doctor                    # check that programs build and run, and say how to fix what doesn't
@@ -60,7 +64,7 @@ Before it checks a program, each command runs the [attributes](attributes.md) th
 | `--cdylib` | Build or check a [C-ABI shared library](embedding.md#shared-libraries-cdylib): a `.so` on Linux, `.dll` and `.lib` import library on Windows, or `.dylib` on macOS, with its own runtime, `@export_c` exports and a C header beside it. Only `build`, `check` and `emit-c` take it |
 | `--plugin` | Build or check a [standalone C-ABI plugin](embedding.md#standalone-plugins-plugin) on top of `--cdylib`: enforces `--safe-only` by default, builds with `--fuel`, and exports `calx_plugin_info` metadata (`abi_version`, `trusted_required`, `fuel`, `calx_version`, symbol table, and the `bind` a host [gives its runtime through](../std/plugin.md#plugin-libraries)). Only `build`, `check` and `emit-c` take it |
 | `--safe-only` | Forbid `unsafe` blocks, `unsafe fn`, `unsafe impl`, `extern`, raw pointer types and `extern "C" fn` / `unsafe fn` types outside `std` and blessed SDK glue modules |
-| `--sealed` | Build source nobody has looked at, such as a plugin a player uploaded, without running any of it or reading files outside it. It has `--safe-only`'s rules, and refuses the source's own `@attribute` functions, `embed`, `[c]` table and git dependencies ([sealed builds](unsafe.md#sealed-builds-sealed)). Only `build`, `check`, `emit-c` and `expand` take it |
+| `--sealed` | Build source nobody has looked at, such as a plugin a player uploaded, without running any of it or reading files outside it. It has `--safe-only`'s rules, and refuses the source's own `@attribute` functions, `embed`, `[c]` table and git dependencies ([sealed builds](unsafe.md#sealed-builds-sealed)). Only `build`, `check`, `emit-c`, `effects`, `analyze` and `expand` take it |
 | `--trust-package DIR` | With `--sealed`, trust the package in the folder DIR, the one its calx.toml is in, with what `--sealed` refuses. Repeatable; `--trust-package=DIR` is the same |
 | `--allow-unsafe` | Permit `unsafe` and `extern` in a `--plugin` build, stamping `trusted_required = true` into `calx_plugin_info` when non-`std`, non-blessed code uses them |
 | `--allow-unsafe-module MOD` | Bless module `MOD` (or any submodule `MOD.*`) as SDK ABI glue allowed to use `unsafe` and `extern` under `--safe-only`. Repeatable; `--allow-unsafe-module=MOD` is the same. A package's `calx.toml` can list the same under `[package]` as `allow_unsafe_modules = [...]` |
@@ -71,7 +75,9 @@ Before it checks a program, each command runs the [attributes](attributes.md) th
 | `--timings` | Print how long the front end, the C emitter, clang and the linker took, or that nothing had changed, so none of them ran ([fast builds](#fast-builds)) |
 | `--verbose` | Print the clang and linker commands |
 | `--no-line` | Leave `#line` directives out of the C |
-| `--json` | Print errors as JSON lines on standard output, [for editors](#errors-for-editors) |
+| `--json` | Print errors as JSON lines on standard output, [for editors](#errors-for-editors). `calx test` gives its [results](#results-as-json) that way too, and `calx effects` what it finds |
+| `--contracts` | With `calx effects`, say what each of the file's functions can do and through which calls, and what of its [contracts](contracts.md#what-was-checked-and-what-wasnt) was checked and what was assumed. `--json` gives a line of JSON for each |
+| `--runtime` | With `calx effects` and no file, print what the compiler takes each of the runtime's functions to do |
 | `--stdin` | Read the file's text from standard input, with the path naming it |
 
 ## Starting a program
@@ -190,7 +196,90 @@ That's what it prints to a pipe or a file. In a terminal, each test starts with 
 | `--inputs N` | Tries each property with N inputs, and N random orders |
 | `--replay INPUT` | Runs one test with the input, the steps or the order that a failure printed. The test is named after the file |
 | `--save` | Keeps what fails in `FILE.cases` beside the file, a line for each. It's tried first from then on, with or without `--save` |
+| `--affected` | Runs only the tests that a change since they last passed [can matter to](#only-what-a-change-can-matter-to) |
+| `--all` | Runs every test, and says if `--affected` would have left out one that failed |
+| `--explain` | With either, says why each test runs or doesn't |
+| `--no-cache` | With either, neither uses nor keeps what earlier runs found. What was compiled is still reused, since the same C compiles to the same thing |
 | `--workers N` | Runs each test's `parallel for` loops on N workers |
+| `--compare` | Runs each test [four ways](#the-same-every-way), and says where they differ |
+| `--timeout N` | Ends a test that's still running after N seconds, which fails, with what it wrote until then. Without it a test may take as long as it likes |
+
+A [property](../std/check.md) is a test like the others, so each `calx test` runs it, and needs no option of its own.
+
+A test that ends the program itself, with `std.process.exit`, fails, also with the status 0, since the rest of it never ran.
+
+A test that fails for an input says how to run it again:
+
+```text
+    to run it again: calx test tool.calx small_holds --replay 1-1lie859hzamce-49
+```
+
+The command has the options that matter to how the test runs: `--release`, `--fuel`, `--plugin-stack`, `--cpu`, `-l`, `-L` and `--workers`. A file whose name has a space, a quote or another character that a shell reads as its own is quoted so that PowerShell and `sh` both read the name as it is, and it's from the folder `calx` ran in.
+
+### Only what a change can matter to
+
+```text
+$ calx test tool.calx --affected --explain
+skip  doubles: it passed with all it uses as it is now
+run   halves: `half` changed
+run   reads_settings: it always runs, as it can use files (`std.fs.read_text`)
+ok    halves
+ok    reads_settings
+2 passed, 0 failed, 1 unchanged (0.02 s)
+```
+
+For each test, `calx` makes a fingerprint of all the code it can reach: the functions, through calls, closures, interfaces and function values, the types, constants and generated code they use, the compiler, the runtime, the options, and the variables whose names start with `CALX_`. A test that passed with the same fingerprint isn't run again. The whole program is still checked, and errors and warnings are the ones `calx test` gives, also those of clang and the linker, and even if no test runs.
+
+- A test that can use anything from outside always runs: the clock, files, the network, the environment, other processes, threads, `Global`s, C code of the program's own, an address as a number (`addr()`), or the commit and the time that [`std.build_info`](../std/build-info.md) gives. [`calx effects`](#what-a-function-depends-on) says why.
+- C that a program or its packages compile, its headers and options, and the libraries it links count as one: a change to any of them runs each test that can call C. That's also what a new version of a package in `calx.lock` does. A library that's the system's own, such as `m` or `pthread`, isn't looked at unless a folder given with `-L` has one of that name, and one that `calx` can't find makes those tests run each time.
+- A function that an edit moved to another line counts as changed, since the line is part of what it says when it panics.
+- `unsafe` code that reads what Calx gives no meaning to, such as a pointer's bytes through `cast` or memory that was never written, isn't seen as using anything from outside, so a test whose result hangs on that can be left out.
+- Everything counts as changed when the record of earlier runs is missing, damaged or another version's. A test that failed, or that was stopped, runs again.
+- The last eight fingerprints each test passed with are kept in the [cache](#fast-builds), so going back to an earlier version runs nothing either. Each file has a record for debug and one for `--release`, and others with `--fuel`. Up to 2048 records and 256 MB are kept, or as many megabytes as `CALX_CACHE_MB` says, and those used longest ago go first. `calx clean` removes them all.
+- Two runs of one file at a time are fine. Each keeps what it found once it's done, whole, so the record is of the one that ended last, and what only the other ran counts as not having run.
+- A test that fails now and then without using anything from outside can't be told from one that passes. `--all` runs everything, so it's the one for CI.
+
+### The same every way
+
+`--compare` runs each test in debug and in release, each with one worker and with as many as there are processors, but at least four, and compares how it ended and what it printed. The first line that differs is shown:
+
+```text
+$ calx test tool.calx --compare
+ok    doubles
+DIFF  times_itself: line 1
+    debug with 1 worker: 113111829814700
+    debug with 16 workers: 113111945327100
+1 passed, 0 failed, 1 differ
+```
+
+A test that prints the time differs, as it should. One that doesn't, and differs, has found a mistake: in `unsafe` code, in C it calls, or in Calx. The calls that led to a panic aren't compared, since a release build has inlined some of them, and neither is where `std.check` says a property is, which it finds by those calls. That goes for any line a failing test writes that ends the same way, with `, at` and a `.calx` file and its line. A [property](../std/check.md) gets the same inputs each way. The tests have nothing to read on standard input. The comparison ignores the build and worker options in a command that reruns a failure.
+
+### Results as JSON
+
+With `--json`, `calx test` prints an object for each test, and then one with the totals:
+
+```json
+{"schema":1,"file":"tool.calx","test":"doubles","result":"passed","status":0,"ms":19.1,"output":""}
+{"schema":1,"file":"tool.calx","test":"small_holds","result":"failed","status":101,"ms":20.4,"says":"`small` is false","at":"tool.calx:9:4","input":"n = 77","seed":"7","again":"calx test tool.calx small_holds --replay 1-1lie859hzamce-49","output":"..."}
+{"schema":1,"passed":1,"failed":1,"unchanged":0,"ms":67.5}
+```
+
+| Field | Holds |
+| --- | --- |
+| `schema` | 1. It goes up when a field changes its meaning, and new ones can come without that |
+| `file`, `test` | The file, as it was given, and the test's name |
+| `result` | `passed`, `failed`, `unchanged` for a test `--affected` left out, or `differs` with `--compare` |
+| `status`, `ms`, `output` | How its program ended, how long it took, and all it wrote |
+| `output_bytes` | What it wrote in hexadecimal, if that isn't UTF-8. `output` then has U+FFFD for each byte that's none |
+| `timeout` | `true` for one that was ended after `--timeout` |
+| `says`, `at` | For a test that failed, what's wrong, and the file, line and column, if it said |
+| `input` | The input, the steps or the order that failed, for one of `std.check`, `std.model` or `std.schedule` |
+| `seed` | What the inputs were made from, for one of `std.check` or random orders. It's text, as it can be more than a JSON number holds exactly |
+| `again` | The command that runs it again as it failed |
+| `affected`, `why`, `fingerprint` | With `--affected` and `--all`, whether a change can matter to it, why, and the code and all else it was run with |
+| `line`, `first`, `second` | For one that `differs`, which line, and for two of the ways the `way` it ran and what it `gives` there |
+
+If the program has errors, they're printed [as for an editor](#errors-for-editors) instead. Errors from the C compiler and the linker are plain text.
 
 ## Playing a log
 
@@ -224,6 +313,21 @@ the same: 9 events, and the same panic, `assertion failed: turn 3 went wrong`
 A log that a test wrote knows its name, so `calx replay failed.log tests.calx` runs that test, and a name after the file runs another, which then plays the log. It takes the whole name. Nothing is written over the log that's played. `--release` builds the program optimized, and arguments after `--` go to it. `--json` prints the answer as a line of JSON.
 
 It exits with 0 if everything was the same, the panic and where it was with it, 1 if something differs, as when two logs were given and their `about` does, 2 if it was asked wrong or can't read a file, and 3 if it can't tell: the log is damaged or of another version, or the program doesn't build or never asked for it. Ctrl+C stops the program too. In a terminal, a signal sent to `calx replay` alone ends `calx test` but can leave the test it runs going.
+
+## What a function depends on
+
+`calx effects` lists what each function of a file can depend on besides its arguments, and the calls that lead there:
+
+```text
+$ calx effects tool.calx
+tick  files: size > std.fs.read_text
+size  files: std.fs.read_text
+main  files: tick > size > std.fs.read_text
+```
+
+With `--json` each is an object, `{"schema":1,"function":"tick","line":4,"known":true,"effects":[{"effect":"files","through":"size > std.fs.read_text"}]}`. `known` is false for a generic function that nothing in the program uses.
+
+[`@deterministic`](attributes.md#effects) makes such a line an error for a function that should have none.
 
 ## Running code from the command line
 
@@ -297,6 +401,71 @@ Serving HTTP on 127.0.0.1 port 8000 (http://127.0.0.1:8000/) ...
 - The program that serves is built the first time, optimized, and reused after that, so it starts at once.
 - `calx serve` exits with status 2 for arguments it can't use, and 1 for a folder that isn't there or a port it can't listen on.
 
+## Finding what costs time
+
+`calx analyze` says what a program's code will cost before it runs: where it takes memory, where a large struct is copied without a `.copy()` in sight, which loops didn't become vector code and why, waits between threads that could go, locks that are taken in two orders, and functions with large stack frames. It builds nothing and changes nothing.
+
+```sh
+calx analyze frame.calx            # the program's own code
+calx analyze --all frame.calx      # std's, its packages' and what its attributes generate too
+calx analyze --cpu x86-64-v2 frame.calx
+calx analyze --json frame.calx     # one JSON object, for other tools
+```
+
+```calx
+// frame.calx: how bright each pixel of a picture of 4 bytes a pixel is.
+fn brightness(px: List<u8>) -> List<u8> {
+    var out: List<u8> = []
+    for i in 0usize..px.len() / 4 {
+        let at = i * 4
+        out.push(px[at + 1])
+    }
+    return out
+}
+
+fn main() {
+    let px: List<u8> = [90; 64]
+    println("{brightness(px).len()}")    // out: 16
+}
+```
+
+```text
+frame.calx:4:5: loop: no vectors: each pass calls a function that isn't inlined [static]
+frame.calx:6:9: allocation: takes more memory as it grows; `reserve` room first where the number is known, on each pass of a loop [static]
+frame.calx:12:24: allocation: makes a list [static]
+
+2 allocations, 0 implicit copies, 1 loop without vectors, 0 waits that could go, 0 large stack frames
+Of 1 loop with no loop inside, 0 became vectors, 0 use them already and 0 left no loop behind.
+The largest stack frame is 120 bytes. Loops and frames are clang's for x86-64-v3 without ThinLTO, which may do better.
+```
+
+| Finding | Is |
+| --- | --- |
+| `allocation` | What takes memory: a list or a string made, one that grows, a value put into text, a value copied as asked, a box. It says so when it's in a loop, or in a function a loop calls |
+| `copy` | A value of 64 bytes or more that's copied whole, as when it's passed to an `own` parameter, returned, or put into a list or a struct: moving one copies its bytes too. And a `str`, or a part of text or a list, that's kept, whose copy takes memory |
+| `loop` | A loop with no loop inside it that clang left without vectors, with clang's reason in Calx's words. A loop that's written with [vector types](simd.md) isn't one |
+| `synchronization` | A queue whose ends are both used by one thread, a thread that's joined as soon as it's started, a `parallel for` over a few turns, or an atomic number changed on each pass of a loop that doesn't use what it was |
+| `lock-order` | [Locks](../std/sync.md#locks), or [`Global`](../std/memory.md)s, that are taken in one order in one place and in another order in another, so two threads could wait for each other for ever |
+| `lock-limit` | The search reached a limit. There may be more lock orders or longer cycles |
+| `stack` | A function whose frame is 4 KB or more |
+
+- **Each finding says what it's based on.** `static` is read from the code: the C has the call, clang said so, or both orders of two locks are there. It doesn't say that a run ever gets to it. `guess` is a rule of thumb, as all of `synchronization` is, since the program knows more than the compiler.
+- **It isn't a list of mistakes.** Most allocations are what a program needs. Look at those on each pass of a loop that runs often. What isn't listed is memory the runtime keeps for itself: what `println` puts text together in, and what a `parallel for` starts its threads with.
+- **Loops and frames are those of a release build** for the processor `--cpu` says, compiled a file at a time. A release build's [ThinLTO](#build-modes) can still inline a call from another module and make vectors of a loop that has none here, and so can a profile given with `CALX_PGO`, which isn't used here. How large a frame is depends on the version of clang too.
+- **The order of locks goes through calls**, to what each function takes while its caller holds something, and into a task that `Thread.spawn` is given. The finding names every place in the cycle:
+
+  ```text
+  main.calx:13:22: lock-order: `files` is taken here with `disk` held since main.calx:12:22, but `disk` is taken at main.calx:6:22 with `files` held since main.calx:5:22: two threads could wait for each other for ever [static]
+  ```
+
+  It's `static` where one function has both orders, itself or through its calls, or where they're of `Global`s. It's a `guess` where all it knows is that two functions take the same two fields of a type, since each may be given another value of it.
+  The search follows an iterator's `next`, a local guard's `drop` at scope exit, and a `Held` passed to an `own` parameter. For a call unwrapped with `!`, `try`, or `let ... else`, it looks at locks kept on success. An explicit `fail` or `return none` cannot reach that point.
+- **The search has limits.** It keeps up to 1,000 acquisitions and 1,000 orders per function, 4,096 orders across functions for globals and another 4,096 for fields. It looks for cycles of up to 16 locks. A `lock-limit` finding in text and JSON says if it cut the search short. Through a function that calls itself, or functions that call each other, it goes round once, and gives no `lock-limit` for what a later time round would add.
+- **Two locks that are only ever taken with a third one held** can't wait for each other, but are a cycle here, as they are in a debug build.
+- **It says nothing about a lock it can't name**, so no finding doesn't mean no cycle. It knows a lock by the variable or the parameter it's in and the fields to it, and past `share()`. It can't tell which one it is in a list or a map, or in what a function gives back, and it doesn't see what a `dyn` value, a function value, or a function of std or a package runs, or that a lock is held when its `Held` isn't in a variable of its own. Where an `if` or a `match` decides which of two values' locks comes first, it takes that to be on purpose. It knows that a `try_take` got nothing where the code compares it with `none` or takes it apart, but not by a `bool` kept from that. A [debug build](../std/sync.md#locks) doesn't have to know: it looks at the locks that are taken as the program runs, and at `Global`s after `check_globals()`, but only on the ways a run goes.
+- `--json` gives one object: `schema`, which is 1 and changes if a field's meaning does; `tool`; `input`; `cpu`; `lto`, which is `false`; `loops`, how many there are with no loop inside, and how many of those became vectors, use them already or left no loop; `most_stack`; and `findings`. Each finding has `kind`, `basis`, `name`, the function it's in, `message`, `file` and `range`, as [an error's](#errors-for-editors) are, and `values`: `bytes`, `elements`, `loops`, how many loops it's in, `cycle`, or clang's own `reason` and text. `cycle` has an object for each lock in a `lock-order`: `takes`, the lock, `at`, where, `holds`, the one that's held then, `since`, where that was taken, and `call`, the call that comes to `at`, if there's one between.
+- It exits with status 0 whatever it finds, 1 if the program has errors, and 2 for options it doesn't take, such as `--lib`, `-o` or another system's `--target`.
+
 ## Exit status
 
 | Status | When |
@@ -338,7 +507,7 @@ The `-march` is the [processor level](#processor-levels), which `--cpu` changes.
 
 Release builds use `-O3`, the level Rust's release builds use, since it's the one that specializes a loop for each value of a test that doesn't change inside it, such as which layout a palette has (D89). In both modes the C is compiled with `-std=gnu17 -fwrapv -ffp-contract=off -fno-math-errno -gline-tables-only -ffunction-sections -fdata-sections`. `-fwrapv` and `-ffp-contract=off` are part of Calx's semantics: without them C wouldn't wrap on overflow or round every float operation as Java does ([integers](integers.md), [floats](floats.md)).
 
-Release builds also optimize the program as a whole when it links, with ThinLTO (D99). Each module is a C file of its own, so without it a call from one module to another could never be inlined, however small the function: a loop that adds vectors from another module ran 4.6 times faster with it, and one that packs block positions 7.6 times. The runtime's functions inline the same way. lld does this, so it needs lld next to clang or on `PATH`; with another linker, each file is optimized alone. Since clang can then see that a call to a function in another module has no side effects, a benchmark should pass what it measures through [`std.hint.black_box`](../std/hint.md).
+Release builds also optimize the program as a whole when it links, with ThinLTO (D99). Modules are in C files of their own, or a few in one, so without it a call from one file to another could never be inlined, however small the function: a loop that adds vectors from another module ran 4.6 times faster with it, and one that packs block positions 7.6 times. The runtime's functions inline the same way. lld does this, so it needs lld next to clang or on `PATH`; with another linker, each file is optimized alone. Since clang can then see that a call to a function in another module has no side effects, a benchmark should pass what it measures through [`std.hint.black_box`](../std/hint.md).
 
 A program carries only what it can reach. Each function and each piece of data is in a section of its own, and the link drops every section nothing reaches, with `/OPT:REF` on Windows and `--gc-sections` on Linux. So a table a module [embeds](variables.md#file-constants) is in a program only if a function the program calls reads it ([CLX-249](https://acta.aaenz.no/aaen-studios/clx#CLX-249)). Before this, on Windows, lld-link kept everything, since the PDB turns its default to `/OPT:NOREF`. Release builds were measured on Windows; build times didn't change:
 
@@ -385,6 +554,22 @@ calx build --release --cpu x86-64-v2 server.calx
 The program gives the same output at every level. Where the runtime has AVX2 code, either it asks the processor as the program runs, as the hashes, Adler-32 and the CRCs do, so a build for an older level still takes it on a processor that has it, or it has SSE2 code that a build without AVX2 takes, as `find`, zstd's encoder and JPEG's writer do, which are slower there. A level is part of every key in the [object cache](#fast-builds), so builds for two levels never share a compiled file. A level another target has, such as `x86-64-v2` on Arm64, is an error, as is one that isn't a level, and so is either in `CALX_CPU`. A debug build counts on nothing past the architecture, whatever the level, but still checks it. `--verbose` shows the `-march` the build passes, and `calx doctor` the level release builds count on.
 
 A program built for `x86-64-v4` runs only on processors with AVX-512. The runtime has no AVX-512 code of its own, so only the loops clang vectorizes can gain from it.
+
+## Building with a profile
+
+A release build can be told how often each branch of the program goes each way, which clang uses to lay out code and to decide what to inline. Build it to count, run it on work like the real thing, merge what the runs counted, and build it again (profile-guided optimization):
+
+```sh
+CALX_PGO=generate calx build --release app.calx -o app-counting
+LLVM_PROFILE_FILE=app-%p.profraw ./app-counting        # its usual work
+llvm-profdata merge -o app.profdata app-*.profraw
+CALX_PGO=app.profdata calx build --release app.calx -o app
+```
+
+- **A profile goes out of date.** clang matches a function to its counts by its name and the shape of its branches, and builds one that doesn't match as if there were no profile, without a word. Calx says how many functions of the program changed since the profile was made, or that the profile has nothing of the program's `main`, as when it's another program's, was made by `calx test`, or the file has another name now. The build still succeeds. It can't say which functions are new, since a profile has nothing of functions the program never calls either. It says nothing of changes in a package's C, or that a profile is another program's for a library or `calx test`, which have no `main`.
+- **Counting takes a part of clang that not every toolchain has**, its profile runtime, and `llvm-profdata` comes with LLVM. The toolchain Calx carries on Windows has neither, so there `CALX_PGO=generate` is an error that says which file is missing. A clang that has it can be named in `CALX_CC`. Building with a profile takes nothing more, but it must be one the same major version of LLVM or an older one merged.
+- **It's for releases alone.** A debug build takes no notice of `CALX_PGO`.
+- **Without a profile, say it in the code**: [`@cold`, `@inline` and `@noinline`](attributes.md) mark what seldom runs and what belongs where it's called. Panics are cold already.
 
 ## Targets
 
@@ -469,7 +654,7 @@ CALX_SYSROOT=armv7 calx build --release --target armv7-linux server.calx
 - **Entry points and exports.** A `wasm32` build needs `fn main()`, at least one function marked `@export_c`, or both. Each `@export_c("name")` function is exported under that name, and `fn main()` is exported as `main() -> i32`. Linear memory is exported as `memory`.
 - **Host imports from the same source.** `@import_module("calcite_v1")` on an `extern "C"` block or function sets the WebAssembly import module; on an individual function, a second string sets the import symbol name (`@import_module("calcite_v1", "log")`). An `extern "C"` function without `@import_module` imports from `"env"` under its own name. On native targets `@import_module` is ignored, so the same plugin source compiles to both native C-ABI (`--staticlib`) and `wasm32`.
 - **Runtime and standard library.** `usize` and pointers are 32 bits. A freestanding linear-memory runtime (`memory.grow` with segregated free lists) supports strings, formatting, `Arena`, `List`, `Deque`, `PriorityQueue`, `Map`, `SortedMap`, `LinkedMap`, `SlotMap`, `JavaHashMap`, `OpenHashMap`, `std.nbt`, `std.json`, `std.toml`, `std.math`, `std.java.math`, `std.hash`, `std.bytes`, `std.random`, `std.regex`, `std.zlib`, `std.lz4` and `std.env` (`os()` is `"wasm"`, `arch()` is `"wasm32"`). `parallel for` runs sequentially.
-- **Unsupported modules.** `std.fs`, `std.net`, `std.process`, `std.thread`, `std.http`, `std.signal`, `std.keyring`, `std.c`, `std.sqlite`, `std.nbt.region`, `std.term`, `std.log`, `std.crypto`, `std.zstd`, `std.xz`, `std.bz2`, `std.image.jpeg`, `std.opus`, `std.panic`, `std.model`, `std.plugin`, `std.sync`, `std.ring`, `std.buffers`, `std.stage`, `std.workers`, `std.probe` and built-in OS types (`Thread`, `Library`, `Sender`, `Receiver`) are rejected at compile time when targeting `wasm32`, including transitive calls such as `std.nbt.NbtFile.open`, `std.hash.file_digest` or `std.io.Lines.next`.
+- **Unsupported modules.** `std.fs`, `std.net`, `std.process`, `std.thread`, `std.http`, `std.signal`, `std.keyring`, `std.c`, `std.sqlite`, `std.nbt.region`, `std.term`, `std.log`, `std.crypto`, `std.opus`, `std.panic`, `std.model`, `std.plugin`, `std.sync`, `std.ring`, `std.buffers`, `std.stage`, `std.workers`, `std.probe` and built-in OS types (`Thread`, `Library`, `Sender`, `Receiver`) are rejected at compile time when targeting `wasm32`, including transitive calls such as `std.nbt.NbtFile.open`, `std.hash.file_digest` or `std.io.Lines.next`. `std.zstd`, `std.xz`, `std.bz2` and `std.image.jpeg` work there as natively, on the one thread there is, and only a module that uses one has its code.
 - **Panics and optional host hooks.** Panics trap with WebAssembly `unreachable`. If the module declares `extern "C" fn calx_panic(msg: *const u8, msg_len: usize, loc: *const u8, loc_len: usize)` (with or without `@import_module`), the runtime calls it with the UTF-8 message and source location immediately before trapping. Optional `calx_write(stream: u32, ptr: *const u8, len: usize)` receives `print`/`eprint` output, and optional `calx_random(ptr: *u8, len: usize)` backs `std.random.Random.system()`. Modules that declare none of them carry zero extra imports.
 
 ## Windows programs
@@ -551,7 +736,7 @@ Windows Defender scans every new executable the first time it starts, which cost
 
 ## Packages
 
-`check`, `build`, `run`, `test`, `emit-c` and `expand` look for the `calx.toml` nearest the main file, in its folder and then each folder above it, and load the [packages](../guide/packages.md) it lists, as Cargo finds `Cargo.toml`. With none, a program is its own modules, as it always was. `calx eval` and `calx serve` use no packages.
+`check`, `build`, `run`, `test`, `analyze`, `emit-c` and `expand` look for the `calx.toml` nearest the main file, in its folder and then each folder above it, and load the [packages](../guide/packages.md) it lists, as Cargo finds `Cargo.toml`. With none, a program is its own modules, as it always was. `calx eval` and `calx serve` use no packages.
 
 - **Path dependencies** are read where they are, so an edit to one is in the next build, as `pip install -e` does.
 - **Git dependencies** are fetched with `git`, which has to be on `PATH` for that. Each repository is cloned once into the cache, at `git/NAME-HASH/db`, a bare clone, and each commit a build uses is checked out beside it, at `git/NAME-HASH/checkouts/COMMIT`, with its files exactly as they were committed, whatever git's line-end settings are. While it fetches, calx says `Fetching NAME from URL` on standard error. calx turns off git's prompts for a name and a password, which would wait for an answer nobody sees, so a private repository is reached as git reaches one without asking: by SSH keys or a credential helper.
@@ -577,7 +762,7 @@ Windows Defender scans every new executable the first time it starts, which cost
 | `CALX_LTO` | Set to `0`, release builds leave out ThinLTO and optimize each file alone, as they do without lld. Each file's machine code is then kept in the object cache, so a build that finds all its files there only links, where ThinLTO makes the machine code again in every link. That suits a test run that builds many programs and keeps its cache. Their code can be slower, since a call to another module no longer inlines. Set to `all`, ThinLTO also takes the files of over 2 MB of C, which are otherwise compiled alone to keep links short ([Fast builds](#fast-builds)). It's for a build you ship: the largest modules of a program can be its hottest, but every link then optimizes them again. Set to `2` (or `full`), release builds use whole-program Full LTO (`-flto=full`) across all modules and runtime units instead of ThinLTO; `1` selects ThinLTO |
 | `CALX_JOBS` | How many processors calx uses at most, a number from 1 up, when [`--jobs`](#options) doesn't say: its own threads, the clangs a build runs at once, lld's threads, and ThinLTO jobs unless `CALX_LTO_JOBS` is set. Otherwise one for each logical processor this process may use. Fewer take less memory, for a machine doing other things, and longer. The program is the same either way |
 | `CALX_LTO_JOBS` | How many ThinLTO jobs a release link runs, a number from 1 up. Otherwise as many as `--jobs` or `CALX_JOBS` says, or else one for each logical processor, as the build runs clang. The program is the same either way, so changing it links nothing again |
-| `CALX_PGO` | Set to `generate` to instrument a release build with `-fprofile-generate`, or to a `.profdata` file path to optimize with `-fprofile-use=<path>`. clang finds a function's counts by its name and the C in it, so a profile still fits the functions that didn't change since it was made |
+| `CALX_PGO` | Set to `generate`, a release build counts how often each branch is taken as it runs (`-fprofile-generate`). Set to the path of a `.profdata` file, it's optimized with those counts (`-fprofile-use`), and says so if they're out of date ([building with a profile](#building-with-a-profile)) |
 | `CALX_ALLOC_LOW_MEM` | Set to `1`, the program's allocator trims large-block caches (16 MiB cap, 10 ms purge delay) and lowers per-thread small-block retention to trade throughput for lower resident memory. The program reads it, not `calx` |
 | `CALX_HUGEPAGES` | Set to `1`, the program's allocator requests huge pages: on Linux for small blocks and for allocations of 2 MiB and up (`MADV_HUGEPAGE`), on Windows for allocations over 64 MiB (`MEM_LARGE_PAGES`), falling back silently when unavailable. A program that uses a lot of memory can be faster with it, and takes a little more. The program reads it, not `calx` |
 | `CALX_NO_UPDATE_CHECK` | Set to anything, turns off the [daily check](#updating) for a newer release |

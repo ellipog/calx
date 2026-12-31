@@ -13,3 +13,5 @@ site/** linguist-documentation
 runtime/sqlite/** linguist-vendored
 # libopus is vendored, unchanged but for libopus.c, which builds it.
 runtime/opus/** linguist-vendored
+# Driver SDK headers and their notices.
+packages/winmedia/vendor/** linguist-vendored

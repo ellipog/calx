@@ -1,0 +1,786 @@
+// Direct3D 11 on the software adapter, which every Windows has: textures, reading them back, sharing
+// between two devices, the passes in c/shaders.hlsl against the same sums done here, and a device
+// that's lost. tests/packages/winmedia_d3d11.calx runs these.
+module tests.d3d11
+
+import std.math.{pow}
+import std.thread.{Task}
+import winmedia
+import winmedia.{Open, WinError, open_now}
+import d3d11
+import d3d11.{Colours, Cursor, Device, Fence, Format, Hdr, Look, Moves, Pixels, Rotation, Sharing, Texture}
+import pattern.{Rect, cell, parts, pixel}
+
+fn assert_nothing_open() {
+    let open = unsafe { open_now() }
+    assert(open == Open { handles: 0, refs: 0, apartments: 0, devices: 0, stranded: 0 }, "still open: {open}")
+}
+
+fn assert_refused(e: WinError, want: u32) {
+    assert(e.code == want, "{e}, and not {winmedia.code_name(want)}")
+}
+
+// The frame's number, from its cells.
+fn number(p: Pixels) -> u32 {
+    var out: u32 = 0
+    for i in 0..16 {
+        let at = cell(i32.wrap(p.width), i32.wrap(p.height), i)
+        out = out * 2 + if p.bgra(usize.wrap(at.0), usize.wrap(at.1))[1] > 127 { 1 } else { 0 }
+    }
+    return out
+}
+
+fn assert_pattern(p: Pixels, n: u32) {
+    let want = parts(i32.wrap(p.width), i32.wrap(p.height), n)
+    for y in 0..p.height {
+        for x in 0..p.width {
+            let got = p.bgra(x, y)
+            let right = pixel(want, i32.wrap(x), i32.wrap(y))
+            assert(got == right, "frame {n} has {got} at {x}, {y}, and not {right}")
+        }
+    }
+    assert(number(p) == n)
+}
+
+fn apart(a: u8, b: u8) -> i32 {
+    return (i32(a) - i32(b)).abs()
+}
+
+@test
+fn textures_are_made_and_described() ! WinError {
+    {
+        let d = try Device.software()
+        let t = try d.texture(640, 360, Format.Bgra8)
+        assert(t.width() == 640 and t.height() == 360 and t.format() == some(Format.Bgra8))
+        let n = try d.texture(64, 32, Format.Nv12)
+        assert(n.width() == 64 and n.height() == 32 and n.format() == some(Format.Nv12))
+        let h = try d.texture(33, 47, Format.Rgba16f)
+        assert(h.format() == some(Format.Rgba16f))
+        assert(unsafe { t.raw() } != 0 and unsafe { d.raw() } != 0)
+        for size in [(0u32, 16u32), (16, 0), (100000, 16)] {
+            if let err(e) = d.texture(size.0, size.1, Format.Bgra8) {
+                assert_refused(e, winmedia.INVALID_ARGUMENT)
+            } else {
+                panic("a texture of {size}")
+            }
+        }
+        // NV12 has one chroma sample for each square of four pixels.
+        if let err(e) = d.texture(33, 32, Format.Nv12) {
+            assert_refused(e, winmedia.INVALID_ARGUMENT)
+        } else {
+            panic("an NV12 texture 33 wide")
+        }
+        assert(unsafe { open_now() }.devices == 1)
+    }
+    assert_nothing_open()
+}
+
+@test
+fn adapters_have_names() ! WinError {
+    let all = try d3d11.adapters()
+    assert(all.len() > 0)
+    let d = try Device.software()
+    var found = false
+    for a in all {
+        assert(not a.name.is_empty() and a.luid != 0)
+        if a.software and a.luid == d.adapter() {
+            found = true
+        }
+    }
+    assert(found, "the software adapter is among them")
+    if let err(e) = Device.on(-5) {
+        assert_refused(e, 0x887a0002)
+    } else {
+        panic("a device on an adapter there isn't")
+    }
+}
+
+@test
+fn a_drawn_picture_reads_back() ! WinError {
+    {
+        let d = try Device.software()
+        let t = try d.texture(160, 96, Format.Bgra8)
+        for n in [0u32, 1, 39, 0xabcd, 0xffff] {
+            try t.draw_pattern(n)
+            assert_pattern(try d.read_back(t), n)
+        }
+        // A size its parts don't divide.
+        let odd = try d.texture(101, 67, Format.Bgra8)
+        try odd.draw_pattern(7)
+        assert_pattern(try d.read_back(odd), 7)
+    }
+    assert_nothing_open()
+}
+
+@test
+fn mapping_out_of_order_is_refused() ! WinError {
+    {
+        let d = try Device.software()
+        let t = try d.texture(64, 64, Format.Bgra8)
+        try t.draw_pattern(3)
+        let r = try d.reader(t)
+        if let err(e) = r.pixels() {
+            assert_refused(e, winmedia.INVALID_CALL)
+        } else {
+            panic("read before it was mapped")
+        }
+        if let err(e) = r.unmap() {
+            assert_refused(e, winmedia.INVALID_CALL)
+        } else {
+            panic("unmapped before it was mapped")
+        }
+        try r.copy_from(t)
+        try r.map()
+        assert_pattern(try r.pixels(), 3)
+        if let err(e) = r.map() {
+            assert_refused(e, winmedia.INVALID_CALL)
+        } else {
+            panic("mapped twice")
+        }
+        try t.draw_pattern(4)
+        let before = d.moves()
+        if let err(e) = r.copy_from(t) {
+            assert_refused(e, winmedia.INVALID_CALL)
+        } else {
+            panic("copied into while mapped")
+        }
+        assert(d.moves() == before, "a refused copy isn't counted")
+        assert_pattern(try r.pixels(), 3)
+        try r.unmap()
+        if let err(e) = r.unmap() {
+            assert_refused(e, winmedia.INVALID_CALL)
+        } else {
+            panic("unmapped twice")
+        }
+        try r.copy_from(t)
+        try r.map()
+        assert_pattern(try r.pixels(), 4)
+        // One that's dropped while it's mapped is unmapped first.
+    }
+    assert_nothing_open()
+}
+
+@test
+fn a_read_that_does_not_wait() ! WinError {
+    let d = try Device.software()
+    let t = try d.texture(64, 64, Format.Bgra8)
+    try t.draw_pattern(9)
+    let r = try d.reader(t)
+    try r.copy_from(t)
+    try d.flush()
+    // It says whether the GPU is done, and never waits. Then the same pixels are there.
+    var turns = 0
+    while not unsafe { try r.map_now() } {
+        turns += 1
+        assert(turns < 100000000, "the GPU is never done")
+    }
+    assert_pattern(try r.pixels(), 9)
+}
+
+@test
+fn each_way_pixels_move_is_counted() ! WinError {
+    let d = try Device.software()
+    assert(d.moves() == Moves { up: 0, down: 0, across: 0, drawn: 0 })
+    let a = try d.texture(64, 64, Format.Bgra8)
+    let b = try d.texture(64, 64, Format.Bgra8)
+    try a.draw_pattern(1)
+    assert(d.moves() == Moves { up: 0, down: 0, across: 0, drawn: 0 }, "the picture is made on the GPU")
+    try b.copy_from(a)
+    assert(d.moves() == Moves { up: 0, down: 0, across: 1, drawn: 0 })
+    try b.compose(a, Look(), none)
+    assert(d.moves() == Moves { up: 0, down: 0, across: 1, drawn: 1 })
+    let n = try d.texture(64, 64, Format.Nv12)
+    try n.convert(b)
+    assert(d.moves() == Moves { up: 0, down: 0, across: 1, drawn: 2 })
+    let pixels = try d.read_back(b)
+    assert(d.moves() == Moves { up: 0, down: 1, across: 1, drawn: 2 })
+    try a.write(pixels.bytes, u32.wrap(pixels.row))
+    assert(d.moves() == Moves { up: 1, down: 1, across: 1, drawn: 2 })
+    // Another value of the same device counts with it, and another device doesn't.
+    let same = d.share()
+    assert(same.moves() == d.moves())
+    assert((try Device.software()).moves().up == 0)
+    // Too few bytes, or rows of none, would read past the end.
+    if let err(e) = a.write(pixels.bytes, u32.wrap(pixels.row) + 4) {
+        assert_refused(e, winmedia.INVALID_ARGUMENT)
+    } else {
+        panic("read past the end of the bytes")
+    }
+}
+
+// Whether writing `n` bytes at `pitch` to a texture of `width` by `height` is taken.
+fn writes(d: Device, format: Format, width: u32, height: u32, n: usize, pitch: u32) -> bool ! WinError {
+    var bytes = List<u8>()
+    for _ in 0..n {
+        bytes.push(9)
+    }
+    let t = try d.texture(width, height, format)
+    match t.write(bytes, pitch) {
+        ok => return true,
+        err(e) => {
+            assert_refused(e, winmedia.INVALID_ARGUMENT)
+            return false
+        }
+    }
+}
+
+@test
+fn rows_shorter_than_the_picture_are_not_written() ! WinError {
+    let d = try Device.software()
+    // A row's bytes in each format. Direct3D reads that many from where each row starts, whatever
+    // the pitch is.
+    let rows: List<(Format, u32)> = [(Format.Rgba16f, 128), (Format.Bgra8, 64), (Format.Nv12, 16)]
+    for (format, row) in rows {
+        // Rows in memory: NV12 has half as many again, for the colours.
+        let high: usize = if format == Format.Nv12 { 12 } else { 8 }
+        let before = d.moves()
+        assert(try writes(d, format, 16, 8, high * usize(row), row), "{format}: rows of {row}")
+        assert(try writes(d, format, 16, 8, high * usize(row + 5), row + 5), "{format}: rows further apart")
+        assert(d.moves().up == before.up + 2)
+        for pitch in [0u32, 1, row / 2, row - 1] {
+            assert(not try writes(d, format, 16, 8, 4096, pitch), "{format}: rows of {row} were read {pitch} apart")
+        }
+        assert(not try writes(d, format, 16, 8, high * usize(row) - 1, row), "{format}: a byte is missing")
+        assert(d.moves().up == before.up + 2)
+    }
+    // One row, where the bytes aren't enough for even that.
+    assert(not try writes(d, Format.Rgba16f, 16384, 1, 48, 1))
+    assert(not try writes(d, Format.Bgra8, 4096, 1, 1, 1))
+}
+
+@test
+fn a_corner_of_nv12_has_even_sides() ! WinError {
+    let d = try Device.software()
+    let from = try d.texture(64, 64, Format.Nv12)
+    let into = try d.texture(64, 64, Format.Nv12)
+    try into.copy_corner(from, 32, 32)
+    let before = d.moves()
+    assert(before.across == 1)
+    // Two pixels each way share one colour, so Direct3D leaves out a corner that cuts through them.
+    for (width, height) in [(33u32, 32u32), (32, 33), (33, 33), (1, 1)] {
+        if let err(e) = into.copy_corner(from, width, height) {
+            assert_refused(e, winmedia.INVALID_ARGUMENT)
+        } else {
+            panic("{width}x{height} was taken")
+        }
+    }
+    assert(d.moves() == before)
+    // Other formats have any size.
+    let a = try d.texture(64, 64, Format.Bgra8)
+    let b = try d.texture(64, 64, Format.Bgra8)
+    try b.copy_corner(a, 33, 1)
+    assert(d.moves().across == 2)
+}
+
+@test
+fn textures_of_different_kinds_do_not_mix() ! WinError {
+    let d = try Device.software()
+    let other = try Device.software()
+    let a = try d.texture(64, 64, Format.Bgra8)
+    let theirs = try other.texture(64, 64, Format.Bgra8)
+    let larger = try d.texture(65, 64, Format.Bgra8)
+    let nv12 = try d.texture(64, 64, Format.Nv12)
+    if let err(e) = a.copy_from(theirs) {
+        assert_refused(e, winmedia.INVALID_ARGUMENT)
+    } else {
+        panic("copied another device's texture")
+    }
+    if let err(e) = a.copy_from(larger) {
+        assert_refused(e, winmedia.INVALID_ARGUMENT)
+    } else {
+        panic("copied a larger texture")
+    }
+    if let err(e) = a.copy_from(nv12) {
+        assert_refused(e, winmedia.INVALID_ARGUMENT)
+    } else {
+        panic("copied NV12 to BGRA")
+    }
+    if let err(e) = a.convert(larger) {
+        assert_refused(e, winmedia.INVALID_ARGUMENT)
+    } else {
+        panic("converted to BGRA as if it were NV12")
+    }
+    if let err(e) = a.compose(theirs, Look(), none) {
+        assert_refused(e, winmedia.INVALID_ARGUMENT)
+    } else {
+        panic("drew another device's texture")
+    }
+    if let err(e) = a.handle() {
+        assert_refused(e, winmedia.INVALID_CALL)
+    } else {
+        panic("shared a texture that isn't for sharing")
+    }
+}
+
+@test
+fn a_texture_is_shared_by_two_devices() ! WinError {
+    {
+        let a = try Device.software()
+        let b = try Device.software()
+        let mine = try a.texture(96, 64, Format.Bgra8, Sharing.Keyed)
+        // Nobody holds the mutex yet, so nobody may draw.
+        if let err(e) = mine.draw_pattern(1) {
+            assert_refused(e, winmedia.INVALID_CALL)
+        } else {
+            panic("drew without the mutex")
+        }
+        try mine.acquire(0)
+        try mine.draw_pattern(1)
+        let shared = try mine.handle()
+        let theirs = try b.open_texture(shared)
+        assert(theirs.width() == 96 and theirs.height() == 64 and theirs.format() == some(Format.Bgra8))
+        // `a` holds it.
+        assert(not unsafe { try theirs.acquire_for(0, 5) }, "two devices held one mutex")
+        let copy = try b.texture(96, 64, Format.Bgra8)
+        if let err(e) = copy.copy_from(theirs) {
+            assert_refused(e, winmedia.INVALID_CALL)
+        } else {
+            panic("read without the mutex")
+        }
+        try mine.release(5)
+        assert(not unsafe { try theirs.acquire_for(0, 5) }, "it was let go with another key")
+        try theirs.acquire(5)
+        try copy.copy_from(theirs)
+        assert_pattern(try b.read_back(copy), 1)
+        if let err(e) = theirs.acquire(5) {
+            assert_refused(e, winmedia.INVALID_CALL)
+        } else {
+            panic("held twice")
+        }
+        try theirs.draw_pattern(2)
+        try theirs.release(0)
+        if let err(e) = theirs.release(0) {
+            assert_refused(e, winmedia.INVALID_CALL)
+        } else {
+            panic("let go twice")
+        }
+        try mine.acquire(0)
+        assert_pattern(try a.read_back(mine), 2)
+        try mine.release(0)
+    }
+    assert_nothing_open()
+}
+
+struct Shows {
+    device: Device
+    shared: Texture
+    seen: Sender<u32>
+}
+
+impl Task for Shows {
+    fn run(own self) {
+        let copy = self.device.texture(64, 64, Format.Bgra8)!
+        for _ in 0..12 {
+            self.shared.acquire(1)!
+            copy.copy_from(self.shared)!
+            self.shared.release(0)!
+            self.seen.send(number(self.device.read_back(copy)!))
+        }
+    }
+}
+
+@test
+fn a_mutex_orders_two_threads_devices() ! WinError {
+    {
+        let a = try Device.software()
+        let b = try Device.software()
+        let mine = try a.texture(64, 64, Format.Bgra8, Sharing.Keyed)
+        let theirs = try b.open_texture(try mine.handle())
+        var seen = Receiver<u32>()
+        let t = unsafe { Thread.spawn(Shows { device: b, shared: theirs, seen: seen.sender() }) }
+        // Each waits for the key the other lets go with, so no frame is missed or seen twice.
+        for n in 0u32..12 {
+            try mine.acquire(0)
+            try mine.draw_pattern(100 + n)
+            try mine.release(1)
+        }
+        t.join()
+        for n in 0u32..12 {
+            assert(seen.next() == some(100 + n))
+        }
+    }
+    assert_nothing_open()
+}
+
+@test
+fn a_fence_orders_two_devices() ! WinError {
+    {
+        let a = try Device.software()
+        let b = try Device.software()
+        let mine = try a.texture(64, 64, Format.Bgra8, Sharing.Fenced)
+        let theirs = try b.open_texture(try mine.handle())
+        let done = try a.fence()
+        let done_too = try b.open_fence(try done.handle())
+        let back = try b.fence(from: 40)
+        let back_too = try a.open_fence(try back.handle())
+        assert(done.reached() == 0 and back_too.reached() == 40)
+        let copy = try b.texture(64, 64, Format.Bgra8)
+        for n in 1u64..=8 {
+            try mine.draw_pattern(u32.wrap(n))
+            try done.signal(n)
+            // b's GPU waits for a's, and no CPU does.
+            try done_too.gpu_wait(n)
+            try copy.copy_from(theirs)
+            try back.signal(40 + n)
+            try back_too.gpu_wait(40 + n)
+            assert_pattern(try b.read_back(copy), u32.wrap(n))
+        }
+        try back_too.wait(48)
+        assert(done.reached() == 8 and back.reached() == 48)
+    }
+    assert_nothing_open()
+}
+
+// Where the upright picture's pixel lies in the surface of a display turned by `rotation`, whose
+// surface is `w` by `h`. Written as DXGI describes it: a surface turned a quarter clockwise is
+// upright.
+fn turned(rotation: Rotation, x: i32, y: i32, w: i32, h: i32) -> (i32, i32) {
+    return match rotation {
+        None => (x, y),
+        Quarter => (y, h - 1 - x),
+        Half => (w - 1 - x, h - 1 - y),
+        ThreeQuarters => (w - 1 - y, x),
+    }
+}
+
+@test
+fn a_turned_surface_comes_out_upright() ! WinError {
+    let d = try Device.software()
+    let surface = try d.texture(48, 32, Format.Bgra8)
+    // A blue corner at the surface's top left, and a red one at its bottom left.
+    let black = Rect.new(0, 0, 48, 32)
+    try surface.fill([0.0, 0.0, 0.0, 1.0], some(black))
+    try surface.fill([0.0, 0.0, 1.0, 1.0], some(Rect.new(0, 0, 8, 4)))
+    try surface.fill([1.0, 0.0, 0.0, 1.0], some(Rect.new(0, 28, 8, 32)))
+    // By hand: a quarter turn clockwise takes the top left corner to the top right, and the bottom
+    // left one to the top left.
+    let quarter = try d.texture(32, 48, Format.Bgra8)
+    try quarter.compose(surface, Look { rotation: Rotation.Quarter }, none)
+    let q = try d.read_back(quarter)
+    assert(q.bgra(31, 0) == [255, 0, 0, 255] and q.bgra(28, 7) == [255, 0, 0, 255] and q.bgra(27, 7) == [0, 0, 0, 255])
+    assert(q.bgra(0, 0) == [0, 0, 255, 255] and q.bgra(3, 7) == [0, 0, 255, 255] and q.bgra(3, 8) == [0, 0, 0, 255])
+    // Then every pixel of every turn.
+    try surface.draw_pattern(0x5a31)
+    let want = parts(48, 32, 0x5a31)
+    for r in [Rotation.None, Rotation.Quarter, Rotation.Half, Rotation.ThreeQuarters] {
+        let on_side = r == Rotation.Quarter or r == Rotation.ThreeQuarters
+        let w = if on_side { 32 } else { 48 }
+        let h = if on_side { 48 } else { 32 }
+        let out = try d.texture(u32.wrap(w), u32.wrap(h), Format.Bgra8)
+        try out.compose(surface, Look { rotation: r }, none)
+        let p = try d.read_back(out)
+        for y in 0..h {
+            for x in 0..w {
+                let at = turned(r, x, y, 48, 32)
+                let got = p.bgra(usize.wrap(x), usize.wrap(y))
+                assert(got == pixel(want, at.0, at.1), "{r} has {got} at {x}, {y}")
+            }
+        }
+    }
+}
+
+@test
+fn a_part_goes_where_it_is_put() ! WinError {
+    let d = try Device.software()
+    // A surface larger than what's in it, as a window's is after it's made smaller: 40 x 40 of 64.
+    let surface = try d.texture(64, 64, Format.Bgra8)
+    try surface.fill([1.0, 0.0, 1.0, 1.0], none)
+    let inner = try d.texture(40, 40, Format.Bgra8)
+    try inner.draw_pattern(77)
+    let whole = try d.read_back(inner)
+    var bytes = List<u8>()
+    for y in 0usize..64 {
+        for x in 0usize..64 {
+            let c = if x < 40 and y < 40 { whole.bgra(x, y) } else { [255, 0, 255, 255] }
+            for b in c {
+                bytes.push(b)
+            }
+        }
+    }
+    try surface.write(bytes, 256)
+    let out = try d.texture(60, 50, Format.Bgra8)
+    try out.fill([0.0, 1.0, 0.0, 1.0], none)
+    let look = Look { width: 40, height: 40, crop: some(Rect.new(5, 6, 35, 36)), place: some(Rect.new(10, 12, 40, 42)) }
+    try out.compose(surface, look, none)
+    let p = try d.read_back(out)
+    for y in 0usize..50 {
+        for x in 0usize..60 {
+            let inside = x >= 10 and x < 40 and y >= 12 and y < 42
+            let want = if inside { whole.bgra(x - 5, y - 6) } else { [0, 0, 0, 255] }
+            assert(p.bgra(x, y) == want, "{p.bgra(x, y)} at {x}, {y}, and not {want}")
+        }
+    }
+    // Half the size: each pixel of a flat part keeps its colour, and none of the pink outside the
+    // contents gets in at the edges.
+    try surface.fill([1.0, 0.0, 1.0, 1.0], none)
+    try surface.fill([0.0, 0.4, 0.0, 1.0], some(Rect.new(0, 0, 40, 40)))
+    let small = try d.texture(20, 20, Format.Bgra8)
+    try small.compose(surface, Look { width: 40, height: 40 }, none)
+    let s = try d.read_back(small)
+    for y in 0usize..20 {
+        for x in 0usize..20 {
+            assert(s.bgra(x, y) == [0, 102, 0, 255], "{s.bgra(x, y)} at {x}, {y}")
+        }
+    }
+    // A checkerboard at half size is grey, and not one of its colours.
+    var checks = List<u8>()
+    for y in 0..64 {
+        for x in 0..64 {
+            let level: u8 = if (x + y) % 2 == 0 { 255 } else { 0 }
+            for b in [level, level, level, 255u8] {
+                checks.push(b)
+            }
+        }
+    }
+    try surface.write(checks, 256)
+    let half = try d.texture(32, 32, Format.Bgra8)
+    try half.compose(surface, Look(), none)
+    let g = try d.read_back(half)
+    assert(apart(g.bgra(10, 10)[0], 128) <= 1 and apart(g.bgra(21, 4)[2], 128) <= 1, "{g.bgra(10, 10)}")
+    for bad in [Rect.new(0, 0, 65, 64), Rect.new(-1, 0, 5, 5), Rect.new(5, 5, 5, 9)] {
+        if let err(e) = half.compose(surface, Look { crop: some(bad) }, none) {
+            assert_refused(e, winmedia.INVALID_ARGUMENT)
+        } else {
+            panic("drew {bad} of 64 x 64")
+        }
+    }
+}
+
+@test
+fn a_cursor_is_blended_and_inverts() ! WinError {
+    let d = try Device.software()
+    let surface = try d.texture(64, 48, Format.Bgra8)
+    try surface.fill([0.2, 0.4, 0.6, 1.0], none)    // 153, 102, 51 as BGR
+    // Four pixels: nothing, half of white, all red, and one that inverts.
+    let image = try d.texture(4, 2, Format.Bgra8)
+    let over: List<u8> = [9, 9, 9, 0, 255, 255, 255, 128, 0, 0, 255, 255, 0, 0, 0, 0]
+    let flip: List<u8> = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 0]
+    var bytes = List<u8>()
+    for b in over {
+        bytes.push(b)
+    }
+    for b in flip {
+        bytes.push(b)
+    }
+    try image.write(bytes, 16)
+    let out = try d.texture(64, 48, Format.Bgra8)
+    let cursor = Cursor { image: image, x: 30, y: 20 }
+    let some_cursor = some(cursor)
+    try out.compose(surface, Look(), some_cursor)
+    let p = try d.read_back(out)
+    assert(p.bgra(29, 20) == [153, 102, 51, 255] and p.bgra(30, 21) == [153, 102, 51, 255])
+    assert(p.bgra(30, 20) == [153, 102, 51, 255], "a clear pixel shows what's under it")
+    let half = p.bgra(31, 20)
+    assert(apart(half[0], 204) <= 1 and apart(half[1], 179) <= 1 and apart(half[2], 153) <= 1, "{half}")
+    assert(p.bgra(32, 20) == [0, 0, 255, 255])
+    assert(p.bgra(33, 20) == [102, 153, 204, 255], "{p.bgra(33, 20)}")
+    // On a turned display the cursor's place is on the upright picture, and it isn't turned.
+    let side = try d.texture(48, 64, Format.Bgra8)
+    try side.compose(surface, Look { rotation: Rotation.Quarter }, some_cursor)
+    let s = try d.read_back(side)
+    assert(s.bgra(32, 20) == [0, 0, 255, 255] and s.bgra(34, 20) == [153, 102, 51, 255])
+}
+
+// The rule in `Hdr`'s documentation, in 64-bit floats.
+fn sdr(level: f64, white: f64, knee: f64) -> f64 {
+    var x = (level * 80.0 / white).max(0.0)
+    if knee < 1.0 and x > knee {
+        let t = (x - knee) / (1.0 - knee)
+        x = knee + (1.0 - knee) * t / (1.0 + t)
+    }
+    x = x.min(1.0)
+    let coded = if x <= 0.0031308 { x * 12.92 } else { 1.055 * pow(x, 1.0 / 2.4) - 0.055 }
+    return coded * 255.0
+}
+
+@test
+fn hdr_becomes_sdr_by_the_rule() ! WinError {
+    let d = try Device.software()
+    let surface = try d.texture(64, 32, Format.Rgba16f)
+    let out = try d.texture(64, 32, Format.Bgra8)
+    // Values a half float has exactly: black, below zero, the linear part of sRGB, SDR's greys, its
+    // white at 80 nits, and up to 1,000 and 10,000 nits.
+    let levels: [f32; 8] = [0.0, -0.5, 0.001953125, 0.25, 1.0, 2.5, 12.5, 125.0]
+    for (i, v) in levels.enumerate() {
+        let left = i32.wrap(i) * 8
+        try surface.fill([v, v / 2.0, 0.5, 1.0], some(Rect.new(left, 0, left + 8, 32)))
+    }
+    for rule in [(80.0f32, 1.0f32), (203.0, 1.0), (203.0, 0.8), (300.0, 0.5)] {
+        try out.compose(surface, Look { hdr: some(Hdr { white: rule.0, knee: rule.1 }) }, none)
+        let p = try d.read_back(out)
+        for (i, v) in levels.enumerate() {
+            let got = p.bgra(i * 8 + 4, 16)
+            for channel in [(2usize, f64(v)), (1, f64(v) / 2.0), (0, 0.5)] {
+                let want = sdr(channel.1, f64(rule.0), f64(rule.1))
+                let off = (f64(got[channel.0]) - want).abs()
+                assert(off <= 1.0, "{v} by {rule} is {got[channel.0]}, and not {want}")
+            }
+        }
+    }
+    // By hand: 80 nits at a white of 80 is white, and at a white of 160 is linear 0.5, sRGB's 188.
+    try out.compose(surface, Look { hdr: some(Hdr { white: 160.0, knee: 1.0 }) }, none)
+    let p = try d.read_back(out)
+    assert(p.bgra(36, 5)[2] == 188 and p.bgra(4, 5)[2] == 0 and p.bgra(60, 5)[2] == 255, "{p.bgra(36, 5)}")
+}
+
+// BT.709's and BT.601's sums as H.264's specification has them, for what the shader has to give.
+fn yuv(c: [f64; 3], colours: Colours) -> [f64; 3] {
+    let kr = if colours == Colours.Bt601 { 0.299 } else { 0.2126 }
+    let kb = if colours == Colours.Bt601 { 0.114 } else { 0.0722 }
+    let y = kr * c[2] + (1.0 - kr - kb) * c[1] + kb * c[0]
+    let pb = 0.5 * (c[0] - y) / (1.0 - kb)
+    let pr = 0.5 * (c[2] - y) / (1.0 - kr)
+    if colours == Colours.Bt709Full {
+        return [255.0 * y, 255.0 * pb + 128.0, 255.0 * pr + 128.0]
+    }
+    return [219.0 * y + 16.0, 224.0 * pb + 128.0, 224.0 * pr + 128.0]
+}
+
+@test
+fn nv12_is_what_the_standard_says() ! WinError {
+    let d = try Device.software()
+    let picture = try d.texture(64, 32, Format.Bgra8)
+    // Every pixel is different from its neighbours, so a sample taken from the wrong one shows.
+    var bytes = List<u8>()
+    var state: u32 = 12345
+    for _ in 0..64 * 32 {
+        state = state * 1664525 + 1013904223
+        for shift in [8u32, 14, 22] {
+            bytes.push(u8.wrap(state >> shift))
+        }
+        bytes.push(255)
+    }
+    try picture.write(bytes, 256)
+    let out = try d.texture(64, 32, Format.Nv12)
+    for colours in [Colours.Bt709, Colours.Bt709Full, Colours.Bt601] {
+        try out.convert(picture, colours)
+        let p = try d.read_back(out)
+        for y in 0usize..32 {
+            for x in 0usize..64 {
+                var c: [f64; 3] = [0.0; 3]
+                for i in 0usize..3 {
+                    c[i] = f64(bytes[(y * 64 + x) * 4 + i]) / 255.0
+                }
+                let want = yuv(c, colours)[0]
+                assert((f64(p.luma(x, y)) - want).abs() <= 0.6, "{colours} luma {p.luma(x, y)} at {x}, {y}, and not {want}")
+            }
+        }
+        for y in 0usize..16 {
+            for x in 0usize..32 {
+                var c: [f64; 3] = [0.0; 3]
+                for i in 0usize..3 {
+                    for row in [y * 2, y * 2 + 1] {
+                        let left = if x == 0 { 0usize } else { x * 2 - 1 }
+                        for part in [(left, 0.125), (x * 2, 0.25), (x * 2 + 1, 0.125)] {
+                            c[i] += f64(bytes[(row * 64 + part.0) * 4 + i]) / 255.0 * part.1
+                        }
+                    }
+                }
+                let want = yuv(c, colours)
+                let got = p.chroma(x * 2, y * 2)
+                assert((f64(got.0) - want[1]).abs() <= 0.6 and (f64(got.1) - want[2]).abs() <= 0.6, "{colours} chroma {got} at {x}, {y}, and not {want}")
+            }
+        }
+    }
+    // By hand: white is 235, 128, 128, and red 63, 102, 240.
+    try picture.fill([1.0, 1.0, 1.0, 1.0], none)
+    try picture.fill([1.0, 0.0, 0.0, 1.0], some(Rect.new(32, 0, 64, 32)))
+    try out.convert(picture)
+    let p = try d.read_back(out)
+    assert(p.luma(3, 3) == 235 and p.chroma(3, 3) == (128, 128))
+    assert(p.luma(50, 3) == 63 and p.chroma(50, 3) == (102, 240), "{p.luma(50, 3)} {p.chroma(50, 3)}")
+}
+
+// Draws on a device, loses it, and counts the calls that say so.
+fn lose_one() -> i32 ! WinError {
+    let d = try Device.losable()
+    let t = try d.texture(64, 64, Format.Bgra8)
+    let other = try d.texture(64, 64, Format.Bgra8)
+    try t.draw_pattern(1)
+    assert_pattern(try d.read_back(t), 1)
+    try d.alive()
+    let fence = try d.fence()
+    // Of another device, that isn't lost.
+    let shared = try (try Device.software()).open_fence(try fence.handle())
+    try d.lose()
+    var said = 0
+    for f in [fence, shared] {
+        if let err(e) = f.wait(1) {
+            assert(e.is_device_lost(), "{e}")
+            said += 1
+        }
+        if let err(e) = f.signal(5) {
+            assert(e.is_device_lost(), "{e}")
+            said += 1
+        }
+    }
+    if let err(e) = d.alive() {
+        assert(e.is_device_lost(), "{e}")
+        said += 1
+    }
+    if let err(e) = t.draw_pattern(2) {
+        assert(e.is_device_lost(), "{e}")
+        said += 1
+    }
+    if let err(e) = d.read_back(t) {
+        assert(e.is_device_lost(), "{e}")
+        said += 1
+    }
+    if let err(e) = d.texture(8, 8, Format.Bgra8) {
+        assert(e.is_device_lost(), "{e}")
+        said += 1
+    }
+    if let err(e) = other.compose(t, Look(), none) {
+        assert(e.is_device_lost(), "{e}")
+        said += 1
+    }
+    if let err(e) = other.copy_from(t) {
+        assert(e.is_device_lost(), "{e}")
+        said += 1
+    }
+    return said
+}
+
+@test
+fn a_lost_device_says_so_and_is_remade() ! WinError {
+    for _ in 0..2 {
+        // Every call that uses the GPU says why, and none crashes or gives old pixels.
+        assert((try lose_one()) == 10)
+        assert_nothing_open()
+    }
+    {
+        let d = try Device.losable()
+        let t = try d.texture(64, 64, Format.Bgra8)
+        try t.draw_pattern(3)
+        assert_pattern(try d.read_back(t), 3)
+        // The software adapter's own device can't be removed.
+        if let err(e) = (try Device.software()).lose() {
+            assert_refused(e, winmedia.UNSUPPORTED)
+        } else {
+            panic("lost a device that can't be")
+        }
+    }
+    assert_nothing_open()
+}
+
+@test
+fn a_device_outlives_its_value() ! WinError {
+    {
+        var kept: List<Texture> = []
+        var fences: List<Fence> = []
+        {
+            let d = try Device.software()
+            let other = d.share()
+            let t = try other.texture(32, 32, Format.Bgra8)
+            try t.draw_pattern(5)
+            kept.push(t.share())
+            fences.push(try d.fence())
+        }
+        // The texture and the fence still hold the device, and still work.
+        assert(unsafe { open_now() }.devices == 1)
+        try kept[0].draw_pattern(6)
+        try fences[0].signal(3)
+        try fences[0].wait(3)
+    }
+    assert_nothing_open()
+}

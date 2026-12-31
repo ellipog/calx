@@ -1,0 +1,197 @@
+// What `--json` says is made to be read: each line is a JSON object with a `schema`, whatever a test writes,
+// and the status is the one there is without it. A failure's fields hold where it is, what's wrong, the input
+// and the seed it came from, and the command to run it again, which does. `calx check --json` gives the calls
+// between a function and what it may not depend on, each with its place.
+// mode: once
+import std.env.{variable}
+import std.fs.{remove_dir_all, temp_dir, write_text}
+import std.json.{Json, parse}
+import std.process.{Command, Output}
+
+const TESTS: str = #"
+import std.check.{Source, check, property}
+import std.io.{write}
+import std.model.{Machine, verify}
+import std.schedule.{every_schedule}
+import std.thread.{Task}
+
+// fn small(n: i64) isn't here.
+@property
+fn small(n: i64) -> bool { return n < 77 }
+fn pick(s: mut Source) -> i64 { return s.int(0, 100) }
+@test
+fn checked() { check(pick, |x| assert(x < 5, "too much")) }
+
+struct Up { n: i64 }
+impl Machine for Up {
+    type Step = i64
+    fn steps(self) -> List<i64> { return [1, 2] }
+    fn take(mut self, step: i64) {
+        self.n += step
+        assert(self.n != 5, "it's five")
+    }
+    fn finished(self) -> bool { return true }
+}
+@test
+fn five() { verify(Up { n: 0 }) }
+
+struct Tell { n: i32, to: Sender<i32> }
+impl Task for Tell { fn run(own self) { self.to.send(self.n) } }
+fn two() {
+    var from = Receiver<i32>()
+    unsafe {
+        _ = Thread.spawn(Tell { n: 1, to: from.sender() })
+        _ = Thread.spawn(Tell { n: 2, to: from.sender() })
+    }
+    let a = from.wait() ?? 0
+    _ = from.wait()
+    assert(a == 1, "2 came first")
+}
+@test
+fn order() { every_schedule(|| two()) }
+@test
+fn odd() {
+    println("a tab\t a quote\" a backslash\\ a bell\u{7} an é")
+    write([98, 97, 100, 32, 255, 10])
+    panic("no \"way\"")
+}
+@test
+fn good() { println("said {1 + 1}") }
+"#
+
+const CLOCK: str = #"
+import std.time.{Timestamp}
+
+fn now() -> i64 { return unsafe { Timestamp.now() }.unix_ms }
+
+@deterministic
+fn stamp() -> i64 { return now() }
+
+fn main() { println("{stamp()}") }
+"#
+
+fn calx(dir: String, args: List<String>) -> Output {
+    return Command.new(variable("CALX") ?? String("calx")).dir(dir).env("CALX_CACHE", "{dir}/cache").args(args).output()!
+    // out: status 1, without: 1
+    // out: file="t.calx" test="checked" result="failed" status=101 says="assertion failed: too much" at="t.calx:12:32" input="5" seed="8177229849007941058" again="calx test t.calx checked --replay 1-12rdeh953c3eu-5"
+    // out:   again: 1 true
+    // out: file="t.calx" test="five" result="failed" status=101 says="assertion failed: it's five" at="t.calx:20:9" input="start: Up { n: 0 }\n1. 1: Up { n: 1 }\n2. 2: Up { n: 3 }\n3. 2" again="calx test t.calx five --replay 1-2sbrn9venpgg1-0.1.1"
+    // out:   again: 1 true
+    // out: file="t.calx" test="order" result="failed" status=101 says="assertion failed: 2 came first" at="t.calx:37:5" input=... again="calx test t.calx order --replay 1-1jrddwykph5j8-0.0.1"
+    // out:   again: 1 true
+    // out: file="t.calx" test="odd" result="failed" status=101 says="no \"way\"" at="t.calx:45:5"
+    // out:   true
+    // out: file="t.calx" test="good" result="passed" status=0
+    // out: file="t.calx" test="small_holds" result="failed" status=101 says="`small` is false" at="t.calx:9:4" input="n = 77" seed="2052879827912833971" again="calx test t.calx small_holds --replay 1-1lie859hzamce-49"
+    // out:   again: 1 true
+    // out: passed=1 failed=5 unchanged=0
+    // out: status 0
+    // out: "said 2\n"
+    // out: compare: status 1
+    // out: file="t.calx" test="odd" result="failed"
+    // out: file="t.calx" test="good" result="passed"
+    // out: passed=1 failed=1 differs=0
+    // out: effects: status 0, 16 functions
+    // out: check: status 1
+    // out: clock.calx:6:4: error: `stamp` is `@deterministic`, but it can read the clock or wait
+    // out:   fn stamp() -> i64 { return now() }
+    // out:      ^~~~~
+    // out: clock.calx:6:28: note: `stamp` uses `now` here
+    // out:   fn stamp() -> i64 { return now() }
+    // out:                              ^~~~~
+    // out: clock.calx:3:35: note: `now` uses `std.time.Timestamp.now` here
+    // out:   fn now() -> i64 { return unsafe { Timestamp.now() }.unix_ms }
+    // out:                                     ^~~~~~~~~~~~~~~
+    // out: 1 error
+    // out: check: status 1
+    // out: "error" "clock.calx" 5:3 "`stamp` is `@deterministic`, but it can read the clock or wait"
+    // out:   "clock.calx" 5:27 "`stamp` uses `now` here"
+    // out:   "clock.calx" 2:34 "`now` uses `std.time.Timestamp.now` here"
+}
+
+// Every line, which has to be an object of this schema.
+fn lines(o: Output) -> List<Json> {
+    var all = List<Json>()
+    for line in o.text().lines() {
+        let j = parse(line)!
+        assert(j.get("schema")! == Json.Int(1), line)
+        all.push(j)
+    }
+    assert(not all.is_empty(), o.error_text())
+    return all
+}
+
+// The fields but the first, how long it took, and what it wrote.
+fn show(j: Json) {
+    var shown = String()
+    for key in j.keys() {
+        if key != "schema" and key != "ms" and key != "output" and key != "output_bytes" {
+            // What two threads did in turn is long, and std.schedule's to say.
+            let long = key == "input" and "{j.get(key)!}".len() > 200
+            shown.push_str(if long { " {key}=..." } else { " {key}={j.get(key)!}" })
+        }
+    }
+    println(shown.trim())
+}
+
+fn main() {
+    let dir = temp_dir()!
+    write_text("{dir}/t.calx", TESTS)!
+    let all = calx(dir.copy(), ["test", "--json", "t.calx"])
+    println("status {all.status.code ?? -1}, without: {calx(dir.copy(), ["test", "t.calx"]).status.code ?? -1}")
+    for j in lines(all) {
+        show(j)
+        // The command it gives fails again, and says so in the same fields.
+        if let again = j.get("again")?.as_str() {
+            var words = List<String>()
+            for w in again["calx ".len()..].split(" ") {
+                words.push(w.copy())
+            }
+            words.push("--json")
+            let o = calx(dir.copy(), words)
+            let same = lines(o)[0].get("says")! == j.get("says")! and lines(o)[0].get("at")! == j.get("at")! and lines(o)[0].get("input")! == j.get("input")!
+            println("  again: {o.status.code ?? -1} {same}")
+        }
+        if j.get("test")?.as_str() == some("odd") {
+            // As it wrote it, but for the byte that's no text.
+            let text = j.get("output")!.as_str()!
+            println("  {text.starts_with("a tab\t a quote\" a backslash\\ a bell\u{7} an é\nbad \u{fffd}\n")}")
+        }
+    }
+    let good = calx(dir.copy(), ["test", "--json", "t.calx", "good"])
+    println("status {good.status.code ?? -1}")
+    println("{lines(good)[0].get("output")!}")
+
+    // The tests once in each way, and what each function depends on.
+    let compared = calx(dir.copy(), ["test", "--compare", "--json", "t.calx", "odd", "good"])
+    println("compare: status {compared.status.code ?? -1}")
+    for j in lines(compared) {
+        show(j)
+    }
+    let effects = calx(dir.copy(), ["effects", "--json", "t.calx"])
+    println("effects: status {effects.status.code ?? -1}, {lines(effects).len()} functions")
+
+    // What isn't kept, and the calls it comes through.
+    write_text("{dir}/clock.calx", CLOCK)!
+    let text = calx(dir.copy(), ["check", "clock.calx"])
+    println("check: status {text.status.code ?? -1}")
+    print(text.error_text())
+    let o = calx(dir.copy(), ["check", "--json", "clock.calx"])
+    println("check: status {o.status.code ?? -1}")
+    for line in o.text().lines() {
+        let j = parse(line)!
+        println("{j.get("severity")!} {place(j)} {j.get("message")!}")
+        if let Json.Array(notes) = j.get("notes")! {
+            for note in notes {
+                println("  {place(note)} {note.get("message")!}")
+            }
+        }
+    }
+    remove_dir_all(dir)!
+}
+
+// Lines and characters count from 0 here, as editors have them.
+fn place(j: Json) -> String {
+    let start = j.get("range")!.get("start")!
+    return "{j.get("file")!} {start.get("line")!}:{start.get("character")!}"
+}

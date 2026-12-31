@@ -1,0 +1,7 @@
+[package]
+name = "ffmpeg"
+version = "0.1.0"
+description = "Puts encoded video and sound in files, checks, mends and joins them with the ffmpeg that's installed"
+
+[dependencies]
+media = { path = "../media" }

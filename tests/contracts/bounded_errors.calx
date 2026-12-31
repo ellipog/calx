@@ -1,0 +1,243 @@
+// What `@bounded` refuses: loops with no bound that shows, and functions that call themselves. A retry that
+// could go on is told apart from other loops.
+@bounded
+pub unsafe fn add_one(p: *i32) -> i32 {
+    unsafe {
+        loop {    // error: this loop tries again until it works, with no bound on how often, and `add_one` is `@bounded`
+            let v = p.atomic_load_acquire()
+            if p.atomic_cas_acq_rel(v, v + 1) {
+                return v
+            }
+        }
+    }
+}
+
+@bounded
+pub fn empties(xs: mut List<i32>) -> i32 {
+    var sum = 0
+    while let x = xs.pop() {    // error: this loop has no bound that shows, and `empties` is `@bounded`
+        sum += x
+    }
+    return sum
+}
+
+// The end moves on as the count does.
+@bounded
+pub fn chases(xs: mut List<i32>) {
+    var i: usize = 0
+    while i < xs.len() {    // error: this loop has no bound that shows, and `chases` is `@bounded`
+        xs.push(1)
+        i += 1
+    }
+}
+
+// A turn that doesn't count.
+@bounded
+pub fn skips(n: i32) -> i32 {
+    var i = 0
+    var sum = 0
+    while i < n {    // error: this loop has no bound that shows, and `skips` is `@bounded`
+        if i == 3 {
+            continue
+        }
+        sum += i
+        i += 1
+    }
+    return sum
+}
+
+@bounded
+pub fn wrong_way(n: i32) -> i32 {
+    var i = n
+    while i > 0 {    // error: this loop has no bound that shows, and `wrong_way` is `@bounded`
+        i += 1
+    }
+    return i
+}
+
+// With `n` the greatest `i32`, `i` is never past it: it goes round to the least.
+@bounded
+pub fn wraps(n: i32) -> i32 {
+    var i = 0
+    while i <= n {    // error: this loop has no bound that shows, and `wraps` is `@bounded`
+        i += 1
+    }
+    return i
+}
+
+// A `usize` is never below 0.
+@bounded
+pub fn never_below(n: usize) -> usize {
+    var i = n
+    while i >= 0 {    // error: this loop has no bound that shows, and `never_below` is `@bounded`
+        i -= 1
+    }
+    return i
+}
+
+@bounded
+pub fn collatz(n: i32) -> i32 {
+    var x = n
+    var steps = 0
+    while x != 1 {    // error: this loop has no bound that shows, and `collatz` is `@bounded`
+        x = if x % 2 == 0 { x / 2 } else { x * 3 + 1 }
+        steps += 1
+    }
+    return steps
+}
+
+// An iterator ends when it wants to.
+struct Count {
+    n: i32
+}
+
+impl Iterator<i32> for Count {
+    fn next(mut self) -> i32? {
+        self.n += 1
+        return some(self.n)
+    }
+}
+
+@bounded
+pub fn over() -> i32 {
+    var sum = 0
+    for x in (Count { n: 0 }) {    // error: this goes round until the iterator ends, with no bound that shows, and `over` is `@bounded`
+        sum += x
+    }
+    return sum
+}
+
+// Functions that call each other, once however many calls go round.
+fn even(n: i32) -> bool {
+    if n == 0 {
+        return true
+    }
+    return odd(n - 1)    // error: `odd` can come back to `even`, and `parity` is `@bounded`
+}
+
+fn odd(n: i32) -> bool {
+    if n == 0 {
+        return false
+    }
+    return even(n - 1)
+}
+
+@bounded
+pub fn parity(n: i32) -> bool {
+    return even(n)
+}
+
+// A value that holds others like it is dropped, compared and shown as deep as it goes.
+pub struct Node {
+    n: i32
+    next: Box<Node>?
+}
+
+@bounded
+pub fn same(a: Node, b: Node) -> bool {
+    return a == b    // error: this can call itself, and `same` is `@bounded`
+}
+
+// Two steps in a turn: `i` goes from 254 to 0, and is never 255.
+@bounded
+pub fn skips_up(n: u8) -> i32 {
+    var i: u8 = 0
+    var turns = 0
+    while i < n {    // error: this loop has no bound that shows, and `skips_up` is `@bounded`
+        i += 1
+        turns += 1
+        i += 1
+    }
+    return turns
+}
+
+@bounded
+pub fn skips_down(n: u8) -> i32 {
+    var i: u8 = 255
+    var turns = 0
+    while i > n {    // error: this loop has no bound that shows, and `skips_down` is `@bounded`
+        i -= 1
+        turns += 1
+        i -= 1
+    }
+    return turns
+}
+
+// 252 is as far as five steps go from below 253, and there's no 257.
+@bounded
+pub fn skips_fixed() -> i32 {
+    var i: u8 = 0
+    var turns = 0
+    while i < 253 {    // error: this loop has no bound that shows, and `skips_fixed` is `@bounded`
+        i += 1
+        i += 1
+        i += 1
+        i += 1
+        i += 1
+        turns += 1
+    }
+    return turns
+}
+
+// Any number of steps in a turn.
+@bounded
+pub fn steps_inside(n: u8, xs: List<i32>) -> i32 {
+    var i: u8 = 0
+    var all = 0
+    while i < n {    // error: this loop has no bound that shows, and `steps_inside` is `@bounded`
+        for x in xs {
+            all += x
+            i += 1
+        }
+        i += 1
+    }
+    return all
+}
+
+// One step here and another there.
+@bounded
+pub fn steps_twice(n: u8, xs: List<i32>) -> i32 {
+    var i: u8 = 0
+    var all = 0
+    while i < n {    // error: this loop has no bound that shows, and `steps_twice` is `@bounded`
+        if xs.len() > 3 {
+            i += 1
+        }
+        all += 1
+        i += 1
+    }
+    return all
+}
+
+// The number is changed through a pointer, and so is the one it counts to.
+@bounded
+pub fn pointed(n: i32) -> i32 {
+    var i = 0
+    var turns = 0
+    unsafe {
+        let p = addr_of(mut i)
+        while i < n {    // error: this loop has no bound that shows, and `pointed` is `@bounded`
+            i += 1
+            turns += 1
+            p.write(0)
+        }
+    }
+    return turns
+}
+
+@bounded
+pub fn pointed_end(n: i32) -> i32 {
+    var i = 0
+    var end = n
+    unsafe {
+        let p = addr_of(mut end)
+        while i < end {    // error: this loop has no bound that shows, and `pointed_end` is `@bounded`
+            i += 1
+            p.write(i + 1)
+        }
+    }
+    return i
+}
+
+fn main() {
+}

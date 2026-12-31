@@ -1,0 +1,297 @@
+// How much an edit has done again, by what `--timings` counts, on a generated program of 100 modules with
+// eleven functions each: how many functions are checked, how many C files are made, and how many of those clang
+// compiles. Then what the linker is given after an edit, and that the C is the same made by one thread and by six.
+// docs/design-notes/faster-rebuilds.md goes by these numbers, and so changes with them.
+//
+// How many files the modules share goes by the size of their C, in steps of two, so a compiler that writes a
+// little more C can change most build lines at once: 9% more gave 33 files, not 17. If only that moved,
+// change the lines here, and the note's table and text.
+//
+// CALX_STUDY_MODULES makes it another number of modules: `CALX_STUDY_MODULES=400 calx run
+// tests/basics/rebuild_counts.calx`. CALX_STUDY_LARGE=1 adds edits in one module of 1,500 functions, and
+// CALX_STUDY_RELEASE=1 builds with --release. Those runs print their numbers, which nothing here checks.
+// mode: once
+import std.env.{variable}
+import std.fs.{make_dir, read_text, remove_dir_all, temp_dir, write_text}
+import std.process.{Command, Output}
+import std.thread.{sleep}
+
+// Uses two of those before it, with a struct and a function of each.
+fn module_text(i: usize) -> String {
+    var t = "module m{i}\n"
+    var calls = String()
+    for j in uses(i) {
+        t.push_str("import m{j}.\{S{j}, f{j}_0\}\n")
+        // One call and one that's never made, or each would call twice what the one before it does.
+        let call = if j == i / 2 { "f{j}_0(x)" } else { "(if x == 99999 \{ f{j}_0(x) \} else \{ 0i64 \})" }
+        calls.push_str(" + {call} + S{j} \{ a: x, b: 1 \}.sum()")
+    }
+    t.push_str("pub struct S{i} \{ pub a: i64, pub b: i64 \}\nimpl S{i} \{ pub fn sum(self) -> i64 \{ return self.a + self.b \} \}\n")
+    t.push_str("pub fn f{i}_0(x: i64) -> i64 \{ return g{i}_1(x) ^ (x & {i}) \}\n")
+    for k in 1..10 {
+        let next = if k < 9 { "g{i}_{k + 1}(x + {k})" } else { "(x * 3{calls}) & 1023" }
+        t.push_str("fn g{i}_{k}(x: i64) -> i64 \{\n    var t = List<i64>()\n    for q in 0..3 \{ t.push(i64(q) + x) \}\n    return {next} + t.sum()\n\}\n")
+    }
+    return t
+}
+
+fn uses(i: usize) -> List<usize> {
+    if i == 0 {
+        return []
+    }
+    return if i / 2 == i - 1 { [i - 1] } else { [i / 2, i - 1] }
+}
+
+// Uses them all, and has a test for each.
+fn main_text(n: usize, large: bool) -> String {
+    var t = String(if large { "import large.\{all\}\n" } else { "" })
+    for i in 0..n {
+        t.push_str("import m{i}.\{S{i}, f{i}_0\}\n")
+    }
+    t.push_str("fn main() \{\n    var t = {if large { "all(3)" } else { "0i64" }}\n")
+    for i in 0..n {
+        t.push_str("    t = (t + f{i}_0({i}) + S{i} \{ a: 1, b: t \}.sum()) & 65535\n")
+    }
+    t.push_str("    println(\"\{t\}\")\n\}\n")
+    for i in 0..n {
+        t.push_str("@test\nfn t{i}() \{ assert(f{i}_0(3) != 1 << 40) \}\n")
+    }
+    return t
+}
+
+fn large_text() -> String {
+    var t = String("module large\n")
+    var all = String()
+    for i in 0..1500 {
+        t.push_str("fn b{i}(x: i64) -> i64 \{\n    var t = List<i64>()\n    for q in 0..3 \{ t.push(i64(q) + x * {i}) \}\n    return t.sum() ^ {i} + {if i % 10 == 0 { String("x") } else { "b{i - 1}(x)" }}\n\}\n")
+        if i % 10 == 9 {
+            all.push_str("    t = (t + b{i}(t)) & 65535\n")
+        }
+    }
+    t.push_str("pub fn more(x: i64) -> i64 \{ return x \}\n")
+    t.push_str("pub fn all(x: i64) -> i64 \{\n    var t = x\n{all}    return t\n\}\n")
+    return t
+}
+
+struct Edit {
+    what: str,
+    // None is edited if this is empty.
+    file: String,
+    from: String,
+    to: String,
+}
+
+// What `--timings` counts of `field` in its line for `part`, or none if that part didn't run.
+fn counted(said: String, part: str, field: str) -> usize? {
+    for l in said.lines() {
+        if l.contains(part) {
+            if let at = l.find(field) {
+                // `fns: 3.3 ms (1111)`, or `assemble: 1.7 ms (17 files)`.
+                let rest = l[at..]
+                let count = rest[(rest.find("(") ?? 0) + 1..]
+                return usize.parse(count[..count.find(")") ?? 0].replace(" files", ""))
+            }
+        }
+    }
+    return none
+}
+
+// The program is in a folder of its own, since what the compiler keeps of a build has the folder's files in it.
+fn calx(dir: String, args: List<String>) -> Output {
+    let exe = variable("CALX") ?? String("calx")
+    let o = Command.new(exe).dir("{dir}/src").env("CALX_CACHE", "{dir}/cache").env("CALX_TIMINGS_DETAIL", "1").args(args).output()!
+    assert(o.status.success(), "{o.text()}{o.error_text()}")
+    return o
+}
+
+// How many functions of Calx's own are checked with every program, in full and after an edit.
+struct Always {
+    whole: usize,
+    edit: usize,
+}
+
+fn checks(o: Output) -> usize {
+    return counted(o.error_text(), "[check]", "fns: ")!
+}
+
+fn always(dir: String) -> Always {
+    for m in ["a", "b", "c"] {
+        write_text("{dir}/src/{m}.calx", "module {m}\npub fn {m}(x: i64) -> i64 \{ return x \}\n")!
+    }
+    write_text("{dir}/src/small.calx", "import a.\{a\}\nimport b.\{b\}\nimport c.\{c\}\nfn main() \{ println(\"\{a(1) + b(1) + c(1)\}\") \}\n")!
+    let whole = checks(calx(dir.copy(), ["check", "--timings", "small.calx"])) - 4
+    write_text("{dir}/src/a.calx", "module a\npub fn a(x: i64) -> i64 \{ return x + 1 \}\n")!
+    let o = calx(dir, ["check", "--timings", "small.calx"])
+    assert(o.error_text().contains("[incr] plan: "), o.error_text())
+    return Always { whole: whole, edit: checks(o) - 1 }
+}
+
+// The program's functions that were checked, the C files made, and those compiled.
+fn work(o: Output, same: Always) -> String {
+    let said = o.error_text()
+    if counted(said, "[check]", "fns: ") == none {
+        return "nothing"
+    }
+    let functions = "{checks(o) - if said.contains("[incr] plan: ") { same.edit } else { same.whole }} checked"
+    let made = counted(said, "[emit]", "assemble: ") else return functions
+    return "{functions}, {made} C files made, {counted(said, "[build]", "write_c: ") ?? 0} compiled"
+}
+
+fn table(dir: String, edits: List<Edit>) {
+    let release: List<String> = if variable("CALX_STUDY_RELEASE") != none { ["--release"] } else { [] }
+    let same = always(dir.copy())
+    // A file that's just been written is read again the next time, since it could have changed as it was read.
+    unsafe {
+        sleep(2200000000)
+    }
+    for e in edits {
+        if not e.file.is_empty() {
+            let file = "{dir}/src/{e.file}.calx"
+            let text = read_text(file.copy())!!
+            assert(text.contains(e.from), e.what)
+            write_text(file, text.replace(e.from, e.to))!
+        }
+        println(e.what)
+        println("    check: {work(calx(dir.copy(), ["check", "--timings", "main.calx"]), same)}")
+        var build: List<String> = ["build", "--timings", "main.calx", "-o", "{dir}/out.exe"]
+        build.extend(release)
+        println("    build: {work(calx(dir.copy(), build), same)}")
+        var test: List<String> = ["test", "--affected", "--timings", "main.calx"]
+        test.extend(release)
+        let o = calx(dir.copy(), test)
+        for l in o.text().lines() {
+            if let end = l.find(" (") {
+                if l.contains(" passed, ") {
+                    println("    test --affected: {work(o, same)}: {l[..end]}")
+                }
+            }
+        }
+    }
+}
+
+// The object files that a build hands the linker, by the names the cache has them under, sorted.
+fn linked(dir: String) -> List<String> {
+    var names: List<String> = []
+    for l in calx(dir.copy(), ["build", "--verbose", "main.calx", "-o", "{dir}/out.exe"]).error_text().lines() {
+        // The linker's own line comes last, after clang's, which have one object each.
+        let objects = l.split_whitespace().filter(|w| w.ends_with(".o") and w.replace("\\", "/").contains("/cache/obj/"))
+        if objects.len() > 1 {
+            names = objects.map(|w| w.copy())
+        }
+    }
+    names.sort()
+    return names
+}
+
+// What's linked again after an edit of one body, and what isn't made by more threads otherwise.
+fn link_and_threads(dir: String) {
+    // Nothing is linked without an edit, so each of the two is after one.
+    var each: List<List<String>> = []
+    for (from, to) in [("& 511", "& 127"), ("& 127", "& 63")] {
+        let file = "{dir}/src/m0.calx"
+        let text = read_text(file.copy())!!
+        assert(text.contains(from), from)
+        write_text(file, text.replace(from, to))!
+        each.push(linked(dir.copy()))
+    }
+    let (before, after) = (each[0].copy(), each[1].copy())
+    assert(before.len() >= 17, "{before.len()} files")
+    println("linked again: {if after.len() == before.len() { "all" } else { "some" }}, new: {after.filter(|n| not before.contains(n)).len()}")
+    var made: List<String> = []
+    for threads in ["1", "6"] {
+        let c = Command.new(variable("CALX") ?? String("calx")).dir("{dir}/src").env("CALX_CACHE", "{dir}/cache").env("CALX_CHECK_THREADS", threads)
+        let o = c.args(["emit-c", "main.calx"]).output()!
+        assert(o.status.success(), o.error_text())
+        made.push(o.text())
+    }
+    println("one thread's C and six threads': {if made[0] == made[1] { "the same" } else { "not the same" }}")
+}
+
+fn main() {
+    let dir = temp_dir()!
+    let n = usize.parse(variable("CALX_STUDY_MODULES") ?? String("100"))!
+    let large = variable("CALX_STUDY_LARGE") != none
+    make_dir("{dir}/src")!
+    for i in 0..n {
+        write_text("{dir}/src/m{i}.calx", module_text(i))!
+    }
+    write_text("{dir}/src/main.calx", main_text(n, large))!
+    if large {
+        write_text("{dir}/src/large.calx", large_text())!
+    }
+    let last = "m{n - 1}"
+    let half = "m{n / 2}"
+    var edits: List<Edit> = [
+        Edit { what: "everything", file: "", from: "", to: "" },
+        Edit { what: "nothing", file: "", from: "", to: "" },
+        Edit { what: "a body in the last module, which main alone uses", file: last.copy(), from: "& 1023", to: "& 511" },
+        Edit { what: "a body in the first module, which all use", file: "m0", from: "& 1023", to: "& 511" },
+        Edit { what: "a line above a module's functions", file: half.copy(), from: "module {half}", to: "module {half}\n// one" },
+        Edit { what: "a parameter of the last module's function", file: last.copy(), from: "_0(x: i64)", to: "_0(x: i64, _y: i64 = 2)" },
+        Edit { what: "a parameter of the first module's function", file: "m0", from: "_0(x: i64)", to: "_0(x: i64, _y: i64 = 2)" },
+        Edit { what: "a field of the first module's struct", file: "m0", from: "pub b: i64 \}", to: "pub b: i64, pub c: i64 = 1 \}" },
+        Edit { what: "an import of the last module", file: last.copy(), from: "{(n - 1) / 2}", to: "{(n - 1) / 2 - 1}" },
+        Edit { what: "the line above taken out", file: half.copy(), from: "\n// one", to: "" },
+    ]
+    if large {
+        edits.push(Edit { what: "a body in the large module", file: "large", from: "x * 700)", to: "x * 701)" })
+        edits.push(Edit { what: "a line above it", file: "large", from: "module large", to: "module large\n// one" })
+        edits.push(Edit { what: "a new function in it", file: "large", from: "pub fn more(", to: "pub fn again(x: i64) -> i64 \{ return x + 1 \}\npub fn more(" })
+    }
+    // These come last, as a program with a deterministic function is checked whole.
+    edits.push(Edit { what: "a function that has to be deterministic", file: "m0", from: "pub fn f0_0(", to: "@deterministic\npub fn f0_0(" })
+    edits.push(Edit { what: "a body in the last module, with that one", file: last, from: "& 511", to: "& 255" })
+    table(dir.copy(), edits)
+    link_and_threads(dir.copy())
+    remove_dir_all(dir)!
+    // out: everything
+    // out:     check: 1201 checked
+    // out:     build: 1201 checked, 17 C files made, 17 compiled
+    // out:     test --affected: 1201 checked, 20 C files made, 4 compiled: 100 passed, 0 failed
+    // out: nothing
+    // out:     check: nothing
+    // out:     build: nothing
+    // out:     test --affected: 1201 checked, 20 C files made, 0 compiled: 0 passed, 0 failed, 100 unchanged
+    // out: a body in the last module, which main alone uses
+    // out:     check: 11 checked
+    // out:     build: 66 checked, 1 C files made, 1 compiled
+    // out:     test --affected: 1201 checked, 20 C files made, 0 compiled: 1 passed, 0 failed, 99 unchanged
+    // out: a body in the first module, which all use
+    // out:     check: 11 checked
+    // out:     build: 77 checked, 1 C files made, 1 compiled
+    // out:     test --affected: 1201 checked, 20 C files made, 0 compiled: 100 passed, 0 failed
+    // out: a line above a module's functions
+    // out:     check: 11 checked
+    // out:     build: 66 checked, 1 C files made, 1 compiled
+    // out:     test --affected: 1201 checked, 20 C files made, 0 compiled: 50 passed, 0 failed, 50 unchanged
+    // out: a parameter of the last module's function
+    // out:     check: 112 checked
+    // out:     build: 167 checked, 2 C files made, 2 compiled
+    // out:     test --affected: 1201 checked, 20 C files made, 2 compiled: 1 passed, 0 failed, 99 unchanged
+    // out: a parameter of the first module's function
+    // out:     check: 1201 checked
+    // out:     build: 1201 checked, 17 C files made, 3 compiled
+    // out:     test --affected: 1201 checked, 20 C files made, 2 compiled: 100 passed, 0 failed
+    // out: a field of the first module's struct
+    // out:     check: 1201 checked
+    // out:     build: 1201 checked, 17 C files made, 3 compiled
+    // out:     test --affected: 1201 checked, 20 C files made, 1 compiled: 99 passed, 0 failed, 1 unchanged
+    // out: an import of the last module
+    // out:     check: 1201 checked
+    // out:     build: 1201 checked, 17 C files made, 1 compiled
+    // out:     test --affected: 1201 checked, 20 C files made, 0 compiled: 1 passed, 0 failed, 99 unchanged
+    // out: the line above taken out
+    // out:     check: 11 checked
+    // out:     build: 66 checked, 1 C files made, 0 compiled
+    // out:     test --affected: 1201 checked, 20 C files made, 0 compiled: 50 passed, 0 failed, 50 unchanged
+    // out: a function that has to be deterministic
+    // out:     check: 1201 checked
+    // out:     build: 1201 checked, 17 C files made, 1 compiled
+    // out:     test --affected: 1201 checked, 20 C files made, 0 compiled: 100 passed, 0 failed
+    // out: a body in the last module, with that one
+    // out:     check: 1201 checked
+    // out:     build: 1201 checked, 17 C files made, 1 compiled
+    // out:     test --affected: 1201 checked, 20 C files made, 0 compiled: 1 passed, 0 failed, 99 unchanged
+    // out: linked again: all, new: 1
+    // out: one thread's C and six threads': the same
+}

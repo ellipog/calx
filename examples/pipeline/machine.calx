@@ -1,0 +1,88 @@
+/// What a recorder is doing, and which changes there are. Anything else is refused and changes nothing,
+/// so a mistake shows where it's made.
+///
+/// ```text
+/// Startup  -> Running, Recovery, Stopped
+/// Running  -> Paused, Draining, Recovery
+/// Paused   -> Running, Draining, Recovery
+/// Recovery -> Running, Paused, Draining, Stopped
+/// Draining -> Stopped
+/// Stopped  -> Startup
+/// ```
+
+pub enum State {
+    /// The encoder is being opened.
+    Startup
+    Running
+    /// Nothing is recorded, by request or because nothing changes. What was retained stays.
+    Paused
+    /// What's in the stages comes out, and nothing new goes in.
+    Draining
+    /// The encoder was lost and is being started again. Saves go on.
+    Recovery
+    Stopped
+}
+
+pub struct Move {
+    pub from: State
+    pub to: State
+    /// When, in nanoseconds.
+    pub at: u64
+    pub why: String
+}
+
+/// How many moves are remembered.
+const REMEMBERED: usize = 64
+
+pub struct Machine {
+    current: State = State.Stopped
+    /// The last moves, oldest first.
+    pub moves: Deque<Move>
+}
+
+/// Whether there's a move from one state to the other.
+pub fn is_allowed(from: State, to: State) -> bool {
+    return match from {
+        Startup => to == State.Running or to == State.Recovery or to == State.Stopped,
+        Running => to == State.Paused or to == State.Draining or to == State.Recovery,
+        Paused => to == State.Running or to == State.Draining or to == State.Recovery,
+        Recovery => to == State.Running or to == State.Paused or to == State.Draining or to == State.Stopped,
+        Draining => to == State.Stopped,
+        Stopped => to == State.Startup,
+    }
+}
+
+impl Machine {
+    pub fn new() -> Machine {
+        return Machine { moves: Deque() }
+    }
+
+    pub fn state(self) -> State {
+        return self.current
+    }
+
+    /// Changes the state. `false` when there's no such move, and then nothing is changed.
+    pub fn go(mut self, to: State, why: String, at: u64) -> bool {
+        if not is_allowed(self.current, to) {
+            return false
+        }
+        if self.moves.len() == REMEMBERED {
+            _ = self.moves.pop_first()
+        }
+        self.moves.push_last(Move { from: self.current, to: to, at: at, why: why.copy() })
+        self.current = to
+        return true
+    }
+
+    /// The states it went through, for a log.
+    pub fn path(self) -> String {
+        var out = List<String>()
+        for m in self.moves {
+            if out.is_empty() {
+                out.push("{m.from}")
+            }
+            out.push("{m.to}")
+        }
+        return out.join(" ")
+    }
+}

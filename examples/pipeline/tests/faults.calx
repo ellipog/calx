@@ -1,0 +1,512 @@
+// What a recorder does when a stage is slow, nothing changes on what's captured, or the encoder or a
+// worker is lost, and that it can be stopped and started. All of it is counted, and what's saved
+// afterwards is played and held against what was made up.
+module tests.faults
+
+import media.control.{Command}
+import media.fake.files.{FakeFiles}
+import media.picture.{converted, scene}
+import media.synthetic.{Rules, SyntheticEncoder}
+import media.time.{TICKS}
+import replay.packet.{Counts, Opened, Packet, Replay, Status}
+import replay.window.{Window}
+
+import clip.{Clip, difference, Input, play, sequential}
+import machine.{is_allowed, Machine, State}
+import pipeline.{Notice, PAUSE, Pipeline, RESUME, SAVE, save_body, SOUND, sound_of, Stage, stages, START, STATUS, STOP}
+import rig.{config, disk, encoder, MS, plan, recorder, Rig, settings}
+
+const FRAME: i64 = TICKS / 60
+
+type Made = Rig<Window, FakeFiles>
+
+/// The moves that lead from `Stopped` to a state.
+fn way_to(s: State) -> List<State> {
+    return match s {
+        Stopped => [],
+        Startup => [State.Startup],
+        Recovery => [State.Startup, State.Recovery],
+        Running => [State.Startup, State.Running],
+        Paused => [State.Startup, State.Running, State.Paused],
+        Draining => [State.Startup, State.Running, State.Draining],
+    }
+}
+
+/// Whether each picture and sound is what was made up for its number, at its time.
+fn is_true(c: Clip) -> bool {
+    let format = settings().format
+    return c.shown.all(|s| s.pts == i64.wrap(s.id) * FRAME and s.picture == converted(scene(s.id, 64, 32), format)!) and c.heard.all(|p| p == sound_of(p.id))
+}
+
+/// Stops it, waits for all that's inside, and checks that each frame and each sound is accounted for.
+fn stop(r: mut Made) -> String {
+    let n = r.ask(STOP, [])
+    let said = r.wait(n)
+    r.run(1000)
+    let t = r.p.tally
+    assert(r.p.state() == State.Stopped, "{r.p.state()} {said}")
+    assert(t.frames == t.dropped + r.p.lost() + t.video + t.refused, "{t} {r.p.lost()}")
+    assert(t.sounds == t.sound + t.silent, "{t}")
+    assert(r.p.surfaces() == 0 and r.p.encoder.waiting() == 0, "{r.p.surfaces()} surfaces")
+    // Nothing is left of a save that didn't become a clip, on the disk or in the store.
+    assert(r.p.files.names("state").is_empty() and not r.p.files.names("clips").any(|name| name.starts_with(".")))
+    for _ in 0..2 {
+        _ = r.p.store.open(TICKS)!
+    }
+    return "{t.dropped} dropped, {r.p.lost()} lost, {t.refused} refused, {t.silent} silent"
+}
+
+/// Saves the last `ms` and plays it.
+fn clip_of(r: mut Made, ms: i64, name: String) -> Clip {
+    let n = r.save(ms, name)
+    let said = r.wait(n)
+    assert(said == "done clips/{name}", said)
+    let c = play(mut r.p.files, "clips/{name}")!
+    assert(is_true(c))
+    return c
+}
+
+/// Where the pictures don't follow each other, as "from+how many are missing".
+fn gaps(c: Clip) -> List<String> {
+    var out = List<String>()
+    for i in 1..c.shown.len() {
+        let more = c.shown[i].id - c.shown[i - 1].id - 1
+        if more > 0 {
+            out.push("{c.shown[i - 1].id}+{more}")
+        }
+    }
+    return out
+}
+
+fn videos(from: u64, to: u64) -> List<Input> {
+    var out = List<Input>()
+    for n in from..to {
+        out.push(Input.Video(n))
+    }
+    return out
+}
+
+fn sounds(from: u64, to: u64) -> List<Input> {
+    var out = List<Input>()
+    for n in from..to {
+        out.push(Input.Sound(n))
+    }
+    return out
+}
+
+fn machine() {
+    // 06-STAGE-MACHINE: each of the 36 moves, from a machine that was brought to that state.
+    let all = [State.Startup, State.Running, State.Paused, State.Draining, State.Recovery, State.Stopped]
+    for from in all {
+        var there = Machine.new()
+        for s in way_to(from) {
+            assert(there.go(s, "on the way", 0))
+        }
+        var to = List<State>()
+        for s in all {
+            var m = there.copy()
+            let went = m.go(s, "a try", 1)
+            assert(went == is_allowed(from, s) and m.state() == if went { s } else { from })
+            assert(m.moves.len() == there.moves.len() + if went { 1 } else { 0 })
+            if went {
+                to.push(s)
+            }
+        }
+        println("{from} {to}")
+    }
+    // out: Startup [Running, Recovery, Stopped]
+    // out: Running [Paused, Draining, Recovery]
+    // out: Paused [Running, Draining, Recovery]
+    // out: Draining [Stopped]
+    // out: Recovery [Running, Paused, Draining, Stopped]
+    // out: Stopped [Startup]
+
+    // The recorder's own moves go the same way: what can't be is refused and changes nothing.
+    var r = Rig.new(recorder(plan(1)))
+    for kind in [PAUSE, RESUME, STOP, START, START, RESUME, PAUSE, PAUSE, RESUME, STOP, PAUSE, START] {
+        let n = r.ask(kind, [])
+        let said = r.wait(n)
+        println(said[..said.find(":")!])
+    }
+    // out: failed Stopped
+    // out: failed Stopped
+    // out: failed Stopped
+    // out: done Running
+    // out: failed Running
+    // out: done Running
+    // out: done Paused
+    // out: done Paused
+    // out: done Running
+    // out: done Draining
+    // out: failed Draining
+    // out: failed Draining
+}
+
+fn queues() {
+    // 06-STAGE-QUEUES: each stage only gets to work every 400 ms for two seconds. The queue before it
+    // fills and no further, capture drops what there's no room for, and afterwards all is well again.
+    for s in stages() {
+        var r = Rig.new(recorder(plan(1)))
+        assert(r.p.start(0))
+        r.run(1000)
+        r.p.slow(s, 100)
+        r.run(2000)
+        r.p.slow(s, 1)
+        r.run(500)
+        let before = r.p.tally
+        r.run(2000)
+        let after = r.p.tally
+        assert(after.dropped == before.dropped and after.silent == before.silent and after.refused == before.refused)
+        let high = r.p.highest()
+        for i in 0..high.len() {
+            assert(high[i] <= [4usize, 4, 16, 16, 4, 16, 16][i])
+        }
+        let c = clip_of(mut r, 1500, "after")
+        assert(gaps(c).is_empty())
+        println("{s}: {high} {stop(mut r)}")
+    }
+    // out: Capture: [4, 4, 6, 1, 0, 2, 2] 96 dropped, 0 lost, 0 refused, 0 silent
+    // out: Convert: [4, 4, 6, 1, 0, 2, 2] 97 dropped, 0 lost, 0 refused, 0 silent
+    // out: Encode: [4, 4, 6, 1, 0, 2, 2] 93 dropped, 0 lost, 0 refused, 0 silent
+    // out: Sound: [1, 1, 3, 16, 0, 2, 2] 0 dropped, 0 lost, 0 refused, 11 silent
+    // out: Retain: [4, 4, 16, 16, 0, 2, 2] 17 dropped, 0 lost, 0 refused, 11 silent
+    // out: Save: [1, 1, 3, 1, 0, 2, 2] 0 dropped, 0 lost, 0 refused, 0 silent
+    // out: Notify: [1, 1, 3, 1, 0, 2, 2] 0 dropped, 0 lost, 0 refused, 0 silent
+}
+
+fn idle() {
+    // 06-STAGE-IDLE: nothing changes from 2,000 ms on, and half a second later it pauses by itself.
+    var p = plan(1)
+    p.idle = 500 * MS
+    var r = Rig.new(recorder(p.copy()))
+    assert(r.p.start(0))
+    r.run(2000)
+    r.p.set_still(true, r.now)
+    r.run(496)
+    println("{r.p.state()} {r.p.tally.frames}")    // out: Running 121
+    r.run(4)
+    println("{r.p.state()}")    // out: Paused
+    r.run(1000)
+    // What the encoder held back came out, so it can all be saved meanwhile.
+    println("{r.p.encoder.waiting()} {r.p.tally.frames} {r.p.tally.video}")    // out: 0 121 121
+    let during = clip_of(mut r, 1000, "during")
+    println("{during.shown[during.shown.len() - 1].id}")    // out: 120
+    let left = 4000 - r.now / MS
+    r.run(left)
+    r.p.set_still(false, r.now)
+    println("{r.p.state()} {r.now / MS}")    // out: Running 4000
+    r.run(1500)
+    // An early version went on from the frame before the pause, which here was a keyframe with nothing
+    // after it to be flushed. Saved across the pause, it's what the plain recorder has: frames up to the one at 2,000 ms and
+    // from the first after 4,000 ms, and sound until it paused and from then on.
+    let c = clip_of(mut r, 4000, "across")
+    println("{c.shown.len()} pictures, {gaps(c)}")    // out: 149 pictures, [120+120]
+    var inputs = videos(0, 121)
+    inputs.extend(sounds(0, u64.wrap(2499 * (TICKS / 1000) / SOUND)))
+    inputs.push(Input.Flush)
+    inputs.extend(videos(241, 400))
+    inputs.extend(sounds(u64.wrap(4 * TICKS / SOUND), 400))
+    let begun = r.begun[1]
+    println("{difference(c, sequential(settings(), inputs, begun.video, begun.sound, config(), 4 * TICKS)!)}")    // out: none
+    println(stop(mut r))    // out: 0 dropped, 0 lost, 0 refused, 0 silent
+
+    // An hour later, a clip of the last second doesn't start before the pause, whether it paused or
+    // not.
+    for pauses in [true, false] {
+        p.idle = if pauses { 500 * MS } else { 0 }
+        r = Rig.new(recorder(p.copy()))
+        assert(r.p.start(0))
+        r.run(2000)
+        r.p.set_still(true, r.now)
+        r.run(2000)
+        r.now += 3600000 * MS
+        r.turn()
+        r.p.set_still(false, r.now)
+        r.run(1500)
+        let late = clip_of(mut r, 1000, "late")
+        println("{r.p.state()} {late.duration() * 1000 / TICKS} ms {gaps(late)}")
+        _ = stop(mut r)
+    }
+    // out: Running 1466 ms []
+    // out: Running 1466 ms []
+
+    // Paused by a command, it stays so whatever changes, and goes on when it's told to. The encoder had
+    // held back the last frame, which came out all the same.
+    r = Rig.new(recorder(p))
+    assert(r.p.start(0))
+    r.run(1030)
+    _ = r.ask(PAUSE, [])
+    r.p.set_still(true, r.now)
+    r.run(1000)
+    r.p.set_still(false, r.now)
+    r.run(1000)
+    println("{r.p.state()} {r.p.tally.frames} {r.p.tally.video}")    // out: Paused 62 62
+    _ = r.ask(RESUME, [])
+    r.run(1000)
+    println("{r.p.state()} {r.p.tally.frames} {r.p.machine.path()}")    // out: Running 122 Stopped Startup Running Paused Running
+    println(stop(mut r))    // out: 0 dropped, 0 lost, 0 refused, 0 silent
+}
+
+fn encoder_loss() {
+    // 06-STAGE-ENCLOSS and 06-E2E-RECOVER: the device goes at the 200th job, and is back at the first try.
+    var p = plan(1)
+    p.block = 2000
+    var r = Rig.new(recorder(p))
+    r.p.encoder.jobs.lose_at(200)
+    assert(r.p.start(0))
+    r.run(3300)
+    // A save that's being written when it's lost goes on, and has all it was to have.
+    let n = r.save(2000, "through")
+    r.run(300)
+    println("{r.p.machine.path()} {r.p.is_saving()} {r.p.tally.restarted}")    // out: Stopped Startup Running Recovery Running false 1
+    println(r.wait(n))    // out: done clips/through
+    let through = play(mut r.p.files, "clips/through")!
+    var inputs = videos(0, 200)
+    inputs.extend(sounds(0, 200))
+    println("{difference(through, sequential(settings(), inputs, r.begun[0].video, r.begun[0].sound, config(), 2 * TICKS)!)} {is_true(through)}")
+    // out: none true
+
+    // Nothing plays across the loss, so what's saved now starts after it, and has every frame since.
+    r.run(1000)
+    let c = clip_of(mut r, 3000, "since")
+    let (first, heard) = (c.shown[0].id, c.heard[0].id)
+    inputs = [Input.Video(0), Input.Cut]
+    inputs.extend(videos(first, first + 300))
+    inputs.extend(sounds(heard, heard + 300))
+    let counted = u64(c.shown.len())
+    println("{first} {gaps(c)} {difference(c, sequential(settings(), inputs, counted, u64(c.heard.len()), config(), 3 * TICKS)!)}")    // out: 203 [] none
+    println(stop(mut r))    // out: 0 dropped, 3 lost, 0 refused, 0 silent
+
+    // Gone for two tries more, then for good. What was retained can still be saved, and it can be
+    // started again once the device is back.
+    r = Rig.new(recorder(plan(1)))
+    assert(r.p.start(0))
+    r.run(1000)
+    r.p.encoder.jobs.stay_lost(2)
+    r.p.encoder.jobs.lose()
+    r.run(200)
+    println("{r.p.state()} {r.p.tally.restarted}")    // out: Running 1
+    r.run(1000)
+    r.p.encoder.jobs.stay_lost(100)
+    r.p.encoder.jobs.lose()
+    r.run(500)
+    println("{r.p.state()} {r.p.machine.moves[r.p.machine.moves.len() - 1].why}")    // out: Stopped the encoder was lost: the device is still gone
+    println("{clip_of(mut r, 500, "kept").shown.len()}")    // out: 37
+    r.p.encoder.jobs.stay_lost(0)
+    let again = r.ask(START, [])
+    _ = r.wait(again)
+    r.run(1000)
+    println("{r.p.state()} {gaps(clip_of(mut r, 500, "again"))}")    // out: Running []
+    println(stop(mut r))    // out: 0 dropped, 5 lost, 0 refused, 0 silent
+
+    // One frame fails: the same, as nothing can be made from it.
+    r = Rig.new(recorder(plan(1)))
+    r.p.encoder.jobs.fail_with(50, -5)
+    assert(r.p.start(0))
+    r.run(2000)
+    println("{r.p.machine.path()} {stop(mut r)}")    // out: Stopped Startup Running Recovery Running 0 dropped, 3 lost, 0 refused, 0 silent
+
+    // Lost while it's paused it stays paused, and while it stops it stops.
+    r = Rig.new(recorder(plan(1)))
+    assert(r.p.start(0))
+    r.run(500)
+    _ = r.ask(PAUSE, [])
+    r.run(200)
+    r.p.encoder.jobs.lose()
+    r.run(200)
+    _ = r.ask(RESUME, [])
+    r.run(500)
+    _ = r.ask(STOP, [])
+    r.p.encoder.jobs.lose()
+    r.run(200)
+    println(r.p.machine.path())    // out: Stopped Startup Running Paused Recovery Paused Running Draining Stopped
+
+    // Told to stop while it waits to start the encoder again, right after the loss or a while later, it
+    // stops, and it can be started again. The loss is told once.
+    for turns in [1, 4] {
+        r = Rig.new(recorder(plan(1)))
+        assert(r.p.start(0))
+        r.run(500)
+        r.p.encoder.jobs.lose()
+        for _ in 0..turns {
+            r.turn()
+        }
+        let was = r.p.state()
+        let said = stop(mut r)
+        let had = r.p.tally.video
+        let from = r.ask(START, [])
+        _ = r.wait(from)
+        r.run(1000)
+        println("{was}: {said}, told {r.notices.count(|x| x == Notice.EncoderLost)}, {r.p.state()} {r.p.tally.video - had}")
+    }
+    // out: Recovery: 0 dropped, 3 lost, 0 refused, 0 silent, told 1, Running 58
+    // out: Recovery: 0 dropped, 3 lost, 0 refused, 0 silent, told 1, Running 58
+    // What came out of it before is still retained, though that's slow.
+    r = Rig.new(recorder(plan(1)))
+    assert(r.p.start(0))
+    r.run(500)
+    r.p.slow(Stage.Retain, 20)
+    r.run(100)
+    _ = r.ask(STOP, [])
+    r.p.encoder.jobs.lose()
+    r.turn()
+    r.p.slow(Stage.Retain, 1)
+    println("{stop(mut r)}, told {r.notices.count(|x| x == Notice.EncoderLost)}")    // out: 0 dropped, 3 lost, 0 refused, 0 silent, told 1
+
+    // No driver at all: it says so, and stays stopped.
+    let none_there = SyntheticEncoder.new(Rules { missing: true })
+    var q: Made = Rig.new(Pipeline.new(plan(1), none_there, Window.new(config(), 2), disk()))
+    println("{q.p.start(0)} {q.p.state()} {q.p.machine.moves[1].why}")    // out: false Stopped the encoder isn't on this computer: there's no driver for synthetic
+}
+
+/// A window that gets the packet of one frame with a byte less than it had.
+struct Damaged {
+    window: Window
+    id: u64
+}
+
+impl Replay for Damaged {
+    fn push(mut self, p: Packet, bytes: List<u8>) -> Status {
+        return self.window.push(p, if p.is_video() and p.id == self.id { bytes[..bytes.len() - 1] } else { bytes.copy() })
+    }
+
+    fn cut(mut self) {
+        self.window.cut()
+    }
+
+    fn open(mut self, length: i64) -> Opened ! Status {
+        return try self.window.open(length)
+    }
+
+    fn next(mut self, save: u64, into: mut List<u8>) -> Packet ! Status {
+        return try self.window.next(save, mut into)
+    }
+
+    fn close(mut self, save: u64) -> Status {
+        return self.window.close(save)
+    }
+
+    fn stop(mut self) {
+        self.window.stop()
+    }
+
+    fn counts(self) -> Counts {
+        return self.window.counts()
+    }
+}
+
+fn refusal() {
+    // A packet that something's wrong with isn't retained, and those made from it can't be. The frame
+    // that's encoded next is a keyframe, so it isn't half a second until something can be again.
+    var r: Rig<Damaged, FakeFiles> = Rig.new(Pipeline.new(plan(1), encoder(), Damaged { window: Window.new(config(), 2), id: 33 }, disk()))
+    assert(r.p.start(0))
+    r.run(2000)
+    let n = r.save(2000, "around")
+    println("{r.wait(n)} {r.p.store.counts()}")
+    // out: done clips/around Counts { kept: 210, let_go: 0, full: 0, undecodable: 2, refused: 1 }
+    let c = play(mut r.p.files, "clips/around")!
+    println("{is_true(c)} {gaps(c)}")    // out: true [30+3]
+}
+
+/// What's asked for, by a controller that takes no answer. Gives whether it was taken.
+fn asks(r: mut Made, number: u64, kind: u32, body: own List<u8>) -> bool {
+    return match r.p.ask(Command { client: 1, number: number, kind: kind, body: body, until: u64.MAX }, r.now) {
+        none => true,
+        some(back) => {
+            assert(back.number == number and back.kind == kind)
+            false
+        }
+    }
+}
+
+fn nobody_there() {
+    // 06-STAGE-QUEUES: the two queues of notices, while the stage between them doesn't get to work, and then
+    // while nobody takes any. Each holds 16 and no more, and the oldest go, which is counted.
+    var r = Rig.new(recorder(plan(1)))
+    assert(r.p.start(0))
+    r.run(100)
+    r.p.slow(Stage.Notify, 1 << 40)
+    for i in 0..40 {
+        _ = r.ask(if i % 2 == 0 { PAUSE } else { RESUME }, [])
+        r.turn()
+    }
+    println("{r.p.highest()} {r.p.tally.unheard}")    // out: [1, 1, 3, 1, 0, 16, 2] 24
+    r.notices.clear()
+    r.p.slow(Stage.Notify, 1)
+    r.turn()
+    println("{r.notices.len()} {r.notices[0]} {r.notices[15]}")    // out: 16 Is(Paused) Is(Running)
+    for i in 0u64..40 {
+        assert(asks(mut r, 100 + i, if i % 2 == 0 { PAUSE } else { RESUME }, []))
+        r.now += r.step
+        r.p.turn(r.now)
+        assert(r.p.take_replies().len() == 1)
+    }
+    println("{r.p.highest()} {r.p.tally.unheard}")    // out: [1, 1, 3, 1, 0, 16, 16] 48
+
+    // Replies aren't dropped. With places for 4, a save that hasn't ended has one, and once all are taken
+    // nothing more is done until somebody takes them.
+    var p = plan(1)
+    p.replies = 4
+    r = Rig.new(recorder(p))
+    assert(r.p.start(0))
+    for _ in 0..500 {
+        r.now += r.step
+        r.p.turn(r.now)
+    }
+    var taken = [asks(mut r, 1, SAVE, save_body(TICKS, "a"))].to_list()
+    for n in 2..7u64 {
+        taken.push(asks(mut r, n, STATUS, []))
+    }
+    taken.push(asks(mut r, 7, STOP, []))
+    for _ in 0..500 {
+        r.now += r.step
+        r.p.turn(r.now)
+    }
+    println("{taken} {r.p.state()} {r.p.take_replies().map(|x| x.command.number)}")    // out: [true, true, true, true, false, false, false] Running [2, 3, 4, 1]
+    println("{asks(mut r, 8, STOP, [])} {r.p.state()}")    // out: true Draining
+}
+
+fn worker_loss() {
+    // 06-STAGE-WORKERLOSS: each worker is lost while it has something in its hands. It's replaced after
+    // 50 ms, what it had is counted and nothing else is gone, and what's saved later is whole.
+    for s in stages() {
+        var p = plan(1)
+        p.block = 1000
+        var r = Rig.new(recorder(p))
+        assert(r.p.start(0))
+        r.run(2000)
+        let n = r.save(1500, "while")
+        r.run(20)
+        for _ in 0..200 {
+            if r.p.has_work(s) {
+                break
+            }
+            r.turn()
+        }
+        r.p.lose_worker(s)
+        r.run(1500)
+        assert(r.p.tally.replaced == 1 and r.notices.any(|x| x == Notice.Replaced(s)))
+        let said = r.wait(n)
+        r.run(500)
+        let c = clip_of(mut r, 1000, "after")
+        assert(gaps(c).is_empty())
+        println("{s}: {said}; {stop(mut r)}, {r.p.tally.unheard} unheard")
+    }
+    // out: Capture: done clips/while; 0 dropped, 1 lost, 0 refused, 0 silent, 0 unheard
+    // out: Convert: done clips/while; 0 dropped, 1 lost, 0 refused, 0 silent, 0 unheard
+    // out: Encode: done clips/while; 0 dropped, 1 lost, 0 refused, 0 silent, 0 unheard
+    // out: Sound: done clips/while; 0 dropped, 0 lost, 0 refused, 1 silent, 0 unheard
+    // out: Retain: done clips/while; 0 dropped, 1 lost, 1 refused, 0 silent, 0 unheard
+    // out: Save: failed the worker that wrote it was lost; 0 dropped, 0 lost, 0 refused, 0 silent, 0 unheard
+    // out: Notify: done clips/while; 0 dropped, 0 lost, 0 refused, 0 silent, 1 unheard
+}
+
+fn main() {
+    machine()
+    queues()
+    idle()
+    encoder_loss()
+    refusal()
+    nobody_there()
+    worker_loss()
+}
