@@ -207,13 +207,24 @@ fn runtime_files(dir: String, all: List<String>, with: String, sqlite: bool, opu
         if not all[i].ends_with(".c") and not all[i].ends_with(".h") { continue }
         let (_, size, mtime) = fast_stat_size_mtime("{dir}/{all[i]}")
         key = "{key}|{all[i]}:{size}:{mtime}"
-        if all[i].ends_with(".c") and all[i] != "calx_wasm.c" and (sqlite or all[i] != "calx_sqlite.c") and (opus or all[i] != "calx_opus.c") { files.push("{dir}/{all[i]}") }
+        // calx_sched.c includes calx_thread.c in place of the ordinary threads, for std.schedule.
+        // The shared runtime uses the ordinary implementation. Linking both defines each queue twice.
+        if not all[i].ends_with(".c") or all[i] == "calx_wasm.c" or all[i] == "calx_sched.c" { continue }
+        if (sqlite or all[i] != "calx_sqlite.c") and (opus or all[i] != "calx_opus.c") { files.push("{dir}/{all[i]}") }
     }
     return (files, key)
 }
 
 // A program or library from calx has these for the host's runtime to read; calxc's have none.
 const WINDOWS_SHIM: str = "void* const cx_runtime_fns[1] = \{0\};\nconst unsigned long long cx_runtime_count = 0;\nconst unsigned long long cx_runtime_abi = 0;\n"
+
+// A scheduled run needs the scheduler in place of calx_thread.c and matching instrumentation.
+// An unresolved scheduler call returning zero would look like a successful check.
+pub fn check_runtime_support(names: List<String>) ! String {
+    if has_prefix(names, String("cx_sched_")) {
+        fail String("std.schedule needs scheduler instrumentation; build this program with calx")
+    }
+}
 
 // Whether a program that looks up `names` needs the runtime with SQLite and Opus in it.
 pub fn needs_large_runtime(names: List<String>) -> bool {
@@ -276,6 +287,7 @@ pub fn windows_runtime(cc: String, dir: String, all: List<String>, large: bool) 
 // CALX_RT_SO names, the one beside calxc, or one built now from the runtime's source. Fails with
 // why there is none.
 pub fn linux_runtime(names: List<String>) -> String ! String {
+    try check_runtime_support(names)
     if let given = variable("CALX_RT_SO") {
         if is_file(given.copy()) { return abs_path(given) }
     }

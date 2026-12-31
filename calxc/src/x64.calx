@@ -27034,7 +27034,6 @@ pub fn windows_runtime_names(m: IrModule) -> List<String> {
     var names: List<String> = []
     var lookup_fn: i64 = -1
     for fi in 0usize..m.fns.len() {
-        if m.fns[fi].name.ends_with("compile_x64_with_cdll") or m.fns[fi].name.ends_with("optimize_module") { return names }
         if m.fns[fi].name == "__calx_rt_dlsym_cx" { lookup_fn = i64.wrap(fi) }
     }
     var seen = Set<String>()
@@ -27060,6 +27059,8 @@ pub fn windows_runtime_names(m: IrModule) -> List<String> {
                 }
                 let name = m.strings[usize.wrap(sid)].copy()
                 if not name.starts_with("cx_") or name == "cx_start" or name == "cx_finish" or seen.contains(name) { continue }
+                // The compiler supplies its own runtime, but never scheduler instrumentation.
+                if m.is_self_host and not name.starts_with("cx_sched_") { continue }
                 seen.insert(name.copy())
                 names.push(name)
             }
@@ -27266,15 +27267,7 @@ fn compile_x64_for(m: mut IrModule, os: TargetOs, c_dll_name: String, c_dll_path
     var mt_noop_fn: i32 = -1
     var caller_loc_fn: i32 = -1
     var str_byte_at_loc_fn: i32 = -1
-    var is_calxc_self = false
-    if is_win and m.fns.len() <= 1024 {
-        for fi in 0usize..m.fns.len() {
-            if m.fns[fi].name.ends_with("compile_x64_with_cdll") or m.fns[fi].name.ends_with("optimize_module") {
-                is_calxc_self = true
-                break
-            }
-        }
-    }
+    let is_calxc_self = is_win and m.is_self_host
     if is_win and not is_calxc_self {
         if m.fns.len() <= 1024 {
             var cand_alloc = false

@@ -27877,7 +27877,7 @@ fn get_or_emit_rt_dlsym_fn(lo: mut Lowerer, with_msvcrt: bool) -> i32 {
 }
 
 fn emit_dlsym_rt_ptr(lo: mut Lowerer, cname: own String) -> i32 {
-    if cname.starts_with("cx_") {
+    if cname.starts_with("cx_") or (lo.is_self_host and cname == "calx_init") {
         let dfi = get_or_emit_rt_dlsym_fn(mut lo, false)
         if dfi >= 0 {
             let s = lo_emit(mut lo.cur_fn, lo.cur_blk, lo.cint_active, IrOp.ConstStr, IrType.Str, -1, -1, -1, i64(intern_str(mut lo.mod, cname)), 0, 0.0, __calxc_empty_i32_list())
@@ -45786,6 +45786,7 @@ pub fn lower_program_opts(file_path: String, src: own String, test_mode: bool, o
             __calxc_steal_fn(mut lo.mod.fns[lfi], mut lo.cur_fn)
         }
     }
+    lo.mod.is_self_host = is_self_host
     lo.mod.dep_files.push(fresh_main_str(file_path.copy()))
     for mf in lo.mod_files.values() {
         if not mf.is_empty() and mf != file_path {

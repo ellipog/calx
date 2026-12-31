@@ -3754,7 +3754,9 @@ fn check_imports_wasm(pool: AstPool, c: mut Checker) {
         let imp = pool.imports[i].copy()
         if imp.path.len() >= 2 and imp.path[0] == "std" {
             let m = imp.path[1].copy()
-            if not is_known_std_module(m.copy()) {
+            if m == "schedule" {
+                emit(mut c, imp.line, 1, "std.schedule needs scheduler instrumentation; build this program with calx")
+            } else if not is_known_std_module(m.copy()) {
                 emit(mut c, imp.line, 1, "the standard library has no module `std.{m}`")
             }
             if c.opts.target_wasm and (imp.mod_path.is_empty() or imp.mod_path == c.root_mod or not imp.mod_path.starts_with("std.")) {
