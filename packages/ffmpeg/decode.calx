@@ -1,0 +1,256 @@
+/// What a file's packets decode to: its pictures one at a time, its sound, and whether all of it decodes.
+import media.encoder.{Format}
+import media.picture.{Picture, size_of_picture}
+import probe.{Info, Kind, probe}
+import std.bytes.{u32_be, u64_be}
+import std.fs
+import std.json
+import std.process.{Child, Stdio}
+import tools.{file_url, last_lines, lines_said, MediaError, started, Tools}
+
+/// Decodes the first video of a file, a picture at a time. It holds one picture and what's in a pipe.
+@handle
+pub struct Pictures {
+    child: Child
+    held: List<u8>
+    pub width: u32
+    pub height: u32
+    pub format: Format
+    limit_ms: u64
+    ended: bool = false
+}
+
+fn pixels(f: Format) -> str {
+    return match f {
+        Bgra8 => "bgra",
+        Nv12 => "nv12",
+        P010 => "p010le",
+    }
+}
+
+impl Pictures {
+    /// Starts decoding the file `at` to pictures of this format, each as often as it's in the file, in
+    /// the order they're shown.
+    pub fn open(tools: Tools, at: String, format: Format) -> Pictures ! MediaError {
+        let video = (try probe(tools, at)).of(Kind.Video)
+        if video.is_empty() {
+            fail MediaError.BadInput("{at} has no video")
+        }
+        let command = tools.ffmpeg_command([
+            "-noautorotate", "-i", file_url(at), "-map", "0:v:0", "-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt",
+            String(pixels(format)), "pipe:1",
+        ]).stdin(Stdio.Null).stdout(Stdio.Pipe).stderr(Stdio.Pipe).timeout(tools.limit_ms)
+        return match command.spawn() {
+            ok(c) => Pictures {
+                child: c, held: [], width: video[0].width, height: video[0].height, format: format, limit_ms: tools.limit_ms,
+            },
+            err(e) => fail started(e),
+        }
+    }
+
+    /// The next picture, or `none` after the last. Fails with `Damaged` when the file stops making sense,
+    /// after the pictures that came before.
+    pub fn next(mut self) -> Picture? ! MediaError {
+        if self.ended {
+            return none
+        }
+        let size = size_of_picture(self.width, self.height, self.format)
+        while self.held.len() < size and not self.child.ended() {
+            let more = self.child.read(1000)
+            self.held.extend(more)
+        }
+        if self.held.len() >= size {
+            let data = self.held[..size]
+            self.held = self.held[size..]
+            return some(Picture { width: self.width, height: self.height, format: self.format, data: data })
+        }
+        self.ended = true
+        let o = self.child.wait()
+        let said = o.error_text()
+        if o.status.timed_out {
+            fail MediaError.TooLong("decoding")
+        }
+        if not o.status.success() or not said.trim().is_empty() {
+            fail MediaError.Damaged(last_lines(said))
+        }
+        if not self.held.is_empty() {
+            fail MediaError.Damaged("the last picture has {self.held.len()} bytes of {size}")
+        }
+        return none
+    }
+
+    fn drop(mut self) {
+        if not self.ended {
+            self.child.kill()
+            _ = self.child.wait()
+        }
+    }
+}
+
+/// A sound stream of the file, the `number`th from 0, as 16-bit samples of its channels one after another,
+/// at its own rate. The first is what's heard at the stream's `start`.
+pub fn sound(tools: Tools, at: String, number: u32) -> List<i16> ! MediaError {
+    let o = try tools.run(["-i", file_url(at), "-map", "0:a:{number}", "-f", "s16le", "-c:a", "pcm_s16le", "pipe:1"])
+    let said = o.error_text()
+    if not said.trim().is_empty() {
+        fail MediaError.Damaged(last_lines(said))
+    }
+    var out = List<i16>()
+    out.reserve(o.stdout.len() / 2)
+    for i in 0..o.stdout.len() / 2 {
+        out.push(i16.wrap(i32(o.stdout[i * 2]) | (i32(o.stdout[i * 2 + 1]) << 8)))
+    }
+    return out
+}
+
+/// What became of decoding all of a file.
+pub struct Checked {
+    pub info: Info
+    /// What each stream has and how much of it came out of the decoder.
+    pub streams: List<Counted>
+    /// Decoder complaints and gaps in the container.
+    pub problems: List<String>
+    /// Where the first unreadable stretch starts, in bytes. A decoder can skip it silently.
+    pub gap: u64? = none
+}
+
+pub struct Counted {
+    pub packets: u64
+    pub frames: u64
+}
+
+impl Checked {
+    /// All of it decodes, and there's something in it. Damage that still decodes, to a wrong picture,
+    /// can only be told by comparing with what went in.
+    pub fn is_whole(self) -> bool {
+        return self.problems.is_empty() and self.streams.any(|s| s.frames > 0) and self.streams.all(|s| s.frames > 0 or s.packets == 0)
+    }
+}
+
+/// Decodes all of a file, and says what's wrong with it. Fails with `Damaged` when it can't be read at all.
+pub fn check(tools: Tools, at: String) -> Checked ! MediaError {
+    let info = try probe(tools, at)
+    // The decoder stops hiding what's broken, and says it instead.
+    let o = match tools.ask([
+        "-err_detect", "+crccheck+bitstream+buffer+careful", "-count_packets", "-count_frames", "-show_entries",
+        "stream=nb_read_packets,nb_read_frames:packet=pos,size", "-of", "json", "-i", file_url(at),
+    ]) {
+        ok(o) => o,
+        err(Failed(why)) => fail MediaError.Damaged(why),
+        err(e) => fail e,
+    }
+    var streams = List<Counted>()
+    let j = match json.parse(o.text()) {
+        ok(j) => j,
+        err(e) => fail MediaError.Failed("ffprobe's answer isn't JSON: {e}"),
+    }
+    for i in 0..info.streams.len() {
+        let packets = j.pointer("/streams/{i}/nb_read_packets")?.as_str() ?? String("0")
+        let frames = j.pointer("/streams/{i}/nb_read_frames")?.as_str() ?? String("0")
+        streams.push(Counted { packets: u64.parse(packets) ?? 0, frames: u64.parse(frames) ?? 0 })
+    }
+    var problems = lines_said(o.error_text())
+    let gap = try first_gap(at, info, j)
+    if let offset = gap {
+        problems.push("unreadable container data at byte {offset}")
+    }
+    return Checked { info: info, streams: streams, problems: problems, gap: gap }
+}
+
+// A demuxer can jump over damaged data without giving the decoder anything to complain about.
+// Packets come in decode order, which can differ from file order across tracks.
+fn first_gap(at: String, info: Info, j: json.Json) -> u64? ! MediaError {
+    let mkv = info.format.contains("matroska")
+    if not mkv and not info.format.contains("mp4") {
+        return none
+    }
+    let rows = match j.get("packets") {
+        some(Array(xs)) => xs,
+        _ => return none,
+    }
+    var spans = List<(u64, u64)>()
+    for row in rows {
+        let pos = u64.parse(row.get("pos")?.as_str() ?? String()) else continue
+        let size = u64.parse(row.get("size")?.as_str() ?? String()) else continue
+        spans.push((pos, pos.saturating_add(size)))
+    }
+    spans.sort_by(|a, b| a.0.cmp(b.0))
+    if mkv {
+        // FFmpeg writes a block header and, at a cluster boundary, a timestamp and CRC.
+        // Allow room for these between packets. Headers and the final seek index can be large.
+        var end: u64 = 0
+        for (pos, after) in spans {
+            if end > 0 and pos.saturating_sub(end) > 128 {
+                return some(end)
+            }
+            end = end.max(after)
+        }
+        return none
+    }
+    // MP4 indexes can be arbitrarily large. Walk only the top-level box headers and
+    // check that each nonempty media box has a packet, even after a lost fragment index.
+    let file = match fs.open_read(at) {
+        ok(f) => f,
+        err(e) => fail MediaError.File(at.copy(), e),
+    }
+    var offset: u64 = 0
+    var i: usize = 0
+    while offset < info.size {
+        let head = match file.read_part(offset, 16) {
+            ok(b) => b,
+            err(e) => fail MediaError.File(at.copy(), e),
+        }
+        if head.len() < 8 {
+            return some(offset)
+        }
+        var size = u64(u32_be(head, 0))
+        let to_end = size == 0
+        var header: u64 = 8
+        if size == 1 {
+            if head.len() < 16 {
+                return some(offset)
+            }
+            size = u64_be(head, 8)
+            header = 16
+        } else if size == 0 {
+            // Only a final media payload may consume the rest of a recording.
+            // An unreadable fragment header can otherwise swallow all later pieces.
+            if head[4..8] != "mdat".to_bytes() {
+                return some(offset)
+            }
+            size = info.size - offset
+        }
+        if size < header {
+            return some(offset)
+        }
+        if size > info.size - offset {
+            // A truncated media box may still contain readable packets up to the cut.
+            return some(if head[4..8] == "mdat".to_bytes() { info.size } else { offset })
+        }
+        if head[4..8] == "mdat".to_bytes() and size > header {
+            while i < spans.len() and spans[i].0 < offset + header {
+                i += 1
+            }
+            if i == spans.len() or spans[i].0 >= offset + size {
+                return some(offset)
+            }
+            if to_end {
+                // Size zero is valid for a final mdat, but it can also hide later
+                // fragments. Only accept it if packets account for the entire tail.
+                var covered = offset + header
+                while i < spans.len() {
+                    if spans[i].0 > covered or spans[i].1 > info.size {
+                        return some(covered)
+                    }
+                    covered = covered.max(spans[i].1)
+                    i += 1
+                }
+                if covered < info.size {
+                    return some(covered)
+                }
+            }
+        }
+        offset += size
+    }
+    return none
+}

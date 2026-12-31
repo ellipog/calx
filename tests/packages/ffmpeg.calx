@@ -1,0 +1,63 @@
+// The package ffmpeg where there's no ffmpeg: taking H.264 and AAC apart, reading a build's licence, giving
+// a file its name without replacing one, and a program that uses the package, which starts without the
+// programs, is told they aren't there and goes on.
+// Nothing of FFmpeg is in it. None of this needs ffmpeg installed.
+// mode: once
+import std.env.{os, variable}
+import std.fs.{current_dir, read_text, remove_dir_all, temp_dir, write_text}
+import std.process.{Command}
+
+fn calx(args: List<String>) -> String {
+    return match Command.new(variable("CALX") ?? String("calx")).args(args).output() {
+        ok(o) => "{o.text()}{o.error_text()}",
+        err(e) => "{e}",
+    }
+}
+
+fn tests(file: str, release: bool) -> String {
+    var args: List<String> = ["test", "packages/ffmpeg/tests/{file}"]
+    if release {
+        args.push("--release")
+    }
+    let said = calx(args)
+    let all = said.trim_end()
+    let last = all[(all.find_last("\n") ?? 0)..].trim()
+    let cut = last.find(" (") ?? last.len()
+    return if last.contains(", 0 failed") { last[..cut] } else { said }
+}
+
+const APP: str = #"
+    import ffmpeg.tools.{find}
+
+    fn main() {
+        match find() {
+            ok(t) => println("found {t.version}"),
+            err(Missing(why)) => println("no: {why}"),
+            err(e) => println("failed: {e}"),
+        }
+        println("and on")
+    }
+"#
+
+fn main() {
+    println(tests("units.calx", false))    // out: 12 passed, 0 failed
+    println(tests("units.calx", true))    // out: 12 passed, 0 failed
+
+    let dir = temp_dir()!.replace("\\", "/")
+    let package = "{current_dir()!}/packages/ffmpeg".replace("\\", "/")
+    write_text("{dir}/calx.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\nffmpeg = \{ path = \"{package}\" \}\n")!
+    write_text("{dir}/app.calx", String(APP))!
+    let program = "{dir}/app{if os() == "windows" { ".exe" } else { "" }}"
+    print(calx(["build", "{dir}/app.calx", "-o", program.copy()]))
+    let o = Command.new(program).env("PATH", dir.copy()).output()!
+    print(o.text())
+    // out: no: ffmpeg isn't on PATH
+    // out: and on
+
+    // The C it's compiled to calls none of FFmpeg's libraries, and the package names nothing to link.
+    let c = calx(["emit-c", "{dir}/app.calx"])
+    println("{c.contains("av_")} {c.contains("avcodec")} {c.contains("avformat")} {c.len() > 1000}")    // out: false false false true
+    let toml = read_text("packages/ffmpeg/calx.toml")! ?? "[c]"
+    println("{toml.contains("[c")}")    // out: false
+    remove_dir_all(dir)!
+}

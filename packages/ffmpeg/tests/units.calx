@@ -1,0 +1,206 @@
+// Taking H.264 and AAC apart, times in microseconds, giving a file its name, and what's refused, with no
+// ffmpeg. tests/packages/ffmpeg.calx runs these.
+module tests.units
+
+import aac
+import h264
+import media.time.{Round}
+import part.{Part}
+import probe.{Base}
+import sample.{Folder}
+import std.bytes.{from_hex, hex}
+import std.fs
+import std.random.{Random}
+import std.thread.{Task}
+import std.time.{Instant}
+import tools.{about, find_in, last_lines, Licence, MediaError}
+
+@test
+fn units_end_where_the_next_begins() {
+    // A start code of 3 bytes and of 4, and a unit followed by zeros that aren't its own.
+    let data = from_hex("000000016742c01e00000168ce0000000165b8000001")!
+    assert(h264.units(data) == [(4, 8), (11, 13), (17, 19)], "{h264.units(data)}")
+    assert(hex(h264.with_lengths(data)) == "000000046742c01e0000000268ce0000000265b8")
+}
+
+@test
+fn bytes_without_start_codes_have_no_units() {
+    assert(h264.units([1, 2, 3]).is_empty())
+    assert(h264.units([]).is_empty())
+    // Something before the first start code isn't a unit, and isn't skipped quietly.
+    assert(h264.units([9, 0, 0, 1, 5]).is_empty())
+}
+
+@test
+fn a_parameter_set_says_the_size() {
+    // x264's own: High, High with the last 8 rows cut off, Constrained Baseline, colour for every pixel,
+    // and fields.
+    for (text, width, height, profile, level) in [
+        ("6764000aacd9420db0110000030001000003003c0f122596", 128u32, 96u32, 100u32, 10u32),
+        ("67640028acd940780227e5c044000003000400000300f03c60c658", 1920, 1080, 100, 40),
+        ("6742c01ed900a02ff970110000030001000003003c0f162e48", 640, 360, 66, 30),
+        ("67f40020919b280ac0c3c5f80880000003008000001e078c18cb", 1366, 768, 244, 32),
+        ("67640015acd94248f111180880000003008000001e0f8a14cb", 130, 100, 100, 21),
+    ] {
+        let s = h264.shape(from_hex(text)!)!
+        assert(s.width == width and s.height == height and s.profile == profile and s.level == level, "{s}")
+        assert(s.depth == 8 and s.chroma == (if profile == 244 { 3 } else { 1 }), "{s}")
+    }
+}
+
+@test
+fn a_parameter_set_cut_short_is_refused() {
+    let whole = from_hex("67640028acd940780227e5c044000003000400000300f03c60c658")!
+    // Its size ends in the 11th byte. Before that there's nothing to say, and nothing is made up.
+    for n in 0usize..11 {
+        assert(h264.shape(whole[..n]) == none, "{n} bytes: {h264.shape(whole[..n])}")
+    }
+    assert(h264.shape([]) == none)
+    assert(h264.shape([0x68, 1, 2, 3, 4, 5]) == none)
+}
+
+@test
+fn any_bytes_are_read_or_refused() {
+    // Each byte of a good one changed to each value: it must never panic.
+    let good = from_hex("6764000aacd9420db0110000030001000003003c0f122596")!
+    var read = 0
+    for i in 0..good.len() {
+        for v in 0..256 {
+            var bad = good.copy()
+            bad[i] = u8.wrap(v)
+            if h264.shape(bad) != none {
+                read += 1
+            }
+        }
+    }
+    assert(read > 0)
+}
+
+@test
+fn a_packet_says_what_it_has() {
+    let c = h264.content(from_hex("0000000167640028ac0000000168ebe3cb0000000165888400")!)
+    assert(c.idr and c.picture and c.sets.is_whole())
+    let p = h264.content(from_hex("00000001419a00")!)
+    assert(p.picture and not p.idr and not p.sets.is_whole())
+    assert(not h264.content([1, 2, 3]).picture)
+}
+
+@test
+fn aac_is_described_and_taken_apart() {
+    assert(aac.config(48000, 2) == some([17, 144]) and aac.config(44100, 1) == some([18, 8]))
+    assert(aac.config(47999, 2) == none and aac.config(48000, 7) == none and aac.config(48000, 0) == none)
+    // Two packets of 3 and 1 bytes at 48 kHz with 2 channels.
+    let two = from_hex("fff14c80015ffc010203fff14c80011ffc09")!
+    let a = aac.split(two)!
+    assert(a.rate == 48000 and a.channels == 2 and a.config == [17, 144])
+    assert(a.packets == [[1, 2, 3], [9]], "{a.packets}")
+    for n in 1..two.len() {
+        assert((aac.split(two[..n]) == none) == (n != 10), "{n} bytes")
+    }
+}
+
+@test
+fn times_are_microseconds_however_small_their_units_are() {
+    let fine = Base { num: 1, den: 1000000000 }
+    // Three hours, whose nanoseconds times a million are more than 64 bits hold.
+    assert(fine.micros(10800 * 1000000000, Round.Down) == some(10800 * 1000000))
+    assert(fine.micros(i64.MAX, Round.Down) == some(i64.MAX / 1000) and fine.micros(i64.MIN, Round.Up) == some(i64.MIN / 1000))
+    let ntsc = Base { num: 1001, den: 60000 }
+    assert(ntsc.micros(1, Round.Down) == some(16683) and ntsc.micros(1, Round.Up) == some(16684))
+    assert(ntsc.micros(-1, Round.Down) == some(-16684) and ntsc.micros(60, Round.Down) == some(1001000))
+    // What's more than they hold as microseconds, and a unit that's none.
+    assert(Base { num: 1, den: 1 }.micros(i64.MAX, Round.Down) == none)
+    assert(Base { num: i64.MAX, den: 1 }.micros(1, Round.Down) == none and Base { num: 1, den: 0 }.micros(1, Round.Down) == none)
+}
+
+/// Somebody who makes a file of their own under a name, which only works if there's none.
+struct Other {
+    at: String
+    wait: f64
+    made: Sender<bool>
+}
+
+impl Task for Other {
+    fn run(own self) {
+        let from = unsafe { Instant.now() }
+        while unsafe { Instant.now() }.secs_since(from) < self.wait {}
+        match fs.create_new(self.at, 0o644) {
+            ok(f) => {
+                var theirs = f
+                theirs.write("theirs".to_bytes())!
+                theirs.close()!
+                self.made.send(true)
+            }
+            err(_) => self.made.send(false),
+        }
+    }
+}
+
+// Whoever is second fails, however close it is.
+@test
+fn a_file_that_comes_meanwhile_is_never_replaced() ! MediaError {
+    let folder = try Folder.new()
+    var random = Random.new(1)
+    // The other aims for the end of `settle`: later when it was first the last time, sooner when it wasn't.
+    var aim = 0.0
+    var said_no = List<String>()
+    for n in 0..300 {
+        let at = folder.at("clip{n}.mp4")
+        var p = try Part.new(at)
+        fs.write(p.path(), "the recording".to_bytes())!
+        let wait = (aim + f64.nearest(random.below(200)) / 1000000.0).max(0.0)
+        var said = Receiver<bool>()
+        let other = unsafe { Thread.spawn(Other { at: at.copy(), wait: wait, made: said.sender() }) }
+        let settled = match p.settle() {
+            ok => true,
+            err(e) => {
+                said_no.push(e.text())
+                false
+            }
+        }
+        other.join()
+        let made = said.wait()!
+        assert(settled != made, "{n}: the file has its name {settled}, the other made theirs {made}")
+        assert(fs.read(at)! == (if made { "theirs" } else { "the recording" }).to_bytes())
+        // One that got no name is still there, and goes with its `Part`.
+        assert(fs.exists(p.path()) == made)
+        aim += if made { 0.0001 } else { -0.0001 }
+    }
+    assert(folder.names().len() == 300)
+    assert(said_no.all(|why| why.ends_with("is there already")), "{said_no}")
+}
+
+@test
+fn a_missing_program_is_an_answer() {
+    if let err(e) = find_in("no/such/folder") {
+        assert(e.text() == "there's no ffmpeg in no/such/folder", e.text())
+        assert(match e {
+            Missing(_) => true,
+            _ => false,
+        })
+    } else {
+        panic("found one")
+    }
+}
+
+// The licence is the build's, which its options say.
+@test
+fn the_licence_is_the_builds() ! MediaError {
+    let lgpl = "ffmpeg version 7.1 Copyright (c) 2000-2024 the FFmpeg developers\nconfiguration: --enable-shared --enable-libopus\n"
+    let gpl = "ffmpeg version n5.1.2-3 Copyright\nconfiguration: --enable-gpl --enable-version3 --enable-libx264\n"
+    let closed = "ffmpeg version N-109468-gd39b34123d Copyright\nconfiguration: --enable-gpl --enable-nonfree --enable-libfdk-aac\n"
+    assert(try about(lgpl) == ("7.1", Licence.Lgpl))
+    assert(try about(gpl) == ("n5.1.2-3", Licence.Gpl))
+    assert(try about(closed) == ("N-109468-gd39b34123d", Licence.Nonfree))
+    for said in ["ffmpeg version 5.0.3 Copyright", "ffmpeg version 4.4.2-0ubuntu0.22.04.1 Copyright", "hello", ""] {
+        if let ok(v) = about(said) {
+            panic("{said} is {v}")
+        }
+    }
+}
+
+@test
+fn addresses_are_left_out_of_what_ffmpeg_says() {
+    assert(last_lines("[h264 @ 0000021ca6418200] no frame!\n\nx: Invalid data\n") == "[h264] no frame!; x: Invalid data")
+    assert(last_lines("") == "it didn't say why")
+}

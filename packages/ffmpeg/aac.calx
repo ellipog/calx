@@ -1,0 +1,68 @@
+/// AAC packets, and the description of them that goes in a file's header.
+
+/// The sample rates AAC has numbers for.
+const RATES: [u32; 13] = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350]
+
+/// Samples in each packet of AAC-LC, the kind recorders use.
+pub const SAMPLES: u32 = 1024
+
+/// The `AudioSpecificConfig` of AAC-LC, which an encoder gives as its header. `none` for a rate or a
+/// number of channels it has no number for: from 1 to 6, and 8.
+pub fn config(rate: u32, channels: u32) -> List<u8>? {
+    var index: u32? = none
+    for i in 0..RATES.len() {
+        if RATES[i] == rate {
+            index = some(u32.wrap(i))
+        }
+    }
+    let r = index else return none
+    let c = match channels {
+        1..=6 => channels,
+        8 => 7u32,
+        _ => return none,
+    }
+    // 5 bits for the kind, 2 for LC, then 4 for the rate and 4 for the channels.
+    let all = (2u32 << 11) | (r << 7) | (c << 3)
+    return some([u8.wrap(all >> 8), u8.wrap(all)])
+}
+
+/// A stream of AAC with a header before each packet (ADTS), as `ffmpeg -f adts` writes and players take
+/// from a socket.
+pub struct Adts {
+    pub rate: u32
+    pub channels: u32
+    pub config: List<u8>
+    /// The packets without their headers.
+    pub packets: List<List<u8>>
+}
+
+/// Takes such a stream apart. `none` if it doesn't hold together from its first byte to its last.
+pub fn split(data: List<u8>) -> Adts? {
+    var out = Adts { rate: 0, channels: 0, config: [], packets: [] }
+    var at: usize = 0
+    while at < data.len() {
+        if data.len() - at < 7 or data[at] != 0xFF or data[at + 1] & 0xF6 != 0xF0 {
+            return none
+        }
+        let long: usize = if data[at + 1] & 1 == 1 { 7 } else { 9 }
+        // 2 bits for the kind, less one, 4 for the rate, one left out, and 3 for the channels. The size
+        // is the 13 bits that end 5 into the sixth byte, and the last 2 say how many more packets
+        // share the header.
+        let about = (u32(data[at + 2]) << 8) | u32(data[at + 3])
+        let index = usize((about >> 10) & 15)
+        let channels = (about >> 6) & 7
+        let size = (usize(data[at + 3] & 3) << 11) | (usize(data[at + 4]) << 3) | (usize(data[at + 5]) >> 5)
+        if about >> 14 != 1 or index >= RATES.len() or size <= long or size > data.len() - at or data[at + 6] & 3 != 0 {
+            return none
+        }
+        if at == 0 {
+            out.rate = RATES[index]
+            out.channels = if channels == 7 { 8 } else { channels }
+            let described = config(out.rate, out.channels) else return none
+            out.config = described
+        }
+        out.packets.push(data[at + long..at + size])
+        at += size
+    }
+    return if out.packets.is_empty() { none } else { some(out) }
+}
