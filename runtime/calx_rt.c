@@ -703,7 +703,8 @@ static void overflow_handler(int sig, siginfo_t* info, void* context) {
     }
 #endif
     uintptr_t at = (uintptr_t)info->si_addr, low = stack_low;
-    if (info->si_code > 0 && low && at < low + 4096 && low - at <= ((uintptr_t)2 << 20)) {
+    /* An illegal instruction's address is its own, and code can be mapped right below a stack. */
+    if (sig != SIGILL && info->si_code > 0 && low && at < low + 4096 && low - at <= ((uintptr_t)2 << 20)) {
 #if defined(__arm__)
         cx_stopped_at = fault_pc(context);
 #endif
@@ -2536,17 +2537,18 @@ void cx_panic_hook_arm(cx_u32 deadline_ms) {
     if (cx_os_thread(&t, hook_deadline_main, NULL)) cx_panic_text("std.panic", "can't start the hook's deadline thread");
     pthread_detach(t);
     /* SIGSEGV and SIGBUS go to the stack overflow's handler, which passes on what isn't one, and so
-     * does SIGILL where a look's walk can end in one. */
+     * does SIGILL where a look's walk can end in one. C code may have taken that since the start. */
     struct sigaction a;
     memset(&a, 0, sizeof a);
     a.sa_sigaction = hook_signal;
     a.sa_flags = SA_SIGINFO | SA_ONSTACK;
     sigemptyset(&a.sa_mask);
-#ifndef CX_WALK_ILL
-    sigaction(SIGILL, &a, NULL);
-#endif
     sigaction(SIGFPE, &a, NULL);
     sigaction(SIGABRT, &a, NULL);
+#ifdef CX_WALK_ILL
+    a.sa_sigaction = overflow_handler;
+#endif
+    sigaction(SIGILL, &a, NULL);
 #endif
     __atomic_store_n(&hook_armed, 1, __ATOMIC_RELEASE);
 #endif

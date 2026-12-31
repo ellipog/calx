@@ -4,10 +4,10 @@
 // pointer far down and used none of it, where Windows has no memory yet and the page that makes the
 // stack grow, which a read would use up. The third has no tables, and what calls it has none either,
 // as the kernel's clock_gettime on Arm Linux, where a frame pointer still leads out. The fourth's
-// tables say on Arm Linux that where it returns to is signed, and it isn't, which the unwinder ends in
-// an illegal instruction at on processors that check (CLX-1075). It's looked at again once the program
-// has a panic hook, which gets that signal too. Each look says at least where the thread was, and the
-// thread goes on, with all of its stack to use.
+// tables say on Arm Linux that where it returns to is signed, and it isn't. On processors that check,
+// that's an illegal instruction in the unwinder (CLX-1075). It's looked at again once the program has a
+// panic hook, which gets that signal too. Each look says at least where the thread was, and the thread
+// goes on, with all of its stack to use.
 // file: main.calx
 import std.panic.{on_panic, Panic, PanicHook}
 import std.stacks

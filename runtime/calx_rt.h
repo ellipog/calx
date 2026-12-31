@@ -417,8 +417,9 @@ extern int cx_looks_over;
 /* As the program ends without taking its locks: writes what standard output has waiting, if it can. */
 void cx_out_give_up(void);
 #ifndef __APPLE__
-/* Set while this thread reads another's stack, or its own from a signal handler: a bad memory access
- * then goes back there, a `sigjmp_buf` on Linux and a `CONTEXT` on Windows, and ends the reading. */
+/* Set while this thread reads another's stack, or its own from a signal handler: a bad memory access,
+ * or a wrong signature (`CX_WALK_ILL`), then goes back there, a `sigjmp_buf` on Linux and a `CONTEXT`
+ * on Windows, and ends the reading. */
 extern _Thread_local void* cx_fault_to;
 /* On 64-bit Arm a return address can be signed. The unwinder checks the signature where the tables say
  * there is one, and a wrong one is an illegal instruction on newer processors. A thread stopped in the

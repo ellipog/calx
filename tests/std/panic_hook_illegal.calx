@@ -1,0 +1,122 @@
+// An illegal instruction, each time in a copy of this program (CLX-1075): in code that's mapped right
+// below the stack of the thread that runs it, which isn't the stack overflowing, without a hook and with
+// one, and with a hook set after C code gave the signal a handler of its own.
+// file: main.calx
+import std.env.{args, os}
+import std.panic.{Panic, PanicHook, on_panic}
+import std.process.{Command, current_exe}
+import std.thread.{Task}
+
+extern "C" {
+    fn ill_run()
+    fn ill_take()
+}
+
+struct Teller {}
+
+impl PanicHook for Teller {
+    fn run(own self, p: Panic) {
+        println("hook: {p.message.split(" at ")[0]}, at {p.location}")
+    }
+}
+
+struct Runner {}
+
+impl Task for Runner {
+    fn run(own self) {
+        unsafe { ill_run() }
+    }
+}
+
+fn main() {
+    let a = args()
+    if a.len() > 0 {
+        unsafe {
+            if a[0] == "taken" {
+                ill_take()
+            }
+            if a[0] != "plain" {
+                on_panic(Teller {})
+            }
+            Thread.spawn(Runner {}).join()
+        }
+        println("it went on")
+        return
+    }
+    for what in ["plain", "hook", "taken"] {
+        // Elsewhere there's no such code to map, or not in the same way.
+        if os() != "linux" {
+            println(if what == "plain" { String("plain: true, false") } else { "{what}: true, hook: SIGILL, an illegal instruction, at <signal>" })
+            continue
+        }
+        let o = Command.new(current_exe()).arg(what).output()!
+        if what == "plain" {
+            println("plain: {o.status.signal == some(4)}, {o.error_text().contains("stack")}")
+        } else {
+            println("{what}: {o.status.code == some(101)}, {o.text().trim_end()}")
+        }
+    }
+}
+// out: plain: true, false
+// out: hook: true, hook: SIGILL, an illegal instruction, at <signal>
+// out: taken: true, hook: SIGILL, an illegal instruction, at <signal>
+
+// file: calx.toml
+[package]
+name = "illegal"
+version = "0.1.0"
+
+[c]
+sources = ["illegal.c"]
+
+// file: illegal.c
+#if defined(__linux__)
+#define _GNU_SOURCE
+#include <pthread.h>
+#include <signal.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+/* Maps a page of code half a megabyte or so below the stack, and runs what's in it. If that's all taken,
+   as it is by the guard below a stack on ARMv7, the code goes anywhere. */
+void ill_run(void) {
+    pthread_attr_t a;
+    void* low = 0;
+    size_t size = 0;
+    pthread_getattr_np(pthread_self(), &a);
+    pthread_attr_getstack(&a, &low, &size);
+    pthread_attr_destroy(&a);
+    void* p = MAP_FAILED;
+    for (size_t kb = 512; p == MAP_FAILED && kb < 1900; kb += 64) {
+        void* want = (void*)(((size_t)low - (kb << 10)) & ~(size_t)65535);
+        p = mmap(want, 65536, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (p != want && p != MAP_FAILED) {
+            munmap(p, 65536);
+            p = MAP_FAILED;
+        }
+    }
+    if (p == MAP_FAILED) p = mmap(0, 65536, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p == MAP_FAILED) _exit(9);
+#if defined(__x86_64__)
+    static const unsigned char code[] = {0x0f, 0x0b};
+#else
+    /* `udf`, on both Arms. */
+    static const unsigned int code[] = {sizeof(void*) == 8 ? 0u : 0xe7f000f0u};
+#endif
+    memcpy(p, code, sizeof code);
+    mprotect(p, 65536, PROT_READ | PROT_EXEC);
+    __builtin___clear_cache((char*)p, (char*)p + 65536);
+    ((void (*)(void))p)();
+}
+
+static void own(int sig) {
+    (void)sig;
+    _exit(7);
+}
+
+void ill_take(void) { signal(SIGILL, own); }
+#else
+void ill_run(void) {}
+void ill_take(void) {}
+#endif
