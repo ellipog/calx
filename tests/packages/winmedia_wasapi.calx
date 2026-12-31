@@ -16,9 +16,9 @@ fn calx(args: List<String>) -> String {
 
 // How the tests in the package's `file` went in one mode, or all they said if one failed.
 fn tests(file: str, release: bool) -> String {
-    // Native handles and the fake device log are process-wide. Give each case a
-    // fresh process and a deadline so a stuck wait also ends with the test.
-    var args: List<String> = ["test", "packages/winmedia/tests/{file}", "--timeout", "60"]
+    // `calx test` runs each case in a process of its own, as native handles and the fake device log are the
+    // whole process's.
+    var args: List<String> = ["test", "packages/winmedia/tests/{file}"]
     if release {
         args.push("--release")
     }
