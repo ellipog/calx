@@ -44,24 +44,23 @@ pub fn swap<T>(a: mut T, b: mut T) {
         // As bytes, since a `T` may be aligned to one alone. Each instance knows its size, so nothing is left of the loops for a small one.
         let x = from.cast<u8>()
         let y = addr_of(mut b).cast<u8>()
-        var i = 0usize
-        while size - i >= 64 {
+        // Ranges, whose ends show, so that `@bounded` and `@realtime` functions can swap too.
+        for k in 0..size / 64 {
+            let i = k * 64
             let held = x.add(i).cast<[u8; 64]>().read()
             x.add(i).cast<[u8; 64]>().write(y.add(i).cast<[u8; 64]>().read())
             y.add(i).cast<[u8; 64]>().write(held)
-            i += 64
         }
-        while size - i >= 8 {
+        for k in size / 64 * 8..size / 8 {
+            let i = k * 8
             let held = x.add(i).cast<[u8; 8]>().read()
             x.add(i).cast<[u8; 8]>().write(y.add(i).cast<[u8; 8]>().read())
             y.add(i).cast<[u8; 8]>().write(held)
-            i += 8
         }
-        while i < size {
+        for i in size / 8 * 8..size {
             let held = x.add(i).read()
             x.add(i).write(y.add(i).read())
             y.add(i).write(held)
-            i += 1
         }
     }
 }

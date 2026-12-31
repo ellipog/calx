@@ -57,6 +57,13 @@ fn turns(a: mut List<i32>, b: mut List<i32>) {
     }
 }
 
+// Neither allocates or waits, so code that has to be on time can use them.
+@realtime
+fn trade(a: mut Wide, b: mut Wide, n: mut i64) -> i64 {
+    swap(mut a, mut b)
+    return replace(mut n, 5)
+}
+
 fn main() {
     var (i, j) = (1, 2)
     swap(mut i, mut j)
@@ -70,6 +77,9 @@ fn main() {
     swap(mut u, mut v)
     println("{u.numbers[0]} {u.numbers[20]} {u.name} {u.last}")    // out: -7 -7 wide -7 249
     println("{v.numbers[0]} {v.numbers[20]} {v.name} {v.last}")    // out: 300 300 wide 300 44
+
+    var count = 4i64
+    println("{trade(mut u, mut v, mut count)} {count} {u.name} {v.name}")    // out: 4 5 wide 300 wide -7
 
     var (none_there, none_here) = (Empty {}, Empty {})
     swap(mut none_there, mut none_here)
