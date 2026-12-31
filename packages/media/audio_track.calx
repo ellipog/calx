@@ -16,8 +16,10 @@
 /// - **Wrong times.** `push` is told what time it is, and a packet can't be from later than that. One
 ///   that says so goes after the last, as one without a time does. What of those would go on past now
 ///   is left out.
-/// - **A clock that's set back** shows as a `now` that's before the last one. The track then goes on
-///   without a gap and counts its time from there, which `Placed.set_back` and `TrackCounts.set_back` say.
+/// - **A clock that's set back** shows as a `now` that's before the last one, with the track ahead of it.
+///   The track then goes on without a gap and counts its time from there, which `Placed.set_back` and
+///   `TrackCounts.set_back` say. One that was ahead for a moment, and that the track didn't follow,
+///   changes nothing.
 ///
 /// Everything is made in `new`, but for a new resampler when `restart` starts on another device.
 import audio_resample.{Resampler}
@@ -45,7 +47,7 @@ pub struct TrackOptions {
     pub channels: u32 = 2
     /// The most frames a packet can have.
     pub most: usize
-    /// The time of the track's first frame, in ticks.
+    /// The time of the track's first frame, in ticks. What's heard before it is left out.
     pub start: i64
     /// How far from its place a packet may be, in ticks, and still be put right by steering. Further
     /// than that is a gap or an overlap.
@@ -296,11 +298,14 @@ impl Track {
         return self.base + i64.wrap(self.resampler.pulled_frames()) + i64.saturate(ahead.ceil())
     }
 
-    // How far `now` is before the last one, below 0, or 0. Less than a thousandth of a second is noise.
+    // How far the clock was set back under the track, below 0, or 0: `now` is before the last one, and
+    // before what's next in the track. Less than a thousandth of a second is noise.
     fn went_back(mut self, now: i64) -> i64 {
+        let noise = TICKS / 1000
         let by = now.saturating_sub(self.now ?? now)
         self.now = some(now)
-        return if by < -(TICKS / 1000) { by } else { 0 }
+        let is_ahead = self.lateness(now) * f64.nearest(TICKS) < f64.nearest(-noise)
+        return if by < -noise and is_ahead { by } else { 0 }
     }
 
     // Counts the track's time from `by` earlier.

@@ -294,6 +294,11 @@ fn main() {
     println("{try_session(mut d, l, 1, "x")}")    // out: clips/x, 90 to 199
     println("{try_session(mut d, l, 2, "y", some(0usize))}")    // out: clips/y, 0 to 59
     println("{try_session(mut d, l, 3, "z", some(2usize))}")    // out: Nothing
+    // Another stretch is gone since. The one that's asked for is still found.
+    for i in 0..2u64 {
+        d.f.remove("state/{segment_name(1, i)}")!
+    }
+    println("{try_session(mut d, l, 4, "w", some(1usize))}; {try_session(mut d, l, 5, "v", some(0usize))}")    // out: clips/w, 90 to 199; Nothing
     match discard_session(mut d, "state", 1) {
         ok(n) => println("removed {n}"),
         err(e) => println("{e} {d.f.names("state")}"),

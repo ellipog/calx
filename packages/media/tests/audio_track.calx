@@ -264,6 +264,27 @@ fn main() {
             assert(end == (1530 - ahead) * 48 and l.counts().set_back == 0, "{ahead} {act}: {end}")
         }
     }
+    // Nor is a clock that's ahead for a moment, or every other time, with sound that comes when it's due
+    // or 100 ms late, and with times or without. The track doesn't follow it, so there's nothing to undo.
+    for late in [0i64, 100 * MS] {
+        for untimed in [false, true] {
+            for (every, ahead) in [(1000i64, 3 * TICKS), (1000, 3600 * TICKS), (2, 15 * MS)] {
+                var t = Track.new(o, 48000, 2)!
+                var kept: List<f32> = [0.0; 960]
+                let loud: List<f32> = [0.25; 960]
+                for i in 0..500i64 {
+                    let time = o.start + i * 10 * MS
+                    let now = time + 10 * MS + late + if i % every == every / 2 { ahead } else { 0 }
+                    let p = SoundPacket { frames: 480, position: u64.wrap(i) * 480, time: time, untimed: untimed }
+                    let placed = t.push(p, loud, some(now))!
+                    assert(placed.at == i * 480 and placed.dropped == 0, "{late} {untimed} {ahead} {i}: {placed}")
+                    while t.pull(mut kept, 0, 480).frames > 0 {
+                    }
+                }
+                assert(t.counts().set_back == 0)
+            }
+        }
+    }
     // A second of sound without times that comes at once, after silence was put there for most of it:
     // what's over is left out, but for up to `jump`, which the first packet with a time gives back.
     var burst = Track.new(o, 48000, 2)!

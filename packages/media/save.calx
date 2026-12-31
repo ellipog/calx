@@ -774,6 +774,10 @@ pub fn discard<F: Files>(files: mut F, state: String, u: Unfinished) ! FsError {
     try files.remove(old.note(state))
 }
 
+fn is_same(a: Selection, b: Selection) -> bool {
+    return a.from == b.from and a.start == b.start and a.end == b.end and a.packets == b.packets and a.bytes == b.bytes
+}
+
 /// Saves the last `length` ticks of what a session left to a clip: of its newest stretch, or of
 /// `stretch`, a place in `Leftover.stretches`. If that one isn't there as it was, as when a segment can't
 /// be read any more, it's `Nothing`. The segments stay until `discard_session`.
@@ -788,7 +792,8 @@ pub fn rescue_session<F: Files>(
             var i = s.all.len()
             if let n = stretch {
                 if n < l.stretches.len() {
-                    i = s.all.position(|r| r.left() == some(l.stretches[n])) ?? i
+                    // Its `epoch` is only its place among them, which changes when one before it goes.
+                    i = s.all.position(|r| is_same(r.left()!, l.stretches[n])) ?? i
                 }
             } else if i > 0 {
                 i -= 1
