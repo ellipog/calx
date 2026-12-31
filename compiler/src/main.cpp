@@ -2149,25 +2149,27 @@ std::string json_field(const std::string& line, std::string_view key) {
     return out;
 }
 
-// A line a failed test wrote, without a place it names by its line alone: `panic at t.calx:3: ...`,
-// `..., at t.calx:3`. That's one std.check found by the calls that led there. One with a column is exact.
+// A line a failed test wrote, without a place that std.check found by the calls that led there: one with a
+// line and no column, as in `panic at t.calx:3: ...`, `..., at t.calx:3` or `..., at t.calx:3, seed 7`, and
+// any in the line it ends with, which has a column when the calls didn't say. The others are exact.
 std::string without_place(std::string l) {
-    // The end of the `:3` at `at`, or none if there isn't one or a column follows.
-    auto digits = [&](std::size_t at) {
+    // The end of the `:3` at `at`, or `at` if there's none.
+    auto number = [&](std::size_t at) {
         std::size_t end = at + 1;
         while (end < l.size() && l[end] >= '0' && l[end] <= '9') end++;
-        bool column = end + 1 < l.size() && l[end] == ':' && l[end + 1] >= '0' && l[end + 1] <= '9';
-        return end == at + 1 || column ? std::string::npos : end;
+        return at < l.size() && l[at] == ':' && end > at + 1 ? end : at;
     };
-    if (l.rfind("panic at ", 0) == 0) {
-        std::size_t file = l.find(".calx:");
-        std::size_t end = file == std::string::npos ? file : digits(file + 5);
-        if (end != std::string::npos) l.erase(5, end - 5);
-        return l;
-    }
-    std::size_t at = l.rfind(", at ");
+    bool panic = l.rfind("panic at ", 0) == 0;
+    std::size_t at = panic ? 5 : l.rfind(", at ");
     std::size_t file = at == std::string::npos ? at : l.find(".calx:", at);
-    if (file != std::string::npos && digits(file + 5) == l.size()) l.erase(at);
+    if (file == std::string::npos) return l;
+    std::size_t line = number(file + 5), column = number(line);
+    if (line == file + 5) return l;
+    std::string_view rest = std::string_view(l).substr(column);
+    bool last = panic && (rest == ": the property doesn't hold" || rest == ": the property fails only sometimes" ||
+                          rest == ": an input can't be made");
+    bool whole = panic || rest.empty() || rest.rfind(", seed ", 0) == 0;
+    if (whole && (column == line || last)) l.erase(at, column - at);
     return l;
 }
 

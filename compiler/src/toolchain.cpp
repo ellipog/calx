@@ -1061,12 +1061,18 @@ void end_timed_tests() {
 }
 #endif
 
-int run_test_to_file(const std::vector<std::string>& argv, const std::string& output, unsigned seconds, bool& late) {
+#ifdef _WIN32
+static const std::string nothing = "NUL";
+#else
+static const std::string nothing = "/dev/null";
+#endif
+
+int run_test_to_file(const std::vector<std::string>& argv, const std::string& output, unsigned seconds, bool& late, bool no_input) {
     Redirect r;
     r.output = &output;
+    if (no_input) r.input = &nothing;
 #ifndef _WIN32
     // In a group of its own, one that read the terminal would be stopped until its time was up.
-    static const std::string nothing = "/dev/null";
     if (seconds && isatty(0)) r.input = &nothing;
 #endif
     late = false;
@@ -1112,10 +1118,11 @@ int run_test_to_file(const std::vector<std::string>& argv, const std::string& ou
 int run_tests_to_file(const std::vector<std::string>& argv, const std::string& output) {
 #ifdef _WIN32
     bool late = false;
-    return run_test_to_file(argv, output, 0, late);
+    return run_test_to_file(argv, output, 0, late, true);
 #else
     if (timed_tests_interrupted()) return -1;
     Redirect r;
+    r.input = &nothing;
     r.output = &output;
     pid_t pid = start(argv, r);
     if (pid < 0) return -1;
@@ -2475,7 +2482,7 @@ std::vector<std::string> library_files(Target t, const Linking& linking) {
 
 std::vector<std::string> linked_libraries(const Linking& linking) {
     std::vector<std::string> all = linking.libraries;
-    for (const char* lib : {"c", "m", "pthread", "dl", "rt"}) {
+    for (const char* lib : {"c", "m", "pthread", "dl", "rt", "stdc++", "c++", "c++abi", "gcc", "gcc_s", "gcc_eh", "unwind"}) {
         if (std::find(all.begin(), all.end(), lib) == all.end()) all.push_back(lib);
     }
     return all;

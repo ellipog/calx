@@ -144,7 +144,9 @@ int run_to_file(const std::vector<std::string>& argv, const std::string& output)
 
 // Runs a test so, and ends it after `seconds`, with status 124 and `late` set, unless that's 0. On Windows
 // it ends with this process too, and so does what it started.
-int run_test_to_file(const std::vector<std::string>& argv, const std::string& output, unsigned seconds, bool& late);
+// With `no_input` it has nothing to read.
+int run_test_to_file(const std::vector<std::string>& argv, const std::string& output, unsigned seconds, bool& late,
+                     bool no_input = false);
 
 #ifndef _WIN32
 // A timed test has its own group. On interruption the workers stop their groups before the
@@ -154,7 +156,8 @@ bool timed_tests_interrupted();
 void end_timed_tests();
 #endif
 
-// Runs a `calx test` so, for `--compare`. On Windows it ends with this process, through a job. Elsewhere,
+// Runs a `calx test` so, for `--compare`, with nothing to read, as the first of its runs would read what's
+// there and the others find nothing. On Windows it ends with this process, through a job. Elsewhere,
 // between `begin_timed_tests` and `end_timed_tests`, it's passed the signal that interrupts this one, but
 // it goes on if this one is killed with SIGKILL.
 int run_tests_to_file(const std::vector<std::string>& argv, const std::string& output);
@@ -248,8 +251,8 @@ struct Linking {
 // again links again.
 std::vector<std::string> library_files(Target t, const Linking& linking);
 
-// The libraries it names, and the C library's own, which the linker takes from a folder that has them
-// without being asked for them.
+// The libraries it names, and those of the C and C++ compilers, which the linker takes from a folder that
+// has them without being asked for them.
 std::vector<std::string> linked_libraries(const Linking& linking);
 
 // CLX-331: puts `folders` first in where the system finds a program's shared libraries as it

@@ -75,7 +75,7 @@ fn tells() { check(number, |x| println("{x}")) }
 // A release build says another line for the properties, as it has inlined what called what. The last one
 // fails at another place with the same words, which is a difference.
 const PROPERTIES: str = #"
-import std.check.{property}
+import std.check.{Source, check, property}
 import std.pool.{workers}
 
 @property
@@ -89,6 +89,10 @@ fn small_too(n: i64) {
     let half = n / 2
     assert(half < 500)
 }
+
+fn asks(s: mut Source) -> i64 { return s.int(5, 1) }
+@test
+fn small_range() { check(asks, |n| assert(n > 100)) }
 
 @test
 fn small_place() {
@@ -156,9 +160,13 @@ fn main() {
     write_text("{dir}/t.calx", PROPERTIES)!
     calx(dir, ["--compare", "small"])
     // out: $ calx test t.calx [--compare, small]
+    // out: FAIL  small_range, the same every way
+    // out:     small_range can't go on after 0 inputs: the function that makes its inputs panicked:
+    // out:       `int` needs its first number at or below its second, and 5 is above 1, at t.calx:16, seed 14855983860928540766
+    // out:     panic at t.calx:18:20: an input can't be made
     // out: DIFF  small_place: line 1
-    // out:     debug with 1 worker: panic at t.calx:19:14: assertion failed
-    // out:     debug with N workers: panic at t.calx:20:5: assertion failed
+    // out:     debug with 1 worker: panic at t.calx:23:14: assertion failed
+    // out:     debug with N workers: panic at t.calx:24:5: assertion failed
     // out: FAIL  small_holds, the same every way
     // out:     small_holds fails after 15 inputs that held:
     // out:         n = 1000
@@ -175,7 +183,7 @@ fn main() {
     // out:       made smaller 57 times in 174 tries, seed 14354515396693712268
     // out:       to run it again: calx test t.calx small_too_holds --replay 1-1lie859hzamce-1jj
     // out:     panic at t.calx:11: the property doesn't hold
-    // out: 0 passed, 2 failed, 1 differ
+    // out: 0 passed, 3 failed, 1 differ
     write_text("{dir}/t.calx", TESTS)!
     calx(dir, ["--compare", "none"])
     // out: $ calx test t.calx [--compare, none]

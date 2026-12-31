@@ -111,7 +111,8 @@ fn main() {
     write_text("{dir}/exports/calx.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[c]\nsources = [\"x.c\"]\ninclude = [\"found\"]\n")!
     make_dir_all("{dir}/exports/found")!
     write_text("{dir}/exports/found/more.def", "#define MORE 0\n")!
-    let c = "#import \"plus.h\"\n#include \"more.def\"\nint cb_one(void);\nint cb_two(void);\nint ask_back(void) \{ return cb_one() + PLUS + MORE; \}\n"
+    write_text("{dir}/exports/found/angle.def", "#define ANGLE 0\n")!
+    let c = "#import \"plus.h\"\n#include \"more.def\"\n#include <angle.def>\nint cb_one(void);\nint cb_two(void);\nint ask_back(void) \{ return cb_one() + PLUS + MORE + ANGLE; \}\n"
     write_text("{dir}/exports/x.c", c)!
     // One the package's folder doesn't have as a header, so only the `#import` says it's used.
     write_text("{dir}/exports/plus.h", "#import \"more/plus.inc\"\n")!
@@ -147,6 +148,17 @@ fn main() {
     write_text("{dir}/exports/found/more.def", "#define MORE 1\n")!
     affected(dir.copy(), "a file in a folder of include", "exports")
     // out: -- a file in a folder of include
+    // out: run   calls_back: `ask_back` changed
+    // out: FAIL  calls_back: exit status 101
+    // out: 0 passed, 1 failed, 1 unchanged
+
+    write_text("{dir}/exports/found/more.def", "#define MORE 0\n")!
+    affected(dir.copy(), "back", "exports")
+    // out: -- back
+    // out: 0 passed, 0 failed, 2 unchanged
+    write_text("{dir}/exports/found/angle.def", "#define ANGLE 1\n")!
+    affected(dir.copy(), "one named in angle brackets", "exports")
+    // out: -- one named in angle brackets
     // out: run   calls_back: `ask_back` changed
     // out: FAIL  calls_back: exit status 101
     // out: 0 passed, 1 failed, 1 unchanged

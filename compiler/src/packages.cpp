@@ -1178,8 +1178,14 @@ bool pkg_config(const std::vector<std::string>& args, std::vector<std::string>& 
     return true;
 }
 
-// The files that `text` includes by a path in quotes, as `#include "sub/x.h"` does.
-std::vector<std::string> quoted_includes(std::string_view text) {
+// A file that C includes, as `#include "sub/x.h"` or `#include <x.h>` does.
+struct Included {
+    std::string name;
+    bool quoted;  // so it can be beside the file that includes it
+};
+
+// The files that `text` includes.
+std::vector<Included> includes(std::string_view text) {
     // The preprocessor joins continued lines before recognizing a directive or a comment.
     std::string joined;
     if (text.find("\\\n") != std::string_view::npos || text.find("\\\r\n") != std::string_view::npos) {
@@ -1197,7 +1203,7 @@ std::vector<std::string> quoted_includes(std::string_view text) {
         }
         text = joined;
     }
-    std::vector<std::string> out;
+    std::vector<Included> out;
     for (std::size_t at = 0; at < text.size();) {
         std::size_t end = std::min(text.find('\n', at), text.size()), i = at;
         at = end + 1;
@@ -1232,8 +1238,9 @@ std::vector<std::string> quoted_includes(std::string_view text) {
         if (!word) continue;
         i += word;
         skip();
-        std::size_t close = i < end && text[i] == '"' ? text.find('"', i + 1) : std::string::npos;
-        if (close < end) out.emplace_back(text.substr(i + 1, close - i - 1));
+        if (i >= end || (text[i] != '"' && text[i] != '<')) continue;
+        std::size_t close = text.find(text[i] == '"' ? '"' : '>', i + 1);
+        if (close < end) out.push_back({std::string(text.substr(i + 1, close - i - 1)), text[i] == '"'});
     }
     return out;
 }
@@ -1257,18 +1264,24 @@ std::vector<std::string> package_headers(const Linking& linking) {
             }
         }
     }
-    // Those, and the sources, can include others from folders below or beside theirs.
+    // Those, and the sources, can include others from folders below or beside theirs, and files that
+    // aren't headers by their names.
+    std::set<std::string> looked;  // the names looked for in the include folders
     std::vector<std::string> work(headers.begin(), headers.end());
     for (const ForeignSource& s : linking.sources) work.push_back(s.path);
     while (!work.empty()) {
         std::string from = std::move(work.back()), text;
         work.pop_back();
         if (!read_file(from, text)) continue;
-        for (const std::string& name : quoted_includes(text)) {
+        for (const Included& include : includes(text)) {
             // Beside the file, or in a folder the C compiler looks in: each that's there, as which of
             // them it takes depends on the directive.
-            std::vector<fs::path> folders = {to_path(from).parent_path()};
-            for (const std::string& d : linking.include_folders) folders.push_back(to_path(d));
+            const std::string& name = include.name;
+            std::vector<fs::path> folders;
+            if (include.quoted) folders.push_back(to_path(from).parent_path());
+            if (looked.insert(name).second) {
+                for (const std::string& d : linking.include_folders) folders.push_back(to_path(d));
+            }
             for (const fs::path& folder : folders) {
                 fs::path at = (folder / to_path(name)).lexically_normal();
                 if (!fs::is_regular_file(long_path(from_path(at)), ec)) continue;
