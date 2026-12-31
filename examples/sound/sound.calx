@@ -8,8 +8,8 @@
 /// - One other thread calls the rest.
 /// - The program does the writing. The library calls `write` with samples to write, and `sound_written`
 ///   tells it that all of a save is on the disk. Until then the samples stay where they are.
-/// - A mistake in the library stops it: each call does nothing from then on and gives 0, or 9 where that's
-///   said. `calx_panicked` tells that from a real 0.
+/// - A mistake in the library, or too little memory, stops it: each call does nothing from then on and gives
+///   0, or 9 where that's said. `calx_panicked` tells that from a real 0.
 import past.{Piece}
 import recorder.{Disk, Recorder, Source, recorder}
 
@@ -26,7 +26,8 @@ impl Disk for HostDisk {
 }
 
 /// Makes a recorder of the last `size` samples, with room for `blocks` blocks of 64 between the two
-/// threads. 0, 1 if a number or a pointer can't be right, or 9 if there isn't memory for it.
+/// threads. 0, 1 if a number or a pointer can't be right, or 9 if there isn't memory for it or the library
+/// has stopped.
 @export_c(on_panic: 9)
 fn sound_open(
     size: u32, blocks: u32, write: extern "C" fn(*u8, u32, u64, *const f32, u64), context: *u8, source: **u8,
@@ -46,7 +47,8 @@ fn sound_open(
 /// Takes `n` samples from the device, the first of them number `at`. It doesn't wait, lock or allocate.
 ///
 /// The first call can have any number, and they only go up from there: what comes with a lower one is
-/// left out. If the device starts over, add what it had come to, or make a new recorder.
+/// left out, and so is what goes over 2^64. If the device starts over, add what it had come to, or make a
+/// new recorder.
 @export_c
 @realtime
 fn sound_data(source: *u8, at: u64, samples: *const f32, n: u64) {
@@ -82,7 +84,7 @@ fn sound_save(sound: *u8, first: *u64) -> u32 {
     }
 }
 
-/// All of a save is written. 0, 1 if it wasn't under way, or 9 after a mistake in the library.
+/// All of a save is written. 0, 1 if it wasn't under way, or 9 if the library has stopped.
 @export_c(on_panic: 9)
 fn sound_written(sound: *u8, save: u32) -> i32 {
     unsafe {

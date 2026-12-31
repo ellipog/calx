@@ -53,14 +53,15 @@ impl Past {
 
     /// Adds `new`, whose first sample is number `at`. The first ones to come can have any number. Samples
     /// that were left out before it are silence, so each one keeps its place in time. It's left out itself
-    /// if there's no room, or if its number isn't after the last one's.
+    /// if there's no room, or if its number isn't after the last one's. Numbers end at 2^64, and what would
+    /// go over that is left out.
     pub fn add(mut self, at: u64, new: List<f32>) {
         if self.from == self.to {
             self.from = at
             self.to = at
         }
         let to = at + u64(new.len())
-        if at < self.to or new.len() > self.samples.len() or not self.has_room(to) {
+        if at < self.to or to < at or new.len() > self.samples.len() or not self.has_room(to) {
             return
         }
         let size = u64(self.samples.len())
