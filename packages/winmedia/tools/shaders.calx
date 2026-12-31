@@ -1,0 +1,88 @@
+/// Compiles c/shaders.hlsl to c/shaders.h, on Windows, with the compiler in its own folder:
+/// `calx run packages/winmedia/tools/shaders.calx`. `--check` only says whether the header was
+/// made from the file as it is.
+module tools.shaders
+
+import std.bytes.{hex}
+import std.env.{args, script}
+import std.fs.{read, read_text, write_text}
+import std.hash.{sha256}
+import std.path.{parent_dir}
+import std.process.{exit}
+
+@link("d3dcompiler_47", os: "windows")
+extern "C" {
+    fn D3DCompile(source: *const u8, n: usize, name: *const u8, defines: *u8, include: *u8, entry: *const u8, target: *const u8, flags: u32, effect: u32, code: *usize, errors: *usize) -> i32
+    fn D3DStripShader(code: *u8, n: usize, flags: u32, out: *usize) -> i32
+}
+
+// A method of a COM object's, by its place in the table.
+unsafe fn method(object: usize, at: usize) -> usize {
+    return unsafe { object.to_ptr<usize>().read().to_ptr<usize>().read_at(at) }
+}
+
+// The bytes of an ID3DBlob, which is released.
+fn take(blob: usize) -> List<u8> {
+    unsafe {
+        let p = blob.to_ptr<u8>()
+        let start = method(blob, 3).to_fn<extern "C" fn(*u8) -> *u8>()(p)
+        let n = method(blob, 4).to_fn<extern "C" fn(*u8) -> usize>()(p)
+        var out = List<u8>()
+        out.reserve(n)
+        out.as_mut_ptr().copy_from(start, n)
+        out.set_len(n)
+        _ = method(blob, 2).to_fn<extern "C" fn(*u8) -> u32>()(p)
+        return out
+    }
+}
+
+fn compile(source: String, entry: str, target: str) -> List<u8> ! String {
+    let name = "shaders.hlsl\0"
+    let entry0 = "{entry}\0"
+    let target0 = "{target}\0"
+    var code: usize = 0
+    var errors: usize = 0
+    // The third level of optimization, and warnings as errors.
+    let hr = unsafe {
+        D3DCompile(source.as_ptr(), source.len(), name.as_ptr(), null_ptr(), null_ptr(), entry0.as_ptr(), target0.as_ptr(), 0x48000, 0, addr_of(mut code), addr_of(mut errors))
+    }
+    if errors != 0 {
+        fail String.from_utf8(take(errors)) ?? "{entry} doesn't compile"
+    }
+    if hr < 0 {
+        fail "{entry} doesn't compile: {hr:x}"
+    }
+    // Without its names and debug data, which the program never reads.
+    var whole = take(code)
+    var stripped: usize = 0
+    if unsafe { D3DStripShader(whole.as_mut_ptr(), whole.len(), 7, addr_of(mut stripped)) } < 0 {
+        fail "{entry} can't be stripped"
+    }
+    return take(stripped)
+}
+
+fn main() ! Error {
+    let folder = "{parent_dir(parent_dir(script() ?? "") ?? "") ?? ""}/c"
+    let source = (try read_text("{folder}/shaders.hlsl")) ?? ""
+    let made_from = "/* From shaders.hlsl, SHA-256 {hex(sha256(try read("{folder}/shaders.hlsl")))}. */"
+    if args() == ["--check"] {
+        let header = (try read_text("{folder}/shaders.h")) ?? ""
+        if not header.contains(made_from) {
+            println("c/shaders.h is older than c/shaders.hlsl")
+            exit(1)
+        }
+        println("c/shaders.h is up to date")
+        return
+    }
+    var out = "{made_from}\n#pragma once\n"
+    for part in [("corner", "vs_4_0"), ("compose", "ps_4_0"), ("luma", "ps_4_0"), ("chroma", "ps_4_0")] {
+        let code = try compile(source, part.0, part.1)
+        out.push_str("\nstatic const unsigned char shader_{part.0}[{code.len()}] = \{")
+        for (i, b) in code.enumerate() {
+            out.push_str(if i % 24 == 0 { "\n    " } else { " " })
+            out.push_str("{b},")
+        }
+        out.push_str("\n\};\n")
+    }
+    try write_text("{folder}/shaders.h", out)
+}

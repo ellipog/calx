@@ -1,0 +1,360 @@
+/// What a Windows program without a window of its own needs from the desktop: a loop that waits for
+/// messages and events together, an icon beside the clock, its notices, and hotkeys.
+///
+/// `Desktop.new` makes one window that's never shown, for the system to send to. What happens comes
+/// out of `wait`, one thing at a time and in order, on the thread that made it.
+///
+/// `Desktop.simulated` makes one whose icon, notices and hotkeys are only written to a `DesktopLog`,
+/// and which `pretend` sends what the system would. It goes through the same code up to the last call
+/// into Windows, so a program can test its own handling with nothing shown or registered.
+///
+/// On other systems both fail with `NOT_IMPLEMENTED`.
+import winmedia.{check, Event, INVALID_ARGUMENT, WinError}
+
+extern "C" {
+    fn wm_log_new(out: **u8) -> i32
+    fn wm_log_drop(log: *u8)
+    fn wm_log_refuse(log: *u8, pass: u32, refuse: u32, code: u32)
+    fn wm_log_take(log: *u8, out: *u8, room: usize) -> usize
+    fn wm_ui_new(name: *const u8, n: usize, log: *u8, out: **u8) -> i32
+    fn wm_ui_drop(ui: *u8) -> i32
+    fn wm_ui_lost(ui: *u8) -> i64
+    fn wm_ui_wait(ui: *u8, handles: *const usize, n: usize, ms: u32, out: *i64) -> i32
+    fn wm_ui_icon(ui: *u8, pixels: *const u8, size: i32, tip: *const u8, n: usize) -> i32
+    fn wm_ui_icon_drop(ui: *u8) -> i32
+    fn wm_ui_notice(ui: *u8, title: *const u8, title_len: usize, text: *const u8, text_len: usize, flags: u32) -> i32
+    fn wm_ui_key(ui: *u8, slot: u32, mods: u32, key: u32) -> i32
+    fn wm_ui_key_drop(ui: *u8, slot: u32) -> i32
+    fn wm_ui_key_id(ui: *u8, slot: u32) -> i32
+    fn wm_ui_taskbar(ui: *u8) -> u32
+    fn wm_ui_post(ui: *u8, message: u32, w: u64, l: i64) -> i32
+}
+
+/// Another program, or another key of this one, has the hotkey.
+pub const KEY_TAKEN: u32 = 0x80070581
+/// There's no icon for a notice to come from.
+pub const NO_ICON: u32 = 0x80070490
+
+/// The most hotkeys a `Desktop` has, numbered from 0.
+pub const MOST_KEYS: u32 = 32
+/// The most events it waits for.
+pub const MOST_EVENTS: usize = 63
+
+/// Something that happened.
+pub enum Happened {
+    /// The event that `add` gave this place is set.
+    Event(usize)
+    /// The hotkey with this number was pressed.
+    Key(u32)
+    /// The icon was clicked, or chosen with the keyboard.
+    IconChosen
+    /// The icon's menu was asked for, at this place of the screen.
+    IconMenu(i32, i32)
+    /// The notice was clicked.
+    NoticeChosen
+    /// The notice went away without that.
+    NoticeGone
+    /// The taskbar started again and didn't take the icon back, as this code says.
+    IconLost(u32)
+    /// The program was asked to end, as an installer or `taskkill` does. It ends only if it wants to.
+    Close
+    /// The session is ending. Windows ends the program soon after this, whatever it's doing.
+    Ending
+    /// The computer is about to sleep, within about two seconds.
+    Asleep
+    /// It woke up.
+    Awake
+    /// Screens were added, taken away or changed.
+    Screens
+}
+
+/// The keys held with another for a hotkey. The Windows key isn't among them: it's the system's.
+pub struct Held {
+    pub alt: bool = false
+    pub ctrl: bool = false
+    pub shift: bool = false
+}
+
+/// The picture of an icon.
+pub enum Picture {
+    /// The program's own icon, or the system's for programs if it has none.
+    Program
+    /// So many pixels wide and high, each a byte of blue, green, red and alpha, from the top left.
+    Pixels(usize, List<u8>)
+}
+
+/// What a notice looks like.
+pub enum NoticeKind {
+    Plain
+    Info
+    Warning
+    Error
+}
+
+/// What a simulated desktop was asked for, in the order it was.
+@handle
+pub struct DesktopLog {
+    p: *u8
+}
+
+impl DesktopLog {
+    pub fn new() -> DesktopLog ! WinError {
+        var log = unsafe { DesktopLog { p: null_ptr() } }
+        try check(unsafe { wm_log_new(addr_of(mut log.p)) }, "making a log")
+        return log
+    }
+
+    /// The lines since the last time, such as `key 1 set 0x4002 0x78`.
+    pub fn take(self) -> List<String> {
+        var bytes = List<u8>()
+        bytes.reserve(16384)
+        unsafe {
+            let n = wm_log_take(self.p, bytes.as_mut_ptr(), 16384)
+            bytes.set_len(n)
+        }
+        let text = String.from_utf8(bytes) ?? String("")
+        return text.lines()
+    }
+
+    /// Has the desktop refuse `n` calls with a Win32 error, once it has taken `pass` more.
+    pub fn refuse(self, pass: u32, n: u32, error: u32) {
+        unsafe { wm_log_refuse(self.p, pass, n, error) }
+    }
+
+    fn drop(mut self) {
+        unsafe {
+            if not self.p.is_null() {
+                wm_log_drop(self.p)
+            }
+        }
+    }
+}
+
+/// Something for a simulated desktop to be told.
+pub enum Pretend {
+    /// The hotkey with this number is pressed.
+    Key(u32)
+    IconChosen
+    IconMenu(i32, i32)
+    NoticeChosen
+    NoticeGone
+    /// The taskbar has started again, and has no icons.
+    TaskbarBack
+    Close
+    /// The system asks whether the session may end, and that it does, or doesn't after all.
+    Ending(bool)
+    Asleep
+    Awake
+    Screens
+    /// Any message, with its two numbers.
+    Message(u32, u64, i64)
+}
+
+/// The desktop, as a program without a window sees it.
+///
+/// It stays on its thread: it isn't `Send`. Dropping it, or `close`, takes the hotkeys and the icon
+/// away, and then the window.
+@handle
+pub struct Desktop {
+    p: *u8
+    events: List<Event>
+    raw: List<usize>
+}
+
+impl Desktop {
+    /// The system's. `name` is the hidden window's title, which tools that list windows show.
+    pub fn new(name: String) -> Desktop ! WinError {
+        return try unsafe { make(name, null_ptr<u8>()) }
+    }
+
+    /// One that only writes to `log` what it's asked for, and hears only what it's told by `pretend`.
+    pub fn simulated(name: String, log: DesktopLog) -> Desktop ! WinError {
+        return try unsafe { make(name, log.p) }
+    }
+
+    /// Adds an event for `wait` to wait for, and gives its place. When several are set the first one
+    /// added wins, so the one that ends the loop goes in first. Fails for a 64th.
+    pub fn add(mut self, event: own Event) -> usize ! WinError {
+        if self.events.len() == MOST_EVENTS {
+            fail WinError.new("waiting for over 63 events at once", INVALID_ARGUMENT)
+        }
+        self.raw.push(unsafe { event.raw() })
+        self.events.push(event)
+        return self.events.len() - 1
+    }
+
+    /// Waits for the next thing that happens. The thread uses no processor time meanwhile. Messages
+    /// and events take turns when there are both, so neither keeps the other waiting.
+    pub fn wait(self) -> Happened ! WinError {
+        loop {
+            if let h = try self.wait_at_most(0xffffffff) {
+                return h
+            }
+        }
+    }
+
+    /// Waits for at most `ms` milliseconds, and gives `none` if nothing happened in that time. It's
+    /// `unsafe`, since that depends on timing.
+    pub unsafe fn wait_for(self, ms: u32) -> Happened? ! WinError {
+        return try self.wait_at_most(ms)
+    }
+
+    fn wait_at_most(self, ms: u32) -> Happened? ! WinError {
+        var out: [i64; 3] = [0, 0, 0]
+        let hr = unsafe { wm_ui_wait(self.p, self.raw.as_ptr(), self.raw.len(), ms, addr_of(mut out[0])) }
+        try check(hr, "waiting for the desktop")
+        let a = i32.wrap(out[1])
+        return match out[0] {
+            1 => some(Happened.Event(usize.wrap(a))),
+            2 => some(Happened.Key(u32.wrap(a))),
+            3 => some(Happened.IconChosen),
+            4 => some(Happened.IconMenu(a, i32.wrap(out[2]))),
+            5 => some(Happened.NoticeChosen),
+            6 => some(Happened.NoticeGone),
+            7 => some(Happened.Close),
+            8 => some(Happened.Ending),
+            9 => some(Happened.Asleep),
+            10 => some(Happened.Awake),
+            11 => some(Happened.Screens),
+            12 => some(Happened.IconLost(u32.wrap(a))),
+            _ => none,
+        }
+    }
+
+    /// How many things that happened were lost, as over 64 of them waited to be taken out. `Close`
+    /// and `Ending` never are.
+    pub fn lost(self) -> i64 {
+        return unsafe { wm_ui_lost(self.p) }
+    }
+
+    /// Shows the icon beside the clock, or changes it, with `tip` where the mouse rests on it, cut to
+    /// 127 UTF-16 units. If the taskbar starts again the icon is put back.
+    ///
+    /// Gives false when there's no taskbar yet, as while the user is signing in. The icon comes with it.
+    pub fn show_icon(self, picture: Picture, tip: String) -> bool ! WinError {
+        let text = tip.to_bytes()
+        var hr: i32 = 0
+        match picture {
+            Program => hr = unsafe { wm_ui_icon(self.p, null_ptr(), 0, text.as_ptr(), text.len()) },
+            Pixels(size, bytes) => {
+                if size == 0 or size > 256 or bytes.len() != size * size * 4 {
+                    fail WinError.new("making an icon whose bytes aren't its pixels", INVALID_ARGUMENT)
+                }
+                hr = unsafe { wm_ui_icon(self.p, bytes.as_ptr(), i32.wrap(size), text.as_ptr(), text.len()) }
+            },
+        }
+        try check(hr, "showing the icon")
+        return hr == 0
+    }
+
+    /// Takes the icon away, and any notice with it. It's fine if there's none.
+    pub fn hide_icon(self) ! WinError {
+        try check(unsafe { wm_ui_icon_drop(self.p) }, "taking the icon away")
+    }
+
+    /// Shows a notice that comes from the icon, in place of the last one. The title is cut to 63
+    /// UTF-16 units and the text to 255. It makes no sound unless `sound`, and Windows keeps it back
+    /// while the user doesn't want any. Fails with `NO_ICON` while there's no icon.
+    pub fn notify(self, title: String, text: String, kind: NoticeKind = NoticeKind.Plain, sound: bool = false) ! WinError {
+        let picture: u32 = match kind {
+            Plain => 0,
+            Info => 1,
+            Warning => 2,
+            Error => 3,
+        }
+        // NIIF_NOSOUND and NIIF_RESPECT_QUIET_TIME.
+        let flags = picture | (if sound { 0u32 } else { 0x10u32 }) | 0x80
+        // Windows shows no notice without a text, only a title.
+        if text.is_empty() {
+            try self.notice(title, " ", flags, "showing a notice")
+        } else {
+            try self.notice(title, text, flags, "showing a notice")
+        }
+    }
+
+    /// Takes the notice away, if there's one. Fails with `NO_ICON` while there's no icon.
+    pub fn end_notice(self) ! WinError {
+        try self.notice("", "", 0, "taking a notice away")
+    }
+
+    fn notice(self, title: String, text: String, flags: u32, doing: str) ! WinError {
+        let a = title.to_bytes()
+        let b = text.to_bytes()
+        try check(unsafe { wm_ui_notice(self.p, a.as_ptr(), a.len(), b.as_ptr(), b.len(), flags) }, doing)
+    }
+
+    /// Has the system tell of `key`, a virtual-key code such as 0x78 for F9, wherever the user is
+    /// typing, as hotkey `number`. Holding it down is one press. In place of the keys that number had:
+    /// presses of those that are still on their way aren't told.
+    ///
+    /// Fails with `KEY_TAKEN` if something else has the keys, and the ones it had go on working.
+    pub fn set_key(self, number: u32, held: Held, key: u32) ! WinError {
+        let mods = (if held.alt { 1u32 } else { 0u32 }) | (if held.ctrl { 2u32 } else { 0u32 }) | (if held.shift { 4u32 } else { 0u32 })
+        try check(unsafe { wm_ui_key(self.p, number, mods, key) }, "setting a hotkey")
+    }
+
+    /// Gives the keys of hotkey `number` back. No press of them is told after this. It's fine if it
+    /// has none.
+    pub fn clear_key(self, number: u32) ! WinError {
+        try check(unsafe { wm_ui_key_drop(self.p, number) }, "clearing a hotkey")
+    }
+
+    /// Sends a simulated desktop what the system would, which `wait` gives like the real thing. Fails
+    /// with `ACCESS_DENIED` on one that isn't simulated.
+    pub fn pretend(self, what: Pretend) ! WinError {
+        match what {
+            Key(n) => try self.post(0x312, u64.wrap(unsafe { wm_ui_key_id(self.p, n) }), 0),
+            IconChosen => try self.icon(0x400, 0, 0),
+            IconMenu(x, y) => try self.icon(0x7b, x, y),
+            NoticeChosen => try self.icon(0x405, 0, 0),
+            NoticeGone => try self.icon(0x404, 0, 0),
+            TaskbarBack => try self.post(unsafe { wm_ui_taskbar(self.p) }, 0, 0),
+            Close => try self.post(0x10, 0, 0),
+            Ending(really) => {
+                try self.post(0x11, 0, 0)
+                try self.post(0x16, if really { 1 } else { 0 }, 0)
+            },
+            Asleep => try self.post(0x218, 4, 0),
+            Awake => try self.post(0x218, 18, 0),
+            Screens => try self.post(0x7e, 32, 0),
+            Message(message, w, l) => try self.post(message, w, l),
+        }
+    }
+
+    // What the taskbar sends for an icon of version 4: the place in one number, and what happened and
+    // the icon's own number in the other.
+    fn icon(self, what: i64, x: i32, y: i32) ! WinError {
+        let place = u64(u32.wrap(x) & 0xffff) | u64(u32.wrap(y) & 0xffff) << 16
+        try self.post(0x8001, place, what | 1i64 << 16)
+    }
+
+    fn post(self, message: u32, w: u64, l: i64) ! WinError {
+        try check(unsafe { wm_ui_post(self.p, message, w, l) }, "sending a simulated message")
+    }
+
+    /// Takes everything away now, and ends the window. On another thread than its own, which only a
+    /// program that vouched for sending it reaches, it fails with `WRONG_THREAD` and nothing changes.
+    pub fn close(own self) ! WinError {
+        var it = self
+        let hr = unsafe { wm_ui_drop(it.p) }
+        unsafe { it.p = null_ptr() }
+        try check(hr, "ending the desktop's window")
+    }
+
+    fn drop(mut self) {
+        unsafe {
+            if not self.p.is_null() {
+                _ = wm_ui_drop(self.p)
+            }
+        }
+    }
+}
+
+unsafe fn make(name: String, log: *u8) -> Desktop ! WinError {
+    let text = name.to_bytes()
+    unsafe {
+        var it = Desktop { p: null_ptr(), events: [], raw: [] }
+        try check(wm_ui_new(text.as_ptr(), text.len(), log, addr_of(mut it.p)), "making the desktop's window")
+        return it
+    }
+}

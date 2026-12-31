@@ -1,0 +1,395 @@
+// Handles, COM, HRESULTs, events, the performance counter and shutting down with waits outstanding.
+// tests/packages/winmedia_com.calx runs these, on Windows. Each is a process of its own, so what
+// open_now() counts is its own too.
+module tests.com
+
+import std.bigint.{BigInt}
+import std.thread.{Task}
+import winmedia
+import winmedia.{Apartment, Clock, Com, Event, Model, Open, Waits, WinError, WinHandle, apartment, check, open_now, scale}
+
+@link("ole32", os: "windows")
+extern "C" fn CreateStreamOnHGlobal(memory: *u8, delete: i32, out: *usize) -> i32
+
+// A COM object of the system's: a stream in memory, with one reference.
+fn stream(here: bool) -> Com {
+    unsafe {
+        var p: usize = 0
+        check(CreateStreamOnHGlobal(null_ptr(), 1, addr_of(mut p)), "making a stream")!
+        return if here { Com.from_raw_here(p.to_ptr<u8>()) } else { Com.from_raw(p.to_ptr<u8>()) }
+    }
+}
+
+const IID_IUNKNOWN: [u32; 4] = [0, 0, 0xc0, 0x46000000]
+const IID_ISTREAM: [u32; 4] = [0xc, 0, 0xc0, 0x46000000]
+const IID_IPERSIST: [u32; 4] = [0x10c, 0, 0xc0, 0x46000000]
+
+fn assert_nothing_open() {
+    let open = unsafe { open_now() }
+    assert(open == Open { handles: 0, refs: 0, apartments: 0, devices: 0, stranded: 0 }, "still open: {open}")
+}
+
+// What a failure says, and nothing for a call that worked.
+fn code(e: WinError) -> str {
+    return e.name()
+}
+
+@test
+fn handles_close_once() ! WinError {
+    let event = try Event.new()
+    let raw = unsafe { event.raw() }
+    let one = unsafe { WinHandle.from_raw(raw) }    // two owners of one handle, on purpose
+    try one.close()
+    // The first close really closed it, so the second is told there's no such handle.
+    let other = unsafe { WinHandle.from_raw(raw) }
+    if let err(e) = other.close() {
+        assert(code(e) == "E_HANDLE", "{e}")
+    } else {
+        panic("a closed handle was closed again")
+    }
+}
+
+@test
+fn dropping_a_handle_closes_it() ! WinError {
+    var raw: usize = 0
+    {
+        let event = try Event.new()
+        let shared = try event.share()
+        raw = unsafe { event.raw() }
+        assert(unsafe { open_now() }.handles == 2)
+        assert(unsafe { shared.raw() } != raw)
+        try shared.set()
+        assert(unsafe { try event.wait_for(0) }, "a shared handle is to the same event")
+    }
+    assert_nothing_open()
+    if let ok = unsafe { WinHandle.from_raw(raw) }.close() {
+        panic("the handle was still open after its owner ended")
+    }
+}
+
+@test
+fn com_starts_and_ends() ! WinError {
+    assert(apartment() == none)
+    {
+        let first = try Apartment.start(Model.Multi)
+        assert(apartment() == some(Model.Multi))
+        let second = try Apartment.start(Model.Multi)
+        assert(unsafe { open_now() }.apartments == 2)
+        // The other kind is refused, and changes nothing.
+        if let err(e) = Apartment.start(Model.Single) {
+            assert(e.code == winmedia.CHANGED_MODE, "{e}")
+        } else {
+            panic("one thread was in both kinds of apartment")
+        }
+        try second.end()
+        assert(apartment() == some(Model.Multi), "each start is ended once")
+        try first.end()
+    }
+    assert(apartment() == none)
+    {
+        let single = try Apartment.start(Model.Single)
+        assert(apartment() == some(Model.Single))
+        try single.end()
+    }
+    assert(apartment() == none)
+    assert_nothing_open()
+}
+
+struct Asks {
+    before: Sender<String>
+    after: Sender<String>
+}
+
+impl Task for Asks {
+    fn run(own self) {
+        self.before.send("{apartment()}")
+        let mine = Apartment.start(Model.Single)!
+        self.after.send("{apartment()}")
+        mine.end()!
+    }
+}
+
+@test
+fn each_thread_starts_its_own() ! WinError {
+    let mine = try Apartment.start(Model.Multi)
+    var before = Receiver<String>()
+    var after = Receiver<String>()
+    unsafe { Thread.spawn(Asks { before: before.sender(), after: after.sender() }).join() }
+    assert(before.wait() == some("none"), "a thread that never started COM has it")
+    assert(after.wait() == some("some(Single)"), "a thread can choose its own kind")
+    assert(apartment() == some(Model.Multi))
+    try mine.end()
+    assert_nothing_open()
+}
+
+@test
+fn references_balance() ! WinError {
+    {
+        let s = stream(false)
+        assert(unsafe { s.refs() } == 1)
+        {
+            let second = try s.share()
+            let third = try second.share()
+            assert(unsafe { s.refs() } == 3 and unsafe { third.refs() } == 3)
+            let same = unsafe { try s.query(IID_ISTREAM) }
+            assert(unsafe { same.refs() } == 4)
+            assert(unsafe { open_now() }.refs == 4)
+        }
+        assert(unsafe { s.refs() } == 1, "each reference was given back once")
+        // An interface it hasn't gives nothing to give back.
+        if let err(e) = unsafe { s.query(IID_IPERSIST) } {
+            assert(e.code == winmedia.NO_INTERFACE, "{e}")
+        } else {
+            panic("a stream was an IPersist")
+        }
+        assert(unsafe { s.refs() } == 1)
+        // A moved reference is still one.
+        let moved = s
+        assert(unsafe { moved.refs() } == 1)
+        let unknown = unsafe { try moved.query(IID_IUNKNOWN) }
+        assert(unsafe { unknown.refs() } == 2)
+    }
+    assert_nothing_open()
+}
+
+// Sends what isn't `Send` to another thread, which only code that vouches for it can.
+struct Smuggled {
+    com: Com
+    apartment: Apartment
+    said: Sender<String>
+}
+
+unsafe impl Send for Smuggled {}
+
+impl Task for Smuggled {
+    fn run(own self) {
+        if let err(e) = unsafe { self.com.raw() } {
+            self.said.send("raw {code(e)}")
+        }
+        if let err(e) = self.com.share() {
+            self.said.send("share {code(e)}")
+        }
+        if let err(e) = unsafe { self.com.query(IID_ISTREAM) } {
+            self.said.send("query {code(e)}")
+        }
+        var it = self
+        if let err(e) = it.apartment.end() {
+            it.said.send("end {code(e)}")
+        }
+    }
+}
+
+@test
+fn another_thread_is_refused() ! WinError {
+    let mine = try Apartment.start(Model.Single)
+    let s = stream(true)
+    let kept = try s.share()
+    var said = Receiver<String>()
+    unsafe { Thread.spawn(Smuggled { com: s, apartment: mine, said: said.sender() }).join() }
+    var all = List<String>()
+    while let line = said.wait() {
+        all.push(line)
+    }
+    assert(all == ["raw RPC_E_WRONG_THREAD", "share RPC_E_WRONG_THREAD", "query RPC_E_WRONG_THREAD",
+        "end RPC_E_WRONG_THREAD"], "{all}")
+    // The other thread dropped a reference it couldn't release: the object lives, and it's said.
+    assert(unsafe { kept.refs() } == 2)
+    assert(unsafe { open_now() }.stranded == 1)
+    // COM is still started here.
+    assert(apartment() == some(Model.Single))
+}
+
+@test
+fn an_hresult_says_what_it_is() {
+    if let err(e) = check(i32.wrap(0x887a0005u32), "copying a frame") {
+        assert("{e}" == "copying a frame: DXGI_ERROR_DEVICE_REMOVED (0x887a0005)", "{e}")
+        assert(e.is_device_lost())
+        assert(not e.text().is_empty(), "Windows has words for it")
+    } else {
+        panic("a failure passed")
+    }
+    // S_FALSE and WAIT_TIMEOUT's own number are successes.
+    check(1, "x")!
+    check(0x102, "x")!
+    let odd = WinError.new("asking", 0xa0001234)
+    assert("{odd}" == "asking: an error (0xa0001234)", "{odd}")
+    assert(odd.text() == "")
+    assert(not odd.is_device_lost())
+}
+
+struct SetsLater {
+    event: Event
+    go: Event
+}
+
+impl Task for SetsLater {
+    fn run(own self) {
+        self.go.wait()!
+        self.event.set()!
+    }
+}
+
+@test
+fn events_wake_and_time_out() ! WinError {
+    let event = try Event.new()
+    assert(not unsafe { try event.wait_for(0) })
+    assert(not unsafe { try event.wait_for(5) }, "nothing set it")
+    try event.set()
+    assert(unsafe { try event.wait_for(0) })
+    assert(not unsafe { try event.wait_for(0) }, "an automatic event wakes one waiter")
+    let manual = try Event.new(manual: true)
+    try manual.set()
+    assert(unsafe { try manual.wait_for(0) } and unsafe { try manual.wait_for(0) })
+    try manual.reset()
+    assert(not unsafe { try manual.wait_for(0) })
+    // One set on another thread wakes this one.
+    let go = try Event.new()
+    let t = unsafe { Thread.spawn(SetsLater { event: try event.share(), go: try go.share() }) }
+    try go.set()
+    try event.wait()
+    t.join()
+}
+
+@test
+fn the_first_event_added_wins() ! WinError {
+    let stop = try Event.new(manual: true)
+    let work = try Event.new()
+    var waits = Waits.new()
+    assert((try waits.add(try stop.share())) == 0)
+    assert((try waits.add(try work.share())) == 1)
+    assert(unsafe { try waits.wait_for(1) } == none)
+    try work.set()
+    assert((try waits.wait()) == 1)
+    try work.set()
+    try stop.set()
+    assert((try waits.wait()) == 0, "stopping comes before work")
+    assert(unsafe { try work.wait_for(0) }, "and the work's event wasn't used up")
+    var many = Waits.new()
+    for i in 0usize..64 {
+        assert((try many.add(try work.share())) == i)
+    }
+    if let err(e) = many.add(try work.share()) {
+        assert(e.code == winmedia.INVALID_ARGUMENT, "{e}")
+    } else {
+        panic("Windows waits for 64 at most")
+    }
+    if let err(e) = Waits.new().wait() {
+        assert(e.code == winmedia.INVALID_ARGUMENT, "{e}")
+    } else {
+        panic("waited for nothing")
+    }
+}
+
+@test
+fn ticks_convert_exactly() ! WinError {
+    let system = try Clock.system()
+    assert(system.rate > 0)
+    let billion = BigInt.from(1000000000)
+    // The rates of the counters Windows has used: 10 MHz, ACPI's, 24 MHz, the TSC over 1024, 1 GHz.
+    for rate in [10000000i64, 3579545, 24000000, 3417968, 1000000000, system.rate] {
+        let clock = Clock { rate: rate }
+        var ticks: i64 = 1
+        for i in 0i64..200 {
+            let nanos = clock.nanos(ticks)
+            let exact = BigInt.from(ticks) * billion / BigInt.from(rate)
+            assert(BigInt.from(nanos) == exact, "{ticks} ticks at {rate} Hz are {exact} ns, not {nanos}")
+            assert(clock.ticks(nanos) == ticks, "{ticks} at {rate} came back as {clock.ticks(nanos)}")
+            // About 80 years at 1 GHz by the end, well past where a float loses ticks.
+            ticks = ticks + ticks / 5 + i % 7 + 1
+            if ticks > 9000000000 * rate {
+                ticks = i % 11 + 1
+            }
+        }
+    }
+    let ten = Clock { rate: 10000000 }
+    assert(ten.hundreds(123456789012345) == 123456789012345 and ten.from_hundreds(77) == 77)
+    // Before zero it still rounds down, and up.
+    assert(scale(-1, 1, 3, false) == -1 and scale(-1, 1, 3, true) == 0 and scale(-3, 2, 3, true) == -2)
+    // A product far over 64 bits, whose answer fits.
+    assert(scale(9000000000000000000, 1000000000, 1000000001, false) == 8999999991000000008)
+}
+
+struct Reads {
+    from: i64
+    out: Sender<i64>
+}
+
+impl Task for Reads {
+    fn run(own self) {
+        var last = self.from
+        for _ in 0..1000 {
+            let now = unsafe { Clock.now() }
+            assert(now >= last, "the counter went back from {last} to {now}")
+            last = now
+        }
+        self.out.send(last)
+    }
+}
+
+@test
+fn the_counter_never_goes_back() {
+    var last = unsafe { Clock.now() }
+    for _ in 0..4 {
+        var out = Receiver<i64>()
+        unsafe { Thread.spawn(Reads { from: last, out: out.sender() }).join() }
+        let theirs = out.wait()!
+        let mine = unsafe { Clock.now() }
+        assert(theirs >= last and mine >= theirs, "{last} {theirs} {mine}")
+        last = mine
+    }
+}
+
+// Waits for work that never comes, and for being stopped.
+struct Idle {
+    stop: Event
+    work: Event
+    ready: Sender<bool>
+    ended: Sender<usize>
+}
+
+impl Task for Idle {
+    fn run(own self) {
+        let com = Apartment.start(Model.Multi)!
+        var it = self
+        var waits = Waits.new()
+        _ = waits.add(it.stop)!
+        _ = waits.add(it.work)!
+        it.ready.send(true)
+        it.ended.send(waits.wait()!)
+        com.end()!
+    }
+}
+
+@test
+fn stopping_ends_every_wait() ! WinError {
+    {
+        let stop = try Event.new(manual: true)
+        var ready = Receiver<bool>()
+        var ended = Receiver<usize>()
+        var threads = List<Thread>()
+        for _ in 0..8 {
+            let idle = Idle {
+                stop: try stop.share(),
+                work: try Event.new(),
+                ready: ready.sender(),
+                ended: ended.sender(),
+            }
+            threads.push(unsafe { Thread.spawn(idle) })
+        }
+        for _ in 0..8 {
+            _ = ready.wait()
+        }
+        assert(unsafe { ended.wait_for(20000000) } == none, "nothing ends a wait before the stop")
+        try stop.set()
+        while let t = threads.pop() {
+            t.join()
+        }
+        var stopped = 0
+        while let which = ended.next() {
+            assert(which == 0, "the stop's place is 0, and this was {which}")
+            stopped += 1
+        }
+        assert(stopped == 8)
+    }
+    assert_nothing_open()
+}

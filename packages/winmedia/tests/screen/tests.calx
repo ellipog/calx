@@ -1,0 +1,573 @@
+// winmedia.screen over the COM objects of fake.c, and what of it can be asked without capturing.
+// tests/packages/winmedia_screen.calx runs these.
+module tests
+
+import std.time.{Instant}
+import winmedia
+import winmedia.{Open, WinError, open_now}
+import winmedia.capture.{Answer, Capture, Mask, Picture, Pointer, Settings, Shape, Source, Target}
+import winmedia.d3d11.{Device, Format, Rotation, Texture}
+import winmedia.pattern.{Rect, parts, pixel}
+import winmedia.screen
+import winmedia.screen.{Duplication, Graphics}
+
+extern "C" {
+    fn fake_last() -> usize
+    fn fake_dup_new(x: usize, d: usize, t: usize) -> i32
+    fn fake_dup_say(f: usize, answer: i32, present: i64, mouse: i64, x: i32, y: i32, visible: u32, frames: u32, protected: u32)
+    fn fake_dup_shape(f: usize, kind: u32, width: u32, height: u32, pitch: u32, bytes: *const u8, n: usize)
+    fn fake_dup_counts(f: usize, out: *i32)
+    fn fake_dup_free(f: usize)
+    fn fake_wgc_new(w: usize, d: usize, t: usize) -> i32
+    fn fake_wgc_show(f: usize, width: i32, height: i32, time: i64, later: u32) -> usize
+    fn fake_wgc_end(f: usize) -> usize
+    fn fake_wgc_wait(thread: usize)
+    fn fake_wgc_late(f: usize) -> i32
+    fn fake_wgc_counts(f: usize, out: *i32)
+    fn fake_wgc_free(f: usize)
+}
+
+const W: u32 = 64
+const H: u32 = 48
+// The one display the fakes are of.
+const OUTPUT: u64 = 0x10001
+
+fn assert_nothing_open() {
+    let open = unsafe { open_now() }
+    assert(open == Open { handles: 0, refs: 0, apartments: 0, devices: 0, stranded: 0 }, "still open: {open}")
+}
+
+fn here(device: Device, rotation: Rotation, draws_cursor: bool) -> Target {
+    let on_side = rotation == Rotation.Quarter or rotation == Rotation.ThreeQuarters
+    return Target {
+        width: if on_side { H } else { W },
+        height: if on_side { W } else { H },
+        rotation: rotation,
+        hdr: false,
+        white: 80.0,
+        adapter: device.adapter(),
+        output: OUTPUT,
+        draws_cursor: draws_cursor,
+    }
+}
+
+// What the fake duplication `f` answers next: when the picture and the pointer changed, or 0, where
+// the pointer is, and whether it's shown.
+fn say(f: usize, present: i64, mouse: i64, at: (i32, i32, bool), frames: u32 = 1, protected: bool = false) {
+    let visible: u32 = if at.2 { 1 } else { 0 }
+    let hidden: u32 = if protected { 1 } else { 0 }
+    unsafe { fake_dup_say(f, 0, present, mouse, at.0, at.1, visible, frames, hidden) }
+}
+
+fn fail_with(f: usize, code: u32) {
+    unsafe { fake_dup_say(f, i32.wrap(code), 0, 0, 0, 0, 0, 0, 0) }
+}
+
+// Taken, given back, mistakes, and how many hold it.
+fn dup_counts(f: usize) -> [i32; 4] {
+    var out: [i32; 4] = [0; 4]
+    unsafe { fake_dup_counts(f, addr_of(mut out[0])) }
+    return out
+}
+
+// A duplication whose COM object is fake.c's. All but finding the display and asking for it is the
+// real one's.
+struct Doubled {
+    inner: Duplication
+    to: Target
+    shows: Texture
+    looks: i64 = 0
+}
+
+impl Source for Doubled {
+    fn target(mut self) -> Target ! WinError {
+        return self.to
+    }
+
+    fn open(mut self, device: Device, to: Target, cursor: bool) ! WinError {
+        _ = (to.width, cursor)
+        try winmedia.check(unsafe { fake_dup_new(self.inner.record(), device.record(), self.shows.record()) }, "putting a fake there")
+    }
+
+    fn poll(mut self, ms: u32) -> Answer {
+        return self.inner.poll(ms)
+    }
+
+    fn surface(mut self) -> Texture ! WinError {
+        return try self.inner.surface()
+    }
+
+    fn pointer(mut self) -> Pointer {
+        return self.inner.pointer()
+    }
+
+    fn shape(mut self) -> Shape? {
+        return self.inner.shape()
+    }
+
+    fn give_back(mut self) ! WinError {
+        try self.inner.give_back()
+    }
+
+    fn resize(mut self, width: u32, height: u32) ! WinError {
+        try self.inner.resize(width, height)
+    }
+
+    fn close(mut self) {
+        self.inner.close()
+    }
+
+    fn device(mut self, adapter: i64) -> Device ! WinError {
+        _ = adapter
+        return try Device.software()
+    }
+
+    fn rest(mut self, ms: u32) {
+        _ = ms
+    }
+
+    // A second later at each look, so the next try is always due.
+    fn now(mut self) -> i64 {
+        self.looks += 1
+        return self.looks * 10000000
+    }
+}
+
+@test
+fn a_duplications_frames_go_back_once() ! WinError {
+    {
+        let d = try Device.software()
+        let shows = try d.texture(W, H, Format.Bgra8)
+        try shows.draw_pattern(3)
+        var s = Doubled { inner: try Duplication.screen(OUTPUT), to: here(d, Rotation.None, false), shows: shows }
+        let to = s.to
+        try s.open(d, to, true)
+        let f = unsafe { fake_last() }
+        let clock = try winmedia.Clock.system()
+        assert(s.poll(0) == Answer.Quiet)
+        // The order the calls go in, one frame at a time.
+        match s.surface() {
+            ok(_) => panic("a surface with no frame"),
+            err(e) => assert(e.code == winmedia.INVALID_CALL),
+        }
+        match s.give_back() {
+            ok => panic("gave back nothing"),
+            err(e) => assert(e.code == winmedia.INVALID_CALL),
+        }
+        say(f, clock.rate * 5, 0, (0, 0, false), frames: 4, protected: true)
+        match s.poll(0) {
+            Came(frame) => {
+                assert(frame.width == W and frame.height == H and frame.output == OUTPUT)
+                assert(frame.time == 50000000, "five seconds are {frame.time}")
+                assert(frame.missed == 3 and frame.changed and frame.protected)
+            },
+            Quiet => panic("quiet"),
+            Closed => panic("closed"),
+            Failed(code) => panic("failed with {code}"),
+        }
+        assert(s.poll(0) == Answer.Failed(winmedia.INVALID_CALL), "another while one is held")
+        assert(dup_counts(f) == [1, 0, 0, 1])
+        {
+            let surface = try s.surface()
+            let p = try d.read_back(surface)
+            assert(p.bgra(3, 3) == pixel(parts(64, 48, 3), 3, 3))
+        }
+        try s.give_back()
+        if let ok = s.give_back() {
+            panic("gave a frame back twice")
+        }
+        assert(dup_counts(f) == [1, 1, 0, 1])
+        // Closing gives back what's held, and lets go of it all.
+        _ = s.poll(0)
+        s.close()
+        assert(dup_counts(f) == [2, 2, 0, 0], "{dup_counts(f)}")
+        s.close()
+        assert(dup_counts(f) == [2, 2, 0, 0])
+        unsafe { fake_dup_free(f) }
+    }
+    assert_nothing_open()
+}
+
+@test
+fn a_duplications_pointer_is_kept_between_frames() ! WinError {
+    {
+        let d = try Device.software()
+        let shows = try d.texture(W, H, Format.Bgra8)
+        var s = Doubled { inner: try Duplication.screen(OUTPUT), to: here(d, Rotation.None, false), shows: shows }
+        let to = s.to
+        try s.open(d, to, true)
+        let f = unsafe { fake_last() }
+        // Only the pointer moved: the time is the pointer's, and the picture is as it was.
+        say(f, 0, 700, (12, 34, true), frames: 0)
+        match s.poll(0) {
+            Came(frame) => assert(not frame.changed and frame.missed == 0 and frame.time > 0),
+            Quiet => panic("quiet"),
+            Closed => panic("closed"),
+            Failed(code) => panic("failed with {code}"),
+        }
+        assert(s.pointer() == Pointer { x: 12, y: 34, visible: true })
+        try s.give_back()
+        // Only the picture changed. What it says of the pointer then means nothing.
+        say(f, 800, 0, (0, 0, false))
+        _ = s.poll(0)
+        assert(s.pointer() == Pointer { x: 12, y: 34, visible: true } and s.shape() == none)
+        try s.give_back()
+        // Each kind of cursor, told once.
+        let bits: List<u8> = [0x80, 0x40, 0x00, 0xff]
+        say(f, 900, 900, (1, 2, true))
+        unsafe { fake_dup_shape(f, 1, 8, 4, 1, bits.as_ptr(), bits.len()) }
+        _ = s.poll(0)
+        assert(s.shape() == some(Shape { mask: Mask.Monochrome, width: 8, height: 2, pitch: 1, bytes: bits.copy() }))
+        assert(s.shape() == none)
+        try s.give_back()
+        for (kind, mask) in [(2u32, Mask.Colour), (4, Mask.MaskedColour)] {
+            say(f, 900, 900, (1, 2, true))
+            unsafe { fake_dup_shape(f, kind, 1, 1, 4, bits.as_ptr(), bits.len()) }
+            _ = s.poll(0)
+            assert(s.shape() == some(Shape { mask: mask, width: 1, height: 1, pitch: 4, bytes: bits.copy() }))
+            try s.give_back()
+        }
+        s.close()
+        assert(dup_counts(f) == [5, 5, 0, 0])
+        unsafe { fake_dup_free(f) }
+    }
+    assert_nothing_open()
+}
+
+fn picture<S: Source>(c: mut Capture<S>) -> Picture {
+    match c.next(0) {
+        Picture(p) => return p,
+        Quiet => panic("quiet, and not a picture"),
+        Full => panic("full, and not a picture"),
+        Changed(change) => panic("{change}, and not a picture"),
+        Ended(end) => panic("{end}, and not a picture"),
+    }
+}
+
+fn news<S: Source>(c: mut Capture<S>) -> String {
+    return match c.next(0) {
+        Picture(p) => "Picture({p.number})",
+        Quiet => String("Quiet"),
+        Full => String("Full"),
+        Changed(change) => "{change}",
+        Ended(end) => "Ended({end})",
+    }
+}
+
+@test
+fn a_capture_goes_through_a_duplication() ! WinError {
+    {
+        let d = try Device.software()
+        // A display on its side: its surface is 48 x 64, and the picture 64 x 48.
+        let shows = try d.texture(H, W, Format.Bgra8)
+        try shows.fill([0.0, 0.0, 0.0, 1.0], none)
+        // What's at the top left of the surface is at the top right of the picture.
+        try shows.fill([1.0, 0.0, 0.0, 1.0], some(Rect.new(0, 0, 4, 8)))
+        let s = Doubled { inner: try Duplication.screen(OUTPUT), to: here(d, Rotation.Quarter, false), shows: shows }
+        var c = try Capture<Doubled>.start(s, d.share(), Settings())
+        assert(c.size() == (W, H))
+        let first = unsafe { fake_last() }
+        assert(news(mut c) == "Quiet")
+        say(first, 1000, 0, (0, 0, false))
+        {
+            let p = try d.read_back(picture(mut c).texture)
+            let red: [u8; 4] = [0, 0, 255, 255]
+            let black: [u8; 4] = [0, 0, 0, 255]
+            assert(p.bgra(63, 0) == red and p.bgra(56, 3) == red, "{p.bgra(63, 0)}")
+            assert(p.bgra(55, 0) == black and p.bgra(63, 4) == black and p.bgra(0, 0) == black)
+        }
+        // A white cursor of one pixel, upright as the picture is.
+        let white: List<u8> = [255, 255, 255, 255]
+        say(first, 2000, 2000, (10, 20, true))
+        unsafe { fake_dup_shape(first, 2, 1, 1, 4, white.as_ptr(), white.len()) }
+        {
+            let p = try d.read_back(picture(mut c).texture)
+            assert(p.bgra(10, 20) == [255, 255, 255, 255] and p.bgra(11, 20) == [0, 0, 0, 255])
+        }
+        assert(dup_counts(first) == [2, 2, 0, 1], "{dup_counts(first)}")
+        // Access that's lost, while polling, gives everything back, and another is asked for.
+        fail_with(first, winmedia.ACCESS_LOST)
+        assert(news(mut c) == "AccessLost({winmedia.ACCESS_LOST})")
+        assert(dup_counts(first) == [2, 2, 0, 0], "{dup_counts(first)}")
+        assert(news(mut c) == "Regained(1)")
+        let second = unsafe { fake_last() }
+        assert(second != first)
+        say(second, 3000, 0, (0, 0, false))
+        // The new one has told of no pointer yet.
+        {
+            let p = try d.read_back(picture(mut c).texture)
+            assert(p.bgra(10, 20) == [0, 0, 0, 255])
+        }
+        let counts = c.counts()
+        assert(counts.pictures == 3 and counts.taken == 3 and counts.given_back == 3 and counts.drawn == 3)
+        _ = c.stop()
+        assert(dup_counts(second) == [1, 1, 0, 0], "{dup_counts(second)}")
+        unsafe {
+            fake_dup_free(first)
+            fake_dup_free(second)
+        }
+    }
+    assert_nothing_open()
+}
+
+// Taken, given back, mistakes, references, handlers, times the pool was made again, how large and in
+// which format, and how often the session and the pool were closed.
+fn wgc_counts(f: usize) -> [i32; 11] {
+    var out: [i32; 11] = [0; 11]
+    unsafe { fake_wgc_counts(f, addr_of(mut out[0])) }
+    return out
+}
+
+// Windows Graphics Capture, whose COM objects are fake.c's.
+struct Windowed {
+    inner: Graphics
+    to: Target
+    shows: Texture
+}
+
+impl Source for Windowed {
+    fn target(mut self) -> Target ! WinError {
+        return self.to
+    }
+
+    fn open(mut self, device: Device, to: Target, cursor: bool) ! WinError {
+        _ = (to.width, cursor)
+        try winmedia.check(unsafe { fake_wgc_new(self.inner.record(), device.record(), self.shows.record()) }, "putting a fake there")
+    }
+
+    fn poll(mut self, ms: u32) -> Answer {
+        return self.inner.poll(ms)
+    }
+
+    fn surface(mut self) -> Texture ! WinError {
+        return try self.inner.surface()
+    }
+
+    fn pointer(mut self) -> Pointer {
+        return self.inner.pointer()
+    }
+
+    fn shape(mut self) -> Shape? {
+        return self.inner.shape()
+    }
+
+    fn give_back(mut self) ! WinError {
+        try self.inner.give_back()
+    }
+
+    fn resize(mut self, width: u32, height: u32) ! WinError {
+        try self.inner.resize(width, height)
+    }
+
+    fn close(mut self) {
+        self.inner.close()
+    }
+
+    fn device(mut self, adapter: i64) -> Device ! WinError {
+        _ = adapter
+        return try Device.software()
+    }
+
+    fn rest(mut self, ms: u32) {
+        _ = ms
+    }
+}
+
+@test
+fn a_capture_goes_through_a_frame_pool() ! WinError {
+    {
+        let d = try Device.software()
+        let shows = try d.texture(W, H, Format.Bgra8)
+        try shows.draw_pattern(5)
+        let s = Windowed { inner: try Graphics.screen(OUTPUT), to: here(d, Rotation.None, true), shows: shows }
+        var c = try Capture<Windowed>.start(s, d.share(), Settings())
+        let f = unsafe { fake_last() }
+        assert(news(mut c) == "Quiet")
+        _ = unsafe { fake_wgc_show(f, 64, 48, 777, 0) }
+        {
+            let p = picture(mut c)
+            assert(p.time == 777)
+            let pixels = try d.read_back(p.texture)
+            assert(pixels.bgra(3, 3) == pixel(parts(64, 48, 5), 3, 3))
+            assert(pixels.bgra(60, 45) == pixel(parts(64, 48, 5), 60, 45))
+        }
+        var counts = wgc_counts(f)
+        assert(counts[0] == 1 and counts[1] == 1 and counts[2] == 0 and counts[4] == 2, "{counts}")
+        // A frame of another size has the pool made again, once the frame is back.
+        _ = unsafe { fake_wgc_show(f, 60, 40, 888, 0) }
+        assert(news(mut c) == "Picture(1)")
+        assert(news(mut c) == "Resized(60, 40)")
+        counts = wgc_counts(f)
+        assert(counts[1] == 2 and counts[2] == 0, "{counts}")
+        assert(counts[5] == 1 and counts[6] == 60 and counts[7] == 40 and counts[8] == 87, "{counts}")
+        // One that arrives on a thread of Windows' own ends the wait for it, long before its time.
+        let began = unsafe { Instant.now() }
+        let thread = unsafe { fake_wgc_show(f, 60, 40, 999, 1) }
+        match c.next(60000) {
+            Picture(p) => assert(p.time == 999 and p.texture.width() == 60),
+            Quiet => panic("the wait wasn't ended"),
+            Full => panic("full"),
+            Changed(change) => panic("{change}"),
+            Ended(end) => panic("{end}"),
+        }
+        unsafe { fake_wgc_wait(thread) }
+        // So does the target's end.
+        let end = unsafe { fake_wgc_end(f) }
+        match c.next(60000) {
+            Ended(why) => assert("{why}" == "Closed", "{why}"),
+            Picture(_) => panic("a picture"),
+            Quiet => panic("the wait wasn't ended"),
+            Full => panic("full"),
+            Changed(change) => panic("{change}"),
+        }
+        unsafe { fake_wgc_wait(end) }
+        assert(unsafe { Instant.now() }.secs_since(began) < 40.0, "the waits ran out")
+        counts = wgc_counts(f)
+        assert(counts[0] == 3 and counts[1] == 3 and counts[2] == 0, "{counts}")
+        // All but the test let go: no reference, no handler, and both were closed once.
+        assert(counts[3] == 0 and counts[4] == 0 and counts[9] == 1 and counts[10] == 1, "{counts}")
+        _ = c.stop()
+        // A call Windows had begun comes after all that, and touches nothing that's gone.
+        assert(unsafe { fake_wgc_late(f) } == 0)
+        unsafe { fake_wgc_free(f) }
+    }
+    assert_nothing_open()
+}
+
+@test
+fn closing_gives_back_the_frame_in_hand() ! WinError {
+    {
+        let d = try Device.software()
+        let shows = try d.texture(W, H, Format.Bgra8)
+        var s = Windowed { inner: try Graphics.screen(OUTPUT), to: here(d, Rotation.None, true), shows: shows }
+        let to = s.to
+        try s.open(d, to, true)
+        let f = unsafe { fake_last() }
+        _ = unsafe { fake_wgc_show(f, 64, 48, 1, 0) }
+        assert(s.poll(0) != Answer.Quiet)
+        assert(s.poll(0) == Answer.Failed(winmedia.INVALID_CALL), "another while one is held")
+        match s.resize(10, 10) {
+            ok => panic("resized with a frame in hand"),
+            err(e) => assert(e.code == winmedia.INVALID_CALL),
+        }
+        s.close()
+        let counts = wgc_counts(f)
+        assert(counts[0] == 1 and counts[1] == 1 and counts[2] == 0 and counts[3] == 0, "{counts}")
+        assert(s.poll(0) == Answer.Failed(winmedia.INVALID_CALL), "it isn't open")
+        assert(unsafe { fake_wgc_late(f) } == 0)
+        unsafe { fake_wgc_free(f) }
+    }
+    assert_nothing_open()
+}
+
+// From here on it's Windows' own that's asked, and nothing is captured.
+
+@test
+fn what_windows_can_do_is_asked() ! WinError {
+    let can = try screen.support()
+    assert(can.graphics or not can.graphics_without_cursor)
+    assert(can.duplication or not can.duplication_hdr)
+    let all = try screen.screens()
+    // A PC with no display, as a server is, has none to duplicate.
+    assert(not can.duplication or not all.is_empty())
+    for s in all {
+        assert(s.output != 0 and s.width > 0 and s.height > 0 and s.white > 0.0, "a display without a size or a white")
+    }
+    assert_nothing_open()
+}
+
+@test
+fn a_target_that_is_not_there_is_told_apart() ! WinError {
+    {
+        // Nothing at all, 0, isn't taken for the first display, or for all of them.
+        for window in [0u64, 1] {
+            var c = try Capture<Graphics>.start(try Graphics.window(window), try Device.software(), Settings())
+            assert(news(mut c) == "Ended(Closed)" and news(mut c) == "Ended(Closed)")
+        }
+        for output in [0u64, 3] {
+            var g = try Capture<Graphics>.start(try Graphics.screen(output), try Device.software(), Settings())
+            assert(news(mut g) == "Ended(OutputGone)")
+        }
+        for output in [0u64, 3] {
+            var x = try Capture<Duplication>.start(try Duplication.screen(output), try Device.software(), Settings())
+            assert(news(mut x) == "Ended(OutputGone)")
+        }
+        match screen.screen_of(1) {
+            ok(_) => panic("a display for no window"),
+            err(e) => assert(e.code == 0x80000013, "{e}"),
+        }
+    }
+    assert_nothing_open()
+}
+
+// A real display that can only be looked at: opening it would be capturing the screen.
+struct Unopened {
+    inner: Duplication
+}
+
+impl Source for Unopened {
+    fn target(mut self) -> Target ! WinError {
+        return try self.inner.target()
+    }
+
+    fn open(mut self, device: Device, to: Target, cursor: bool) ! WinError {
+        panic("a display was opened: {to.output == 0}, {device.adapter() == 0}, {cursor}")
+    }
+
+    fn poll(mut self, ms: u32) -> Answer {
+        panic("polled for {ms}")
+    }
+
+    fn surface(mut self) -> Texture ! WinError {
+        panic("asked for a surface")
+    }
+
+    fn pointer(mut self) -> Pointer {
+        panic("asked for the pointer")
+    }
+
+    fn shape(mut self) -> Shape? {
+        panic("asked for the cursor")
+    }
+
+    fn give_back(mut self) ! WinError {
+        panic("gave back a frame")
+    }
+
+    fn resize(mut self, width: u32, height: u32) ! WinError {
+        panic("resized to {width} x {height}")
+    }
+
+    fn close(mut self) {
+        self.inner.close()
+    }
+
+    fn device(mut self, adapter: i64) -> Device ! WinError {
+        panic("asked for a device on {adapter}")
+    }
+
+    fn rest(mut self, ms: u32) {
+        panic("rested for {ms}")
+    }
+}
+
+@test
+fn a_display_of_another_adapter_is_not_opened() ! WinError {
+    var checked = false
+    {
+        for s in try screen.screens() {
+            let d = try Device.software()
+            // Every display of a GPU's is on another adapter than the software one.
+            if s.adapter == d.adapter() {
+                continue
+            }
+            checked = true
+            let look = Unopened { inner: try Duplication.screen(s.output) }
+            var c = try Capture<Unopened>.start(look, d, Settings())
+            assert(news(mut c).starts_with("Ended(OtherAdapter("))
+            assert(c.counts().taken == 0)
+        }
+    }
+    assert(checked, "no display on another adapter was available")
+    assert_nothing_open()
+}

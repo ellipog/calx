@@ -1,0 +1,233 @@
+/// Sound from Windows, for the media package's `Listener`: what the computer plays, what one program
+/// plays, or a microphone, in shared mode, so nothing else is kept from the device.
+///
+/// A thread that listens sleeps until the device has a packet. What the device says of it goes along:
+/// when it was heard, by the performance counter, how many frames came before it, and whether it's
+/// silence or something is missing. When the default device changes or the open one goes, `next` says
+/// so and the listener opens the one that's there then. Nothing here gives a device's name or ID.
+///
+/// ```calx
+/// let input = Wasapi.new(SoundFrom.System, most: 480)!
+/// let start = input.now()
+/// var sound = Listener.new(input, TrackOptions { most: 480, start: start })!
+/// loop {
+///     _ = sound.step(TICKS)!
+///     ...
+/// }
+/// ```
+///
+/// On other systems `new` fails with `NOT_IMPLEMENTED`.
+import media.audio.{SampleFormat, unpack}
+import media.audio_input.{Heard, SoundInput, SoundOpened}
+import media.audio_track.{SoundPacket}
+import media.time.{rescale, Round, TICKS}
+import winmedia.{check, Clock, Event, INVALID_ARGUMENT, WinError}
+
+extern "C" {
+    fn wm_sound_new(from: i32, process: u32, channels: u32, system: *const u8, out: **u8) -> i32
+    fn wm_sound_open(sound: *u8, facts: *i64) -> i32
+    fn wm_sound_next(sound: *u8, wake: usize, out: *u8, room: usize, ms: u32, facts: *i64) -> i32
+    fn wm_sound_close(sound: *u8)
+    fn wm_sound_drop(sound: *u8)
+    fn wm_boost_start(task: *const u8, n: usize, out: *usize) -> i32
+    fn wm_boost_end(boost: usize) -> i32
+}
+
+/// The most channels a track can ask for.
+const MOST_CHANNELS: u32 = 8
+/// 100 ns, the unit of a packet's time, in a second.
+const HUNDREDS: i64 = 10000000
+
+/// Whose sound it is.
+pub enum SoundFrom {
+    /// All that plays on the default device.
+    System
+    /// What the process with this ID and those it started play. Needs Windows 11, or Server 2022.
+    Program(u32)
+    /// All but that.
+    AllBut(u32)
+    /// The default microphone. Windows lets a program hear it only if the user does.
+    Microphone
+}
+
+/// Sound from WASAPI. Any thread may use it, one at a time.
+@handle
+pub struct Wasapi {
+    p: *u8
+    most: usize
+    channels: u32
+    clock: Clock
+    /// Ends a wait, if it was given one.
+    wake: Event? = none
+    // What's open: a packet's bytes as the device gave them, and what of it hasn't been handed out.
+    sample: SampleFormat = SampleFormat.F32
+    given: usize = 0
+    rate: i64 = 0
+    bytes: List<u8> = []
+    left: SoundPacket = SoundPacket { frames: 0, position: 0, time: 0 }
+    from: usize = 0
+}
+
+// The system's objects behind it are free-threaded, and it keeps COM started for them itself.
+unsafe impl Send for Wasapi {}
+
+impl Wasapi {
+    /// Gets ready to listen, with packets of up to `most` frames of `channels` channels. No device is
+    /// opened until `open`, which the listener calls.
+    pub fn new(from: SoundFrom, most: usize, channels: u32 = 2) -> Wasapi ! WinError {
+        return try unsafe { Wasapi.from_system(from, most, channels, null_ptr<u8>()) }
+    }
+
+    /// As `new`, with the devices of a `SoundSystem` from c/wasapi.h in place of Windows'.
+    ///
+    /// Callers promise that `system` is one, and lasts longer than this.
+    pub unsafe fn from_system(from: SoundFrom, most: usize, channels: u32, system: *const u8) -> Wasapi ! WinError {
+        if most == 0 or channels == 0 or channels > MOST_CHANNELS {
+            fail WinError.new("getting ready to listen", INVALID_ARGUMENT)
+        }
+        let (kind, process) = match from {
+            System => (0, 0u32),
+            Program(id) => (1, id),
+            AllBut(id) => (2, id),
+            Microphone => (3, 0u32),
+        }
+        let clock = try Clock.system()
+        unsafe {
+            var it = Wasapi { p: null_ptr(), most: most, channels: channels, clock: clock }
+            try check(wm_sound_new(kind, process, channels, system, addr_of(mut it.p)), "getting ready to listen")
+            return it
+        }
+    }
+
+    /// Has `event` end a wait: while it's set, `next` gives `Nothing` rather than wait for a packet.
+    /// For another thread to stop this one with; a manual one, as an automatic one ends only one wait.
+    pub fn wake_with(mut self, event: own Event) {
+        self.wake = some(event)
+    }
+
+    // Has a packet of so many frames fit.
+    fn make_room(mut self, frames: i64) {
+        let room = usize.wrap(frames) * self.given * self.sample.bytes()
+        if self.bytes.len() < room {
+            self.bytes = [0; room]
+        }
+    }
+
+    // Hands out up to `most` frames of the packet that's here.
+    fn part(mut self, samples: mut List<f32>) -> SoundPacket {
+        var p = self.left
+        let n = p.frames.min(self.most)
+        if not p.silent {
+            unpack(mut samples, self.bytes, self.sample, n * self.given, from: self.from * self.given * self.sample.bytes())
+        }
+        p.frames = n
+        self.from += n
+        self.left.frames -= n
+        self.left.position += u64(n)
+        self.left.time += rescale(i64.wrap(u64(n)), TICKS, self.rate, Round.Near)!
+        self.left.broken = false
+        return p
+    }
+
+    fn drop(mut self) {
+        unsafe {
+            if not self.p.is_null() {
+                wm_sound_drop(self.p)
+            }
+        }
+    }
+}
+
+impl SoundInput for Wasapi {
+    fn open(mut self) -> SoundOpened ! String {
+        self.left.frames = 0
+        var facts: [i64; 4] = [0, 0, 0, 0]
+        if let err(e) = check(unsafe { wm_sound_open(self.p, addr_of(mut facts[0])) }, "opening a sound device") {
+            fail "{e}"
+        }
+        self.sample = match facts[2] {
+            1 => SampleFormat.I16,
+            2 => SampleFormat.I24,
+            3 => SampleFormat.I32,
+            _ => SampleFormat.F32,
+        }
+        self.rate = facts[0]
+        self.given = usize.wrap(facts[1])
+        self.make_room(facts[3])
+        return SoundOpened { rate: u32.wrap(self.rate), channels: u32.wrap(facts[1]), most: self.most }
+    }
+
+    fn next(mut self, samples: mut List<f32>, wait: i64) -> Heard ! String {
+        if self.left.frames > 0 {
+            return Heard.Packet(self.part(mut samples))
+        }
+        let wake = if let e = self.wake { unsafe { e.raw() } } else { 0usize }
+        // Up, so that a short wait isn't none at all.
+        let ms = rescale(wait.max(0), 1000, TICKS, Round.Up)!.min(0xfffffffe)
+        var facts: [i64; 5] = [0, 0, 0, 0, 0]
+        loop {
+            let room = self.bytes.len()
+            let hr = unsafe { wm_sound_next(self.p, wake, self.bytes.as_mut_ptr(), room, u32.wrap(ms), addr_of(mut facts[0])) }
+            if let err(e) = check(hr, "listening to a sound device") {
+                fail "{e}"
+            }
+            if facts[0] != 4 {
+                break
+            }
+            // One that's longer than there's room for is still there, and comes at once.
+            self.make_room(facts[1])
+        }
+        match facts[0] {
+            1 => {},
+            2 => return Heard.Changed,
+            3 => return Heard.Lost,
+            _ => return Heard.Nothing,
+        }
+        self.from = 0
+        self.left = SoundPacket {
+            frames: usize.wrap(facts[1]),
+            position: u64.wrap(facts[3]),
+            time: rescale(facts[4], TICKS, HUNDREDS, Round.Near)!,
+            broken: facts[2] & 1 != 0,
+            silent: facts[2] & 2 != 0,
+            untimed: facts[2] & 4 != 0,
+        }
+        return Heard.Packet(self.part(mut samples))
+    }
+
+    fn close(mut self) {
+        self.left.frames = 0
+        unsafe { wm_sound_close(self.p) }
+    }
+
+    fn now(self) -> i64 {
+        return rescale(unsafe { Clock.now() }, TICKS, self.clock.rate, Round.Near)!
+    }
+}
+
+/// Has Windows give this thread its time before ordinary ones, as threads that keep up with sound
+/// need, through its multimedia scheduler. It ends where it's dropped, on the same thread: it isn't
+/// `Send`.
+@handle
+pub struct Boost {
+    h: usize
+    // Keeps it on its thread.
+    here: *u8
+}
+
+impl Boost {
+    /// `task` is one of those the system knows, such as `Audio` or `Pro Audio`. Fails if it doesn't,
+    /// or if the scheduler's service is off; the thread goes on as before then.
+    pub fn start(task: String) -> Boost ! WinError {
+        let name = task.to_bytes()
+        var it = unsafe { Boost { h: 0, here: null_ptr() } }
+        try check(unsafe { wm_boost_start(name.as_ptr(), name.len(), addr_of(mut it.h)) }, "raising a thread's priority")
+        return it
+    }
+
+    fn drop(mut self) {
+        if self.h != 0 {
+            _ = unsafe { wm_boost_end(self.h) }
+        }
+    }
+}

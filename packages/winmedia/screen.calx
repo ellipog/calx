@@ -1,0 +1,458 @@
+/// The screens and windows of this PC as capture sources: Windows Graphics Capture (`Graphics`),
+/// which takes a window or a display, and Desktop Duplication (`Duplication`), which takes a
+/// display. Give one to `winmedia.capture`'s `Capture`.
+///
+/// - Windows Graphics Capture draws a coloured border around what it captures, so whoever sits
+///   there sees it. That's the system's, and it stays.
+/// - Desktop Duplication has no border, gives the cursor apart from the picture, and ends whenever
+///   the display changes, which `Capture` goes on after. A program can have four of them.
+/// - A window that asks not to be captured (`SetWindowDisplayAffinity`), protected video and secure
+///   desktops, such as the lock screen's, are left out by the system. A frame says when something
+///   was, where the system tells, and nothing here gets around it.
+///
+/// A source is made without starting anything. Capturing starts with `Capture.start`.
+module screen
+
+import capture
+import capture.{Answer, Frame, Mask, Pointer, Shape, Source, Target}
+import d3d11.{Device, Rotation, Texture}
+import std.thread.{sleep}
+import winmedia.{Clock, WinError, check}
+
+@repr(c)
+struct Facts {
+    output: u64
+    adapter: i64
+    left: i32
+    top: i32
+    width: u32
+    height: u32
+    rotation: u32
+    hdr: u32
+    white: f32
+    reserved: u32
+}
+
+@repr(c)
+struct FrameFacts {
+    time: i64
+    output: u64
+    width: u32
+    height: u32
+    missed: u32
+    changed: u32
+    protected: u32
+    reserved: u32
+}
+
+extern "C" {
+    fn wmc_display(at: u32, out: *Facts) -> i32
+    fn wmc_window_display(window: u64, out: *Facts) -> i32
+    fn wmc_support(out: *u32) -> i32
+    fn wmc_graphics_new(target: u64, of_window: u32, out: **u8) -> i32
+    fn wmc_graphics_target(w: *u8, out: *Facts) -> i32
+    fn wmc_graphics_open(w: *u8, d: *u8, width: u32, height: u32, hdr: u32, cursor: u32) -> i32
+    fn wmc_graphics_poll(w: *u8, ms: u32, out: *FrameFacts) -> i32
+    fn wmc_graphics_surface(w: *u8, out: **u8) -> i32
+    fn wmc_graphics_give_back(w: *u8) -> i32
+    fn wmc_graphics_resize(w: *u8, width: u32, height: u32) -> i32
+    fn wmc_graphics_close(w: *u8) -> i32
+    fn wmc_graphics_drop(w: *u8) -> i32
+    fn wmc_dup_new(monitor: u64, out: **u8) -> i32
+    fn wmc_dup_target(x: *u8, out: *Facts) -> i32
+    fn wmc_dup_open(x: *u8, d: *u8, hdr: u32) -> i32
+    fn wmc_dup_poll(x: *u8, ms: u32, out: *FrameFacts) -> i32
+    fn wmc_dup_surface(x: *u8, out: **u8) -> i32
+    fn wmc_dup_pointer(x: *u8, out: *i32)
+    fn wmc_dup_shape(x: *u8, out: *u32) -> usize
+    fn wmc_dup_shape_bytes(x: *u8, out: *u8, n: usize)
+    fn wmc_dup_give_back(x: *u8) -> i32
+    fn wmc_dup_close(x: *u8) -> i32
+    fn wmc_dup_drop(x: *u8) -> i32
+}
+
+fn no_facts() -> Facts {
+    return Facts {
+        output: 0,
+        adapter: 0,
+        left: 0,
+        top: 0,
+        width: 0,
+        height: 0,
+        rotation: 0,
+        hdr: 0,
+        white: 80.0,
+        reserved: 0,
+    }
+}
+
+fn no_frame() -> FrameFacts {
+    return FrameFacts {
+        time: 0,
+        output: 0,
+        width: 0,
+        height: 0,
+        missed: 0,
+        changed: 0,
+        protected: 0,
+        reserved: 0,
+    }
+}
+
+/// What this Windows can capture with. Asking starts nothing.
+pub struct Support {
+    /// Windows Graphics Capture is there and allowed.
+    pub graphics: bool
+    /// And it can leave the cursor out: Windows 10 2004 and later.
+    pub graphics_without_cursor: bool
+    /// The first display can be duplicated. A PC without a display has nothing to.
+    pub duplication: bool
+    /// And in HDR: Windows 10 1703 and later.
+    pub duplication_hdr: bool
+}
+
+/// Asks what this Windows can capture with.
+pub fn support() -> Support ! WinError {
+    var bits: u32 = 0
+    try check(unsafe { wmc_support(addr_of(mut bits)) }, "asking what can be captured")
+    return Support {
+        graphics: bits & 1 != 0,
+        graphics_without_cursor: bits & 2 != 0,
+        duplication: bits & 4 != 0,
+        duplication_hdr: bits & 8 != 0,
+    }
+}
+
+/// A display as it is now.
+pub struct Screen {
+    /// Its HMONITOR, which is the same until displays are plugged in or out.
+    pub output: u64
+    /// The adapter it's on, as its `luid`.
+    pub adapter: i64
+    /// Where it is on the desktop, and its size as it's seen.
+    pub left: i32
+    pub top: i32
+    pub width: u32
+    pub height: u32
+    pub rotation: Rotation
+    pub hdr: bool
+    /// How many nits SDR's white has on it.
+    pub white: f32
+}
+
+impl Facts {
+    fn turned(self) -> Rotation {
+        return Rotation.try_from(self.rotation) ?? Rotation.None
+    }
+
+    fn screen(self) -> Screen {
+        return Screen {
+            output: self.output,
+            adapter: self.adapter,
+            left: self.left,
+            top: self.top,
+            width: self.width,
+            height: self.height,
+            rotation: self.turned(),
+            hdr: self.hdr != 0,
+            white: self.white,
+        }
+    }
+}
+
+/// The displays that show the desktop.
+pub fn screens() -> List<Screen> ! WinError {
+    var out: List<Screen> = []
+    loop {
+        var facts = no_facts()
+        let hr = unsafe { wmc_display(u32.wrap(out.len()), addr_of(mut facts)) }
+        // DXGI_ERROR_NOT_FOUND, past the last.
+        if u32.wrap(hr) == 0x887a0002 {
+            return out
+        }
+        try check(hr, "listing the displays")
+        out.push(facts.screen())
+    }
+}
+
+/// The display a window is on, or most of it, by its HWND.
+pub fn screen_of(window: u64) -> Screen ! WinError {
+    var facts = no_facts()
+    try check(unsafe { wmc_window_display(window, addr_of(mut facts)) }, "finding a window's display")
+    return facts.screen()
+}
+
+fn answer(hr: i32, facts: FrameFacts, time: i64) -> Answer {
+    // S_FALSE, for none that came.
+    if hr == 1 {
+        return Answer.Quiet
+    }
+    if u32.wrap(hr) == capture.GONE {
+        return Answer.Closed
+    }
+    if hr < 0 {
+        return Answer.Failed(u32.wrap(hr))
+    }
+    return Answer.Came(Frame {
+        width: facts.width,
+        height: facts.height,
+        time: time,
+        missed: facts.missed,
+        changed: facts.changed != 0,
+        protected: facts.protected != 0,
+        output: facts.output,
+    })
+}
+
+// A device on `adapter`, or on the one `output`'s target is on now: one that was reset can come back
+// as another adapter.
+fn device_for(adapter: i64, now: i64?) -> Device ! WinError {
+    match Device.on(adapter) {
+        ok(d) => return d,
+        err(e) => {
+            if let other = now {
+                if other != adapter {
+                    return try Device.on(other)
+                }
+            }
+            fail e
+        },
+    }
+}
+
+/// Windows Graphics Capture, of a window or of a display.
+@handle
+pub struct Graphics {
+    w: *u8
+}
+
+impl Graphics {
+    fn of(target: u64, window: bool) -> Graphics ! WinError {
+        unsafe {
+            var g = Graphics { w: null_ptr() }
+            try check(wmc_graphics_new(target, if window { 1 } else { 0 }, addr_of(mut g.w)), "making a capture source")
+            return g
+        }
+    }
+
+    /// The window with this HWND. Its frames are without its shadow.
+    pub fn window(window: u64) -> Graphics ! WinError {
+        return try Graphics.of(window, true)
+    }
+
+    /// The display `output`, from `screens`.
+    pub fn screen(output: u64) -> Graphics ! WinError {
+        return try Graphics.of(output, false)
+    }
+
+    /// The source's record in C, for tests that put something of their own under it.
+    pub unsafe fn record(self) -> usize {
+        return unsafe { self.w.addr() }
+    }
+
+    fn drop(mut self) {
+        unsafe {
+            if not self.w.is_null() {
+                _ = wmc_graphics_drop(self.w)
+            }
+        }
+    }
+}
+
+impl Source for Graphics {
+    fn target(mut self) -> Target ! WinError {
+        var facts = no_facts()
+        try check(unsafe { wmc_graphics_target(self.w, addr_of(mut facts)) }, "looking at what's captured")
+        return Target {
+            width: facts.width,
+            height: facts.height,
+            rotation: Rotation.None,
+            hdr: facts.hdr != 0,
+            white: facts.white,
+            adapter: facts.adapter,
+            output: facts.output,
+            draws_cursor: true,
+        }
+    }
+
+    fn open(mut self, device: Device, to: Target, cursor: bool) ! WinError {
+        let hdr: u32 = if to.hdr { 1 } else { 0 }
+        let with: u32 = if cursor { 1 } else { 0 }
+        try check(unsafe { wmc_graphics_open(self.w, device.record().to_ptr<u8>(), to.width, to.height, hdr, with) }, "starting a capture")
+    }
+
+    fn poll(mut self, ms: u32) -> Answer {
+        var facts = no_frame()
+        let hr = unsafe { wmc_graphics_poll(self.w, ms, addr_of(mut facts)) }
+        return answer(hr, facts, facts.time)
+    }
+
+    fn surface(mut self) -> Texture ! WinError {
+        unsafe {
+            var t: *u8 = null_ptr()
+            try check(wmc_graphics_surface(self.w, addr_of(mut t)), "taking a frame's surface")
+            return Texture.from_record(t)
+        }
+    }
+
+    // The system draws it.
+    fn pointer(mut self) -> Pointer {
+        return Pointer { x: 0, y: 0, visible: false }
+    }
+
+    fn shape(mut self) -> Shape? {
+        return none
+    }
+
+    fn give_back(mut self) ! WinError {
+        try check(unsafe { wmc_graphics_give_back(self.w) }, "giving a frame back")
+    }
+
+    fn resize(mut self, width: u32, height: u32) ! WinError {
+        try check(unsafe { wmc_graphics_resize(self.w, width, height) }, "resizing a capture")
+    }
+
+    fn close(mut self) {
+        unsafe {
+            _ = wmc_graphics_close(self.w)
+        }
+    }
+
+    fn device(mut self, adapter: i64) -> Device ! WinError {
+        var now: i64? = none
+        if let ok(t) = self.target() {
+            now = some(t.adapter)
+        }
+        return try device_for(adapter, now)
+    }
+
+    fn rest(mut self, ms: u32) {
+        unsafe { sleep(u64(ms) * 1000000) }
+    }
+}
+
+/// Desktop Duplication, of a display.
+@handle
+pub struct Duplication {
+    x: *u8
+    clock: Clock
+}
+
+impl Duplication {
+    /// The display `output`, from `screens`.
+    pub fn screen(output: u64) -> Duplication ! WinError {
+        unsafe {
+            var d = Duplication { x: null_ptr(), clock: try Clock.system() }
+            try check(wmc_dup_new(output, addr_of(mut d.x)), "making a capture source")
+            return d
+        }
+    }
+
+    /// The source's record in C, for tests that put something of their own under it.
+    pub unsafe fn record(self) -> usize {
+        return unsafe { self.x.addr() }
+    }
+
+    fn drop(mut self) {
+        unsafe {
+            if not self.x.is_null() {
+                _ = wmc_dup_drop(self.x)
+            }
+        }
+    }
+}
+
+impl Source for Duplication {
+    fn target(mut self) -> Target ! WinError {
+        var facts = no_facts()
+        try check(unsafe { wmc_dup_target(self.x, addr_of(mut facts)) }, "looking at what's captured")
+        let rotation = facts.turned()
+        let on_side = rotation == Rotation.Quarter or rotation == Rotation.ThreeQuarters
+        return Target {
+            width: if on_side { facts.height } else { facts.width },
+            height: if on_side { facts.width } else { facts.height },
+            rotation: rotation,
+            hdr: facts.hdr != 0,
+            white: facts.white,
+            adapter: facts.adapter,
+            output: facts.output,
+            draws_cursor: false,
+        }
+    }
+
+    fn open(mut self, device: Device, to: Target, cursor: bool) ! WinError {
+        // The cursor always comes apart, and is drawn or not by the capture.
+        _ = cursor
+        let hdr: u32 = if to.hdr { 1 } else { 0 }
+        try check(unsafe { wmc_dup_open(self.x, device.record().to_ptr<u8>(), hdr) }, "starting a capture")
+    }
+
+    fn poll(mut self, ms: u32) -> Answer {
+        var facts = no_frame()
+        let hr = unsafe { wmc_dup_poll(self.x, ms, addr_of(mut facts)) }
+        return answer(hr, facts, self.clock.hundreds(facts.time))
+    }
+
+    fn surface(mut self) -> Texture ! WinError {
+        unsafe {
+            var t: *u8 = null_ptr()
+            try check(wmc_dup_surface(self.x, addr_of(mut t)), "taking a frame's surface")
+            return Texture.from_record(t)
+        }
+    }
+
+    fn pointer(mut self) -> Pointer {
+        var at: [i32; 3] = [0; 3]
+        unsafe { wmc_dup_pointer(self.x, addr_of(mut at[0])) }
+        return Pointer { x: at[0], y: at[1], visible: at[2] != 0 }
+    }
+
+    fn shape(mut self) -> Shape? {
+        var facts: [u32; 4] = [0; 4]
+        var bytes = List<u8>()
+        unsafe {
+            let n = wmc_dup_shape(self.x, addr_of(mut facts[0]))
+            if n == 0 {
+                return none
+            }
+            bytes.reserve(n)
+            wmc_dup_shape_bytes(self.x, bytes.as_mut_ptr(), n)
+            bytes.set_len(n)
+        }
+        // DXGI_OUTDUPL_POINTER_SHAPE_TYPE. A monochrome one says the height of both its masks.
+        let mask = match facts[0] {
+            1 => Mask.Monochrome,
+            2 => Mask.Colour,
+            _ => Mask.MaskedColour,
+        }
+        let height = if mask == Mask.Monochrome { facts[2] / 2 } else { facts[2] }
+        return some(Shape { mask: mask, width: facts[1], height: height, pitch: facts[3], bytes: bytes })
+    }
+
+    fn give_back(mut self) ! WinError {
+        try check(unsafe { wmc_dup_give_back(self.x) }, "giving a frame back")
+    }
+
+    // Its surfaces are always the display's size, and another mode ends it.
+    fn resize(mut self, width: u32, height: u32) ! WinError {
+        _ = (width, height)
+    }
+
+    fn close(mut self) {
+        unsafe {
+            _ = wmc_dup_close(self.x)
+        }
+    }
+
+    fn device(mut self, adapter: i64) -> Device ! WinError {
+        var now: i64? = none
+        if let ok(t) = self.target() {
+            now = some(t.adapter)
+        }
+        return try device_for(adapter, now)
+    }
+
+    fn rest(mut self, ms: u32) {
+        unsafe { sleep(u64(ms) * 1000000) }
+    }
+}
