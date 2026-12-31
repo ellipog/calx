@@ -237,9 +237,9 @@ static pthread_mutex_t out_mutex = PTHREAD_MUTEX_INITIALIZER;
 _Thread_local int cx_crit_depth;
 /* The plugin heap this thread's allocations take from, or null, and whether a block is in it
  * (calx_alloc.c, CLX-74). */
-extern _Thread_local void* cx_ph_cur;
+extern CX_THREAD_LOCAL void* cx_ph_cur;
 #ifdef CX_PLUGIN
-extern _Thread_local cx_u64 cx_ph_owner;
+extern CX_THREAD_LOCAL cx_u64 cx_ph_owner;
 void cx_ph_abandon(void* before);
 void cx_ph_reclaim(cx_u64 owner);
 #endif
