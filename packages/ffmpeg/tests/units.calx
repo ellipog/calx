@@ -13,7 +13,7 @@ import std.fs
 import std.random.{Random}
 import std.thread.{Task}
 import std.time.{Instant}
-import structure.{first_break, last_piece, Span}
+import structure.{first_break, piece_ends, Span}
 import tools.{about, find_in, last_lines, Licence, MediaError}
 
 @test
@@ -136,6 +136,11 @@ fn matroska_is_gone_through_element_by_element() ! MediaError {
     var hurt = whole.copy()
     hurt[second + 8] = 0xA4
     assert(try breaks("matroska,webm", hurt, all) == some(b + 8))
+    // One whose name is now that of a number.
+    hurt[second + 8] = 0xA7
+    hurt[second + 9] = 0x89
+    let long = from_hex("{start}1f43b67595 e78100 a78901020304050607080900a3858100010002".replace(" ", ""))!
+    assert(try breaks("matroska,webm", long, []) == some(23))
     // Cut in a block, and right after one.
     assert(try breaks("matroska,webm", whole[..57], all) == some(b + 15))
     assert(try breaks("matroska,webm", whole[..52], all) == some(52))
@@ -161,7 +166,29 @@ fn any_bytes_break_somewhere_or_nowhere() ! MediaError {
         let size = u64(bytes.len())
         let place = try first_break(at, if n % 2 == 0 { "matroska" } else { "mp4" }, size, [], [2])
         assert((place ?? 0) <= size, "{bytes}: {place}")
-        assert((try last_piece(at) ?? 0) <= size, "{bytes}")
+        assert((try piece_ends(at)).all(|end| end <= size), "{bytes}")
+    }
+}
+
+// An MP4 in pieces ends where a piece does, and one whose index doesn't hold together is no piece.
+@test
+fn pieces_end_where_their_data_does() ! MediaError {
+    let folder = try Folder.new()
+    let at = folder.at("a")
+    let piece = "00000018 6d6f6f66 00000010 74726166 00000008 7472756e 0000000a 6d646174 0102"
+    let whole = from_hex("00000008 66747970 {piece} {piece}".replace(" ", ""))!
+    fs.write(at, whole)!
+    assert((try piece_ends(at)) == [42, 76])
+    for (n, ends) in [(75usize, 1usize), (60, 1), (42, 1), (41, 0), (0, 0)] {
+        fs.write(at, whole[..n])!
+        assert((try piece_ends(at)).len() == ends, "{n}")
+    }
+    // The name of a box in the second index, that index's own length, and the first box's name.
+    for (place, ends) in [(62usize, 1usize), (53, 1), (5, 0)] {
+        var hurt = whole.copy()
+        hurt[place] = hurt[place] ^ 0x20
+        fs.write(at, hurt)!
+        assert((try piece_ends(at)).len() == ends, "{place}")
     }
 }
 

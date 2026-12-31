@@ -9,12 +9,12 @@ import media.packet.{Packet}
 import media.time.{Rate, TICKS}
 import mend.{mend, starts}
 import mux.{AudioTrack, Clip, Container, Sound, VideoTrack}
-import probe.{Kind}
+import probe.{Kind, packets}
 import sample
 import sample.{Folder, Video}
 import std.bytes.{u32_be}
 import std.fs
-import structure.{last_piece}
+import structure.{piece_ends}
 import tools.{file_url, find, MediaError, Tools}
 
 // `count` pictures with 30 a second and a keyframe in each second, and one second of sound for each of `heard`.
@@ -142,7 +142,14 @@ fn chapters_are_no_damage() ! MediaError {
         }
         let bytes = fs.read(at)!
         if flags != "faststart" {
-            // What's gone is still noticed beside them.
+            // What's gone is still noticed beside them, also in a piece that has no chapter in it.
+            let runs = places_of(bytes, "trun".to_bytes())
+            var fewer = bytes.copy()
+            let count = runs[runs.len() - 2] + 11
+            fewer[count] = fewer[count] / 2
+            let short = folder.at("short.mp4")
+            fs.write(short, fewer)!
+            assert(not (try check(t, short)).is_whole(), "{flags}: packets are missing")
             let hurt = folder.at("hurt.mp4")
             let to = folder.at("to.mp4")
             fs.write(hurt, bytes[..bytes.len() * 7 / 10])!
@@ -226,7 +233,7 @@ fn a_cut_in_the_index_of_a_piece_costs_that_piece() ! MediaError {
         let hurt = folder.at("hurt.mp4")
         let to = folder.at("to.mp4")
         fs.write(hurt, bytes[..from + (size * part / 100).max(1)])!
-        assert((try last_piece(hurt)) == some(u64(from)), "{part}")
+        assert((try piece_ends(hurt)).len() == 3, "{part}")
         match try mend(t, hurt, to) {
             Whole => panic("{part} is said to be whole"),
             Saved(s) => {
@@ -236,6 +243,102 @@ fn a_cut_in_the_index_of_a_piece_costs_that_piece() ! MediaError {
         }
         fs.remove_file(to)!
     }
+}
+
+// Every box of a piece's index has its name and its length, and one says there's more than there is. FFmpeg
+// refuses all of that file too.
+@test
+fn an_index_that_doesnt_add_up_costs_that_piece() ! MediaError {
+    let t = try find()
+    let folder = try Folder.new()
+    let at = folder.at("a.mp4")
+    _ = try sample.write(t, at, clip(Container.Pieces, false), try recording(t, 180, []))
+    var bytes = fs.read(at)!
+    let runs = places_of(bytes, "trun".to_bytes())
+    assert(runs.len() == 6, "{runs}")
+    // How many packets there are, after four bytes of flags.
+    bytes[runs[3] + 9] = 0x10
+    let hurt = folder.at("hurt.mp4")
+    let to = folder.at("to.mp4")
+    fs.write(hurt, bytes)!
+    match check(t, hurt) {
+        ok(c) => panic("FFmpeg reads it: {c.problems}"),
+        err(Damaged(_)) => {}
+        err(e) => fail e,
+    }
+    assert((try piece_ends(hurt)).len() == 6)
+    match try mend(t, hurt, to) {
+        Whole => panic("it's said to be whole"),
+        Saved(s) => assert(s.pictures == 90 and is_counted(try numbers(t, to)), "{s}"),
+    }
+}
+
+// A cluster that lost its time is counted from 0, so times go back to the start there. What came before it is
+// saved.
+@test
+fn times_that_jump_back_cost_no_more_than_that() ! MediaError {
+    let t = try find()
+    let folder = try Folder.new()
+    let at = folder.at("a.mkv")
+    _ = try sample.write(t, at, clip(Container.Matroska, true), try recording(t, 180, [0, 1, 2, 3, 4, 5]))
+    var bytes = fs.read(at)!
+    let last = (try packets(t, at, false)).filter(|p| p.stream == 0 and p.key)[4].pos!
+    let cluster = places_of(bytes, [0x1F, 0x43, 0xB6, 0x75]).filter(|c| u64(c) < last)
+    // After the cluster's name, its length in two bytes, and a checksum of six.
+    let place = cluster[cluster.len() - 1] + 12
+    assert(bytes[place] == 0xE7, "{bytes[place - 12..place + 4]}")
+    bytes[place] = 0xE6
+    let hurt = folder.at("hurt.mkv")
+    let to = folder.at("to.mkv")
+    fs.write(hurt, bytes)!
+    match try mend(t, hurt, to) {
+        Whole => panic("it's said to be whole"),
+        Saved(s) => assert(s.pictures >= 60 and is_counted(try numbers(t, to)), "{s}"),
+    }
+}
+
+// Blocks of sound lost right before a keyframe: the sound that's saved is what the file's starts with, too.
+@test
+fn no_stream_goes_on_past_the_damage() ! MediaError {
+    let t = try find()
+    let folder = try Folder.new()
+    let at = folder.at("a.mkv")
+    _ = try sample.write(t, at, clip(Container.Matroska, true), try recording(t, 120, [0, 1, 2, 3]))
+    let bytes = fs.read(at)!
+    let all = try packets(t, at, true)
+    let sound = all.filter(|p| p.stream == 1)
+    let key = all.filter(|p| p.stream == 0 and p.key)[2].pos!
+    let ahead = sound.filter(|p| p.pos! < key).len()
+    for back in 1usize..5 {
+        var hurt = bytes.copy()
+        // The block's name is before its length, of one or two bytes.
+        let data = usize.wrap(sound[ahead - back].pos!)
+        let name = if hurt[data - 2] == 0xA3 { data - 2 } else { data - 3 }
+        assert(hurt[name] == 0xA3, "{back}: {hurt[name..data + 4]}")
+        hurt[name] = 0xA4
+        let from = folder.at("hurt{back}.mkv")
+        let to = folder.at("to{back}.mkv")
+        fs.write(from, hurt)!
+        match try mend(t, from, to) {
+            Whole => panic("{back}: it's said to be whole"),
+            Saved(s) => {
+                let got = (try packets(t, to, true)).filter(|p| p.stream == 1).map(|p| p.hash.copy())
+                let was = sound.map(|p| p.hash.copy())
+                assert(s.pictures >= 30 and got == was[..got.len()], "{back}: {s} {got.len()} packets of sound")
+            }
+        }
+    }
+}
+
+// Where `name` is in `all`, each time.
+fn places_of(all: List<u8>, name: List<u8>) -> List<usize> {
+    var out = List<usize>()
+    for i in 0..all.len() - name.len() {
+        if all[i] == name[0] and all[i..i + name.len()] == name {
+            out.push(i)
+        }
+    }
+    return out
 }
 
 // Something short that another program put after the end is no part of the file, and a cluster there is.

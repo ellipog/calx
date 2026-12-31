@@ -4,7 +4,7 @@ import media.time.{Round}
 import part.{Part}
 import probe.{Base, Info, Kind, Packed, packets}
 import std.fs
-import structure.{last_piece}
+import structure.{piece_ends}
 import tools.{file_url, MediaError, part_url, Tools}
 
 /// What became of a file.
@@ -38,16 +38,30 @@ pub struct Saved {
 ///
 /// What's damaged in a way that still decodes isn't noticed.
 pub fn mend(tools: Tools, from: String, to: String) -> Mended ! MediaError {
-    // FFmpeg refuses all of an MP4 that was cut in the index of a piece. It's read up to that piece then.
+    // FFmpeg refuses all of an MP4 that was cut in the index of a piece, or where one doesn't add up. It's
+    // read up to there then: up to the last whole piece, or to the last one that FFmpeg takes.
     var until: u64? = none
     let found = match check(tools, from) {
         ok(c) => c,
         err(Damaged(said)) => {
-            until = try last_piece(from)
-            if until == none {
-                fail MediaError.Damaged(said)
+            let pieces = try piece_ends(from)
+            var readable: usize = 0
+            var refused = pieces.len() + 1
+            var next = pieces.len()
+            var best: Checked? = none
+            while refused - readable > 1 {
+                match check(tools, from, some(pieces[next - 1])) {
+                    ok(c) => {
+                        readable = next
+                        until = some(pieces[next - 1])
+                        best = some(c)
+                    }
+                    err(Damaged(_)) => refused = next,
+                    err(e) => fail e,
+                }
+                next = (readable + refused) / 2
             }
-            var c = try check(tools, from, until)
+            var c = best else fail MediaError.Damaged(said)
             c.problems.insert(0, said)
             c
         }
@@ -107,14 +121,14 @@ pub fn mend(tools: Tools, from: String, to: String) -> Mended ! MediaError {
     let kind = if found.info.format.contains("matroska") { "matroska" } else { "mp4" }
     let place = "{to}.part"
     var part = try Part.beside(to, if fs.exists(place) { "{to}.mended.part" } else { place })
-    let before = encoded(found.info, there)
+    let before = encoded(found.info, there, found.gap)
     var good: usize = 0
     var bad = ends.len() + 1
     while bad - good > 1 {
         let middle = (good + bad) / 2
         let whole = match copied(tools, from, until, part.path(), kind, ends[middle - 1]) {
             // What FFmpeg had to pass over in the old file isn't told by the new one.
-            ok(c) => c.is_whole() and starts(before, encoded(c.info, try packets(tools, part.path(), true))),
+            ok(c) => c.is_whole() and starts(before, encoded(c.info, try packets(tools, part.path(), true), none)),
             err(Damaged(_) | Failed(_)) => false,
             err(e) => fail e,
         }
@@ -146,15 +160,17 @@ pub fn mend(tools: Tools, from: String, to: String) -> Mended ! MediaError {
     })
 }
 
-// The hashes of the packets of each stream of pictures or encoded sound. Samples that aren't encoded are cut
-// into packets anew each time they're read, and pictures before the first keyframe aren't copied.
-fn encoded(info: Info, all: List<Packed>) -> List<List<String>> {
+// The hashes of the packets of each stream of pictures or encoded sound that are before `gap` in the file.
+// Samples that aren't encoded are cut into packets anew each time they're read, and pictures before the first
+// keyframe aren't copied.
+fn encoded(info: Info, all: List<Packed>, gap: u64?) -> List<List<String>> {
     var out = List<List<String>>()
     for s in info.streams {
         if s.kind == Kind.Video or (s.kind == Kind.Audio and not s.codec.starts_with("pcm_")) {
             var hashes = List<String>()
             for p in all {
-                if p.stream == s.index and (s.kind == Kind.Audio or p.key or not hashes.is_empty()) {
+                let is_past = if let g = gap { (p.pos ?? g) >= g } else { false }
+                if p.stream == s.index and not is_past and (s.kind == Kind.Audio or p.key or not hashes.is_empty()) {
                     hashes.push(p.hash.copy())
                 }
             }

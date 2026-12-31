@@ -64,13 +64,14 @@ Whichever it is, a file is written as `NAME.part`, read back, synced to the disk
 
 FFmpeg passes over what it can't read and goes on after it, so `check` goes through the file's own structure too. In Matroska every element has to be a known one that fits in what it's in, and every block has to have given a packet. In MP4 the same goes for the outermost boxes. In one that's in pieces it also goes for each piece's index, and packets have to fill the piece.
 
-Pictures before a file's first keyframe can't be shown, and `mend` leaves them out: `Saved.skipped` says how many. An MP4 that ends in the index of a piece can't be read by FFmpeg at all, so `check` fails with `Damaged`, and `mend` saves the pieces before that one. Up to 64 KiB after the end of a Matroska file that says where it ends is no damage, unless there's a cluster in it.
+Pictures before the first keyframe that can be read can't be shown, and `mend` leaves them out: `Saved.skipped` says how many. That's also so when the first keyframe itself is damaged. An MP4 that ends in the index of a piece can't be read by FFmpeg at all, so `check` fails with `Damaged`, and `mend` saves the pieces before that one. Up to 64 KiB after the end of a Matroska file that says where it ends is no damage, unless there's a cluster in it.
 
 `mend` fails with `Damaged` when there's nothing to save, as in an MP4 whose index is missing. What isn't noticed:
 
 - **Damage that still decodes**, to a wrong picture. Only a hash of what was written tells that.
 - **Damage in the index of an MP4 that isn't in pieces**, where FFmpeg reads it without a complaint. Pictures at the end or a whole track can be missing then.
 - **A piece or a cluster that's gone altogether**, from its first byte to its last.
+- **Packets missing from a piece that has a chapter in it too.** FFmpeg doesn't say where a chapter's bytes are. A `Muxer` writes no chapters.
 
 A file cut short may lack one or two pictures that are shown just before its last.
 

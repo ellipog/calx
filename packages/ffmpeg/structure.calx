@@ -42,25 +42,24 @@ fn walked(file: File, mkv: bool, size: u64, spans: List<Span>, silent: List<u32>
     return if mkv { try elements(file, size, spans) } else { try boxes(file, size, spans, silent) }
 }
 
-/// Where the last piece ends of an MP4 in pieces before the first box that's cut short or can't be read.
-/// FFmpeg refuses a file that ends in the index of a piece, and reads one that ends here. `none` if there's
-/// no whole piece.
-pub fn last_piece(at: String) -> u64? ! MediaError {
+/// Where each piece ends of an MP4 in pieces, up to the first box that's cut short or can't be read. FFmpeg
+/// refuses a file that ends in the index of a piece, and reads one that ends at one of these.
+pub fn piece_ends(at: String) -> List<u64> ! MediaError {
     let file = match fs.open_read(at) {
         ok(f) => f,
         err(e) => fail MediaError.File(at.copy(), e),
     }
     return match pieces(file) {
-        ok(end) => end,
+        ok(ends) => ends,
         err(e) => fail MediaError.File(at.copy(), e),
     }
 }
 
-fn pieces(file: File) -> u64? ! fs.FsError {
+fn pieces(file: File) -> List<u64> ! fs.FsError {
     let total = try file.size()
     var offset: u64 = 0
     var is_piece = false
-    var last: u64? = none
+    var ends = List<u64>()
     while offset < total {
         let head = try file.read_part(offset, 16)
         if head.len() < 8 {
@@ -92,10 +91,10 @@ fn pieces(file: File) -> u64? ! fs.FsError {
             is_piece = true
         } else if name == "mdat".to_bytes() and is_piece {
             is_piece = false
-            last = some(offset)
+            ends.push(offset)
         }
     }
-    return last
+    return ends
 }
 
 // The first byte from `from` to `to` that no packet has, looking from the packet `i` on. `to` if there's none.
@@ -282,6 +281,8 @@ const ANYWHERE: [u64; 2] = [0xEC, 0xBF]
 const IN_SEGMENT: [u64; 8] = [0x114D9B74, 0x1549A966, 0x1654AE6B, 0x1F43B675, 0x1C53BB6B, 0x1941A469, 0x1043A770, 0x1254C367]
 // Timestamp, SimpleBlock, BlockGroup, Position, PrevSize, SilentTracks and EncryptedBlock.
 const IN_CLUSTER: [u64; 7] = [0xE7, 0xA3, 0xA0, 0xA7, 0xAB, 0x5854, 0xAF]
+// Those of them that are numbers. A block with a changed name can look like one, but for its length.
+const NUMBERS: [u64; 3] = [0xE7, 0xA7, 0xAB]
 
 // Whether a segment or a cluster starts anywhere in these bytes.
 fn has_part(b: List<u8>) -> bool {
@@ -355,7 +356,7 @@ fn elements(file: File, total: u64, spans: List<Span>) -> u64? ! fs.FsError {
             continue
         }
         let end = from.saturating_add(long)
-        if end > around or end > total {
+        if end > around or end > total or (NUMBERS.contains(id) and long > 8) {
             return some(offset)
         }
         if id == BLOCK or id == GROUP {
