@@ -1300,7 +1300,23 @@ struct EvalCode {
 
 bool ident_char(char c) { return std::isalnum(static_cast<unsigned char>(c)) || c == '_'; }
 
-// The statements of `code`: split at line breaks and at `;`s outside strings, raw strings,
+// How long the character literal at `code[i]`, a `'`, is, or 1 if it has no end.
+std::size_t char_literal(const std::string& code, std::size_t i) {
+    for (std::size_t j = i + 1; j < code.size() && code[j] != '\n'; j++) {
+        if (code[j] == '\\') j++;
+        else if (code[j] == '\'') return j + 1 - i;
+    }
+    return 1;
+}
+
+// Whether the raw string that `hashes` close ends at `code[i]`. A `"#` before a `{` is a quote and an
+// insertion.
+bool raw_ends(const std::string& code, std::size_t i, int hashes) {
+    std::size_t n = static_cast<std::size_t>(hashes);
+    return code[i] == '"' && code.compare(i + 1, n, std::string(n, '#')) == 0 && (i + 1 + n >= code.size() || code[i + 1 + n] != '{');
+}
+
+// The statements of `code`: split at line breaks and at `;`s outside strings, raw strings, characters,
 // brackets and comments, trimmed, without the empty ones.
 std::vector<std::string> eval_statements(const std::string& code) {
     struct Ctx {
@@ -1333,7 +1349,7 @@ std::vector<std::string> eval_statements(const std::string& code) {
         }
         if (top.kind == 'r') {
             cur += c;
-            if (c == '"' && code.compare(i + 1, top.hashes, std::string(top.hashes, '#')) == 0) {
+            if (raw_ends(code, i, top.hashes)) {
                 cur += code.substr(i + 1, top.hashes);
                 i += top.hashes;
                 stack.pop_back();
@@ -1354,6 +1370,12 @@ std::vector<std::string> eval_statements(const std::string& code) {
                 i = j;
                 continue;
             }
+        }
+        if (c == '\'') {
+            std::size_t n = char_literal(code, i);
+            cur += code.substr(i, n);
+            i += n - 1;
+            continue;
         }
         if (c == '"') {
             cur += c;
@@ -1379,9 +1401,9 @@ std::vector<std::string> eval_statements(const std::string& code) {
     return out;
 }
 
-// The code `calx eval` was given, with the text of comments, ordinary strings and raw strings
-// replaced by spaces, keeping code inside interpolations. Names mentioned in text don't count as
-// uses of a module or a variable.
+// The code `calx eval` was given, with the text of comments, characters, ordinary strings and raw
+// strings replaced by spaces, keeping code inside interpolations. Names mentioned in text don't count
+// as uses of a module or a variable.
 std::string eval_code_text(const std::string& code) {
     struct Ctx {
         char kind;      // 'c' code, 's' a string, 'r' a raw string
@@ -1413,14 +1435,14 @@ std::string eval_code_text(const std::string& code) {
             continue;
         }
         if (top.kind == 'r') {
-            if (c == '"' && code.compare(i + 1, top.hashes, std::string(top.hashes, '#')) == 0) {
-                for (int k = 0; k <= top.hashes && i + static_cast<std::size_t>(k) < code.size(); k++)
-                    blank(i + static_cast<std::size_t>(k));
-                i += static_cast<std::size_t>(top.hashes);
+            std::size_t n = static_cast<std::size_t>(top.hashes);
+            if (raw_ends(code, i, top.hashes)) {
+                for (std::size_t k = 0; k <= n; k++) blank(i + k);
+                i += n;
                 stack.pop_back();
-            } else if (c == '#' && i + 1 < code.size() && code[i + 1] == '{') {
-                // `#{...}` in a raw string is code: skip `{` as the interpolation opens.
-                i++;
+            } else if (c == '#' && code.compare(i, n + 1, std::string(n, '#') + "{") == 0) {
+                // `#{...}` is code, or `##{...}` in one that starts with `##"`: past its `{`, as it opens.
+                i += n;
                 stack.push_back({'c', 0, 0});
             } else {
                 blank(i);
@@ -1444,6 +1466,12 @@ std::string eval_code_text(const std::string& code) {
                 i = j;
                 continue;
             }
+        }
+        if (c == '\'') {
+            std::size_t n = char_literal(code, i);
+            for (std::size_t k = 0; k < n; k++) blank(i + k);
+            i += n - 1;
+            continue;
         }
         if (c == '"') {
             blank(i);
