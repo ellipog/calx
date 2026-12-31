@@ -72,6 +72,23 @@ fn by_build() {
 fn tells() { check(number, |x| println("{x}")) }
 "#
 
+// A release build says another line for these, as it has inlined what called what.
+const PROPERTIES: str = #"
+import std.check.{property}
+
+@property
+fn small(n: i64) -> bool {
+    let half = n / 2
+    return half < 500
+}
+
+@property
+fn small_too(n: i64) {
+    let half = n / 2
+    assert(half < 500)
+}
+"#
+
 const RAW: str = #"
 import std.io.{write}
 import std.pool.{workers}
@@ -127,6 +144,27 @@ fn main() {
     // out: ok    by_workers
     // out: ok    fails_by_workers
     // out: 2 passed, 0 failed
+    write_text("{dir}/t.calx", PROPERTIES)!
+    calx(dir, ["--compare", "small"])
+    // out: $ calx test t.calx [--compare, small]
+    // out: FAIL  small_holds, the same every way
+    // out:     small_holds fails after 15 inputs that held:
+    // out:         n = 1000
+    // out:       `small` is false, at t.calx:4
+    // out:       it was first n = 1553389778388673003
+    // out:       made smaller 55 times in 172 tries, seed 2052879827912833971
+    // out:       to run it again: calx test t.calx small_holds --replay 1-1lie859hzamce-1jj
+    // out:     panic at t.calx:4: the property doesn't hold
+    // out: FAIL  small_too_holds, the same every way
+    // out:     small_too_holds fails after 6 inputs that held:
+    // out:         n = 1000
+    // out:       assertion failed, at t.calx:12:5
+    // out:       it was first n = 7339169519690367133
+    // out:       made smaller 57 times in 174 tries, seed 14354515396693712268
+    // out:       to run it again: calx test t.calx small_too_holds --replay 1-1lie859hzamce-1jj
+    // out:     panic at t.calx:10: the property doesn't hold
+    // out: 0 passed, 2 failed, 0 differ
+    write_text("{dir}/t.calx", TESTS)!
     calx(dir, ["--compare", "none"])
     // out: $ calx test t.calx [--compare, none]
     // out: calx: no test's name holds `none`

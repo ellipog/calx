@@ -206,6 +206,8 @@ That's what it prints to a pipe or a file. In a terminal, each test starts with 
 
 A [property](../std/check.md) is a test like the others, so each `calx test` runs it, and needs no option of its own.
 
+A test that ends the program itself, with `std.process.exit`, fails, also with the status 0, since the rest of it never ran.
+
 A test that fails for an input says how to run it again:
 
 ```text
@@ -229,10 +231,11 @@ ok    reads_settings
 For each test, `calx` makes a fingerprint of all the code it can reach: the functions, through calls, closures, interfaces and function values, the types, constants and generated code they use, the compiler, the runtime, the options, and the variables whose names start with `CALX_`. A test that passed with the same fingerprint isn't run again. The whole program is still checked, and errors and warnings are the ones `calx test` gives, also those of clang and the linker, and even if no test runs.
 
 - A test that can use anything from outside always runs: the clock, files, the network, the environment, other processes, threads, `Global`s, C code of the program's own, an address as a number (`addr()`), or the commit and the time that [`std.build_info`](../std/build-info.md) gives. [`calx effects`](#what-a-function-depends-on) says why.
-- C that a program or its packages compile, its headers and options, and the libraries it links count as one: a change to any of them runs each test that can call C. That's also what a new version of a package in `calx.lock` does. A library that's the system's own, such as `m` or `pthread`, isn't looked at, and one that `calx` can't find makes those tests run each time.
+- C that a program or its packages compile, its headers and options, and the libraries it links count as one: a change to any of them runs each test that can call C. That's also what a new version of a package in `calx.lock` does. A library that's the system's own, such as `m` or `pthread`, isn't looked at unless a folder given with `-L` has one of that name, and one that `calx` can't find makes those tests run each time.
 - A function that an edit moved to another line counts as changed, since the line is part of what it says when it panics.
-- What `calx` can't follow counts as changed, and so does everything when the record of earlier runs is missing, damaged or another version's. A test that failed, or that was stopped, runs again.
-- The last eight fingerprints each test passed with are kept in the [cache](#fast-builds), so going back to an earlier version runs nothing either. There's a record for each file and each set of options, for up to 2048 of them and 256 MB, or as many megabytes as `CALX_CACHE_MB` says, and those used longest ago go first. `calx clean` removes them all.
+- `unsafe` code that reads what Calx gives no meaning to, such as a pointer's bytes through `cast` or memory that was never written, isn't seen as using anything from outside, so a test whose result hangs on that can be left out.
+- Everything counts as changed when the record of earlier runs is missing, damaged or another version's. A test that failed, or that was stopped, runs again.
+- The last eight fingerprints each test passed with are kept in the [cache](#fast-builds), so going back to an earlier version runs nothing either. Each file has a record for debug and one for `--release`, and others with `--fuel`. Up to 2048 records and 256 MB are kept, or as many megabytes as `CALX_CACHE_MB` says, and those used longest ago go first. `calx clean` removes them all.
 - Two runs of one file at a time are fine. Each keeps what it found once it's done, whole, so the record is of the one that ended last, and what only the other ran counts as not having run.
 - A test that fails now and then without using anything from outside can't be told from one that passes. `--all` runs everything, so it's the one for CI.
 
@@ -276,7 +279,7 @@ With `--json`, `calx test` prints an object for each test, and then one with the
 | `affected`, `why`, `fingerprint` | With `--affected` and `--all`, whether a change can matter to it, why, and the code and all else it was run with |
 | `line`, `first`, `second` | For one that `differs`, which line, and for two of the ways the `way` it ran and what it `gives` there |
 
-If the program has errors, they're printed [as for an editor](#errors-for-editors) instead.
+If the program has errors, they're printed [as for an editor](#errors-for-editors) instead. Errors from the C compiler and the linker are plain text.
 
 ## Playing a log
 

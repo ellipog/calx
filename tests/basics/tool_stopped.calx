@@ -227,6 +227,23 @@ fn main() {
     for line in ["test t.calx slowly", "test --affected t.calx quick slowly", "test --json t.calx slowly", "test --timeout 30 t.calx slowly", "replay played.log played.calx"] {
         stopped(dir.copy(), line)
     }
+    if os() != "windows" {
+        // Only it is stopped, so what it runs ends because it says so.
+        let beats = "{dir}/beats"
+        write_text(beats.copy(), "")!
+        var c = calx(dir.copy(), "test --compare t.calx slowly").stdout(Stdio.Pipe).stderr(Stdio.Pipe).spawn()!
+        for _ in 0..3000 {
+            if size(beats.copy()) > 0 {
+                break
+            }
+            pause(20)
+        }
+        assert(size(beats.copy()) > 0)
+        c.signal(15)!
+        assert(c.wait_timeout(20000) != none)
+        let o = c.wait()
+        assert(not o.status.success() and still(beats))
+    }
     println("left in the temporary folder: {list("{dir}/temp")!}")
 
     // Nothing of a run that was stopped is kept, so the one that had passed in it runs again too.

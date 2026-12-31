@@ -1795,7 +1795,9 @@ public:
         }
         // The emitter writes `isolate` and the rest itself, and what they call is a closure's type.
         FnOut o = emit_fn(f);
-        Reached r = reach_of({&o.sig_uses, &o.uses}, {o.directive, o.sig, o.body, o.helpers});
+        // The name C calls it by, and what's around the call.
+        std::string exported = f->export_c && !f->origin ? export_c_definition(f) : std::string();
+        Reached r = reach_of({&o.sig_uses, &o.uses}, {o.directive, o.sig, o.body, o.helpers, exported});
         // C's `main` shows the error of one that fails.
         if ((f == prog_.main || f->is_test) && f->result_type->is_result) r.shown.push_back(f->result_type->args[1]);
         return r;
@@ -1840,7 +1842,13 @@ public:
                 for (const FieldDecl& f : v.fields) own.push_back(std::string(text(f.name)));
                 for (const Type* x : v.types) add(x);
             }
-        } else if (t->kind != TypeKind::fn_ && t->kind != TypeKind::dyn) {
+        } else if (t->kind == TypeKind::dyn) {
+            // A call says only which place in the table it takes, so which method is there goes in here.
+            for (const Item* m : (t->item->origin ? t->item->origin : t->item)->members) {
+                if (m->kind == ItemKind::fn) own.push_back(std::string(text(m->name)));
+            }
+            for (std::uint8_t mode : t->modes) own.push_back(std::to_string(mode));
+        } else if (t->kind != TypeKind::fn_) {
             for (const Type* x : held(t)) add(x);
             if (t->kind == TypeKind::sender || t->kind == TypeKind::receiver) add(t->elem);
             if (t->kind == TypeKind::closure) call(t->item);

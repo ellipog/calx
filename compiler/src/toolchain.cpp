@@ -225,6 +225,10 @@ HANDLE open_for(const std::string& path, bool write) {
                        nullptr);
 }
 
+#ifndef PROC_THREAD_ATTRIBUTE_JOB_LIST
+#define PROC_THREAD_ATTRIBUTE_JOB_LIST ProcThreadAttributeValue(13, FALSE, TRUE, FALSE)
+#endif
+
 // Why this thread's last start failed, for why_not_started.
 thread_local DWORD start_error = 0;
 
@@ -1058,8 +1062,15 @@ void end_timed_tests() {
 #endif
 
 int run_test_to_file(const std::vector<std::string>& argv, const std::string& output, unsigned seconds, bool& late) {
+#ifdef _WIN32
+    static const std::string nothing = "NUL";
+#else
+    static const std::string nothing = "/dev/null";
+#endif
     Redirect r;
     r.output = &output;
+    // In a group of its own, one that read the terminal would be stopped until its time was up.
+    if (seconds) r.input = &nothing;
     late = false;
 #ifdef _WIN32
     HANDLE job = kill_on_close_job();
@@ -1096,6 +1107,35 @@ int run_test_to_file(const std::vector<std::string>& argv, const std::string& ou
             return 124;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+#endif
+}
+
+int run_tests_to_file(const std::vector<std::string>& argv, const std::string& output) {
+#ifdef _WIN32
+    bool late = false;
+    return run_test_to_file(argv, output, 0, late);
+#else
+    if (timed_tests_interrupted()) return -1;
+    Redirect r;
+    r.output = &output;
+    pid_t pid = start(argv, r);
+    if (pid < 0) return -1;
+    std::optional<std::chrono::steady_clock::time_point> until;
+    for (;;) {
+        siginfo_t info{};
+        int rc = waitid(P_PID, static_cast<id_t>(pid), &info, WEXITED | WNOHANG | WNOWAIT);
+        if (rc == 0 && info.si_pid == pid) return finish(pid);
+        if (rc != 0 && errno != EINTR) return finish(pid);
+        if (int sig = interrupted.load(); sig && !until) {
+            kill(pid, sig);
+            until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        }
+        if (until && std::chrono::steady_clock::now() >= *until) {
+            kill(pid, SIGKILL);
+            return finish(pid);
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
 #endif
 }

@@ -1173,6 +1173,8 @@ static int test_out_fd = -1;
 static cx_usize test_live_before = 0;
 static cx_u64 test_t0_ns = 0;
 static int test_dirty_flag = 0;
+/* 1 in a program that `calx test` started to run its tests. */
+static int test_program;
 
 void cx_test_dirty(void) { __atomic_store_n(&test_dirty_flag, 1, __ATOMIC_RELAXED); }
 
@@ -1255,6 +1257,7 @@ cx_i64 cx_test_start(int argc, char** argv) {
 #endif
             memmove(&args[1], &args[2], (arg_count - 2) * sizeof(arg_text));
             arg_count--;
+            test_program = 1;
             return -2;
         }
     }
@@ -1269,6 +1272,7 @@ cx_i64 cx_test_start(int argc, char** argv) {
     }
     memmove(&args[1], &args[2], (arg_count - 2) * sizeof(arg_text));
     arg_count--;
+    test_program = 1;
     return which;
 }
 
@@ -1772,9 +1776,13 @@ void cx_process_exit(cx_u8 code) {
         panic_text("can't exit inside a `parallel for`");
         cx_panic_end();
     }
+    /* What a test has left to check never runs, so that's no pass. */
+    int early = test_program && code == 0;
+    if (early) code = 1;
     exit_status = code;
     take_exit_as(1);
     flush_out();
+    if (early) fputs("the test called `exit(0)`, so it didn't run to its end\n", stderr);
     fflush(stderr);
     end_now(code);
 }

@@ -1,0 +1,149 @@
+// `calx test --affected` runs a test for what only a place or a name says: which method of an interface has
+// which place in a `dyn`'s table, which function C calls by a name, a header that's brought in with `#import`,
+// and a library that's named as one of the system's is.
+// mode: once
+import std.env.{os, variable}
+import std.fs.{copy, make_dir_all, remove_dir_all, temp_dir, write_text}
+import std.process.{Command}
+
+const METHODS: str = #"
+interface Pet {
+    fn age(self) -> i32
+    fn leg(self) -> i32
+}
+
+struct Dog { n: i32 }
+
+impl Pet for Dog {
+    fn age(self) -> i32 { return self.n }
+    fn leg(self) -> i32 { return self.n + 100 }
+}
+
+fn ask(p: dyn Pet) -> i32 { return p.age() }
+
+@test
+fn asks() { assert(ask(Dog { n: 3 }) == 3) }
+@test
+fn alone() { assert(1 + 1 == 2) }
+"#
+
+const EXPORTS: str = #"
+@deterministic
+extern "C" fn ask_back() -> i32
+
+@export_c("cb_one")
+fn first() -> i32 { return 1 }
+
+@export_c("cb_two")
+fn second() -> i32 { return 2 }
+
+@test
+fn calls_back() { assert(unsafe { ask_back() } == 1) }
+@test
+fn alone() { assert(1 + 1 == 2) }
+"#
+
+const LINKED: str = #"
+@link("rt")
+@deterministic
+extern "C" fn extra(x: i32) -> i32
+
+@test
+fn calls_c() { assert(unsafe { extra(1) } == 2) }
+@test
+fn alone() { assert(1 + 1 == 2) }
+"#
+
+fn affected(dir: String, what: str, folder: str) {
+    println("-- {what}")
+    var args: List<String> = ["test", "t.calx", "--affected", "--explain"]
+    if folder == "linked" {
+        args.extend(["-L", "../out"])
+    }
+    let cmd = Command.new(variable("CALX") ?? String("calx")).dir("{dir}/{folder}").env("CALX_CACHE", "{dir}/cache")
+    let o = cmd.args(args).output()!
+    for line in "{o.error_text()}{o.text()}".lines() {
+        if line.starts_with("run ") or line.starts_with("FAIL ") or line.contains("error: ") {
+            println(line)
+        } else if line.contains(" passed, ") {
+            println(line[0..line.find(" (") ?? line.len()])
+        }
+    }
+}
+
+// Makes `out/librt.a`, or the like, from C.
+fn library(dir: String, text: str) {
+    write_text("{dir}/lib.c", text)!
+    let made = Command.new(variable("CALX_CC") ?? String("clang")).dir(dir.copy()).args(["-c", "lib.c", "-o", "lib.o"]).output()!
+    assert(made.status.success(), made.error_text())
+    // An object is a library of one, to every linker.
+    copy("{dir}/lib.o", "{dir}/out/{if os() == "windows" { "rt.lib" } else { "librt.a" }}")!
+}
+
+fn main() {
+    let dir = temp_dir()!
+    for folder in ["methods", "exports", "linked", "out"] {
+        make_dir_all("{dir}/{folder}")!
+    }
+
+    write_text("{dir}/methods/t.calx", METHODS)!
+    affected(dir.copy(), "a call on a dyn", "methods")
+    // out: -- a call on a dyn
+    // out: run   asks: it hasn't run before
+    // out: run   alone: it hasn't run before
+    // out: 2 passed, 0 failed
+    let age = "    fn age(self) -> i32\n"
+    let leg = "    fn leg(self) -> i32\n"
+    let moved = METHODS.replace("{age}{leg}", "{leg}{age}")
+    write_text("{dir}/methods/t.calx", moved.replace("p.age()", "p.leg()"))!
+    affected(dir.copy(), "the other method, in the place the first had", "methods")
+    // out: -- the other method, in the place the first had
+    // out: run   asks: `dyn Pet` changed
+    // out: FAIL  asks: exit status 101
+    // out: 0 passed, 1 failed, 1 unchanged
+
+    write_text("{dir}/exports/calx.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[c]\nsources = [\"x.c\"]\n")!
+    let c = "#import \"plus.h\"\nint cb_one(void);\nint cb_two(void);\nint ask_back(void) \{ return cb_one() + PLUS; \}\n"
+    write_text("{dir}/exports/x.c", c)!
+    // One the package's folder doesn't have as a header, so only the `#import` says it's used.
+    write_text("{dir}/exports/plus.h", "#import \"more/plus.inc\"\n")!
+    make_dir_all("{dir}/exports/more")!
+    write_text("{dir}/exports/more/plus.inc", "#define PLUS 0\n")!
+    write_text("{dir}/exports/t.calx", EXPORTS)!
+    affected(dir.copy(), "what C calls", "exports")
+    // out: -- what C calls
+    // out: run   calls_back: it hasn't run before
+    // out: run   alone: it hasn't run before
+    // out: 2 passed, 0 failed
+    write_text("{dir}/exports/t.calx", EXPORTS.replace("cb_one", "cb_new").replace("cb_two", "cb_one").replace("cb_new", "cb_two"))!
+    affected(dir.copy(), "the names change places", "exports")
+    // out: -- the names change places
+    // out: run   calls_back: `first` changed, and 1 more
+    // out: FAIL  calls_back: exit status 101
+    // out: 0 passed, 1 failed, 1 unchanged
+    write_text("{dir}/exports/t.calx", EXPORTS)!
+    affected(dir.copy(), "back", "exports")
+    // out: -- back
+    // out: 0 passed, 0 failed, 2 unchanged
+    write_text("{dir}/exports/more/plus.inc", "#define PLUS 1\n")!
+    affected(dir.copy(), "a header C imports", "exports")
+    // out: -- a header C imports
+    // out: run   calls_back: `ask_back` changed
+    // out: FAIL  calls_back: exit status 101
+    // out: 0 passed, 1 failed, 1 unchanged
+
+    write_text("{dir}/linked/t.calx", LINKED)!
+    library(dir.copy(), "int extra(int x) \{ return x + 1; \}\n")
+    affected(dir.copy(), "a library named as the system's", "linked")
+    // out: -- a library named as the system's
+    // out: run   calls_c: it hasn't run before
+    // out: run   alone: it hasn't run before
+    // out: 2 passed, 0 failed
+    library(dir.copy(), "int extra(int x) \{ return x + 7; \}\n")
+    affected(dir.copy(), "another of its name", "linked")
+    // out: -- another of its name
+    // out: run   calls_c: `extra` changed
+    // out: FAIL  calls_c: exit status 101
+    // out: 0 passed, 1 failed, 1 unchanged
+    remove_dir_all(dir)!
+}

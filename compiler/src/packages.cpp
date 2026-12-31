@@ -1225,8 +1225,12 @@ std::vector<std::string> quoted_includes(std::string_view text) {
         if (i == end || text[i] != '#') continue;
         i++;
         skip();
-        if (text.compare(i, 7, "include") != 0) continue;
-        i += 7;
+        std::size_t word = 0;
+        for (std::string_view name : {"include_next", "include", "import", "embed"}) {
+            if (!word && text.compare(i, name.size(), name) == 0) word = name.size();
+        }
+        if (!word) continue;
+        i += word;
         skip();
         std::size_t close = i < end && text[i] == '"' ? text.find('"', i + 1) : std::string::npos;
         if (close < end) out.emplace_back(text.substr(i + 1, close - i - 1));

@@ -2149,6 +2149,26 @@ std::string json_field(const std::string& line, std::string_view key) {
     return out;
 }
 
+// A line a failed test wrote, without the place it names: `panic at t.calx:3:5: ...`, `..., at t.calx:3`.
+std::string without_place(std::string l) {
+    auto digits = [&](std::size_t at) {
+        while (at + 1 < l.size() && l[at] == ':' && l[at + 1] >= '0' && l[at + 1] <= '9') {
+            at++;
+            while (at < l.size() && l[at] >= '0' && l[at] <= '9') at++;
+        }
+        return at;
+    };
+    if (l.rfind("panic at ", 0) == 0) {
+        std::size_t file = l.find(".calx:");
+        if (file != std::string::npos) l.erase(5, digits(file + 5) - 5);
+        return l;
+    }
+    std::size_t at = l.rfind(", at ");
+    std::size_t file = at == std::string::npos ? at : l.find(".calx:", at);
+    if (file != std::string::npos && digits(file + 5) == l.size()) l.erase(at);
+    return l;
+}
+
 // `calx test --compare`: this compiler runs the tests four ways, and each has to give the same in all
 // of them. Where a panic came from is left out, since a release build has inlined some of it.
 int compare_tests(const Options& opt, int argc, char** argv) {
@@ -2171,6 +2191,7 @@ int compare_tests(const Options& opt, int argc, char** argv) {
         std::string result;
         std::vector<std::string> lines;
         std::string status;
+        std::vector<std::string> compared;  // the lines, as they're compared
     };
     std::unordered_map<std::string, std::vector<Got>> got;
     std::error_code ec;
@@ -2190,10 +2211,16 @@ int compare_tests(const Options& opt, int argc, char** argv) {
         std::vector<std::string> quiet = args;
         quiet.insert(quiet.begin() + 2, "--json");
         std::string out = (dir / (unique_stamp() + ".json")).string();
-        int status = run_to_file(quiet, out);
+#ifndef _WIN32
+        begin_timed_tests();
+#endif
+        int status = run_tests_to_file(quiet, out);
         std::string text;
         read_file(out, text);
         fs::remove(out, ec);
+#ifndef _WIN32
+        end_timed_tests();
+#endif
         bool ended = false;
         std::vector<std::string> seen;
         for (std::size_t at = 0; at < text.size();) {
@@ -2203,7 +2230,7 @@ int compare_tests(const Options& opt, int argc, char** argv) {
             if (line.rfind("{\"schema\":1,\"passed\":", 0) == 0) ended = true;
             if (line.rfind("{\"schema\":1,\"file\":", 0) != 0) continue;
             std::string name = json_field(line, "test");
-            Got g{json_field(line, "result"), {}, {}};
+            Got g{json_field(line, "result"), {}, {}, {}};
             auto code = line.find("\"status\":");
             if (code != std::string::npos) {
                 code += 9;
@@ -2228,7 +2255,10 @@ int compare_tests(const Options& opt, int argc, char** argv) {
                         if (there != std::string::npos) l.erase(there, way.size());
                     }
                 }
-                if (g.result != "failed" || l.rfind("\tat ", 0) != 0) g.lines.push_back(std::move(l));
+                if (g.result != "failed" || l.rfind("\tat ", 0) != 0) {
+                    g.compared.push_back(g.result == "failed" ? without_place(l) : l);
+                    g.lines.push_back(std::move(l));
+                }
                 o = e + 1;
             }
             seen.push_back(name);
@@ -2253,9 +2283,10 @@ int compare_tests(const Options& opt, int argc, char** argv) {
         const std::vector<Got>& all = got[name];
         std::size_t other = 0, line = 0;
         for (std::size_t w = 1; w < all.size() && !other; w++) {
-            if (all[w].result == all[0].result && all[w].status == all[0].status && all[w].lines == all[0].lines) continue;
+            const auto &one = all[0].compared, &two = all[w].compared;
+            if (all[w].result == all[0].result && all[w].status == all[0].status && two == one) continue;
             other = w;
-            while (line < all[0].lines.size() && line < all[w].lines.size() && all[0].lines[line] == all[w].lines[line]) line++;
+            while (line < one.size() && line < two.size() && one[line] == two[line]) line++;
         }
         auto shown = [&](std::size_t w) {
             if (line < all[w].lines.size()) return all[w].lines[line];

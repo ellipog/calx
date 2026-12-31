@@ -154,6 +154,10 @@ bool timed_tests_interrupted();
 void end_timed_tests();
 #endif
 
+// Runs a `calx test` so, for `--compare`. It ends with this process: on Windows through a job, and elsewhere,
+// between `begin_timed_tests` and `end_timed_tests`, it's passed the signal that interrupts this one.
+int run_tests_to_file(const std::vector<std::string>& argv, const std::string& output);
+
 // Runs a program with its standard input read from the file `input`, and its standard output and
 // error written to the files `output` and `errors`. With `any_repository`, it's git, asked about the
 // repository of the folder it's told, not the one this process was started for, as from a hook. With

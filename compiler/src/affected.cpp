@@ -203,13 +203,14 @@ ForeignCode foreign_code(Target target, const Linking& linking) {
         }
     }
     for (const std::string& lib : linking.libraries) {
-        // The system's C library is the system's, as its kernel is.
-        if (lib == "c" || lib == "m" || lib == "pthread" || lib == "dl" || lib == "rt") continue;
         Linking one;
         one.libraries = {lib};
         one.folders = linking.folders;
+        std::vector<std::string> files = library_files(target, one);
+        // The system's C library is the system's, as its kernel is, unless a folder has one of its name.
+        if (files.empty() && (lib == "c" || lib == "m" || lib == "pthread" || lib == "dl" || lib == "rt")) continue;
         bool seen = false;
-        for (const std::string& f : library_files(target, one)) {
+        for (const std::string& f : files) {
             std::string text = file(f);
             // One that only says which DLL to load, or which of the system's.
             bool stub = f.size() > 4 && f.compare(f.size() - 4, 4, ".tbd") == 0;
