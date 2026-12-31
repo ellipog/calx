@@ -1,0 +1,92 @@
+// The input deliberately breaks the single-line raw string rule. Check the compiler's
+// recovery without asking the editor grammar to recover at exactly the same token.
+// mode: once
+// file: main.calx
+import std.env.{script, variable}
+import std.fs.{read_text}
+import std.json.{parse}
+import std.path.{join, parent_dir}
+import std.process.{Command}
+
+fn main() {
+    let dir = parent_dir(script()!)!
+    let input = read_text(join(dir, "broken.txt"))!!
+    let calx = variable("CALX") ?? String("calx")
+    let cmd = Command.new(calx).dir(dir).args(["check", "--stdin", "broken.calx"])
+    let plain = cmd.copy().input_text(input.copy()).output()!
+    let editor = cmd.arg("--json").input_text(input.copy()).output()!
+    assert(plain.status.code == some(1) and editor.status.code == some(1))
+    let text = plain.error_text()
+    let errors = editor.text().lines()
+    var count = 0usize
+    for (i, line) in input.lines().enumerate() {
+        if let (_, message) = line.split_once("// expect: ") {
+            let d = parse(errors[count])!
+            let col = d.pointer("/range/start/character")!.as_i64()! + 1
+            assert(d.get("severity")!.as_str()! == "error")
+            assert(d.get("file")!.as_str()!.ends_with("broken.calx"))
+            assert(d.pointer("/range/start/line")!.as_i64()! == i64.wrap(i))
+            assert(d.get("message")!.as_str()!.starts_with(message))
+            assert(text.contains("broken.calx:{i + 1}:{col}: error: {message}"))
+            count += 1
+        }
+    }
+    assert(count == 16 and errors.len() == count)
+    println("ok")    // out: ok
+}
+
+// file: broken.txt
+// Recover a broken raw string as one token. Keep the syntax error after it.
+fn main() {
+    let items = #"{items:[    // expect: unclosed raw string
+        {slot:0b,id:"stick"},
+        {slot:50b,id:"stick"}
+    ]}"#
+    println(items)
+    let one = 1
+    assert(one == 1)
+    let = 1    // expect: expected a pattern
+
+    // A shorter mark is text and the quote before an interpolation is not the end.
+    let text = ##"first    // expect: unclosed raw string
+        holds "# and "##{one}
+    last"##; let = 2    // expect: expected a pattern
+    println(text)
+
+    // The second string is a separate argument after the inner call.
+    assert(String(#"{items:[    // expect: unclosed raw string
+        {id:"book"}
+    ]}"#).len() > 0, "missing item")
+    let = 3    // expect: expected a pattern
+}
+
+fn missing() {
+    let unfinished = #"no end    // expect: unclosed raw string
+    println("# example")
+    let other = #"later"#
+    println(other)
+    let = 4    // expect: expected a pattern
+}
+
+fn separate() {
+    let unfinished = #"no end    // expect: unclosed raw string
+    println("# note")    // A stray " in a comment must not change recovery.
+    let = 5    // expect: expected a pattern
+}
+
+fn argument() {
+    let triple = (#"unfinished    // expect: unclosed raw string
+        , "#) ordinary", "more")
+    let = 6    // expect: expected a pattern
+    let pair = (#"unfinished    // expect: unclosed raw string
+        ,
+        "#) ordinary")
+    let = 7    // expect: expected a pattern
+}
+
+fn comment() {
+    let items = #"{items:[    // expect: unclosed raw string
+        {id:"book"}
+    ]}"# // try "foo"
+    let = 8    // expect: expected a pattern
+}
