@@ -3,7 +3,7 @@
 // other module of theirs imports one. This reads what each imports.
 import std.fs.{read_text, walk}
 
-const PACKAGES: [str; 1] = ["media"]
+const PACKAGES: [str; 2] = ["media", "ffmpeg"]
 
 // Modules, a folder of them, and one function in a module that isn't made up.
 const MADE_UP: [str; 6] = ["media.synthetic", "media.audio_synthetic", "media.fake", "media.picture.scene", "ffmpeg.sample", "winmedia.scripted"]

@@ -55,8 +55,8 @@
 //   new, as every build's is. On Windows such a test runs only in CI, whose runners don't ask, and
 //   is skipped elsewhere, saying so.
 // - `// needs: PROGRAM` marks a test that runs PROGRAM, a tool Calx doesn't need, such as `rustc`
-//   for a Rust host of a static library. Where `PROGRAM --version` doesn't run, it's skipped, saying
-//   so.
+//   for a Rust host of a static library. Where neither `PROGRAM --version` nor `PROGRAM -version`,
+//   which is how ffmpeg says it, runs, it's skipped, saying so.
 // - `// simulator: TEXT` marks a test that runs something on the iOS simulator, which takes a Mac
 //   with Xcode. It finds the simulator in CALX_SIMULATOR, the UDID `xcrun simctl` takes, of one
 //   that this started for the run, or found running. Elsewhere, or without one, such a test is skipped,
@@ -490,6 +490,13 @@ fn lacks(t: Test, missing: List<String>) -> String? {
     return none
 }
 
+fn says_version(program: String, option: str) -> bool {
+    return match Command.new(program.copy()).arg(String(option)).output() {
+        ok(o) => o.status.success(),
+        err(_) => false,
+    }
+}
+
 // Paths with `/` only, which every system's calls take.
 fn slashes(s: String) -> String {
     return s.replace("\\", "/")
@@ -690,11 +697,7 @@ fn main() {
     for t in tests {
         for program in t.needs {
             if not found.contains(program) and not missing.contains(program) {
-                let runs = match Command.new(program.copy()).arg("--version").output() {
-                    ok(o) => o.status.success(),
-                    err(_) => false,
-                }
-                if runs {
+                if says_version(program, "--version") or says_version(program, "-version") {
                     found.push(program.copy())
                 } else {
                     missing.push(program.copy())

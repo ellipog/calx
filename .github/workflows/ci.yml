@@ -552,6 +552,17 @@ jobs:
       # its TXT record. On Windows the tests run beside Windows' own responder already. On macOS
       # it runs as root, since the runner's programs haven't the permission for the local network
       # that macOS asks for (TN3179), and root needs none.
+      # No runner image has FFmpeg, so the shards skip the tests of packages/ffmpeg that need it. They
+      # run here, on one of them.
+      - name: The ffmpeg package with FFmpeg
+        if: matrix.shard == matrix.shards && runner.os == 'Linux' && runner.arch == 'X64'
+        shell: bash
+        run: |
+          set -eu
+          sudo apt-get update -qq > /dev/null
+          sudo apt-get install -y -qq --no-install-recommends ffmpeg > /dev/null
+          ffmpeg -version | head -1
+          "$CALX_BIN" run --release tests/run.calx -- --modes debug,release --work-dir "$PWD/build/test-work" tests/packages/ffmpeg_files.calx tests/packages/ffmpeg_mux.calx tests/packages/ffmpeg_saved.calx
       - name: mDNS with avahi and Bonjour
         if: matrix.shard == matrix.shards && ((runner.os == 'Linux' && runner.arch == 'X64') || runner.os == 'macOS')
         shell: bash

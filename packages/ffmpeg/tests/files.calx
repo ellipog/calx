@@ -1,0 +1,806 @@
+// Files that were cut short or damaged, files joined into one, and sound in step with the picture.
+// tests/packages/ffmpeg_files.calx runs these.
+module tests.files
+
+import aac
+import decode.{check, Pictures, sound}
+import h264
+import join.{join}
+import media.encoder.{Format}
+import media.packet.{Packet}
+import media.time.{Rate, Round, TICKS}
+import mend.{mend, Saved}
+import mux.{AudioTrack, Clip, Container, Sound, VideoTrack}
+import probe.{frames, Kind, packets, Packed, probe, Tag}
+import sample
+import sample.{Folder, Video}
+import std.bytes.{f64_be, set_f64_be, u32_be}
+import std.fs
+import tools.{file_url, find, MediaError, Tools}
+
+fn ntsc(first: u64, count: u32) -> Video {
+    return Video { width: 128, height: 96, rate: Rate { num: 60000, den: 1001 }, count: count, b_frames: 2, keyframe_every: 10, first: first }
+}
+
+fn video_only(container: Container) -> Clip {
+    return Clip { container: container, video: some(VideoTrack { scale: 60000 }), audio: [], tags: [] }
+}
+
+fn name_of(container: Container) -> str {
+    return match container {
+        Mp4 => "a.mp4",
+        Pieces => "b.mp4",
+        Matroska => "c.mkv",
+    }
+}
+
+fn pictures(t: Tools, at: String) -> List<u64> ! MediaError {
+    var d = try Pictures.open(t, at, Format.Nv12)
+    var out = List<u64>()
+    while let p = try d.next() {
+        out.push(sample.number_in(p))
+    }
+    return out
+}
+
+fn counted(from: u64, to: u64) -> List<u64> {
+    var out = List<u64>()
+    for n in from..to {
+        out.push(n)
+    }
+    return out
+}
+
+// 05-FF-RESTORE. Fragmented MP4 and Matroska are what a recorder that may be stopped writes, so one cut
+// short has everything up to the cut. What's saved is whole, starts at the start and has no picture that
+// wasn't there, and the file it came from is as it was.
+@test
+fn a_file_cut_short_is_saved_up_to_the_cut() ! MediaError {
+    let t = try find()
+    let folder = try Folder.new()
+    let video = try sample.encode(t, ntsc(0, 40))
+    for container in [Container.Pieces, Container.Matroska] {
+        let name = name_of(container)
+        let at = folder.at(String(name))
+        _ = try sample.write(t, at, video_only(container), video)
+        let bytes = fs.read(at)!
+        for (part, least) in [(3usize, 20usize), (2, 10), (1, 0)] {
+            let from = folder.at("cut{part}.{name}")
+            fs.write(from, bytes[..bytes.len() * part / 4])!
+            let to = folder.at("saved{part}.{name}")
+            match mend(t, from, to) {
+                ok(Saved(s)) => {
+                    let there = try pictures(t, to)
+                    // The cut can take a picture that's shown before the last one that's left.
+                    let last = usize.wrap(there[there.len() - 1]) + 1
+                    assert(there[..there.len() - 1] == counted(0, u64(there.len()) - 1) and last <= there.len() + 2, "{name} {part}/4: {there}")
+                    assert(there.len() >= least, "{name} {part}/4: {there}")
+                    assert(s.pictures == u64(there.len()) and s.of >= s.pictures and not s.problems.is_empty(), "{s}")
+                    assert((try check(t, to)).is_whole())
+                }
+                ok(Whole) => panic("{part}/4 of {name} is said to be whole"),
+                // A quarter can end before the second keyframe, and then there's nothing to save.
+                err(Damaged(_)) => assert(least == 0 and not fs.exists(to), "{name} {part}/4"),
+                err(e) => fail e,
+            }
+            assert(fs.read(from)! == bytes[..bytes.len() * part / 4])
+        }
+    }
+}
+
+// Bytes changed in the middle, in one picture: everything up to the keyframe before it is kept.
+@test
+fn damage_in_the_middle_costs_what_follows() ! MediaError {
+    let t = try find()
+    let folder = try Folder.new()
+    let video = try sample.encode(t, ntsc(0, 40))
+    for container in [Container.Mp4, Container.Pieces, Container.Matroska] {
+        let name = name_of(container)
+        let at = folder.at(String(name))
+        _ = try sample.write(t, at, video_only(container), video)
+        // The 25th packet, which is after the third keyframe.
+        let s = try mended(t, folder, name, video[24])
+        assert(s.pictures == 20 and s.of == 40, "{name}: {s}")
+        assert(try pictures(t, folder.at("saved.{name}")) == counted(0, 20))
+    }
+}
+
+/// Changes a few bytes of a packet in `name`, and mends that as `saved.NAME`.
+fn mended(t: Tools, folder: Folder, name: String, packet: Packet) -> Saved ! MediaError {
+    let hurt = h264.with_lengths(packet.data)
+    var bytes = fs.read(folder.at(name))!
+    let place = find_in(bytes, hurt)!
+    for i in 0usize..8 {
+        bytes[place + i] = 0xff
+    }
+    let from = folder.at("hurt.{name}")
+    fs.write(from, bytes)!
+    assert(not (try check(t, from)).is_whole(), name)
+    match try mend(t, from, folder.at("saved.{name}")) {
+        Saved(s) => return s,
+        Whole => panic("{name} is said to be whole"),
+    }
+}
+
+// With a damaged name FFmpeg can skip the third piece. With a damaged length it can
+// stop reading altogether. Either way the packets it does give us decode cleanly.
+@test
+fn a_lost_piece_is_not_a_whole_file() ! MediaError {
+    let t = try find()
+    let folder = try Folder.new()
+    let at = folder.at("pieces.mp4")
+    let v = Video { width: 128, height: 96, rate: Rate { num: 30 }, count: 180, b_frames: 0, keyframe_every: 30 }
+    _ = try sample.write(t, at, video_only(Container.Pieces), try sample.encode(t, v))
+    assert((try check(t, at)).is_whole())
+    let bytes = fs.read(at)!
+    let name = "moof".to_bytes()
+    var places = List<usize>()
+    for i in 4..bytes.len() - 4 {
+        if bytes[i] == name[0] and bytes[i..i + 4] == name {
+            places.push(i)
+        }
+    }
+    assert(places.len() == 6, "{places}")
+    // A media box with size zero extends to EOF. In the middle of a fragmented
+    // recording that can hide later pieces from the demuxer.
+    let third = places[2] - 4
+    let payload = third + usize(u32_be(bytes, third))
+    assert(bytes[payload + 4..payload + 8] == "mdat".to_bytes())
+    var hidden = bytes.copy()
+    for i in payload..payload + 4 {
+        hidden[i] = 0
+    }
+    let lost = folder.at("open-ended.mp4")
+    fs.write(lost, hidden)!
+    assert(not (try check(t, lost)).is_whole(), "unaccounted media after the third fragment")
+    match mend(t, lost, folder.at("prefix.mp4")) {
+        ok(Whole) => panic("missed later fragments"),
+        ok(Saved(s)) => assert(s.pictures > 0 and s.pictures <= 90),
+        err(Damaged(_)) => {},
+        err(e) => fail e,
+    }
+    assert(fs.read(lost)! == hidden)
+    for width in [4usize, 8usize, 0usize] {
+        let from = folder.at("broken{width}.mp4")
+        let to = folder.at("saved{width}.mp4")
+        let joined = folder.at("joined{width}.mp4")
+        var hurt = bytes.copy()
+        let end = places[2] + 4
+        if width == 0 {
+            for i in end - 8..end {
+                hurt[i] = 0
+            }
+        } else {
+            for i in end - width..end {
+                hurt[i] = 0xff
+            }
+        }
+        fs.write(from, hurt)!
+        let c = try check(t, from)
+        assert(not c.is_whole() and not c.problems.is_empty(), "{width}: {c.streams}")
+        match mend(t, from, to) {
+            ok(Whole) => panic("missing piece in {from}"),
+            ok(Saved(s)) => {
+                assert(s.pictures > 0 and s.pictures <= 60, "{s}")
+                assert(try pictures(t, to) == counted(0, s.pictures))
+            }
+            err(Damaged(_)) => assert(not fs.exists(to)),
+            err(e) => fail e,
+        }
+        match join(t, [from.copy(), at.copy()], joined) {
+            err(Damaged(_)) => assert(not fs.exists(joined)),
+            err(e) => fail e,
+            ok(_) => panic("joined across a lost piece"),
+        }
+        assert(fs.read(from)! == hurt)
+    }
+}
+
+// A broken SimpleBlock can leave later clusters readable, even ones that start
+// with a picture which depends on the missing block.
+@test
+fn a_copy_stops_before_a_skipped_matroska_block() ! MediaError {
+    let t = try find()
+    let folder = try Folder.new()
+    for (every, hit) in [(300u32, 60usize), (30, 75)] {
+        let at = folder.at("plain{every}.mkv")
+        let from = folder.at("broken{every}.mkv")
+        let to = folder.at("saved{every}.mkv")
+        let v = Video { width: 128, height: 96, rate: Rate { num: 30 }, count: 420, b_frames: 0, keyframe_every: every }
+        let video = try sample.encode(t, v)
+        _ = try sample.write(t, at, video_only(Container.Matroska), video)
+        assert((try check(t, at)).is_whole())
+        var bytes = fs.read(at)!
+        let data = h264.with_lengths(video[hit].data)
+        let place = find_in(bytes, data)!
+        let width: usize = if data.len() + 4 < 127 { 1 } else if data.len() + 4 < 16383 { 2 } else { 3 }
+        assert(bytes[place - 5 - width] == 0xa3)
+        for i in place - 4 - width..place {
+            bytes[i] = 0xff
+        }
+        fs.write(from, bytes)!
+        assert(not (try check(t, from)).is_whole())
+        match mend(t, from, to) {
+            ok(Whole) => panic("skipped a damaged block in {from}"),
+            ok(Saved(s)) => {
+                assert(every == 30 and s.pictures == 60, "{every}: {s}")
+                assert(try pictures(t, to) == counted(0, 60))
+            }
+            err(Damaged(_)) => assert(every == 300 and not fs.exists(to)),
+            err(e) => fail e,
+        }
+        assert(fs.read(from)! == bytes)
+    }
+}
+
+// 180 pictures with a keyframe every 30, and sound beside them, which is in the same pieces and clusters.
+fn with_sound(t: Tools, at: String, container: Container) ! MediaError {
+    let v = Video { width: 128, height: 96, rate: Rate { num: 30 }, count: 180, b_frames: 0, keyframe_every: 30 }
+    var all = try sample.encode(t, v)
+    let bytes = sample.bytes_of(sample.beeps(48000, 1, 288000, []))
+    for i in 0usize..60 {
+        let from = i64.wrap(i) * TICKS / 10
+        all.push(Packet { id: 0, track: 1, key: true, pts: from, dts: from, duration: 0, data: bytes[i * 9600..(i + 1) * 9600] })
+    }
+    _ = try sample.write(t, at, Clip {
+        container: container, video: some(VideoTrack { scale: 90000 }), tags: [],
+        audio: [AudioTrack { sound: Sound.Int16, rate: 48000, channels: 1, aac_bits: 96000 }],
+    }, all)
+}
+
+// Where `name` is in `all`, each time.
+fn places_of(all: List<u8>, name: List<u8>) -> List<usize> {
+    var out = List<usize>()
+    for i in 0..all.len() - name.len() {
+        if all[i] == name[0] and all[i..i + name.len()] == name {
+            out.push(i)
+        }
+    }
+    return out
+}
+
+// The index of one track in a piece, or a block in a cluster, can be lost while all of the rest is fine. The
+// sound that's still there is no excuse for the pictures that aren't.
+@test
+fn pictures_lost_beside_whole_sound_are_noticed() ! MediaError {
+    let t = try find()
+    let folder = try Folder.new()
+    for (container, mark) in [(Container.Pieces, "traf".to_bytes()), (Container.Matroska, [0x1F, 0x43, 0xB6, 0x75])] {
+        let name = name_of(container)
+        let at = folder.at(String(name))
+        try with_sound(t, at, container)
+        assert((try check(t, at)).is_whole(), name)
+        let bytes = fs.read(at)!
+        let there = places_of(bytes, mark)
+        // The fifth is the third piece's, which has the pictures from 60, and a cluster is up to a second.
+        assert(there.len() > 5, "{name}: {there}")
+        for (n, most) in [(0usize, 0u64), (4, if container == Container.Pieces { 60 } else { 120 })] {
+            var hurt = bytes.copy()
+            hurt[there[n]] = b'x'
+            let from = folder.at("hurt{n}.{name}")
+            let to = folder.at("saved{n}.{name}")
+            fs.write(from, hurt)!
+            let c = try check(t, from)
+            assert(not c.is_whole() and c.gap != none, "{name} {n}: {c.streams}")
+            match mend(t, from, to) {
+                ok(Whole) => panic("{name} {n} is said to be whole"),
+                ok(Saved(s)) => {
+                    assert(s.pictures <= most and try pictures(t, to) == counted(0, s.pictures), "{name} {n}: {s}")
+                }
+                err(Damaged(_)) => assert(not fs.exists(to), "{name} {n}"),
+                err(e) => fail e,
+            }
+            assert(fs.read(from)! == hurt)
+        }
+    }
+}
+
+// Bytes taken out of the first part of a file. What comes after decodes, and isn't the start of anything.
+@test
+fn what_comes_after_the_damage_isnt_saved() ! MediaError {
+    let t = try find()
+    let folder = try Folder.new()
+    for container in [Container.Pieces, Container.Matroska] {
+        let name = name_of(container)
+        let at = folder.at(String(name))
+        try with_sound(t, at, container)
+        let bytes = fs.read(at)!
+        for part in 1usize..12 {
+            let cut = bytes.len() * part / 40
+            var hurt = bytes[..cut].copy()
+            hurt.extend(bytes[cut + 75..])
+            let from = folder.at("hurt{part}.{name}")
+            let to = folder.at("saved{part}.{name}")
+            fs.write(from, hurt)!
+            match mend(t, from, to) {
+                ok(Whole) => panic("{name} {part} is said to be whole"),
+                ok(Saved(s)) => assert(s.pictures > 0 and try pictures(t, to) == counted(0, s.pictures), "{name} {part}: {s}"),
+                err(Damaged(_)) => assert(not fs.exists(to), "{name} {part}"),
+                err(e) => fail e,
+            }
+        }
+    }
+}
+
+// All of the pictures are gone, and some of the sound isn't. That's nothing saved.
+@test
+fn sound_alone_isnt_a_saved_video() ! MediaError {
+    let t = try find()
+    let folder = try Folder.new()
+    let at = folder.at("a.mkv")
+    try with_sound(t, at, Container.Matroska)
+    var bytes = fs.read(at)!
+    // Every block of the first track gets a track number that nothing has, and then FFmpeg leaves it out.
+    for i in 0..bytes.len() - 8 {
+        if bytes[i] == 0xA3 and ((bytes[i + 1] & 0x80 != 0 and bytes[i + 2] == 0x81) or (bytes[i + 1] & 0xC0 == 0x40 and bytes[i + 3] == 0x81)) {
+            bytes[i + (if bytes[i + 1] & 0x80 != 0 { 2usize } else { 3 })] = 0x89
+        }
+    }
+    let from = folder.at("hurt.mkv")
+    fs.write(from, bytes)!
+    match mend(t, from, folder.at("to.mkv")) {
+        err(Damaged(_)) => {}
+        err(e) => fail e,
+        ok(m) => panic("{m}"),
+    }
+    assert(folder.names() == ["a.mkv", "hurt.mkv"], "{folder.names()}")
+}
+
+// A timecode is a stream with nothing to decode. The file is whole, and is joined and saved without it.
+@test
+fn a_timecode_is_no_damage() ! MediaError {
+    let t = try find()
+    let folder = try Folder.new()
+    let plain = folder.at("plain.mp4")
+    let at = folder.at("timecode.mp4")
+    let video = try sample.encode(t, ntsc(0, 40))
+    _ = try sample.write(t, plain, video_only(Container.Mp4), video)
+    _ = try t.run(["-i", file_url(plain), "-c", "copy", "-timecode", "01:00:00:00", file_url(at)])
+    assert((try probe(t, at)).streams.len() == 2)
+    assert((try check(t, at)).is_whole())
+    let j = try join(t, [at.copy(), at.copy()], folder.at("joined.mp4"))
+    assert(j.packets == 80 and j.info.of(Kind.Video).len() == 1, "{j}")
+    let s = try mended(t, folder, "timecode.mp4", video[24])
+    assert(s.pictures == 20 and try pictures(t, folder.at("saved.timecode.mp4")) == counted(0, 20), "{s}")
+}
+
+// What a recorder that was killed left behind takes the name it was to have, and stays as it is.
+@test
+fn what_was_left_can_take_its_own_name() ! MediaError {
+    let t = try find()
+    let folder = try Folder.new()
+    let at = folder.at("a.mkv")
+    _ = try sample.write(t, at, video_only(Container.Matroska), try sample.encode(t, ntsc(0, 40)))
+    let bytes = fs.read(at)!
+    fs.remove_file(at)!
+    let left = folder.at("a.mkv.part")
+    fs.write(left, bytes[..bytes.len() * 3 / 4])!
+    match try mend(t, left, at) {
+        Saved(s) => assert(s.pictures >= 20 and try pictures(t, at) == counted(0, s.pictures), "{s}"),
+        Whole => panic("it was cut"),
+    }
+    assert(fs.read(left)! == bytes[..bytes.len() * 3 / 4])
+    assert(folder.names() == ["a.mkv", "a.mkv.part"], "{folder.names()}")
+}
+
+// Pictures that come when they come can be closer together than the file's rate.
+@test
+fn uneven_times_are_no_damage() ! MediaError {
+    let t = try find()
+    let folder = try Folder.new()
+    var video = try sample.encode(t, Video { width: 128, height: 96, rate: Rate { num: 60 }, count: 120, b_frames: 0, keyframe_every: 30 })
+    for i in 0..video.len() {
+        // Up to 12 ms late, and in order.
+        video[i].pts += i64.wrap(i * 7 % 13) * TICKS / 1000
+        video[i].dts = video[i].pts
+    }
+    for container in [Container.Mp4, Container.Pieces, Container.Matroska] {
+        let name = name_of(container)
+        let at = folder.at(String(name))
+        _ = try sample.write(t, at, video_only(container), video)
+        assert((try check(t, at)).is_whole() and try pictures(t, at) == counted(0, 120), name)
+    }
+}
+
+/// The packets so much later.
+fn later(all: List<Packet>, ticks: i64) -> List<Packet> {
+    var out = all.copy()
+    for i in 0..out.len() {
+        out[i].pts += ticks
+        out[i].dts += ticks
+    }
+    return out
+}
+
+// A file whose first packet isn't at 0 loses no more than another. Here the pictures start 41 frames in,
+// which is no whole number of microseconds, and in the second round the sound comes before them.
+@test
+fn a_file_that_starts_late_is_saved_up_to_the_damage() ! MediaError {
+    let t = try find()
+    let folder = try Folder.new()
+    let v = ntsc(0, 40)
+    let video = later(try sample.encode(t, v), v.rate.time_of(41)!)
+    for (container, has_sound) in [(Container.Mp4, false), (Container.Pieces, true), (Container.Matroska, false), (Container.Matroska, true), (Container.Mp4, true)] {
+        let name = "{has_sound} {name_of(container)}"
+        var clip = video_only(container)
+        clip.start = some(0)
+        var all = video.copy()
+        if has_sound {
+            clip.audio = [AudioTrack { sound: Sound.Int16, rate: 48000, channels: 1 }]
+            all.push(Packet {
+                id: 0, track: 1, key: true, pts: TICKS / 5, dts: TICKS / 5, duration: 0, data: sample.bytes_of(sample.beeps(48000, 1, 48000, [])),
+            })
+        }
+        _ = try sample.write(t, folder.at(name), clip, all)
+        let first = if has_sound { 200000i64 } else { 684016 }
+        assert(((try probe(t, folder.at(name))).start! - first).abs() <= 1000, name)
+        let s = try mended(t, folder, name, video[24])
+        assert(s.pictures == 20 and s.of == 40, "{name}: {s}")
+        assert(try pictures(t, folder.at("saved.{name}")) == counted(0, 20), name)
+        assert((try probe(t, folder.at("saved.{name}"))).start == some(0), name)
+    }
+}
+
+// Units as small as a nanosecond, for as long as a film: 4,900 pictures 2 seconds apart, the 4,851st of
+// which is damaged.
+@test
+fn a_long_file_with_small_units_is_saved_up_to_the_damage() ! MediaError {
+    let t = try find()
+    let folder = try Folder.new()
+    var video = try sample.encode(t, Video { width: 64, height: 64, rate: Rate { num: 1 }, count: 4900, b_frames: 0, keyframe_every: 100 })
+    for i in 0..video.len() {
+        video[i].pts *= 2
+        video[i].dts *= 2
+        video[i].duration *= 2
+    }
+    var clip = video_only(Container.Mp4)
+    clip.video = some(VideoTrack { scale: 1000000000 })
+    _ = try sample.write(t, folder.at("a.mp4"), clip, video)
+    let s = try mended(t, folder, "a.mp4", video[4850])
+    assert(s.pictures == 4800 and s.of == 4900 and s.micros == 9600000000, "{s}")
+}
+
+fn find_in(all: List<u8>, part: List<u8>) -> usize? {
+    for i in 0..all.len() - part.len() {
+        if all[i] == part[0] and all[i..i + part.len()] == part {
+            return some(i)
+        }
+    }
+    return none
+}
+
+@test
+fn what_cant_be_saved_is_refused() ! MediaError {
+    let t = try find()
+    let folder = try Folder.new()
+    let video = try sample.encode(t, ntsc(0, 20))
+    let at = folder.at("a.mp4")
+    _ = try sample.write(t, at, video_only(Container.Mp4), video)
+    let bytes = fs.read(at)!
+    // MP4 in one piece has its index at the end. Without it nobody knows where a packet starts.
+    fs.write(folder.at("cut.mp4"), bytes[..bytes.len() / 2])!
+    fs.write_text(folder.at("words.mp4"), "this isn't a film")!
+    fs.write(folder.at("empty.mp4"), [])!
+    for name in ["cut.mp4", "words.mp4", "empty.mp4"] {
+        match mend(t, folder.at(String(name)), folder.at("to.mp4")) {
+            err(Damaged(_)) => {}
+            err(e) => fail e,
+            ok(_) => panic("{name} was mended"),
+        }
+    }
+    // A whole one needs nothing, and nothing's written.
+    match try mend(t, at, folder.at("to.mp4")) {
+        Whole => {}
+        Saved(s) => panic("{s}"),
+    }
+    assert(folder.names() == ["a.mp4", "cut.mp4", "empty.mp4", "words.mp4"], "{folder.names()}")
+}
+
+fn av(t: Tools, at: String, container: Container, v: Video, beeps: List<usize>) ! MediaError {
+    let length = usize.wrap(i64(v.count) * 48000 * v.rate.den / v.rate.num)
+    let heard = sample.beeps(48000, 2, length, beeps)
+    var all = try sample.encode(t, v)
+    all.push(Packet { id: 0, track: 1, key: true, pts: 0, dts: 0, duration: 0, data: sample.bytes_of(heard) })
+    _ = try sample.write(t, at, Clip {
+        container: container, video: some(VideoTrack { scale: 60000, title: "Screen" }),
+        audio: [AudioTrack { sound: Sound.Int16, rate: 48000, channels: 2, title: "Game", language: "eng" }],
+        tags: [Tag { name: "title", value: "Two halves" }],
+    }, all)
+}
+
+fn hashes(t: Tools, at: String, stream: u32) -> List<String> ! MediaError {
+    let there: List<Packed> = try packets(t, at, true)
+    return there.filter(|p| p.stream == stream).map(|p| p.hash.copy())
+}
+
+// 05-FF-REMUX: every packet of the parts is in the whole, byte for byte, so nothing was encoded again. The
+// second part's picture and sound start together where the first ends.
+@test
+fn files_that_fit_are_joined_as_they_are() ! MediaError {
+    let t = try find()
+    let folder = try Folder.new()
+    for container in [Container.Mp4, Container.Pieces, Container.Matroska] {
+        let name = name_of(container)
+        // One with an apostrophe and a space in it, which a list of files has to quote.
+        let a = folder.at("it's 1 {name}")
+        let b = folder.at("2 {name}")
+        let whole = folder.at("whole {name}")
+        try av(t, a, container, ntsc(0, 30), [4800])
+        try av(t, b, container, ntsc(30, 20), [4800])
+        let j = try join(t, [a.copy(), b.copy()], whole)
+        var both = try hashes(t, a, 0)
+        both.extend(try hashes(t, b, 0))
+        assert(both.len() == 50 and try hashes(t, whole, 0) == both, String(name))
+        assert(try pictures(t, whole) == counted(0, 50), String(name))
+        assert(j.starts.len() == 2 and j.starts[0] == 0, "{j.starts}")
+        // 30 frames are 500,500 microseconds.
+        assert((j.starts[1] - 500500).abs() <= 1500, "{name}: {j.starts}")
+        let list = try frames(t, whole)
+        let at30 = list[30].copy()
+        let base = j.info.streams[0].base
+        let shown = at30.pts! * 1000000 * base.num / base.den
+        assert((shown - j.starts[1]).abs() <= 1000, "{name}: {shown} {j.starts}")
+        // The beep of the second is 100 ms after its first picture, as it was.
+        let heard = sample.beeps_in(try sound(t, whole, 0), 48000, 2)
+        assert(heard.len() == 2 and heard[0] == 4800, "{name}: {heard}")
+        let beep = i64.wrap(heard[1]) * 1000000 / 48000
+        assert((beep - shown - 100000).abs() <= 1500, "{name}: {beep} {shown}")
+        // And the names are those of the first.
+        let i = try probe(t, whole)
+        assert(i.tag("title") == some("Two halves") and i.streams[1].title() == some("Game"), "{i}")
+        assert(i.streams[1].tag("language") == some("eng"), "{i.streams[1]}")
+    }
+}
+
+// A part whose first packet isn't at 0 leaves no hole: the next still starts where it ends.
+@test
+fn where_a_part_starts_is_no_part_of_its_length() ! MediaError {
+    let t = try find()
+    let folder = try Folder.new()
+    let first = later(try sample.encode(t, ntsc(0, 30)), TICKS)
+    let second = later(try sample.encode(t, ntsc(30, 20)), TICKS / 3)
+    for container in [Container.Mp4, Container.Pieces, Container.Matroska] {
+        let name = name_of(container)
+        let (a, b) = (folder.at("1 {name}"), folder.at("2 {name}"))
+        var clip = video_only(container)
+        clip.start = some(0)
+        _ = try sample.write(t, a, clip.copy(), first)
+        _ = try sample.write(t, b, clip, second)
+        try is_joined_at(t, [a.copy(), b.copy()], folder.at("whole {name}"))
+        if container == Container.Matroska {
+            // FFmpeg writes how long it is counted from 0, and other programs from the first packet.
+            var bytes = fs.read(a)!
+            let place = find_in(bytes, [0x44, 0x89, 0x88])! + 3
+            assert(f64_be(bytes, place) == 1501.0)
+            set_f64_be(mut bytes, place, 501.0)
+            fs.write(a, bytes)!
+            assert((try probe(t, a)).micros == some(501000))
+            try is_joined_at(t, [a, b], folder.at("own {name}"))
+        }
+    }
+}
+
+/// Joins 30 frames and 20, and looks at where the 31st is.
+fn is_joined_at(t: Tools, parts: List<String>, whole: String) ! MediaError {
+    let j = try join(t, parts, whole)
+    // 30 frames are 500,500 microseconds, and Matroska's are thousands.
+    assert((j.starts[1] - 500500).abs() <= 1500, "{whole}: {j.starts}")
+    let base = j.info.streams[0].base
+    let shown = (try frames(t, whole)).map(|f| base.micros(f.pts!, Round.Near)!)
+    assert(shown.len() == 50 and shown[0] == 0, "{whole}: {shown}")
+    for i in 1..shown.len() {
+        assert((shown[i] - shown[i - 1] - 16683).abs() <= 1500, "{whole}: {i} at {shown[i]}, after {shown[i - 1]}")
+    }
+}
+
+// 05-FF-INCOMPAT: every difference is said, and nothing is written.
+@test
+fn files_that_dont_fit_are_refused() ! MediaError {
+    let t = try find()
+    let folder = try Folder.new()
+    let v = ntsc(0, 6)
+    try av(t, folder.at("a.mp4"), Container.Mp4, v, [])
+    var wide = v
+    wide.width = 192
+    try av(t, folder.at("wide.mp4"), Container.Mp4, wide, [])
+    _ = try sample.write(t, folder.at("mute.mp4"), video_only(Container.Mp4), try sample.encode(t, v))
+    // The same size, codec and profile, but encoded with other settings, which the packets don't say.
+    var plain = v
+    plain.b_frames = 0
+    try av(t, folder.at("plain.mp4"), Container.Mp4, plain, [])
+    let heard = sample.bytes_of(sample.beeps(44100, 1, 4410, []))
+    var other = try sample.encode(t, v)
+    other.push(Packet { id: 0, track: 1, key: true, pts: 0, dts: 0, duration: 0, data: heard })
+    _ = try sample.write(t, folder.at("mono.mp4"), Clip {
+        container: Container.Mp4, video: some(VideoTrack { scale: 60000 }), audio: [AudioTrack { sound: Sound.Int16, rate: 44100, channels: 1 }],
+        tags: [],
+    }, other)
+    let before = folder.names()
+    let wrong: List<(str, List<str>)> = [
+        ("wide.mp4", ["stream 0 is 128x96 and 192x96"]),
+        ("mute.mp4", ["2 streams and 1"]),
+        ("mono.mp4", ["stream 1 has 48000 samples a second and 44100", "stream 1 has 2 channels and 1"]),
+        ("plain.mp4", ["stream 0 was encoded with other settings"]),
+    ]
+    for (name, why) in wrong {
+        match join(t, [folder.at("a.mp4"), folder.at(String(name))], folder.at("out.mp4")) {
+            ok(_) => panic("{name} was joined"),
+            err(Incompatible(all)) => {
+                for w in why {
+                    assert(all.any(|d| d.ends_with(": {w}")), "{name}: {all}")
+                }
+            }
+            err(e) => fail e,
+        }
+    }
+    assert(folder.names() == before, "{folder.names()}")
+}
+
+// 05-FF-SYNC: a beep that starts with a picture still does, at the start, in the middle and at the end,
+// in each container, with the sound as it is, and encoded to AAC, whose encoder puts samples before the first.
+@test
+fn sound_stays_with_the_picture() ! MediaError {
+    let t = try find()
+    let folder = try Folder.new()
+    // 2 seconds at 30 frames a second: frame N is at sample N * 1600.
+    let v = Video { width: 64, height: 64, rate: Rate { num: 30 }, count: 60, b_frames: 2, keyframe_every: 30 }
+    let marks: List<usize> = [1, 30, 58]
+    let heard = sample.beeps(48000, 2, 96000, marks.map(|n| n * 1600))
+    let video = try sample.encode(t, v)
+    for container in [Container.Mp4, Container.Pieces, Container.Matroska] {
+        for bits in [0u32, 128000] {
+            let at = folder.at("{bits} {name_of(container)}")
+            var all = video.copy()
+            // As a capture gives it, 10 ms at a time, and both from a clock that isn't at 0.
+            let bytes = sample.bytes_of(heard)
+            for i in 0usize..200 {
+                all.push(Packet {
+                    id: 0, track: 1, key: true, pts: i64.wrap(i) * TICKS / 100, dts: i64.wrap(i) * TICKS / 100, duration: 0,
+                    data: bytes[i * 1920..(i + 1) * 1920],
+                })
+            }
+            for i in 0..all.len() {
+                all[i].pts += 1000 * TICKS
+                all[i].dts += 1000 * TICKS
+            }
+            _ = try sample.write(t, at, Clip {
+                container: container, video: some(VideoTrack {}), audio: [AudioTrack { sound: Sound.Int16, rate: 48000, channels: 2, aac_bits: bits }],
+                tags: [],
+            }, all)
+            let info = try probe(t, at)
+            let s = info.of(Kind.Audio)[0].copy()
+            assert(s.codec == (if bits == 0 { "pcm_s16le" } else { "aac" }), "{s.codec}")
+            let found = sample.beeps_in(try sound(t, at, 0), 48000, 2)
+            assert(found.len() == marks.len(), "{at}: {found}")
+            // Where the pictures with those numbers are shown, against where the beeps are heard.
+            let shown = try frames(t, at)
+            let base = info.streams[0].base
+            for i in 0..marks.len() {
+                let sees = shown[marks[i]].pts! * 48000 * base.num / base.den
+                let hears = i64.wrap(found[i]) + (s.start ?? 0) * 48000 * s.base.num / s.base.den
+                // Matroska's milliseconds are 48 samples, and AAC blurs where a tone starts.
+                let bound: i64 = (if container == Container.Matroska { 48 } else { 1 }) + (if bits == 0 { 0 } else { 96 })
+                assert((sees - hears).abs() <= bound, "{at}, mark {i}: seen at sample {sees} and heard at {hears}")
+            }
+        }
+    }
+}
+
+// Sound that stops for a while, as when a program is muted, and AAC that was encoded elsewhere.
+@test
+fn a_gap_in_the_sound_is_silence() ! MediaError {
+    let t = try find()
+    let folder = try Folder.new()
+    let heard = sample.beeps(48000, 1, 48000, [4800, 38400])
+    let bytes = sample.bytes_of(heard)
+    var all = List<Packet>()
+    for i in 0usize..100 {
+        // 200 ms of nothing at all from the middle.
+        if i < 40 or i >= 60 {
+            let at = i64.wrap(i) * TICKS / 100
+            all.push(Packet { id: 0, track: 1, key: true, pts: at, dts: at, duration: 0, data: bytes[i * 960..(i + 1) * 960] })
+        }
+    }
+    let at = folder.at("gap.mp4")
+    let w = try sample.write(t, at, Clip {
+        container: Container.Mp4, video: none, audio: [AudioTrack { sound: Sound.Int16, rate: 48000, channels: 1 }], tags: [],
+    }, all)
+    assert(w.filled == 9600, "{w.filled}")
+    assert(try sound(t, at, 0) == heard)
+}
+
+@test
+fn encoded_aac_starts_where_it_says() ! MediaError {
+    let t = try find()
+    let folder = try Folder.new()
+    let coded = try sample.aac_of(t, sample.beeps(48000, 2, 48000, [24000]), 48000, 2)
+    var all = List<Packet>()
+    // The encoder's first packet is what comes before the first sample.
+    for i in 0..coded.packets.len() {
+        let at = (i64.wrap(i) - 1) * i64(aac.SAMPLES) * TICKS / 48000
+        all.push(Packet { id: 0, track: 1, key: true, pts: at, dts: at, duration: 0, data: coded.packets[i].copy() })
+    }
+    let video = try sample.encode(t, Video { width: 64, height: 64, rate: Rate { num: 30 }, count: 30, b_frames: 0, keyframe_every: 30 })
+    all.extend(video)
+    let at = folder.at("aac.mp4")
+    _ = try sample.write(t, at, Clip {
+        container: Container.Mp4, video: some(VideoTrack {}), audio: [AudioTrack { sound: Sound.Aac(coded.config.copy()), rate: 48000, channels: 2 }],
+        tags: [],
+    }, all)
+    // The clip starts with that packet, and the first picture is shown when the first sample is heard.
+    let info = try probe(t, at)
+    let (s, v) = (info.of(Kind.Audio)[0].copy(), info.of(Kind.Video)[0].copy())
+    assert(s.start == some(0) and (v.start! * 48000 / v.base.den - 1024).abs() <= 1, "{s.start} {v.start}")
+    let found = sample.beeps_in(try sound(t, at, 0), 48000, 2)
+    assert(found.len() == 1, "{found}")
+    let hears = i64.wrap(found[0]) - v.start! * 48000 / v.base.den
+    assert((hears - 24000).abs() <= 96, "{hears}")
+}
+
+@test
+fn joining_keeps_parameter_sets_in_the_header() ! MediaError {
+    let t = try find()
+    let folder = try Folder.new()
+    let all = try sample.encode(t, Video { width: 128, height: 96, rate: Rate { num: 30 }, count: 30, b_frames: 0, keyframe_every: 15 })
+    var bare = all.copy()
+    var header = List<u8>()
+    for i in 0..all.len() {
+        var data = List<u8>()
+        for (from, to) in h264.units(all[i].data) {
+            let kind = all[i].data[from] & 31
+            if kind == 7 or kind == 8 {
+                if i == 0 {
+                    header.extend([0, 0, 0, 1])
+                    header.extend(all[i].data[from..to])
+                }
+            } else {
+                data.extend([0, 0, 0, 1])
+                data.extend(all[i].data[from..to])
+            }
+        }
+        bare[i].data = data
+    }
+    assert(h264.content(header).sets.is_whole())
+    for container in [Container.Mp4, Container.Pieces, Container.Matroska] {
+        let name = name_of(container)
+        let part = folder.at(String(name))
+        let whole = folder.at("joined {name}")
+        _ = try sample.write(t, part, Clip {
+            container: container, video: some(VideoTrack { scale: 90000, header: header.copy() }), audio: [], tags: [],
+        }, bare)
+        _ = try join(t, [part.copy(), part.copy()], whole)
+        let once = try hashes(t, part, 0)
+        var both = once.copy()
+        both.extend(once)
+        assert(both.len() == 60 and try hashes(t, whole, 0) == both, String(name))
+    }
+}
+
+@test
+fn joining_counts_aac_lead_in_only_once() ! MediaError {
+    let t = try find()
+    let folder = try Folder.new()
+    var all = try sample.encode(t, Video { width: 128, height: 96, rate: Rate { num: 30 }, count: 60, b_frames: 0, keyframe_every: 15 })
+    all.push(Packet { id: 0, track: 1, key: true, pts: 0, dts: 0, duration: 2 * TICKS, data: sample.bytes_of(sample.beeps(48000, 1, 96000, [4800])) })
+    for container in [Container.Mp4, Container.Pieces, Container.Matroska] {
+        let name = name_of(container)
+        let part = folder.at(String(name))
+        let whole = folder.at("joined {name}")
+        _ = try sample.write(t, part, Clip {
+            container: container, video: some(VideoTrack { scale: 90000 }),
+            audio: [AudioTrack { sound: Sound.Int16, rate: 48000, channels: 1, aac_bits: 128000 }], tags: [],
+        }, all)
+        let info = try probe(t, part)
+        var end: i64 = 0
+        for p in try packets(t, part, false) {
+            let base = info.streams[usize(p.stream)].base
+            end = end.max(base.micros(p.pts! + p.duration, Round.Up)! - (info.start ?? 0))
+        }
+        let j = try join(t, [part.copy(), part.copy()], whole)
+        assert(j.starts[1] == end, "{name}: {j.starts} expected {end}")
+        let shown = try frames(t, whole)
+        let base = j.info.streams[0].base
+        let step = base.micros(shown[60].pts! - shown[0].pts!, Round.Near)!
+        assert((step - end).abs() <= 1000, "{name}: {step} expected {end}")
+    }
+}

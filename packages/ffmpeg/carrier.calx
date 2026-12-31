@@ -1,0 +1,219 @@
+/// What packets go to `ffmpeg` in: MP4 in pieces, one for each packet, written straight into its input.
+///
+/// A raw stream has no times, Matroska has one time for a packet and NUT works the second one out, and
+/// MPEG-TS counts everything in 1/90000 of a second. A piece of MP4 has when a packet is decoded, how
+/// much later it's shown and for how long, in whatever unit its track counts in, and whether it's a
+/// keyframe. So nothing about a packet has to be guessed, and it needs no seeking back.
+import std.bytes.{put_i32_be, put_u16_be, put_u32_be, put_u64_be, set_u32_be}
+
+/// What a track's packets are.
+pub enum Entry {
+    /// H.264 with a 4-byte length before each unit, and its `avcC`.
+    Avc { width: u32, height: u32, config: List<u8> }
+    /// AAC without headers, and its `AudioSpecificConfig`.
+    Aac { rate: u32, channels: u32, config: List<u8> }
+    /// Samples as they are, low byte first: 16-bit integers, or 32-bit floats.
+    Pcm { rate: u32, channels: u32, float: bool }
+}
+
+pub struct Track {
+    /// How many units of its times there are in a second.
+    pub scale: u32
+    pub entry: Entry
+}
+
+/// One packet of the track numbered `track`, from 0.
+pub struct Piece {
+    pub track: usize
+    pub dts: u64
+    /// From when it's decoded to when it's shown.
+    pub later: i32
+    pub duration: u32
+    pub key: bool
+}
+
+// Starts a box, whose size `end` fills in.
+fn begin(out: mut List<u8>, kind: str) -> usize {
+    let at = out.len()
+    put_u32_be(mut out, 0)
+    out.extend(kind.to_bytes())
+    return at
+}
+
+fn end(out: mut List<u8>, at: usize) {
+    let size = out.len() - at
+    set_u32_be(mut out, at, u32.wrap(size))
+}
+
+fn put_all(out: mut List<u8>, numbers: List<u32>) {
+    for n in numbers {
+        put_u32_be(mut out, n)
+    }
+}
+
+// A box that's only numbers.
+fn put_box(out: mut List<u8>, kind: str, numbers: List<u32>) {
+    let at = begin(mut out, kind)
+    put_all(mut out, numbers)
+    end(mut out, at)
+}
+
+fn put_matrix(out: mut List<u8>) {
+    put_all(mut out, [0x10000, 0, 0, 0, 0x10000, 0, 0, 0, 0x40000000])
+}
+
+/// What comes before the first packet: the tracks, with no packets in them.
+pub fn header(tracks: List<Track>) -> List<u8> {
+    var out = List<u8>()
+    let kind = begin(mut out, "ftyp")
+    out.extend("iso6".to_bytes())
+    put_u32_be(mut out, 0)
+    out.extend("iso6mp41".to_bytes())
+    end(mut out, kind)
+    let movie = begin(mut out, "moov")
+    let about = begin(mut out, "mvhd")
+    put_all(mut out, [0, 0, 0, 1000, 0, 0x10000, 0x01000000, 0, 0])
+    put_matrix(mut out)
+    put_all(mut out, [0, 0, 0, 0, 0, 0, u32.wrap(tracks.len()) + 1])
+    end(mut out, about)
+    for i in 0..tracks.len() {
+        put_track(mut out, u32.wrap(i) + 1, tracks[i])
+    }
+    let pieces = begin(mut out, "mvex")
+    for i in 0..tracks.len() {
+        put_box(mut out, "trex", [0, u32.wrap(i) + 1, 1, 0, 0, 0])
+    }
+    end(mut out, pieces)
+    end(mut out, movie)
+    return out
+}
+
+fn put_track(out: mut List<u8>, id: u32, t: Track) {
+    let (video, width, height) = match t.entry {
+        Avc { width, height, .. } => (true, width, height),
+        _ => (false, 0u32, 0u32),
+    }
+    let track = begin(mut out, "trak")
+    let about = begin(mut out, "tkhd")
+    put_all(mut out, [7, 0, 0, id, 0, 0, 0, 0, 0, if video { 0 } else { 0x01000000 }])
+    put_matrix(mut out)
+    put_all(mut out, [width << 16, height << 16])
+    end(mut out, about)
+    let media = begin(mut out, "mdia")
+    // 0x55C4 is "und", for no language.
+    put_box(mut out, "mdhd", [0, 0, 0, t.scale, 0, 0x55C40000])
+    let handler = begin(mut out, "hdlr")
+    put_all(mut out, [0, 0])
+    out.extend((if video { "vide" } else { "soun" }).to_bytes())
+    put_all(mut out, [0, 0, 0])
+    out.push(0)
+    end(mut out, handler)
+    let inside = begin(mut out, "minf")
+    if video {
+        put_box(mut out, "vmhd", [1, 0, 0])
+    } else {
+        put_box(mut out, "smhd", [0, 0])
+    }
+    let place = begin(mut out, "dinf")
+    let list = begin(mut out, "dref")
+    put_all(mut out, [0, 1])
+    put_box(mut out, "url ", [1])
+    end(mut out, list)
+    end(mut out, place)
+    let table = begin(mut out, "stbl")
+    let entries = begin(mut out, "stsd")
+    put_all(mut out, [0, 1])
+    put_entry(mut out, t.entry)
+    end(mut out, entries)
+    put_box(mut out, "stts", [0, 0])
+    put_box(mut out, "stsc", [0, 0])
+    put_box(mut out, "stsz", [0, 0, 0])
+    put_box(mut out, "stco", [0, 0])
+    end(mut out, table)
+    end(mut out, inside)
+    end(mut out, media)
+    end(mut out, track)
+}
+
+fn put_entry(out: mut List<u8>, e: Entry) {
+    match e {
+        Avc { width, height, config } => {
+            let at = begin(mut out, "avc1")
+            put_all(mut out, [0, 1, 0, 0, 0, 0])
+            put_u16_be(mut out, u16.wrap(width))
+            put_u16_be(mut out, u16.wrap(height))
+            // 72 dots an inch both ways, a frame in each packet, no name, 24 bits and no palette.
+            put_all(mut out, [0x480000, 0x480000, 0])
+            put_u16_be(mut out, 1)
+            for _ in 0..32 {
+                out.push(0)
+            }
+            put_all(mut out, [0x0018FFFF])
+            let c = begin(mut out, "avcC")
+            out.extend(config)
+            end(mut out, c)
+            end(mut out, at)
+        }
+        Aac { rate, channels, config } => {
+            let at = begin(mut out, "mp4a")
+            put_sound(mut out, rate, channels, 16)
+            // Each part is its number, its size and what's in it: 3 the stream, 4 the decoder, for AAC
+            // and for sound, 5 what it needs, and 6 the rest, which is always 2.
+            let n = u8.wrap(config.len())
+            let d = begin(mut out, "esds")
+            put_u32_be(mut out, 0)
+            out.extend([3, 23 + n, 0, 0, 0, 4, 15 + n, 0x40, 0x15, 0, 0, 0])
+            put_all(mut out, [0, 0])
+            out.extend([5, n])
+            out.extend(config)
+            out.extend([6, 1, 2])
+            end(mut out, d)
+            end(mut out, at)
+        }
+        Pcm { rate, channels, float } => {
+            let at = begin(mut out, if float { "fpcm" } else { "ipcm" })
+            put_sound(mut out, rate, channels, if float { 32 } else { 16 })
+            // Low byte first, and the bits of a sample.
+            let c = begin(mut out, "pcmC")
+            put_u32_be(mut out, 0)
+            out.extend([1, if float { 32 } else { 16 }])
+            end(mut out, c)
+            end(mut out, at)
+        }
+    }
+}
+
+fn put_sound(out: mut List<u8>, rate: u32, channels: u32, bits: u16) {
+    put_all(mut out, [0, 1, 0, 0])
+    put_u16_be(mut out, u16.wrap(channels))
+    put_u16_be(mut out, bits)
+    // The rate has 16 bits here, and one that doesn't fit is only in the track's scale.
+    put_all(mut out, [0, if rate < 65536 { rate << 16 } else { 0 }])
+}
+
+/// Adds the packet `p` to `out`, the `number`th of all, from 1.
+pub fn put_piece(out: mut List<u8>, number: u32, p: Piece, data: List<u8>) {
+    let piece = begin(mut out, "moof")
+    put_box(mut out, "mfhd", [0, number])
+    let track = begin(mut out, "traf")
+    // Where its bytes are is counted from the start of this piece.
+    put_box(mut out, "tfhd", [0x020000, u32.wrap(p.track) + 1])
+    let time = begin(mut out, "tfdt")
+    put_u32_be(mut out, 0x01000000)
+    put_u64_be(mut out, p.dts)
+    end(mut out, time)
+    // One packet: where it is, how long it lasts, its size, whether others need it, how much later it's shown.
+    let run = begin(mut out, "trun")
+    put_all(mut out, [0x01000F01, 1])
+    let at = out.len()
+    put_all(mut out, [0, p.duration, u32.wrap(data.len()), if p.key { 0x02000000 } else { 0x01010000 }])
+    put_i32_be(mut out, p.later)
+    end(mut out, run)
+    end(mut out, track)
+    end(mut out, piece)
+    let before = out.len() - piece + 8
+    set_u32_be(mut out, at, u32.wrap(before))
+    put_u32_be(mut out, u32.wrap(data.len()) + 8)
+    out.extend("mdat".to_bytes())
+    out.extend(data)
+}
