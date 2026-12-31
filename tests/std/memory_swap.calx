@@ -1,0 +1,104 @@
+// `swap` and `replace` move values between places a move can't leave empty: a field of a `mut` view, or an
+// element. What the values hold isn't copied, and each is dropped once.
+
+import std.memory.{replace, swap}
+
+struct Packed {
+    a: u8
+    b: u8
+    c: u8
+}
+
+struct Wide {
+    numbers: [i64; 21]
+    name: String
+    last: u8
+}
+
+@handle
+struct Lock {
+    name: str
+}
+
+impl Lock {
+    fn drop(mut self) {
+        println("drop {self.name}")
+    }
+}
+
+struct Step {
+    input: List<u8>
+    lock: Lock
+    tail: (u8, String)?
+}
+
+struct Empty {}
+
+fn wide(n: i64) -> Wide {
+    return Wide { numbers: [n; 21], name: "wide {n}", last: u8.wrap(n) }
+}
+
+// Lends the input of `s` to `work` and back, with no copy of it: its elements stay where they are.
+fn lend(s: mut Step, own_input: mut List<u8>) -> bool {
+    let at = unsafe { s.input.as_ptr().addr() }
+    swap(mut s.input, mut own_input)
+    own_input.push(4)
+    let same = unsafe { own_input.as_ptr().addr() } == at
+    swap(mut s.input, mut own_input)
+    return same
+}
+
+// In a loop, where a list a function changes may be kept in a local.
+fn turns(a: mut List<i32>, b: mut List<i32>) {
+    for i in 0..5 {
+        a.push(i)
+        swap(mut a, mut b)
+        b.push(i * 10)
+    }
+}
+
+fn main() {
+    var (i, j) = (1, 2)
+    swap(mut i, mut j)
+    println("{i} {j}")    // out: 2 1
+
+    var (x, y) = (Packed { a: 1, b: 2, c: 3 }, Packed { a: 4, b: 5, c: 6 })
+    swap(mut x, mut y)
+    println("{x.a}{x.b}{x.c} {y.a}{y.b}{y.c}")    // out: 456 123
+
+    var (u, v) = (wide(300), wide(-7))
+    swap(mut u, mut v)
+    println("{u.numbers[0]} {u.numbers[20]} {u.name} {u.last}")    // out: -7 -7 wide -7 249
+    println("{v.numbers[0]} {v.numbers[20]} {v.name} {v.last}")    // out: 300 300 wide 300 44
+
+    var (none_there, none_here) = (Empty {}, Empty {})
+    swap(mut none_there, mut none_here)
+
+    var s = Step { input: [1, 2, 3], lock: Lock { name: "first" }, tail: some((9, String("tail"))) }
+    s.input.reserve(8)
+    var spare = List<u8>()
+    println("{lend(mut s, mut spare)} {s.input} {spare}")    // out: true [1, 2, 3, 4] []
+
+    var a: List<i32> = [100]
+    var b: List<i32> = [200]
+    turns(mut a, mut b)
+    println("{a} {b}")    // out: [200, 1, 10, 3, 30] [100, 0, 0, 2, 20, 4, 40]
+
+    // Elements of two lists, and the fields of one value.
+    var names = [String("p"), String("q")]
+    var other = [String("r")]
+    swap(mut names[1], mut other[0])
+    println("{names} {other}")    // out: [p, r] [q]
+    let was = replace(mut names[0], String("new"))
+    println("{was} {names}")    // out: p [new, r]
+
+    // The one that was there moves out, and is dropped where it ends.
+    let first = replace(mut s.lock, Lock { name: "second" })
+    println("holds {first.name} and {s.lock.name}")    // out: holds first and second
+    let tail = replace(mut s.tail, none)
+    if let (n, text) = tail {
+        println("{n} {text} {s.tail == none}")    // out: 9 tail true
+    }
+}
+// out: drop first
+// out: drop second
