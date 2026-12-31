@@ -17,6 +17,8 @@
 | Driver | `toolchain.h`, `toolchain.cpp`, `main.cpp` | Finds clang, caches objects and executables, runs clang in parallel and links (D64) |
 | Language server | `lsp.h`, `lsp.cpp`, `index.h`, `index.cpp`, `cursor.h`, `cursor.cpp`, `builtins.h`, `builtins.cpp`, `jsonrpc.h`, `jsonrpc.cpp` | `calx lsp`. Checks an open file as `calx check` does, keeps what each name in it is (`Index`) and frees the rest, and answers the editor from that. For completion it checks the text with a marker at the cursor, which the checker reports from (`Completion`) |
 
+`tests/basics/stages.calx` takes one small program through them, and sees what each makes or refuses.
+
 Everything the tree points at lives in one arena per compile (`common.h`), and names are interned, so comparing two names compares two integers.
 
 ## Rules for the code

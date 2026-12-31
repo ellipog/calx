@@ -24,6 +24,7 @@ Installing Calx, then learning it by building one small program, `stash`, which 
 7. [Coming from Python](guide/from-python.md): the Python a script reaches for next to the Calx that does the same, from text, lists and files to JSON, CSV, the web and dates, and where Calx differs on purpose
 8. [A library for C and .NET](guide/native-hosts.md): what a C-ABI library should promise its host, with numbers for handles, statuses, structs that can grow and callbacks that stop when they're told to, and hosts in C and C#
 9. [Between two threads](guide/queues.md): a queue with a fixed amount of room between a thread that can't wait and one that may be slow, what goes when it's full, pictures that stay where they are, and ending both without losing anything
+10. [A callback that can't wait](guide/callbacks.md): a sound recorder whose callback the compiler checks, what happens when something it calls starts to allocate, samples that stay where they are until the disk is done with them, and how a mistake in that is found
 
 ### Reference
 

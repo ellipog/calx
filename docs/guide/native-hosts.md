@@ -151,6 +151,8 @@ It keeps the callback in a `Global` of its own, which its thread has out for as 
 
 What the library can't see is the host's own locks. If the callback takes a lock, and the host holds it while it calls `jobs_unwatch`, `jobs_watch` or `jobs_end`, each waits for the other for good.
 
+If it's the program that calls, from a thread that can't be late, such as a sound device's, see [A callback that can't wait](callbacks.md).
+
 ## A host in C
 
 ```c
