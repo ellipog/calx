@@ -1,0 +1,72 @@
+// `visit` gives what's in YAML text without a tree of it, and fails where `parse_all` does for how
+// it's written.
+import std.yaml.{Events, parse_all, visit}
+
+struct Told {
+    out: String = String()
+}
+
+impl Told {
+    fn say(mut self, what: String) {
+        self.out.push_str(what)
+        self.out.push(' ')
+    }
+}
+
+impl Events for Told {
+    fn start_document(mut self) { self.say("---") }
+    fn end_document(mut self) { self.say("...") }
+    fn start_map(mut self) { self.say("\{") }
+    fn end_map(mut self) { self.say("\}") }
+    fn start_list(mut self) { self.say("[") }
+    fn end_list(mut self) { self.say("]") }
+    fn scalar(mut self, text: String, plain: bool) { self.say(if plain { "({text})" } else { "'{text}'" }) }
+    fn alias(mut self, name: String) { self.say("*{name}") }
+    fn note(mut self, anchor: own String?, tag: own String?) { self.say("&{anchor ?? "-"} !{tag ?? "-"}") }
+}
+
+fn tell(text: String) {
+    var t = Told {}
+    match visit(text, mut t) {
+        ok => println(t.out.trim()),
+        err(e) => println("{t.out}{e}"),
+    }
+}
+
+fn main() {
+    tell("")    // out:
+    tell("a: 1\nb: [x, 'y', \"z\\n\"]\nc:\n- d\n- e: f\n")    // out: --- { (a) (1) (b) [ (x) 'y' 'z
+    // out: ' ] (c) [ (d) { (e) (f) } ] } ...
+    tell("a:\n? b\n- \n")    // out: --- { (a) () (b) () line 3, column 1: `-` in a mapping, where a key should be at the mapping's indent; the mapping starts at line 1
+    tell("[a: 1, b, \{c, d: \}, ]")    // out: --- [ { (a) (1) } (b) { (c) () (d) () } ] ...
+    tell("- &x !!int 5\n- *x\n- !y\n- &z\n- <<\n")    // out: --- [ &x !tag:yaml.org,2002:int (5) *x &- !!y () &z !- () (<<) ] ...
+    tell("one\n--- two\n...\n---\n")    // out: --- (one) ... --- (two) ... --- () ...
+    tell("plain text\n  folded\n\n  twice")    // out: --- (plain text folded
+    // out: twice) ...
+    tell("a: |\n  kept\n  lines\n")    // out: --- { (a) 'kept
+    // out: lines
+    // out: ' } ...
+    // An alias with no anchor and a key twice are the reader's to look at.
+    tell("\{a: *nothing, a: 2\}")    // out: --- { (a) *nothing (a) (2) } ...
+
+    // What's wrong with how text is written is found alike.
+    for text in ["a: b: c", "a:\n\t- b", "[a, b", "\{a: b", "'open", "- a\nb", "%YAML 1.1\na", "a: @b", "- \"\\q\"", "k: [\n", "...\n---\na"] {
+        var t = Told {}
+        let walked = match visit(text, mut t) {
+            ok => String("ok"),
+            err(e) => "{e}",
+        }
+        let read = match parse_all(text) {
+            ok(_) => String("ok"),
+            err(e) => "{e}",
+        }
+        assert(walked == read, "{text}: {walked} against {read}")
+    }
+
+    // And nesting has the same limit.
+    var t = Told {}
+    match visit("[".repeat(600), mut t) {
+        ok => println("read"),
+        err(e) => println("{e}"),    // out: line 1, column 513: collections nested more than 512 deep
+    }
+}
