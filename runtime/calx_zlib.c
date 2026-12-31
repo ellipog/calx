@@ -451,25 +451,54 @@ static inline cx_u32 dist_code(cx_u32 d) { return d <= 256 ? dist_codes[d - 1] :
 
 /* --- inflating ------------------------------------------------------------------------------ */
 
-#define LBITS 10
+#define LBITS 11       /* with pairs of literals and whole matches */
+#define LBITS_SMALL 10   /* where filling a table takes longer: with less than SMALL_IN left, or after a block under SHORT_BLOCK */
+#define SMALL_IN 3072
+#define SHORT_BLOCK 1024
 #define DBITS 8
-/* Enough for any code zlib accepts: a complete code has a second-level table only under a prefix
- * with two or more codes below it, so at most 143 for lengths and 15 for distances, each at most
- * 2^(15 - root) entries. */
-#define LT_SIZE (1024 + 143 * 32)
-#define DT_SIZE (256 + 15 * 128)
+/* Enough for any code zlib accepts. A code with a second table is complete, and so is what each
+ * second table has of it, so a table of 2^b entries, which is as long as its longest code needs,
+ * has b + 1 codes or more. With at most 288 codes and b at most 15 - root, the second tables have
+ * 288 * 2^(15 - root) / (16 - root) entries at most, and distances the same with 32. */
+#define LT_SIZE (2048 + 288 * 16 / 5)
+#define DT_SIZE (256 + 32 * 128 / 8)
 
-/* A table entry. Bits 0 to 3 are how many bits the code takes, and bits 4 to 7 the extra bits
- * after it, or for a pointer to a second table, that table's bits. Bits 16 to 30 are the value:
- * the literal, the first length or distance of the code, or where the second table starts. */
-#define F_EOB (1u << 8)
-#define F_SUB (1u << 9)
-#define F_BAD (1u << 10)
-#define F_LIT (1u << 31)
+/* A table entry. Bits 0 to 5 are all the bits it takes, extra bits with them, and bits 8 to 11
+ * those of the code alone, or of the codes and extra bits before a distance's extra bits. Bits 16
+ * to 31 are the value: the first length or distance of the code, or one or two literals, the first
+ * one lower. For a pointer to a second table, the value is where it starts, and bits 8 to 11 are its
+ * bits.
+ *
+ * A table of literals and lengths has more in one entry where the bits looked up have all of its
+ * codes: two literals (bits 8 to 11 are then the first one's), or a match of up to 32 bytes that
+ * doesn't overlap itself, with the value for its distance. Bits 6 and 7 count the literals, and
+ * bits 32 to 37 the bytes that literals or a whole match make. Doing literals and short matches
+ * alike, with no branch between them, is how Blood's inflate does it
+ * (https://github.com/anomalyco/blood, MIT license, Copyright (c) 2026 Anomaly). */
+typedef cx_u64 entry;
+#define F_LIT (3u << 6)
+#define F_ONE (1u << 6)
+#define F_STEP (1u << 12) /* literals or a whole match */
+#define F_SUB (1u << 13)
+#define F_BAD (1u << 14)
+#define F_EOB (1u << 15)
+#define TAKES(e) ((cx_u32)(e) & 63)
+#define CODE_BITS(e) ((cx_u32)(e) >> 8 & 15)
+#define LITERALS(e) ((cx_u32)(e) >> 6 & 3)
+#define MAKES(e) ((cx_u32)((e) >> 32))
+#define WHOLE_MAX 32
+/* So that after two entries, the 56 bits that a refill gives still have the next one's. */
+#define WHOLE_TAKES 22
+#define LOW(v, k) ((v) & (((cx_u64)1 << (k)) - 1))
+/* What an entry `e` that isn't a literal stands for, with its extra bits, which follow the code. */
+#define VALUE(e, v) (((cx_u32)(e) >> 16) + (cx_u32)(LOW(v, TAKES(e)) >> CODE_BITS(e)))
+/* The entry in the second table that `e` points to. */
+#define SECOND(t, e, v, root) ((t)[((cx_u32)(e) >> 16) + (cx_u32)LOW((v) >> (root), CODE_BITS(e))])
 
 enum { K_CODES, K_LENS, K_DISTS };
 
-static cx_u32 fixed_lt[1 << LBITS], fixed_dt[1 << DBITS];
+static entry fixed_lt[1 << LBITS];
+static entry fixed_dt[1 << DBITS];
 /* For deflating with the fixed code: each symbol's code, reversed so it goes out first bit first,
  * and its length. */
 static cx_u16 fixed_lcode[288], fixed_dcode[30];
@@ -493,16 +522,20 @@ static cx_u32 reverse(cx_u32 code, int len) {
     return r;
 }
 
-static cx_u32 symbol_entry(int kind, int s) {
-    if (kind == K_CODES) return (cx_u32)s << 16;
+/* The entry of a symbol whose code has `l` bits. */
+static entry symbol_entry(int kind, int s, int l) {
+    cx_u32 code = (cx_u32)l << 8 | (cx_u32)l;
+    if (kind == K_CODES) return (cx_u32)s << 16 | code;
     if (kind == K_LENS) {
-        if (s < 256) return F_LIT | (cx_u32)s << 16;
-        if (s == 256) return F_EOB;
-        if (s < 286) return (cx_u32)len_base[s - 257] << 16 | (cx_u32)len_extra[s - 257] << 4;
-        return F_BAD;
+        /* A second byte that isn't written keeps the copy in `step_out` off the last 256 bytes, which
+         * can still be on their way to memory. */
+        if (s < 256) return (cx_u64)1 << 32 | F_STEP | F_ONE | 1u << 24 | (cx_u32)s << 16 | code;
+        if (s == 256) return F_EOB | code;
+        if (s < 286) return ((cx_u32)len_base[s - 257] << 16 | code) + len_extra[s - 257];
+        return F_BAD | code;
     }
-    if (s < 30) return (cx_u32)dist_base[s] << 16 | (cx_u32)dist_extra[s] << 4;
-    return F_BAD;
+    if (s < 30) return ((cx_u32)dist_base[s] << 16 | code) + dist_extra[s];
+    return F_BAD | code;
 }
 
 /* Fills `t` for the canonical code with these lengths, looking `root` bits up at once. Returns
@@ -510,15 +543,16 @@ static cx_u32 symbol_entry(int kind, int s) {
  * bit pattern is accepted only if its longest code is one bit, for lengths or distances. A code
  * with no symbols at all is accepted too: for distances it's a block with no matches, and for
  * the code length code zlib reads every pattern as a length of 0 in one bit, so it's that here,
- * and the block fails later for having no end. Patterns no code has are F_BAD. */
-static int build(cx_u32* t, int root, const cx_u8* lens, int n, int kind) {
+ * and the block fails later for having no end. Patterns no code has are F_BAD. `pattern` gets the
+ * bits of each symbol whose code has `root` or fewer. */
+static int build(entry* t, int root, const cx_u8* lens, int n, int kind, cx_u16* pattern) {
     cx_u16 count[16] = {0};
     for (int s = 0; s < n; s++) count[lens[s]]++;
     int max = 15;
     while (max > 0 && count[max] == 0) max--;
     cx_u32 size = 1u << root;
     if (max == 0) {
-        for (cx_u32 i = 0; i < size; i++) t[i] = kind == K_CODES ? 1 : F_BAD | 1;
+        for (cx_u32 i = 0; i < size; i++) t[i] = kind == K_CODES ? 1 : F_BAD | 1 << 8 | 1;
         return kind != K_LENS;
     }
     int left = 1;
@@ -538,7 +572,7 @@ static int build(cx_u32* t, int root, const cx_u8* lens, int n, int kind) {
     /* Codes up to `root` bits: each length's go into a table of 2^length entries, which is then
      * doubled for the next length, so a short code is copied rather than stored once for each
      * entry it fills. What no code fills stays F_BAD. */
-    t[0] = t[1] = F_BAD | 1;
+    t[0] = t[1] = F_BAD | 1 << 8 | 1;
     for (int l = 1; l <= root; l++) {
         if (l > 1) {
             memcpy(t + cur, t, cur * sizeof t[0]);
@@ -547,14 +581,17 @@ static int build(cx_u32* t, int root, const cx_u8* lens, int n, int kind) {
         for (; i < total && lens[sorted[i]] == l; i++) {
             if (i > 0) code = (code + 1) << (l - prev);
             prev = l;
-            t[reverse(code, l)] = symbol_entry(kind, sorted[i]) | (cx_u32)l;
+            cx_u32 r = reverse(code, l);
+            pattern[sorted[i]] = (cx_u16)r;
+            t[r] = symbol_entry(kind, sorted[i], l);
         }
     }
     for (; i < total; i++) {
         int l = lens[sorted[i]];
         if (i > 0) code = (code + 1) << (l - prev);
         prev = l;
-        cx_u32 r = reverse(code, l), e = symbol_entry(kind, sorted[i]) | (cx_u32)l;
+        cx_u32 r = reverse(code, l);
+        entry e = symbol_entry(kind, sorted[i], l);
         if ((r & (size - 1)) != prefix) {
             /* The codes under this prefix come next in order: the table must reach the longest. */
             int longest = l, lj = l;
@@ -570,11 +607,44 @@ static int build(cx_u32* t, int root, const cx_u8* lens, int n, int kind) {
             sub = next;
             sub_bits = (cx_u32)(longest - root);
             next += 1u << sub_bits;
-            t[prefix] = F_SUB | sub << 16 | sub_bits << 4 | (cx_u32)root;
+            t[prefix] = F_SUB | sub << 16 | sub_bits << 8 | (cx_u32)root;
         }
         for (cx_u32 k = r >> root; k < 1u << sub_bits; k += 1u << (l - root)) t[sub + k] = e;
     }
     return 1;
+}
+
+/* Puts what follows a literal or a length into its entry of a table with LBITS, where the bits
+ * looked up have all of it. `lens` and `pattern` are the `n` symbols' that `t` was built from. */
+static void join(entry* t, const cx_u8* lens, const cx_u16* pattern, int n, const entry* dt) {
+    cx_u32 least = 16;
+    for (int s = 0; s < 256; s++)
+        if (lens[s] && lens[s] < least) least = lens[s];
+    for (int s = 0; s < 256; s++) {
+        cx_u32 k = lens[s];
+        if (!k || k + least > LBITS) continue;
+        for (cx_u32 j = 0; j < 1u << (LBITS - k); j++) {
+            /* The entry may have a pair already, which still has its first literal. */
+            entry f = t[j];
+            cx_u32 both = k + CODE_BITS(f);
+            if ((f & F_LIT) && both <= LBITS)
+                t[pattern[s] | j << k] = (cx_u64)2 << 32 | ((cx_u32)f >> 16 & 255) << 24 | (cx_u32)s << 16 | k << 8 | F_STEP | 2 * F_ONE | both;
+        }
+    }
+    for (int s = 257; s < n && s < 286; s++) {
+        cx_u32 x = len_extra[s - 257], k = lens[s] + x;
+        if (!lens[s] || k >= LBITS) continue;
+        for (cx_u32 more = 0; more < 1u << x; more++) {
+            cx_u32 len = len_base[s - 257] + more, first = pattern[s] | more << lens[s];
+            if (len > WHOLE_MAX) break;
+            for (cx_u32 j = 0; j < 1u << (LBITS - k); j++) {
+                entry d = dt[j & ((1u << DBITS) - 1)];
+                cx_u32 codes = k + CODE_BITS(d), takes = k + TAKES(d), dist = (cx_u32)d >> 16;
+                if ((d & (F_SUB | F_BAD)) || codes > LBITS || takes > WHOLE_TAKES || dist < len) continue;
+                t[first | j << k] = (cx_u64)len << 32 | dist << 16 | codes << 8 | F_STEP | takes;
+            }
+        }
+    }
 }
 
 static void tables_init(void) {
@@ -597,13 +667,15 @@ static void tables_init(void) {
         }
         b += 1u << dist_extra[c];
     }
-    cx_u8 lens[288];
+    cx_u8 lens[288], dlens[32];
+    cx_u16 pattern[288], dpattern[32];
     for (int s = 0; s < 288; s++) lens[s] = s < 144 ? 8 : s < 256 ? 9 : s < 280 ? 7 : 8;
-    build(fixed_lt, LBITS, lens, 288, K_LENS);
+    build(fixed_lt, LBITS, lens, 288, K_LENS, pattern);
     for (int s = 0; s < 288; s++) fixed_llen[s] = lens[s];
     make_codes(lens, 288, fixed_lcode);
-    for (int s = 0; s < 32; s++) lens[s] = 5;
-    build(fixed_dt, DBITS, lens, 32, K_DISTS);
+    for (int s = 0; s < 32; s++) dlens[s] = 5;
+    build(fixed_dt, DBITS, dlens, 32, K_DISTS, dpattern);
+    join(fixed_lt, lens, pattern, 288, fixed_dt);
     for (int s = 0; s < 30; s++) fixed_dlen[s] = 5, fixed_dcode[s] = (cx_u16)reverse((cx_u32)s, 5);
 }
 
@@ -611,8 +683,8 @@ enum { S_HEADER, S_BLOCK, S_STORED, S_CODES, S_TRAILER, S_DONE };
 enum { F_ZLIB, F_GZIP, F_RAW };
 
 typedef struct {
-    cx_u32 lt[LT_SIZE];
-    cx_u32 dt[DT_SIZE];
+    entry lt[LT_SIZE];
+    entry dt[DT_SIZE];
     cx_u64 bits;        /* bits read from the input and not yet used, first bit lowest */
     cx_usize at;        /* the next input byte to read */
     cx_usize start;     /* where this stream's output starts in the list: no distance reaches before */
@@ -622,10 +694,14 @@ typedef struct {
     cx_u32 nbits;       /* how many of `bits` are the input's */
     cx_u32 overrun;     /* zero bytes put in `bits` past the end of the input */
     cx_u32 format, stage, last, fixed;
+    cx_u32 root;        /* the bits `lt` is looked up with */
+    cx_u32 blocks;      /* dynamic blocks so far */
+    cx_usize block;     /* where the codes of the last of them started */
     cx_u32 check;       /* the Adler-32 or CRC-32 of the output so far */
     cx_u32 members;     /* gzip members finished */
 } inflater;
 
+_Static_assert(1024 + 288 * 32 / 6 <= LT_SIZE, "a small table fits too");
 _Static_assert(sizeof(inflater) <= CX_INFLATE_CTX, "the context fits what std.zlib makes room for");
 
 void cx_inflate_start(cx_u8* ctx, cx_u32 format, cx_usize start) {
@@ -636,7 +712,7 @@ void cx_inflate_start(cx_u8* ctx, cx_u32 format, cx_usize start) {
     z->stored = 0;
     z->format = format, z->stage = S_HEADER, z->last = 0, z->fixed = 0;
     z->check = format == F_ZLIB ? 1 : 0;
-    z->members = 0;
+    z->members = 0, z->blocks = 0, z->block = 0;
 }
 
 cx_usize cx_inflate_len(const cx_u8* ctx) { return ((const inflater*)ctx)->len; }
@@ -676,7 +752,7 @@ static int gzip_header(const cx_u8* in, cx_usize n, cx_usize* at) {
     return 0;
 }
 
-/* Copies a match of `len` bytes from `dist` back. It may write up to 15 bytes past the end, which
+/* Copies a match of `len` bytes from `dist` back. It may write up to 31 bytes past the end, which
  * the fast loop leaves room for, and which later output writes over. */
 static inline void copy_match(cx_u8* op, cx_u32 dist, cx_u32 len) {
     const cx_u8* src = op - dist;
@@ -684,7 +760,8 @@ static inline void copy_match(cx_u8* op, cx_u32 dist, cx_u32 len) {
     if (dist >= 16) {
         do {
             memcpy(op, src, 16);
-            op += 16, src += 16;
+            memcpy(op + 16, src + 16, 16);
+            op += 32, src += 32;
         } while (op < end);
     } else if (dist >= 8) {
         do {
@@ -729,6 +806,151 @@ static inline void copy_match(cx_u8* op, cx_u32 dist, cx_u32 len) {
         st = code; \
         goto leave; \
     } while (0)
+
+/* What the fast loop starts from and leaves. */
+typedef struct {
+    const cx_u8* ip;
+    cx_u8* op;
+    cx_u64 bits, have; /* only the low 6 bits of `have` count */
+} fast_state;
+
+#define FILL()                             \
+    do {                                   \
+        bits |= load64(ip) << (have & 63); \
+        ip += (~have & 63) >> 3;           \
+        have |= 56;                        \
+    } while (0)
+#define TAKE(e) (bits >>= TAKES(e), have -= (e))
+/* The first turn reads up to 15 bytes past where it starts. A turn writes at most a match of 258
+ * and 31 bytes more. */
+#define FAST_IN 16
+#define FAST_OUT 289
+/* How much output there must be for a literal's bytes, taken for a distance, not to reach before it. */
+#define FAR_IN (1u << 17)
+
+/* Writes what an entry with F_STEP makes, `v` being the bits from it on. The literals are written
+ * as if there were always two, and then a copy after them, which for literals is of anything, and
+ * for a match is all of it. What's past the entry's own bytes is written over later. */
+static inline cx_u8* step_out(cx_u8* op, entry e, cx_u64 v) {
+    cx_u8 lane[32];
+    cx_u8* to = op + LITERALS(e);
+    memcpy(lane, to - VALUE(e, v), 32);
+    op[0] = (cx_u8)(e >> 16);
+    op[1] = (cx_u8)(e >> 24);
+    memcpy(to, lane, 32);
+    return op + MAKES(e);
+}
+
+/* Inflates while there's this much input and room, so no check is needed until the next turn: 0
+ * when there's less, 1 at the end of the block, and -1 for what zlib rejects. `deep` is whether
+ * there's FAR_IN of output already. `e` is always the entry of the next bits, looked up before
+ * the last one's output is written. */
+static inline __attribute__((always_inline)) int fast(fast_state* s, const cx_u8* ilast, cx_u8* olast, const cx_u8* ostart, const entry* lt, const entry* dt, cx_u32 root, cx_bool deep) {
+    const cx_u8* ip = s->ip;
+    cx_u8* op = s->op;
+    cx_u64 bits = s->bits, have = s->have, v;
+    const cx_u64 mask = ((cx_u64)1 << root) - 1;
+    int end = 0;
+    FILL();
+    entry e = lt[bits & mask];
+    do {
+        if (deep) {
+            if (e & F_STEP) {
+                entry f = e;
+                v = bits;
+                TAKE(f);
+                e = lt[bits & mask];
+                op = step_out(op, f, v);
+                if (e & F_STEP) {
+                    f = e;
+                    v = bits;
+                    TAKE(f);
+                    e = lt[bits & mask];
+                    op = step_out(op, f, v);
+                }
+                FILL();
+                continue;
+            }
+        } else if (e & F_LIT) {
+            /* Three of these take 33 bits at most, so a fourth can be looked up. */
+            for (int i = 0; i < 3 && (e & F_LIT); i++) {
+                op[0] = (cx_u8)(e >> 16);
+                op[1] = (cx_u8)(e >> 24);
+                op += LITERALS(e);
+                TAKE(e);
+                e = lt[bits & mask];
+            }
+            FILL();
+            continue;
+        } else if (e & F_STEP) {
+            cx_u32 dist = VALUE(e, bits), len = MAKES(e);
+            if (dist > (cx_usize)(op - ostart)) {
+                end = -1;
+                break;
+            }
+            TAKE(e);
+            FILL();
+            e = lt[bits & mask];
+            memcpy(op, op - dist, 16);
+            memcpy(op + 16, op + 16 - dist, 16);
+            op += len;
+            continue;
+        }
+        if (e & (F_SUB | F_EOB | F_BAD)) {
+            if (e & F_SUB) e = SECOND(lt, e, bits, root);
+            if (e & F_LIT) {
+                *op++ = (cx_u8)(e >> 16);
+                TAKE(e);
+                FILL();
+                e = lt[bits & mask];
+                continue;
+            }
+            if (e & (F_EOB | F_BAD)) {
+                TAKE(e);
+                end = e & F_BAD ? -1 : 1;
+                break;
+            }
+        }
+        cx_u32 len = VALUE(e, bits);
+        TAKE(e);
+        entry d = dt[LOW(bits, DBITS)];
+        if (d & (F_SUB | F_BAD)) {
+            if (d & F_SUB) d = SECOND(dt, d, bits, DBITS);
+            if (d & F_BAD) {
+                end = -1;
+                break;
+            }
+        }
+        cx_u32 dist = VALUE(d, bits);
+        TAKE(d);
+        if (!deep && dist > (cx_usize)(op - ostart)) {
+            end = -1;
+            break;
+        }
+        /* A length and a distance take 48 bits at most, so 8 are left. */
+        FILL();
+        e = lt[bits & mask];
+        copy_match(op, dist, len);
+        op += len;
+    } while (ip <= ilast && op <= olast);
+    s->ip = ip, s->op = op, s->bits = bits, s->have = have & 63;
+    return end;
+}
+
+static __attribute__((noinline)) int fast_near(fast_state* s, const cx_u8* ilast, cx_u8* olast, const cx_u8* ostart, const entry* lt, const entry* dt, cx_u32 root) {
+    return fast(s, ilast, olast, ostart, lt, dt, root, 0);
+}
+
+static __attribute__((noinline)) int fast_deep(fast_state* s, const cx_u8* ilast, cx_u8* olast, const cx_u8* ostart, const entry* lt, const entry* dt, cx_u32 root) {
+    return fast(s, ilast, olast, ostart, lt, dt, root, 1);
+}
+
+/* Brings the checksum up to `to` in the output. */
+static void check_to(inflater* z, const cx_u8* out, cx_usize to) {
+    cx_usize from = z->checked;
+    if (z->format != F_RAW) z->check = z->format == F_GZIP ? cx_zlib_crc32(z->check, out + from, to - from) : cx_zlib_adler32(z->check, out + from, to - from);
+    z->checked = to;
+}
 
 /* Gives back the whole bytes left in `bits`, after dropping what's left of the current byte, so
  * the input can be read a byte at a time from `at`. */
@@ -804,15 +1026,16 @@ cx_i32 cx_inflate(cx_u8* ctx, const cx_u8* in, cx_usize n, cx_u8* out, cx_usize 
                         DROP(3);
                     }
                     if (PAST_END()) FAIL(-2);
-                    cx_u32 ct[128];
-                    if (!build(ct, 7, cl, 19, K_CODES)) FAIL(-1);
+                    entry ct[128];
+                    cx_u16 pattern[288], dpattern[32];
+                    if (!build(ct, 7, cl, 19, K_CODES, pattern)) FAIL(-1);
                     cx_u8 lens[316];
                     cx_u32 i = 0, total = nlen + ndist;
                     while (i < total) {
                         if (nbits < 14) REFILL();
-                        cx_u32 e = ct[bits & 127];
-                        DROP(e & 15);
-                        cx_u32 sym = e >> 16 & 0x7fff, rep;
+                        cx_u32 e = (cx_u32)ct[bits & 127];
+                        DROP(TAKES(e));
+                        cx_u32 sym = e >> 16, rep;
                         cx_u8 v = 0;
                         if (sym < 16) {
                             if (PAST_END()) FAIL(-2);
@@ -839,7 +1062,11 @@ cx_i32 cx_inflate(cx_u8* ctx, const cx_u8* in, cx_usize n, cx_u8* out, cx_usize 
                         i += rep;
                     }
                     if (lens[256] == 0) FAIL(-1);
-                    if (!build(z->lt, LBITS, lens, (int)nlen, K_LENS) || !build(z->dt, DBITS, lens + nlen, (int)ndist, K_DISTS)) FAIL(-1);
+                    /* After a short block the next is likely short too, and the large table wouldn't pay. */
+                    z->root = n - at < SMALL_IN || (z->blocks++ && at - z->block < SHORT_BLOCK) ? LBITS_SMALL : LBITS;
+                    z->block = at;
+                    if (!build(z->lt, (int)z->root, lens, (int)nlen, K_LENS, pattern) || !build(z->dt, DBITS, lens + nlen, (int)ndist, K_DISTS, dpattern)) FAIL(-1);
+                    if (z->root == LBITS) join(z->lt, lens, pattern, (int)nlen, z->dt);
                     z->fixed = 0;
                     z->stage = S_CODES;
                 } else {
@@ -862,50 +1089,24 @@ cx_i32 cx_inflate(cx_u8* ctx, const cx_u8* in, cx_usize n, cx_u8* out, cx_usize 
                 FAIL(-2);
             }
             case S_CODES: {
-                const cx_u32* lt = z->fixed ? fixed_lt : z->lt;
-                const cx_u32* dt = z->fixed ? fixed_dt : z->dt;
+                const entry* lt = z->fixed ? fixed_lt : z->lt;
+                const entry* dt = z->fixed ? fixed_dt : z->dt;
+                const cx_u32 root = z->fixed ? LBITS : z->root;
+                const cx_u64 mask = ((cx_u64)1 << root) - 1;
                 for (;;) {
-                    /* Fast: with 16 bytes of input and 274 of room, no check is needed until the
-                     * next symbol. */
-                    while (n - at >= 16 && (cx_usize)(oend - op) >= 274) {
-                        bits |= load64(in + at) << nbits;
-                        at += (63 - nbits) >> 3;
-                        nbits |= 56;
-                        cx_u32 e = lt[bits & ((1u << LBITS) - 1)];
-                        if (e & F_SUB) e = lt[(e >> 16 & 0x7fff) + ((cx_u32)(bits >> LBITS) & ((1u << (e >> 4 & 15)) - 1))];
-                        DROP(e & 15);
-                        if (e & F_LIT) {
-                            *op++ = (cx_u8)(e >> 16);
-                            /* Two more literals fit in the 41 bits or more that are left. */
-                            e = lt[bits & ((1u << LBITS) - 1)];
-                            if (e & F_SUB) e = lt[(e >> 16 & 0x7fff) + ((cx_u32)(bits >> LBITS) & ((1u << (e >> 4 & 15)) - 1))];
-                            if (!(e & F_LIT)) continue;
-                            DROP(e & 15);
-                            *op++ = (cx_u8)(e >> 16);
-                            e = lt[bits & ((1u << LBITS) - 1)];
-                            if (e & F_SUB) e = lt[(e >> 16 & 0x7fff) + ((cx_u32)(bits >> LBITS) & ((1u << (e >> 4 & 15)) - 1))];
-                            if (!(e & F_LIT)) continue;
-                            DROP(e & 15);
-                            *op++ = (cx_u8)(e >> 16);
-                            continue;
+                    if (n - at >= FAST_IN && (cx_usize)(oend - op) >= FAST_OUT) {
+                        fast_state s = {in + at, op, bits, nbits};
+                        const cx_u8* ilast = in + n - FAST_IN;
+                        cx_u8* olast = oend - FAST_OUT;
+                        int end = 0;
+                        if ((cx_usize)(op - ostart) < FAR_IN) {
+                            cx_u8* turn = (cx_usize)(olast - ostart) < FAR_IN ? olast : (cx_u8*)ostart + FAR_IN;
+                            end = fast_near(&s, ilast, turn, ostart, lt, dt, root);
                         }
-                        if (e & (F_EOB | F_BAD)) {
-                            if (e & F_BAD) FAIL(-1);
-                            goto block_end;
-                        }
-                        cx_u32 x = e >> 4 & 15;
-                        cx_u32 len = (e >> 16 & 0x7fff) + ((cx_u32)bits & ((1u << x) - 1));
-                        DROP(x);
-                        cx_u32 d = dt[bits & ((1u << DBITS) - 1)];
-                        if (d & F_SUB) d = dt[(d >> 16 & 0x7fff) + ((cx_u32)(bits >> DBITS) & ((1u << (d >> 4 & 15)) - 1))];
-                        if (d & F_BAD) FAIL(-1);
-                        DROP(d & 15);
-                        x = d >> 4 & 15;
-                        cx_u32 dist = (d >> 16 & 0x7fff) + ((cx_u32)bits & ((1u << x) - 1));
-                        DROP(x);
-                        if (dist > (cx_usize)(op - ostart)) FAIL(-1);
-                        copy_match(op, dist, len);
-                        op += len;
+                        if (!end && s.ip <= ilast && s.op <= olast) end = fast_deep(&s, ilast, olast, ostart, lt, dt, root);
+                        at = (cx_usize)(s.ip - in), op = s.op, bits = s.bits, nbits = (cx_u32)s.have;
+                        if (end < 0) FAIL(-1);
+                        if (end) goto block_end;
                     }
                     /* Slow: one symbol, checking everything, and putting the bits back if the
                      * symbol's output doesn't fit and more room is coming. */
@@ -913,9 +1114,11 @@ cx_i32 cx_inflate(cx_u8* ctx, const cx_u8* in, cx_usize n, cx_u8* out, cx_usize 
                     cx_u32 snbits = nbits, sover = overrun;
                     cx_usize sat = at;
                     REFILL();
-                    cx_u32 e = lt[bits & ((1u << LBITS) - 1)];
-                    if (e & F_SUB) e = lt[(e >> 16 & 0x7fff) + ((cx_u32)(bits >> LBITS) & ((1u << (e >> 4 & 15)) - 1))];
-                    DROP(e & 15);
+                    entry e = lt[bits & mask];
+                    if (e & F_SUB) e = SECOND(lt, e, bits, root);
+                    /* Of two literals, only the first. */
+                    cx_u64 v = bits;
+                    DROP(e & F_LIT ? CODE_BITS(e) : TAKES(e));
                     if (PAST_END()) FAIL(-2);
                     if (e & F_LIT) {
                         if (op == oend) {
@@ -927,18 +1130,17 @@ cx_i32 cx_inflate(cx_u8* ctx, const cx_u8* in, cx_usize n, cx_u8* out, cx_usize 
                     }
                     if (e & F_EOB) goto block_end;
                     if (e & F_BAD) FAIL(-1);
-                    cx_u32 x = e >> 4 & 15;
-                    cx_u32 len = (e >> 16 & 0x7fff) + ((cx_u32)bits & ((1u << x) - 1));
-                    DROP(x);
-                    cx_u32 d = dt[bits & ((1u << DBITS) - 1)];
-                    if (d & F_SUB) d = dt[(d >> 16 & 0x7fff) + ((cx_u32)(bits >> DBITS) & ((1u << (d >> 4 & 15)) - 1))];
-                    DROP(d & 15);
-                    if (PAST_END()) FAIL(-2);
-                    if (d & F_BAD) FAIL(-1);
-                    x = d >> 4 & 15;
-                    cx_u32 dist = (d >> 16 & 0x7fff) + ((cx_u32)bits & ((1u << x) - 1));
-                    DROP(x);
-                    if (PAST_END()) FAIL(-2);
+                    cx_u32 len = MAKES(e), dist = VALUE(e, v);
+                    if (!(e & F_STEP)) {
+                        len = dist;
+                        entry d = dt[LOW(bits, DBITS)];
+                        if (d & F_SUB) d = SECOND(dt, d, bits, DBITS);
+                        v = bits;
+                        DROP(TAKES(d));
+                        if (PAST_END()) FAIL(-2);
+                        if (d & F_BAD) FAIL(-1);
+                        dist = VALUE(d, v);
+                    }
                     cx_usize room = (cx_usize)(oend - op);
                     /* zlib checks the distance only when it has room to copy. */
                     if (room == 0) {
@@ -966,9 +1168,8 @@ cx_i32 cx_inflate(cx_u8* ctx, const cx_u8* in, cx_usize n, cx_u8* out, cx_usize 
             }
             case S_TRAILER: {
                 UNREAD();
-                cx_usize from = z->checked, to = (cx_usize)(op - out);
-                z->check = z->format == F_GZIP ? cx_zlib_crc32(z->check, out + from, to - from) : cx_zlib_adler32(z->check, out + from, to - from);
-                z->checked = to;
+                cx_usize to = (cx_usize)(op - out);
+                check_to(z, out, to);
                 if (z->format == F_ZLIB) {
                     if (n - at < 4) FAIL(-2);
                     cx_u32 want = (cx_u32)in[at] << 24 | (cx_u32)in[at + 1] << 16 | (cx_u32)in[at + 2] << 8 | in[at + 3];
@@ -999,11 +1200,7 @@ cx_i32 cx_inflate(cx_u8* ctx, const cx_u8* in, cx_usize n, cx_u8* out, cx_usize 
                 goto leave;
         }
 leave:
-    if (z->format != F_RAW && z->stage != S_DONE) {
-        cx_usize from = z->checked, to = (cx_usize)(op - out);
-        z->check = z->format == F_GZIP ? cx_zlib_crc32(z->check, out + from, to - from) : cx_zlib_adler32(z->check, out + from, to - from);
-        z->checked = to;
-    }
+    if (z->stage != S_DONE) check_to(z, out, (cx_usize)(op - out));
     z->bits = bits, z->nbits = nbits, z->overrun = overrun, z->at = at;
     z->len = (cx_usize)(op - out);
     return st;

@@ -1611,7 +1611,7 @@ CX_FN(cx_usize, cx_rsa_size, (const cx_u8* ctx));
  * CX_INFLATE_CTX bytes, aligned as cx_alloc aligns. `cx_inflate` returns 0 at the stream's end, 1
  * when it needs more room, 2 when it stopped at the end of the last room, and -1, -2, -3 or -4
  * for a stream that's corrupt, cut off, fails its checksum, or needs a preset dictionary. */
-#define CX_INFLATE_CTX 31232
+#define CX_INFLATE_CTX 30720
 CX_FN(cx_u32, cx_zlib_crc32, (cx_u32 crc, const cx_u8* p, cx_usize n));
 CX_FN(cx_u32, cx_zlib_adler32, (cx_u32 adler, const cx_u8* p, cx_usize n));
 CX_FN(void, cx_inflate_start, (cx_u8* ctx, cx_u32 format, cx_usize start));
