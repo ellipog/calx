@@ -1,0 +1,23 @@
+// Text without quotes or `\r` is counted 2 KiB at a time. The first of either, wherever it is, sends
+// the rest to the usual count, which must know whether a quote there starts a field.
+import std.csv.{count_rows, parse}
+
+fn check(text: String) {
+    assert(count_rows(text) == parse(text).len(), "{text.len()} bytes")
+}
+
+fn main() {
+    var plain = String()
+    for i in 0..1200 {
+        plain.push_str("{i},word {i * 7},{i % 13}\n")
+    }
+    check(plain)
+    for cut in [2047usize, 2048, 2049, 4095, 4096, 4097, 6143, 6144, 6145, 8192] {
+        let start = plain[..cut].copy()
+        for end in ["", "\n", "\r\n", "\r", "\"a\nb\"", ",\"a\nb\",c\nd", "x\"a\nb\"\n", "\n\"a\nb\"\nc", "\"\"\"\n\"\n"] {
+            check("{start}{end}")
+            check("{start}{end}{plain}")
+        }
+    }
+    println("same")    // out: same
+}

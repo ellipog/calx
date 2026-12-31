@@ -695,7 +695,7 @@ void cx_stack_bounds(uintptr_t* low, uintptr_t* high) {
 
 static void overflow_handler(int sig, siginfo_t* info, void* context) {
 #ifndef __APPLE__
-    /* A look at a stack read memory that isn't there (calx_stacks.c). */
+    /* A look at a stack read memory that isn't there, or a signature that's wrong (calx_stacks.c). */
     if (cx_fault_to && info->si_code > 0) {
         sigjmp_buf* to = (sigjmp_buf*)cx_fault_to;
         cx_fault_to = 0;
@@ -703,7 +703,8 @@ static void overflow_handler(int sig, siginfo_t* info, void* context) {
     }
 #endif
     uintptr_t at = (uintptr_t)info->si_addr, low = stack_low;
-    if (info->si_code > 0 && low && at < low + 4096 && low - at <= ((uintptr_t)2 << 20)) {
+    /* An illegal instruction's address is its own, and code can be mapped right below a stack. */
+    if (sig != SIGILL && info->si_code > 0 && low && at < low + 4096 && low - at <= ((uintptr_t)2 << 20)) {
 #if defined(__arm__)
         cx_stopped_at = fault_pc(context);
 #endif
@@ -779,6 +780,9 @@ static void overflow_start(void) {
     sigemptyset(&a.sa_mask);
     sigaction(SIGSEGV, &a, NULL);
     sigaction(SIGBUS, &a, NULL);
+#ifdef CX_WALK_ILL
+    sigaction(SIGILL, &a, NULL);
+#endif
     overflow_thread_begin();
 }
 #endif
@@ -983,13 +987,25 @@ static void os_thread_end(void* p) {
     free(p);
 }
 
+/* Keep the thread off the list while pthreads sets up and takes down the cleanup handler.
+ * On Armv7 the outermost frame returns to musl, which has no frame chain. Keep a caller
+ * in the runtime for a look that catches the first or last instructions around run. */
+#if defined(__arm__)
+__attribute__((noinline))
+#endif
+static void* os_thread_run(os_start* s) {
+    thread_join_list(&s->rec);
+    void* r = s->run(s->arg);
+    thread_leave_list();
+    return r;
+}
+
 static void* os_thread_main(void* p) {
     os_start* s = (os_start*)p;
     void* r;
     overflow_thread_begin();
-    thread_join_list(&s->rec);
     pthread_cleanup_push(os_thread_end, s);
-    r = s->run(s->arg);
+    r = os_thread_run(s);
     pthread_cleanup_pop(1);
     return r;
 }
@@ -2520,15 +2536,19 @@ void cx_panic_hook_arm(cx_u32 deadline_ms) {
     pthread_t t;
     if (cx_os_thread(&t, hook_deadline_main, NULL)) cx_panic_text("std.panic", "can't start the hook's deadline thread");
     pthread_detach(t);
-    /* SIGSEGV and SIGBUS go to the stack overflow's handler, which passes on what isn't one. */
+    /* SIGSEGV and SIGBUS go to the stack overflow's handler, which passes on what isn't one, and so
+     * does SIGILL where a look's walk can end in one. C code may have taken that since the start. */
     struct sigaction a;
     memset(&a, 0, sizeof a);
     a.sa_sigaction = hook_signal;
     a.sa_flags = SA_SIGINFO | SA_ONSTACK;
     sigemptyset(&a.sa_mask);
-    sigaction(SIGILL, &a, NULL);
     sigaction(SIGFPE, &a, NULL);
     sigaction(SIGABRT, &a, NULL);
+#ifdef CX_WALK_ILL
+    a.sa_sigaction = overflow_handler;
+#endif
+    sigaction(SIGILL, &a, NULL);
 #endif
     __atomic_store_n(&hook_armed, 1, __ATOMIC_RELEASE);
 #endif

@@ -3193,6 +3193,16 @@ impl Regex {
         return out
     }
 
+    /// Append the matches of `find_all` as half-open UTF-8 byte ranges, without copying their text.
+    /// Call `out.clear()` first to reuse the list's storage for a fresh set of matches.
+    pub fn find_all_spans_into(mut self, text: String, out: mut List<(usize, usize)>) {
+        var at: usize = 0
+        var last_end = usize.wrap(UNSET)
+        while let span = self.next_span(text, mut at, mut last_end) {
+            out.push(span)
+        }
+    }
+
     /// How many matches `find_all` finds, without making them, so without copying their text.
     pub fn count(mut self, text: String) -> usize {
         var n: usize = 0

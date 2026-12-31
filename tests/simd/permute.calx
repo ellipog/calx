@@ -1,0 +1,26 @@
+// The low bits select a lane, including for negative and repeated indices.
+fn choose(v: i32x8, stop: bool) -> i32x8 {
+    return v.permute(if stop { return v } else { i32x8.splat(1) })
+}
+
+fn main() {
+    let idx = i32x8(8, 9, -1, -2, 16, -8, 365, 15)
+    let signed = i32x8(-10, -11, -12, -13, -14, -15, -16, -17)
+    let a = signed.permute(idx)
+    let b = u32x8(10u32, 11, 12, 13, 14, 15, 16, 17).permute(idx)
+    let c = f32x8(10.0f32, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0, 17.0).permute(idx)
+    for i in 0usize..8 {
+        let n = idx[i] & 7
+        assert(a[i] == -10 - n)
+        assert(b[i] == u32.wrap(10 + n))
+        assert(c[i] == f32.nearest(10 + n))
+    }
+    let u = u32x8.zero()
+    assert(signed.permute(u.eq(u))[0] == -17)
+    assert(signed.permute(f32x8.splat(9.0f32).trunc_i32x8())[3] == -11)
+    let words = i16x16.splat(1i16)
+    assert(signed.permute(words.madd(words))[7] == -12)
+    assert(choose(signed, true)[0] == -10)
+    assert(choose(signed, false)[0] == -11)
+    println("ok")    // out: ok
+}

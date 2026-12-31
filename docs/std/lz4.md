@@ -1,6 +1,6 @@
 ---
 title: std.lz4
-description: LZ4 block streams as lz4-java's LZ4BlockOutputStream writes them and LZ4BlockInputStream reads them, such as Minecraft's region files compressed with lz4.
+description: Raw LZ4 blocks, standard frames and the lz4-java streams in Minecraft region files.
 ---
 
 # `std.lz4`
@@ -79,3 +79,35 @@ On an i9-13900K, one run each over the corpus:
 | Output | 12,033,205 bytes | 12,033,271 bytes |
 
 `std.lz4` is written in Calx over those runtime calls: [std/lz4.calx](../../std/lz4.calx).
+
+## Raw blocks and standard frames
+
+Use `compress_frame` to create an LZ4 file. Use `compress_block` when a protocol already tells the reader where a compressed block ends and how much data to expect. The Java functions above keep their own format.
+
+```calx
+import std.lz4.{compress_frame, decompress_frame}
+
+fn main() {
+    let data = "hello hello hello hello hello hello".to_bytes()
+    let frame = compress_frame(data)
+    let back = decompress_frame(frame, data.len())!
+    println("{back == data}")    // out: true
+}
+```
+
+| Function | Result |
+| --- | --- |
+| `compress_block(bytes: List<u8>) -> List<u8>` | A single [raw block](https://github.com/lz4/lz4/blob/dev/doc/lz4_Block_format.md), without a length or checksum |
+| `decompress_block(bytes: List<u8>, limit: usize) -> List<u8> ! Error` | The bytes from one complete block |
+| `compress_frame(bytes: List<u8>) -> List<u8>` | A [standard frame](https://github.com/lz4/lz4/blob/dev/doc/lz4_Frame_format.md) with independent blocks of up to 4 MiB, the original size and a content checksum |
+| `decompress_frame(bytes: List<u8>, limit: usize) -> List<u8> ! Error` | The combined contents of all the frames, ignoring skippable frames |
+| `compress_block_into(bytes: List<u8>, from: usize, to: usize, out: mut List<u8>)` | Appends one block encoding `bytes[from..to]` |
+| `compress_frame_into(bytes: List<u8>, from: usize, to: usize, out: mut List<u8>)` | Appends one frame encoding `bytes[from..to]` |
+| `decompress_block_into(bytes: List<u8>, from: usize, to: usize, limit: usize, out: mut List<u8>) -> usize ! Error` | Appends the decoded block and returns the number of bytes added |
+| `decompress_frame_into(bytes: List<u8>, from: usize, to: usize, limit: usize, out: mut List<u8>) -> usize ! Error` | Appends the decoded frames and returns the number of bytes added |
+
+An invalid range panics. The limit counts decoded bytes across the entire input range. Reaching the limit is fine if the data ends there. Exceeding it gives `TooLong`. Both block and frame decoders restore the original contents of `out` on error. The bytes already in `out` never supply a dictionary.
+
+The frame reader accepts independent and linked blocks with any of the four standard block sizes. It checks the header and any block checksums, content size and content checksum. A bad checksum gives `Checksum` and an incomplete stream gives `Truncated`. A malformed block, size mismatch, external dictionary ID or legacy frame gives `Corrupt`.
+
+The raw reader checks that every match refers back to available bytes. It rejects offset zero, a final match starting fewer than twelve output bytes before the end and a match followed by fewer than five final literals.

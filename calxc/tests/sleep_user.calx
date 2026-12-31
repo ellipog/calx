@@ -1,0 +1,7 @@
+fn sleep(n: i32) -> i32 {
+    return n + 42
+}
+
+fn main() {
+    println("{sleep(0)}")    // out: 42
+}

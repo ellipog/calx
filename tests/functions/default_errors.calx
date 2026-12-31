@@ -23,8 +23,16 @@ fn grow(xs: mut List<i32> = []) {    // error: a `mut` parameter can't have a de
     xs.push(1)
 }
 
-fn owned(xs: List<i32> = [1]) -> usize {    // error: a `List<i32>` parameter can't have a default; give it a `Copy` type, a `String`, an optional of one, or a list whose default is `[]`
+fn owned(xs: List<i32> = [1]) -> usize {    // error: a `List<i32>` parameter can't have this default; use a `Copy` type, a `String`, an optional of either, a list with `[]`, or an optional with `none`
     return xs.len()
+}
+
+fn present(xs: List<u8>? = some([])) -> bool {    // error: a `List<u8>?` parameter can only have `none` as its default
+    return xs != none
+}
+
+fn missing(n: i32 = none) -> i32 {    // error: expected `i32`, found `none`, which is an optional
+    return n
 }
 
 fn three() -> i32 {
@@ -54,6 +62,7 @@ fn some_of(n: i32, m: i32 = 2) -> i32 {
 fn main() {
     let s = Square { side: 2.0 }
     println("{s.area(1.0)} {gap(1, 2)} {owned()} {late()} {generic<i32>()} {wrong()} {sees(1)}")
+    println("{present(none)} {missing(3)}")
     var xs: List<i32> = []
     grow(mut xs)
     println("{some_of(1, 2, 3)}")    // error: `some_of` takes 1 to 2 arguments, but more were given
