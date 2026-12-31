@@ -8802,7 +8802,7 @@ private:
                 if (expected && expected->kind == TypeKind::optional) return expected;
                 if (expected && !is_bad(expected)) {
                     error(e->span, "expected " + name_of(expected) + ", found `none`, which is an optional");
-                } else if (!expected) {
+                } else if (!expected && !(find_test_ && find_test_->reported && find_test_->none == e)) {
                     error(e->span, "can't tell what kind of optional `none` is; give it a type, such as "
                                    "`let x: i32? = none`");
                 }
@@ -9922,9 +9922,14 @@ private:
         if (op == Op::coalesce) return coalesce(e, expected);
         bool compare = op == Op::eq || op == Op::ne || op == Op::lt || op == Op::le || op == Op::gt || op == Op::ge;
         if (compare) {
-            Type* t = compare_pair(e->lhs, e->rhs);
-            if (is_bad(t)) return T.bool_;
             bool ordered = op != Op::eq && op != Op::ne;
+            FindTest test{e->lhs, e->rhs, op};
+            if (test.call->kind == ExprKind::none_lit) std::swap(test.call, test.none);
+            FindTest* saved = find_test_;
+            if (!ordered && test.none->kind == ExprKind::none_lit) find_test_ = &test;
+            Type* t = compare_pair(e->lhs, e->rhs);
+            find_test_ = saved;
+            if (is_bad(t)) return T.bool_;
             // `x == none` asks only whether there's a value, so it compares no values, and any
             // optional can: one holding a queue's end, or a type with no `==`.
             bool with_none = !ordered && t->kind == TypeKind::optional &&
@@ -14756,19 +14761,37 @@ private:
     // bound are views of the value, `mut` ones with `= mut m.find(k)`, and hold the map as a
     // view of a part of it would. It becomes `m[k]` marked `map_find`, so it's a place in the map.
     Type* find_method(Expr* e, Type* recv, Type* look) {
-        if (e != find_at_) {
+        bool one_key = e->args.size() == 1 && !e->args[0].name && !e->args[0].is_mut;
+        bool presence = one_key && find_test_ && find_test_->call == e;
+        if (e != find_at_ && !presence) {
             error(e->callee->span, "`find` gives a view of the value where it is, so it's what `if let`, `while let` or "
                                    "`let ... else` matches: " + q("if let v = m.find(key) { ... }") +
                                    (is_copy(recv->elem) ? "; `get` gives a copy" : ""));
             check_args(e);
             return T.error;
         }
-        if (e->args.size() != 1 || e->args[0].name || e->args[0].is_mut) {
+        if (!one_key) {
             error(e->span, "`find` takes one argument, the key");
             check_args(e);
             return T.error;
         }
-        if (!place_root(e->callee->lhs)) {
+        if (presence) {
+            Expr* receiver = e->callee->lhs;
+            std::string map = span_source(receiver->span);
+            std::string key = span_source(e->args[0].span);
+            // A grouped receiver's span omits the outer parentheses. A field of
+            // a grouped variable can start inside them, as in (holder).items.
+            if (map.size() > 40 || map.find('\n') != std::string::npos ||
+                std::count(map.begin(), map.end(), '(') != std::count(map.begin(), map.end(), ')')) {
+                map = place_root(receiver) ? place_text(receiver) : "map";
+            } else if (receiver->parens) {
+                map = "(" + map + ")";
+            }
+            if (key.size() > 40 || key.find('\n') != std::string::npos) key = "key";
+            std::string test = (find_test_->op == Op::eq ? "not " : "") + map + ".contains(" + key + ")";
+            error(e->callee->span, "`find` gives a view. To test for the key, use " + q(test));
+            find_test_->reported = true;
+        } else if (!place_root(e->callee->lhs)) {
             error(e->callee->lhs->span, "`find` looks in a map in a variable or a part of one, which the names hold; put "
                                         "the map in a variable first");
             check_args(e);
@@ -14779,6 +14802,7 @@ private:
         if (!look && !is_bad(kt) && kt->kind != TypeKind::str && kt->kind != TypeKind::string) {
             error(key->span, "a `String` key is looked up with a `str` or a `String`, not " + a_type(kt));
         }
+        if (presence) return T.error;
         e->kind = ExprKind::index;
         e->call = CallKind::none;
         e->lhs = e->callee->lhs;
@@ -17313,6 +17337,14 @@ private:
     Expr* for_iter_ = nullptr;  // what the `for` loop being checked goes over
     Expr* indexed_ = nullptr;   // the `a[i]` whose index is being checked, for CLX-289's hint
     Expr* find_at_ = nullptr;   // what the `if let` or `let ... else` being checked matches, which can be `m.find(k)`
+    // Only a resolved map lookup can explain why this comparison's `none` has no type.
+    struct FindTest {
+        Expr* call;
+        Expr* none;
+        Op op;
+        bool reported = false;
+    };
+    FindTest* find_test_ = nullptr;
     const Expr* place_lhs_ = nullptr;  // the base of the field or index being checked
     int mut_loops_ = 0;                // `for ... in mut` loops and `match mut` arms around the code being checked
     std::unordered_set<std::uint64_t> mut_loop_errors_;  // where a place was used inside one, reported
