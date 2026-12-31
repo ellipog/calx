@@ -21,7 +21,7 @@ const std::vector<RuntimeRow>& runtime_rows() {
          "cx_parse_u64 cx_parse_i64_radix cx_parse_u64_radix cx_parse_float_wq cx_parse_float_rest cx_fmt_begin "
          "cx_fmt_end cx_str_find cx_str_find_last cx_bytes_find cx_bytes_rare cx_bytes_find_rare cx_rx_skip "
          "cx_rx_find_grams cx_rx_find_sets cx_rx_sets_fast cx_bytes_find3 cx_bytes_find5 cx_bytes_find_break "
-         "cx_bytes_skip_starters cx_text_trim "
+         "cx_bytes_skip_starters cx_csv_count_rows cx_csv_scalar cx_csv_finish cx_text_trim "
          "cx_text_words_next cx_digest_start cx_digest_add cx_digest_finish cx_digest_hmac_sha256 "
          "cx_digest_blake2b_start cx_digest_blake2b_add cx_digest_blake2b_finish cx_digest_blake2s_start "
          "cx_digest_blake2s_add cx_digest_blake2s_finish cx_ed25519_public cx_ed25519_sign cx_ed25519_check "

@@ -9,6 +9,7 @@ module std.csv
 import std.io
 
 extern "C" {
+    fn cx_csv_count_rows(data: *const u8, len: usize, delimiter: u8) -> usize
     fn cx_bytes_find3(hay: *const u8, len: usize, from: usize, a: u8, b: u8, c: u8) -> usize
 }
 
@@ -53,6 +54,15 @@ pub fn parse(text: String, delimiter: rune = ',') -> List<List<String>> {
         rows.push(row)
     }
     return rows
+}
+
+/// The number of rows in `text`, including empty rows, as `parse(text, delimiter).len()` gives
+/// it, without allocating rows or fields. Line breaks in a quoted field stay in that field.
+@track_caller
+pub fn count_rows(text: String, delimiter: rune = ',') -> usize {
+    let d = delimiter_byte(delimiter)
+    // The scanner only reads text's bytes during the call.
+    return unsafe { cx_csv_count_rows(text.as_ptr(), text.len(), d) }
 }
 
 /// The rows of CSV text whose first row names the fields, each a map from those names to its

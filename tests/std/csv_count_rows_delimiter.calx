@@ -1,0 +1,6 @@
+// Validate the delimiter even when there are no rows.
+import std.csv.{count_rows}
+
+fn main() {
+    _ = count_rows("", '"')    // panic: a CSV delimiter is an ASCII character other than a quote or a line break, not "
+}
