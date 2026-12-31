@@ -2,7 +2,7 @@
 
 Puts encoded video and sound in MP4 and Matroska files, and reads, checks, mends and joins them, with the `ffmpeg` and `ffprobe` programs that are installed. The package links nothing and ships nothing of FFmpeg's: it starts the two programs and talks to them through pipes. Without them `find` fails with `Missing`, and the rest of a program goes on.
 
-It needs FFmpeg 5.1 or later on PATH, or in a folder given to `find_in`.
+It needs FFmpeg 6.1 or later on PATH, or in a folder given to `find_in`.
 
 ```calx
 import ffmpeg.mux.{AudioTrack, Clip, Container, Muxer, Sound, VideoTrack}
@@ -56,13 +56,15 @@ In MP4 two pictures can't be more than 2,147,483,647 units apart, so `write` ref
 
 `Container.Mp4` is what most players and editors open, and it has its index at the end: one that's cut short can't be read at all. `Container.Pieces` is MP4 with an index in each keyframe's piece, and it and `Container.Matroska` can be read up to where they stop. While something's being recorded, write one of those two.
 
-Whichever it is, a file is written as `NAME.part`, read back, synced to the disk and then given its name. A file that's there already is never replaced, even one that came while this one was written, and one that isn't finished leaves nothing. If the program itself is killed the `.part` stays, and `mend` saves what's in it, also under the name the file was to have.
+Whichever it is, a file is written as `NAME.part`, read back, synced to the disk and then given its name. A file that's there already is never replaced, even one that came while this one was written, and one that isn't finished leaves nothing. The `.part` stays if the program itself is killed, or if `finish` fails after `ffmpeg` has ended the file, as when another one took the name. `mend` saves what's in it, also under the name the file was to have.
 
 ## Damaged files
 
 `mend` decodes the whole file. If something's wrong it writes a new file with everything up to the last keyframe before the damage, without encoding it again, and checks that all of that decodes and is what the damaged file starts with. It says how many pictures were saved, and what went wrong. The new file starts at 0, whenever the damaged one did, and that one is never changed. A timecode, or another stream that isn't pictures, sound or subtitles, isn't in the new one.
 
 FFmpeg passes over what it can't read and goes on after it, so `check` goes through the file's own structure too. In Matroska every element has to be a known one that fits in what it's in, and every block has to have given a packet. In MP4 the same goes for the outermost boxes. In one that's in pieces it also goes for each piece's index, and packets have to fill the piece.
+
+Pictures before a file's first keyframe can't be shown, and `mend` leaves them out: `Saved.skipped` says how many. An MP4 that ends in the index of a piece can't be read by FFmpeg at all, so `check` fails with `Damaged`, and `mend` saves the pieces before that one. Up to 64 KiB after the end of a Matroska file that says where it ends is no damage, unless there's a cluster in it.
 
 `mend` fails with `Damaged` when there's nothing to save, as in an MP4 whose index is missing. What isn't noticed:
 
@@ -99,4 +101,4 @@ This says how the package is made, and isn't legal advice.
 
 ## Tests
 
-`calx test packages/ffmpeg/tests/units.calx` needs no FFmpeg. `mux.calx` and `files.calx` beside it do, one with `libx264`, and so do `tests/packages/ffmpeg_mux.calx` and `ffmpeg_files.calx`, which run them in both modes. They're skipped where there's none.
+`calx test packages/ffmpeg/tests/units.calx` needs no FFmpeg. `mux.calx`, `files.calx` and `saved.calx` beside it do, one with `libx264`, and so do `tests/packages/ffmpeg_mux.calx`, `ffmpeg_files.calx` and `ffmpeg_saved.calx`, which run them in both modes. They're skipped where there's none.

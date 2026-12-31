@@ -1,0 +1,289 @@
+// Recordings that a check of theirs could throw away: sound that starts late or never, a file that starts in the
+// middle, chapters, and one that was cut in the index of a piece. tests/packages/ffmpeg_saved.calx runs these.
+module tests.saved
+
+import decode.{check, Pictures}
+import join.{join}
+import media.encoder.{Format}
+import media.packet.{Packet}
+import media.time.{Rate, TICKS}
+import mend.{mend, starts}
+import mux.{AudioTrack, Clip, Container, Sound, VideoTrack}
+import probe.{Kind}
+import sample
+import sample.{Folder, Video}
+import std.bytes.{u32_be}
+import std.fs
+import structure.{last_piece}
+import tools.{file_url, find, MediaError, Tools}
+
+// `count` pictures with 30 a second and a keyframe in each second, and one second of sound for each of `heard`.
+fn recording(t: Tools, count: u32, heard: List<i64>) -> List<Packet> ! MediaError {
+    let v = Video { width: 128, height: 96, rate: Rate { num: 30 }, count: count, b_frames: 0, keyframe_every: 30 }
+    var all = try sample.encode(t, v)
+    for second in heard {
+        for i in 0i64..10 {
+            let from = second * TICKS + i * TICKS / 10
+            all.push(Packet { id: 0, track: 1, key: true, pts: from, dts: from, duration: 0, data: [0; 9600] })
+        }
+    }
+    return all
+}
+
+fn clip(container: Container, has_sound: bool) -> Clip {
+    var audio = List<AudioTrack>()
+    if has_sound {
+        audio.push(AudioTrack { sound: Sound.Int16, rate: 48000, channels: 1, aac_bits: 64000 })
+    }
+    return Clip { container: container, video: some(VideoTrack {}), audio: audio, tags: [] }
+}
+
+fn numbers(t: Tools, at: String) -> List<u64> ! MediaError {
+    var d = try Pictures.open(t, at, Format.Nv12)
+    var out = List<u64>()
+    while let p = try d.next() {
+        out.push(sample.number_in(p))
+    }
+    return out
+}
+
+fn is_counted(list: List<u64>) -> bool {
+    for i in 0..list.len() {
+        if list[i] != u64(i) {
+            return false
+        }
+    }
+    return true
+}
+
+// FFmpeg says that sound which starts late in an MP4 in pieces starts at 0, so such a file looks too short.
+@test
+fn sound_that_starts_late_is_no_loss() ! MediaError {
+    let t = try find()
+    let folder = try Folder.new()
+    let all = try recording(t, 120, [2, 3, 4, 5, 6])
+    for (name, container) in [("a.mp4", Container.Mp4), ("b.mp4", Container.Pieces), ("c.mkv", Container.Matroska)] {
+        let at = folder.at(String(name))
+        let w = try sample.write(t, at, clip(container, true), all)
+        assert(w.video_packets == 120 and w.audio_packets == 50, "{name}: {w.video_packets} {w.audio_packets}")
+        assert((try check(t, at)).is_whole(), name)
+    }
+}
+
+// A copy that ends before the sound starts has no sound, and MP4 leaves the track out.
+@test
+fn pictures_are_saved_when_sound_starts_late_or_never() ! MediaError {
+    let t = try find()
+    let folder = try Folder.new()
+    for what in ["late", "never"] {
+        let all = try recording(t, 180, if what == "late" { [4, 5] } else { [] })
+        let at = folder.at("{what}.mp4")
+        _ = try sample.write(t, at, clip(Container.Pieces, true), all)
+        let bytes = fs.read(at)!
+        for percent in [55usize, 95] {
+            let hurt = folder.at("{what}{percent}.mp4")
+            let to = folder.at("{what}{percent}.saved.mp4")
+            fs.write(hurt, bytes[..bytes.len() * percent / 100])!
+            match try mend(t, hurt, to) {
+                Whole => panic("{what} {percent} is said to be whole"),
+                Saved(s) => {
+                    assert(s.pictures >= (if percent == 55 { 60 } else { 120 }), "{what} {percent}: {s}")
+                    let got = try numbers(t, to)
+                    assert(u64(got.len()) == s.pictures and is_counted(got), "{what} {percent}: {got}")
+                }
+            }
+        }
+    }
+}
+
+// Pictures before the first keyframe can't be shown, and aren't copied. The ones after it are saved.
+@test
+fn a_file_that_starts_in_the_middle_is_saved_from_its_keyframe() ! MediaError {
+    let t = try find()
+    let folder = try Folder.new()
+    let whole = folder.at("whole.mkv")
+    _ = try sample.write(t, whole, clip(Container.Matroska, false), try recording(t, 180, []))
+    let at = folder.at("late.mkv")
+    _ = try t.run(["-i", file_url(whole), "-c", "copy", "-copyinkf", "-bsf:v", "noise=drop=lt(n\\,3)", file_url(at)])
+    let bytes = fs.read(at)!
+    let hurt = folder.at("hurt.mkv")
+    let to = folder.at("to.mkv")
+    fs.write(hurt, bytes[..bytes.len() * 7 / 10])!
+    match try mend(t, hurt, to) {
+        Whole => panic("it's said to be whole"),
+        Saved(s) => {
+            assert(s.skipped == 27 and s.pictures >= 60 and s.pictures + s.skipped <= s.of, "{s}")
+            let got = try numbers(t, to)
+            assert(got[0] == 30 and u64(got.len()) == s.pictures, "{got}")
+        }
+    }
+}
+
+// FFmpeg reads the track of chapters for itself, and gives none of its packets.
+@test
+fn chapters_are_no_damage() ! MediaError {
+    let t = try find()
+    let folder = try Folder.new()
+    let plain = folder.at("plain.mp4")
+    _ = try sample.write(t, plain, clip(Container.Mp4, true), try recording(t, 120, [0, 1, 2, 3]))
+    let chapters = folder.at("chapters.txt")
+    fs.write(chapters, ";FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=2000\ntitle=one\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=2000\nEND=4000\ntitle=two\n".to_bytes())!
+    for flags in ["frag_keyframe+empty_moov", "frag_keyframe+delay_moov+default_base_moof", "faststart"] {
+        let at = folder.at("{flags}.mp4")
+        _ = try t.run([
+            "-i", file_url(plain), "-f", "ffmetadata", "-i", file_url(chapters), "-map", "0", "-map_chapters", "1", "-c", "copy", "-movflags",
+            String(flags), file_url(at),
+        ])
+        let c = try check(t, at)
+        assert(c.info.of(Kind.Other).len() == 1 and c.is_whole(), "{flags}: {c.gap} {c.problems} {c.streams}")
+        match try mend(t, at, folder.at("unused.mp4")) {
+            Whole => {}
+            Saved(s) => panic("{flags}: {s}"),
+        }
+        let bytes = fs.read(at)!
+        if flags != "faststart" {
+            // What's gone is still noticed beside them.
+            let hurt = folder.at("hurt.mp4")
+            let to = folder.at("to.mp4")
+            fs.write(hurt, bytes[..bytes.len() * 7 / 10])!
+            match try mend(t, hurt, to) {
+                Whole => panic("{flags}, cut, is said to be whole"),
+                Saved(s) => assert(s.pictures >= 30 and is_counted(try numbers(t, to)), "{flags}: {s}"),
+            }
+            fs.remove_file(to)!
+        }
+        let joined = folder.at("joined.mp4")
+        _ = try join(t, [at.copy(), at.copy()], joined)
+        assert((try numbers(t, joined)).len() == 240, flags)
+        fs.remove_file(joined)!
+    }
+}
+
+// Matroska counts in milliseconds, so pictures that are closer than that can get the same time.
+@test
+fn pictures_with_the_same_time_are_no_damage() ! MediaError {
+    let t = try find()
+    let folder = try Folder.new()
+    let at = folder.at("a.mkv")
+    _ = try t.run([
+        "-f", "lavfi", "-i", "testsrc=s=64x64:r=90000:d=0.01", "-fps_mode", "passthrough", "-c:v", "libx264", "-preset", "ultrafast", "-bf",
+        "0", file_url(at),
+    ])
+    var d = try Pictures.open(t, at, Format.Nv12)
+    var count = 0
+    while let _ = try d.next() {
+        count += 1
+    }
+    assert(count == 900, "{count}")
+}
+
+// The size can change on the way, and the pictures keep the first one's.
+@test
+fn pictures_go_on_when_their_size_changes() ! MediaError {
+    let t = try find()
+    let folder = try Folder.new()
+    var both = List<u8>()
+    for (width, height) in [(128u32, 96u32), (256, 192)] {
+        for p in try sample.encode(t, Video { width: width, height: height, rate: Rate { num: 30 }, count: 30, b_frames: 0, keyframe_every: 30 }) {
+            both.extend(p.data)
+        }
+    }
+    let raw = folder.at("a.h264")
+    fs.write(raw, both)!
+    let mkv = folder.at("a.mkv")
+    _ = try t.run(["-fflags", "+genpts", "-r", "30", "-i", file_url(raw), "-c", "copy", file_url(mkv)])
+    for at in [raw, mkv] {
+        var d = try Pictures.open(t, at, Format.Nv12)
+        var count = 0
+        while let p = try d.next() {
+            assert(p.width == 128 and p.height == 96)
+            count += 1
+        }
+        assert(count == 60, "{at}: {count}")
+    }
+}
+
+// FFmpeg refuses all of a file that ends in the index of a piece, and the pieces before it are fine.
+@test
+fn a_cut_in_the_index_of_a_piece_costs_that_piece() ! MediaError {
+    let t = try find()
+    let folder = try Folder.new()
+    let at = folder.at("a.mp4")
+    _ = try sample.write(t, at, clip(Container.Pieces, true), try recording(t, 180, [0, 1, 2, 3, 4, 5]))
+    let bytes = fs.read(at)!
+    var pieces = List<(usize, usize)>()
+    var offset: usize = 0
+    while offset < bytes.len() {
+        let size = usize(u32_be(bytes, offset))
+        if bytes[offset + 4..offset + 8] == "moof".to_bytes() {
+            pieces.push((offset, size))
+        }
+        offset += size
+    }
+    assert(pieces.len() >= 5, "{pieces}")
+    let (from, size) = pieces[3]
+    for part in [4usize, 40, 60, 75, 90, 100] {
+        let hurt = folder.at("hurt.mp4")
+        let to = folder.at("to.mp4")
+        fs.write(hurt, bytes[..from + (size * part / 100).max(1)])!
+        assert((try last_piece(hurt)) == some(u64(from)), "{part}")
+        match try mend(t, hurt, to) {
+            Whole => panic("{part} is said to be whole"),
+            Saved(s) => {
+                let got = try numbers(t, to)
+                assert(s.pictures >= 60 and u64(got.len()) == s.pictures and is_counted(got), "{part}: {s}")
+            }
+        }
+        fs.remove_file(to)!
+    }
+}
+
+// Something short that another program put after the end is no part of the file, and a cluster there is.
+@test
+fn what_comes_after_the_end_of_a_matroska_file() ! MediaError {
+    let t = try find()
+    let folder = try Folder.new()
+    let at = folder.at("a.mkv")
+    _ = try sample.write(t, at, clip(Container.Matroska, false), try recording(t, 60, []))
+    let bytes = fs.read(at)!
+    let after = folder.at("after.mkv")
+    for (more, is_whole) in [([0u8; 4].to_list(), true), ([0u8; 512].to_list(), true), ("a line of text\n".to_bytes(), true), ([0u8, 0x1F, 0x43, 0xB6, 0x75, 0x84, 0, 0].to_list(), false)] {
+        var all = bytes.copy()
+        all.extend(more)
+        fs.write(after, all)!
+        let c = try check(t, after)
+        assert((c.gap == none) == is_whole, "{more.len()}: {c.gap} {c.problems}")
+    }
+}
+
+// Each stream of what's saved has to be what one of the file's starts with, in the same order.
+@test
+fn a_copy_is_the_start_of_what_it_came_from() {
+    let all: List<List<String>> = [["a", "b", "c"], ["d", "e"], ["f"]]
+    let good: List<List<List<String>>> = [[["a", "b", "c"], ["d", "e"], ["f"]], [["a", "b"], ["d"], ["f"]], [["a"], ["f"]], [["d", "e"]], []]
+    for part in good {
+        assert(starts(all, part), "{part}")
+    }
+    let bad: List<List<List<String>>> = [[["b", "c"]], [["a", "c"]], [["a", "b", "c", "d"]], [["d"], ["a"]], [["a"], ["d"], ["f"], ["f"]]]
+    for part in bad {
+        assert(not starts(all, part), "{part}")
+    }
+}
+
+// Two videos: what's counted is the first one's, before and after.
+@test
+fn pictures_are_counted_in_one_stream() ! MediaError {
+    let t = try find()
+    let folder = try Folder.new()
+    let one = folder.at("one.mkv")
+    _ = try sample.write(t, one, clip(Container.Matroska, false), try recording(t, 120, []))
+    let two = folder.at("two.mkv")
+    _ = try t.run(["-i", file_url(one), "-map", "0:v", "-map", "0:v", "-c", "copy", file_url(two)])
+    let bytes = fs.read(two)!
+    let hurt = folder.at("hurt.mkv")
+    fs.write(hurt, bytes[..bytes.len() * 8 / 10])!
+    match try mend(t, hurt, folder.at("to.mkv")) {
+        Whole => panic("it's said to be whole"),
+        Saved(s) => assert(s.pictures >= 60 and s.pictures <= s.of and s.of <= 120, "{s}"),
+    }
+}

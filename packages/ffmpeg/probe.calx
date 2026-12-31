@@ -5,7 +5,7 @@ import media.time.{rescale, Round}
 import std.json
 import std.json.{Json}
 import std.fs.{is_file}
-import tools.{file_url, MediaError, Tools}
+import tools.{MediaError, part_url, Tools}
 
 /// The length of one unit of a stream's times, in seconds, as a fraction: 1/90000.
 pub struct Base {
@@ -204,13 +204,13 @@ fn stream_of(j: Json) -> Stream {
 
 // What ffprobe says about the file at `at`, as JSON. A file it can't read is `Damaged`, and one that
 // isn't there isn't.
-fn asked(tools: Tools, at: String, what: List<String>) -> Json ! MediaError {
+fn asked(tools: Tools, at: String, until: u64?, what: List<String>) -> Json ! MediaError {
     if not is_file(at) {
         fail MediaError.BadInput("there's no file at {at}")
     }
     var args: List<String> = ["-of", "json"]
     args.extend(what)
-    args.extend(["-i", file_url(at)])
+    args.extend(["-i", part_url(at, until)])
     let o = match tools.ask(args) {
         ok(o) => o,
         err(Failed(why)) => fail MediaError.Damaged(why),
@@ -222,9 +222,10 @@ fn asked(tools: Tools, at: String, what: List<String>) -> Json ! MediaError {
     }
 }
 
-/// What the file at `at` says of itself. Fails with `Damaged` when it isn't a file FFmpeg can read.
-pub fn probe(tools: Tools, at: String) -> Info ! MediaError {
-    let j = try asked(tools, at, ["-show_format", "-show_streams", "-show_data_hash", "sha256"])
+/// What the file at `at` says of itself. Fails with `Damaged` when it isn't a file FFmpeg can read. With
+/// `until` it's read as if it ended at that byte.
+pub fn probe(tools: Tools, at: String, until: u64? = none) -> Info ! MediaError {
+    let j = try asked(tools, at, until, ["-show_format", "-show_streams", "-show_data_hash", "sha256"])
     let f = j.get("format") else fail MediaError.Damaged("it has no format")
     return Info {
         format: text_of(f, "format_name"), start: micros(text_of(f, "start_time")), micros: micros(text_of(f, "duration")),
@@ -234,13 +235,13 @@ pub fn probe(tools: Tools, at: String) -> Info ! MediaError {
 }
 
 /// Every packet of the file, in the order they're in it. With `hashes`, each has one of its bytes, by
-/// which the same packet is known in another file.
-pub fn packets(tools: Tools, at: String, hashes: bool) -> List<Packed> ! MediaError {
-    var what: List<String> = ["-show_packets"]
+/// which the same packet is known in another file. With `until` it's read as if it ended at that byte.
+pub fn packets(tools: Tools, at: String, hashes: bool, until: u64? = none) -> List<Packed> ! MediaError {
+    var what: List<String> = ["-show_packets", "-show_entries", "packet=stream_index,pts,dts,duration,flags,size,pos{if hashes { ",data_hash" } else { "" }}"]
     if hashes {
         what.extend(["-show_data_hash", "sha256"])
     }
-    let j = try asked(tools, at, what)
+    let j = try asked(tools, at, until, what)
     return list_of(j, "packets").map(|p| Packed {
         stream: small(p, "stream_index"), pts: number_of(p, "pts"), dts: number_of(p, "dts"),
         duration: number_of(p, "duration") ?? 0, key: text_of(p, "flags").contains("K"),
@@ -250,7 +251,7 @@ pub fn packets(tools: Tools, at: String, hashes: bool) -> List<Packed> ! MediaEr
 
 /// Every picture of the first video stream as it comes out of the decoder.
 pub fn frames(tools: Tools, at: String) -> List<Shown> ! MediaError {
-    let j = try asked(tools, at, ["-select_streams", "v:0", "-show_frames", "-show_entries", "frame=pts,key_frame,pict_type"])
+    let j = try asked(tools, at, none, ["-select_streams", "v:0", "-show_frames", "-show_entries", "frame=pts,key_frame,pict_type"])
     return list_of(j, "frames").map(|f| Shown {
         pts: number_of(f, "pts"), key: number_of(f, "key_frame") == some(1), kind: text_of(f, "pict_type"),
     })

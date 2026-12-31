@@ -13,7 +13,7 @@ import std.fs
 import std.random.{Random}
 import std.thread.{Task}
 import std.time.{Instant}
-import structure.{first_break, Span}
+import structure.{first_break, last_piece, Span}
 import tools.{about, find_in, last_lines, Licence, MediaError}
 
 @test
@@ -116,7 +116,7 @@ fn breaks(name: str, bytes: List<u8>, packets: List<(u64, u64)>) -> u64? ! Media
     let folder = try Folder.new()
     let at = folder.at("a")
     fs.write(at, bytes)!
-    return try first_break(at, String(name), u64(bytes.len()), packets.map(|p| Span { from: p.0, to: p.1 }))
+    return try first_break(at, String(name), u64(bytes.len()), packets.map(|p| Span { from: p.0, to: p.1 }), [])
 }
 
 // A file of Matroska with two clusters of two blocks, by hand.
@@ -159,8 +159,9 @@ fn any_bytes_break_somewhere_or_nowhere() ! MediaError {
         }
         fs.write(at, bytes)!
         let size = u64(bytes.len())
-        let place = try first_break(at, if n % 2 == 0 { "matroska" } else { "mp4" }, size, [])
+        let place = try first_break(at, if n % 2 == 0 { "matroska" } else { "mp4" }, size, [], [2])
         assert((place ?? 0) <= size, "{bytes}: {place}")
+        assert((try last_piece(at) ?? 0) <= size, "{bytes}")
     }
 }
 
@@ -252,12 +253,12 @@ fn a_missing_program_is_an_answer() {
 @test
 fn the_licence_is_the_builds() ! MediaError {
     let lgpl = "ffmpeg version 7.1 Copyright (c) 2000-2024 the FFmpeg developers\nconfiguration: --enable-shared --enable-libopus\n"
-    let gpl = "ffmpeg version n5.1.2-3 Copyright\nconfiguration: --enable-gpl --enable-version3 --enable-libx264\n"
+    let gpl = "ffmpeg version n6.1.2-3 Copyright\nconfiguration: --enable-gpl --enable-version3 --enable-libx264\n"
     let closed = "ffmpeg version N-109468-gd39b34123d Copyright\nconfiguration: --enable-gpl --enable-nonfree --enable-libfdk-aac\n"
     assert(try about(lgpl) == ("7.1", Licence.Lgpl))
-    assert(try about(gpl) == ("n5.1.2-3", Licence.Gpl))
+    assert(try about(gpl) == ("n6.1.2-3", Licence.Gpl))
     assert(try about(closed) == ("N-109468-gd39b34123d", Licence.Nonfree))
-    for said in ["ffmpeg version 5.0.3 Copyright", "ffmpeg version 4.4.2-0ubuntu0.22.04.1 Copyright", "hello", ""] {
+    for said in ["ffmpeg version 6.0.1 Copyright", "ffmpeg version 4.4.2-0ubuntu0.22.04.1 Copyright", "hello", ""] {
         if let ok(v) = about(said) {
             panic("{said} is {v}")
         }

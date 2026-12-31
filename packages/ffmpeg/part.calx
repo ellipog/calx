@@ -60,6 +60,11 @@ impl Part {
         self.owned = false
     }
 
+    /// Leaves it where it's written, for someone to look at.
+    pub fn keep(mut self) {
+        self.owned = false
+    }
+
     /// Removes it, if it hasn't its name yet. Also what happens to one that's just dropped.
     pub fn discard(mut self) {
         if self.owned {

@@ -375,7 +375,8 @@ fn a_clip_that_cant_be_is_refused() ! MediaError {
     }
 }
 
-// A file that's there is never replaced, neither at the start nor by one that came while it was written.
+// A file that's there is never replaced, neither at the start nor by one that came while it was written. That
+// one stays beside it, whole, and isn't thrown away.
 @test
 fn a_file_that_is_there_stays() ! MediaError {
     let t = try find()
@@ -399,7 +400,8 @@ fn a_file_that_is_there_stays() ! MediaError {
     } else {
         panic("it was replaced")
     }
-    assert(fs.read_text(at)! == some("came later") and folder.names() == ["mine.mp4"], "{folder.names()}")
+    assert(fs.read_text(at)! == some("came later") and folder.names() == ["mine.mp4", "mine.mp4.part"], "{folder.names()}")
+    assert((try probe(t, folder.at("mine.mp4.part"))).streams[0].packets == some(6))
 }
 
 // One that's dropped half way ends ffmpeg and leaves nothing.

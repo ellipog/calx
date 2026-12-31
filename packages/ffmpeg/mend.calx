@@ -4,7 +4,8 @@ import media.time.{Round}
 import part.{Part}
 import probe.{Base, Info, Kind, Packed, packets}
 import std.fs
-import tools.{file_url, MediaError, Tools}
+import structure.{last_piece}
+import tools.{file_url, MediaError, part_url, Tools}
 
 /// What became of a file.
 pub enum Mended {
@@ -21,6 +22,9 @@ pub struct Saved {
     /// still be told apart. How many it had before it was damaged can't be known.
     pub pictures: u64
     pub of: u64
+    /// How many were left out before the first keyframe, as they can't be shown without what came before
+    /// them. 0 unless the file starts in the middle of something.
+    pub skipped: u64
     /// Where the new file ends, in microseconds. It starts at 0.
     pub micros: i64
 }
@@ -34,7 +38,21 @@ pub struct Saved {
 ///
 /// What's damaged in a way that still decodes isn't noticed.
 pub fn mend(tools: Tools, from: String, to: String) -> Mended ! MediaError {
-    let found = try check(tools, from)
+    // FFmpeg refuses all of an MP4 that was cut in the index of a piece. It's read up to that piece then.
+    var until: u64? = none
+    let found = match check(tools, from) {
+        ok(c) => c,
+        err(Damaged(said)) => {
+            until = try last_piece(from)
+            if until == none {
+                fail MediaError.Damaged(said)
+            }
+            var c = try check(tools, from, until)
+            c.problems.insert(0, said)
+            c
+        }
+        err(e) => fail e,
+    }
     if found.is_whole() {
         return Mended.Whole
     }
@@ -49,12 +67,16 @@ pub fn mend(tools: Tools, from: String, to: String) -> Mended ! MediaError {
     var of: u64 = 0
     var last: i64 = 0
     var past_gap = false
-    let there = try packets(tools, from, true)
+    let there = try packets(tools, from, true, until)
+    var skipped: u64 = 0
+    var has_key = false
     for p in there {
         if p.stream != video[0].index {
             continue
         }
         of += 1
+        has_key = has_key or p.key
+        skipped += if has_key { 0 } else { 1 }
         // A remux drops the gap itself. A later cluster can then appear to decode
         // even though its pictures depend on packets that were dropped.
         if let gap = found.gap {
@@ -90,7 +112,7 @@ pub fn mend(tools: Tools, from: String, to: String) -> Mended ! MediaError {
     var bad = ends.len() + 1
     while bad - good > 1 {
         let middle = (good + bad) / 2
-        let whole = match copied(tools, from, part.path(), kind, ends[middle - 1]) {
+        let whole = match copied(tools, from, until, part.path(), kind, ends[middle - 1]) {
             // What FFmpeg had to pass over in the old file isn't told by the new one.
             ok(c) => c.is_whole() and starts(before, encoded(c.info, try packets(tools, part.path(), true))),
             err(Damaged(_) | Failed(_)) => false,
@@ -106,44 +128,54 @@ pub fn mend(tools: Tools, from: String, to: String) -> Mended ! MediaError {
         fail MediaError.Damaged("not even its first pictures can be saved, {why(found)}")
     }
     // The last one tried isn't always the one to keep.
-    let c = try copied(tools, from, part.path(), kind, ends[good - 1])
+    let c = try copied(tools, from, until, part.path(), kind, ends[good - 1])
     if not c.is_whole() {
         fail MediaError.Damaged(why(c))
     }
     var pictures: u64 = 0
-    for i in 0..c.streams.len() {
-        if c.info.streams[i].kind == Kind.Video {
-            pictures += c.streams[i].packets
-        }
+    let videos = c.info.of(Kind.Video)
+    if not videos.is_empty() {
+        pictures = c.streams[usize(videos[0].index)].packets
     }
     if pictures == 0 {
         fail MediaError.Damaged("not even its first pictures can be saved, {why(found)}")
     }
     try part.settle()
-    return Mended.Saved(Saved { problems: found.problems.copy(), pictures: pictures, of: of, micros: c.info.micros ?? 0 })
+    return Mended.Saved(Saved {
+        problems: found.problems.copy(), pictures: pictures, of: of, skipped: skipped, micros: c.info.micros ?? 0,
+    })
 }
 
 // The hashes of the packets of each stream of pictures or encoded sound. Samples that aren't encoded are cut
-// into packets anew each time they're read.
+// into packets anew each time they're read, and pictures before the first keyframe aren't copied.
 fn encoded(info: Info, all: List<Packed>) -> List<List<String>> {
     var out = List<List<String>>()
     for s in info.streams {
         if s.kind == Kind.Video or (s.kind == Kind.Audio and not s.codec.starts_with("pcm_")) {
-            out.push(all.filter(|p| p.stream == s.index).map(|p| p.hash.copy()))
+            var hashes = List<String>()
+            for p in all {
+                if p.stream == s.index and (s.kind == Kind.Audio or p.key or not hashes.is_empty()) {
+                    hashes.push(p.hash.copy())
+                }
+            }
+            out.push(hashes)
         }
     }
     return out
 }
 
-// Whether each stream of `part` is the start of the same one of `all`.
-fn starts(all: List<List<String>>, part: List<List<String>>) -> bool {
-    if all.len() != part.len() {
-        return false
-    }
-    for i in 0..all.len() {
-        if part[i].len() > all[i].len() or part[i] != all[i][..part[i].len()] {
+/// Whether each stream of `part`, as the hashes of its packets, is the start of one of `all`, in the same
+/// order. MP4 leaves out a stream that has nothing yet, so there can be fewer.
+pub fn starts(all: List<List<String>>, part: List<List<String>>) -> bool {
+    var i: usize = 0
+    for p in part {
+        while i < all.len() and (p.len() > all[i].len() or p != all[i][..p.len()]) {
+            i += 1
+        }
+        if i == all.len() {
             return false
         }
+        i += 1
     }
     return true
 }
@@ -162,9 +194,9 @@ fn end_at(base: Base, at: i64, start: i64) -> i64? {
 
 // Copies the packets of `from` that are decoded before `end`, in microseconds from its start, and checks
 // what that gives.
-fn copied(tools: Tools, from: String, to: String, kind: str, end: i64) -> Checked ! MediaError {
+fn copied(tools: Tools, from: String, until: u64?, to: String, kind: str, end: i64) -> Checked ! MediaError {
     _ = try tools.run([
-        "-fflags", "+discardcorrupt", "-err_detect", "ignore_err", "-i", file_url(from), "-map", "0", "-dn", "-ignore_unknown", "-c", "copy", "-to",
+        "-fflags", "+discardcorrupt", "-err_detect", "ignore_err", "-i", part_url(from, until), "-map", "0", "-dn", "-ignore_unknown", "-c", "copy", "-to",
         "{end}us", "-f", String(kind), "-y", file_url(to),
     ])
     return try check(tools, to)

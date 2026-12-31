@@ -19,8 +19,8 @@ const MOST_INDEX: u64 = 64 << 20
 
 /// Where the first part starts that can't be read or that no packet came from, in bytes. `none` if there's
 /// no such part, or if the file is another kind than MP4 or Matroska. `format` is what `probe` says the
-/// file is, and `size` how long.
-pub fn first_break(at: String, format: String, size: u64, spans: own List<Span>) -> u64? ! MediaError {
+/// file is, and `size` how long. `silent` has the numbers of the tracks that FFmpeg gives no packets of.
+pub fn first_break(at: String, format: String, size: u64, spans: own List<Span>, silent: List<u32>) -> u64? ! MediaError {
     let mkv = format.contains("matroska")
     if not mkv and not format.contains("mp4") {
         return none
@@ -32,14 +32,70 @@ pub fn first_break(at: String, format: String, size: u64, spans: own List<Span>)
         ok(f) => f,
         err(e) => fail MediaError.File(at.copy(), e),
     }
-    return match walked(file, mkv, size, sorted) {
+    return match walked(file, mkv, size, sorted, silent) {
         ok(place) => place,
         err(e) => fail MediaError.File(at.copy(), e),
     }
 }
 
-fn walked(file: File, mkv: bool, size: u64, spans: List<Span>) -> u64? ! fs.FsError {
-    return if mkv { try elements(file, size, spans) } else { try boxes(file, size, spans) }
+fn walked(file: File, mkv: bool, size: u64, spans: List<Span>, silent: List<u32>) -> u64? ! fs.FsError {
+    return if mkv { try elements(file, size, spans) } else { try boxes(file, size, spans, silent) }
+}
+
+/// Where the last piece ends of an MP4 in pieces before the first box that's cut short or can't be read.
+/// FFmpeg refuses a file that ends in the index of a piece, and reads one that ends here. `none` if there's
+/// no whole piece.
+pub fn last_piece(at: String) -> u64? ! MediaError {
+    let file = match fs.open_read(at) {
+        ok(f) => f,
+        err(e) => fail MediaError.File(at.copy(), e),
+    }
+    return match pieces(file) {
+        ok(end) => end,
+        err(e) => fail MediaError.File(at.copy(), e),
+    }
+}
+
+fn pieces(file: File) -> u64? ! fs.FsError {
+    let total = try file.size()
+    var offset: u64 = 0
+    var is_piece = false
+    var last: u64? = none
+    while offset < total {
+        let head = try file.read_part(offset, 16)
+        if head.len() < 8 {
+            break
+        }
+        let is_long = u32_be(head, 0) == 1
+        if is_long and head.len() < 16 {
+            break
+        }
+        let size = if is_long { u64_be(head, 8) } else { u64(u32_be(head, 0)) }
+        let header: usize = if is_long { 16 } else { 8 }
+        if size < u64(header) or size > total - offset {
+            break
+        }
+        let name = head[4..8]
+        // The first box of any MP4 has one of a few names, and one of another file would be a chance.
+        if offset == 0 and name != "ftyp".to_bytes() and name != "styp".to_bytes() {
+            break
+        }
+        offset += size
+        if name == "moof".to_bytes() {
+            if size > MOST_INDEX {
+                break
+            }
+            let all = try file.read_part(offset - size, usize.wrap(size))
+            if u64(all.len()) != size or not is_index(all, header, all.len(), false) {
+                break
+            }
+            is_piece = true
+        } else if name == "mdat".to_bytes() and is_piece {
+            is_piece = false
+            last = some(offset)
+        }
+    }
+    return last
 }
 
 // The first byte from `from` to `to` that no packet has, looking from the packet `i` on. `to` if there's none.
@@ -85,13 +141,35 @@ fn is_index(b: List<u8>, from: usize, to: usize, in_track: bool) -> bool {
     return true
 }
 
+// Whether the index of a piece, which is known to hold together, has one of these tracks.
+fn has_track(b: List<u8>, header: usize, tracks: List<u32>) -> bool {
+    var at = header
+    while at < b.len() {
+        let end = at + usize(u32_be(b, at))
+        if b[at + 4..at + 8] == "traf".to_bytes() {
+            var k = at + 8
+            while k < end {
+                let size = usize(u32_be(b, k))
+                // What's said of all of its packets: 4 bytes of flags, and the track's number.
+                if b[k + 4..k + 8] == "tfhd".to_bytes() and size >= 16 and tracks.contains(u32_be(b, k + 12)) {
+                    return true
+                }
+                k += size
+            }
+        }
+        at = end
+    }
+    return false
+}
+
 // Goes through the outermost boxes of an MP4. How long the index of one without pieces is says nothing, and
 // what's in it is left to FFmpeg.
-fn boxes(file: File, total: u64, spans: List<Span>) -> u64? ! fs.FsError {
+fn boxes(file: File, total: u64, spans: List<Span>, silent: List<u32>) -> u64? ! fs.FsError {
     var offset: u64 = 0
     var i: usize = 0
-    // The box before this one is the index of a piece.
+    // The box before this one is the index of a piece, and it has packets that FFmpeg doesn't give.
     var is_piece = false
+    var has_more = false
     while offset < total {
         let head = try file.read_part(offset, 16)
         if head.len() < 8 {
@@ -133,24 +211,26 @@ fn boxes(file: File, total: u64, spans: List<Span>) -> u64? ! fs.FsError {
                 return some(offset)
             }
             is_piece = true
+            has_more = not silent.is_empty() and has_track(all, usize.wrap(header), silent)
         } else if is_data and end > offset + header {
             let from = offset + header
             while i < spans.len() and spans[i].from < from {
                 i += 1
             }
-            if i == spans.len() or spans[i].from >= end {
+            if (i == spans.len() or spans[i].from >= end) and not (is_piece and has_more) {
                 return some(offset)
             }
             // The whole of a piece is its packets, so one that's missing leaves a hole. An MP4 without
             // pieces can have more in the same box, as its chapters. One that goes on to the end can hide
             // pieces after it.
-            if is_piece or is_open {
+            if (is_piece and not has_more) or is_open {
                 let hole = uncovered(spans, i, from, end)
                 if hole < end {
                     return some(hole)
                 }
             }
             is_piece = false
+            has_more = false
         }
         if is_cut {
             // There can be packets up to the cut.
@@ -187,6 +267,10 @@ fn number(b: List<u8>, at: usize, most: usize, is_size: bool) -> (u64, usize)? {
 // Where a segment or a cluster ends that doesn't say, in a file that can go on for ever.
 const NOWHERE: u64 = 0xFFFFFFFFFFFFFFFF
 
+// The most that can be after the end of a segment that says how long it is, in bytes, and still be something
+// that was put there by another program and no part of the file.
+const MOST_AFTER: u64 = 64 << 10
+
 const HEADER: u64 = 0x1A45DFA3
 const SEGMENT: u64 = 0x18538067
 const CLUSTER: u64 = 0x1F43B675
@@ -199,6 +283,17 @@ const IN_SEGMENT: [u64; 8] = [0x114D9B74, 0x1549A966, 0x1654AE6B, 0x1F43B675, 0x
 // Timestamp, SimpleBlock, BlockGroup, Position, PrevSize, SilentTracks and EncryptedBlock.
 const IN_CLUSTER: [u64; 7] = [0xE7, 0xA3, 0xA0, 0xA7, 0xAB, 0x5854, 0xAF]
 
+// Whether a segment or a cluster starts anywhere in these bytes.
+fn has_part(b: List<u8>) -> bool {
+    for i in 0..b.len().saturating_sub(3) {
+        let id = u64(u32_be(b, i))
+        if id == SEGMENT or id == CLUSTER {
+            return true
+        }
+    }
+    return false
+}
+
 // Goes through the elements of a Matroska file down to its blocks. A segment or a cluster can leave out how
 // long it is, as one that's sent while it's made: a cluster ends at the next element of the segment then.
 fn elements(file: File, total: u64, spans: List<Span>) -> u64? ! fs.FsError {
@@ -209,14 +304,23 @@ fn elements(file: File, total: u64, spans: List<Span>) -> u64? ! fs.FsError {
     var segment: u64? = none
     var cluster: u64? = none
     var is_open = false
+    var is_after = false
     while offset < total {
         if cluster == some(offset) {
             cluster = none
         }
         if segment == some(offset) {
             segment = none
+            is_after = true
         }
         let head = try file.read_part(offset, 12)
+        if is_after and segment == none and total - offset <= MOST_AFTER {
+            // Nothing of the file is there, unless it's a segment or has a cluster in it.
+            let rest = try file.read_part(offset, usize.wrap(total - offset))
+            if not has_part(rest) {
+                return none
+            }
+        }
         let (id, a) = number(head, 0, 4, false) else return some(offset)
         let (long, b) = number(head, a, 8, true) else return some(offset)
         let is_unknown = long == (1u64 << u32.wrap(7 * b)) - 1

@@ -70,8 +70,8 @@ pub struct Tools {
     pub limit_ms: u64 = 600000
 }
 
-// The options used came with 5.1: `-fps_mode`, and `movie_timescale` for MP4.
-const OLDEST: (u32, u32) = (5, 1)
+// Samples that aren't encoded can't be in MP4 with 5.1. This is the oldest that all of the tests passed with.
+const OLDEST: (u32, u32) = (6, 1)
 
 /// The `ffmpeg` and `ffprobe` on PATH. Fails with `Missing` when either isn't there, which is an
 /// ordinary answer: a program goes on without them.
@@ -106,7 +106,7 @@ fn open(ffmpeg: own String, ffprobe: own String) -> Tools ! MediaError {
     return Tools { ffmpeg: ffmpeg, ffprobe: ffprobe, version: version, licence: licence }
 }
 
-/// The version and licence in what `ffmpeg -version` prints. Fails with `Missing` if it's older than 5.1.
+/// The version and licence in what `ffmpeg -version` prints. Fails with `Missing` if it's older than 6.1.
 pub fn about(said: String) -> (String, Licence) ! MediaError {
     // "ffmpeg version 8.0.1-essentials_build-www.gyan.dev Copyright (c) ...". One built from between
     // two releases is "N-109468-gd39b34123d", which says nothing of how old it is, and is let through.
@@ -139,6 +139,12 @@ pub fn file_url(at: String) -> String {
     return "file:{at}"
 }
 
+/// The same, for the file as if it ended at the byte `until`.
+pub fn part_url(at: String, until: u64?) -> String {
+    let end = until else return file_url(at)
+    return "subfile,,start,0,end,{end},,:{file_url(at)}"
+}
+
 /// The lines a program wrote to its errors, without the addresses FFmpeg puts in them:
 /// `[h264 @ 0000021ca6418200] no frame!` is `[h264] no frame!`.
 pub fn lines_said(said: String) -> List<String> {
@@ -169,7 +175,7 @@ impl Tools {
     // Every run is stopped when this program ends or its time is up, never asks for anything at a
     // terminal, and only opens files and pipes, so a file that names an address isn't fetched.
     pub fn ffmpeg_command(self, args: List<String>) -> Command {
-        var all: List<String> = ["-hide_banner", "-nostdin", "-nostats", "-v", "error", "-protocol_whitelist", "file,pipe"]
+        var all: List<String> = ["-hide_banner", "-nostdin", "-nostats", "-v", "error", "-protocol_whitelist", "file,pipe,subfile"]
         all.extend(args)
         return Command.new(self.ffmpeg.copy()).args(all).ends_with_this()
     }
@@ -182,7 +188,7 @@ impl Tools {
 
     /// Runs `ffprobe` the same way.
     pub fn ask(self, args: List<String>) -> Output ! MediaError {
-        var all: List<String> = ["-hide_banner", "-v", "error", "-protocol_whitelist", "file,pipe"]
+        var all: List<String> = ["-hide_banner", "-v", "error", "-protocol_whitelist", "file,pipe,subfile"]
         all.extend(args)
         return try finished("ffprobe", Command.new(self.ffprobe.copy()).args(all).ends_with_this().timeout(self.limit_ms))
     }
