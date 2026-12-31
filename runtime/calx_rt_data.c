@@ -593,8 +593,15 @@ static inline find_v find_pair(const cx_u8* p, cx_usize k1, cx_usize k2, cx_u8 c
 }
 #endif
 /* Where the first byte from `p` that's `a` or `b` is, or `end`. Four steps at a time once there's
- * none in the first. Windows' `memchr` tests 16 bytes at a time. */
+ * none in the first. One byte alone is `memchr`'s, but not on Windows, whose `memchr` tests 16 bytes
+ * at a time. */
 static cx_usize find_either(const cx_u8* hay, cx_usize p, cx_usize end, cx_u8 a, cx_u8 b) {
+#if !defined(_WIN32)
+    if (a == b) {
+        const cx_u8* q = p < end ? (const cx_u8*)memchr(hay + p, a, (size_t)(end - p)) : 0;
+        return q ? (cx_usize)(q - hay) : end;
+    }
+#endif
 #if defined(FIND_STEP)
     if (end - p >= FIND_STEP) {
         find_v w = *(const find_v*)(hay + p);
@@ -824,7 +831,7 @@ cx_usize cx_rx_find_grams(const cx_u8* hay, cx_usize len, cx_usize from, const c
  * makes a letter small or none, and what it's then equal to. */
 static inline int rx_sets_at(const cx_u8* at, const cx_u8* tables, cx_u32 k) {
     cx_u8 m = 0xFF;
-    for (cx_u32 j = 0; j < k; j++) m &= tables[32 * j + (at[j] & 15)] & tables[32 * j + 16 + (at[j] >> 4)];
+    for (cx_u32 j = 0; j < k && m; j++) m &= tables[32 * j + (at[j] & 15)] & tables[32 * j + 16 + (at[j] >> 4)];
     return m != 0;
 }
 #if defined(__AVX2__)
@@ -896,6 +903,15 @@ cx_usize cx_rx_find_sets(const cx_u8* hay, cx_usize len, cx_usize from, const cx
             if (FIND_MASK((find_v)((RX_BOTH(hay + p) | RX_BOTH(hay + p + FIND_STEP)) != 0))) break;
             p += 2 * FIND_STEP;
         }
+    }
+    /* What's left goes in one more step, back over places that didn't pass before. */
+    if (p <= last && last + 1 >= FIND_STEP && last + 1 - FIND_STEP >= from) {
+        p = last + 1 - FIND_STEP;
+        for (find_m hit = FIND_MASK((find_v)(RX_BOTH(hay + p) != 0)); hit; hit &= hit - 1) {
+            cx_usize at = p + FIND_AT(hit);
+            if (rx_sets_at(hay + at, tables, k)) return at;
+        }
+        return len;
     }
 #undef RX_BOTH
 #endif
