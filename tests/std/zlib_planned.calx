@@ -95,6 +95,10 @@ fn check(name: String, data: List<u8>) {
 }
 
 fn main() {
+    for level in 0u32..10 {
+        let nothing: List<u8> = []
+        assert(decompress(compress(nothing, Format.Raw, level), Format.Raw, 10)!.is_empty(), "{level}")
+    }
     for n in [1usize, 2, 7, 8, 9, 15, 16, 17, 255, 1023, 1024, 4095, 4096, 4097, 4104, 8192, 32767, 36863, 36864, 36872, 65536, 69640, 300000] {
         check("words", words(n))
         check("rows", rows(n))

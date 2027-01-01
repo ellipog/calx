@@ -1423,7 +1423,7 @@ static void put_stored(deflater* D, cx_u32 from, cx_u32 to, int last) {
         put_align(&D->w);
         cx_u8* p = D->w.p;
         p[0] = (cx_u8)len, p[1] = (cx_u8)(len >> 8), p[2] = (cx_u8)~len, p[3] = (cx_u8)(~len >> 8);
-        memcpy(p + 4, D->in + from, len);
+        if (len) memcpy(p + 4, D->in + from, len); /* an empty input may be null */
         D->w.p = p + 4 + len;
         from += len;
     } while (from < to);
@@ -2031,7 +2031,7 @@ static void deflate_planned(deflater* D, planner* P, cx_u32 level) {
     memset(P->learnt, 0, sizeof P->learnt);
     memset(P->early, 0xf7, PAD);
     cx_u32 most = n < WSIZE + PART + 8 ? n : WSIZE + PART + 8;
-    memcpy(P->early + PAD, in, most);
+    if (n) memcpy(P->early + PAD, in, most);
     memset(P->early + PAD + most, 0xf7, 8);
     plan_start(P);
     plan_expect(P, in, n);
