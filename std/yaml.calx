@@ -304,6 +304,10 @@ struct Scan {
     allow_simple: bool
     // The possible simple key at each level of flow.
     keys: List<SimpleKey>
+    // No level below this has a live one. Past `flow` none has either, as each level's goes when it
+    // ends, so the keys came in the order of their levels: the first live one is the one with the
+    // lowest number, and the first to be too far back.
+    first: usize
     done: bool
 }
 
@@ -322,6 +326,7 @@ fn new_scan() -> Scan {
         indents: [],
         allow_simple: true,
         keys: [],
+        first: 0,
         done: false,
     }
     s.toks.push(tok(T_STREAM_START, 0))
@@ -605,29 +610,34 @@ fn need_more(t: String, s: mut Scan) -> bool ! YamlError {
         return true
     }
     try stale_keys(t, mut s)
-    return next_key(s) == s.taken
+    return next_key(mut s) == s.taken
 }
 
 // The number of the first possible simple key, or `FAR`.
-fn next_key(s: Scan) -> usize {
-    var best = FAR
-    for i in 0..s.keys.len() {
-        if s.keys[i].live and s.keys[i].number < best {
-            best = s.keys[i].number
+fn next_key(s: mut Scan) -> usize {
+    while s.first < s.keys.len() {
+        if s.keys[s.first].live {
+            return s.keys[s.first].number
         }
+        s.first += 1
     }
-    return best
+    return FAR
 }
 
 // A key must end on its line, within 1024 runes.
 fn stale_keys(t: String, s: mut Scan) ! YamlError {
-    for i in 0..s.keys.len() {
-        if s.keys[i].live and (s.keys[i].line != s.line or s.idx - s.keys[i].index > 1024) {
+    while s.first < s.keys.len() {
+        let i = s.first
+        if s.keys[i].live {
+            if s.keys[i].line == s.line and s.idx - s.keys[i].index <= 1024 {
+                return
+            }
             if s.keys[i].required {
                 fail error_at(t, s.keys[i].at, "a key without a `:` after it on its line")
             }
             s.keys[i].live = false
         }
+        s.first += 1
     }
 }
 
@@ -646,6 +656,9 @@ fn save_key(t: String, s: mut Scan) ! YamlError {
             line: s.line,
             col: s.col,
             at: s.pos,
+        }
+        if s.flow < s.first {
+            s.first = s.flow
         }
     }
 }
@@ -1545,7 +1558,7 @@ fn peek(t: String, p: mut Parser) -> u8 ! YamlError {
     }
     // Reading tokens changes nothing that could make one of the rest a key: only scanning does.
     let made = p.s.taken + (p.s.toks.len() - p.s.head)
-    let key = next_key(p.s)
+    let key = next_key(mut p.s)
     p.s.ready = if key < made { key } else { made }
     return p.s.toks[p.s.head].kind
 }
@@ -2232,17 +2245,551 @@ pub interface Events {
     fn note(mut self, anchor: own String?, tag: own String?)
 }
 
+// --- walking simple documents ------------------------------------------------------------------
+
+// Most YAML is mappings, lists, plain and quoted text on one line, `[` and `{` collections and
+// comments. A document of only that is read here straight into a list of its events, without tokens,
+// and when it's all there, they're given to `Events`. At anything else, this gives up before any
+// event is given, and the whole scanner reads the document, so it's the only one that has errors to
+// tell of. What this takes, it has to read just as the scanner does.
+//
+// An event is its kind in the top 4 bits, then where its text starts in 32, and how long it is in
+// 28.
+struct Quick {
+    events: List<u64>
+    // The blocks it's in, outermost first: the column each is at, and its kind.
+    cols: List<usize>
+    kinds: List<u8>
+    // The `[` and `{` it's in, as `Q_LIST` and `Q_MAP`.
+    flows: List<u8>
+}
+
+const Q_NONE: u64 = 0
+const Q_PLAIN: u64 = 1
+const Q_QUOTED: u64 = 2
+// Double-quoted text with escapes.
+const Q_ESCAPED: u64 = 3
+const Q_START_MAP: u64 = 4
+const Q_END_MAP: u64 = 5
+const Q_START_LIST: u64 = 6
+const Q_END_LIST: u64 = 7
+
+const Q_MAP: u8 = 0
+const Q_LIST: u8 = 1
+// A list at its mapping's own column, as in `a:`, then `- b` right below the `a`.
+const Q_SAME: u8 = 2
+
+// Deeper than this is for the scanner, which counts how deep a document may go.
+const Q_DEEP: usize = 100
+// A key must be short enough that its `:` is within 1024 runes.
+const Q_KEY: usize = 1000
+
+// What a byte can mean in plain text, in `BYTE_CLASSES`.
+const C_TEXT: u8 = 0
+const C_SPACE: u8 = 1
+const C_BREAK: u8 = 2
+const C_COLON: u8 = 3
+// What ends plain text in a `[` or `{`, and is text outside one.
+const C_FLOW: u8 = 4
+// A control, a tab, `\r`, or the first byte of what might be a wide line break or a byte order mark.
+const C_OTHER: u8 = 5
+
+const BYTE_CLASSES: [u8; 256] = [
+    5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 2, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5,
+    1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 4,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 0, 4, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 0, 4, 0, 5,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+]
+
+fn q_event(kind: u64, from: usize, to: usize) -> u64 {
+    return (kind << 60) | (u64(from) << 28) | u64(to - from)
+}
+
+// Where the spaces from `i` end.
+fn past_spaces(t: String, i: usize) -> usize {
+    var j = i
+    while j < t.len() and t.byte_at(j) == 32 {
+        j += 1
+    }
+    return j
+}
+
+// Where the next line starts, from `i` after a value: only spaces and a comment may come before it.
+fn past_line(t: String, i: usize) -> usize {
+    let n = t.len()
+    var j = past_spaces(t, i)
+    if j >= n {
+        return n
+    }
+    if t.byte_at(j) == b'#' {
+        while j < n and t.byte_at(j) != 10 {
+            let b = t.byte_at(j)
+            if b == 13 or (b >= 0xC2 and is_wide_break(t, j)) {
+                return FAR
+            }
+            j += 1
+        }
+        if j >= n {
+            return n
+        }
+    }
+    return if t.byte_at(j) == 10 { j + 1 } else { FAR }
+}
+
+// Plain or quoted text at `i`, into the events: gives where it ends, or `FAR` when it isn't simple.
+fn quick_text(t: String, i: usize, flow: bool, q: mut Quick) -> usize {
+    let n = t.len()
+    let first = t.byte_at(i)
+    var j = i + 1
+    if first == b'"' or first == b'\'' {
+        var escaped = false
+        loop {
+            if j >= n {
+                return FAR
+            }
+            let c = t.byte_at(j)
+            if c == first {
+                break
+            }
+            if c < 32 or (c >= 0xC2 and is_wide_break(t, j)) {
+                return FAR
+            }
+            if c == b'\\' and first == b'"' {
+                escaped = true
+                let e = ch(t, j + 1)
+                if e == b'u' {
+                    let code = quick_hex(t, j + 2)
+                    if code >= 0xD800 and (code < 0xE000 or code > 0xFFFF) {
+                        return FAR
+                    }
+                    j += 6
+                    continue
+                }
+                if e < 32 or e >= 0x80 or escape(e) == 0xFFFFFFFF {
+                    return FAR
+                }
+                j += 1
+            }
+            j += 1
+        }
+        if j - i > 0xFFFFFF or (first == b'\'' and ch(t, j + 1) == first) {
+            return FAR
+        }
+        q.events.push(q_event(if escaped { Q_ESCAPED } else { Q_QUOTED }, i + 1, j))
+        return j + 1
+    }
+    if is_indicator(first) and not (first == b'-' and j < n and BYTE_CLASSES[usize(t.byte_at(j))] == C_TEXT) {
+        return FAR
+    }
+    j = i
+    while j < n {
+        let class = BYTE_CLASSES[usize(t.byte_at(j))]
+        if class == C_TEXT or (class == C_FLOW and not flow) {
+            j += 1
+        } else if class == C_SPACE {
+            let k = past_spaces(t, j)
+            if k >= n {
+                break
+            }
+            let c = t.byte_at(k)
+            if c == b'#' or c == 10 or (flow and BYTE_CLASSES[usize(c)] == C_FLOW) {
+                break
+            }
+            if c == b':' {
+                return FAR
+            }
+            j = k
+        } else if class == C_COLON {
+            if j + 1 >= n {
+                break
+            }
+            let next = BYTE_CLASSES[usize(t.byte_at(j + 1))]
+            if next == C_SPACE or next == C_BREAK {
+                break
+            }
+            if next == C_OTHER or (flow and next == C_FLOW) {
+                return FAR
+            }
+            j += 1
+        } else if class == C_BREAK or class == C_FLOW {
+            break
+        } else {
+            if t.byte_at(j) < 0xC2 or t.byte_at(j) == 0xEF or is_wide_break(t, j) {
+                return FAR
+            }
+            j += 1
+        }
+    }
+    if j == i or j - i > 0xFFFFFF {
+        return FAR
+    }
+    q.events.push(q_event(Q_PLAIN, i, j))
+    return j
+}
+
+// The number the four hex digits at `i` are, or more than any.
+fn quick_hex(t: String, i: usize) -> u32 {
+    var code: u32 = 0
+    for k in 0usize..4 {
+        let h = ch(t, i + k)
+        if not is_hex(h) {
+            return 0xFFFFFFFF
+        }
+        code = code * 16 + hex_value(h)
+    }
+    return code
+}
+
+// What double-quoted text with escapes `quick_text` took means.
+fn unescaped(t: String, from: usize, to: usize) -> String {
+    var out = String()
+    var i = from
+    while i < to {
+        var j = i
+        while j < to and t.byte_at(j) != b'\\' {
+            j += 1
+        }
+        out.push_str(t[i..j])
+        if j == to {
+            return out
+        }
+        let e = t.byte_at(j + 1)
+        if e == b'u' {
+            out.push(rune.try_from(quick_hex(t, j + 2))!)
+            i = j + 6
+        } else {
+            out.push(rune.try_from(escape(e))!)
+            i = j + 2
+        }
+    }
+    return out
+}
+
+// Past white space in a `[` or `{`. A comment there, or a line that may start a document, isn't
+// simple.
+fn past_blanks(t: String, i: usize) -> usize {
+    var j = past_spaces(t, i)
+    while j < t.len() and t.byte_at(j) == 10 {
+        j += 1
+        if j < t.len() and (t.byte_at(j) == b'-' or t.byte_at(j) == b'.') {
+            return FAR
+        }
+        j = past_spaces(t, j)
+    }
+    return if j < t.len() { j } else { FAR }
+}
+
+// The `[` or `{` at `i` and all in it, into the events: gives where it ends, or `FAR`. Each item of
+// a `{` has to be a key, `:` and a value, and no item of a `[` a pair.
+fn quick_flow(t: String, i: usize, q: mut Quick) -> usize {
+    q.flows.clear()
+    var j = i
+    // At the start of a value, or of what's in a collection that just started.
+    loop {
+        let c = t.byte_at(j)
+        var opened = false
+        if c == b'[' or c == b'{' {
+            if q.flows.len() >= Q_DEEP {
+                return FAR
+            }
+            q.flows.push(if c == b'[' { Q_LIST } else { Q_MAP })
+            q.events.push((if c == b'[' { Q_START_LIST } else { Q_START_MAP }) << 60)
+            j = past_blanks(t, j + 1)
+            opened = true
+        } else {
+            j = quick_text(t, j, true, mut q)
+            if j != FAR {
+                j = past_blanks(t, j)
+            }
+        }
+        if j == FAR {
+            return FAR
+        }
+        // After a value: the ends of collections, then a comma, unless one just started.
+        loop {
+            let map = q.flows[q.flows.len() - 1] == Q_MAP
+            let d = t.byte_at(j)
+            if d == (if map { b'}' } else { b']' }) {
+                q.events.push((if map { Q_END_MAP } else { Q_END_LIST }) << 60)
+                _ = q.flows.pop()
+                if q.flows.is_empty() {
+                    return j + 1
+                }
+                opened = false
+                j = past_blanks(t, j + 1)
+                if j == FAR {
+                    return FAR
+                }
+                continue
+            }
+            if not opened {
+                if d != b',' {
+                    return FAR
+                }
+                j = past_blanks(t, j + 1)
+                if j == FAR {
+                    return FAR
+                }
+            }
+            if map {
+                let key = j
+                j = quick_text(t, j, true, mut q)
+                if j == FAR or j - key > Q_KEY or ch(t, j) != b':' {
+                    return FAR
+                }
+                j = past_blanks(t, j + 1)
+                if j == FAR {
+                    return FAR
+                }
+            }
+            break
+        }
+    }
+}
+
+// Whether `---` or `...`, as `b` says, starts a line at `i`.
+fn marks(t: String, i: usize, b: u8) -> bool {
+    return t.byte_at(i) == b and ch(t, i + 1) == b and ch(t, i + 2) == b and is_bz(t, i + 3)
+}
+
+// The document at `from`, where a line starts, into `q`'s events: gives where the next one's `---`
+// is, or the end of the text, or `FAR` when the document isn't simple. With `bare`, it may start
+// without a `---`.
+fn quick_document(t: String, from: usize, bare: bool, q: mut Quick) -> usize {
+    let n = t.len()
+    q.events.clear()
+    q.cols.clear()
+    q.kinds.clear()
+    var i = from
+    var started = bare
+    var marked = false
+    // A `key:` or a `-` whose value would be on a line below.
+    var waiting = false
+    loop {
+        // The next line with something on it.
+        let line = i
+        i = past_spaces(t, i)
+        if i < n and (t.byte_at(i) == 10 or t.byte_at(i) == b'#') {
+            i = past_line(t, i)
+            if i == FAR {
+                return FAR
+            }
+            continue
+        }
+        let col = i - line
+        let mark = col == 0 and i < n and marks(t, i, b'-')
+        if i >= n or (mark and (marked or not q.events.is_empty())) {
+            // The end of the document. One with nothing in it is for the scanner.
+            if q.events.is_empty() {
+                return FAR
+            }
+            if waiting {
+                q.events.push(Q_PLAIN << 60)
+            }
+            while let kind = q.kinds.pop() {
+                q.events.push((if kind == Q_MAP { Q_END_MAP } else { Q_END_LIST }) << 60)
+            }
+            return i
+        }
+        if col == 0 and marks(t, i, b'.') {
+            return FAR
+        }
+        if mark {
+            i = past_line(t, i + 3)
+            if i == FAR {
+                return FAR
+            }
+            started = true
+            marked = true
+            continue
+        }
+        if not started {
+            return FAR
+        }
+        let dash = t.byte_at(i) == b'-' and is_bz(t, i + 1)
+        var starts = q.cols.is_empty()
+        if starts and not q.events.is_empty() {
+            return FAR
+        }
+        if waiting {
+            waiting = false
+            let top = q.cols.len() - 1
+            if col > q.cols[top] or (col == q.cols[top] and dash and q.kinds[top] == Q_MAP) {
+                starts = true
+            } else {
+                q.events.push(Q_PLAIN << 60)
+            }
+        }
+        if not starts {
+            // Another item of a block it's in: what's further in ends.
+            loop {
+                if q.cols.is_empty() {
+                    return FAR
+                }
+                let top = q.cols.len() - 1
+                let kind = q.kinds[top]
+                if q.cols[top] <= col and not (q.cols[top] == col and kind == Q_SAME and not dash) {
+                    if q.cols[top] != col or dash == (kind == Q_MAP) {
+                        return FAR
+                    }
+                    break
+                }
+                q.events.push((if kind == Q_MAP { Q_END_MAP } else { Q_END_LIST }) << 60)
+                _ = q.cols.pop()
+                _ = q.kinds.pop()
+            }
+        }
+        // What's on the line: items of lists, each in the one before, then a key with its value or
+        // a value.
+        var at = col
+        loop {
+            if not (t.byte_at(i) == b'-' and is_bz(t, i + 1)) {
+                break
+            }
+            if starts {
+                if q.cols.len() >= Q_DEEP {
+                    return FAR
+                }
+                q.events.push(Q_START_LIST << 60)
+                let same = not q.cols.is_empty() and q.cols[q.cols.len() - 1] == at
+                q.cols.push(at)
+                q.kinds.push(if same { Q_SAME } else { Q_LIST })
+            }
+            starts = true
+            let next = past_spaces(t, i + 1)
+            if next >= n or t.byte_at(next) == 10 or t.byte_at(next) == b'#' {
+                waiting = true
+                i = next
+                break
+            }
+            at += next - i
+            i = next
+        }
+        if not waiting {
+            let c = t.byte_at(i)
+            if starts and (c == b'[' or c == b'{') {
+                i = quick_flow(t, i, mut q)
+            } else {
+                let before = q.events.len()
+                if starts {
+                    q.events.push(Q_NONE)
+                }
+                let start = i
+                i = quick_text(t, i, false, mut q)
+                if i == FAR {
+                    return FAR
+                }
+                if i < n and t.byte_at(i) == b':' and is_bz(t, i + 1) {
+                    if i - start > Q_KEY {
+                        return FAR
+                    }
+                    if starts {
+                        if q.cols.len() >= Q_DEEP {
+                            return FAR
+                        }
+                        q.events[before] = Q_START_MAP << 60
+                        q.cols.push(at)
+                        q.kinds.push(Q_MAP)
+                    }
+                    i = past_spaces(t, i + 1)
+                    if i >= n or t.byte_at(i) == 10 or t.byte_at(i) == b'#' {
+                        waiting = true
+                    } else if t.byte_at(i) == b'[' or t.byte_at(i) == b'{' {
+                        i = quick_flow(t, i, mut q)
+                    } else {
+                        i = quick_text(t, i, false, mut q)
+                    }
+                } else if not starts or q.cols.is_empty() {
+                    return FAR
+                }
+            }
+            if i == FAR {
+                return FAR
+            }
+        }
+        i = past_line(t, i)
+        if i == FAR {
+            return FAR
+        }
+    }
+}
+
+fn quick_give<E: Events>(t: String, q: Quick, events: mut E) {
+    for e in q.events {
+        let kind = e >> 60
+        let from = usize.wrap(e >> 28 & 0xFFFFFFFF)
+        let to = from + usize.wrap(e & 0xFFFFFFF)
+        if kind == Q_PLAIN {
+            events.scalar(t[from..to], true)
+        } else if kind == Q_QUOTED {
+            events.scalar(t[from..to], false)
+        } else if kind == Q_ESCAPED {
+            events.scalar(unescaped(t, from, to), false)
+        } else if kind == Q_START_MAP {
+            events.start_map()
+        } else if kind == Q_END_MAP {
+            events.end_map()
+        } else if kind == Q_START_LIST {
+            events.start_list()
+        } else if kind == Q_END_LIST {
+            events.end_list()
+        }
+    }
+}
+
 /// Calls `events` for what's in `text`, all its documents, without making a tree of it: the way to
 /// go through a large file, or to read YAML into something of your own. It fails where `parse_all`
 /// does for how the text is written, after the calls for what's before that. What a scalar's text
 /// means isn't looked at, nor whether an alias has an anchor or a key comes twice.
 pub fn visit<E: Events>(text: String, events: mut E) ! YamlError {
     try check_printable(text)
-    var p = new_parser(text)
-    _ = try take(text, mut p)
+    var q = Quick { events: [], cols: [], kinds: [], flows: [] }
+    var at: usize = 0
     var implicit = true
+    // How many documents in a row weren't simple: after a few, no more are tried.
+    var misses: u32 = if text.len() < FAR { 0 } else { Q_MISSES }
+    loop {
+        while misses < Q_MISSES {
+            let end = quick_document(text, at, implicit, mut q)
+            if end == FAR {
+                misses += 1
+                break
+            }
+            misses = 0
+            events.start_document()
+            quick_give(text, q, mut events)
+            events.end_document()
+            implicit = false
+            at = end
+            if at >= text.len() {
+                return
+            }
+        }
+        let next = try visit_from(text, at, implicit, misses < Q_MISSES, mut events) else return
+        at = next
+        implicit = false
+    }
+}
+
+const Q_MISSES: u32 = 4
+
+// The documents from `at` on, where one starts, by the scanner: all of them, or with `one`, the
+// first, giving where the next one's `---` is.
+fn visit_from<E: Events>(text: String, at: usize, first: bool, one: bool, events: mut E) -> usize? ! YamlError {
+    var p = new_parser(text)
+    p.s.pos = at
+    p.s.idx = at
+    _ = try take(text, mut p)
+    var implicit = first
     loop {
         var kind = try peek(text, mut p)
+        if one and kind == T_DOC_START and not implicit and p.s.toks[p.s.head].at > at {
+            return some(p.s.toks[p.s.head].at)
+        }
         // Only the first can start without `---`, and then it isn't empty.
         let bare = implicit and kind != T_DIRECTIVE and kind != T_DOC_START and kind != T_STREAM_END
         if bare {
@@ -2253,7 +2800,7 @@ pub fn visit<E: Events>(text: String, events: mut E) ! YamlError {
                 kind = try peek(text, mut p)
             }
             if kind == T_STREAM_END {
-                return
+                return none
             }
             try directives(text, mut p)
             kind = try peek(text, mut p)
