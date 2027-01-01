@@ -184,6 +184,8 @@ fn main() {
 
 A mapping gives its keys and values by turns, and a node that isn't there, as after `a:`, is an empty plain scalar. `visit` says how text is written, not what it means: `yes` is the text `yes`, `<<` is a key, an alias is its name, and a key can come twice. It fails where `parse_all` does for text that isn't YAML, after the calls for what's before that.
 
+A document of nothing but block mappings and lists, plain and quoted scalars on one line, `[` and `{` collections and comments is read straight into its events, without the scanner's tokens, in about a third of the time. They're given once all of it is read, so such a document's events wait in a list of 8 bytes each. Any other document is read by the scanner.
+
 ## Writing
 
 `write` writes a tree as `yaml.safe_dump(doc, sort_keys=False, allow_unicode=True)` does, byte for byte, as a port of PyYAML's emitter and representer:

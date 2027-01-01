@@ -1,0 +1,81 @@
+// `visit` reads documents of plain mappings, lists and quoted text without the scanner, and has to
+// give the same as the scanner does. A `%YAML` line before a document leaves it to the scanner.
+import std.yaml.{Events, visit}
+
+struct Told {
+    out: String = String()
+}
+
+impl Events for Told {
+    fn start_document(mut self) { self.out.push_str("--- ") }
+    fn end_document(mut self) { self.out.push_str("... ") }
+    fn start_map(mut self) { self.out.push_str("\{ ") }
+    fn end_map(mut self) { self.out.push_str("\} ") }
+    fn start_list(mut self) { self.out.push_str("[ ") }
+    fn end_list(mut self) { self.out.push_str("] ") }
+    fn scalar(mut self, text: String, plain: bool) { self.out.push_str(if plain { "({text}) " } else { "'{text}' " }) }
+    fn alias(mut self, name: String) { self.out.push_str("*{name} ") }
+    fn note(mut self, anchor: own String?, tag: own String?) { self.out.push_str("&{anchor ?? "-"} !{tag ?? "-"} ") }
+}
+
+fn tell(text: String) -> String {
+    var t = Told {}
+    match visit(text, mut t) {
+        ok => return t.out.trim().copy(),
+        err(_) => return "{t.out}no",
+    }
+}
+
+fn main() {
+    let simple = [
+        "a: 1\nb:\n  c: x y # c\n  d:\n  - e\n  -\n  - f: g\n    h:\nlast: \"q\\t\\u00e9\\\"\"\n",
+        "- - a\n  - b\n- c: 1\n  d: [1, \{a: 2, \"b\":3\}, []]\n-   e\n",
+        "k:\n- a\n- b\nl: \{\n  x: 'y',\n  z: [ 1 ,\n 2]\n\}\n",
+        "  a: http://x:80/y?z\n  b: a, b [c] #d\n  c: -x\n",
+        "a:\n\n  # c\n\n  b\nc:\n    d:\n      e: f\n    g: h\n",
+        "[1, 2, \{a: b\}] # c\n",
+        "a: é\n東京: \"東 京\"\n",
+    ]
+    for s in simple {
+        let told = tell(s)
+        assert(told == tell("%YAML 1.1\n---\n{s}"), s)
+        println(told)
+    }
+    // These aren't simple, or aren't YAML, and some nearly are both.
+    let others = [
+        "a: b\n  c\n", "a: b: c\n", "a: - b\n", "a: \"b\" c\n", "a: 'it''s'\n", "a: &x 1\nb: *x\n", "a: |\n  t\n  u\n", "? a\n: b\n",
+        "a : b\n", "a:b\n", "a\n", "a: 1\n b: 2\n", "  a: 1\n b: 2\n", "a:\n  - b\n c: d\n", "- a\nb: c\n", "a: 1\n- b\n", "a: [1, 2\n",
+        "a: [1 2, 3: 4]\n", "a: \{b, c: d\}\n", "a: [1, ]\n", "a: [1,, 2]\n", "a: \{b: \}\n", "a: [x\n  y]\n", "a: \"x\n  y\"\n", "a: \"\\q\"\n", "a: \"\\ud800\"\n",
+        "a:\tb\n", "a: b\t# c\n", "a: [b]: c\n", "[a]: b\n", "a: %x\n", "a: @x\n", "- a\n - b\n", "a: [\n--- , b]\n", "a: 1 #b\n", "a: 1#b\n", "...\na: 1\n",
+        "a: \"b\"#c\n", "-\n", "- -\n", "-a: -\n", "a:\n- b\n-c\n", "a: b\r\nc: d\r\n", "#\n", "\n",
+    ]
+    for s in others {
+        let forced = tell("%YAML 1.1\n---\n{s}")
+        // Without its `%YAML` line, a text with no document has none, and with it, an empty one.
+        if s != "#\n" and s != "\n" and s != "...\na: 1\n" {
+            assert(tell(s) == forced, "{s}: {tell(s)} against {forced}")
+        }
+    }
+    // One after another: simple ones, ones that aren't, and the end of each.
+    println(tell("a: 1\n---\nb: &x 2\n--- # c\n- 3\n---\n---\nc:\n...\n---\nd: [4]\n"))
+    println(tell("---\na: 1\n---\n- b\n c\n- d\n---\ne: 'f\n"))
+    var many = String()
+    for i in 0..300 {
+        many.push_str("---\na: {i}\n")
+        if i % 7 == 0 {
+            many.push_str("b: |\n  t\n")
+        }
+    }
+    println("{tell(many).len()}")
+}
+
+// out: --- { (a) (1) (b) { (c) (x y) (d) [ (e) () { (f) (g) (h) () } ] } (last) 'q	é"' } ...
+// out: --- [ [ (a) (b) ] { (c) (1) (d) [ (1) { (a) (2) 'b' (3) } [ ] ] } (e) ] ...
+// out: --- { (k) [ (a) (b) ] (l) { (x) 'y' (z) [ (1) (2) ] } } ...
+// out: --- { (a) (http://x:80/y?z) (b) (a, b [c]) (c) (-x) } ...
+// out: --- { (a) (b) (c) { (d) { (e) (f) } (g) (h) } } ...
+// out: --- [ (1) (2) { (a) (b) } ] ...
+// out: --- { (a) (é) (東京) '東 京' } ...
+// out: --- { (a) (1) } ... --- { (b) &x !- (2) } ... --- [ (3) ] ... --- () ... --- { (c) () } ... --- { (d) [ (4) ] } ...
+// out: --- { (a) (1) } ... --- [ (b c) (d) ] ... --- { (e) no
+// out: 6876
