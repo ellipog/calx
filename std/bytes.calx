@@ -59,23 +59,24 @@ pub fn from_hex(text: String) -> List<u8>? {
     return some(out)
 }
 
-/// The 12 bytes at `p` as four numbers of 24 bits, each of three bytes. It reads 16 bytes.
-unsafe fn threes(p: *const u8) -> u8x16 {
-    let v = unsafe { u8x16.load(p) }
-    return u8x16.shuffle(v, v, 2, 1, 0, 0, 5, 4, 3, 3, 8, 7, 6, 6, 11, 10, 9, 9)
-}
-
 /// The 32 base64 digits of the 24 bytes at `p`, of which it reads 28.
 unsafe fn digits64(p: *const u8, url: bool) -> u8x32 {
-    let n = unsafe { u8x32.from_halves(threes(p), threes(p.add(12))) }.bitcast<u32x8>()
-    let sixes = ((n >> 18) & u32x8.splat(0x3f)) | ((n >> 4) & u32x8.splat(0x3f00)) | ((n << 10) & u32x8.splat(0x3f0000)) | ((n << 24) & u32x8.splat(0x3f000000))
-    // From `A`, with a step where the alphabet leaves off: at `a`, `0`, and each of the last two.
-    let v = sixes.bitcast<i8x32>()
-    let lower = v.gt(i8x32.splat(25)) & i8x32.splat(6)
-    let digit = v.gt(i8x32.splat(51)) & i8x32.splat(-75)
-    let next_to_last = v.gt(i8x32.splat(61)) & i8x32.splat(if url { -13 } else { -15 })
-    let last = v.gt(i8x32.splat(62)) & i8x32.splat(if url { 49 } else { 3 })
-    return (v + i8x32.splat(65) + lower + digit + next_to_last + last).bitcast<u8x32>()
+    let input = unsafe { u8x32.from_halves(u8x16.load(p), u8x16.load(p.add(12))) }
+    // Reverse each triple and put a zero above it in its 32-bit lane.
+    let n = u8x32.shuffle(input, u8x32.zero(),
+        2, 1, 0, 32, 5, 4, 3, 32, 8, 7, 6, 32, 11, 10, 9, 32,
+        18, 17, 16, 48, 21, 20, 19, 48, 24, 23, 22, 48, 27, 26, 25, 48).bitcast<u32x8>()
+    // Each pair of shifted fields can share a mask. The zero above the
+    // triple keeps n >> 4 clear of the fourth digit.
+    let even = ((n >> 18) | (n << 10)) & u32x8.splat(0x003f003f)
+    let odd = ((n >> 4) | (n << 24)) & u32x8.splat(0x3f003f00)
+    let v = (even | odd).bitcast<i8x32>()
+
+    // Select the ASCII offset for each of the five ranges before adding it.
+    let letter = v.gt(i8x32.splat(25)).select(i8x32.splat(71), i8x32.splat(65))
+    let symbol = v.eq(i8x32.splat(63)).select(i8x32.splat(if url { 32 } else { -16 }), i8x32.splat(if url { -17 } else { -19 }))
+    let other = v.gt(i8x32.splat(61)).select(symbol, i8x32.splat(-4))
+    return (v + v.gt(i8x32.splat(51)).select(other, letter)).bitcast<u8x32>()
 }
 
 fn encode64(s: mut List<u8>, bytes: List<u8>, url: bool) {
