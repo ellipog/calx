@@ -1587,6 +1587,35 @@ fn width_of(node: Node) -> usize? {
     }
 }
 
+// The fewest bytes anything `node` matches takes.
+fn shortest_of(node: Node) -> usize {
+    return match node {
+        Node.Empty => 0,
+        Node.Look(_) => 0,
+        Node.Lit(_) => width_of(node) ?? 0,
+        Node.Class(ranges) => if ranges.is_empty() { 0 } else { rune_bytes(ranges[0]) },
+        Node.Group(inner, _) => shortest_of(inner.value),
+        Node.Concat(items) => {
+            var n: usize = 0
+            for item in items {
+                n += shortest_of(item)
+            }
+            n
+        },
+        Node.Alt(alts) => {
+            var n = shortest_of(alts[0])
+            for a in alts {
+                let w = shortest_of(a)
+                if w < n {
+                    n = w
+                }
+            }
+            n
+        },
+        Node.Repeat(inner, min, _, _) => shortest_of(inner.value) * usize(min),
+    }
+}
+
 // How many bytes of UTF-8 the rune `r` takes. It only grows with `r`, so when a range's ends take
 // as many, every rune in it does.
 fn rune_bytes(r: u32) -> usize {
@@ -2076,6 +2105,8 @@ struct Dfa {
     keys: List<List<u32>>
     ids: Map<List<u32>, u32>
     starts: List<u32>
+    // The states an anchored search is in after `prefix`, by the flags it starts with.
+    after_prefix: List<u32>
     mark: List<u32>
     stamp: u32
     stack: List<u32>
@@ -2183,6 +2214,7 @@ fn new_dfa(node: Node, rev: bool) -> Dfa {
         keys: List<List<u32>>(),
         ids: Map<List<u32>, u32>(),
         starts: [T_UNKNOWN; 16],
+        after_prefix: [T_UNKNOWN; 8],
         mark: [0; n],
         stamp: 0,
         stack: List<u32>(),
@@ -2218,6 +2250,9 @@ impl Dfa {
         self.ids.clear()
         for i in 0..16usize {
             self.starts[i] = T_UNKNOWN
+        }
+        for i in 0..8usize {
+            self.after_prefix[i] = T_UNKNOWN
         }
         self.keys.push([NONE])
         for _ in 0..self.stride {
@@ -2686,6 +2721,41 @@ impl Dfa {
                 return NO_MATCH
             }
         }
+        return self.forward_from(text, i, s, earliest)
+    }
+
+    // What `forward` gives, anchored at `j`, where `prefix` is. Every match starts with all of it,
+    // so none ends in it, and the state after it is the same each time.
+    fn past_prefix(mut self, text: String, j: usize) -> u64 {
+        self.stopped = text.len()
+        let flags = self.flags_at(text, j)
+        if flags == T_QUIT {
+            return GAVE_UP
+        }
+        let m = self.prefix.len()
+        var s = self.after_prefix[usize(flags)]
+        if s == T_UNKNOWN {
+            s = self.start_state(flags, true)
+            if s == T_QUIT {
+                return GAVE_UP
+            }
+            for k in 0..m {
+                let c = usize(self.cls[usize(self.prefix[k])])
+                s = self.step(s, c)
+                if s == T_QUIT or s == T_DEAD or s >= T_START {
+                    return self.forward(text, j, false, true)
+                }
+            }
+            self.after_prefix[usize(flags)] = s
+        }
+        return self.forward_from(text, j + m, s, false)
+    }
+
+    // `forward` from `i` on, in state `s`.
+    fn forward_from(mut self, text: String, from: usize, state: u32, earliest: bool) -> u64 {
+        let n = text.len()
+        var i = from
+        var s = state
         var last = NO_MATCH
         let first_row = u32.wrap(self.stride)
         loop {
@@ -2864,6 +2934,11 @@ pub struct Regex {
     // The bytes the part before `inner` can end with, as a table, empty when it can be empty: a
     // place the literal is whose byte before isn't one of them is passed over without reading back.
     before_ends: List<u8>
+    // How many bytes every match takes, or `UNSET` when they differ, and the fewest one takes: a
+    // match's end gives its start without reading back for it when they're known to be that far
+    // apart.
+    width: usize
+    shortest: usize
     // Which byte of `literal` is likely rarest, for looking for it.
     lit_rare: usize
     // The DFA for `(?:pattern)\z`, which `full_match` reads from the start: with the match only at
@@ -2902,6 +2977,8 @@ impl Regex {
         let literal = literal_of(node)
         let pike = new_pike(prog)
         let track = new_track(prog)
+        let width = width_of(node) ?? usize.wrap(UNSET)
+        let shortest = shortest_of(node)
         var fwd = new_dfa(node, false)
         let rev = new_dfa(node, true)
         var prefix = List<u8>()
@@ -2972,7 +3049,7 @@ impl Regex {
                 lit_rare = cx_bytes_rare(lit.as_ptr(), lit.len())
             }
         }
-        return Regex { source: pattern.copy(), prog: prog, pike: pike, track: track, groups: usize(groups), names: names, literal: literal, lits: lits, lit_count: lit_count, lit_len: lit_len, fwd: fwd, rev: rev, inner: inner, inner_rare: inner_rare, before: before, before_ends: before_ends, lit_rare: lit_rare, whole: new_dfa(Node.Empty, false), whole_made: false, python_re: false, py: sre.empty() }
+        return Regex { source: pattern.copy(), prog: prog, pike: pike, track: track, groups: usize(groups), names: names, literal: literal, lits: lits, lit_count: lit_count, lit_len: lit_len, fwd: fwd, rev: rev, inner: inner, inner_rare: inner_rare, before: before, before_ends: before_ends, width: width, shortest: shortest, lit_rare: lit_rare, whole: new_dfa(Node.Empty, false), whole_made: false, python_re: false, py: sre.empty() }
     }
 
     /// The pattern compiled as Python's `re.compile` compiles it, or the error it raises, with
@@ -2993,7 +3070,7 @@ impl Regex {
         let track = new_track(prog)
         let groups = py.group_count()
         let names = py.group_names()
-        return Regex { source: pattern.copy(), prog: prog, pike: pike, track: track, groups: groups, names: names, literal: none, lits: List<u8>(), lit_count: 0, lit_len: 0, fwd: new_dfa(Node.Empty, false), rev: new_dfa(Node.Empty, true), inner: List<u8>(), inner_rare: 0, before: new_dfa(Node.Empty, true), before_ends: List<u8>(), lit_rare: 0, whole: new_dfa(Node.Empty, false), whole_made: true, python_re: true, py: py }
+        return Regex { source: pattern.copy(), prog: prog, pike: pike, track: track, groups: groups, names: names, literal: none, lits: List<u8>(), lit_count: 0, lit_len: 0, fwd: new_dfa(Node.Empty, false), rev: new_dfa(Node.Empty, true), inner: List<u8>(), inner_rare: 0, before: new_dfa(Node.Empty, true), before_ends: List<u8>(), width: usize.wrap(UNSET), shortest: 0, lit_rare: 0, whole: new_dfa(Node.Empty, false), whole_made: true, python_re: true, py: py }
     }
 
     /// The pattern as it was written.
@@ -3132,7 +3209,7 @@ impl Regex {
             if self.fwd.skip == SKIP_SETS and self.fwd.short_skips(u64(j - at)) {
                 return (GAVE_UP, 0)
             }
-            let e = self.fwd.forward(text, j, false, true)
+            let e = if self.fwd.skip == SKIP_PREFIX { self.fwd.past_prefix(text, j) } else { self.fwd.forward(text, j, false, true) }
             if e == GAVE_UP {
                 return (GAVE_UP, 0)
             }
@@ -3200,12 +3277,17 @@ impl Regex {
                 if e == GAVE_UP {
                     break
                 }
-                let s = self.rev.backward(text, usize.wrap(e), at)
-                if s == GAVE_UP or s == NO_MATCH {
-                    break
-                }
-                let start = usize.wrap(s)
                 let end = usize.wrap(e)
+                var start = at
+                if self.width != usize.wrap(UNSET) {
+                    start = end - self.width
+                } else if end - at != self.shortest {
+                    let s = self.rev.backward(text, end, at)
+                    if s == GAVE_UP or s == NO_MATCH {
+                        break
+                    }
+                    start = usize.wrap(s)
+                }
                 if start == end and start < text.len() and inside_rune(text.byte_at(start)) {
                     // An empty match inside a rune, which isn't a place a match can be: the next
                     // one is after this rune.
