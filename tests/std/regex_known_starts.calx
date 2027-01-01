@@ -1,0 +1,29 @@
+// Where a match starts when its end tells: patterns whose matches all take as many bytes, ones as
+// short as any can be, and the search that goes on from the end of a literal prefix.
+import std.regex.{Regex}
+
+fn show(pattern: String, text: String) {
+    var re = Regex.new(pattern)!
+    var spans: List<(usize, usize)> = []
+    re.find_all_spans_into(text, mut spans)
+    var s = pattern.copy()
+    for (a, b) in spans {
+        s.push_str(" {a}-{b}")
+    }
+    println(s)
+}
+
+fn main() {
+    show("[ab]c[de]", "xxacdbcebcacd")    // out: [ab]c[de] 2-5 5-8 10-13
+    show("(?:cat|dog)[0-9]", "cat1 dog dog2cat")    // out: (?:cat|dog)[0-9] 0-4 9-13
+    show("[é東]x", "éx東x")    // out: [é東]x 0-3 3-7
+    show("[à-ï]x", "éxax")    // out: [à-ï]x 0-3
+    show("a?a?aa", "aa aaa aaaa baa")    // out: a?a?aa 0-2 3-6 7-11 13-15
+    show("[a-z]+?[0-9]", "a1bb2")    // out: [a-z]+?[0-9] 0-2 2-5
+    show("\\b[0-9]\{2\}\\b", "12 345 67")    // out: \b[0-9]{2}\b 0-2 7-9
+    show("x*", "axxb")    // out: x* 0-0 1-3 4-4
+    show("(?:ab)?", "éab")    // out: (?:ab)? 0-0 2-4
+    show("Holm.\{0,3\}es", "Holmes Holmxyzes Holm Holmabcdes Holmes")    // out: Holm.{0,3}es 0-6 7-16 33-39
+    show("Holm\\b", "Holm Holmes xHolm")    // out: Holm\b 0-4 13-17
+    show("Holm(?:es)?", "HolmHolmesHolm")    // out: Holm(?:es)? 0-4 4-10 10-14
+}
