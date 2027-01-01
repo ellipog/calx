@@ -1,0 +1,154 @@
+// Wire examples include RFC 8949 Appendix A and explicit width boundaries.
+import std.bytes.{from_hex, hex}
+import std.cbor.{Limits, Value, decode, decode_next, encode}
+
+fn bad(data: List<u8>, limits: Limits = Limits {}) {
+    match decode(data, limits) {
+        ok(_) => panic("accepted {hex(data)}"),
+        err(e) => assert(e.at <= data.len()),
+    }
+}
+
+fn rejected(item: Value, limits: Limits = Limits {}) {
+    match encode(item, limits) {
+        ok(_) => panic("encoded an invalid or oversized item"),
+        err(e) => assert(e.at <= limits.bytes),
+    }
+}
+
+// Test encoding and decoding independently, then every truncated prefix.
+fn wire(item: Value, text: String) {
+    let data = from_hex(text)!
+    let exact = Limits { bytes: data.len() }
+    assert(encode(item, exact)! == data, "wrong encoding for {text}")
+    assert(decode(data, exact)! == item, "wrong decoding of {text}")
+    for n in 0usize..data.len() {
+        bad(data[..n])
+    }
+    let small = Limits { bytes: data.len() - 1 }
+    bad(data, small)
+    rejected(item, small)
+}
+
+fn integers() {
+    wire(Value.UInt(0), "00")
+    wire(Value.UInt(23), "17")
+    wire(Value.UInt(24), "1818")
+    wire(Value.UInt(255), "18ff")
+    wire(Value.UInt(256), "190100")
+    wire(Value.UInt(65535), "19ffff")
+    wire(Value.UInt(65536), "1a00010000")
+    wire(Value.UInt(0xffff_ffff), "1affffffff")
+    wire(Value.UInt(0x1_0000_0000), "1b0000000100000000")
+    wire(Value.UInt(u64.MAX), "1bffffffffffffffff")
+    wire(Value.integer(-1), "20")
+    wire(Value.integer(-24), "37")
+    wire(Value.integer(-25), "3818")
+    wire(Value.integer(-1000), "3903e7")
+    wire(Value.integer(i64.MIN), "3b7fffffffffffffff")
+    wire(Value.Neg(u64.MAX), "3bffffffffffffffff")
+    for n in [i64.MIN, -1, 0, 1, i64.MAX] {
+        assert(Value.integer(n).as_i64() == some(n))
+    }
+    assert(Value.Neg(0x8000_0000_0000_0000).as_i64() == none)
+    assert(Value.UInt(0x8000_0000_0000_0000).as_i64() == none)
+    assert(Value.Bool(true).as_i64() == none)
+    // A wider argument than necessary is legal on input.
+    assert(decode(from_hex("1b0000000000000001")!)! == Value.UInt(1))
+}
+
+fn values() {
+    wire(Value.Bytes([]), "40")
+    wire(Value.Bytes([0, 0xff, 0x80]), "4300ff80")
+    wire(Value.Text(""), "60")
+    wire(Value.Text("水"), "63e6b0b4")
+    wire(Value.Bool(false), "f4")
+    wire(Value.Bool(true), "f5")
+    wire(Value.Null, "f6")
+    wire(Value.Undefined, "f7")
+    wire(Value.Simple(19), "f3")
+    wire(Value.Simple(32), "f820")
+    wire(Value.Simple(255), "f8ff")
+    wire(Value.Float16Bits(0x3e00), "f93e00")
+    wire(Value.Float16Bits(0x7e01), "f97e01")
+    wire(Value.Float32(100000.0), "fa47c35000")
+    wire(Value.Float64(1.1), "fb3ff199999999999a")
+    for text in ["fa80000000", "fb8000000000000000", "fa7fc00000", "fb7ff8000000000000"] {
+        let bytes = from_hex(text)!
+        assert(encode(decode(bytes)!)! == bytes)
+    }
+    wire(Value.Tag(1, Box(Value.UInt(0))), "c100")
+    wire(Value.Tag(55799, Box(Value.Null)), "d9d9f7f6")
+    wire(Value.Array([Value.UInt(1), Value.Array([]), Value.Null]), "830180f6")
+    wire(Value.Map([(Value.UInt(7), Value.Text("a")), (Value.UInt(7), Value.Text("b"))]), "a2076161076162")
+}
+
+fn indefinite() {
+    assert(decode(from_hex("5f4201024103ff")!)! == Value.Bytes([1, 2, 3]))
+    assert(decode(from_hex("7f657374726561646d696e67ff")!)! == Value.Text("streaming"))
+    assert(decode(from_hex("7f60ff")!)! == Value.Text(""))
+    assert(decode(from_hex("9fff")!)! == Value.Array([]))
+    assert(decode(from_hex("bfff")!)! == Value.Map([]))
+    let data = from_hex("bf61610161629f0203ffff")!
+    let value = Value.Map([(Value.Text("a"), Value.UInt(1)), (Value.Text("b"), Value.Array([Value.UInt(2), Value.UInt(3)]))])
+    assert(decode(data, Limits { values: 7, depth: 2 })! == value)
+    assert(hex(encode(value)!) == "a26161016162820203")
+    bad(data, Limits { values: 6 })
+    rejected(value, Limits { values: 6 })
+    bad(data, Limits { depth: 1 })
+    rejected(value, Limits { depth: 1 })
+    bad(from_hex("5f4040ff")!, Limits { values: 2 })
+    bad(from_hex("a10000")!, Limits { values: 2 })
+}
+
+fn sequence() {
+    let data = from_hex("01626162f69f01ff")!
+    bad(data)
+    var at = 0usize
+    assert(decode_next(data, mut at, Limits { bytes: 1 })! == some(Value.UInt(1)) and at == 1)
+    match decode_next(data, mut at, Limits { bytes: 2 }) {
+        ok(_) => panic("read past the byte limit"),
+        err(e) => assert(at == 1 and e.at == 3),
+    }
+    assert(decode_next(data, mut at, Limits { bytes: ~0usize })! == some(Value.Text("ab")) and at == 4)
+    assert(decode_next(data, mut at)! == some(Value.Null) and at == 5)
+    match decode_next(data[..7], mut at) {
+        ok(_) => panic("accepted an incomplete last item"),
+        err(e) => assert(at == 5 and e.at == 7),
+    }
+    assert(decode_next(data, mut at)! == some(Value.Array([Value.UInt(1)])) and at == 8)
+    assert(decode_next(data, mut at)! == none and at == 8)
+    at = ~0usize
+    match decode_next(data, mut at) {
+        ok(_) => panic("accepted an invalid offset"),
+        err(e) => assert(at == ~0usize and e.at == data.len()),
+    }
+}
+
+fn malformed() {
+    for text in ["1c", "3d", "5e", "1f", "3f", "df", "ff", "f800", "f81f", "81ff", "a100ff", "bf01ff", "c1ff", "5f60ff", "7f40ff", "5f5fffff", "7f7fffff", "61ff", "62c080", "63eda080", "7f61c261a2ff"] {
+        bad(from_hex(text)!)
+    }
+    for text in ["5bffffffffffffffff", "7bffffffffffffffff", "9bffffffffffffffff", "bbffffffffffffffff"] {
+        bad(from_hex(text)!, Limits { bytes: ~0usize, values: ~0usize })
+    }
+    for n in 20u8..32 {
+        rejected(Value.Simple(n))
+    }
+    bad([0], Limits { values: 0 })
+    rejected(Value.Null, Limits { values: 0 })
+    let deep = "c1".repeat(64)
+    let item = decode(from_hex("{deep}01")!)!
+    assert(hex(encode(item)!) == "{deep}01")
+    bad(from_hex("{deep}c101")!, Limits { depth: 65 })
+    rejected(item, Limits { depth: 63 })
+}
+
+fn main() {
+    integers()
+    values()
+    indefinite()
+    sequence()
+    malformed()
+    println("CBOR items and sequences")    // out: CBOR items and sequences
+}

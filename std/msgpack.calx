@@ -1,0 +1,391 @@
+/// MessagePack values on the wire, preserving binary data, map order and integer range.
+module std.msgpack
+
+import std.bytes
+
+/// Integers below zero decode to Int and the rest to UInt. A map retains repeated keys.
+pub enum Value {
+    Nil
+    Bool(bool)
+    Int(i64)
+    UInt(u64)
+    Float32(f32)
+    Float64(f64)
+    Text(String)
+    Binary(List<u8>)
+    Array(List<Value>)
+    Map(List<(Value, Value)>)
+    Ext(i8, List<u8>)
+    /// Whole seconds from the Unix epoch and nanoseconds within that second.
+    Timestamp(i64, u32)
+}
+
+/// Limits on one encoded message and on the number of values, counting keys and containers.
+/// Nesting is also limited to 64 containers.
+pub struct Limits {
+    pub bytes: usize = 16777216
+    pub values: usize = 262144
+}
+
+/// A malformed message or a limit exceeded, with a zero-based byte offset.
+pub struct MsgpackError {
+    pub at: usize
+    pub message: String
+}
+
+impl Display for MsgpackError {
+    fn show(self) {
+        print("at byte {self.at}: {self.message}")
+    }
+}
+
+fn problem(at: usize, message: str) -> MsgpackError {
+    return MsgpackError { at: at, message: String(message) }
+}
+
+const DEPTH: usize = 64
+const NANOS: u32 = 1000000000
+const SECONDS_MASK: u64 = 0x3ffffffff
+
+/// Reads exactly one message. Text must be UTF-8 and extension -1 must be a timestamp.
+pub fn decode(data: List<u8>, limits: Limits = Limits {}) -> Value ! MsgpackError {
+    if data.len() > limits.bytes {
+        fail problem(limits.bytes, "message too long")
+    }
+    var r = Reader { at: 0, end: data.len(), left: limits.values }
+    let value = try r.read(data, 0)
+    if r.at != data.len() {
+        fail problem(r.at, "trailing bytes")
+    }
+    return value
+}
+
+/// Reads one value starting at byte `at`, then advances `at` past it. At the end of
+/// the input returns none. Errors leave `at` unchanged and name a byte in `data`.
+/// Each value gets a fresh set of limits.
+pub fn decode_next(data: List<u8>, at: mut usize, limits: Limits = Limits {}) -> Value? ! MsgpackError {
+    if at > data.len() {
+        fail problem(data.len(), "offset past end of input")
+    }
+    if at == data.len() {
+        return none
+    }
+    // Compare before adding so an unlimited budget also works at a nonzero offset.
+    let limited = limits.bytes < data.len() - at
+    let end = if limited { at + limits.bytes } else { data.len() }
+    var r = Reader { at: at, end: end, left: limits.values, limited: limited }
+    let value = try r.read(data, 0)
+    at = r.at
+    return some(value)
+}
+
+struct Reader {
+    at: usize
+    end: usize
+    left: usize
+    limited: bool = false
+}
+
+impl Reader {
+    fn short(self, why: str) -> MsgpackError {
+        if self.limited {
+            return problem(self.end, "message too long")
+        }
+        return problem(self.at, why)
+    }
+
+    fn take(mut self, n: usize) -> usize ! MsgpackError {
+        if n > self.end - self.at {
+            fail self.short("truncated message")
+        }
+        let start = self.at
+        self.at += n
+        return start
+    }
+
+    fn length(mut self, b: List<u8>, size: u8) -> usize ! MsgpackError {
+        if size == 0 {
+            return usize(b[try self.take(1)])
+        }
+        if size == 1 {
+            return usize(bytes.u16_be(b, try self.take(2)))
+        }
+        return usize(bytes.u32_be(b, try self.take(4)))
+    }
+
+    fn read(mut self, b: List<u8>, depth: usize) -> Value ! MsgpackError {
+        if self.left == 0 {
+            fail problem(self.at, "too many values")
+        }
+        self.left -= 1
+        let start = try self.take(1)
+        let tag = b[start]
+        if tag <= 0x7f {
+            return Value.UInt(u64(tag))
+        }
+        if tag >= 0xe0 {
+            return Value.Int(i64(i8.wrap(tag)))
+        }
+        if tag < 0xa0 or tag >= 0xdc {
+            if depth >= DEPTH {
+                fail problem(start, "too many nested containers")
+            }
+            let map = tag < 0x90 or tag >= 0xde
+            let n = if tag < 0xa0 { usize(tag & 15) } else { try self.length(b, 1 + (tag & 1)) }
+            let width = if map { 2usize } else { 1usize }
+            // Divide first so even a map32 with 2^32 - 1 pairs cannot overflow on wasm32.
+            if n > self.left / width {
+                fail problem(start, "too many values")
+            }
+            if n > (self.end - self.at) / width {
+                fail self.short("truncated container")
+            }
+            if map {
+                var pairs: List<(Value, Value)> = []
+                for _ in 0..n {
+                    let key = try self.read(b, depth + 1)
+                    let value = try self.read(b, depth + 1)
+                    pairs.push((key, value))
+                }
+                return Value.Map(pairs)
+            }
+            var items: List<Value> = []
+            for _ in 0..n {
+                items.push(try self.read(b, depth + 1))
+            }
+            return Value.Array(items)
+        }
+        if tag < 0xc0 or tag >= 0xd9 {
+            let n = if tag < 0xc0 { usize(tag & 31) } else { try self.length(b, tag - 0xd9) }
+            let at = try self.take(n)
+            let text = String.from_utf8(b[at..at + n]) else fail problem(at, "invalid UTF-8")
+            return Value.Text(text)
+        }
+        if tag >= 0xc4 and tag <= 0xc6 {
+            let n = try self.length(b, tag - 0xc4)
+            let at = try self.take(n)
+            return Value.Binary(b[at..at + n])
+        }
+        if (tag >= 0xc7 and tag <= 0xc9) or tag >= 0xd4 {
+            let n = if tag >= 0xd4 { 1usize << usize(tag - 0xd4) } else { try self.length(b, tag - 0xc7) }
+            let kind = i8.wrap(b[try self.take(1)])
+            let at = try self.take(n)
+            if kind == -1 {
+                return try timestamp(b, at, n)
+            }
+            return Value.Ext(kind, b[at..at + n])
+        }
+        match tag {
+            0xc0 => return Value.Nil,
+            0xc2 => return Value.Bool(false),
+            0xc3 => return Value.Bool(true),
+            0xca => return Value.Float32(bytes.f32_be(b, try self.take(4))),
+            0xcb => return Value.Float64(bytes.f64_be(b, try self.take(8))),
+            0xcc => return Value.UInt(u64(b[try self.take(1)])),
+            0xcd => return Value.UInt(u64(bytes.u16_be(b, try self.take(2)))),
+            0xce => return Value.UInt(u64(bytes.u32_be(b, try self.take(4)))),
+            0xcf => return Value.UInt(bytes.u64_be(b, try self.take(8))),
+            0xd0 => return integer(i64(i8.wrap(b[try self.take(1)]))),
+            0xd1 => return integer(i64(bytes.i16_be(b, try self.take(2)))),
+            0xd2 => return integer(i64(bytes.i32_be(b, try self.take(4)))),
+            0xd3 => return integer(bytes.i64_be(b, try self.take(8))),
+            _ => fail problem(start, "reserved MessagePack tag"),
+        }
+    }
+}
+
+fn integer(n: i64) -> Value {
+    return if n < 0 { Value.Int(n) } else { Value.UInt(u64.wrap(n)) }
+}
+
+fn timestamp(b: List<u8>, at: usize, n: usize) -> Value ! MsgpackError {
+    if n == 4 {
+        return Value.Timestamp(i64(bytes.u32_be(b, at)), 0)
+    }
+    var seconds: i64 = 0
+    var nanos: u32 = 0
+    if n == 8 {
+        let bits = bytes.u64_be(b, at)
+        seconds = i64.wrap(bits & SECONDS_MASK)
+        nanos = u32.wrap(bits >> 34)
+    } else if n == 12 {
+        nanos = bytes.u32_be(b, at)
+        seconds = bytes.i64_be(b, at + 4)
+    } else {
+        fail problem(at, "invalid timestamp length")
+    }
+    if nanos >= NANOS {
+        fail problem(at, "invalid timestamp nanoseconds")
+    }
+    return Value.Timestamp(seconds, nanos)
+}
+
+/// Writes a single message using the shortest integer, length and timestamp formats.
+pub fn encode(value: Value, limits: Limits = Limits {}) -> List<u8> ! MsgpackError {
+    var out: List<u8> = []
+    var left = limits.values
+    try write(value, mut out, mut left, limits.bytes, 0)
+    return out
+}
+
+fn write(value: Value, out: mut List<u8>, left: mut usize, limit: usize, depth: usize) ! MsgpackError {
+    if left == 0 {
+        fail problem(out.len(), "too many values")
+    }
+    left -= 1
+    if out.len() >= limit {
+        fail problem(limit, "message too long")
+    }
+    match value {
+        Value.Nil => out.push(0xc0),
+        Value.Bool(v) => out.push(if v { 0xc3 } else { 0xc2 }),
+        Value.Int(n) => {
+            if n >= 0 {
+                unsigned(mut out, u64.wrap(n))
+            } else if n >= -32 {
+                out.push(u8.wrap(n))
+            } else if n >= -128 {
+                out.push(0xd0)
+                out.push(u8.wrap(n))
+            } else if n >= -32768 {
+                out.push(0xd1)
+                bytes.put_i16_be(mut out, i16.wrap(n))
+            } else if n >= -2147483648 {
+                out.push(0xd2)
+                bytes.put_i32_be(mut out, i32.wrap(n))
+            } else {
+                out.push(0xd3)
+                bytes.put_i64_be(mut out, n)
+            }
+        },
+        Value.UInt(n) => unsigned(mut out, n),
+        Value.Float32(n) => {
+            out.push(0xca)
+            bytes.put_f32_be(mut out, n)
+        },
+        Value.Float64(n) => {
+            out.push(0xcb)
+            bytes.put_f64_be(mut out, n)
+        },
+        Value.Text(s) => {
+            if s.len() < 32 {
+                out.push(0xa0 + u8.wrap(s.len()))
+            } else {
+                try length(mut out, s.len(), 0xd9)
+            }
+            try room(out.len(), s.len(), limit)
+            out.extend(s.to_bytes())
+        },
+        Value.Binary(b) => {
+            try length(mut out, b.len(), 0xc4)
+            try room(out.len(), b.len(), limit)
+            out.extend(b)
+        },
+        Value.Array(a) => {
+            try container(mut out, a.len(), false, depth)
+            for item in a {
+                try write(item, mut out, mut left, limit, depth + 1)
+            }
+        },
+        Value.Map(pairs) => {
+            try container(mut out, pairs.len(), true, depth)
+            for (key, item) in pairs {
+                try write(key, mut out, mut left, limit, depth + 1)
+                try write(item, mut out, mut left, limit, depth + 1)
+            }
+        },
+        Value.Ext(kind, data) => {
+            if kind == -1 {
+                fail problem(out.len(), "use Timestamp for extension -1")
+            }
+            match data.len() {
+                1 => out.push(0xd4),
+                2 => out.push(0xd5),
+                4 => out.push(0xd6),
+                8 => out.push(0xd7),
+                16 => out.push(0xd8),
+                _ => try length(mut out, data.len(), 0xc7),
+            }
+            out.push(u8.wrap(kind))
+            try room(out.len(), data.len(), limit)
+            out.extend(data)
+        },
+        Value.Timestamp(seconds, nanos) => {
+            if nanos >= NANOS {
+                fail problem(out.len(), "invalid timestamp nanoseconds")
+            }
+            if seconds >= 0 and seconds <= 0xffffffff and nanos == 0 {
+                out.push(0xd6)
+                out.push(0xff)
+                bytes.put_u32_be(mut out, u32.wrap(seconds))
+            } else if seconds >= 0 and u64.wrap(seconds) <= SECONDS_MASK {
+                out.push(0xd7)
+                out.push(0xff)
+                bytes.put_u64_be(mut out, (u64(nanos) << 34) | u64.wrap(seconds))
+            } else {
+                out.push(0xc7)
+                out.push(12)
+                out.push(0xff)
+                bytes.put_u32_be(mut out, nanos)
+                bytes.put_i64_be(mut out, seconds)
+            }
+        },
+    }
+    try room(out.len(), 0, limit)
+}
+
+fn room(at: usize, n: usize, limit: usize) ! MsgpackError {
+    if at > limit or n > limit - at {
+        fail problem(limit, "message too long")
+    }
+}
+
+fn unsigned(out: mut List<u8>, n: u64) {
+    if n < 128 {
+        out.push(u8.wrap(n))
+    } else if n <= 0xff {
+        out.push(0xcc)
+        out.push(u8.wrap(n))
+    } else if n <= 0xffff {
+        out.push(0xcd)
+        bytes.put_u16_be(mut out, u16.wrap(n))
+    } else if n <= 0xffffffff {
+        out.push(0xce)
+        bytes.put_u32_be(mut out, u32.wrap(n))
+    } else {
+        out.push(0xcf)
+        bytes.put_u64_be(mut out, n)
+    }
+}
+
+fn length(out: mut List<u8>, n: usize, tag: u8) ! MsgpackError {
+    if n <= 255 {
+        out.push(tag)
+        out.push(u8.wrap(n))
+    } else if n <= 65535 {
+        out.push(tag + 1)
+        bytes.put_u16_be(mut out, u16.wrap(n))
+    } else if n <= usize(u32.MAX) {
+        out.push(tag + 2)
+        bytes.put_u32_be(mut out, u32.wrap(n))
+    } else {
+        fail problem(out.len(), "value too long for MessagePack")
+    }
+}
+
+fn container(out: mut List<u8>, n: usize, map: bool, depth: usize) ! MsgpackError {
+    if depth >= DEPTH {
+        fail problem(out.len(), "too many nested containers")
+    }
+    if n < 16 {
+        out.push((if map { 0x80u8 } else { 0x90u8 }) + u8.wrap(n))
+    } else if n <= 65535 {
+        out.push(if map { 0xde } else { 0xdc })
+        bytes.put_u16_be(mut out, u16.wrap(n))
+    } else if n <= usize(u32.MAX) {
+        out.push(if map { 0xdf } else { 0xdd })
+        bytes.put_u32_be(mut out, u32.wrap(n))
+    } else {
+        fail problem(out.len(), "container too long for MessagePack")
+    }
+}

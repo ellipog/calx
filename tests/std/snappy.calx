@@ -1,0 +1,209 @@
+// Raw blocks built from the tag layout in google/snappy's format_description.txt.
+import std.snappy.{Error, compress, compress_frame, decompress, decompress_frame, validate}
+
+fn decoded(block: List<u8>, wanted: List<u8>) {
+    assert(validate(block, wanted.len())! == wanted.len())
+    assert(decompress(block, wanted.len())! == wanted)
+}
+
+fn rejected(block: List<u8>, limit: usize, why: Error) {
+    match validate(block, limit) {
+        ok(_) => panic("validated {block}"),
+        err(e) => assert(e == why),
+    }
+    match decompress(block, limit) {
+        ok(_) => panic("decoded {block}"),
+        err(e) => assert(e == why),
+    }
+}
+
+fn round_trip(input: List<u8>) {
+    let block = compress(input)!
+    decoded(block, input)
+    if not input.is_empty() {
+        rejected(block, input.len() - 1, Error.TooLong)
+    }
+}
+
+fn framed(chunks: List<u8>) -> List<u8> {
+    var stream: List<u8> = [0xff, 6, 0, 0, 0x73, 0x4e, 0x61, 0x50, 0x70, 0x59]
+    stream.extend(chunks)
+    return stream
+}
+
+fn bad_frame(stream: List<u8>, limit: usize, why: Error) {
+    match decompress_frame(stream, limit) {
+        ok(_) => panic("accepted a bad frame of {stream.len()} bytes"),
+        err(e) => assert(e == why),
+    }
+}
+
+fn framing() {
+    let id = framed([])
+    assert(compress_frame([])! == id)
+    assert(decompress_frame(id, 0)!.is_empty())
+    // An empty literal and an empty compressed block both have a CRC of zero before masking.
+    let empty = framed([1, 4, 0, 0, 0xd8, 0xea, 0x82, 0xa2, 0, 5, 0, 0, 0xd8, 0xea, 0x82, 0xa2, 0])
+    assert(decompress_frame(empty, 0)!.is_empty())
+
+    // The CRC-32C of "123456789" is 0xe3069283. Its masked value is 0xc78ab0e5.
+    let text = "123456789".to_bytes()
+    var plain = framed([1, 13, 0, 0, 0xe5, 0xb0, 0x8a, 0xc7])
+    plain.extend(text)
+    assert(compress_frame(text)! == plain)
+    var source = plain.copy()
+    var decoded_text = decompress_frame(source, 9)!
+    source[18] = b'0'
+    decoded_text[1] = b'x'
+    assert(decoded_text[0] == b'1' and source[19] == b'2')
+    var packed = framed([0, 15, 0, 0, 0xe5, 0xb0, 0x8a, 0xc7, 9, 32])
+    packed.extend(text)
+    assert(decompress_frame(packed, 9)! == text)
+    var both = plain.copy()
+    // Empty and nonempty skippable chunks, arbitrary padding, then a second stream.
+    both.extend([0x80, 0, 0, 0, 0xfd, 1, 0, 0, 42, 0xfe, 2, 0, 0, 99, 88])
+    both.extend(packed)
+    assert(decompress_frame(both, 18)! == "123456789123456789".to_bytes())
+    bad_frame(both, 17, Error.TooLong)
+    bad_frame(plain, 8, Error.TooLong)
+    for n in 0usize..plain.len() {
+        if n != id.len() {
+            bad_frame(plain[..n], 9, Error.Truncated)
+        }
+    }
+    plain[18] ^= 1
+    bad_frame(plain, 9, Error.Checksum)
+    packed[14] ^= 1
+    bad_frame(packed, 9, Error.Checksum)
+    bad_frame([0x80, 0, 0, 0], 0, Error.Corrupt)
+    bad_frame(framed([0xff, 5, 0, 0, 1, 2, 3, 4, 5]), 0, Error.Corrupt)
+    var wrong = id.copy()
+    wrong[9] = 0
+    bad_frame(wrong, 0, Error.Corrupt)
+    bad_frame(framed(wrong), 0, Error.Corrupt)
+    bad_frame(framed([2, 0, 0, 0]), 0, Error.Corrupt)
+    bad_frame(framed([0x7f, 0, 0, 0]), 0, Error.Corrupt)
+    bad_frame(framed([0x80, 255, 255, 255]), 0, Error.Truncated)
+    bad_frame(framed([1, 3, 0, 0, 1, 2, 3]), 0, Error.Corrupt)
+    bad_frame(framed([0, 4, 0, 0, 0, 0, 0, 0]), 0, Error.Truncated)
+    bad_frame(framed([0, 6, 0, 0, 0, 0, 0, 0, 0, 0]), 0, Error.Corrupt)
+
+    let data: List<u8> = [42; 65536]
+    let compressed = compress_frame(data)!
+    assert(compressed[10] == 0 and compressed.len() < data.len())
+    assert(decompress_frame(compressed, 65536)! == data)
+    var longer = data.copy()
+    longer.push(99)
+    let split = compress_frame(longer)!
+    assert(split[compressed.len()] == 1)
+    assert(decompress_frame(split, 65537)! == longer)
+    bad_frame(split, 65536, Error.TooLong)
+
+    // A full chunk, stored directly or encoded as one long literal. In the latter
+    // case the encoded data is six bytes longer than the decoded limit.
+    var full = framed([1, 4, 0, 1])
+    full.extend(compressed[14..18])
+    full.extend(data)
+    assert(decompress_frame(full, 65536)! == data)
+    var literal = framed([0, 10, 0, 1])
+    literal.extend(compressed[14..18])
+    literal.extend([0x80, 0x80, 4, 0xf4, 255, 255])
+    literal.extend(data)
+    assert(decompress_frame(literal, 65536)! == data)
+    full[11] = 5
+    full.push(99)
+    bad_frame(full, 65537, Error.TooLong)
+    bad_frame(framed([0, 7, 0, 0, 0, 0, 0, 0, 0x81, 0x80, 4]), 65537, Error.TooLong)
+}
+
+fn main() {
+    decoded([0], [])
+    decoded([1, 0, 0xff], [0xff])
+    decoded([3, 0, 97, 4, 98, 99], "abc".to_bytes())
+
+    // The format description's overlapping copy, with each of the three kinds of offset.
+    let text = "xababab".to_bytes()
+    decoded([7, 8, 120, 97, 98, 1, 2], text)
+    decoded([7, 8, 120, 97, 98, 14, 2, 0], text)
+    decoded([7, 8, 120, 97, 98, 15, 2, 0, 0, 0], text)
+    decoded([2, 0, 97, 2, 1, 0], "aa".to_bytes())
+    decoded([65, 0, 97, 254, 1, 0], "a".repeat(65).to_bytes())
+    decoded([65, 0, 97, 255, 1, 0, 0, 0], "a".repeat(65).to_bytes())
+    let small: List<u8> = [7, 8, 120, 97, 98, 1, 2]
+    assert(compress(text)! == small)
+    let empty: List<u8> = [0]
+    assert(compress([])! == empty)
+    println("raw blocks")    // out: raw blocks
+
+    // The short copy uses the high three offset bits and the maximum length of 11.
+    var prefix: List<u8> = [97; 2047]
+    prefix[0] = 98
+    var short: List<u8> = [0x8a, 0x10, 0xf4, 0xfe, 7]
+    short.extend(prefix)
+    short.extend([0xfd, 0xff])
+    var want = prefix.copy()
+    want.extend(prefix[..11])
+    decoded(short, want)
+
+    // A real 32-bit offset, naming a byte beyond the 16-bit window.
+    var wide: List<u8> = [0x81, 0x80, 4, 0xf4, 255, 255]
+    var literal: List<u8> = [42; 65536]
+    literal[0] = 100
+    wide.extend(literal)
+    wide.extend([3, 0, 0, 1, 0])
+    literal.push(100)
+    decoded(wide, literal)
+    var long: List<u8> = [0x81, 0x80, 4, 0xf8, 0, 0, 1]
+    long.extend(literal)
+    decoded(long, literal)
+    var wider: List<u8> = [0x81, 0x80, 4, 0xfc, 0, 0, 1, 0]
+    wider.extend(literal)
+    decoded(wider, literal)
+    println("offsets and literal widths")    // out: offsets and literal widths
+
+    rejected([], 0, Error.Truncated)
+    rejected([128], 32, Error.Truncated)
+    rejected([128, 128, 128, 128, 16], 32, Error.Corrupt)
+    rejected([128, 128, 128, 128, 128, 0], 32, Error.Corrupt)
+    rejected([255, 255, 255, 255, 15], 32, Error.TooLong)
+    rejected([0xfe, 0xff, 0x7f], 2097149, Error.TooLong)
+    rejected([0xfe, 0xff, 0x7f], 2097150, Error.Truncated)
+    rejected([0, 0], 32, Error.Corrupt)
+    rejected([1, 0, 1, 0], 32, Error.Corrupt)
+    rejected([2, 0, 1], 32, Error.Truncated)
+    rejected([1, 4, 1, 2], 32, Error.Corrupt)
+    rejected([1, 0xfc, 255, 255, 255, 255], 32, Error.Corrupt)
+    rejected([4, 1, 1], 32, Error.Corrupt)
+    rejected([5, 0, 97, 1, 0], 32, Error.Corrupt)
+    rejected([5, 0, 97, 14, 2, 0], 32, Error.Corrupt)
+    rejected([5, 0, 97, 15, 0, 0, 0, 0], 32, Error.Corrupt)
+    rejected([4, 0, 97, 1, 1], 32, Error.Corrupt)
+    rejected([5, 0, 97, 15, 255, 255, 255, 255], 32, Error.Corrupt)
+    for i in 0usize..small.len() {
+        rejected(small[..i], 7, Error.Truncated)
+    }
+    for tag in [0xf0u8, 0xf4, 0xf8, 0xfc, 1, 2, 3] {
+        rejected([1, tag], 1, Error.Truncated)
+    }
+    rejected([1, 0xfc, 0, 0, 0], 1, Error.Truncated)
+    rejected([1, 2, 1], 1, Error.Truncated)
+    rejected([1, 3, 1, 0, 0], 1, Error.Truncated)
+    println("rejected bad blocks")    // out: rejected bad blocks
+
+    for n in [0usize, 1, 4, 5, 11, 12, 60, 61, 64, 65, 66, 127, 128, 255, 256, 257, 16383, 16384, 65536, 65537] {
+        var input = List<u8>()
+        var x: u32 = 9
+        for _ in 0usize..n {
+            x = x * 1664525 + 1013904223
+            input.push(u8.wrap(x >> 24))
+        }
+        round_trip(input)
+        round_trip([0xff; n])
+    }
+    let repeated = "Calx".repeat(4096).to_bytes()
+    assert(compress(repeated)!.len() < repeated.len() / 8)
+    round_trip(repeated)
+    println("round trips")    // out: round trips
+    framing()
+    println("framed streams")    // out: framed streams
+}

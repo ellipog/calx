@@ -1,0 +1,365 @@
+/// CBOR data items and sequences (RFC 8949 and RFC 8742).
+module std.cbor
+
+import std.bytes
+
+/// An owned value. Maps keep every pair in wire order. A tag carries its child unchanged.
+pub enum Value {
+    UInt(u64)
+    /// The number -1 - n, including -2^64 when n is u64.MAX.
+    Neg(u64)
+    Bytes(List<u8>)
+    Text(String)
+    Array(List<Value>)
+    Map(List<(Value, Value)>)
+    Tag(u64, Box<Value>)
+    Bool(bool)
+    Null
+    Undefined
+    /// An unassigned simple value in 0..20 or 32..256.
+    Simple(u8)
+    /// The 16 bits of an IEEE 754 binary16 value.
+    Float16Bits(u16)
+    Float32(f32)
+    Float64(f64)
+}
+
+impl Value {
+    /// A signed integer, including i64.MIN.
+    pub fn integer(n: i64) -> Value {
+        return if n < 0 { Value.Neg(u64.wrap(-(n + 1))) } else { Value.UInt(u64.wrap(n)) }
+    }
+
+    /// The integer as an i64 if it fits.
+    pub fn as_i64(self) -> i64? {
+        return match self {
+            UInt(n) => if n <= 0x7fff_ffff_ffff_ffff { some(i64.wrap(n)) } else { none },
+            Neg(n) => if n <= 0x7fff_ffff_ffff_ffff { some(-1 - i64.wrap(n)) } else { none },
+            _ => none,
+        }
+    }
+}
+
+/// Limits on a single item. Each tag, container, key, value and string chunk counts.
+/// Arrays, maps and tags can nest at most 64 levels.
+pub struct Limits {
+    pub bytes: usize = 16777216
+    pub values: usize = 262144
+    pub depth: usize = 64
+}
+
+/// A zero-based byte position in the input or the output being encoded.
+pub struct CborError {
+    pub at: usize
+    pub message: String
+}
+
+impl Display for CborError {
+    fn show(self) {
+        print("CBOR at byte {self.at}: {self.message}")
+    }
+}
+
+fn problem(at: usize, message: str) -> CborError {
+    return CborError { at: at, message: String(message) }
+}
+
+struct Reader {
+    at: usize
+    end: usize
+    limited: bool
+    left: usize
+    depth: usize
+}
+
+impl Reader {
+    fn short(self) -> CborError {
+        return problem(self.end, if self.limited { "byte limit exceeded" } else { "truncated item" })
+    }
+
+    // Check the full wire length before narrowing to usize, even on 32-bit targets.
+    fn take(mut self, n: u64) -> usize ! CborError {
+        if n > u64(self.end - self.at) {
+            fail self.short()
+        }
+        let start = self.at
+        self.at += usize.wrap(n)
+        return start
+    }
+
+    fn head(mut self, data: List<u8>) -> u8 ! CborError {
+        if self.left == 0 {
+            fail problem(self.at, "value limit exceeded")
+        }
+        self.left -= 1
+        return data[try self.take(1)]
+    }
+
+    fn argument(mut self, data: List<u8>, info: u8) -> u64 ! CborError {
+        if info < 24 {
+            return u64(info)
+        }
+        match info {
+            24 => return u64(data[try self.take(1)]),
+            25 => return u64(bytes.u16_be(data, try self.take(2))),
+            26 => return u64(bytes.u32_be(data, try self.take(4))),
+            27 => return bytes.u64_be(data, try self.take(8)),
+            _ => fail problem(self.at - 1, "invalid additional information"),
+        }
+    }
+
+    // Consume a break only where an indefinite item may end.
+    fn ended(mut self, data: List<u8>) -> bool ! CborError {
+        if self.at == self.end {
+            fail self.short()
+        }
+        if data[self.at] != 0xff {
+            return false
+        }
+        self.at += 1
+        return true
+    }
+
+    fn string(mut self, data: List<u8>, kind: u8, indefinite: bool, length: u64) -> Value ! CborError {
+        var raw = List<u8>()
+        var text = String()
+        loop {
+            var size = length
+            if indefinite {
+                if try self.ended(data) {
+                    break
+                }
+                let chunk = try self.head(data)
+                if u8.wrap(u32(chunk) >> 5) != kind or (chunk & 31) == 31 {
+                    fail problem(self.at - 1, "expected a definite chunk of the same type")
+                }
+                size = try self.argument(data, chunk & 31)
+            }
+            let start = try self.take(size)
+            if kind == 2 {
+                if not indefinite {
+                    return Value.Bytes(data[start..self.at])
+                }
+                raw.extend(data[start..self.at])
+            } else {
+                // Each text chunk must end on a complete Unicode character.
+                let piece = String.from_utf8(data[start..self.at]) else fail problem(start, "invalid UTF-8")
+                if not indefinite {
+                    return Value.Text(piece)
+                }
+                text.push_str(piece)
+            }
+        }
+        return if kind == 2 { Value.Bytes(raw) } else { Value.Text(text) }
+    }
+
+    fn read(mut self, data: List<u8>, level: usize) -> Value ! CborError {
+        let start = self.at
+        let head = try self.head(data)
+        let kind = u8.wrap(u32(head) >> 5)
+        let info = head & 31
+        let indefinite = info == 31
+        if indefinite and (kind < 2 or kind > 5) {
+            fail problem(start, "unexpected break or indefinite item")
+        }
+        let n = if indefinite { 0u64 } else { try self.argument(data, info) }
+        match kind {
+            0 => return Value.UInt(n),
+            1 => return Value.Neg(n),
+            2 | 3 => return try self.string(data, kind, indefinite, n),
+            7 => return try scalar(info, n, start),
+            _ => {},
+        }
+        if level >= self.depth {
+            fail problem(start, "nesting limit exceeded")
+        }
+        if kind == 6 {
+            let child = try self.read(data, level + 1)
+            return Value.Tag(n, Box(child))
+        }
+
+        // A pair costs at least two bytes and two values. Neither count comes
+        // from a trusted source, so divide the budgets instead of doubling n.
+        let width = if kind == 5 { 2usize } else { 1usize }
+        if n > u64(self.left / width) {
+            fail problem(start, "value limit exceeded")
+        }
+        if n > u64((self.end - self.at) / width) {
+            fail self.short()
+        }
+        var items = List<Value>()
+        var pairs = List<(Value, Value)>()
+        var remaining = n
+        loop {
+            if indefinite {
+                if try self.ended(data) {
+                    break
+                }
+            } else if remaining == 0 {
+                break
+            } else {
+                remaining -= 1
+            }
+            let item = try self.read(data, level + 1)
+            if kind == 4 {
+                items.push(item)
+            } else {
+                let value = try self.read(data, level + 1)
+                pairs.push((item, value))
+            }
+        }
+        return if kind == 4 { Value.Array(items) } else { Value.Map(pairs) }
+    }
+}
+
+fn scalar(info: u8, n: u64, at: usize) -> Value ! CborError {
+    if info == 24 and n < 32 {
+        fail problem(at, "invalid two-byte simple value")
+    }
+    return match info {
+        20 => Value.Bool(false),
+        21 => Value.Bool(true),
+        22 => Value.Null,
+        23 => Value.Undefined,
+        25 => Value.Float16Bits(u16.wrap(n)),
+        26 => Value.Float32(f32.from_bits(u32.wrap(n))),
+        27 => Value.Float64(f64.from_bits(n)),
+        _ => Value.Simple(u8.wrap(n)),
+    }
+}
+
+/// Reads exactly one complete item and rejects trailing input.
+pub fn decode(data: List<u8>, limits: Limits = Limits {}) -> Value ! CborError {
+    if data.len() > limits.bytes {
+        fail problem(limits.bytes, "byte limit exceeded")
+    }
+    var at: usize = 0
+    let item = (try decode_next(data, mut at, limits)) else fail problem(0, "missing item")
+    if at != data.len() {
+        fail problem(at, "trailing bytes")
+    }
+    return item
+}
+
+/// Reads the next item at a byte offset. End of input gives none. Failure leaves
+/// the offset unchanged. Limits start afresh for each item in the sequence.
+pub fn decode_next(data: List<u8>, at: mut usize, limits: Limits = Limits {}) -> Value? ! CborError {
+    if at > data.len() {
+        fail problem(data.len(), "offset past end of input")
+    }
+    if at == data.len() {
+        return none
+    }
+    let count = limits.bytes.min(data.len() - at)
+    var reader = Reader {
+        at: at, end: at + count, limited: count < data.len() - at,
+        left: limits.values, depth: limits.depth.min(64),
+    }
+    let item = try reader.read(data, 0)
+    at = reader.at
+    return some(item)
+}
+
+struct Writer {
+    out: List<u8>
+    end: usize
+    left: usize
+    depth: usize
+}
+
+impl Writer {
+    fn room(self, n: usize) ! CborError {
+        if n > self.end - self.out.len() {
+            fail problem(self.out.len(), "byte limit exceeded")
+        }
+    }
+
+    fn fixed(mut self, initial: u8, n: u64, width: usize) ! CborError {
+        try self.room(1 + width)
+        self.out.push(initial)
+        for i in 0..width {
+            self.out.push(u8.wrap(n >> (8 * (width - i - 1))))
+        }
+    }
+
+    fn head(mut self, base: u8, n: u64) ! CborError {
+        if n < 24 {
+            try self.fixed(base | u8.wrap(n), 0, 0)
+        } else if n <= 0xff {
+            try self.fixed(base | 24, n, 1)
+        } else if n <= 0xffff {
+            try self.fixed(base | 25, n, 2)
+        } else if n <= 0xffff_ffff {
+            try self.fixed(base | 26, n, 4)
+        } else {
+            try self.fixed(base | 27, n, 8)
+        }
+    }
+
+    fn container(self, level: usize) ! CborError {
+        if level >= self.depth {
+            fail problem(self.out.len(), "nesting limit exceeded")
+        }
+    }
+
+    fn write(mut self, item: Value, level: usize) ! CborError {
+        if self.left == 0 {
+            fail problem(self.out.len(), "value limit exceeded")
+        }
+        self.left -= 1
+        match item {
+            UInt(n) => try self.head(0, n),
+            Neg(n) => try self.head(0x20, n),
+            Bytes(data) => {
+                try self.head(0x40, u64(data.len()))
+                try self.room(data.len())
+                self.out.extend(data)
+            },
+            Text(s) => {
+                try self.head(0x60, u64(s.len()))
+                try self.room(s.len())
+                self.out.extend(s.to_bytes())
+            },
+            Array(items) => {
+                try self.container(level)
+                try self.head(0x80, u64(items.len()))
+                for child in items {
+                    try self.write(child, level + 1)
+                }
+            },
+            Map(pairs) => {
+                try self.container(level)
+                try self.head(0xa0, u64(pairs.len()))
+                for (key, value) in pairs {
+                    try self.write(key, level + 1)
+                    try self.write(value, level + 1)
+                }
+            },
+            Tag(n, child) => {
+                try self.container(level)
+                try self.head(0xc0, n)
+                try self.write(child.value, level + 1)
+            },
+            Bool(b) => try self.fixed(if b { 0xf5 } else { 0xf4 }, 0, 0),
+            Null => try self.fixed(0xf6, 0, 0),
+            Undefined => try self.fixed(0xf7, 0, 0),
+            Simple(n) => {
+                if n >= 20 and n < 32 {
+                    fail problem(self.out.len(), "invalid simple value")
+                }
+                try self.head(0xe0, u64(n))
+            },
+            Float16Bits(bits) => try self.fixed(0xf9, u64(bits), 2),
+            Float32(n) => try self.fixed(0xfa, u64(n.to_bits()), 4),
+            Float64(n) => try self.fixed(0xfb, n.to_bits(), 8),
+        }
+    }
+}
+
+/// Writes definite lengths and shortest integer, length and tag arguments.
+/// Preserves pair order, duplicate keys and the selected floating-point widths.
+pub fn encode(item: Value, limits: Limits = Limits {}) -> List<u8> ! CborError {
+    var writer = Writer { out: [], end: limits.bytes.min(~0usize / 2), left: limits.values, depth: limits.depth.min(64) }
+    try writer.write(item, 0)
+    return writer.out
+}
