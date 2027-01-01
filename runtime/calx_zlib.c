@@ -10,23 +10,19 @@
  * a second table for longer ones. The bits come 56 or more at a time from one 8-byte load, and a
  * match is copied 8 bytes at a time.
  *
- * Deflating takes the whole input too. It finds matches through chains of the earlier positions
- * whose first four bytes hash the same, comparing 8 bytes at a time. At levels 4 to 9 it also
- * finds matches of three bytes, through a table of the last position with each three bytes'
- * hash, and the match at the last match's distance, and before taking a match it looks for a
- * better one at the next position, as libdeflate does: half as hard, and better by its length
- * less what its distance costs. Those levels end a block where the kinds of symbols change, as
- * libdeflate's heuristic finds it. Each block of up
- * to BLOCK_SYMS symbols gets its own Huffman code, the fixed code, or no code, whichever is
- * shortest.
+ * Deflating takes the whole input too. Level 1 looks up each place's first bytes in a table of the
+ * last place with the same, and takes what it finds. Levels 2 to 9 plan 4 KiB at a time, backwards,
+ * for the fewest bits, as "the planned levels" below has it: 2 to 6 alike, as planning is quicker
+ * than the searching that levels below 6 saved on, and 7 to 9 look at more matches. The symbols are
+ * cut into blocks where their kinds change, and each block gets its own Huffman code, the fixed
+ * code, or no code, whichever is shortest.
  *
  * Words are read and written little-endian, as every target Calx has is.
  *
- * The lazy levels' parse, their search depths and lengths, and `block_should_end`, are written
- * after libdeflate's (CLX-131), whose notice follows:
+ * Deflating is written after Blood's (https://github.com/anomalyco/blood, std/compress/deflate),
+ * which plans by cost as Zstandard's optimal parser does. Blood's notice follows:
  *
- * Copyright 2016 Eric Biggers
- * Copyright 2024 Google LLC
+ * Copyright (c) 2026 Anomaly
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy of this software
  * and associated documentation files (the "Software"), to deal in the Software without
@@ -443,6 +439,8 @@ static cx_u8 len_extra[29], dist_extra[30];
 /* For deflating: the length code (less 257) for each length less 3, and the distance code for
  * each distance less 1, as dist_code reads it. */
 static cx_u8 len_code[256], dist_codes[512];
+/* What a symbol's low nine bits count as: a literal as itself, and a length by its code. */
+static cx_u16 count_of[512];
 
 /* The order the code length code's lengths come in. */
 static const cx_u8 cl_order[19] = {16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15};
@@ -656,6 +654,7 @@ static void tables_init(void) {
         b += 1u << len_extra[c];
     }
     len_base[28] = 258, len_extra[28] = 0, len_code[255] = 28;
+    for (cx_u32 s = 0; s < 512; s++) count_of[s] = (cx_u16)(s < 256 ? s : 257 + len_code[s - 256]);
     b = 1;
     for (int c = 0; c < 30; c++) {
         dist_extra[c] = (cx_u8)(c < 4 ? 0 : c / 2 - 1);
@@ -1209,30 +1208,8 @@ leave:
 /* --- deflating ------------------------------------------------------------------------------ */
 
 #define WSIZE 32768u
-#define MIN_MATCH 4
+#define MIN_MATCH 4 /* level 1's */
 #define MAX_MATCH 258
-#define BLOCK_SYMS 16384
-
-/* How hard each level looks: how many earlier positions it tries and the length that's good
- * enough to stop at. From LAZY_FROM on, it looks at the next position before taking a match. */
-typedef struct {
-    cx_u16 chain, nice, max_lazy;
-} level_cfg;
-static const level_cfg levels[10] = {
-    {0, 0, 0}, {2, 16, 0}, {6, 32, 0}, {16, 64, 0}, {4, 12, 8},
-    {8, 24, 12}, {12, 48, 12}, {35, 130, 32}, {150, 258, 64}, {300, 258, 258},
-};
-#define LAZY_FROM 4
-
-/* The table of three-byte matches: its size, and how far back such a match may be, past which its
- * distance costs more than it saves, as libdeflate counts it. */
-#define H3BITS 14
-#define FAR3 8192
-
-/* A block may end once this many symbols are counted since it last looked, and is at least
- * MIN_BLOCK bytes, with as many to come. */
-#define SPLIT_EVERY 512
-#define MIN_BLOCK 5000
 
 typedef struct {
     cx_u8* p;
@@ -1266,23 +1243,15 @@ static void put_align(bitout* w) {
 typedef struct {
     const cx_u8* in;
     cx_u32 n;
-    cx_u32* head;
-    cx_u32* prev;
-    cx_u32* head3;    /* the lazy levels' last position with each three bytes' hash */
-    cx_u32 hbits, h3bits, wmask, base;
-    cx_u32* syms;     /* a literal's byte, or 1 << 24 | distance << 8 | (length - 3) */
+    /* The block being written: its first byte, its symbols, and how often each comes. A symbol is a
+     * literal's byte, or 253 + a length in the low nine bits, the distance less 1 in the next 15,
+     * and the distance's code and 1 from bit 24 on. */
+    cx_u32 block;
+    const cx_u32* syms;
     cx_u32 nsyms;
-    cx_u32 block;     /* the first input byte of the current block */
-    cx_u32 rep;       /* the last match's distance, or 0 */
     cx_u32 lfreq[286], dfreq[30];
     bitout w;
-    /* The lazy levels' symbols by kind, the block's until it last looked and those since: a
-     * literal's top two bits and lowest, and a match short or long (block_should_end). */
-    cx_u32 kinds[10], new_kinds[10], nkinds, new_nkinds;
 } deflater;
-
-static inline cx_u32 hash4(const cx_u8* p, cx_u32 bits) { return (load32(p) * 0x9E3779B1u) >> (32 - bits); }
-static inline cx_u32 hash3(const cx_u8* p, cx_u32 bits) { return ((load32(p) << 8) * 0x9E3779B1u) >> (32 - bits); }
 
 static inline cx_u32 match_len(const cx_u8* a, const cx_u8* b, cx_u32 max) {
     cx_u32 len = 0;
@@ -1295,91 +1264,21 @@ static inline cx_u32 match_len(const cx_u8* a, const cx_u8* b, cx_u32 max) {
     return len;
 }
 
-/* The longest match for the position at `pos` longer than `best`, trying up to `chain` earlier
- * positions from `raw_cand` (epoch-offset by `D->base`) back. Sets *dist when it finds one. */
-static inline cx_u32 longest(const deflater* D, cx_u32 pos, cx_u32 raw_cand, cx_u32 best, cx_u32* dist, cx_u32 chain, cx_u32 nice) {
-    const cx_u8* in = D->in;
-    const cx_u8* cur = in + pos;
-    cx_u32 max = D->n - pos < MAX_MATCH ? D->n - pos : MAX_MATCH;
-    if (nice > max) nice = max;
-    if (best >= max) return best;
-    const cx_u32* prev = D->prev;
-    cx_u32 wmask = D->wmask;
-    cx_u32 base = D->base;
-    cx_u32 cur0 = load32(cur);
-    cx_u32 min_raw = pos > WSIZE ? base + (pos - WSIZE) : base;
-    if (best == MIN_MATCH - 1) {
-        /* Initial search for the first >= 4-byte match: avoid redundant second load32(m). */
-        while (raw_cand >= min_raw && chain--) {
-            cx_u32 cand = raw_cand - base;
-            const cx_u8* m = in + cand;
-            if (load32(m) == cur0) {
-                cx_u32 len = match_len(m, cur, max);
-                best = len;
-                *dist = pos - cand;
-                if (len >= nice) return best;
-                cx_u32 next = prev[cand & wmask];
-                if (next >= raw_cand) return best;
-                raw_cand = next;
-                goto have_match;
-            }
-            cx_u32 next = prev[cand & wmask];
-            if (next >= raw_cand) return best;
-            raw_cand = next;
+/* Sorts v by its frequency, above bit 9, and where that's the same leaves it in order: a pass for
+ * each 8 bits of it there are. `tmp` is as long, and what's returned is one or the other. */
+static cx_u32* sort_counts(cx_u32* v, cx_u32* tmp, cx_u32 m, cx_u32 top) {
+    for (cx_u32 shift = 9; top; shift += 8, top >>= 8) {
+        cx_u32 at[256] = {0}, most = top < 255 ? top : 255, sum = 0;
+        for (cx_u32 i = 0; i < m; i++) at[v[i] >> shift & 255]++;
+        for (cx_u32 b = 0; b <= most; b++) {
+            cx_u32 c = at[b];
+            at[b] = sum, sum += c;
         }
-        return best;
+        for (cx_u32 i = 0; i < m; i++) tmp[at[v[i] >> shift & 255]++] = v[i];
+        cx_u32* t = v;
+        v = tmp, tmp = t;
     }
-have_match:;
-    cx_u32 cur_end = load32(cur + best - 3);
-    while (raw_cand >= min_raw && chain--) {
-        cx_u32 cand = raw_cand - base;
-        const cx_u8* m = in + cand;
-        /* The byte at `best` has to match for the match to be longer, and the first four for it
-         * to be one at all: both are checked with one load before comparing the rest. */
-        if (load32(m + best - 3) == cur_end && load32(m) == cur0) {
-            cx_u32 len = match_len(m, cur, max);
-            if (len > best) {
-                best = len;
-                *dist = pos - cand;
-                if (len >= nice) break;
-                cur_end = load32(cur + best - 3);
-            }
-        }
-        cx_u32 next = prev[cand & wmask];
-        if (next >= raw_cand) break;
-        raw_cand = next;
-    }
-    return best;
-}
-
-/* The lazy levels' match at the last match's distance. Rows of an image and records of a table
- * repeat at one distance, and the chain may not reach it when it's full of commoner strings, as a
- * dithered image's chains are: there it makes the stream a third shorter. It's tried wherever the
- * chain is searched, stands in for the search when it's as long as `nice`, and wins only by being
- * longer, since on a tie the chain's match is the nearer. On chunk data it costs about 2.5% of
- * level 6's time, and the bytes come out within 0.02% of what they were. */
-static inline cx_u32 rep_match(const deflater* D, cx_u32 pos) {
-    const cx_u8* cur = D->in + pos;
-    cx_u32 rep = D->rep, max = D->n - pos < MAX_MATCH ? D->n - pos : MAX_MATCH;
-    /* rep is 0 or past the start only before the first match. Otherwise the first 8 bytes say
-     * how long it is without a branch that depends on the data, which in most data seldom
-     * repeats at one distance for long. */
-    if (rep - 1 >= pos || max < 8) return rep - 1 >= pos ? 0 : match_len(cur - rep, cur, max);
-    cx_u64 x = load64(cur - rep) ^ load64(cur);
-    if (x) return (cx_u32)(__builtin_ctzll(x) >> 3);
-    return match_len(cur - rep, cur, max);
-}
-
-static inline void insert(deflater* D, cx_u32 pos) {
-    cx_u32 h = hash4(D->in + pos, D->hbits);
-    D->prev[pos & D->wmask] = D->head[h];
-    D->head[h] = pos + D->base;
-}
-
-/* `insert`, and into the table of three-byte matches, for the lazy levels. */
-static inline void insert_both(deflater* D, cx_u32 pos) {
-    D->head3[hash3(D->in + pos, D->h3bits)] = pos + D->base;
-    insert(D, pos);
+    return v;
 }
 
 /* Huffman code lengths of at most `limit` bits for the symbols with these frequencies; 0 for a
@@ -1389,12 +1288,15 @@ static inline void insert_both(deflater* D, cx_u32 pos) {
  * go to the leaves in order, the longest to the rarest. At least two symbols get codes, so the
  * code is complete. */
 static void code_lengths(const cx_u32* freq, int n, int limit, cx_u8* lens) {
-    cx_u32 buf_a[288], buf_b[288];
+    cx_u32 buf_a[288], buf_b[288], top = 0;
     int m = 0;
     for (int s = 0; s < n; s++) {
-        lens[s] = 0;
-        if (freq[s]) buf_a[m++] = freq[s] << 9 | (cx_u32)s;
+        cx_u32 f = freq[s];
+        buf_a[m] = f << 9 | (cx_u32)s;
+        m += f != 0;
+        top = f > top ? f : top;
     }
+    memset(lens, 0, (size_t)n);
     if (m < 2) {
         /* One symbol or none: give two a one-bit code. */
         int a = m ? (int)(buf_a[0] & 511) : 0;
@@ -1402,39 +1304,33 @@ static void code_lengths(const cx_u32* freq, int n, int limit, cx_u8* lens) {
         lens[a == 0 ? 1 : 0] = 1;
         return;
     }
-    /* Sort by frequency, then symbol: bottom-up merge sort ping-ponging buffers without memcpy. */
-    cx_u32* src = buf_a;
-    cx_u32* dst = buf_b;
-    for (int width = 1; width < m; width *= 2) {
-        for (int lo = 0; lo < m; lo += 2 * width) {
-            int mid = lo + width < m ? lo + width : m, hi = lo + 2 * width < m ? lo + 2 * width : m;
-            int i = lo, j = mid, k = lo;
-            while (i < mid && j < hi) dst[k++] = src[i] <= src[j] ? src[i++] : src[j++];
-            while (i < mid) dst[k++] = src[i++];
-            while (j < hi) dst[k++] = src[j++];
-        }
-        cx_u32* sw = src;
-        src = dst;
-        dst = sw;
-    }
-    cx_u32* leaf = src;
-    /* Nodes 0..m-1 are the leaves, m..2m-2 the inner nodes. */
-    cx_u32 weight[576];
-    cx_u16 parent[576];
+    const cx_u32* leaf = sort_counts(buf_a, buf_b, (cx_u32)m, top);
+    /* Each inner node is made of the two least of both queues, whose ends are more than any. */
+    cx_u32 weight[289], inner[289];
+    cx_u16 up_leaf[289], up_inner[289];
     for (int i = 0; i < m; i++) weight[i] = leaf[i] >> 9;
-    int li = 0, ni = m;
-    for (int k = m; k < 2 * m - 1; k++) {
-        int pick[2];
-        for (int t = 0; t < 2; t++) pick[t] = li < m && (ni >= k || weight[li] <= weight[ni]) ? li++ : ni++;
-        weight[k] = weight[pick[0]] + weight[pick[1]];
-        parent[pick[0]] = parent[pick[1]] = (cx_u16)k;
+    weight[m] = 0xffffffffu;
+    cx_usize li = 0, ni = 0;
+    inner[0] = 0xffffffffu;
+    for (int k = 0; k < m - 1; k++) {
+        cx_u32 sum = 0;
+        for (int t = 0; t < 2; t++) {
+            cx_u32 a = weight[li], b = inner[ni];
+            cx_bool is_leaf = a <= b;
+            /* Only one of these moves on, so what the other writes is written again. */
+            up_leaf[li] = (cx_u16)k, up_inner[ni] = (cx_u16)k;
+            sum += is_leaf ? a : b;
+            li += is_leaf, ni += !is_leaf;
+        }
+        inner[k] = sum, inner[k + 1] = 0xffffffffu;
     }
-    cx_u8 depth[576];
-    depth[2 * m - 2] = 0;
+    cx_u8 depth[289];
     cx_u32 count[32] = {0};
-    for (int k = 2 * m - 3; k >= 0; k--) {
-        depth[k] = depth[parent[k]] + 1;
-        if (k < m) count[depth[k] < 31 ? depth[k] : 31]++;
+    depth[m - 2] = 0;
+    for (int k = m - 3; k >= 0; k--) depth[k] = depth[up_inner[k]] + 1;
+    for (int i = 0; i < m; i++) {
+        cx_u32 d = depth[up_leaf[i]] + 1u;
+        count[d < 31 ? d : 31]++;
     }
     int max = 31;
     while (count[max] == 0) max--;
@@ -1468,8 +1364,10 @@ static void make_codes(const cx_u8* lens, int n, cx_u16* codes) {
         c = (c + count[len - 1]) << 1;
         next[len] = (cx_u16)c;
     }
-    for (int s = 0; s < n; s++)
-        if (lens[s]) codes[s] = (cx_u16)reverse(next[lens[s]]++, lens[s]);
+    cx_u16 used[288];
+    int m = 0;
+    for (int s = 0; s < n; s++) used[m] = (cx_u16)s, m += lens[s] != 0;
+    for (int i = 0; i < m; i++) codes[used[i]] = (cx_u16)(__builtin_bitreverse16(next[lens[used[i]]]++) >> (16 - lens[used[i]]));
 }
 
 /* The code length code's symbols for the lengths, run-length coded: 16 repeats the last length
@@ -1479,9 +1377,20 @@ static int rle_lengths(const cx_u8* lens, int n, cx_u16* out) {
     int k = 0;
     for (int i = 0; i < n;) {
         cx_u8 v = lens[i];
-        int run = 1;
-        while (i + run < n && lens[i + run] == v) run++;
+        /* `lens` has 8 more bytes after it, which are no length. */
+        int run = 0;
+        for (;;) {
+            cx_u64 x = load64(lens + i + run) ^ v * 0x0101010101010101ull;
+            run += x ? __builtin_ctzll(x) >> 3 : 8;
+            if (x) break;
+        }
         i += run;
+        if (run < 3) {
+            /* Most are, and one or two are written alike. */
+            out[k] = out[k + 1] = v;
+            k += run;
+            continue;
+        }
         if (v == 0) {
             while (run >= 11) {
                 int r = run < 138 ? run : 138;
@@ -1514,72 +1423,70 @@ static void put_stored(deflater* D, cx_u32 from, cx_u32 to, int last) {
         put_align(&D->w);
         cx_u8* p = D->w.p;
         p[0] = (cx_u8)len, p[1] = (cx_u8)(len >> 8), p[2] = (cx_u8)~len, p[3] = (cx_u8)(~len >> 8);
-        memcpy(p + 4, D->in + from, len);
+        if (len) memcpy(p + 4, D->in + from, len); /* an empty input may be null */
         D->w.p = p + 4 + len;
         from += len;
     } while (from < to);
 }
 
+/* Writes the symbols and the block's end. Each has two parts, a literal or a length, and a distance,
+ * which a literal has none of: both are a code, its extra bits above it, from a table made for the
+ * block, so nothing here depends on which kind a symbol is. Two go out with one store when they
+ * fit, as most do. */
 static void put_symbols(deflater* D, const cx_u16* lcode, const cx_u8* llen, const cx_u16* dcode, const cx_u8* dlen) {
+    cx_u32 first[512], mul[32] = {0}, less[32] = {0};
+    cx_u8 first_len[512], far_len[32] = {0};
+    for (cx_u32 s = 0; s < 256; s++) first[s] = lcode[s], first_len[s] = llen[s];
+    for (cx_u32 k = 0; k < 29; k++) {
+        cx_u32 from = len_base[k], end = k == 28 ? 259 : k == 27 ? 258 : len_base[k + 1], code = lcode[257 + k], l = llen[257 + k];
+        for (cx_u32 len = from; len < end; len++) first[253 + len] = code | (len - from) << l, first_len[253 + len] = (cx_u8)(l + len_extra[k]);
+    }
+    /* A distance's part is (dist - its code's first) << the code's length | the code. The symbol from
+     * bit 9 on is dist - 1 with the code above it, which `less` takes off as well. */
+    for (cx_u32 k = 0; k < 30; k++) {
+        mul[k + 1] = 1u << dlen[k];
+        less[k + 1] = ((cx_u32)dist_base[k] - 1 + ((k + 1) << 15)) * mul[k + 1] - dcode[k];
+        far_len[k + 1] = dlen[k] + dist_extra[k];
+    }
     cx_u8* wp = D->w.p;
     cx_u64 bits = D->w.bits;
     cx_u32 bn = D->w.n;
-    store64(wp, bits);
-    wp += bn >> 3;
-    bits >>= bn & ~7u;
-    bn &= 7u;
-    const cx_u32* syms = D->syms;
-    cx_u32 nsyms = D->nsyms;
-    for (cx_u32 i = 0; i < nsyms; i++) {
-        cx_u32 s = syms[i];
-        if (s < 256) {
-            bits |= (cx_u64)lcode[s] << bn;
-            bn += llen[s];
-            if (bn >= 48) {
-                store64(wp, bits);
-                wp += bn >> 3;
-                bits >>= bn & ~7u;
-                bn &= 7u;
-            }
+#define SEND() (store64(wp, bits), wp += bn >> 3, bits >>= bn & 56, bn &= 7)
+    SEND();
+    const cx_u32 *s = D->syms, *end = s + D->nsyms;
+#define PART_OF(v) ((cx_u64)(((v) >> 9) * mul[(v) >> 24] - less[(v) >> 24]) << first_len[(v) & 511] | first[(v) & 511])
+#define LEN_OF(v) ((cx_u32)first_len[(v) & 511] + far_len[(v) >> 24])
+    while (end - s >= 2) {
+        cx_u32 a = s[0], b = s[1];
+        bits |= PART_OF(a) << bn;
+        cx_u32 to = bn + LEN_OF(a), both = to + LEN_OF(b);
+        if (__builtin_expect(both > 63, 0)) {
+            bn = to, s++;
+            SEND();
             continue;
         }
-        if (bn > 15) {
-            store64(wp, bits);
-            wp += bn >> 3;
-            bits >>= bn & ~7u;
-            bn &= 7u;
-        }
-        cx_u32 l3 = s & 255, dist = s >> 8 & 0xffff;
-        cx_u32 lc = len_code[l3], ls = 257 + lc;
-        bits |= (lcode[ls] | (cx_u64)(l3 + 3 - len_base[lc]) << llen[ls]) << bn;
-        bn += llen[ls] + len_extra[lc];
-        cx_u32 dc = dist_code(dist);
-        bits |= (dcode[dc] | (cx_u64)(dist - dist_base[dc]) << dlen[dc]) << bn;
-        bn += dlen[dc] + dist_extra[dc];
-        store64(wp, bits);
-        wp += bn >> 3;
-        bits >>= bn & ~7u;
-        bn &= 7u;
+        bits |= PART_OF(b) << to;
+        bn = both, s += 2;
+        SEND();
     }
-    if (bn > 48) {
-        store64(wp, bits);
-        wp += bn >> 3;
-        bits >>= bn & ~7u;
-        bn &= 7u;
+    if (s < end) {
+        bits |= PART_OF(*s) << bn;
+        bn += LEN_OF(*s);
+        SEND();
     }
     bits |= (cx_u64)lcode[256] << bn;
     bn += llen[256];
-    store64(wp, bits);
-    wp += bn >> 3;
-    bits >>= bn & ~7u;
-    bn &= 7u;
+    SEND();
+#undef SEND
+#undef PART_OF
+#undef LEN_OF
     D->w.p = wp;
     D->w.bits = bits;
     D->w.n = bn;
 }
 
-/* Writes the symbols so far as one block covering in[D->block..to), in whichever of the three
- * kinds is shortest, and starts the next. */
+/* Writes the symbols as one block covering in[D->block..to), in whichever of the three kinds is
+ * shortest. */
 static void flush_block(deflater* D, cx_u32 to, int last) {
     D->lfreq[256] = 1;
     cx_u8 llen[286], dlen[30], cllen[19];
@@ -1589,10 +1496,11 @@ static void flush_block(deflater* D, cx_u32 to, int last) {
     int nl = 286, nd = 30;
     while (nl > 257 && llen[nl - 1] == 0) nl--;
     while (nd > 1 && dlen[nd - 1] == 0) nd--;
-    cx_u8 all[316];
+    cx_u8 all[316 + 8];
     memcpy(all, llen, (size_t)nl);
     memcpy(all + nl, dlen, (size_t)nd);
-    cx_u16 rle[316];
+    memset(all + nl + nd, 255, 8);
+    cx_u16 rle[316 + 1];
     int nrle = rle_lengths(all, nl + nd, rle);
     cx_u32 clfreq[19] = {0};
     for (int i = 0; i < nrle; i++) clfreq[rle[i] & 31]++;
@@ -1640,192 +1548,651 @@ static void flush_block(deflater* D, cx_u32 to, int last) {
         }
         put_symbols(D, lcode, llen, dcode, dlen);
     }
-    D->nsyms = 0;
-    D->block = to;
-    memset(D->lfreq, 0, sizeof D->lfreq);
-    memset(D->dfreq, 0, sizeof D->dfreq);
-    memset(D->kinds, 0, sizeof D->kinds);
-    memset(D->new_kinds, 0, sizeof D->new_kinds);
-    D->nkinds = D->new_nkinds = 0;
 }
 
-static inline void emit_literal(deflater* D, cx_u32 pos) {
-    cx_u8 b = D->in[pos];
-    D->new_kinds[(b >> 5 & 6) | (b & 1)]++;
-    D->new_nkinds++;
-    D->syms[D->nsyms++] = b;
-    D->lfreq[b]++;
-    if (D->nsyms == BLOCK_SYMS) flush_block(D, pos + 1, 0);
+/* --- the planned levels ---
+ * From level 2 on, each PART bytes are planned as a whole: from the last byte back to the first,
+ * the cheapest way to write the rest of the part is a literal or the match there, and what follows
+ * it, which is known already. The costs are what the symbols lately written would take in bits. A
+ * match is kept for each place before it that it reaches back to, so a long one is searched for
+ * once, and mostly only the last place with the same few bytes is looked at: with a match known at
+ * every place, the plan makes up for not searching. The symbols are then cut into blocks by joining
+ * neighbours for as long as that saves bits.
+ *
+ * Zstandard's optimal parser plans by cost. Doing it backwards in parts with one match a place, the
+ * cost and the symbol in one number, and the way blocks are joined, is how Blood's deflate has it
+ * (https://github.com/anomalyco/blood, std/compress/deflate, MIT license, Copyright (c) 2026
+ * Anomaly), and this is written after that. */
+#define PART 4096u
+#define PLACES 65536u
+/* Where a symbol's count is: the lengths and literals as deflate numbers them, and then the
+ * distances. The last stands for a literal's distance, and means nothing. */
+#define COUNTS 320u
+#define COUNT_DIST 288u
+/* Room for symbols that wait to be written, and for marks, one each APART symbols at the least, where
+ * a block may end. */
+#define ROOM 32768u
+#define MARKS 40u
+#define APART 1024u
+#define STRETCH 1024u /* how many bytes are taken between looks at the room */
+#define PAD 16u /* at least 9, as lead[0] = -1 reads 8 bytes before part - 1 */
+/* The multiplier of a hash of the first `key` bytes. */
+#define FACTOR(key) (0x9E3779B185EBCA87ull << (64 - 8 * (key)))
+
+typedef struct {
+    cx_u64 costs[2 + PART + MAX_MATCH + 1]; /* what a place and all after it cost, in the upper half, from the third on */
+    /* These have the cost in their upper half, in 1/256 bits, and what they add to the symbol in
+     * the lower, so one sum has both. */
+    cx_u64 lit_cost[256], len_costs[2 + MAX_MATCH + 1], down_cost[MAX_MATCH + 1], dist_cost[32];
+    cx_u32 step[PART];      /* the symbol each place starts with */
+    cx_i32 lead[2][PART];   /* where the match for each place is, from the part's start */
+    cx_u32 tag[2][PART];    /* and what its distance adds to the symbol */
+    /* How often each symbol came lately, in all, and in all when `lately` was worked out. */
+    cx_u32 lately[COUNTS], seen[COUNTS], learnt[COUNTS];
+    cx_u32 mark_sym[MARKS], mark_at[MARKS], marks, count; /* a mark's symbol and byte */
+    cx_u32 rows[MARKS][COUNTS]; /* `seen` at each */
+    cx_u32 syms[ROOM];
+    cx_u8 early[PAD + WSIZE + PART + 16]; /* the first bytes, with some before them that can be read */
+    /* The low 16 bits of the last place before each with the same hash, and of the last with each. */
+    cx_u16 link[2][PLACES];
+    union {
+        cx_u16 head[2][1u << 17];
+        cx_u32 table[1u << 16]; /* level 1's */
+    };
+} planner;
+
+typedef struct {
+    cx_u8 key_dear, key_cheap, short_dear, short_cheap; /* how many bytes a hash is of */
+    /* A match this long is looked at whole, and how many more are tried then. One with more than
+     * `cover` bytes before the place is taken for all it covers. */
+    cx_u8 whole, depth, cover;
+} effort;
+
+/* log2(v) in 1/256 bits, v below 2^24, and 0 for 0: a float has its whole part, and a parabola the
+ * rest. */
+static inline cx_u32 log2_cost(cx_u32 v) {
+    union { float f; cx_u32 u; } x;
+    x.f = (float)(cx_i32)(v < 1 ? 1 : v > 0xffffff ? 0xffffff : v);
+    cx_u32 line = (x.u >> 15) - (127u << 8), part = line & 255;
+    return line + (part * (256 - part) * 88 >> 16);
 }
 
-static inline void emit_match(deflater* D, cx_u32 pos, cx_u32 len, cx_u32 dist) {
-    D->new_kinds[8 + (len >= 9)]++;
-    D->new_nkinds++;
-    D->syms[D->nsyms++] = 1u << 24 | dist << 8 | (len - 3);
-    D->rep = dist;
-    D->lfreq[257 + len_code[len - 3]]++;
-    D->dfreq[dist_code(dist)]++;
-    if (D->nsyms == BLOCK_SYMS) flush_block(D, pos + len, 0);
+static cx_u32 sum_of(const cx_u32* v, cx_u32 n) {
+    cx_u32 s = 0;
+    for (cx_u32 i = 0; i < n; i++) s += v[i];
+    return s;
 }
 
-static void deflate_greedy(deflater* D, const level_cfg* c) {
-    cx_u32 n = D->n, pos = 0, base = D->base;
-    while (pos < n) {
-        cx_u32 len = 0, dist = 0;
-        if (pos + MIN_MATCH <= n) {
-            cx_u32 h = hash4(D->in + pos, D->hbits), raw = D->head[h];
-            D->prev[pos & D->wmask] = raw;
-            D->head[h] = pos + base;
-            if ((cx_u32)(raw - base) < pos) len = longest(D, pos, raw, MIN_MATCH - 1, &dist, c->chain, c->nice);
-        }
-        if (len >= MIN_MATCH) {
-            emit_match(D, pos, len, dist);
-            cx_u32 stop = pos + len;
-            if (len <= c->nice)
-                for (cx_u32 p = pos + 1; p < stop && p + MIN_MATCH <= n; p++) insert(D, p);
-            pos = stop;
-        } else {
-            emit_literal(D, pos);
-            pos++;
-        }
+static inline cx_u32 symbol_cost(cx_u32 all, cx_u32 count, cx_u32 extra) {
+    cx_u32 c = all - log2_cost(count);
+    return ((cx_i32)c < 256 ? 256 : c > 3328 ? 3328 : c) + (extra << 8);
+}
+
+/* What each symbol costs, from how often it came lately. */
+static __attribute__((noinline)) void plan_costs(planner* P) {
+    const cx_u32* c = P->lately;
+    cx_u32 all = log2_cost(sum_of(c, 286)), all_d = log2_cost(sum_of(c + COUNT_DIST, 30)), lit[256];
+    for (cx_u32 s = 0; s < 256; s++) lit[s] = symbol_cost(all, c[s], 0);
+    for (cx_u32 s = 0; s < 256; s++) P->lit_cost[s] = (cx_u64)lit[s] << 32 | s;
+    const cx_u64 never = (cx_u64)1 << 60;
+    cx_u64* len_cost = P->len_costs + 2;
+    for (cx_u32 j = 0; j < 5; j++) P->len_costs[j] = never;
+    for (cx_u32 k = 0; k < 29; k++) {
+        cx_u64 v = (cx_u64)symbol_cost(all, c[257 + k], len_extra[k]) << 32;
+        cx_u32 end = k == 28 ? 259 : k == 27 ? 258 : len_base[k + 1];
+        for (cx_u32 len = len_base[k]; len < end; len++) len_cost[len] = P->down_cost[MAX_MATCH - len] = v | (253 + len);
+    }
+    P->dist_cost[0] = never;
+    for (cx_u32 s = 0; s < 30; s++) P->dist_cost[s + 1] = (cx_u64)symbol_cost(all_d, c[COUNT_DIST + s], dist_extra[s]) << 32;
+}
+
+/* What's expected before anything is written: the first bytes' literals, and short matches. */
+static void plan_expect(planner* P, const cx_u8* in, cx_u32 n) {
+    cx_u32 len = n < PART ? n : PART;
+    for (cx_u32 s = 0; s < COUNTS; s++) P->lately[s] = 8;
+    for (cx_u32 i = 0; i < len; i++) P->lately[in[i]] += 2;
+    for (cx_u32 j = 0; j < 30; j++) P->lately[257 + j] = (len + 1024) / (3 * j + 3), P->lately[COUNT_DIST + j] = j + 10;
+}
+
+static __attribute__((noinline)) void plan_learn(planner* P) {
+    for (cx_u32 s = 0; s < COUNTS; s++) {
+        cx_u32 now = P->seen[s];
+        P->lately[s] = ((P->lately[s] * 3 >> 2) + ((now - P->learnt[s]) << 3)) | 1;
+        P->learnt[s] = now;
     }
 }
 
-/* Whether the block should end at `pos`, as libdeflate's heuristic finds it: once SPLIT_EVERY
- * symbols are counted since it last looked, if their kinds' shares differ from the block's so far
- * by enough. That's 200/512 in all, more for a block of fewer than 8192 symbols and 10,000 bytes,
- * whose codes cost more for what they save, and less for each 4 KiB the block is long. Otherwise
- * those symbols join the block's. Each share is scaled by both counts, so it's all integers. */
-static int block_should_end(deflater* D, cx_u32 pos) {
-    if (D->new_nkinds < SPLIT_EVERY || pos - D->block < MIN_BLOCK || D->n - pos < MIN_BLOCK) return 0;
-    if (D->nkinds > 0) {
-        cx_u32 delta = 0;
-        for (int i = 0; i < 10; i++) {
-            cx_u32 expected = D->kinds[i] * D->new_nkinds, actual = D->new_kinds[i] * D->nkinds;
-            delta += actual > expected ? actual - expected : expected - actual;
-        }
-        cx_u32 items = D->nkinds + D->new_nkinds, length = pos - D->block;
-        cx_u32 cutoff = D->new_nkinds * 200 / 512 * D->nkinds;
-        if (length < 10000 && items < 8192) cutoff += (cx_u32)((cx_u64)cutoff * (8192 - items) / 8192);
-        if (delta + (length / 4096) * D->nkinds >= cutoff) return 1;
+/* Whether literals cost 6.5 bits or more, where few matches are long and a hash is of fewer bytes. */
+static int literals_dear(const planner* P, int were) {
+    cx_u32 all = sum_of(P->lately, 256), less = 0;
+    if (all <= 8192) return 0;
+    for (cx_u32 s = 0; s < 256; s++) less += P->lately[s] * log2_cost(P->lately[s]);
+    return all * log2_cost(all) - less > all * (were ? 1600u : 1664u);
+}
+
+/* Forgets what came lately when it had few matches, as the costs then see to it that few come. */
+static int plan_doubt(planner* P) {
+    if (sum_of(P->lately + 257, 29) * 32 >= sum_of(P->lately, 256)) return 0;
+    for (cx_u32 s = 0; s < 256; s++) P->lately[s] = 8;
+    for (cx_u32 j = 0; j < 30; j++) P->lately[257 + j] = 1024 / (3 * j + 3), P->lately[COUNT_DIST + j] = j + 10;
+    return 1;
+}
+
+/* Links the places in from..to, all in one part, to the last with its hash of `key` bytes. */
+static __attribute__((noinline)) void plan_link(cx_u16* link, cx_u16* head, const cx_u8* in, cx_u32 from, cx_u32 to, cx_u32 key, cx_u32 bits) {
+    const cx_u64 factor = FACTOR(key);
+    const cx_u32 shift = 64 - bits;
+    const cx_u8* p = in + from;
+    link += from & (PLACES - 1);
+    for (cx_usize i = 0, n = to - from; i < n; i++) {
+        cx_usize h = (load64(p + i) * factor) >> shift;
+        link[i] = head[h];
+        head[h] = (cx_u16)(from + i);
     }
-    for (int i = 0; i < 10; i++) D->kinds[i] += D->new_kinds[i], D->new_kinds[i] = 0;
-    D->nkinds += D->new_nkinds, D->new_nkinds = 0;
+}
+
+/* Where each place's link leads and its distance's symbol, which a float's exponent and highest
+ * bit give. A place with none within the window gets the byte before it. */
+static __attribute__((noinline)) void plan_lay_out(const cx_u16* link, cx_u32 from, cx_u32 len, cx_i32* lead, cx_u32* tag) {
+    const cx_u16 start = (cx_u16)(from - 1);
+    for (cx_u32 k = 0; k < len; k++) {
+        cx_u16 raw = (cx_u16)(start + (cx_u16)k - link[k]);
+        cx_i32 back = raw < 32768 ? raw : 0;
+        union { float f; cx_i32 i; } x;
+        x.f = (float)(back << 1 | 1);
+        cx_i32 s = (x.i >> 22) - 255;
+        lead[k] = (cx_i32)k - 1 - back;
+        tag[k] = (cx_u32)back << 9 | (cx_u32)(s < 1 ? 1 : s) << 24;
+    }
+}
+
+typedef struct {
+    cx_u32 back, len, behind;
+} long_match;
+
+/* The match for `i`, `back` + 1 before it and of `len` bytes or more: how long it is, or a longer
+ * one of `depth` before it with its hash, and how many bytes before `i` match as well. */
+static __attribute__((noinline)) long_match plan_long(const planner* P, const cx_u8* in, cx_u32 i, cx_u32 n, cx_u32 back, cx_u32 len, cx_u32 depth, cx_u32 most) {
+    const cx_u8* cur = in + i;
+    const cx_u32 max = n - i < MAX_MATCH ? n - i : MAX_MATCH;
+    cx_u32 best = back;
+    /* One that reaches before the input matched the pad there, and isn't taken in the end. */
+    if (back >= i) return (long_match){back, len, 0};
+    len += match_len(cur - back - 1 + len, cur + len, max - len);
+    for (cx_u32 gone = back, at = i - back - 1; depth && len < max; depth--) {
+        /* `at` is the last place looked at; what's linked from it is before it. */
+        cx_u32 to = P->link[0][at & (PLACES - 1)];
+        cx_u32 b = (i - 1 - to) & 0xffff;
+        if (b <= gone || b >= WSIZE || b >= i) break;
+        gone = b, at = i - b - 1;
+        const cx_u8* m = in + at;
+        if (load32(m + len - 3) == load32(cur + len - 3)) {
+            cx_u32 got = match_len(m, cur, max);
+            if (got > len) len = got, best = b;
+        }
+    }
+    if (most > i - best - 1) most = i - best - 1;
+    const cx_u8* was = cur - best - 1;
+    cx_u32 behind = 0;
+    while (behind + 8 <= most) {
+        cx_u64 y = load64(cur - behind - 8) ^ load64(was - behind - 8);
+        if (y) return (long_match){best, len, behind + ((cx_u32)__builtin_clzll(y) >> 3)};
+        behind += 8;
+    }
+    while (behind < most && cur[-1 - (cx_i32)behind] == was[-1 - (cx_i32)behind]) behind++;
+    return (long_match){best, len, behind};
+}
+
+/* Takes a match for every place in first..last, which it covers up to `end`. */
+static __attribute__((noinline)) void plan_cover(planner* P, cx_usize first, cx_usize last, cx_usize end, cx_u64 price) {
+    cx_usize whole = end > first + MAX_MATCH ? end - MAX_MATCH : first;
+    cx_u64* const cost = P->costs + 2;
+    const cx_u64 rest = cost[end] + price;
+    for (cx_usize j = whole; j <= last; j++) cost[j] = (P->down_cost[MAX_MATCH + j - end] + rest) >> 32 << 32;
+    for (cx_usize j = whole; j <= last; j++) P->step[j] = (cx_u32)P->down_cost[MAX_MATCH + j - end] + (cx_u32)price;
+    cx_u64 one = P->down_cost[0] + price, more = one >> 32 << 32;
+    for (cx_usize j = whole; j-- > first;) cost[j] = cost[j + MAX_MATCH] + more, P->step[j] = (cx_u32)one;
+}
+
+static cx_usize row_len(const cx_u8* in, cx_u32 i, cx_u32 n, cx_u32 row) {
+    return match_len(in + i - row, in + i, n - i < MAX_MATCH ? n - i : MAX_MATCH);
+}
+
+/* Plans the `len` bytes at `part`, which are in[from..], back to `least`. `whole` is how many bytes
+ * a match has to have for the rest of it to be looked at. `both` has the second link for each place
+ * tried as well, and `row` the place that many bytes before, if it's not 0. */
+static inline __attribute__((always_inline)) void plan_run(planner* P, const cx_u8* part, const cx_u8* in, cx_u32 n, cx_u32 from, cx_usize len, cx_usize least, const effort* e, cx_u32 depth, cx_u32 whole, cx_bool both, cx_u32 row) {
+    cx_u64* const cost = P->costs + 2;
+    const cx_i32* const lead = P->lead[0];
+    const cx_u32 cover = row ? MAX_MATCH : e->cover; /* a cover would pass over the rows */
+    memset(cost + len, 0, (MAX_MATCH + 1) * sizeof(cx_u64));
+    cx_usize k = len;
+    /* What's after the place costs, kept here, as reading it back from `cost` would make each place
+     * wait for the one before. */
+    cx_u64 rest = 0, price = 0;
+    /* The last bytes, too few to look at 8 of, are literals. */
+    while (k > least && from + k + 7 > n) {
+        k--;
+        cx_u64 c = rest + P->lit_cost[part[k]];
+        P->step[k] = (cx_u32)c;
+        cost[k] = rest = c >> 32 << 32;
+    }
+    /* The match held: from bit 23 on how long it is from here, and from bit 3 on for how many more
+     * places before, as counting a difference's zero bits has it. */
+    cx_u32 held = 0;
+    /* How many bytes from here on are as they were a row before, and what that distance costs. */
+    cx_usize same = 0;
+    cx_u64 row_price = 0;
+    if (row) {
+        cx_u32 s = dist_code(row) + 1;
+        row_price = P->dist_cost[s] + ((row - 1) << 9 | s << 24);
+        same = row_len(in, from + (cx_u32)k, n, row);
+    }
+    while (k > least) {
+        k--;
+        const cx_u8 *cur = part + k, *was = part + lead[k];
+        cx_u64 bytes = load64(cur), x = load64(was) ^ bytes, y = load64(was - 8) ^ load64(cur - 8);
+        cx_u32 ahead, behind = y ? (cx_u32)__builtin_clzll(y) : 64;
+        if (whole == 4) ahead = (cx_u32)x ? (cx_u32)__builtin_ctz((cx_u32)x) : 32;
+        else ahead = x ? (cx_u32)__builtin_ctzll(x) : 64;
+        cx_u32 found = ahead << 20 | behind, tag = P->tag[0][k];
+        cx_u64 own = P->dist_cost[tag >> 24] + tag;
+        held = held & 0xffff8 ? held + (8u << 20) - 8 : 0;
+        cx_bool better = held < found;
+        price = __builtin_unpredictable(better) ? own : price;
+        held = __builtin_unpredictable(better) ? found : held;
+        cx_usize l = held >> 23;
+        if (__builtin_expect(l == whole, 0)) {
+            long_match m = plan_long(P, in, from + (cx_u32)k, n, (cx_u32)price >> 9 & 0x7fff, whole, depth, (cx_u32)k);
+            price = P->dist_cost[dist_code(m.back + 1) + 1] + (m.back << 9 | (cx_u32)(dist_code(m.back + 1) + 1) << 24);
+            if (m.behind > cover || m.behind + m.len > MAX_MATCH) {
+                plan_cover(P, k - m.behind, k, k + m.len, price);
+                k -= m.behind;
+                held = 0;
+                rest = cost[k];
+                if (row) same = row_len(in, from + (cx_u32)k, n, row);
+                continue;
+            }
+            held = m.len << 23 | m.behind << 3;
+            l = m.len;
+        }
+        /* The least of a literal, the match, and the match less a byte. */
+        const cx_u64 *to = cost + k + l, *by = P->len_costs + 2 + l;
+        cx_u64 a = to[0] + by[0], b = to[-1] + by[-1], c = rest + P->lit_cost[bytes & 255];
+        a = a < b ? a : b;
+        if (both) {
+            cx_u64 d = to[-2] + by[-2];
+            a = a < d ? a : d;
+            x = load64(part + P->lead[1][k]) ^ bytes;
+            cx_usize s = (x ? (cx_usize)__builtin_ctzll(x) : 64) >> 3;
+            cx_u32 t = P->tag[1][k];
+            const cx_u64 *to2 = cost + k + s, *by2 = P->len_costs + 2 + s;
+            cx_u64 f = to2[0] + by2[0], g = to2[-1] + by2[-1];
+            f = (f < g ? f : g) + P->dist_cost[t >> 24] + t;
+            c = f < c ? f : c;
+        }
+        a += price;
+        c = a < c ? a : c;
+        if (row) {
+            same = cur[0] == cur[-(cx_isize)row] ? same + 1 : 0;
+            same -= same > MAX_MATCH;
+            const cx_u64 *to3 = cost + k + same, *by3 = P->len_costs + 2 + same;
+            cx_u64 f = to3[0] + by3[0], g = to3[-1] + by3[-1];
+            f = (f < g ? f : g) + row_price;
+            c = f < c ? f : c;
+        }
+        P->step[k] = (cx_u32)c;
+        cost[k] = rest = c >> 32 << 32;
+    }
+}
+
+static __attribute__((noinline)) void plan_one(planner* P, const cx_u8* part, const cx_u8* in, cx_u32 n, cx_u32 from, cx_usize len, cx_usize least, const effort* e, cx_u32 depth) {
+    plan_run(P, part, in, n, from, len, least, e, depth, 8, 0, 0);
+}
+static __attribute__((noinline)) void plan_two(planner* P, const cx_u8* part, const cx_u8* in, cx_u32 n, cx_u32 from, cx_usize len, cx_usize least, const effort* e, cx_u32 depth) {
+    plan_run(P, part, in, n, from, len, least, e, depth, 8, 1, 0);
+}
+static __attribute__((noinline)) void plan_all(planner* P, const cx_u8* part, const cx_u8* in, cx_u32 n, cx_u32 from, cx_usize len, cx_usize least, const effort* e, cx_u32 depth) {
+    plan_run(P, part, in, n, from, len, least, e, depth, 4, 1, 0);
+}
+static __attribute__((noinline)) void plan_rows(planner* P, const cx_u8* part, const cx_u8* in, cx_u32 n, cx_u32 from, cx_usize len, cx_usize least, const effort* e, cx_u32 depth, cx_u32 row) {
+    if (e->short_dear) plan_run(P, part, in, n, from, len, least, e, depth, 4, 1, row);
+    else plan_run(P, part, in, n, from, len, least, e, depth, 8, 0, row);
+}
+
+/* The distance an image's rows or a table's have, if what's one row back matches far better than what's
+ * nearest, or 0. The nearest match is seldom that one in an image of few colours, where the same few
+ * bytes come all the time. It's found as the longest match of one of 8 places, and is the one that
+ * matches the most of all 8. */
+#define ROW_LOOK 64u
+static __attribute__((noinline)) cx_u32 row_of(const planner* P, const cx_u8* in, cx_u32 from, cx_u32 patience) {
+    cx_u32 best_row = 0, best_sum = 0, near_sum = 0;
+    for (cx_u32 j = 0; j < 8; j++) {
+        cx_u32 i = from + 200 + 480 * j, at = i, last = 0, best = 7, dist = 0;
+        /* Where there's one every few bytes, it takes many to get a row back. */
+        for (cx_u32 tries = 0, most = 16; tries < most; tries++) {
+            cx_u32 d = (i - P->link[0][at & (PLACES - 1)]) & 0xffff;
+            if (d <= last || d > WSIZE || d > i) break;
+            last = d, at = i - d;
+            if (tries == 15 && d < 2048) most = patience;
+            if (tries == 0) near_sum += match_len(in + at, in + i, ROW_LOOK);
+            if (load32(in + at + best - 3) != load32(in + i + best - 3)) continue;
+            cx_u32 got = match_len(in + at, in + i, ROW_LOOK);
+            if (got > best) best = got, dist = d;
+            if (got == ROW_LOOK) break;
+        }
+        /* Most data shows nothing at the first places, and isn't looked at further. */
+        if (j == 3 && !best_sum) return 0;
+        if (dist <= 16 || dist == best_row || dist > from || best < 24) continue;
+        cx_u32 sum = 0;
+        for (cx_u32 k = 0; k < 8; k++) sum += match_len(in + from + 200 + 480 * k - dist, in + from + 200 + 480 * k, ROW_LOOK);
+        if (sum > best_sum) best_sum = sum, best_row = dist;
+    }
+    return best_sum >= 8 * 16 && best_sum * 2 >= near_sum * 3 ? best_row : 0;
+}
+
+/* --- cutting the symbols into blocks --- */
+
+static cx_u32 weigh(const cx_u32* a, const cx_u32* b, cx_u32 n) {
+    cx_u32 all = 0, top = 0, less = 0;
+    for (cx_u32 s = 0; s < n; s++) {
+        cx_u32 c = b[s] - a[s];
+        all += c, top = c > top ? c : top;
+        less += c ? c * log2_cost(c) - 870 : 0;
+    }
+    /* A symbol more than half of them takes a bit all the same. */
+    if (top > all >> 1) return (all - top) * log2_cost(all - top) + top * log2_cost(top) + (all << 8) - less;
+    return all * log2_cost(all) - less;
+}
+
+/* About what the symbols between two marks take as a block, in 1/256 bits. */
+static cx_u32 weigh_block(const planner* P, cx_u32 a, cx_u32 b) {
+    return weigh(P->rows[a], P->rows[b], COUNT_DIST) + weigh(P->rows[a] + COUNT_DIST, P->rows[b] + COUNT_DIST, 30) + 150 * 256;
+}
+
+/* Joins neighbours, what saves the most first, until joining saves nothing. next[m] is the mark
+ * where the block that starts at mark m ends. */
+static void cut_blocks(const planner* P, cx_u8* next) {
+    cx_u32 alone[MARKS], joint[MARKS], last = P->marks - 1;
+    for (cx_u32 m = 0; m < last; m++) {
+        next[m] = (cx_u8)(m + 1);
+        alone[m] = weigh_block(P, m, m + 1);
+        if (m + 2 <= last) joint[m] = weigh_block(P, m, m + 2);
+    }
+    for (;;) {
+        cx_u32 best = last, before_best = last, before = last;
+        cx_i64 most = 0;
+        for (cx_u32 at = 0; next[at] < last; before = at, at = next[at]) {
+            cx_i64 gain = (cx_i64)alone[at] + alone[next[at]] - joint[at];
+            if (gain >= most) best = at, before_best = before, most = gain;
+        }
+        if (best == last) return;
+        cx_u32 end = next[next[best]];
+        next[best] = (cx_u8)end;
+        alone[best] = joint[best];
+        if (end < last) joint[best] = weigh_block(P, best, next[end]);
+        if (before_best < last) joint[before_best] = weigh_block(P, before_best, end);
+    }
+}
+
+static void plan_mark(planner* P, cx_u32 at) {
+    P->mark_sym[P->marks] = P->count, P->mark_at[P->marks] = at;
+    memcpy(P->rows[P->marks++], P->seen, sizeof P->seen);
+}
+
+/* Writes the symbols from one mark to another as a block. */
+static void plan_block(deflater* D, planner* P, cx_u32 a, cx_u32 b, int last) {
+    const cx_u32 *x = P->rows[a], *y = P->rows[b];
+    for (cx_u32 s = 0; s < 286; s++) D->lfreq[s] = y[s] - x[s];
+    for (cx_u32 s = 0; s < 30; s++) D->dfreq[s] = y[COUNT_DIST + s] - x[COUNT_DIST + s];
+    D->syms = P->syms + P->mark_sym[a], D->nsyms = P->mark_sym[b] - P->mark_sym[a];
+    D->block = P->mark_at[a];
+    flush_block(D, P->mark_at[b], last);
+}
+
+/* Writes the blocks up to `at`. But at the end, the last is kept, as it may not be all there, unless
+ * it's most of the room. */
+static __attribute__((noinline)) void plan_write(deflater* D, planner* P, cx_u32 at, int end) {
+    cx_u8 next[MARKS];
+    if (P->count > P->mark_sym[P->marks - 1] || P->marks == 1) plan_mark(P, at);
+    cut_blocks(P, next);
+    cx_u32 m = 0, last = P->marks - 1;
+    while (next[m] < last) plan_block(D, P, m, next[m], 0), m = next[m];
+    if (end || P->count - P->mark_sym[m] > ROOM / 2) plan_block(D, P, m, last, end), m = last;
+    cx_u32 done = P->mark_sym[m];
+    memmove(P->syms, P->syms + done, (P->count - done) * sizeof(cx_u32));
+    P->count -= done;
+    for (cx_u32 i = 0; m + i <= last; i++) {
+        P->mark_sym[i] = P->mark_sym[m + i] - done, P->mark_at[i] = P->mark_at[m + i];
+        if (m) memcpy(P->rows[i], P->rows[m + i], sizeof P->rows[i]);
+    }
+    P->marks = last - m + 1;
+}
+
+static void plan_start(planner* P) {
+    memset(P->seen, 0, sizeof P->seen);
+    P->count = P->marks = 0;
+    plan_mark(P, 0);
+}
+
+static inline void plan_reserve(deflater* D, planner* P, cx_u32 at, cx_u32 apart) {
+    if (ROOM - P->count < STRETCH + MAX_MATCH) plan_write(D, P, at, 0);
+    else if (P->count - P->mark_sym[P->marks - 1] >= apart && P->marks < MARKS - 1) plan_mark(P, at);
+}
+
+/* Takes the steps from `at` to `stop`, and gives where the last one ends. `early` is for the first
+ * parts, where a match may be with what's before the input in `P->early`. */
+static inline __attribute__((always_inline)) cx_u32 plan_take(planner* P, const cx_u8* part, cx_u32 at, cx_u32 stop, cx_u32 from, cx_bool early) {
+    cx_u32* const syms = P->syms;
+    cx_u32* const seen = P->seen;
+    cx_usize c = P->count, k = at;
+    while (k < stop) {
+        cx_u32 s = P->step[k], low = s & 511;
+        cx_usize len = low < 256 ? 1 : low - 253;
+        if (early && __builtin_expect((s >> 9 & 0x7fff) >= from + k, 0)) {
+            /* The pad before the input matched: these are literals. */
+            for (cx_usize j = 0; j < len; j++) syms[c++] = part[k + j], seen[part[k + j]]++;
+            k += len;
+            continue;
+        }
+        syms[c++] = s;
+        seen[count_of[low]]++;
+        seen[COUNT_DIST + ((s >> 24) - 1 & 31)]++;
+        k += len;
+    }
+    P->count = (cx_u32)c;
+    return (cx_u32)k;
+}
+
+static __attribute__((noinline)) cx_u32 plan_take_early(planner* P, const cx_u8* part, cx_u32 at, cx_u32 stop, cx_u32 from) { return plan_take(P, part, at, stop, from, 1); }
+static __attribute__((noinline)) cx_u32 plan_take_late(planner* P, const cx_u8* part, cx_u32 at, cx_u32 stop) { return plan_take(P, part, at, stop, 0, 0); }
+
+/* Whether more than 3 of a part's places, looked at every 15, have 3 bytes that came before. */
+static int plan_worth(const cx_u8* part, const cx_u16* link, cx_u32 from) {
+    cx_u32 found = 0;
+    for (cx_u32 k = from ? 0 : 1; k < PART - 3; k += 15) {
+        cx_u32 back = (from + k - 1 - link[k]) & 0xffff;
+        if (back < 32768 && (load32(part + k) ^ load32(part + k - 1 - back)) << 8 == 0 && ++found > 3) return 1;
+    }
     return 0;
 }
 
-static inline int log2_of(cx_u32 v) { return 31 - __builtin_clz(v); }
-
-/* The lazy levels. At each position: the longest match through the chain, or else one of three
- * bytes within FAR3. With one, the next position is searched half as hard, and its match taken
- * instead, after a literal, if it's longer by enough to pay for a farther distance: four for each
- * byte longer against one for each doubling of the distance, more than 2 in all. That goes on
- * until the next position has nothing better, then the match is taken and its other positions
- * go in the tables. */
-static void deflate_lazy(deflater* D, const level_cfg* c) {
-    cx_u32 n = D->n, pos = 0, base = D->base, depth = c->chain, nice = c->nice, max_lazy = c->max_lazy;
-    cx_u32 half = depth > 1 ? depth >> 1 : 1;
-    cx_u32 quarter = half > 1 ? half >> 1 : 1;
-    while (pos < n) {
-        if (block_should_end(D, pos)) flush_block(D, pos, 0);
-        cx_u32 len = 0, dist = 0;
-        if (pos + MIN_MATCH <= n) {
-            cx_u32 cur_raw = pos + base;
-            cx_u32 h3 = hash3(D->in + pos, D->h3bits), raw3 = D->head3[h3];
-            D->head3[h3] = cur_raw;
-            cx_u32 h = hash4(D->in + pos, D->hbits), raw = D->head[h];
-            D->prev[pos & D->wmask] = raw;
-            D->head[h] = cur_raw;
-            cx_u32 rl = rep_match(D, pos);
-            if ((cx_u32)(raw - base) < pos && rl < nice) {
-                cx_u32 got = longest(D, pos, raw, MIN_MATCH - 1, &dist, depth, nice);
-                if (got >= MIN_MATCH) len = got;
-            }
-            cx_u32 take = (rl >= MIN_MATCH) & (rl > len);
-            len = take ? rl : len;
-            dist = take ? D->rep : dist;
-            cx_u32 c3 = raw3 - base;
-            if (!len && c3 < pos && pos - c3 <= FAR3 && load32(D->in + c3) << 8 == load32(D->in + pos) << 8)
-                len = 3, dist = pos - c3;
+static void deflate_planned(deflater* D, planner* P, cx_u32 level) {
+    static const effort efforts[10] = {
+        {0}, {3, 5, 0, 0, 8, 0, 8}, {3, 5, 0, 0, 8, 0, 8}, {3, 5, 0, 0, 8, 0, 8}, {3, 5, 0, 0, 8, 0, 8}, {3, 5, 0, 0, 8, 0, 8},
+        {3, 5, 0, 0, 8, 0, 8}, {3, 5, 0, 0, 8, 4, 16}, {5, 6, 3, 4, 8, 4, 16}, {4, 6, 3, 4, 4, 8, 32},
+    };
+    const effort* e = &efforts[level];
+    const cx_u8* in = D->in;
+    const cx_u32 n = D->n, two = e->short_dear != 0;
+    const cx_u32 bits = n <= 2048 ? 12 : n <= 4096 ? 13 : n <= 16384 ? 14 : n <= 65536 ? 15 : n <= 262144 ? 16 : 17;
+    memset(P->head[0], 0, (cx_usize)2 << bits);
+    if (two) memset(P->head[1], 0, (cx_usize)2 << bits);
+    memset(P->learnt, 0, sizeof P->learnt);
+    memset(P->early, 0xf7, PAD);
+    cx_u32 most = n < WSIZE + PART + 8 ? n : WSIZE + PART + 8;
+    if (n) memcpy(P->early + PAD, in, most);
+    memset(P->early + PAD + most, 0xf7, 8);
+    plan_start(P);
+    plan_expect(P, in, n);
+    cx_u32 at = 0, stop_link = n >= 8 ? n - 7 : 0;
+    int dear = 1;
+    cx_u32 row = 0;
+    /* An input may be up to 4 GiB less a byte long, so nothing here goes past `n`. */
+    for (cx_u32 from = 0, left = n; left; left = n - from) {
+        const cx_u32 len = left < PART ? left : PART, end = from + len;
+        const cx_bool early = from <= WSIZE;
+        const cx_u8* part = early ? P->early + PAD + from : in + from;
+        int was = dear;
+        if (from % (4 * PART) == 2 * PART) dear = (from % (64 * PART) == 2 * PART && plan_doubt(P)) || literals_dear(P, was);
+        for (cx_u32 f = dear == was ? from : from > WSIZE ? from - WSIZE : 0;; f += PART) {
+            /* With another key, what came before is linked again. */
+            if (stop_link <= f) break;
+            cx_u32 to = stop_link - f < PART ? stop_link : f + PART;
+            plan_link(P->link[0], P->head[0], in, f, to, dear ? e->key_dear : e->key_cheap, bits);
+            if (two) plan_link(P->link[1], P->head[1], in, f, to, dear ? e->short_dear : e->short_cheap, bits);
+            if (f == from) break;
         }
-        if (!len) {
-            emit_literal(D, pos++);
+        for (cx_u32 i = stop_link > from ? stop_link : from; i < end; i++) P->link[0][i & (PLACES - 1)] = P->link[1][i & (PLACES - 1)] = 0;
+        if (at >= end) {
+            from = end;
             continue;
         }
-        /* The match starts at `pos`; `next` is the first position not yet in the tables. */
-        cx_u32 next = pos + 1;
-        while (len < max_lazy && next + MIN_MATCH <= n) {
-            cx_u32 at = next++;
-            cx_u32 at_raw = at + base;
-            if (len < 8 || depth >= 128) D->head3[hash3(D->in + at, D->h3bits)] = at_raw;
-            cx_u32 h = hash4(D->in + at, D->hbits), raw = D->head[h];
-            D->prev[at & D->wmask] = raw;
-            D->head[h] = at_raw;
-            cx_u32 floor = len > MIN_MATCH ? len - 1 : MIN_MATCH - 1, next_len = 0, next_dist = 0;
-            cx_u32 rl = (len < 8 || depth >= 128) ? rep_match(D, at) : 0;
-            if ((cx_u32)(raw - base) < at && rl < nice) {
-                cx_u32 lazy_depth = len >= 8 ? quarter : half;
-                cx_u32 got = longest(D, at, raw, floor, &next_dist, lazy_depth, nice);
-                if (got > floor) next_len = got;
+        const cx_u16* link = P->link[0] + (from & (PLACES - 1));
+        cx_bool planned = len < PART || plan_worth(part, P->link[two] + (from & (PLACES - 1)), from);
+        if (planned) {
+            plan_lay_out(link, from, len, P->lead[0], P->tag[0]);
+            if (two) plan_lay_out(P->link[1] + (from & (PLACES - 1)), from, len, P->lead[1], P->tag[1]);
+            plan_costs(P);
+            cx_usize least = at > from ? at - from : 0;
+            cx_u32 depth = 64;
+            for (cx_u32 k = 61; k < len; k += 61)
+                if (((from + k - link[k]) & 0xffff) > 128) {
+                    depth = e->depth;
+                    break;
+                }
+            if (from >= PART && len == PART && n - end >= 64) row = row_of(P, in, from, from / PART % 4 == 1 ? 800 : 200);
+            if (row && from > row) plan_rows(P, part, in, n, from, len, least, e, depth, row);
+            else if (!two) plan_one(P, part, in, n, from, len, least, e, depth);
+            else if (e->whole == 8) plan_two(P, part, in, n, from, len, least, e, depth);
+            else plan_all(P, part, in, n, from, len, least, e, depth);
+        }
+        while (at < end) {
+            cx_u32 stop = end - at < STRETCH ? end : at + STRETCH;
+            plan_reserve(D, P, at, APART);
+            if (!planned) {
+                for (; at < stop; at++) P->syms[P->count++] = in[at], P->seen[in[at]]++;
+            } else if (early) {
+                at = from + plan_take_early(P, part, at - from, stop - from, from);
+            } else {
+                at = from + plan_take_late(P, part, at - from, stop - from);
             }
-            cx_u32 take = (rl > floor) & (rl > next_len);
-            next_len = take ? rl : next_len;
-            next_dist = take ? D->rep : next_dist;
-            if (!(next_len >= len && 4 * (int)(next_len - len) + (log2_of(dist) - log2_of(next_dist)) > 2)) break;
-            emit_literal(D, pos);
-            pos = at, len = next_len, dist = next_dist;
         }
-        emit_match(D, pos, len, dist);
-        cx_u32 stop = pos + len;
-        cx_u32 end_ins = stop;
-        if (end_ins + MIN_MATCH > n) end_ins = n >= MIN_MATCH ? n - MIN_MATCH + 1 : 0;
-        /* Skip head3 writes and middle inserts on non-max levels to cut hash work and keep chains
-         * short, matching zlib-ng / libdeflate's max-insert heuristic. */
-        if (depth >= 128) {
-            for (cx_u32 p = next; p < end_ins; p++) insert_both(D, p);
-        } else if (len <= 32) {
-            for (cx_u32 p = next; p < end_ins; p++) insert(D, p);
-        } else {
-            cx_u32 head_end = next + 4 < end_ins ? next + 4 : end_ins;
-            for (cx_u32 p = next; p < head_end; p++) insert(D, p);
-            cx_u32 tail_start = end_ins > 4 ? end_ins - 4 : head_end;
-            if (tail_start < head_end) tail_start = head_end;
-            for (cx_u32 p = tail_start; p < end_ins; p++) insert(D, p);
-        }
-        pos = stop;
+        if (end < n) plan_learn(P);
+        from = end;
     }
+    plan_write(D, P, n, 1);
+}
+
+/* --- level 1 ---
+ * One table has the last place with each hash of a few bytes, and two places are looked up at a
+ * time. What's kept is the place plus the hash's low bits, so the difference of two is a distance
+ * only when the bytes are likely the same, and nothing else is read to find out. This is after
+ * Blood's too. */
+#define QUICK_APART 4096u
+
+static inline cx_u32 quick_look(cx_u32* table, const cx_u8* in, cx_u32 at, cx_u64 factor, cx_u32 shift) {
+    cx_u64 h = load64(in + at) * factor + at;
+    cx_u32 was = table[h >> shift];
+    table[h >> shift] = (cx_u32)h;
+    return (cx_u32)h - was;
+}
+
+/* Takes what's from `at` on, until `stop` or past it, and gives where that ends. */
+static __attribute__((noinline)) cx_u32 quick_take(planner* P, const cx_u8* in, cx_u32 n, cx_u32 at, cx_u32 stop, cx_u64 factor, cx_u32 shift, cx_u32* turns) {
+    cx_u32 *const table = P->table, *const seen = P->seen, *s = P->syms + P->count, turn = 0;
+    cx_u32 one = quick_look(table, in, at, factor, shift), two = quick_look(table, in, at + 1, factor, shift);
+    while (at < stop) {
+        turn++;
+        cx_u32 three = quick_look(table, in, at + 2, factor, shift), four = quick_look(table, in, at + 3, factor, shift);
+        cx_u32 more = one - 1 >= WSIZE, dist = __builtin_unpredictable(more) ? two : one, place = at + more;
+        if (dist - 1 < WSIZE && dist <= place) {
+            const cx_u8 *cur = in + place, *was = cur - dist;
+            cx_u32 len, max = n - place < MAX_MATCH ? n - place : MAX_MATCH;
+            if (max >= 16) {
+                cx_u64 x = load64(cur) ^ load64(was), y = load64(cur + 8) ^ load64(was + 8);
+                cx_u32 a = x ? (cx_u32)__builtin_ctzll(x) >> 3 : 8, b = y ? (cx_u32)__builtin_ctzll(y) >> 3 : 8;
+                len = __builtin_unpredictable(a == 8) ? 8 + b : a;
+                if (len == 16) len += match_len(was + 16, cur + 16, max - 16);
+            } else {
+                len = match_len(was, cur, max);
+            }
+            if (len >= MIN_MATCH) {
+                cx_u32 dc = dist_code(dist);
+                *s = in[at], seen[in[at]] += more, s += more;
+                *s++ = (253 + len) | (dist - 1) << 9 | (dc + 1) << 24;
+                seen[count_of[253 + len]]++, seen[COUNT_DIST + dc]++;
+                at = place + len;
+                if (at >= stop) break;
+                quick_look(table, in, at - 2, factor, shift);
+                one = quick_look(table, in, at, factor, shift), two = quick_look(table, in, at + 1, factor, shift);
+                continue;
+            }
+        }
+        s[0] = in[at], s[1] = in[at + 1], s += 2;
+        seen[in[at]]++, seen[in[at + 1]]++;
+        one = three, two = four, at += 2;
+    }
+    *turns += turn;
+    P->count = (cx_u32)(s - P->syms);
+    return at;
+}
+
+static void deflate_quick(deflater* D, planner* P) {
+    const cx_u8* in = D->in;
+    const cx_u32 n = D->n;
+    cx_u32 bits = n <= 2048 ? 11 : n <= 8192 ? 13 : n <= 65536 ? 15 : 16, key = 5, at = 0, since = 0, turns = 0;
+    memset(P->table, 0, (cx_usize)4 << bits);
+    plan_start(P);
+    while (n - at > 11) {
+        if (at - since >= WSIZE) {
+            /* Where symbols are many to the byte, a hash of fewer bytes finds more. */
+            cx_u32 rate = (cx_u32)(turns * 256ull / (at - since)), was = key;
+            key = rate > (key == 3 ? 82 : 82 + 16) ? 3 : rate > (key <= 4 ? 60 : 60 + 16) ? 4 : rate > (key <= 5 ? 42 : 42 + 14) ? 5 : rate > (key <= 6 ? 20u : 32u) ? 6 : 7;
+            if (key != was)
+                for (cx_u32 i = at - WSIZE; i < at; i += 4) quick_look(P->table, in, i, FACTOR(key), 64 - bits);
+            since = at, turns = 0;
+        }
+        cx_u32 stop = n - at - 11 < STRETCH ? n - 11 : at + STRETCH;
+        plan_reserve(D, P, at, QUICK_APART);
+        at = quick_take(P, in, n, at, stop, FACTOR(key), 64 - bits, &turns);
+    }
+    plan_reserve(D, P, at, QUICK_APART);
+    for (; at < n; at++) P->syms[P->count++] = in[at], P->seen[in[at]]++;
+    plan_write(D, P, n, 1);
 }
 
 /* At most how many bytes deflating `n` bytes takes: stored blocks, which a block falls back to
  * when nothing else is shorter, plus the wrapper, plus 8 for the last 8-byte store. */
 cx_usize cx_deflate_bound(cx_usize n, cx_u32 format) {
     cx_usize wrap = format == F_ZLIB ? 6 : format == F_GZIP ? 18 : 0;
-    return n + 6 * (n / 65535 + 1) + 6 * (n / BLOCK_SYMS + 2) + wrap + 16;
+    return n + 6 * (n / 65535 + 1) + 6 * (n / APART + 2) + wrap + 16;
 }
 
-/* Per-thread reusable deflate scratch for inputs <= 256 KiB (hbits <= 15): eliminates per-call
- * large-block allocator contention and per-call memset of head/head3 via a monotonic 32-bit epoch. */
-#define TLS_DEF_MAX 262144u
-typedef struct {
-    cx_u32 head[1u << 15];
-    cx_u32 prev[WSIZE];
-    cx_u32 syms[BLOCK_SYMS];
-    cx_u32 head3[1u << H3BITS];
-    cx_u32 epoch;
-} deflate_tls;
-
+/* Each thread that deflates keeps the planner for the next time. What a level doesn't use of it is
+ * never touched. */
 #ifdef __wasm__
-static deflate_tls wasm_def;
-static int wasm_def_ready;
-static deflate_tls* deflate_tls_get(void) {
-    if (!wasm_def_ready) {
-        wasm_def.epoch = 1;
-        wasm_def_ready = 1;
+/* Allocated when it's first needed, as a module that has it as a static has it from the start. */
+static planner* wasm_def;
+static planner* planner_get(void) {
+    if (!wasm_def) {
+        wasm_def = (planner*)cx_alloc(sizeof(planner));
+        memset(wasm_def->costs, 0, sizeof wasm_def->costs);
     }
-    return &wasm_def;
+    return wasm_def;
 }
 #else
-static _Thread_local deflate_tls* tls_def;
+static _Thread_local planner* tls_def;
 static cx_u32 tls_def_ready;
 #ifdef _WIN32
 static int tls_def_exiting;
@@ -1867,13 +2234,13 @@ static void tls_def_init(void) {
 }
 #endif
 
-static deflate_tls* deflate_tls_get(void) {
-    deflate_tls* tl = tls_def;
+static planner* planner_get(void) {
+    planner* tl = tls_def;
     if (tl) return tl;
     once(&tls_def_ready, tls_def_init);
-    tl = (deflate_tls*)calloc(1, sizeof(deflate_tls));
+    tl = (planner*)malloc(sizeof(planner));
     if (!tl) return NULL;
-    tl->epoch = 1;
+    memset(tl->costs, 0, sizeof tl->costs);
     tls_def = tl;
 #ifdef _WIN32
     DWORD idx = __atomic_load_n(&tls_def_fls, __ATOMIC_ACQUIRE);
@@ -1910,45 +2277,13 @@ cx_usize cx_deflate(const cx_u8* in, cx_usize n, cx_u32 format, cx_u32 level, cx
     if (level == 0) {
         put_stored(&D, 0, (cx_u32)n, 1);
     } else {
-        cx_u32 hbits = 8;
-        cx_u32 max_hbits = n <= 49152u ? 14 : 15;
-        while (hbits < max_hbits && (1u << hbits) < n) hbits++;
-        cx_u32 h3bits = hbits < H3BITS ? hbits : H3BITS;
-        cx_u32 wsize = n < WSIZE ? (1u << hbits < WSIZE ? 1u << hbits : WSIZE) : WSIZE;
-        cx_u32 nsyms = n < BLOCK_SYMS ? (cx_u32)n + 1 : BLOCK_SYMS;
-        cx_u32 lazy = level >= LAZY_FROM, n3 = lazy ? 1u << h3bits : 0;
-        deflate_tls* tl = n <= TLS_DEF_MAX ? deflate_tls_get() : NULL;
-        void* mem = NULL;
-        cx_usize mem_size = 0;
-        if (tl) {
-            if (tl->epoch > 0xFFFFFFFFu - ((cx_u32)n + 2u)) {
-                memset(tl->head, 0, sizeof tl->head);
-                memset(tl->head3, 0, sizeof tl->head3);
-                tl->epoch = 1;
-            }
-            D.base = tl->epoch;
-            tl->epoch += (cx_u32)n + 1u;
-            D.head = tl->head;
-            D.prev = tl->prev;
-            D.syms = tl->syms;
-            D.head3 = tl->head3;
-            D.hbits = hbits, D.h3bits = h3bits, D.wmask = wsize - 1;
-        } else {
-            mem_size = ((cx_usize)(1u << hbits) + wsize + nsyms + n3) * sizeof(cx_u32);
-            mem = cx_alloc(mem_size);
-            D.base = 1;
-            D.head = (cx_u32*)mem;
-            D.prev = D.head + (1u << hbits);
-            D.syms = D.prev + wsize;
-            D.head3 = D.syms + nsyms;
-            D.hbits = hbits, D.h3bits = h3bits, D.wmask = wsize - 1;
-            memset(D.head, 0, (cx_usize)(1u << hbits) * sizeof(cx_u32));
-            memset(D.head3, 0, (cx_usize)n3 * sizeof(cx_u32));
-        }
-        if (lazy) deflate_lazy(&D, &levels[level]);
-        else deflate_greedy(&D, &levels[level]);
-        flush_block(&D, (cx_u32)n, 1);
-        if (mem) cx_free(mem, mem_size);
+        /* With no memory for the thread's own, one for now, which stops the program if there's none
+         * of that either. */
+        planner *own = planner_get(), *P = own ? own : (planner*)cx_alloc(sizeof(planner));
+        if (!own) memset(P->costs, 0, sizeof P->costs);
+        if (level == 1) deflate_quick(&D, P);
+        else deflate_planned(&D, P, level);
+        if (!own) cx_free(P, sizeof(planner));
     }
     put_align(&D.w);
     o = D.w.p;

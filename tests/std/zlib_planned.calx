@@ -1,0 +1,117 @@
+// What deflating plans 4 KiB at a time (calx_zlib.c): data of many kinds and of sizes around the
+// parts, the window and the blocks comes back whole at every level, and no bigger than it should be.
+import std.zlib.{Format, compress, decompress}
+
+fn next(noise: mut u64) -> u64 {
+    noise ^= noise << 13
+    noise ^= noise >> 7
+    noise ^= noise << 17
+    return noise
+}
+
+/// Words, which repeat at many distances.
+fn words(n: usize) -> List<u8> {
+    let list = ["stone ", "granite ", "water ", "minecraft:", "palette ", "light ", "\n", "air", "block_states ", "0, 0, "]
+    var noise = 88172645463325252u64
+    var out: List<u8> = []
+    while out.len() < n {
+        out.extend(list[usize.wrap(next(mut noise) % 10)].to_bytes())
+    }
+    out.truncate(n)
+    return out
+}
+
+/// Rows of few colours that repeat eight rows on, where the nearest match is never the longest.
+fn rows(n: usize) -> List<u8> {
+    var noise = 362436069u64
+    var row: List<u8> = []
+    for _ in 0..8 * 641 {
+        row.push(u8.wrap(3 + next(mut noise) % 4 * 2))
+    }
+    var out: List<u8> = []
+    for i in 0..n {
+        out.push(row[i % row.len()])
+    }
+    return out
+}
+
+fn same(n: usize, b: u8) -> List<u8> {
+    var out: List<u8> = []
+    for _ in 0..n {
+        out.push(b)
+    }
+    return out
+}
+
+fn random(n: usize) -> List<u8> {
+    var noise = 1234567u64
+    var out: List<u8> = []
+    for _ in 0..n {
+        out.push(u8.wrap(next(mut noise) >> 20))
+    }
+    return out
+}
+
+/// The byte that stands before the input where it's planned, so matches seem to start before it.
+fn pads(n: usize) -> List<u8> {
+    var noise = 99887766u64
+    var out = same(11, 0xf7)
+    while out.len() < n {
+        out.extend(random(usize.wrap(next(mut noise) % 9)))
+        out.extend(same(usize.wrap(next(mut noise) % 12), 0xf7))
+    }
+    out.truncate(n)
+    return out
+}
+
+/// Each kind after the other, so the codes have to change.
+fn mixed(n: usize) -> List<u8> {
+    var out: List<u8> = []
+    while out.len() < n {
+        out.extend(words(9000))
+        out.extend(random(7000))
+        out.extend(same(20000, 7))
+        out.extend(rows(12000))
+    }
+    out.truncate(n)
+    return out
+}
+
+fn check(name: String, data: List<u8>) {
+    var sizes = String()
+    for level in 1u32..10 {
+        let z = compress(data, Format.Zlib, level)
+        let back = decompress(z.copy(), Format.Zlib, data.len())!
+        if back != data {
+            panic("{name} {data.len()}, level {level}: the data didn't come back")
+        }
+        if level == 1 or level == 6 or level == 9 {
+            sizes.push_str(" {z.len() * 1000 / data.len()}")
+        }
+    }
+    if data.len() == 300000 {
+        println("{name}{sizes}")    // how many bytes of 1,000 are left at levels 1, 6 and 9
+    }
+}
+
+fn main() {
+    for level in 0u32..10 {
+        let nothing: List<u8> = []
+        assert(decompress(compress(nothing, Format.Raw, level), Format.Raw, 10)!.is_empty(), "{level}")
+    }
+    for n in [1usize, 2, 7, 8, 9, 15, 16, 17, 255, 1023, 1024, 4095, 4096, 4097, 4104, 8192, 32767, 36863, 36864, 36872, 65536, 69640, 300000] {
+        check("words", words(n))
+        check("rows", rows(n))
+        check("random", random(n))
+        check("zeros", same(n, 0))
+        check("pads", pads(n))
+        check("mixed", mixed(n))
+    }
+}
+
+// out: words 167 127 114
+// out: rows 26 14 12
+// out: random 1000 1000 1000
+// out: zeros 1 1 1
+// out: pads 174 141 121
+// out: mixed 246 233 226
