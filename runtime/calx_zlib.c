@@ -1575,7 +1575,7 @@ static void flush_block(deflater* D, cx_u32 to, int last) {
 #define MARKS 40u
 #define APART 1024u
 #define STRETCH 1024u /* how many bytes are taken between looks at the room */
-#define PAD 8u
+#define PAD 16u /* at least 9, as lead[0] = -1 reads 8 bytes before part - 1 */
 /* The multiplier of a hash of the first `key` bytes. */
 #define FACTOR(key) (0x9E3779B185EBCA87ull << (64 - 8 * (key)))
 
@@ -2185,7 +2185,10 @@ cx_usize cx_deflate_bound(cx_usize n, cx_u32 format) {
 /* Allocated when it's first needed, as a module that has it as a static has it from the start. */
 static planner* wasm_def;
 static planner* planner_get(void) {
-    if (!wasm_def) wasm_def = (planner*)cx_alloc(sizeof(planner));
+    if (!wasm_def) {
+        wasm_def = (planner*)cx_alloc(sizeof(planner));
+        memset(wasm_def->costs, 0, sizeof wasm_def->costs);
+    }
     return wasm_def;
 }
 #else
@@ -2237,6 +2240,7 @@ static planner* planner_get(void) {
     once(&tls_def_ready, tls_def_init);
     tl = (planner*)malloc(sizeof(planner));
     if (!tl) return NULL;
+    memset(tl->costs, 0, sizeof tl->costs);
     tls_def = tl;
 #ifdef _WIN32
     DWORD idx = __atomic_load_n(&tls_def_fls, __ATOMIC_ACQUIRE);
@@ -2276,6 +2280,7 @@ cx_usize cx_deflate(const cx_u8* in, cx_usize n, cx_u32 format, cx_u32 level, cx
         /* With no memory for the thread's own, one for now, which stops the program if there's none
          * of that either. */
         planner *own = planner_get(), *P = own ? own : (planner*)cx_alloc(sizeof(planner));
+        if (!own) memset(P->costs, 0, sizeof P->costs);
         if (level == 1) deflate_quick(&D, P);
         else deflate_planned(&D, P, level);
         if (!own) cx_free(P, sizeof(planner));
