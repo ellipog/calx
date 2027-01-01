@@ -1,0 +1,95 @@
+// A complete snapshot with interleaved families, escaping and numeric edge cases.
+import std.metrics.{CONTENT_TYPE, Metrics}
+
+fn snapshot() {
+    var m = Metrics.new()
+    assert(m.text().is_empty())
+    assert(CONTENT_TYPE == "text/plain; version=0.0.4; charset=utf-8")
+    m.counter("requests_total", u64.MAX, [("zone", "雪"), ("path", "a\\b\"c\nnext")], "Requests \"seen\"\\here\nmore")!
+    m.gauge("depth", -1.5)!
+    m.counter("requests_total", 2, [("zone", "north")])!
+    m.gauge("reading", f64.NAN, [("case", "nan")])!
+    m.gauge("reading", f64.INFINITY, [("case", "high")])!
+    m.gauge("reading", -f64.INFINITY, [("case", "low")])!
+    m.histogram("delay_seconds", [(0.25, 1), (0.5, 1)], 3, 1.75, [("job", "export")], "Queue delay")!
+    m.histogram("delay_seconds", [], 0, 0.0, [("job", "idle")])!
+    m.histogram("empty", [], 0, 0.0)!
+    let expected: String = #"
+        # HELP requests_total Requests "seen"\\here\nmore
+        # TYPE requests_total counter
+        requests_total{path="a\\b\"c\nnext",zone="雪"} 18446744073709551615
+        requests_total{zone="north"} 2
+        # TYPE depth gauge
+        depth -1.5
+        # TYPE reading gauge
+        reading{case="nan"} NaN
+        reading{case="high"} +Inf
+        reading{case="low"} -Inf
+        # HELP delay_seconds Queue delay
+        # TYPE delay_seconds histogram
+        delay_seconds_bucket{job="export",le="0.25"} 1
+        delay_seconds_bucket{job="export",le="0.5"} 1
+        delay_seconds_bucket{job="export",le="+Inf"} 3
+        delay_seconds_sum{job="export"} 1.75
+        delay_seconds_count{job="export"} 3
+        delay_seconds_bucket{job="idle",le="+Inf"} 0
+        delay_seconds_sum{job="idle"} 0.0
+        delay_seconds_count{job="idle"} 0
+        # TYPE empty histogram
+        empty_bucket{le="+Inf"} 0
+        empty_sum 0.0
+        empty_count 0
+        "#
+    assert(m.text() == "{expected}\n", m.text())
+}
+
+fn invalid_names() {
+    var m = Metrics.new()
+    for name in ["", "1start", "bad-name", "a name", "m\nline", "é"] {
+        assert(match m.gauge(String(name), 0.0) { ok => false, err(_) => true })
+    }
+    for name in ["", "3", "a:b", "__name__", "not ok", "line\nbreak"] {
+        assert(match m.counter("events", 1, [(String(name), "x")]) { ok => false, err(_) => true })
+    }
+    assert(match m.counter("events", 1, [("a", "1"), ("a", "")]) { ok => false, err(_) => true })
+    assert(m.text().is_empty())
+    m.counter("events", 2, [("a", ""), ("b", "x")], "Events")!
+    m.counter("events", 3, [("a", "1"), ("b", "x")], "Events")!
+    let saved = m.text()
+    assert(match m.counter("events", 4, [("b", "x")]) { ok => false, err(_) => true })
+    assert(match m.counter("events", 4, [("b", "x"), ("a", "1")]) { ok => false, err(_) => true })
+    assert(match m.gauge("events", 0.0) { ok => false, err(_) => true })
+    assert(match m.counter("events", 5, help: "Other") { ok => false, err(_) => true })
+    assert(m.text() == saved)
+    assert(saved.contains("events\{b=\"x\"\} 2\n"))
+}
+
+fn invalid_histogram() {
+    var m = Metrics.new()
+    assert(match m.histogram("x", [(1.0, 0), (1.0, 1)], 1, 1.0) { ok => false, err(_) => true })
+    assert(match m.histogram("x", [(1.0, 0), (0.5, 1)], 1, 1.0) { ok => false, err(_) => true })
+    assert(match m.histogram("x", [(1.0, 2), (2.0, 1)], 2, 1.0) { ok => false, err(_) => true })
+    assert(match m.histogram("x", [(1.0, 2)], 1, 1.0) { ok => false, err(_) => true })
+    for bound in [f64.INFINITY, -f64.INFINITY, f64.NAN] {
+        assert(match m.histogram("x", [(bound, 0)], 0, 0.0) { ok => false, err(_) => true })
+    }
+    assert(match m.histogram("x", [], 0, 0.0, [("le", "5")]) { ok => false, err(_) => true })
+    assert(m.text().is_empty())
+    m.histogram("x", [(0.0, 0)], 0, 0.0)!
+    m.gauge("y_sum", 5.0)!
+    let saved = m.text()
+    for name in ["x_count", "x_sum", "x_bucket"] {
+        assert(match m.gauge(String(name), 1.0) { ok => false, err(_) => true })
+    }
+    assert(match m.histogram("y", [], 1, 5.0) { ok => false, err(_) => true })
+    assert(m.text() == saved)
+    // The rejected histogram didn't reserve the other two suffixes.
+    m.gauge("y_count", 7.0)!
+}
+
+fn main() {
+    snapshot()
+    invalid_names()
+    invalid_histogram()
+    println("ok")    // out: ok
+}
