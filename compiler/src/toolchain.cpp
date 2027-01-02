@@ -4066,6 +4066,16 @@ BuildResult build_program(const Toolchain& tc, const std::vector<std::string>& c
     if (pgo) {
         if (pgo_env == "generate") link_flags.push_back("-fprofile-generate");
         else link_flags.push_back("-fprofile-use=" + pgo_env);
+#ifdef _WIN32
+        // By itself lld lays a Windows program's functions out by the calls the profile counted, and
+        // in another order from one link to the next: two builds of the same source after the same
+        // profile had some hundred of 8,454 functions elsewhere. In the order of the objects each
+        // build is the same but for its ID and time, as builds without a profile are.
+        if (pgo_env != "generate" && tc.mingw) {
+            link_flags.push_back("-Xlinker");
+            link_flags.push_back("-Xlink=-call-graph-profile-sort:no");
+        }
+#endif
     }
     }
     // For Windows a program or library carries a version resource and a manifest, as Visual
